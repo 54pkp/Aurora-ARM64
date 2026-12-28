@@ -703,7 +703,11 @@ fn draw_detail(
     let mut passive = Focus::default();
     let focus = if active { focus } else { &mut passive };
     let hit_clip = if active { clip } else { Rect::NOTHING };
-    let mut y = origin;
+    // Row measurements live in content coordinates. Project a completed row
+    // only once: summing heights from an already scrolled origin can round a
+    // different final edge than the one the scroller measured.
+    let mut y = 0.0;
+    let project = |rect: Rect| rect.translate(egui::vec2(0.0, origin));
     let mut manage = false;
     let mut media_action = None;
     let row = |top, height| super::settings_detail_row(span, top, height, s);
@@ -711,7 +715,7 @@ fn draw_detail(
     let layout = |label: &str, value: &str, icon| StorageRowLayout::new(&painter, span, s, text, label, value, icon);
     let crumb_layout = layout(t!("Storage"), "", Some(icons::CARET_LEFT));
     let crumb = row(y, crumb_layout.height(52.0, s));
-    let back = crumb_layout.action(ui, focus, &painter, back_id(), crumb, hit_clip, s);
+    let back = crumb_layout.action(ui, focus, &painter, back_id(), project(crumb), hit_clip, s);
     y = crumb.bottom();
 
     let header_inset = (14.0 * s).min((span.max - span.min) * 0.18);
@@ -727,6 +731,7 @@ fn draw_detail(
     let meta_h = meta.as_ref().map_or(0.0, |g| g.size().y.ceil());
     let header = row(y, 70.0_f32.max((path_height + meta_h) / s + 26.0));
     y = header.bottom();
+    let header = project(header);
     let left = header.left() + header_inset;
     let header_p = painter.with_clip_rect(header.intersect(clip));
     if header_p.clip_rect().is_positive() {
@@ -742,13 +747,13 @@ fn draw_detail(
                     .unwrap_or_else(|| t!("Unknown").to_owned());
                 let field = layout(label, &value, None);
                 let rect = row(y, field.height(43.0, s));
-                info(&field, rect);
+                info(&field, project(rect));
                 y = rect.bottom();
             }
             if usage.omitted_copies > 0 {
                 let field = layout(t!("Duplicate or unknown entries"), &usage.omitted_copies.to_string(), None);
                 let rect = row(y, field.height(43.0, s));
-                info(&field, rect);
+                info(&field, project(rect));
                 y = rect.bottom();
             }
         }
@@ -757,6 +762,8 @@ fn draw_detail(
                 let value = item.value();
                 let field = layout(item.action.label(), &value, item.enabled.then_some(icons::CARET_RIGHT));
                 let rect = row(y, field.height(48.0, s));
+                y = rect.bottom();
+                let rect = project(rect);
                 if item.enabled {
                     let complete = active && clip.contains_rect(rect);
                     let activated = field.action(ui, focus, &painter, item.action.detail_id(selected),
@@ -767,17 +774,17 @@ fn draw_detail(
                 } else {
                     info(&field, rect);
                 }
-                y = rect.bottom();
             }
         }
         if let Some(copy) = management {
             let field = layout(t!("Manage"), "", Some(icons::CARET_RIGHT));
             let rect = row(y, field.height(52.0, s));
+            y = rect.bottom();
+            let rect = project(rect);
             let complete = active && clip.contains_rect(rect);
             let activated = field.action(ui, focus, &painter, copy.row_id().with("review"),
                 rect, if complete { clip } else { Rect::NOTHING }, s);
             manage = complete && activated && !back;
-            y = rect.bottom();
         }
         let sort = sort_id(requested_root);
         let state = sort.with("order");
@@ -804,8 +811,8 @@ fn draw_detail(
                 let order_rect = row(count_rect.bottom(), order_field.height(48.0, s));
                 (count_field, count_rect, order_field, order_rect)
             };
-            info(&count_field, count_rect);
-            let activated = order_field.action(ui, focus, &painter, sort, order_rect, hit_clip, s);
+            info(&count_field, project(count_rect));
+            let activated = order_field.action(ui, focus, &painter, sort, project(order_rect), hit_clip, s);
             if active && !back && activated {
                 order = order.next();
                 ui.ctx().request_repaint();
@@ -814,7 +821,7 @@ fn draw_detail(
         } else {
             let field = layout(&count, "", None);
             let rect = row(y, field.height(48.0, s));
-            info(&field, rect);
+            info(&field, project(rect));
             y = rect.bottom();
         }
         if active && back {
@@ -825,7 +832,7 @@ fn draw_detail(
         if view.games.is_empty() {
             let field = layout(t!("Installed games"), t!("None found"), None);
             let rect = row(y, field.height(56.0, s));
-            info(&field, rect);
+            info(&field, project(rect));
             y = rect.bottom();
         }
         for source_index in ordered_games(&view.games, order) {
@@ -833,6 +840,7 @@ fn draw_detail(
             let field = layout(&game.name, &ui::bytes(game.bytes), None);
             let rect = row(y, field.height(58.0, s));
             y = rect.bottom();
+            let rect = project(rect);
             // Read-only keyboard/DPAD inspection stops for scrolling, not
             // clickable pseudo-buttons; the parent retains Manage actions.
             let id = game_focus_id(requested_root, game, source_index);
@@ -849,10 +857,10 @@ fn draw_detail(
         let reason = issue.map_or(t!("Unavailable"), storage_issue_label);
         let field = layout(t!("Library details"), reason, None);
         let rect = row(y, field.height(60.0, s));
-        info(&field, rect);
+        info(&field, project(rect));
         y = rect.bottom();
     }
-    BodyResult { next_y: y, back: active && back, manage, media: media_action }
+    BodyResult { next_y: origin + y, back: active && back, manage, media: media_action }
 }
 
 #[cfg(test)]
@@ -1057,6 +1065,8 @@ mod tests {
 
     #[test]
     fn w34_storage_wrapped_header_keeps_painted_height_and_focused_row_aligned() {
+        use crate::bigpicture::focus::Scroller;
+
         let root = Path::new("/fixture/library");
         let view = DetailView {
             library: "Synthetic storage library with a long label ".repeat(8),
@@ -1064,64 +1074,103 @@ mod tests {
             games: vec![GameLine { app_id: 2, name: "fixture game".into(), bytes: 20 }],
         };
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 1000.0));
+        let game_id = game_focus_id(root, &view.games[0], 0);
         for s in [1.0_f32, 1.25, 1.42, 1.5] {
             let ctx = egui::Context::default();
-            let mut focus = Focus::default();
-            focus.current = Some(game_focus_id(root, &view.games[0], 0));
-            let mut pane = Rect::NOTHING;
-            let mut focused_bounds = Rect::NOTHING;
-            let mut body_bottom = 0.0;
-            let mut crumb_bottom = 0.0;
-            let mut count_height = 0.0;
-            let mut out = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(screen), focused: true, ..Default::default()
-            }, |ui| {
-                pane = Rect::from_min_size(ui.max_rect().min, egui::vec2(260.0 * s, 600.0 * s));
-                let painter = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
-                let span = pane.x_range();
-                let text = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(ui.ctx()));
-                let crumb = StorageRowLayout::new(&painter, span, s, text,
-                    t!("Storage"), "", Some(icons::CARET_LEFT));
-                let count = format!("{} {} · {}", t!("Items"), view.games.len(), t!("Read-only"));
-                let count_row = StorageRowLayout::new(&painter, span, s, text, &count, "", None);
-                crumb_bottom = super::super::settings_detail_row(span, pane.top(), crumb.height(52.0, s), s).bottom();
-                count_height = count_row.height(48.0, s);
+            for pct in [100_u8, 125, 150] {
+                settings_paint::publish_native_text_scale(&ctx, pct);
+                // Preserve the native-sized pane and also force a genuine
+                // overflow on the short pane, regardless of font fallback.
+                for (height, must_scroll) in [(600.0, false), (220.0, true)] {
+                    let pane = Rect::from_min_size(Pos2::ZERO,
+                        egui::vec2(260.0 * s, (height * s).round()));
+                    let mut focus = Focus::default();
+                    focus.current = Some(game_id);
+                    let mut sample = |position: f32| {
+                        let origin = pane.top() - position;
+                        let mut observed = None;
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), focused: true, ..Default::default()
+                        }, |ui| {
+                            let painter = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
+                            let span = pane.x_range();
+                            let text = settings_paint::text_scale_factor(
+                                settings_paint::native_text_scale_pct(ui.ctx()));
+                            let crumb = StorageRowLayout::new(&painter, span, s, text,
+                                t!("Storage"), "", Some(icons::CARET_LEFT));
+                            let count = format!("{} {} · {}", t!("Items"), view.games.len(), t!("Read-only"));
+                            let count_row = StorageRowLayout::new(&painter, span, s, text, &count, "", None);
+                            let crumb_bottom = super::super::settings_detail_row(span, 0.0,
+                                crumb.height(52.0, s), s).bottom();
 
-                focus.begin(ui, None, false);
-                let result = draw(ui, &mut focus, pane, pane.top(), s, true, root, Some(&view));
-                let (bounds, place) = focus.focused().expect("actual game inspection row");
-                assert_eq!(place, Place::Page);
-                assert_eq!(bounds.x_range(), pane.x_range());
-                assert!(pane.contains_rect(bounds));
-                assert!(focus.exists(back_id()));
-                assert!(!result.back && !result.manage && result.media.is_none());
-                focused_bounds = bounds;
-                body_bottom = result.next_y;
-            });
-            out.textures_delta.clear();
+                            focus.begin(ui, None, false);
+                            let result = draw(ui, &mut focus, pane, origin, s, true, root, Some(&view));
+                            let (bounds, place) = focus.focused().expect("actual game inspection row");
+                            assert_eq!(focus.current, Some(game_id));
+                            assert_eq!(place, Place::Page);
+                            assert_eq!(bounds.x_range(), pane.x_range());
+                            assert!(focus.exists(back_id()));
+                            assert!(!result.back && !result.manage && result.media.is_none());
+                            observed = Some((bounds, result.next_y, crumb_bottom, count_row.height(48.0, s)));
+                        });
+                        out.textures_delta.clear();
+                        (observed.unwrap(), out.shapes)
+                    };
 
-            // W35 extended the old two-row header to show full strings. Bind
-            // the W34 geometry check to the real uncapped painted galleys.
-            let title = out.shapes.iter().find_map(|entry| match &entry.shape {
-                egui::Shape::Text(text) if text.galley.job.text.contains(view.library.as_str()) => Some(text),
-                _ => None,
-            }).expect("actual storage title");
-            let meta = out.shapes.iter().find_map(|entry| match &entry.shape {
-                egui::Shape::Text(text) if text.galley.job.text == view.summary => Some(text),
-                _ => None,
-            }).expect("actual storage summary");
-            for painted in [title, meta] {
-                assert!(!painted.galley.elided);
-                assert!(painted.galley.rows.len() > 2);
+                    // The full-size focused rectangle is registered before
+                    // scrolling. Inspect the actual painted galleys in that pass.
+                    let ((initial, body_bottom, crumb_bottom, count_height), first) = sample(0.0);
+                    let title = first.iter().find_map(|entry| match &entry.shape {
+                        egui::Shape::Text(text) if text.galley.job.text.contains(view.library.as_str()) => Some(text),
+                        _ => None,
+                    }).expect("actual storage title");
+                    let meta = first.iter().find_map(|entry| match &entry.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == view.summary => Some(text),
+                        _ => None,
+                    }).expect("actual storage summary");
+                    for painted in [title, meta] {
+                        assert!(!painted.galley.elided);
+                        assert!(painted.galley.rows.len() > 2);
+                    }
+                    let title_h = title.galley.size().y.ceil();
+                    let meta_h = meta.galley.size().y.ceil();
+                    assert!((meta.pos.y - title.pos.y - 6.0 * s - title_h).abs() < 0.01);
+                    let header_h = 70.0_f32.max((title_h + meta_h) / s + 26.0);
+                    let header_bottom = super::super::settings_detail_row(
+                        pane.x_range(), crumb_bottom, header_h, s).bottom();
+                    let expected_top = super::super::settings_detail_row(
+                        pane.x_range(), header_bottom, count_height, s).bottom();
+                    assert!((initial.top() - pane.top() - expected_top).abs() < 0.01);
+                    assert_eq!(body_bottom, initial.bottom());
+
+                    // Match the production Storage details scroll boundary:
+                    // reveal the actual focus geometry, clamp to content, then
+                    // paint at the settled target. Do not crop the focus rectangle.
+                    let extent = body_bottom - pane.top();
+                    let mut scroll = Scroller::default();
+                    scroll.reveal(initial.top() - pane.top(), initial.bottom() - pane.top(),
+                        pane.height(), 16.0 * s);
+                    scroll.clamp(extent, pane.height());
+                    assert_eq!(scroll.target, (extent - pane.height()).max(0.0));
+                    if must_scroll {
+                        assert!(scroll.target > 0.0);
+                    }
+
+                    let ((visible, settled_bottom, _, _), settled) = sample(scroll.target);
+                    assert!(pane.contains_rect(visible), "revealed row at scale {s}, text {pct}, pane {height}: {visible:?}");
+                    assert_eq!(settled_bottom, visible.bottom());
+                    assert!((visible.top() + scroll.target - initial.top()).abs() < 0.01);
+                    assert!((visible.height() - initial.height()).abs() < 0.01);
+                    let (label, paint_clip) = settled.iter().find_map(|entry| match &entry.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == view.games[0].name =>
+                            Some((text, entry.clip_rect)),
+                        _ => None,
+                    }).expect("revealed game label");
+                    assert_eq!(paint_clip, visible);
+                    assert!(!label.galley.elided);
+                    assert!(visible.contains_rect(label.galley.rect.translate(label.pos.to_vec2())));
+                }
             }
-            let title_h = title.galley.size().y.ceil();
-            let meta_h = meta.galley.size().y.ceil();
-            assert!((meta.pos.y - title.pos.y - 6.0 * s - title_h).abs() < 0.01);
-            let header_h = 70.0_f32.max((title_h + meta_h) / s + 26.0);
-            let header_bottom = super::super::settings_detail_row(pane.x_range(), crumb_bottom, header_h, s).bottom();
-            let expected_top = super::super::settings_detail_row(pane.x_range(), header_bottom, count_height, s).bottom();
-            assert!((focused_bounds.top() - expected_top).abs() < 0.01);
-            assert!((body_bottom - focused_bounds.bottom()).abs() < 0.01);
         }
     }
 
