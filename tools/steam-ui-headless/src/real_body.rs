@@ -191,12 +191,13 @@ pub(super) fn paint_main_menu(p: &Painter, screen: Rect, body: Rect, scale: f32,
     let p = p.with_clip_rect(body);
     let exposed = launcher_exposed_backdrop_rect(body, panel.right());
     if exposed.is_positive() {
-        let blur_scale = s * (LAUNCHER_BACKDROP_BLUR_CSS_PX / 6.0);
-        crate::modal_backdrop_paint::paint_launcher_qam_underlay(
+        // Match the production main menu's exposed-only BackgroundGlass
+        // blur, followed below by its one drawer tint (not QAM's dim).
+        crate::modal_backdrop_paint::paint_background_glass_blur(
             &p,
             exposed,
-            exposed.right(),
-            blur_scale,
+            LAUNCHER_BACKDROP_BLUR_CSS_PX,
+            s,
             1.0,
             |m| Some(std::sync::Arc::new(m)),
         );
