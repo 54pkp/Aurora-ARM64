@@ -51,8 +51,15 @@ struct Endpoint {
     direction: Direction,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LinkState {
+    Active,
+    Pending,
+    Failed,
+}
+
 #[derive(Debug)]
-struct GraphLink { from: u64, to: u64, active: bool }
+struct GraphLink { from: u64, to: u64, state: LinkState }
 
 #[derive(Debug)]
 struct GraphStream { node: u64, serial: u64, client: u64, direction: Direction }
@@ -66,6 +73,7 @@ struct Graph {
     clients: Vec<(u64, u64)>,
     streams: Vec<GraphStream>,
     links: Vec<GraphLink>,
+    failed_nodes: Vec<u64>,
 }
 
 fn number(value: &Value) -> Option<u64> {
@@ -109,12 +117,20 @@ impl Graph {
                 Some("PipeWire:Interface:Link") => {
                     let info = &entry["info"];
                     if let (Some(from), Some(to)) = (number(&info["output-node-id"]), number(&info["input-node-id"])) {
-                        graph.links.push(GraphLink { from, to, active: info["state"].as_str() == Some("active") });
+                        let state = match info["state"].as_str() {
+                            Some("active") => LinkState::Active,
+                            Some("error") => LinkState::Failed,
+                            _ => LinkState::Pending,
+                        };
+                        graph.links.push(GraphLink { from, to, state });
                     }
                 }
                 Some("PipeWire:Interface:Node") => {
                     let props = &entry["info"]["props"];
                     let Some(node) = number(&entry["id"]).filter(|id| *id != 0) else { continue; };
+                    if entry["info"]["state"].as_str() == Some("error") {
+                        graph.failed_nodes.push(node);
+                    }
                     let stream_direction = match props["media.class"].as_str() {
                         Some("Stream/Input/Audio") => Some(Direction::Input),
                         Some("Stream/Output/Audio") => Some(Direction::Output),
@@ -197,6 +213,9 @@ impl Graph {
         if found.next().is_some() || self.endpoints.iter().filter(|p| p.serial == endpoint.serial || p.node == endpoint.node).count() != 1 {
             return Err(format!("ambiguous PipeWire {} selection", direction.label()));
         }
+        if self.failed_nodes.contains(&endpoint.node) {
+            return Err(format!("PipeWire {} device node reported an error", direction.label()));
+        }
         Ok(endpoint)
     }
 
@@ -233,7 +252,9 @@ impl Graph {
 
     /// Match the private pw-cat child's server-credentialed stream node and
     /// every link in its audio direction, not a writable pipe or a display ID.
-    /// No link yet is pending; a link to any other endpoint is a hard fault.
+    /// No link or incomplete activation is pending on startup. A graph error
+    /// or a link to any other endpoint is a hard fault even if another link
+    /// still appears active.
     fn stream_linked(&self, chosen: &Endpoint, pid: u32) -> Result<Option<(u64, u64)>, String> {
         let mut streams = self.streams.iter().filter(|stream| {
             stream.direction == chosen.direction
@@ -244,7 +265,11 @@ impl Graph {
         if streams.next().is_some() {
             return Err("ambiguous PipeWire voice stream for the current client".into());
         }
-        let mut active = false;
+        if self.failed_nodes.contains(&stream.node) {
+            return Err(format!("PipeWire {} stream node reported an error", chosen.direction.label()));
+        }
+        let mut has_link = false;
+        let mut all_active = true;
         for link in &self.links {
             let other = match chosen.direction {
                 Direction::Input if link.to == stream.node => link.from,
@@ -252,9 +277,13 @@ impl Graph {
                 _ => continue,
             };
             if other != chosen.node { return Err("PipeWire voice stream connected to a different route".into()); }
-            active |= link.active;
+            if link.state == LinkState::Failed {
+                return Err(format!("PipeWire {} link reported an error", chosen.direction.label()));
+            }
+            has_link = true;
+            all_active &= link.state == LinkState::Active;
         }
-        Ok(active.then_some((stream.node, stream.serial)))
+        Ok((has_link && all_active).then_some((stream.node, stream.serial)))
     }
 
     fn check_input_link(&self, chosen: &Endpoint, route: &DeviceRoute, follows_default: bool, link: ActiveLink) -> Result<(), String> {
@@ -360,21 +389,22 @@ fn client(direction: Direction, serial: u64) -> Command {
     cmd
 }
 
-// One irreversible admission state per pipe, never reused for a replacement.
-// The CAS into WRITING is the linearization point for exactly one Write call;
-// retirement does not wait for that already-admitted call or its pipe buffer.
-const WRITE_OPEN: u8 = 0;
-const WRITE_IN_FLIGHT: u8 = 1;
-const WRITE_RETIRED: u8 = 2;
+// One irreversible state per pipe, never reused for a replacement. A permit
+// covers exactly one playback Write or one capture delivery. Retiring a stream
+// closes new admissions without waiting for already admitted I/O.
+const MEDIA_OPEN: u8 = 0;
+const MEDIA_IN_FLIGHT: u8 = 1;
+const MEDIA_RETIRED: u8 = 2;
+const MEDIA_FAILED: u8 = 3;
 
-struct WriteAdmission<'a>(&'a AtomicU8);
+struct MediaAdmission<'a>(&'a AtomicU8);
 
-impl Drop for WriteAdmission<'_> {
+impl Drop for MediaAdmission<'_> {
     fn drop(&mut self) {
-        // A concurrent retirement wins permanently; a completed call must
-        // never reopen the old pipe or authorize its next short-write suffix.
+        // Neither cancellation nor a fault can be undone by an in-flight
+        // callback or a short write returning to the worker.
         let _ = self.0.compare_exchange(
-            WRITE_IN_FLIGHT, WRITE_OPEN, Ordering::AcqRel, Ordering::Acquire,
+            MEDIA_IN_FLIGHT, MEDIA_OPEN, Ordering::AcqRel, Ordering::Acquire,
         );
     }
 }
@@ -382,7 +412,7 @@ impl Drop for WriteAdmission<'_> {
 #[derive(Default)]
 struct Signal {
     stop: AtomicBool,
-    write_admission: AtomicU8,
+    media_admission: AtomicU8,
     pulse: AtomicU64,
     verified: AtomicBool,
     failure: Mutex<Option<String>>,
@@ -392,40 +422,59 @@ struct Signal {
 impl Signal {
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
-            || self.write_admission.load(Ordering::Acquire) == WRITE_RETIRED
+            || self.media_admission.load(Ordering::Acquire) >= MEDIA_RETIRED
+    }
+
+    fn live(&self) -> bool {
+        self.verified.load(Ordering::Acquire) && !self.stopping()
+    }
+
+    fn seal(&self, terminal: u8) -> bool {
+        if self.media_admission.fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            (state < MEDIA_RETIRED).then_some(terminal)
+        }).is_err() {
+            return false;
+        }
+        self.stop.store(true, Ordering::Release);
+        self.verified.store(false, Ordering::Release);
+        true
     }
 
     fn retire(&self) {
-        // Seal write admission before publishing cancellation, so an encoder
-        // that already pulled samples cannot acquire a fresh Write afterward.
-        // No Engine lock, pipe operation, or wait for I/O occurs here.
-        self.write_admission.swap(WRITE_RETIRED, Ordering::AcqRel);
-        self.stop.store(true, Ordering::Release);
-        self.verified.store(false, Ordering::Release);
+        // An exact-stream retirement never waits for results, a lock or I/O.
+        self.seal(MEDIA_RETIRED);
     }
 
-    fn admit_write(&self) -> Option<WriteAdmission<'_>> {
+    fn admit_media(&self) -> Option<MediaAdmission<'_>> {
         if self.stopping() {
             return None;
         }
-        self.write_admission.compare_exchange(
-            WRITE_OPEN, WRITE_IN_FLIGHT, Ordering::AcqRel, Ordering::Acquire,
-        ).ok().map(|_| WriteAdmission(&self.write_admission))
+        self.media_admission.compare_exchange(
+            MEDIA_OPEN, MEDIA_IN_FLIGHT, Ordering::AcqRel, Ordering::Acquire,
+        ).ok().map(|_| MediaAdmission(&self.media_admission))
+    }
+
+    fn failure(&self) -> Option<String> {
+        self.failure.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn fail(&self, error: String) {
+        // Publish the reason under the same lock the reader uses. A prior
+        // intentional stop must not become a user-facing backend error.
         let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
-        if failure.is_none() {
-            tracing::warn!("voice: {error}");
-            *failure = Some(error);
+        if !self.seal(MEDIA_FAILED) {
+            return;
         }
+        *failure = Some(error.clone());
+        drop(failure);
+        tracing::warn!("voice: {error}");
     }
 }
 
-fn read_frame(reader: &mut impl Read, stop: &AtomicBool, frame: &mut [u8; FRAME_BYTES]) -> io::Result<bool> {
+fn read_frame(reader: &mut impl Read, signal: &Signal, frame: &mut [u8; FRAME_BYTES]) -> io::Result<bool> {
     let mut filled = 0;
     while filled < frame.len() {
-        if stop.load(Ordering::Acquire) {
+        if signal.stopping() {
             return Ok(false);
         }
         match reader.read(&mut frame[filled..]) {
@@ -435,7 +484,7 @@ fn read_frame(reader: &mut impl Read, stop: &AtomicBool, frame: &mut [u8; FRAME_
             Err(e) => return Err(e),
         }
     }
-    Ok(!stop.load(Ordering::Acquire))
+    Ok(!signal.stopping())
 }
 
 fn capture(mut pipe: impl Read, mut on_frame: OnFrame, signal: &Signal) -> io::Result<()> {
@@ -444,15 +493,13 @@ fn capture(mut pipe: impl Read, mut on_frame: OnFrame, signal: &Signal) -> io::R
     loop {
         // A short read may span initial route confirmation. Never splice
         // samples from before the proof into the first admitted frame.
-        let began_verified = signal.verified.load(Ordering::Acquire);
-        if !read_frame(&mut pipe, &signal.stop, &mut bytes)? { break; }
-        if !began_verified || !signal.verified.load(Ordering::Acquire) { continue; }
+        let began_verified = signal.live();
+        if !read_frame(&mut pipe, signal, &mut bytes)? { break; }
+        if !began_verified || !signal.live() { continue; }
         for (sample, pair) in frame.iter_mut().zip(bytes.chunks_exact(2)) {
             *sample = f32::from(i16::from_ne_bytes([pair[0], pair[1]])) / 32768.0;
         }
-        if signal.stopping() {
-            break;
-        }
+        let Some(_admission) = signal.admit_media() else { break; };
         signal.pulse.fetch_add(1, Ordering::Relaxed);
         on_frame(&frame);
     }
@@ -473,7 +520,7 @@ fn write_playback_frame(pipe: &mut impl Write, bytes: &[u8; FRAME_BYTES], signal
     let mut written = 0;
     while written < bytes.len() {
         let result = {
-            let Some(_admission) = signal.admit_write() else { return Ok(false); };
+            let Some(_admission) = signal.admit_media() else { return Ok(false); };
             pipe.write(&bytes[written..])
         };
         if signal.stopping() {
@@ -496,6 +543,7 @@ fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result
     let mut frame = [0.0; FRAME];
     while !signal.stopping() {
         let next = Instant::now() + PERIOD;
+        let began_verified = signal.live();
         // A partial speaker callback produces silence, never old voice samples.
         frame.fill(0.0);
         pull(&mut frame);
@@ -506,7 +554,11 @@ fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result
         if !write_playback_frame(&mut pipe, &bytes, signal)? || signal.stopping() {
             break;
         }
-        signal.pulse.fetch_add(1, Ordering::Relaxed);
+        // The first readiness pulse cannot have begun in the silent,
+        // pre-proof phase (including a frame spanning the graph check).
+        if began_verified && signal.live() {
+            signal.pulse.fetch_add(1, Ordering::Relaxed);
+        }
         // Do not use a pipe's free capacity to drain the mixer ahead of time.
         // Missed ticks are discarded rather than replayed in a burst.
         while !signal.stopping() && Instant::now() < next {
@@ -519,6 +571,32 @@ fn playback(mut pipe: impl Write, mut pull: Pull, signal: &Signal) -> io::Result
 enum Pump {
     Capture(OnFrame),
     Playback(Pull),
+}
+
+fn finish_io(signal: &Signal, direction: Direction, result: io::Result<()>) {
+    // A pipe failure or exit may happen while the supervisor is blocked on a
+    // graph snapshot. Seal here, before waiting for the next snapshot/poll.
+    let label = direction.label();
+    match result {
+        Err(error) => signal.fail(format!("PipeWire {label} stopped: {error}")),
+        Ok(()) if !signal.stopping() => signal.fail(format!("PipeWire {label} I/O stopped")),
+        Ok(()) => {}
+    }
+}
+
+/// Only the first active link admits a new stream. Once admitted, a missing,
+/// partial or replacement link is terminal even if its pipe is still open.
+fn observe_link(
+    direction: Direction,
+    previous: Option<(u64, u64)>,
+    observed: Result<Option<(u64, u64)>, String>,
+) -> Result<Option<(u64, u64)>, String> {
+    match (previous, observed?) {
+        (None, current) => Ok(current),
+        (Some(old), Some(current)) if old == current => Ok(None),
+        (Some(_), Some(_)) => Err(format!("PipeWire {} stream was replaced", direction.label())),
+        (Some(_), None) => Err(format!("PipeWire {} lost its active route", direction.label())),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -536,26 +614,33 @@ struct Running {
     supervisor: Option<JoinHandle<()>>,
 }
 
+impl Running {
+    fn require_live_route(&self, reason: &str) -> Result<DeviceRoute, String> {
+        self.route().ok_or_else(|| self.failure().unwrap_or_else(|| reason.into()))
+    }
+}
+
 impl Stream for Running {
     fn route(&self) -> Option<DeviceRoute> {
-        (self.signal.verified.load(Ordering::Acquire) && !self.signal.stopping()).then(|| self.route.clone())
+        self.signal.live().then(|| self.route.clone())
     }
 
     fn failure(&self) -> Option<String> {
-        self.signal.failure.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.signal.failure()
     }
 
     fn confirm_output_route(&self, cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
         output_cancelled(cancelled)?;
-        let route = self.route().ok_or("PipeWire output stopped before selection could be confirmed")?;
+        let route = self.require_live_route("PipeWire output stopped before selection could be confirmed")?;
         let link = self.link.ok_or("PipeWire output has no confirmed live stream")?;
         // The ready notification proves a previous verified graph and one
         // media frame, not that a candidate is still bound at commit time.
-        snapshot(cancelled)?.check_output_link(&self.chosen, &route, self.follows_default, link)?;
+        let proof = snapshot(cancelled).and_then(|graph| {
+            graph.check_output_link(&self.chosen, &route, self.follows_default, link)
+        });
         output_cancelled(cancelled)?;
-        if self.route().as_ref() != Some(&route) {
-            return Err("PipeWire output stopped during selection".into());
-        }
+        self.require_live_route("PipeWire output stopped during selection")?;
+        proof?;
         Ok(route)
     }
 
@@ -610,7 +695,8 @@ fn supervise(
         let mut child = ChildGuard(client(chosen.direction, chosen.serial).spawn()
             .map_err(|e| format!("cannot start native PipeWire {}: {e}", chosen.direction.label()))?);
         let state = signal.clone();
-        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let wake = thread::current();
+        let direction = chosen.direction;
         let builder = thread::Builder::new().name(format!("voice-pw-{}-io", chosen.direction.label()));
         let io = match pump {
             Pump::Capture(mut callback) => {
@@ -618,10 +704,11 @@ fn supervise(
                 builder.spawn(move || {
                     let gate = state.clone();
                     let guarded: OnFrame = Box::new(move |pcm| {
-                        if gate.verified.load(Ordering::Acquire) && !gate.stopping() { callback(pcm); }
+                        if gate.live() { callback(pcm); }
                     });
                     let result = capture(pipe, guarded, &state);
-                    let _ = done_tx.send(result);
+                    finish_io(&state, direction, result);
+                    wake.unpark();
                 })
             }
             Pump::Playback(mut callback) => {
@@ -629,18 +716,19 @@ fn supervise(
                 builder.spawn(move || {
                     let gate = state.clone();
                     let guarded: Pull = Box::new(move |pcm| {
-                        if gate.verified.load(Ordering::Acquire) && !gate.stopping() { callback(pcm); }
+                        if gate.live() { callback(pcm); }
                         else { pcm.fill(0.0); }
                     });
                     let result = playback(pipe, guarded, &state);
-                    let _ = done_tx.send(result);
+                    finish_io(&state, direction, result);
+                    wake.unpark();
                 })
             }
         }.map_err(|e| e.to_string())?;
         *signal.io_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(io.thread().id());
-        Ok((child, io, done_rx))
+        Ok((child, io))
     })();
-    let (mut child, io, done) = match opened {
+    let (mut child, io) = match opened {
         Ok(opened) => opened,
         Err(error) => {
             let _ = ready.send(Err(error));
@@ -659,11 +747,8 @@ fn supervise(
         if signal.stopping() {
             break None;
         }
-        match done.try_recv() {
-            Ok(Err(e)) => break Some(format!("PipeWire {} stopped: {e}", chosen.direction.label())),
-            Ok(Ok(())) | Err(mpsc::TryRecvError::Disconnected) =>
-                break Some(format!("PipeWire {} I/O stopped", chosen.direction.label())),
-            Err(mpsc::TryRecvError::Empty) => {}
+        if io.is_finished() {
+            break Some(format!("PipeWire {} I/O stopped", chosen.direction.label()));
         }
         match child.0.try_wait() {
             Ok(Some(status)) => break Some(format!("pw-cat {} exited: {status}", chosen.direction.label())),
@@ -680,8 +765,9 @@ fn supervise(
                 graph.check_route(&chosen, &route, follows_default)?;
                 graph.stream_linked(&chosen, pid)
             });
-            match probe {
-                Ok(Some(identity)) if linked_stream.is_none() => {
+            match observe_link(chosen.direction, linked_stream, probe) {
+                Ok(Some(identity)) => {
+                    if signal.stopping() { break None; }
                     if !matches!(child.0.try_wait(), Ok(None)) {
                         break Some("PipeWire client exited before route confirmation".into());
                     }
@@ -690,14 +776,11 @@ fn supervise(
                     last_io = Instant::now();
                     signal.verified.store(true, Ordering::Release);
                 }
-                Ok(Some(identity)) if linked_stream == Some(identity) => {}
-                Ok(Some(_)) => break Some(format!("PipeWire {} stream was replaced", chosen.direction.label())),
-                Ok(None) if linked_stream.is_none() => {}
-                Ok(None) => break Some(format!("PipeWire {} lost its active route", chosen.direction.label())),
+                Ok(None) => {}
                 Err(_) if signal.stopping() => break None,
                 Err(error) => break Some(error),
             }
-            next_probe = Instant::now() + if signal.verified.load(Ordering::Acquire) { PROBE_PERIOD } else { START_PROBE };
+            next_probe = Instant::now() + if signal.live() { PROBE_PERIOD } else { START_PROBE };
         }
         let pulse = signal.pulse.load(Ordering::Relaxed);
         if pulse != last_pulse {
@@ -705,7 +788,7 @@ fn supervise(
             last_io = Instant::now();
             // Require service proof AND a complete post-proof frame. This is
             // not a physical loopback measurement.
-            if signal.verified.load(Ordering::Acquire)
+            if signal.live()
                 && let Some(stream) = linked_stream
                 && let Some(tx) = ready.take()
             {
@@ -717,12 +800,13 @@ fn supervise(
         thread::park_timeout(TICK);
     };
 
-    signal.retire();
     if let Some(error) = fault {
-        signal.fail(error.clone());
-        if let Some(tx) = ready.take() {
-            let _ = tx.send(Err(error));
-        }
+        signal.fail(error);
+    }
+    signal.retire();
+    if let Some(tx) = ready.take() {
+        let error = signal.failure().unwrap_or_else(|| "PipeWire stream opening cancelled".into());
+        let _ = tx.send(Err(error));
     }
     // Fail closed before potentially blocking teardown. Closing the pipe
     // releases I/O even if the service graph stopped making progress.
@@ -766,19 +850,26 @@ fn open(direction: Direction, requested: Option<&str>, expected: Option<&DeviceR
         if remaining.is_zero() {
             return Err(format!("timed out opening PipeWire {}", direction.label()));
         }
-        match ready_rx.recv_timeout(TICK.min(remaining)) {
-            Ok(Ok(link)) if stream.route().is_some() => {
+        let receipt = ready_rx.recv_timeout(TICK.min(remaining));
+        if let Some(cancelled) = cancelled {
+            output_cancelled(cancelled)?;
+        }
+        match receipt {
+            Ok(Ok(link)) => {
+                stream.require_live_route("PipeWire stream lost its route during setup")?;
                 if direction == Direction::Input {
                     // The ready message is asynchronous. Recheck the current
                     // default, server cookie, endpoint, child and stream serial
                     // before publishing this capture to the engine.
-                    snapshot(&signal.stop)?.check_input_link(&stream.chosen, &stream.route, follows_default, link)?;
-                    if stream.route().is_none() { return Err("PipeWire capture stopped during confirmation".into()); }
+                    let proof = snapshot(&signal.stop).and_then(|graph| {
+                        graph.check_input_link(&stream.chosen, &stream.route, follows_default, link)
+                    });
+                    stream.require_live_route("PipeWire capture stopped during confirmation")?;
+                    proof?;
                 }
                 stream.link = Some(link);
                 return Ok(Box::new(stream));
             }
-            Ok(Ok(_)) => return Err(format!("PipeWire {} lost its route during setup", direction.label())),
             Ok(Err(error)) => return Err(error),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) =>
@@ -889,7 +980,7 @@ mod tests {
         graph.endpoints.push(b.clone());
         graph.clients.push((31, 9001));
         graph.streams.push(GraphStream { node: 32, serial: 700, client: 31, direction: Direction::Output });
-        graph.links.push(GraphLink { from: 32, to: a.node, active: true });
+        graph.links.push(GraphLink { from: 32, to: a.node, state: LinkState::Active });
         let link = ActiveLink { pid: 9001, stream: (32, 700) };
         assert!(graph.check_output_link(&a, &a_route, true, link).is_ok());
 
@@ -997,7 +1088,7 @@ mod tests {
         let link = ActiveLink { pid: 9001, stream: (32, 700) };
         graph.clients.push((31, 9001));
         graph.streams.push(GraphStream { node: 32, serial: 700, client: 31, direction: Direction::Input });
-        graph.links.push(GraphLink { from: mic.node, to: 32, active: true });
+        graph.links.push(GraphLink { from: mic.node, to: 32, state: LinkState::Active });
         assert!(graph.check_input_link(&mic, &pin, true, link).is_ok());
         graph.default_input = Some("mic.builtin".into());
         assert!(graph.check_input_link(&mic, &pin, true, link).is_err());
@@ -1017,6 +1108,165 @@ mod tests {
         let chosen = graph.pick(Direction::Output, None).unwrap().clone();
         let route = graph.route(&chosen).unwrap();
         Running { route, chosen, follows_default: true, link: None, signal, supervisor }
+    }
+
+    #[test]
+    fn w37_pipewire_runtime_graph_distinguishes_pending_loss_and_explicit_error() {
+        for direction in [Direction::Input, Direction::Output] {
+            let parsed = Graph::parse(GRAPH).unwrap();
+            let chosen = parsed.pick(direction, None).unwrap().clone();
+            let route = parsed.route(&chosen).unwrap();
+            let (from, to, class) = match direction {
+                Direction::Input => (chosen.node, 32, "Stream/Input/Audio"),
+                Direction::Output => (32, chosen.node, "Stream/Output/Audio"),
+            };
+            let mut entries: Vec<Value> = serde_json::from_slice(GRAPH).unwrap();
+            let stream_index = entries.len() + 1;
+            entries.extend([
+                serde_json::json!({"id":31,"type":"PipeWire:Interface:Client","info":{"props":{"pipewire.sec.pid":9001}}}),
+                serde_json::json!({"id":32,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":class,"client.id":31,"object.serial":700}}}),
+                serde_json::json!({"id":33,"type":"PipeWire:Interface:Link","info":{"output-node-id":from,"input-node-id":to,"state":"active"}}),
+                serde_json::json!({"id":34,"type":"PipeWire:Interface:Link","info":{"output-node-id":from,"input-node-id":to,"state":"paused"}}),
+            ]);
+            let inspect = |entries: &[Value], previous| {
+                let graph = Graph::parse(&serde_json::to_vec(entries).unwrap()).unwrap();
+                let observed = graph.check_route(&chosen, &route, true)
+                    .and_then(|()| graph.stream_linked(&chosen, 9001));
+                observe_link(direction, previous, observed)
+            };
+
+            assert_eq!(inspect(&entries, None).unwrap(), None);
+            entries.last_mut().unwrap()["info"]["state"] = Value::from("active");
+            let linked = inspect(&entries, None).unwrap();
+            assert_eq!(linked, Some((32, 700)));
+            assert_eq!(inspect(&entries, linked).unwrap(), None);
+
+            entries.last_mut().unwrap()["info"]["state"] = Value::from("paused");
+            assert!(inspect(&entries, linked).unwrap_err().contains("lost its active route"));
+            entries.last_mut().unwrap()["info"]["state"] = Value::from("error");
+            assert!(inspect(&entries, linked).unwrap_err().contains("link reported an error"));
+            entries.last_mut().unwrap()["info"]["state"] = Value::from("active");
+            entries[stream_index]["info"]["state"] = Value::from("error");
+            assert!(inspect(&entries, linked).unwrap_err().contains("stream node reported an error"));
+            entries[stream_index]["info"]["state"] = Value::from("running");
+            entries[stream_index]["info"]["props"]["object.serial"] = Value::from(701);
+            assert!(inspect(&entries, linked).unwrap_err().contains("stream was replaced"));
+
+            let device = entries.iter_mut().find(|entry| number(&entry["id"]) == Some(chosen.node)).unwrap();
+            device["info"]["state"] = Value::from("error");
+            assert!(inspect(&entries, linked).unwrap_err().contains("device node reported an error"));
+        }
+    }
+
+    #[test]
+    fn w37_pipewire_capture_fault_drops_partial_pcm_and_old_capture_proof() {
+        struct FaultDuringRead<'a> {
+            signal: &'a Signal,
+            reads: u8,
+        }
+        impl Read for FaultDuringRead<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                match self.reads {
+                    1 => {
+                        out.fill(0x11);
+                        Ok(out.len())
+                    }
+                    2 => {
+                        let half = out.len() / 2;
+                        out[..half].fill(0x55);
+                        Ok(half)
+                    }
+                    3 => {
+                        finish_io(self.signal, Direction::Input, Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+                        out.fill(0x55);
+                        Ok(out.len())
+                    }
+                    _ => panic!("retired capture must not read again"),
+                }
+            }
+        }
+        let graph = Graph::parse(GRAPH).unwrap();
+        let chosen = graph.pick(Direction::Input, None).unwrap().clone();
+        let route = graph.route(&chosen).unwrap();
+        let signal = Arc::new(Signal::default());
+        signal.verified.store(true, Ordering::Release);
+        let old = Running { route: route.clone(), chosen, follows_default: true, link: None, signal: signal.clone(), supervisor: None };
+        assert_eq!(old.route(), Some(route));
+        let frames = Arc::new(AtomicU64::new(0));
+        let seen = frames.clone();
+        capture(FaultDuringRead { signal: &signal, reads: 0 }, Box::new(move |frame| {
+            assert!(frame.iter().all(|s| *s == f32::from(0x1111_i16) / 32768.0));
+            seen.fetch_add(1, Ordering::Relaxed);
+        }), &signal).unwrap();
+        assert_eq!(frames.load(Ordering::Relaxed), 1);
+        assert!(old.failure().unwrap().contains("microphone stopped"));
+        // Model a successful graph probe already in flight when the pipe died.
+        signal.verified.store(true, Ordering::Release);
+        assert!(old.route().is_none());
+        assert!(signal.admit_media().is_none());
+    }
+
+    #[test]
+    fn w37_pipewire_playback_fault_stops_partial_write_and_cancel_stays_silent() {
+        struct BrokenAfterPrefix<'a> {
+            signal: &'a Signal,
+            bytes: usize,
+        }
+        impl Write for BrokenAfterPrefix<'_> {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                assert_eq!(self.bytes, 0);
+                self.bytes = 11;
+                finish_io(self.signal, Direction::Output, Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+                Ok(self.bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> { panic!("do not flush retired playback") }
+        }
+        let signal = Arc::new(Signal::default());
+        signal.verified.store(true, Ordering::Release);
+        let old = synthetic_output(signal.clone(), None);
+        let bytes = [0x33; FRAME_BYTES];
+        let mut sink = BrokenAfterPrefix { signal: &signal, bytes: 0 };
+        assert!(!write_playback_frame(&mut sink, &bytes, &signal).unwrap());
+        assert!(!write_playback_frame(&mut sink, &bytes, &signal).unwrap());
+        assert_eq!(sink.bytes, 11); // already admitted; the old suffix was dropped
+        assert!(old.route().is_none());
+        assert!(old.failure().unwrap().contains("speakers stopped"));
+
+        let replacement = Arc::new(Signal::default());
+        replacement.verified.store(true, Ordering::Release);
+        let new = synthetic_output(replacement.clone(), None);
+        drop(old);
+        assert!(new.route().is_some());
+        let mut next = Vec::new();
+        assert!(write_playback_frame(&mut next, &[0; FRAME_BYTES], &replacement).unwrap());
+        assert_eq!(next.as_slice(), &[0; FRAME_BYTES]);
+        new.retire_output();
+        finish_io(&replacement, Direction::Output, Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        assert!(new.route().is_none());
+        assert_eq!(new.failure(), None);
+    }
+
+    #[test]
+    fn w37_pipewire_readiness_needs_post_proof_playback_frame() {
+        let signal = Arc::new(Signal::default());
+        let state = signal.clone();
+        let mut attempts = 0;
+        let mut sink = Vec::new();
+        playback(&mut sink, Box::new(move |frame| {
+            attempts += 1;
+            match attempts {
+                // The first frame began before the graph proof. A complete
+                // pipe write does not make it part of the readiness receipt.
+                1 => state.verified.store(true, Ordering::Release),
+                2 => frame.fill(0.25),
+                3 => state.retire(),
+                _ => panic!("cancelled playback must not pull again"),
+            }
+        }), &signal).unwrap();
+        assert_eq!(sink.len(), FRAME_BYTES * 2);
+        assert!(sink[..FRAME_BYTES].iter().all(|b| *b == 0));
+        assert_eq!(signal.pulse.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1104,7 +1354,7 @@ mod tests {
             assert!(!write_playback_frame(&mut sink, &bytes, &signal).unwrap());
             assert_eq!(sink.calls, 1);
             assert!(old.route().is_none());
-            assert!(signal.admit_write().is_none());
+            assert!(signal.admit_media().is_none());
         }
     }
 
@@ -1145,7 +1395,7 @@ mod tests {
         // A normal finished frame returns its permit for the next frame.
         assert!(write_playback_frame(&mut sink, &bytes, &signal).unwrap());
         assert_eq!(sink.data.len(), FRAME_BYTES * 2);
-        assert!(signal.admit_write().is_some());
+        assert!(signal.admit_media().is_some());
     }
 
     #[test]
@@ -1162,9 +1412,9 @@ mod tests {
             done.send(state.stopping()).unwrap();
         });
         let old = synthetic_output(old_signal.clone(), Some(supervisor));
-        let admitted_before_retire = old_signal.admit_write().unwrap();
+        let admitted_before_retire = old_signal.admit_media().unwrap();
         old.retire_output();
-        assert!(old_signal.admit_write().is_none());
+        assert!(old_signal.admit_media().is_none());
 
         // Reopening the same selected graph route creates an independent
         // signal. Finishing or dropping the old stream cannot revoke it.
@@ -1177,7 +1427,7 @@ mod tests {
         drop(old); // teardown/reap does not wait for admission release
         assert!(checked.recv_timeout(Duration::from_secs(1)).unwrap());
         drop(admitted_before_retire);
-        assert!(old_signal.admit_write().is_none());
+        assert!(old_signal.admit_media().is_none());
         assert!(write_playback_frame(&mut sink, &bytes, &new_signal).unwrap());
         assert_eq!(sink.len(), FRAME_BYTES * 2);
         assert!(!new_signal.stopping());
@@ -1197,14 +1447,14 @@ mod tests {
             done.send(io_returned && state.stopping()).unwrap();
         });
         let old = synthetic_output(signal.clone(), Some(supervisor));
-        let permit = signal.admit_write().unwrap();
+        let permit = signal.admit_media().unwrap();
         drop(old);
         assert!(signal.stopping());
-        assert!(signal.admit_write().is_none());
+        assert!(signal.admit_media().is_none());
         drop(permit);
         after_drop.send(()).unwrap();
         assert!(checked.recv_timeout(Duration::from_secs(1)).unwrap());
-        assert!(signal.admit_write().is_none());
+        assert!(signal.admit_media().is_none());
     }
 
     #[test]
