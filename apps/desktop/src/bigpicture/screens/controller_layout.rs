@@ -1207,9 +1207,42 @@ fn commit_controller_config_at(path:&Path,expected:&GameControllerConfigStore,ne
     Ok(())
 }
 
+static CONTROLLER_CONFIG_STORE: OnceLock<Mutex<GameControllerConfigStore>> = OnceLock::new();
 fn controller_config_store() -> &'static Mutex<GameControllerConfigStore> {
-    static STORE: OnceLock<Mutex<GameControllerConfigStore>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(load_controller_config_from_path(&controller_config_path())))
+    CONTROLLER_CONFIG_STORE.get_or_init(|| Mutex::new(load_controller_config_from_path(&controller_config_path())))
+}
+
+fn saved_view_config_from(store:&GameControllerConfigStore,app_id:AppId)->Option<super::controller_view::ViewConfig>{
+    use super::controller_view::{ViewConfig,ViewMenu};
+    if app_id==0{return None;}
+    let cfg=store.games.get(&app_id)?;
+    // An action-set-only record's absent virtual menus were not saved data.
+    if cfg.action_set_only{return None;}
+    if [&cfg.radial_menu,&cfg.touch_menu].iter().any(|cfg|
+        !(VirtualMenuConfig::MIN_SLOTS..=VirtualMenuConfig::MAX_SLOTS).contains(&cfg.slots.len())){return None;}
+    let menu=|cfg:&VirtualMenuConfig|ViewMenu{enabled:cfg.enabled,slots:cfg.slots.clone()};
+    Some(ViewConfig{radial_menu:menu(&cfg.radial_menu),touch_menu:menu(&cfg.touch_menu)})
+}
+
+pub(super) fn saved_view_config(app_id:AppId)->Option<super::controller_view::ViewConfig>{
+    if app_id==0{return None;}
+    // Never initialize the mutable store or call directory-creating config_dir
+    // from this read-only worker. A live store is authoritative; a cold read
+    // uses the exact same existing path and strict reader without creation.
+    if let Some(store)=CONTROLLER_CONFIG_STORE.get(){
+        let guard=store.try_lock().ok()?;
+        return saved_view_config_from(&guard,app_id);
+    }
+    let revision=client::preferences_revision();
+    let cold=read_controller_config_strict(&client::store::config_dir_for_read().join(CONTROLLER_CONFIG_FILENAME)).ok()?;
+    let saved=saved_view_config_from(&cold,app_id)?;
+    if revision!=client::preferences_revision(){return None;}
+    if let Some(store)=CONTROLLER_CONFIG_STORE.get(){
+        let guard=store.try_lock().ok()?;
+        let current=saved_view_config_from(&guard,app_id)?;
+        if current!=saved{return None;}
+    }
+    (revision==client::preferences_revision()).then_some(saved)
 }
 
 fn controller_config(app_id: AppId) -> GameControllerConfig {
@@ -2446,6 +2479,10 @@ struct NativeViewCache {
     visit:Visit,choice:BindingChoice,roster:Vec<CalDevice>,endpoint:Option<NativeEndpoint>,stamp:(u64,u64,u64,u64),
     at:std::time::Instant,identity:Option<serde_json::Value>,
 }
+struct GyroEditorPaint {
+    frame:u64,visit:Visit,saved:BindingChoice,endpoint:NativeEndpoint,identity:serde_json::Value,
+    stamp:(u64,u64,u64,u64),expected:GameControllerConfig,
+}
 struct ConfigReview {
     native_scope:Option<serde_json::Value>,
     endpoint:Option<NativeEndpoint>,
@@ -2503,6 +2540,7 @@ fn cal_device_for_endpoint(snap:&client::DetectionSnapshot, endpoint:Option<&Nat
 fn selectable_gyro_endpoints(snap:&client::DetectionSnapshot)->Vec<(NativeEndpoint,String)>{
     let mut out:Vec<_>=snap.controllers.iter().filter_map(|p|{
         let endpoint=client::pads::native_gyro_edit_endpoint(p)?;
+        if selected_gyro_endpoint(snap,Some(&endpoint)).as_ref()!=Some(&endpoint){return None;}
         let slot=p.slot.map(|s|format!(" · {}",s+1)).unwrap_or_default();
         Some((endpoint,format!("{}{}",p.name,slot)))
     }).collect();
@@ -2515,10 +2553,10 @@ fn axis_pad_capable(endpoint:&NativeEndpoint)->bool{
         && client::pads::native_edit_endpoint(pad).as_ref()==Some(endpoint)).count()==1
 }
 fn selected_gyro_endpoint(snap:&client::DetectionSnapshot,selected:Option<&NativeEndpoint>)->Option<NativeEndpoint>{
-    let choices=selectable_gyro_endpoints(snap);
-    if let Some(wanted)=selected{return choices.into_iter().find(|(e,_)|e==wanted).map(|(e,_)|e);}
-    let [(only,_)]=choices.as_slice()else{return None;};
-    (snap.controllers.len()==1).then(||only.clone())
+    match client::pads::gyro_overview(snap,selected){
+        client::pads::GyroOverview::Ready(endpoint)=>Some(endpoint),
+        _=>None,
+    }
 }
 impl ConfigReview {
     fn capture(kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:&BindingChoice,bp:&BigPicture,f:&Frame,endpoint:Option<&NativeEndpoint>)->Option<Self> {
@@ -3111,6 +3149,7 @@ pub(in crate::bigpicture) struct Picker {
     native_view_cache:Option<NativeViewCache>,
     native_endpoint:Option<NativeEndpoint>,
     gyro_view_cache:Option<NativeViewCache>,
+    gyro_editor_paint:Option<GyroEditorPaint>,
     gyro_native_endpoint:Option<NativeEndpoint>,
     config_return:Option<ReviewOrigin>,
     private_set_edit: Option<PrivateSetEdit>,
@@ -3340,19 +3379,34 @@ impl Picker {
         ctx.selected(cfg).and_then(|i|ctx.identity(i)).or_else(||Some(ctx.scope.clone()))
     }
     fn gyro_paint_mode(&mut self,bp:&BigPicture,ui:&Ui,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig)->Option<GyroBehaviorMode>{
+        self.gyro_editor_paint=None;
         if !client::STANDALONE_ARM{return Some(cfg.gyro_behavior);}
+        let stamp=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
+            client::ActionSetSummary::selection_revision(visit.game));
         let endpoint=selected_gyro_endpoint(&client::poll_controllers(),self.gyro_native_endpoint.as_ref())?;
         let display=display_context(bp,ui,f,visit,saved,self.native_endpoint.as_ref());
         let ctx=display.ready()?;
-        let identity=client::pads::scoped_gyro_editor_scope(visit.owner,ctx.actor_login,visit.game,saved,&ctx.digest,&ctx.install.as_ref()?.path,&endpoint);
-        scoped_gyro_saved(cfg,visit.game,identity.as_ref())
+        let identity=client::pads::scoped_gyro_editor_scope(visit.owner,ctx.actor_login,visit.game,saved,&ctx.digest,&ctx.install.as_ref()?.path,&endpoint)?;
+        let mode=scoped_gyro_saved(cfg,visit.game,Some(&identity))?;
+        if stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
+            client::ActionSetSummary::selection_revision(visit.game)){return None;}
+        self.gyro_editor_paint=Some(GyroEditorPaint{frame:ui.ctx().cumulative_frame_nr(),visit,saved:saved.clone(),
+            endpoint,identity,stamp,expected:cfg.clone()});
+        Some(mode)
     }
     fn open_gyro_review(&mut self,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice){
         if !client::STANDALONE_ARM{self.open_config_review(ReviewKind::Gyro,origin,bp,f,scope,saved);return;}
         if self.view!=View::Browse{return;}
+        let Some(painted)=self.gyro_editor_paint.take()else{self.record_controller_save(false);return;};
+        if painted.frame!=ui.ctx().cumulative_frame_nr()||painted.visit!=scope||painted.saved!=*saved
+            ||ui.ctx().current_pass_index()!=0||ui.ctx().will_discard(){self.record_controller_save(false);return;}
         let Some(ticket)=scoped_axis_tuning_read_domain(bp,ui,f,scope.game,self.gyro_native_endpoint.as_ref(),true)else{
             self.record_controller_save(false);return;
         };
+        if ticket.endpoint!=painted.endpoint||ticket.scope!=painted.identity||ticket.stamp!=painted.stamp
+            ||ticket.expected!=painted.expected||ticket.visit!=painted.visit{
+            self.record_controller_save(false);return;
+        }
         let Some(mut review)=ConfigReview::capture(ReviewKind::Gyro,origin,scope,saved,bp,f,Some(&ticket.endpoint))else{
             self.record_controller_save(false);return;
         };
@@ -3660,6 +3714,7 @@ impl Picker {
         }
         self.native_view_cache=None;
         self.gyro_view_cache=None;
+        self.gyro_editor_paint=None;
         if view != View::Calibration { self.calibration_visit = None; }
         if view != View::GyroCalibration {
             self.gyro_calibration = None;
@@ -6682,7 +6737,7 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
     use super::super::steam_ui::controller::ControllerQuickSummary;
     let cfg = controller_config(id).rear_display(id, None);
     let rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&cfg)).to_owned());
-    ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Select controller")}else{cfg.gyro_behavior.label()},
+    ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Input unavailable")}else{cfg.gyro_behavior.label()},gyro_proof:None,
         action_sets: Vec::new(), active_action_set: None, saved_layout: None,
         r5_subcommand: None, r5_sub_proof: None, action_set_reason: Some(t!("Unavailable")),
         axes:client::STANDALONE_ARM.then(||ControllerQuickAxes::blocked(t!("Unavailable"))),
@@ -6693,7 +6748,7 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
 /// truthfully renders Browse Action Sets without fabricated names. The page
 /// owner should call this overload where its authenticated Frame is available.
 pub(super) fn overview_summary_scoped(
-    bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId,
+    bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId, observed:Option<&client::DetectionSnapshot>,
 ) -> super::super::steam_ui::controller::ControllerQuickSummary {
     let mut out = overview_summary(id);
     if let Some(scope) = visit(bp, f, id) {
@@ -6738,20 +6793,69 @@ pub(super) fn overview_summary_scoped(
                 out.action_set_reason = Some(t!("Unavailable"));
             }
             out.saved_layout = saved_layout_readback(bp, ui, f, scope, &ctx);
-            if client::STANDALONE_ARM{
-                let ep=selected_gyro_endpoint(&client::poll_controllers(),bp.settings.layout.gyro_native_endpoint.as_ref());
-                let identity=ep.as_ref().zip(ctx.install.as_ref()).and_then(|(e,install)|
-                    client::pads::scoped_gyro_editor_scope(scope.owner,ctx.actor_login,id,&saved,&ctx.digest,&install.path,e));
-                out.gyro_mode=scoped_gyro_saved(&controller_config(id),id,identity.as_ref())
-                    .map(GyroBehaviorMode::label).unwrap_or_else(|| if ep.is_some() {
-                        t!("Source layout unavailable")
-                    } else {
-                        t!("Select controller")
-                    });
-            }
+            // Gyro readiness is projected once below from the host observer,
+            // never an independent capability guess/paint-time repoll.
         }
     }
+    if client::STANDALONE_ARM {
+        (out.gyro_mode,out.gyro_proof)=gyro_overview_presentation(bp,ui,f,id,observed);
+    }
     out
+}
+
+fn gyro_overview_state_label(status:&client::pads::GyroOverview,empty:bool)->&'static str{
+    use client::pads::GyroOverview as G;
+    match status{
+        G::Missing if empty=>t!("No controllers detected"),
+        G::Missing=>t!("Input unavailable"),
+        G::NoSensor=>t!("No gyro sensor"),
+        G::SensorOnly=>t!("Gyroscope inspection only"),
+        G::SelectDevice=>t!("Select controller"),
+        G::Stale=>t!("Controller selection expired"),
+        G::Ready(_)=>t!("Source layout unavailable"),
+    }
+}
+
+// The state and its qualification are produced together. A Ready endpoint
+// denotes edit authorization only, never live motion/calibration evidence.
+fn gyro_overview_presentation(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
+    observed:Option<&client::DetectionSnapshot>)->(&'static str,Option<Id>){
+    use client::pads::GyroOverview as G;
+    let Some(snapshot)=observed else{return (t!("Input unavailable"),None);};
+    let selected=bp.settings.layout.gyro_native_endpoint.as_ref();
+    let status=client::pads::gyro_overview(snapshot,selected);
+    let label=gyro_overview_state_label(&status,snapshot.controllers.is_empty());
+    let Some(scope)=visit(bp,f,id)else{return (label,None);};
+    if !overview_interactive(bp,ui,f,id)||overview_busy(f,id){return (t!("Read only"),None);}
+    let login=catalog_login(f);
+    let wake=ui.ctx().data(|d|d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
+    let saved=client::app_binding(id);
+    let stamp=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
+        client::ActionSetSummary::selection_revision(id));
+    // Device labels/slots cannot grant authority. They only stabilize the
+    // explicit-selection route against a different detected inventory.
+    let mut roster:Vec<_>=snapshot.controllers.iter().map(|p|
+        (p.id.as_str(),p.backend,p.vendor_id,p.product_id,p.slot,p.has_gyro)).collect();
+    roster.sort_unstable();
+    let (label,identity)=match &status{
+        G::Ready(endpoint)=>{
+            let display=display_context(bp,ui,f,scope,&saved,bp.settings.layout.native_endpoint.as_ref());
+            let Some(ctx)=display.ready()else{return (display.caption(),None);};
+            let Some(install)=ctx.install.as_ref()else{return (label,None);};
+            let Some(identity)=client::pads::scoped_gyro_editor_scope(scope.owner,ctx.actor_login,id,&saved,&ctx.digest,&install.path,endpoint)
+                else{return (label,None);};
+            let Some(mode)=scoped_gyro_saved(&controller_config(id),id,Some(&identity))else{return (label,None);};
+            (mode.label(),serde_json::to_string(&identity).ok())
+        }
+        G::SelectDevice=>(label,Some("explicit-select".to_owned())),
+        _=>return (label,None),
+    };
+    let Some(identity)=identity else{return (label,None);};
+    if stamp!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
+        client::ActionSetSummary::selection_revision(id)) || login!=catalog_login(f)
+        || visit(bp,f,id)!=Some(scope)||client::app_binding(id)!=saved{return (t!("Input unavailable"),None);}
+    (label,Some(Id::unique(("w50-gyro-overview",(scope.owner,scope.game,scope.opened),login,format!("{wake:?}"),stamp,
+        format!("{status:?}"),format!("{selected:?}"),roster,identity,label))))
 }
 
 /// The selection preference / inspected view / runtime publication can all
@@ -7067,13 +7171,24 @@ pub(super) fn overview_control(
         return;
     }
     if matches!(action, Action::OpenPaddle(..)) && !controller_config(id).extended_buttons_enabled { return; }
-    if client::STANDALONE_ARM && matches!(action,Action::OpenOverviewGyro){
-        open_from_overview(bp,ui,f,id,controller::overview_gyro_id(id),Some(ControllerBindingSection::Gyro),false);
+    if let Action::OpenOverviewGyro(proof)=action && client::STANDALONE_ARM {
+        let opener=controller::overview_gyro_id(id);
+        let Some((choice,Place::Page))=bp.focus.focused()else{return;};
+        if bp.focus.current!=Some(opener)||!f.view.contains_rect(choice)
+            ||!controller::take_overview_gyro_witness(ui,id,choice,proof){return;}
+        // Commit/open independently revalidates the exact live endpoint,
+        // generation, account, visit, saved binding and explicit-selection
+        // route the renderer qualified. Contention or change is not success.
+        let fresh=client::poll_controllers();
+        if gyro_overview_presentation(bp,ui,f,id,Some(&fresh)).1!=Some(proof){
+            f.actions.push(extensions::Action::Toast(t!("Input unavailable").into()));return;
+        }
+        open_from_overview(bp,ui,f,id,opener,Some(ControllerBindingSection::Gyro),false);
         return;
     }
     let (view, opener, r5, rear_anchor) = match action {
         Action::OpenOverviewHelp => (View::OverviewHelp, controller::overview_help_id(id), false, None),
-        Action::OpenOverviewGyro => (View::OverviewGyro, controller::overview_gyro_id(id), false, None),
+        Action::OpenOverviewGyro(_) => (View::OverviewGyro, controller::overview_gyro_id(id), false, None),
         Action::OpenPaddle(slot, source) => {
             use controller::PaddleSource;
             let Some(opener) = source.opener(id, slot) else { return; };
@@ -7088,7 +7203,7 @@ pub(super) fn overview_control(
                 bp.settings.layout.native_endpoint.as_ref()) else { return; };
             let devices = editor.devices.iter().map(|(d,_,_)| d.clone()).collect();
             if matches!(source, PaddleSource::Subcommand | PaddleSource::Commands)
-                && overview_summary_scoped(bp,ui,f,id).r5_sub_proof.is_none() { return; }
+                && overview_summary_scoped(bp,ui,f,id,None).r5_sub_proof.is_none() { return; }
             let view = View::R5(overview_root_for(source));
             (view, opener, true, Some(RearOverviewAnchor { editor, visit: scope, wake, devices, slot, source }))
         },
@@ -9064,21 +9179,23 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         ui.ctx().request_repaint();
                     }
 
-                    let gyro_hit = layout_action_row(
-                        bp,
-                        ui,
-                        f,
-                        stage2_key("gyro-behavior"),
-                        rect(y),
-                        icons::SLIDERS,
-                        t!("Gyro behavior"),
-                        picker.gyro_paint_mode(bp,ui,f,scope,&saved,&cfg).map(GyroBehaviorMode::label).unwrap_or(t!("Unavailable")),
-                    );
-                    y += step;
-                    if ready && gyro_hit.activated {
-                        picker.open_gyro_review(ReviewOrigin::Stage("gyro-behavior"),bp,ui,f,scope,&saved);
-                        ui.ctx().request_repaint();
+                    let gyro_mode=picker.gyro_paint_mode(bp,ui,f,scope,&saved,&cfg);
+                    if let Some(mode)=gyro_mode{
+                        let gyro_hit=layout_action_row(bp,ui,f,stage2_key("gyro-behavior"),rect(y),
+                            icons::SLIDERS,t!("Gyro behavior"),mode.label());
+                        if ready && gyro_hit.activated {
+                            picker.open_gyro_review(ReviewOrigin::Stage("gyro-behavior"),bp,ui,f,scope,&saved);
+                            ui.ctx().request_repaint();
+                        }
+                    }else{
+                        let r=rect(y);
+                        let p=ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+                        paint::line(&p,r.left_center(),egui::Align2::LEFT_CENTER,t!("Gyro behavior"),w::font(16.0*f.s),
+                            f.t.text_dim,r.width()*0.5);
+                        paint::line(&p,r.right_center(),egui::Align2::RIGHT_CENTER,t!("Unavailable"),w::font(16.0*f.s),
+                            f.t.text_dim,r.width()*0.5);
                     }
+                    y += step;
 
                     let deadzone_val = format!("{}%", cfg.stick_deadzone_pct);
                     let deadzone_hit = layout_action_row(
@@ -11897,6 +12014,39 @@ mod w25_native_card_tests {
         }),..Default::default()};
         assert!(picker.back());
         assert_eq!(picker.config_return.unwrap().id(visit,10),origin.id(visit,10));
+    }
+
+    #[test]
+    fn w50_gyro_overview_statuses_and_saved_view_config_are_not_guessed(){
+        use client::pads::GyroOverview as G;
+        assert_eq!(gyro_overview_state_label(&G::Missing,true),t!("No controllers detected"));
+        assert_eq!(gyro_overview_state_label(&G::Missing,false),t!("Input unavailable"));
+        assert_eq!(gyro_overview_state_label(&G::NoSensor,false),t!("No gyro sensor"));
+        assert_eq!(gyro_overview_state_label(&G::SensorOnly,false),t!("Gyroscope inspection only"));
+        assert_eq!(gyro_overview_state_label(&G::SelectDevice,false),t!("Select controller"));
+        assert_eq!(gyro_overview_state_label(&G::Stale,false),t!("Controller selection expired"));
+        // Native provider owns Ready endpoint construction, duplicate/source
+        // and hotplug fixtures; renderer accepts only its scoped proof.
+        let mut store=GameControllerConfigStore::default();
+        assert!(saved_view_config_from(&store,0).is_none());
+        assert!(saved_view_config_from(&store,42).is_none());
+        let mut cfg=GameControllerConfig::default();
+        cfg.radial_menu.enabled=true;
+        cfg.radial_menu.slots=vec!["A".into(),"B".into(),"X".into(),"Y".into()];
+        cfg.touch_menu.enabled=false;
+        cfg.touch_menu.slots=vec!["Y".into(),"X".into(),"B".into(),"A".into()];
+        store.games.insert(42,cfg.clone());
+        let observed=saved_view_config_from(&store,42).unwrap();
+        assert_eq!(observed.radial_menu.enabled,cfg.radial_menu.enabled);
+        assert_eq!(observed.radial_menu.slots,cfg.radial_menu.slots);
+        assert_eq!(observed.touch_menu.enabled,cfg.touch_menu.enabled);
+        assert_eq!(observed.touch_menu.slots,cfg.touch_menu.slots);
+        assert!(saved_view_config_from(&store,43).is_none());
+        assert_eq!(store.games.get(&42),Some(&cfg));
+        cfg.action_set_only=true;store.games.insert(42,cfg.clone());
+        assert!(saved_view_config_from(&store,42).is_none());
+        cfg.action_set_only=false;cfg.radial_menu.slots.clear();store.games.insert(42,cfg);
+        assert!(saved_view_config_from(&store,42).is_none());
     }
 
     #[test]
