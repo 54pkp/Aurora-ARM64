@@ -9352,7 +9352,9 @@ fn qam_recording_info(control: &super::RecordingControlSnapshot, current: bool) 
     // Preserve the actual scoped job result before considering generic recorder
     // state. A verified receipt, not elapsed capture time, supplies saved length.
     let recent = match control.recent {
-        Some(RecentRecordingState::Saved { duration_ms: 0 }) => Some(RecentRecordingState::Failed),
+        Some(RecentRecordingState::Saved { duration_ms: 0 }) => Some(RecentRecordingState::Failed {
+            reason: crate::app::client_lifecycle::RecordingSaveFailure::PublicationUnconfirmed,
+        }),
         Some(state) => Some(state),
         None if matches!(&control.state, Some(RecordingState::Saving)) => Some(RecentRecordingState::Saving),
         None => None,
@@ -9371,7 +9373,7 @@ fn draw_qam_recording_receipt(rows: &mut DrawerRows<'_>, info: QamRecordingInfo)
             let seconds = format!("{:.1}", duration_ms as f64 / 1000.0);
             rows.note(&t!("Clip saved locally ({seconds}s)", seconds = seconds));
         }
-        Some(RecentRecordingState::Failed) => rows.note(t!("Unable to save clip")),
+        Some(RecentRecordingState::Failed { reason }) => rows.note(reason.message()),
         None => {}
     }
 }
@@ -9784,8 +9786,10 @@ fn w31_qam_replay_receipts_are_current_and_help_never_claims_savable_seconds() {
     lifecycle.bind_session(Some(18),13,Some((18,42,7)));
     assert!(lifecycle.recent_state(Some((18,42,7))).is_none());
 
-    control.recent = Some(RecentRecordingState::Failed);
-    assert_eq!(qam_recording_info(&control,true).recent,Some(RecentRecordingState::Failed));
+    let failed = RecentRecordingState::Failed { reason: crate::app::client_lifecycle::RecordingSaveFailure::Writeback };
+    control.recent = Some(failed);
+    assert_eq!(qam_recording_info(&control,true).recent,Some(failed));
+    assert_eq!(qam_recording_info(&control,false).recent,None);
     control.mode = RecordingMode::Manual;
     control.manual_ticket = Some(44);
     assert!(!qam_recording_info(&control,true).replay_help, "original manual ticket remains distinct");

@@ -451,6 +451,7 @@ use std::{
 pub(crate) type RecordingIdentity = (u64, u32, u64);
 const REVIEW_WINDOW: Duration = Duration::from_secs(30);
 const RETURN_WINDOW: Duration = Duration::from_secs(20);
+const RECENT_FEEDBACK_WINDOW: Duration = Duration::from_secs(30);
 // Under normal operation the engine holds only a handful of concurrent jobs.
 // Allow bounded out-of-order delivery; do not replay arbitrarily old IDs.
 const RECEIPT_WINDOW: u64 = 512;
@@ -504,11 +505,64 @@ impl TerminalCursor {
     }
 }
 
+/// Finite user-facing categories from known recording worker receipts.
+/// The original failure/recovery metadata never enters the UI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecordingSaveFailure {
+    StorageLimit,
+    Writeback,
+    Authorization,
+    UnverifiedOutput,
+    PublicationUnconfirmed,
+    EncoderUnavailable,
+    Export,
+    Unknown,
+}
+
+impl RecordingSaveFailure {
+    pub(crate) fn from_receipt_error(error: &str) -> Self {
+        match error {
+            "Recording storage limit reached" | "No recording within the current quota" => Self::StorageLimit,
+            "Replay writeback failed" | "Recording quota unavailable"
+            | "Recording publication budget unavailable" | "Cannot create a private export directory"
+            | "Failed to prepare replay" | "Could not publish clip without overwriting media" => Self::Writeback,
+            "Recording publication authorization revoked" | "Recording scope changed or expired"
+            | "Manual recording authorization expired" => Self::Authorization,
+            "Replay output could not be decoded" | "Replay mux duration differs from requested captured interval"
+            | "Replay video does not cover the requested captured interval" | "Replay audio did not survive export"
+            | "Replay staging file changed during verification" | "Replay audio layout could not be verified"
+            | "Replay changed audio layout" | "Replay segment duration unavailable"
+            | "Replay segment duration disagrees with encoder close receipt" | "Replay video start or AAC preroll unavailable"
+            | "Replay closed fragment changed" | "Recording produced no video data" => Self::UnverifiedOutput,
+            "Recording asset index could not be committed; decoded file retained"
+            | "Recording publication authorization or staged file changed" => Self::PublicationUnconfirmed,
+            "No independent software encoder for replay" | "Recording encoder unavailable on this device" => Self::EncoderUnavailable,
+            "Failed to export actual replay interval" | "Recording encoder could not finalize the stream"
+            | "Failed to spawn recording save worker" => Self::Export,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        use i18n::t;
+        match self {
+            Self::StorageLimit => t!("Recording storage limit reached; review saved recordings in Media."),
+            Self::Writeback => t!("Recording writeback failed"),
+            Self::Authorization => t!("Recording authorization cancelled or expired"),
+            Self::UnverifiedOutput => t!("Recorded clip could not be verified"),
+            Self::PublicationUnconfirmed => t!("Clip save not confirmed"),
+            Self::EncoderUnavailable => t!("Recording encoder unavailable"),
+            Self::Export => t!("Recording export failed"),
+            Self::Unknown => t!("Unable to save clip"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecentRecordingState {
     Saving,
     Saved { duration_ms: u64 },
-    Failed,
+    Failed { reason: RecordingSaveFailure },
 }
 
 struct SealedTail {
@@ -528,7 +582,10 @@ pub(crate) struct RecordingUiLifecycle {
     review: Option<RecordingReview>,
     sealed: Option<SealedTail>,
     pending_recent: Option<(RecordingScope, u64)>,
-    last_recent: Option<(RecordingScope, RecentRecordingState)>,
+    // Keep the real busy fence until its terminal receipt, even if the
+    // presentation scope is retired. A new output must not inherit it.
+    pending_visible: bool,
+    last_recent: Option<(RecordingScope, RecentRecordingState, Instant)>,
     terminal: TerminalCursor,
     published: VecDeque<(u32, u64)>,
     publish_revision: u64,
@@ -583,6 +640,12 @@ impl RecordingUiLifecycle {
 
     pub(crate) fn observe(&mut self, scope: &RecordingScope) {
         if Some(identity(scope)) == self.launch {
+            if self.target.as_ref() != Some(scope) {
+                self.last_recent = None;
+                if self.pending_recent.as_ref().is_some_and(|(admitted, _)| admitted != scope) {
+                    self.pending_visible = false;
+                }
+            }
             self.target = Some(scope.clone());
         }
     }
@@ -659,9 +722,15 @@ impl RecordingUiLifecycle {
         self.cancel();
         self.target = None;
         self.sealed = None;
+        self.pending_visible = false;
+        self.last_recent = None;
     }
 
     pub(crate) fn expire(&mut self, now: Instant, mode: RecordingMode) -> bool {
+        if self.last_recent.as_ref().is_some_and(|(_, _, at)|
+            now.checked_duration_since(*at).is_some_and(|age| age >= RECENT_FEEDBACK_WINDOW)) {
+            self.last_recent = None;
+        }
         if self.sealed.as_ref().is_some_and(|tail| tail.expires <= now) {
             self.sealed = None;
         }
@@ -747,28 +816,48 @@ impl RecordingUiLifecycle {
             tail.spent = true;
         }
         self.last_recent = None;
+        self.pending_visible = self.target.as_ref() == Some(&scope) && Some(identity(&scope)) == self.launch;
         self.pending_recent = Some((scope, job_id));
     }
 
-    pub(crate) fn record_recent_result(&mut self, scope: &RecordingScope, job_id: u64, duration_ms: Option<u64>) {
+    /// Only the exact admitted current job may publish a UI terminal notice.
+    /// Clear the genuine worker busy fence even if its presentation retired.
+    pub(crate) fn record_recent_terminal(&mut self, scope: &RecordingScope, job_id: u64,
+        result: Result<u64, RecordingSaveFailure>, now: Instant) -> bool {
         if !self.pending_recent.as_ref().is_some_and(|(expected, id)| expected == scope && *id == job_id) {
-            return;
+            return false;
         }
         self.pending_recent = None;
-        let state = match duration_ms {
-            Some(duration_ms) => RecentRecordingState::Saved { duration_ms },
-            None => RecentRecordingState::Failed,
+        let visible = std::mem::take(&mut self.pending_visible)
+            && self.target.as_ref() == Some(scope) && Some(identity(scope)) == self.launch;
+        if !visible { return false; }
+        let state = match result {
+            Ok(duration_ms) if duration_ms != 0 => RecentRecordingState::Saved { duration_ms },
+            Ok(_) => RecentRecordingState::Failed { reason: RecordingSaveFailure::PublicationUnconfirmed },
+            Err(reason) => RecentRecordingState::Failed { reason },
         };
-        self.last_recent = Some((scope.clone(), state));
+        self.last_recent = Some((scope.clone(), state, now));
+        true
     }
 
-    pub(crate) fn recent_state(&self, launch: Option<RecordingIdentity>) -> Option<RecentRecordingState> {
-        if self.recent_busy(launch) {
+    #[cfg(test)]
+    pub(crate) fn record_recent_result(&mut self, scope: &RecordingScope, job_id: u64, duration_ms: Option<u64>) {
+        self.record_recent_terminal(scope, job_id, duration_ms.ok_or(RecordingSaveFailure::Unknown), Instant::now());
+    }
+
+    pub(crate) fn recent_state_at(&self, launch: Option<RecordingIdentity>, now: Instant) -> Option<RecentRecordingState> {
+        if self.pending_visible && self.pending_recent.as_ref().is_some_and(|(scope, _)|
+            Some(identity(scope)) == launch && self.target.as_ref() == Some(scope)) {
             return Some(RecentRecordingState::Saving);
         }
         self.last_recent.as_ref()
-            .filter(|(scope, _)| Some(identity(scope)) == launch && self.target.as_ref() == Some(scope))
-            .map(|(_, state)| *state)
+            .filter(|(scope, _, at)| Some(identity(scope)) == launch && self.target.as_ref() == Some(scope)
+                && now.checked_duration_since(*at).is_some_and(|age| age < RECENT_FEEDBACK_WINDOW))
+            .map(|(_, state, _)| *state)
+    }
+
+    pub(crate) fn recent_state(&self, launch: Option<RecordingIdentity>) -> Option<RecentRecordingState> {
+        self.recent_state_at(launch, Instant::now())
     }
 
     pub(crate) fn clear_seal(&mut self) {
@@ -879,6 +968,49 @@ mod tests {
     }
 
     #[test]
+    fn w42_recording_failure_is_scoped_expiring_and_retry_requires_a_new_admission() {
+        use RecordingSaveFailure as Failure;
+        let now = Instant::now();
+        let a = scope(1, 2, "output-a");
+        let b = scope(1, 2, "output-b");
+        let launch = Some(identity(&a));
+        let mut ui = RecordingUiLifecycle::default();
+        ui.bind_session(Some(1), 7, launch);
+        ui.observe(&a);
+        ui.record_recent_admission(a.clone(), 42, false);
+        assert!(!ui.record_recent_terminal(&b, 42, Err(Failure::Writeback), now));
+        assert!(!ui.record_recent_terminal(&a, 41, Err(Failure::Writeback), now));
+        assert_eq!(ui.recent_state_at(launch, now), Some(RecentRecordingState::Saving));
+        assert!(ui.record_recent_terminal(&a, 42, Err(Failure::Writeback), now));
+        assert_eq!(ui.recent_state_at(launch, now), Some(RecentRecordingState::Failed { reason: Failure::Writeback }));
+        assert!(!ui.record_recent_terminal(&a, 42, Ok(30_000), now));
+        assert_eq!(ui.recent_state_at(launch, now + RECENT_FEEDBACK_WINDOW), None);
+        ui.record_recent_admission(a.clone(), 43, false);
+        assert_eq!(ui.recent_state_at(launch, now), Some(RecentRecordingState::Saving));
+        ui.observe(&b);
+        assert!(ui.recent_busy(launch)); // keep the actual busy fence; no invented retry
+        assert_eq!(ui.recent_state_at(launch, now), None);
+        ui.observe(&a);
+        assert!(!ui.record_recent_terminal(&a, 43, Err(Failure::Authorization), now));
+        assert_eq!(ui.recent_state_at(launch, now), None);
+        ui.record_recent_admission(a.clone(), 44, false);
+        ui.revoke();
+        ui.observe(&a);
+        assert!(!ui.record_recent_terminal(&a, 44, Ok(12_789), now));
+        assert_eq!(ui.recent_state_at(launch, now), None);
+        ui.record_recent_admission(a.clone(), 45, false);
+        assert!(ui.record_recent_terminal(&a, 45, Err(Failure::UnverifiedOutput), now));
+        assert_eq!(ui.recent_state_at(launch, now), Some(RecentRecordingState::Failed { reason: Failure::UnverifiedOutput }));
+        ui.record_recent_admission(a.clone(), 46, false);
+        assert!(ui.record_recent_terminal(&a, 46, Ok(12_789), now));
+        assert_eq!(ui.recent_state_at(launch, now), Some(RecentRecordingState::Saved { duration_ms: 12_789 }));
+        ui.bind_session(Some(1), 8, launch);
+        ui.observe(&a);
+        assert!(!ui.record_recent_terminal(&a, 46, Err(Failure::Authorization), now));
+        assert_eq!(ui.recent_state_at(launch, now), None);
+    }
+
+    #[test]
     fn w12_recording_review_does_not_open_or_cross_scope() {
         let mut ui = RecordingUiLifecycle::default();
         let now = Instant::now();
@@ -940,13 +1072,13 @@ mod tests {
 }
 }
 
-pub(crate) use recording_ui::{RecentRecordingState, RecordingIdentity, RecordingSurface, RecordingUiLifecycle, identity};
+pub(crate) use recording_ui::{RecentRecordingState, RecordingSaveFailure, RecordingIdentity, RecordingSurface, RecordingUiLifecycle, identity};
 
 #[cfg(test)]
 #[test]
 fn w15_recording_recent_state_is_exported_with_scoped_receipts() {
     // Use the same crate-visible contract as menu/QAM, not the child module.
-    use crate::app::client_lifecycle::{RecentRecordingState, RecordingUiLifecycle, identity};
+    use crate::app::client_lifecycle::{RecentRecordingState, RecordingSaveFailure, RecordingUiLifecycle, identity};
     use crate::bigpicture::system::recording::RecordingScope;
 
     let scope = RecordingScope { account: 1, app_id: 77, session: 2, output: "fixture".into() };
@@ -962,7 +1094,7 @@ fn w15_recording_recent_state_is_exported_with_scoped_receipts() {
     ui.record_recent_result(&scope, 41, Some(30000));
     assert_eq!(ui.recent_state(launch), Some(RecentRecordingState::Saving));
     ui.record_recent_result(&scope, 42, None);
-    assert_eq!(ui.recent_state(launch), Some(RecentRecordingState::Failed));
+    assert_eq!(ui.recent_state(launch), Some(RecentRecordingState::Failed { reason: RecordingSaveFailure::Unknown }));
     ui.record_recent_admission(scope.clone(), 43, false);
     ui.record_recent_result(&scope, 43, Some(1234));
     assert_eq!(ui.recent_state(launch), Some(RecentRecordingState::Saved { duration_ms: 1234 }));
