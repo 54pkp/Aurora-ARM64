@@ -486,6 +486,7 @@ impl ChoiceWatch {
     pub(crate) fn admitted_for(&self,scope:client::LaunchScope,report:&CloudReport)->bool{
         self.admitted&&self.ticket.origin()==Some(scope)&&self.ticket.matches_review_report(report)
     }
+    pub(crate) fn bypass_mode(&self)->bool{self.bypass}
     pub(crate) fn bypass_admitted(&self)->bool{self.bypass&&self.admitted}
     pub(crate) fn terminal(&self)->bool{self.finished()||self.failed()}
     pub(crate) fn observe(&mut self, state: &client::State) {
@@ -493,7 +494,10 @@ impl ChoiceWatch {
         if let Some((ticket, status)) = state.cloud_choice_receipts.get(&self.ticket.request_id()) {
             if ticket != &self.ticket || self.status.as_ref() == Some(status) { return; }
             use client::CloudChoiceStatus::*;
-            if matches!(status,Accepted{scope} if *scope!=self.ticket.origin()){return;}
+            // A normal held choice begins a new Cloud turn; a bypass retains
+            // the original turn and manual sync has no launch origin. The
+            // actor/State receipt binds that exact turn to this exact ticket.
+            if matches!(status,Accepted{scope} if !state.cloud_choice_accepted(&self.ticket,*scope,self.bypass)){return;}
             if self.irrevocable&&matches!(status,Accepted{..}|CancelRejected(_)|Cancelled){return;}
             if matches!(status,Accepted{..}|Irrevocable|Completed{..}|Cancelled){self.admitted=true;}
             if matches!(status, Irrevocable) { self.irrevocable = true; }
@@ -1929,6 +1933,18 @@ pub(crate) fn show(
             }
             ui.ctx().request_repaint();
             return;
+        }
+        // Both actual continuation actions must honor the latest same-turn
+        // family negative receipt; keep the review and Cancel available.
+        if matches!(action, ConflictAction::KeepLocalUpload | ConflictAction::UseCloudWithBackup | ConflictAction::PlayWithoutSyncing) {
+            let block=bp.cloud_conflict.session.as_ref().and_then(|session|
+                crate::builtin::library::family_cloud_resume_block(&f.app.state,session.origin));
+            if let Some(block)=block {
+                f.app.toast(f.now,block.notice(),"");
+                if let Some(session)=bp.cloud_conflict.session.as_mut(){session.reset_controls(frame);}
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         let cue = if action == ConflictAction::Cancel {
             Cue::Back
@@ -3577,6 +3593,36 @@ mod tests {
         state.cloud_choice_receipts.insert(reopened.request_id(), (reopened, S::Completed { continued_launch: false }));
         watch.observe(&state);
         assert!(watch.finished());
+    }
+
+    #[test]
+    fn w33_held_watch_accepts_only_exact_bound_new_cloud_turn_and_keeps_cancel() {
+        use client::{CloudChoiceStatus as S, CloudChoiceTicket, LaunchScope, LaunchPhase, LaunchOutcome as O};
+        let report=sample_report(true);
+        let origin=LaunchScope{owner:7,login_epoch:9,app_id:440,turn:11,phase:LaunchPhase::Cloud};
+        let next=LaunchScope{turn:17,..origin};
+        let ticket=CloudChoiceTicket::prepare(7,9,Some(origin),&report).unwrap();
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.launch_epoch = 9;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.apply(&client::Event::LaunchScoped{scope:origin,outcome:O::Begun});
+        state.apply(&client::Event::LaunchScoped{scope:origin,outcome:O::HeldCloudReview});
+        let mut watch=ChoiceWatch::new(ticket.clone());
+        state.apply(&client::Event::CloudChoiceReceipt{ticket:ticket.clone(),status:S::Accepted{scope:Some(next)}});
+        watch.observe(&state);
+        assert!(!watch.admitted() && watch.can_cancel());
+        state.apply(&client::Event::LaunchScoped{scope:next,outcome:O::Begun});
+        watch.observe(&state);
+        assert!(watch.admitted() && watch.can_cancel() && !watch.finished());
+        assert!(watch.admitted_for(origin,&report));
+        let unrelated=LaunchScope{turn:21,..origin};
+        state.apply(&client::Event::LaunchScoped{scope:unrelated,outcome:O::Begun});
+        let mut late=ChoiceWatch::new(ticket);
+        late.observe(&state);
+        assert!(!late.admitted() && late.can_cancel());
     }
 
     #[test]

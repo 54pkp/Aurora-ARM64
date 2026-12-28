@@ -434,6 +434,38 @@ struct BackendCaps {
 }
 
 impl BackendCaps {
+    fn game_capture_readiness(
+        &self,
+        unavailable: fn(&Self) -> &'static str,
+    ) -> Result<(), &'static str> {
+        match self.recorder.as_ref() {
+            #[cfg(any(target_os = "linux", test))]
+            Some(RecorderBackend::NativeGameCaptureFfmpeg { .. }) => Ok(()),
+            Some(_) => Err("Approved game recording backend is unavailable"),
+            None => Err(unavailable(self)),
+        }
+    }
+
+    /// Passive UI translates these same keys after releasing the manager.
+    fn unavailable_reason_key(&self) -> &'static str {
+        match self.unavailable_reason {
+            BackendUnavailableReason::Generic => "Recording backend unavailable on this device",
+            #[cfg(any(target_os = "linux", test))]
+            BackendUnavailableReason::GameCaptureOnly => "Recording requires the approved Sway game stream",
+            BackendUnavailableReason::ProbeUnavailable(reason) => reason,
+            #[cfg(any(target_os = "linux", test))]
+            BackendUnavailableReason::PortalSelectionRequired => "A portal-selected screen is required",
+            #[cfg(any(target_os = "linux", test))]
+            BackendUnavailableReason::MissingPipeWirePlugin => {
+                "Recording unavailable: GStreamer pipewiresrc plugin not installed"
+            }
+            #[cfg(any(target_os = "linux", test))]
+            BackendUnavailableReason::UnsupportedCompositor => {
+                "Recording unavailable: compositor lacks Wayland screencopy & pipewiresrc"
+            }
+        }
+    }
+
     fn unavailable_reason_text(&self) -> &'static str {
         match self.unavailable_reason {
             BackendUnavailableReason::Generic => unavailable_reason(),
@@ -1230,7 +1262,10 @@ impl RingCapture {
         for mut child in children.drain(..){ok=child.finish() && ok;}
         ok
     }
-    fn capture_readback(&self) -> Option<(RecordingReadbackPhase, u64)> {
+    fn capture_readback(
+        &self,
+        exited_reason: fn() -> &'static str,
+    ) -> Option<(RecordingReadbackPhase, u64)> {
         let mut children = self.children.try_lock().ok()?;
         let state = self.ledger.state.try_lock().ok()?;
         let result = if let Some(reason) = state.error {
@@ -1238,7 +1273,7 @@ impl RingCapture {
         } else if self.stop_flag.load(Ordering::Acquire) || state.source_stopped {
             (RecordingReadbackPhase::Stopping, 0)
         } else if state.ended || children.is_empty() || !children.iter_mut().all(Capture::running) {
-            (RecordingReadbackPhase::Failed { reason: capture_exited_reason() }, 0)
+            (RecordingReadbackPhase::Failed { reason: exited_reason() }, 0)
         } else if state.last_frame.is_none() || !children.iter().all(Capture::ready) {
             (RecordingReadbackPhase::Starting, 0)
         } else if state.last_frame.is_none_or(|at| at.elapsed().as_millis() > u128::from(MAX_CAPTURE_GAP_MS)) {
@@ -1341,9 +1376,18 @@ pub(crate) fn cached_clip_export_supported() -> bool {
     })
 }
 
+/// Project fresh metadata while holding only a try-lock; the caller selects
+/// what to copy, so passive readiness need not clone encoder/tool paths.
+fn project_fresh_backend_cache<T>(
+    cell: &Mutex<ProbeCell>,
+    project: impl FnOnce(&Result<BackendDiscovery, &'static str>) -> T,
+) -> Option<T> {
+    let guard = cell.try_lock().ok()?;
+    guard.fresh(Instant::now()).map(project)
+}
+
 fn cached_backend_discovery() -> Option<Result<BackendDiscovery, &'static str>> {
-    let guard = BACKEND_PROBE.get()?.try_lock().ok()?;
-    guard.fresh(Instant::now()).cloned()
+    project_fresh_backend_cache(BACKEND_PROBE.get()?.as_ref(), Clone::clone)
 }
 
 fn checked_backend_discovery() -> Result<BackendDiscovery, &'static str> {
@@ -2565,7 +2609,14 @@ impl RecordingManager {
         recordings_dir: PathBuf,
         backend_override: BackendCaps,
     ) -> Self {
-        let config = load_config_from(&config_path);
+        let mut manager = Self::in_memory_for_test(load_config_from(&config_path), backend_override);
+        manager.config_path = Some(config_path);
+        manager.recordings_dir = Some(recordings_dir);
+        manager
+    }
+
+    #[cfg(test)]
+    fn in_memory_for_test(config: RecordingConfig, backend_override: BackendCaps) -> Self {
         let quota_limit=Arc::new(AtomicU64::new(config.max_storage_bytes()));
         let state = if backend_override.recorder.is_none() {
             RecordingState::Unavailable {
@@ -2576,8 +2627,8 @@ impl RecordingManager {
         };
         Self {
             config,
-            config_path: Some(config_path),
-            recordings_dir: Some(recordings_dir),
+            config_path: None,
+            recordings_dir: None,
             quota_limit,
             state,
             active_output: None,
@@ -2682,6 +2733,16 @@ impl RecordingManager {
     /// by ROOT before calling. This projection never waits on a worker lock,
     /// enumerates receipts, or substitutes a different device/game's scope.
     pub(crate) fn scope_capability_readback(&self, expected: &RecordingScope) -> Option<RecordingCapabilityReadback> {
+        self.scope_capability_readback_with(expected, capture_exited_reason)
+    }
+
+    fn scope_capability_readback_with(
+        &self,
+        expected: &RecordingScope,
+        exited_reason: fn() -> &'static str,
+    ) -> Option<RecordingCapabilityReadback> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = exited_reason;
         if !expected.valid() { return None; }
         let live = self.observed.as_ref().is_some_and(|(scope, seen)|
             scope == expected && seen.elapsed().as_millis() <= u128::from(CAPTURE_LEASE_MS));
@@ -2718,14 +2779,14 @@ impl RecordingManager {
                     .try_lock().ok()?.is_some_and(|seen| seen.elapsed().as_millis() <= u128::from(CAPTURE_LEASE_MS)) {
                     return None;
                 } else if let Some(ring) = &self.ring {
-                    let (phase, ms) = ring.capture_readback()?;
+                    let (phase, ms) = ring.capture_readback(exited_reason)?;
                     if !covered && mode == RecordingMode::Background { sealed_replay_ms = Some(ms); }
                     phase
                 } else if let Some(pending) = &self.pending_ring {
                     let result = pending.result.try_lock().ok()?;
                     match result.as_ref() {
                         Some(Ok(ring)) => {
-                            let (phase, ms) = ring.capture_readback()?;
+                            let (phase, ms) = ring.capture_readback(exited_reason)?;
                             if !covered && mode == RecordingMode::Background { sealed_replay_ms = Some(ms); }
                             phase
                         }
@@ -2736,7 +2797,7 @@ impl RecordingManager {
                     let mut child = self.child.try_lock().ok()?;
                     match child.as_mut() {
                         Some(c) => {
-                            if !c.running() { RecordingReadbackPhase::Failed { reason: capture_exited_reason() } }
+                            if !c.running() { RecordingReadbackPhase::Failed { reason: exited_reason() } }
                             else if c.ready() { RecordingReadbackPhase::Healthy { started_unix_secs } }
                             else { RecordingReadbackPhase::Starting }
                         },
@@ -2758,7 +2819,15 @@ impl RecordingManager {
     }
 
     pub(crate) fn try_state_for_scope(&self, scope: &RecordingScope) -> Option<RecordingState> {
-        Some(match self.scope_capability_readback(scope)?.phase {
+        self.try_state_for_scope_with(scope, capture_exited_reason)
+    }
+
+    fn try_state_for_scope_with(
+        &self,
+        scope: &RecordingScope,
+        exited_reason: fn() -> &'static str,
+    ) -> Option<RecordingState> {
+        Some(match self.scope_capability_readback_with(scope, exited_reason)?.phase {
             RecordingReadbackPhase::Healthy { started_unix_secs } => RecordingState::Recording {
                 started_unix_secs, app_id: Some(scope.app_id),
             },
@@ -2769,6 +2838,34 @@ impl RecordingManager {
             RecordingReadbackPhase::Failed { reason } => RecordingState::Unavailable { reason },
             RecordingReadbackPhase::Idle => RecordingState::Idle,
         })
+    }
+
+    /// One passive QAM read of the exact current or expressly covered scope.
+    /// Missing, stale or contended evidence stays unknown. The readiness
+    /// result is display metadata only; explicit actions still revalidate.
+    pub(crate) fn try_qam_readback(
+        &self,
+        expected: &RecordingScope,
+    ) -> Option<(RecordingState, Result<(), &'static str>)> {
+        self.try_qam_readback_with_probe(expected, BACKEND_PROBE.get().map(Arc::as_ref))
+    }
+
+    fn try_qam_readback_with_probe(
+        &self,
+        expected: &RecordingScope,
+        probe: Option<&Mutex<ProbeCell>>,
+    ) -> Option<(RecordingState, Result<(), &'static str>)> {
+        // The renderer translates after dropping the manager. Even a cold locale
+        // initialization must not hold up this passive recording read.
+        let state = self.try_state_for_scope_with(expected, || "Recording process exited unexpectedly")?;
+        let readiness = match &self.backend_override {
+            Some(caps) => caps.game_capture_readiness(BackendCaps::unavailable_reason_key),
+            None => project_fresh_backend_cache(probe?, |cached| match cached {
+                Ok(found) => found.caps.game_capture_readiness(BackendCaps::unavailable_reason_key),
+                Err(reason) => Err(*reason),
+            })?,
+        };
+        Some((state, readiness))
     }
 
     pub(crate) fn state_for_scope(&self, scope: &RecordingScope) -> RecordingState {
@@ -3053,13 +3150,7 @@ impl RecordingManager {
     pub(crate) fn background_capture_requested(&self) -> bool { self.background_armed }
 
     pub(crate) fn recording_backend_ready(&self) -> Result<(), &'static str> {
-        let caps = self.effective_caps()?;
-        match caps.recorder.as_ref(){
-            #[cfg(any(target_os="linux",test))]
-            Some(RecorderBackend::NativeGameCaptureFfmpeg{..})=>Ok(()),
-            Some(_)=>Err("Approved game recording backend is unavailable"),
-            None=>Err(caps.unavailable_reason_text()),
-        }
+        self.effective_caps()?.game_capture_readiness(BackendCaps::unavailable_reason_text)
     }
 
     pub(crate) fn recording_usage_snapshot(&self) -> Option<Result<RecordingUsage, &'static str>> {
@@ -6955,6 +7046,220 @@ mod w28_prior_window_cover_tests {
         assert!(grant.submit_if_current::<()>(|| panic!("post-cover frame")).is_err());
         manager.revoke_save_permits();
         assert!(permit.publish::<()>(|| panic!("after hard revocation")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod w33_qam_readback_tests {
+    use super::*;
+
+    fn fixture() -> (RecordingManager, RecordingScope) {
+        let caps = BackendCaps {
+            recorder: Some(RecorderBackend::NativeGameCaptureFfmpeg {
+                ffmpeg: PathBuf::from("synthetic-encoder"),
+                encoder: VideoEncoder::X264,
+            }),
+            ..BackendCaps::default()
+        };
+        let config = RecordingConfig {
+            mode: RecordingMode::Manual,
+            ..RecordingConfig::default()
+        };
+        let scope = RecordingScope {
+            account: 7,
+            app_id: 42,
+            session: 9,
+            output: "synthetic".into(),
+        };
+        let mut manager = RecordingManager::in_memory_for_test(config, caps);
+        manager.observed = Some((scope.clone(), Instant::now()));
+        (manager, scope)
+    }
+
+    #[test]
+    fn w33_qam_readback_requires_each_identity_dimension_and_unexpired_evidence() {
+        let (mut manager, scope) = fixture();
+        assert_eq!(manager.try_qam_readback(&scope), Some((RecordingState::Idle, Ok(()))));
+        for other in [
+            RecordingScope { account: 8, ..scope.clone() },
+            RecordingScope { app_id: 43, ..scope.clone() },
+            RecordingScope { session: 10, ..scope.clone() },
+            RecordingScope { output: "foreign".into(), ..scope.clone() },
+            RecordingScope { account: 0, ..scope.clone() },
+        ] {
+            assert_eq!(manager.try_qam_readback(&other), None, "{other:?}");
+        }
+        manager.observed = Some((scope.clone(), Instant::now() - Duration::from_secs(2)));
+        assert_eq!(manager.try_qam_readback(&scope), None);
+    }
+
+    #[test]
+    fn w33_qam_readback_uses_only_fresh_cached_capacity_or_explicit_override() {
+        let (mut manager, scope) = fixture();
+        let caps = manager.backend_override.take().unwrap();
+        let now = Instant::now();
+        let probe = Mutex::new(ProbeCell { pending: true, ..ProbeCell::default() });
+        assert_eq!(manager.try_qam_readback_with_probe(&scope, None), None);
+        assert_eq!(manager.try_qam_readback_with_probe(&scope, Some(&probe)), None);
+        assert!(probe.lock().unwrap().pending);
+        assert!(probe.lock().unwrap().checked.is_none());
+
+        probe.lock().unwrap().finish(now, Err("synthetic provider refused"));
+        assert_eq!(
+            manager.try_qam_readback_with_probe(&scope, Some(&probe)),
+            Some((RecordingState::Idle, Err("synthetic provider refused"))),
+        );
+        probe.lock().unwrap().finish(now, Ok(BackendDiscovery {
+            caps: BackendCaps {
+                unavailable_reason: BackendUnavailableReason::MissingPipeWirePlugin,
+                ..BackendCaps::default()
+            },
+            ..BackendDiscovery::default()
+        }));
+        assert_eq!(
+            manager.try_qam_readback_with_probe(&scope, Some(&probe)),
+            Some((RecordingState::Idle, Err("Recording unavailable: GStreamer pipewiresrc plugin not installed"))),
+        );
+        probe.lock().unwrap().finish(now, Ok(BackendDiscovery {
+            caps: caps.clone(),
+            ..BackendDiscovery::default()
+        }));
+        assert_eq!(manager.try_qam_readback_with_probe(&scope, Some(&probe)), Some((RecordingState::Idle, Ok(()))));
+        probe.lock().unwrap().checked.as_mut().unwrap().0 = now - Duration::from_secs(60);
+        assert_eq!(manager.try_qam_readback_with_probe(&scope, Some(&probe)), None);
+        manager.backend_override = Some(caps);
+        assert_eq!(manager.try_qam_readback_with_probe(&scope, Some(&probe)), Some((RecordingState::Idle, Ok(()))));
+    }
+
+    #[test]
+    fn w33_qam_readback_returns_before_save_or_probe_lock_is_released() {
+        for hold_probe in [false, true] {
+            let (mut manager, scope) = fixture();
+            let save = Arc::clone(&manager.async_save);
+            let probe = Arc::new(Mutex::new(ProbeCell::default()));
+            if hold_probe {
+                let caps = manager.backend_override.take().unwrap();
+                probe.lock().unwrap().finish(Instant::now(), Ok(BackendDiscovery { caps, ..BackendDiscovery::default() }));
+            }
+            let save_guard = (!hold_probe).then(|| save.lock().unwrap());
+            let probe_guard = hold_probe.then(|| probe.lock().unwrap());
+            let worker_probe = Arc::clone(&probe);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                manager.observed = Some((scope.clone(), Instant::now()));
+                tx.send(manager.try_qam_readback_with_probe(&scope, Some(worker_probe.as_ref()))).unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_secs(2));
+            drop(save_guard);
+            drop(probe_guard);
+            worker.join().unwrap();
+            assert_eq!(result, Ok(None), "hold_probe={hold_probe}");
+        }
+    }
+
+    #[test]
+    fn w33_qam_readback_rejects_poisoned_save_and_cache() {
+        fn poison<T>(mutex: &Mutex<T>) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = mutex.lock().unwrap();
+                panic!("synthetic poison");
+            }));
+            assert!(result.is_err());
+        }
+
+        let (mut manager, scope) = fixture();
+        let caps = manager.backend_override.take().unwrap();
+        let probe = Mutex::new(ProbeCell::default());
+        probe.lock().unwrap().finish(Instant::now(), Ok(BackendDiscovery { caps: caps.clone(), ..BackendDiscovery::default() }));
+        poison(&probe);
+        assert_eq!(manager.try_qam_readback_with_probe(&scope, Some(&probe)), None);
+        manager.backend_override = Some(caps);
+        poison(manager.async_save.as_ref());
+        assert_eq!(manager.try_qam_readback(&scope), None);
+    }
+
+    #[test]
+    fn w33_qam_readback_projects_concurrent_save_and_failure_without_consuming_jobs() {
+        let (mut manager, scope) = fixture();
+        let foreign = RecordingScope { session: scope.session + 1, ..scope.clone() };
+        let permit = PublicationPermit::new();
+        {
+            let mut save = manager.async_save.lock().unwrap();
+            save.in_flight = 1;
+            save.scoped_pending.insert(101, foreign.clone());
+        }
+        assert_eq!(manager.try_qam_readback(&scope), Some((RecordingState::Idle, Ok(()))));
+        {
+            let mut save = manager.async_save.lock().unwrap();
+            save.in_flight += 1;
+            save.scoped_pending.insert(102, scope.clone());
+            save.save_permits.insert(102, permit.clone());
+        }
+        for _ in 0..2 {
+            assert_eq!(manager.try_qam_readback(&scope), Some((RecordingState::Saving, Ok(()))));
+            assert_eq!(manager.try_qam_readback(&foreign), None);
+        }
+        assert!(permit.valid());
+        {
+            let mut save = manager.async_save.lock().unwrap();
+            assert_eq!(save.scoped_pending.get(&102), Some(&scope));
+            assert_eq!(save.scoped_pending.get(&101), Some(&foreign));
+            save.in_flight -= 1;
+            save.scoped_pending.remove(&102);
+        }
+        manager.start_failure = Some((scope.clone(), "synthetic capture failed"));
+        assert_eq!(
+            manager.try_qam_readback(&scope),
+            Some((RecordingState::Unavailable { reason: "synthetic capture failed" }, Ok(()))),
+        );
+        assert!(manager.consent.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w33_qam_readback_preserves_only_the_exact_covered_job_and_revocation() {
+        let (mut manager, scope) = fixture();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let permit = PublicationPermit::through(Some(deadline));
+        manager.observed = None;
+        manager.covered = Some(CoveredRecordingScope {
+            scope: scope.clone(),
+            expires: deadline,
+            background_replay: true,
+        });
+        {
+            let mut save = manager.async_save.lock().unwrap();
+            save.in_flight = 1;
+            save.scoped_pending.insert(103, scope.clone());
+            save.save_permits.insert(103, permit.clone());
+        }
+        let wrong = RecordingScope { output: "other".into(), ..scope.clone() };
+        assert_eq!(manager.try_qam_readback(&wrong), None);
+        assert_eq!(manager.try_qam_readback(&scope), Some((RecordingState::Saving, Ok(()))));
+        assert!(manager.capture_scope.is_none());
+        assert!(permit.valid());
+        manager.covered.as_mut().unwrap().expires = Instant::now();
+        assert_eq!(manager.try_qam_readback(&scope), None);
+        manager.clear_sealed_replay();
+        assert!(!permit.valid());
+        assert_eq!(manager.try_qam_readback(&scope), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w33_qam_readback_distinguishes_healthy_native_fixture_from_a_revoked_lease() {
+        let (mut manager, scope) = fixture();
+        manager.capture_scope = Some(scope.clone());
+        manager.consent = Some(CaptureGrant::new(scope.clone(), Instant::now()));
+        manager.state = RecordingState::Recording { started_unix_secs: 12, app_id: Some(scope.app_id) };
+        *manager.child.lock().unwrap() = Some(Capture::FrozenFixture);
+        assert_eq!(
+            manager.try_qam_readback(&scope),
+            Some((RecordingState::Recording { started_unix_secs: 12, app_id: Some(scope.app_id) }, Ok(()))),
+        );
+        manager.consent.as_ref().unwrap().revoke();
+        assert_eq!(manager.try_qam_readback(&scope), None);
+        assert!(manager.consent.as_ref().is_some_and(|grant| !grant.valid()));
     }
 }
 
