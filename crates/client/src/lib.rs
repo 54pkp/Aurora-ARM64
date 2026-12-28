@@ -1318,6 +1318,14 @@ impl std::fmt::Debug for LaunchPreparationReceipt {
     }
 }
 
+/// Exact terminal evidence from an already verified native game launcher.
+/// This is the launcher process's result, not a game crash classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeLauncherReason {
+    Code(i32),
+    Signal(i32),
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     LaunchEpoch { owner: SteamId, epoch: u64 },
@@ -1432,6 +1440,10 @@ pub enum Event {
     /// Same actor read as CloudSyncing / CloudReport; optional quota is not a sentinel.
     CloudQuotaReadStarted { owner: SteamId, epoch: u64, app_id: AppId, read: u64 },
     CloudQuotaReadFinished { owner: SteamId, epoch: u64, app_id: AppId, read: u64, limit: Option<u64> },
+    /// A verified native launcher's unexpected terminal result. The original
+    /// producer sends this immediately before its one matching GameStopped.
+    /// It does not itself change gameplay, launch, cloud or error state.
+    NativeLauncherExit { owner: SteamId, epoch: u64, app_id: AppId, reason: NativeLauncherReason },
     GameStopped { app_id: AppId },
     /// A game was stopped because its Steam DRM refused Aurora's
     /// steamclient; Play it again (it now starts on Valve's engine).

@@ -494,8 +494,28 @@ impl ButtonHintMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForceQuitTicket {
+    source: u32,
+    generation: u64,
+}
+
+#[cfg(test)]
+impl ForceQuitTicket {
+    pub(super) fn fixture(source: u32, generation: u64) -> Self { Self { source, generation } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForceQuitEvent {
+    Prompt(ForceQuitTicket),
+    Neutral(ForceQuitTicket),
+    Revoked(ForceQuitTicket),
+}
+
 pub enum PadEvent {
     Press(Press),
+    /// On the same existing physical reader, not a synthetic UI release.
+    ForceQuitWitness(ForceQuitEvent),
     /// Live touchpad contacts (`[left, right]` on dual-pad devices such as Steam Deck).
     Touchpads([client::TouchpadFinger; 2]),
     /// Source vanished or two controllers competed for the same contacts.
@@ -1416,6 +1436,62 @@ fn launcher_chrome_glyph_is_bound_to_the_acting_connected_pad() {
     assert_eq!(owner, None);
 }
 
+// Keep a single producer's untouched physical inventory, including all
+// overlapping buttons, until the exact chord source actually comes neutral.
+#[derive(Default)]
+struct ForceQuitProof {
+    generation: u64,
+    active: Option<(ForceQuitTicket, usize, Vec<u32>, bool)>,
+}
+
+fn force_quit_inventory(frame: &client::LauncherPadFrame) -> Vec<u32> {
+    let mut ids: Vec<_> = frame.pads.iter().map(|p| p.id).collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn force_quit_neutral(frame: &client::LauncherPadFrame) -> bool {
+    !frame.pads.is_empty() && frame.pads.iter().all(|p| {
+        p.buttons == 0 && !p.misc
+            && [p.lx, p.ly, p.rx, p.ry].iter().all(|v| v.abs() <= 0.20)
+            && p.lt <= TRIGGER_RELEASE_THRESHOLD && p.rt <= TRIGGER_RELEASE_THRESHOLD
+            && p.touchpads.iter().all(|t| !t.down && !t.click)
+    })
+}
+
+impl ForceQuitProof {
+    fn revoke(&mut self) -> Option<ForceQuitEvent> {
+        self.active.take().map(|(ticket, _, _, _)| ForceQuitEvent::Revoked(ticket))
+    }
+
+    fn begin(&mut self, source: u32, swap: bool, frame: &client::LauncherPadFrame) -> Option<ForceQuitEvent> {
+        let mask = BTN_GUIDE | if swap { BTN_A } else { BTN_B };
+        if self.active.is_some() || !frame.pads.iter().any(|p| p.id == source && p.buttons & mask == mask) {
+            return None;
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        let ticket = ForceQuitTicket { source, generation: self.generation };
+        self.active = Some((ticket, frame.connected, force_quit_inventory(frame), false));
+        Some(ForceQuitEvent::Prompt(ticket))
+    }
+
+    fn observe(&mut self, frame: &client::LauncherPadFrame, active: bool) -> Option<ForceQuitEvent> {
+        let (ticket, count, inventory, neutral) = self.active.as_ref()?;
+        let ticket = *ticket;
+        if !active || *count != frame.connected || *inventory != force_quit_inventory(frame)
+            || !frame.pads.iter().any(|p| p.id == ticket.source)
+            || (*neutral && frame.pads.iter().any(|p| p.buttons & BTN_GUIDE != 0))
+        {
+            return self.revoke();
+        }
+        if !*neutral && force_quit_neutral(frame) {
+            if let Some((_, _, _, neutral)) = &mut self.active { *neutral = true; }
+            return Some(ForceQuitEvent::Neutral(ticket));
+        }
+        None
+    }
+}
+
 fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ctx: egui::Context) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let _voice_lifetime=pad_voice::ReaderGuard;
@@ -1436,6 +1512,10 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut confirm = ConfirmHold::default();
     let mut sheet_sent = false;
     let mut presses = Vec::new();
+    let mut force_quit = ForceQuitProof::default();
+    let mut force_quit_raw = client::LauncherPadFrame::default();
+    #[allow(unused_mut)]
+    let mut revoked_force_quit = None;
     'reader: loop {
         // Block until a sample arrives or an actual repeat is due.
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
@@ -1457,6 +1537,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             let current = input.stamp();
             if current != stamp {
                 pad_voice::arm(None);
+                revoked_force_quit = force_quit.revoke().or(revoked_force_quit);
+                force_quit_raw = client::LauncherPadFrame::default();
                 stamp = current;
                 for pad in held.values_mut() {
                     *pad = HeldDirections::baseline(pad.last_raw);
@@ -1485,6 +1567,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         let active = {
             let current = focus.stamp();
             if current != seen_focus {
+                revoked_force_quit = force_quit.revoke().or(revoked_force_quit);
+                force_quit_raw = client::LauncherPadFrame::default();
                 seen_focus = current;
                 for state in held.values_mut() {
                     *state = HeldDirections::baseline(state.last_raw);
@@ -1497,7 +1581,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let active = true;
         let send = |e: PadEvent| {
-            let is_press = matches!(e, PadEvent::Press(_));
+            let is_press = matches!(e, PadEvent::Press(_) | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !matches!(e, PadEvent::Connected(_)) && focus.stamp() != seen_focus {
                 return true;
@@ -1528,6 +1612,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             }
             ok
         };
+        if let Some(revoked) = revoked_force_quit.take() {
+            if !send(PadEvent::ForceQuitWitness(revoked)) { return; }
+        }
         match frame {
             Ok(mut frame) => {
                 // Drain to the latest frame, processing button edges in order.
@@ -1553,6 +1640,10 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         }
                     }
                     // Observe untouched physical levels before navigation masks/remaps.
+                    force_quit_raw = frame.clone();
+                    if let Some(witness) = force_quit.observe(&force_quit_raw, active) {
+                        if !send(PadEvent::ForceQuitWitness(witness)) { return; }
+                    }
                     #[cfg(all(target_os="linux",target_arch="aarch64"))]
                     pad_voice::sample(&mut frame,active && focus.stamp()==seen_focus);
                     // Drop disconnected pads.
@@ -1668,6 +1759,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 #[cfg(all(target_os="linux",target_arch="aarch64"))]
                 pad_voice::arm(None);
                 // End of the producer is a cancellation, never a release.
+                if let Some(witness) = force_quit.revoke() { send(PadEvent::ForceQuitWitness(witness)); }
                 if !cfg!(test) { ACTIVE_PAD_GLYPH.store(0, Ordering::Relaxed); }
                 if sheet_sent {
                     send(PadEvent::GuideChordSheet(false));
@@ -1686,7 +1778,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         }
         let (first, repeat) = repeat_times(REPEAT_LEVEL.load(Ordering::Relaxed));
         let now = Instant::now();
-        for state in held.values_mut() {
+        let mut quit_sources = Vec::new();
+        for (&source, state) in held.iter_mut() {
             for dir in state.due(now, first, repeat) {
                 if !send(PadEvent::Press(Press::Move(dir))) {
                     return;
@@ -1699,10 +1792,23 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             }
             if active {
                 for chord in state.due_chords(now) {
-                    if !send(PadEvent::Press(chord)) {
+                    if chord == Press::ForceQuitPrompt {
+                        quit_sources.push(source);
+                    } else if !send(PadEvent::Press(chord)) {
                         return;
                     }
                 }
+            }
+        }
+        if !quit_sources.is_empty() {
+            if let Some(witness) = force_quit.revoke() {
+                if !send(PadEvent::ForceQuitWitness(witness)) { return; }
+            }
+            if quit_sources.len() == 1
+                && let Some(witness) = force_quit.begin(quit_sources[0], swapped_ab(), &force_quit_raw)
+                && !send(PadEvent::ForceQuitWitness(witness))
+            {
+                return;
             }
         }
         let any_shown = active && held.values().any(|s| s.guide_sheet_shown);
@@ -1713,6 +1819,33 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w24_force_quit_physical_receipt_requires_exact_source_and_all_neutral() {
+    let frame = |buttons, other| client::LauncherPadFrame {
+        connected: 2,
+        pads: vec![client::LauncherPadSample { id: 7, buttons, ..Default::default() },
+                   client::LauncherPadSample { id: 9, buttons: other, ..Default::default() }],
+    };
+    let mut proof = ForceQuitProof::default();
+    assert!(proof.begin(7, false, &frame(BTN_GUIDE, 0)).is_none());
+    let Some(ForceQuitEvent::Prompt(first)) = proof.begin(7, false, &frame(BTN_GUIDE | BTN_B, BTN_A)) else { panic!() };
+    assert!(proof.observe(&frame(BTN_B, 0), true).is_none());
+    assert!(proof.observe(&frame(BTN_GUIDE, 0), true).is_none());
+    assert!(proof.observe(&frame(0, BTN_A), true).is_none());
+    assert_eq!(proof.observe(&frame(0, 0), true), Some(ForceQuitEvent::Neutral(first)));
+    assert!(proof.observe(&frame(BTN_A, 0), true).is_none());
+    assert_eq!(proof.observe(&frame(BTN_GUIDE, 0), true), Some(ForceQuitEvent::Revoked(first)));
+    let Some(ForceQuitEvent::Prompt(second)) = proof.begin(7, true, &frame(BTN_GUIDE | BTN_A, 0)) else { panic!() };
+    assert_ne!(first, second);
+    let mut replacement = frame(0, 0);
+    replacement.pads[0].id = 8;
+    assert_eq!(proof.observe(&replacement, true), Some(ForceQuitEvent::Revoked(second)));
+    let Some(ForceQuitEvent::Prompt(third)) = proof.begin(7, false, &frame(BTN_GUIDE | BTN_B, 0)) else { panic!() };
+    assert_eq!(proof.observe(&frame(0, 0), false), Some(ForceQuitEvent::Revoked(third)));
+    assert!(proof.observe(&frame(0, 0), true).is_none());
 }
 
 /// Which keys stand for which presses. `typing`: letters go to a text box,
