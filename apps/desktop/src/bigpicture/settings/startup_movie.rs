@@ -108,6 +108,8 @@ struct OwnedRow {
     id: u64,
     name: String,
     playable: Option<MovieIdentity>,
+    // Changing the exact admitted thumbnail also retires prior row geometry.
+    thumbnail: Option<String>,
 }
 
 fn playable_identity(item: &ProfileItemChoice) -> Option<MovieIdentity> {
@@ -155,6 +157,11 @@ impl Catalog {
                 name,
                 playable: if unique {
                     playable_identity(item)
+                } else {
+                    None
+                },
+                thumbnail: if unique {
+                    model::art::startup_movie_art_url(item.app_id, &item.image)
                 } else {
                     None
                 },
@@ -441,7 +448,7 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
     out.push(row_button(
         scope.key(stamp, "default"),
         icons::PLAY,
-        t!("Default").into(),
+        loc("#Settings_Customization_StartupVideo_Default", "Startup"),
         current.id == 0,
         change_act(scope, stamp, observed, Change::Choose(None)),
     ));
@@ -485,11 +492,15 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
                 change_act(scope, stamp, observed, Change::Choose(Some(item.clone()))),
             ));
         } else {
-            // Real owned item, not a download/readiness claim or a clickable
-            // unsupported path. No thumbnails or private media are read here.
-            out.push(info(
-                &row.name,
-                t!("Unavailable: no verified playable startup movie."),
+            // Same semantic card identity, but no action. The production
+            // settings pass paints this as a passive, non-focusable card.
+            // It never becomes a playable choice or a download receipt.
+            out.push(row_button(
+                scope.key(stamp, &format!("unavailable-{}", row.id)),
+                icons::PLAY,
+                row.name.clone(),
+                false,
+                act(|_, _, _| {}),
             ));
         }
     }
@@ -572,6 +583,7 @@ mod tests {
             rows: vec![OwnedRow {
                 id: 9,
                 name: "Synthetic".into(),
+                thumbnail: None,
                 playable: Some(MovieIdentity {
                     id: 9,
                     app: 2,
@@ -686,6 +698,7 @@ mod tests {
             catalog.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
             [1, 3, 4]
         );
+        assert!(catalog.rows.iter().all(|row| row.thumbnail.is_none()));
         assert!(!Catalog::from_inventory(None).available);
         assert!(Catalog::from_inventory(Some(&[])).available);
         let first = Scope {
@@ -706,5 +719,8 @@ mod tests {
             first.key(stamp, "preview-9"),
             first.key(current.stamp(), "preview-9")
         );
+        let mut changed_art = current;
+        changed_art.rows[0].thumbnail = Some("changed thumbnail".into());
+        assert_ne!(first.key(stamp, "select-9"), first.key(changed_art.stamp(), "select-9"));
     }
 }
