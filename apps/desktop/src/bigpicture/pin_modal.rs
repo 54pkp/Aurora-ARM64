@@ -1071,6 +1071,16 @@ impl PinLockModal {
         else { (PinModalOutcome::Pending, None) }
     }
 
+    fn apply_steam_presented_press(
+        &mut self, press: Press, reviewed: bool, confirm: &mut PinConfirmOnPaint,
+        ctrl: &mut PinLockController, now_secs: u64,
+    ) -> (PinModalOutcome, Option<Cue>) {
+        if pin_pad_submits(self.input_mode, self.focus, press) && !confirm.claim(reviewed) {
+            return (PinModalOutcome::Pending, None);
+        }
+        self.apply_presented_press(press, reviewed, ctrl, now_secs)
+    }
+
     // Fresh keyboard edit edges are applied in event order. The original
     // Cancel/Clear precedence is resolved by the host before calling this.
     fn apply_keyboard_edits(
@@ -1399,6 +1409,15 @@ impl PinLockModal {
         let layout_reviewed = |modal: &Self| modal.pin_layout() == painted_layout
             && steam_view.as_ref().is_none_or(|(_, ready)| *ready);
         let reviewed = layout_reviewed(self);
+        let raw_edit = ctx.input(|i| pin_keyboard_edits_draft(&i.events));
+        let pointer_edit = steam_view.as_ref().is_some_and(|(events, _)| {
+            events.clicked_quick_key.is_some()
+                || events.clicked_cell.is_some_and(|cell| cell != KeypadCell::Confirm)
+        });
+        let mut confirm = PinConfirmOnPaint::new(
+            !input_locked && self.digits.len() >= MIN_PIN_LEN,
+            painted_layout.0, painted_focus, &presses, raw_edit || pointer_edit,
+        );
         if let Some(cue) = self.apply_batch_clear(frame_nr, clear_requested, reviewed, cooldown_secs, primary_down) {
             nav_sound::play_with_policy(cue, nav_policy);
         }
@@ -1427,7 +1446,11 @@ impl PinLockModal {
                 armed = false;
                 break;
             }
-            let (outcome, cue) = self.apply_presented_press(press, reviewed, ctrl, now_secs);
+            let (outcome, cue) = if steam {
+                self.apply_steam_presented_press(press, reviewed, &mut confirm, ctrl, now_secs)
+            } else {
+                self.apply_presented_press(press, reviewed, ctrl, now_secs)
+            };
             if steam { ctx.request_repaint(); }
             if let Some(c) = cue {
                 nav_sound::play_with_policy(c, nav_policy);
@@ -1474,6 +1497,7 @@ impl PinLockModal {
                 events.clicked_quick_key = None;
                 events.clicked_cell = events.clicked_cell.filter(|cell| cell.is_recovery_action());
             }
+            confirm.filter_pointer(&mut events, armed && entry_ready && layout_reviewed(self));
             let (outcome, cue) = self.apply_steam_pin_pointer(events, armed, ctrl, now_secs);
             if let Some(cue) = cue {
                 nav_sound::play_with_policy(cue, nav_policy);
@@ -1898,6 +1922,55 @@ impl PinLockModal {
 
         PinModalOutcome::Pending
     }
+}
+
+/// Only the already painted, unchanged entry may be submitted. Sources are
+/// drained in different orders (pad, raw key edits, then pointer), so decide
+/// before dispatch whether any of them proposes an edit in the same frame.
+struct PinConfirmOnPaint {
+    available: bool,
+}
+
+impl PinConfirmOnPaint {
+    fn new(visible_enabled: bool, mode: PinInputMode, focus: KeypadCell,
+        presses: &[(Press, bool)], other_edit: bool) -> Self {
+        Self { available: visible_enabled && !other_edit && !presses.iter()
+            .any(|&(press, _)| pin_pad_edits_draft(mode, focus, press)) }
+    }
+
+    fn claim(&mut self, reviewed: bool) -> bool {
+        reviewed && std::mem::take(&mut self.available)
+    }
+
+    fn filter_pointer(&mut self, events: &mut super::steam_ui::modals::PinModalDrawEvents, reviewed: bool) {
+        if events.clicked_cell == Some(KeypadCell::Confirm) && !self.claim(reviewed) {
+            events.clicked_cell = None;
+        }
+    }
+}
+
+fn pin_pad_submits(mode: PinInputMode, focus: KeypadCell, press: Press) -> bool {
+    matches!((mode, focus, press),
+        (PinInputMode::Numeric, _, Press::Y)
+        | (PinInputMode::Numeric, KeypadCell::Confirm, Press::A)
+        | (PinInputMode::QuickPin, _, Press::Start))
+}
+
+fn pin_pad_edits_draft(mode: PinInputMode, focus: KeypadCell, press: Press) -> bool {
+    match (mode, press) {
+        (_, Press::Select | Press::L3 | Press::B) => true,
+        (PinInputMode::Numeric, Press::A) => focus != KeypadCell::Confirm,
+        (PinInputMode::Numeric, Press::X) => true,
+        (PinInputMode::QuickPin, Press::A | Press::X | Press::Y | Press::Lb | Press::Rb
+            | Press::Lt | Press::Rt | Press::Move(Dir::Left | Dir::Right) | Press::R3 | Press::Guide) => true,
+        _ => false,
+    }
+}
+
+fn pin_keyboard_edits_draft(events: &[egui::Event]) -> bool {
+    events.iter().filter_map(pin_keyboard_key).any(|key| {
+        matches!(key, egui::Key::Backspace | egui::Key::Tab) || pin_keyboard_digit(key).is_some()
+    })
 }
 
 fn steam_pin_focus_reviewed(steam: bool, press: Press, mode: PinInputMode, painted: KeypadCell, current: KeypadCell) -> bool {
@@ -2957,6 +3030,124 @@ mod tests {
             assert_eq!(clear.bottom(), full.bottom());
             assert!((clear.height() - expected).abs() < 0.01);
             assert!(!card_area.contains(clear.center()));
+        }
+    }
+
+    #[test]
+    fn w43_pin_gamepad_entry_or_erase_cannot_share_its_confirmation_paint() {
+        for (start, edit) in [(MIN_PIN_LEN - 1, Press::A), (MIN_PIN_LEN + 1, Press::X)] {
+            for reverse in [false, true] {
+                let mut ctrl = PinLockController::unconfigured();
+                let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 0);
+                for _ in 0..start {
+                    assert!(modal.push_digit(1, &ctrl, 0));
+                }
+                let mut presses = [(edit, false), (Press::Y, false)];
+                if reverse {
+                    presses.reverse();
+                }
+                let mut permit = PinConfirmOnPaint::new(
+                    start >= MIN_PIN_LEN, modal.input_mode, modal.focus, &presses, false,
+                );
+                for (press, _) in presses {
+                    assert_eq!(
+                        modal.apply_steam_presented_press(press, true, &mut permit, &mut ctrl, 0).0,
+                        PinModalOutcome::Pending,
+                    );
+                }
+                assert_eq!(modal.entered_len(), MIN_PIN_LEN);
+                assert!(!modal.pin_layout().1, "no step transition on the mixed paint");
+
+                // A new painted draft and fresh shortcut still accept step one.
+                let mut permit = PinConfirmOnPaint::new(
+                    true, modal.input_mode, modal.focus, &[(Press::Y, false)], false,
+                );
+                modal.apply_steam_presented_press(Press::Y, true, &mut permit, &mut ctrl, 1);
+                assert!(modal.pin_layout().1);
+                assert!(!ctrl.is_configured(), "step one does not store a PIN");
+            }
+        }
+    }
+
+    #[test]
+    fn w43_pin_quick_edits_and_negative_intents_win_over_shortcuts() {
+        for edit in [Press::Move(Dir::Right), Press::L3, Press::R3, Press::Guide, Press::Select] {
+            let mut permit = PinConfirmOnPaint::new(
+                true,
+                PinInputMode::QuickPin,
+                KeypadCell::Confirm,
+                &[(Press::Start, false), (edit, false)],
+                false,
+            );
+            assert!(!permit.claim(true));
+        }
+        let presses = [(Press::Y, false), (Press::B, false), (Press::A, false)];
+        assert!(pin_cancel_pressed(&presses, false));
+        let mut permit = PinConfirmOnPaint::new(
+            true, PinInputMode::Numeric, KeypadCell::Confirm, &presses, false,
+        );
+        assert!(!permit.claim(true));
+    }
+
+    #[test]
+    fn w43_pin_scaled_painter_and_mixed_keyboard_pointer_confirmation() {
+        use crate::bigpicture::steam_ui::modals::{
+            PinHostEntrance, PinModalDrawEvents, PinModalViewSpec, draw_pin_modal,
+        };
+        for scale in [1.38, 2.07] {
+            let ctx = egui::Context::default();
+            let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+            let (body, footer) = clear_control_layout(full, scale);
+            let (clear, back) = pin_footer_targets(footer, scale).unwrap();
+            assert!(body.bottom() <= clear.top() && clear.right() < back.left());
+            let text = "\u{5f53}\u{524d}\u{53cd}\u{9988}\u{5fc5}\u{987b}\u{5728}\u{72ec}\u{7acb}\u{533a}\u{57df}\u{663e}\u{793a}".repeat(20);
+            let spec = PinModalViewSpec {
+                purpose: PinModalPurpose::ConfigureNew,
+                confirm_second_stage: false,
+                input_mode: PinInputMode::Numeric,
+                entered_len: MIN_PIN_LEN,
+                focused_cell: KeypadCell::Confirm,
+                locked_out: false,
+                feedback: Some((text.as_str(), Color32::WHITE)),
+                error_shake_elapsed_secs: None,
+                family: paint::GlyphFamily::SteamDeck,
+            };
+            let mut reviewed = false;
+            for frame in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(full),
+                    time: Some(f64::from(frame) * 0.02),
+                    focused: true,
+                    ..Default::default()
+                }, |ui| {
+                    let (e, ready) = draw_pin_modal(ui, body, scale, true, &spec, PinHostEntrance {
+                        opened_frame: 0, active: true, allow_motion: false, feedback_scroll: 0.0,
+                    });
+                    assert_eq!(e, PinModalDrawEvents::default());
+                    reviewed = ready;
+                });
+                output.textures_delta.clear();
+            }
+            assert!(reviewed, "the settled button remains present at both manual scales");
+
+            let mut held = w21_pin_key_event(egui::Key::Backspace, true);
+            if let egui::Event::Key { repeat, .. } = &mut held {
+                *repeat = true;
+            }
+            assert!(!pin_keyboard_edits_draft(&[held]));
+            let raw_edit = pin_keyboard_edits_draft(&[w21_pin_key_event(egui::Key::Backspace, true)]);
+            let mut touch = PinModalDrawEvents {
+                clicked_cell: Some(KeypadCell::Confirm), ..Default::default()
+            };
+            let mut mixed = PinConfirmOnPaint::new(true, spec.input_mode, spec.focused_cell, &[], raw_edit);
+            mixed.filter_pointer(&mut touch, reviewed);
+            assert_eq!(touch.clicked_cell, None, "do not submit after a raw edit");
+
+            let mut fresh = PinConfirmOnPaint::new(true, spec.input_mode, spec.focused_cell, &[], false);
+            assert!(fresh.claim(reviewed));
+            touch.clicked_cell = Some(KeypadCell::Confirm);
+            fresh.filter_pointer(&mut touch, reviewed);
+            assert_eq!(touch.clicked_cell, None, "a shortcut and a pointer share one claim");
         }
     }
 
