@@ -1396,7 +1396,7 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     // Stage 2: Strictly read-only System Diagnostics / Battery / NPU telemetry (hardware_info.rs).
     // Redline: Odin3 NPU Power 0.1.1 is strictly read-only; never writes to /run/vela-npu/power/.
     let locale = hardware_info::DisplayLocale::current();
-    if let Some((_, hw)) = &bp.settings.hw_probe {
+    if let Some((at, hw)) = &bp.settings.hw_probe {
         out.push(Row::Info {
             label: t!("System diagnostics (read-only)").into(),
             value: hw.system.update_channel.label(locale).into(),
@@ -1413,7 +1413,9 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         {
             out.push(Row::Info {
                 label: t!("Battery health").into(),
-                value: hw.battery.format_summary(locale),
+                value: if super::power::battery_health_readback_current(*at, Instant::now()) {
+                    hw.battery.format_summary(locale)
+                } else { t!("Unknown").into() },
             });
         }
         debug_assert!(hw.npu.is_read_only());

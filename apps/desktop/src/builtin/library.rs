@@ -2194,6 +2194,88 @@ fn update_blocks_play(state: &client::State, game: &InstalledGame, available: im
     available()
 }
 
+/// Read-only evidence for the requested installation; AppID is not a copy ID.
+/// Without a selected installed copy, keep the existing app-level install view.
+pub(crate) fn download_status_for_copy<'a>(
+    state: &'a client::State,
+    id: AppId,
+    copy: Option<&InstalledGame>,
+) -> Option<&'a model::DownloadStatus> {
+    state.downloads.get(&id).filter(|d| {
+        d.app_id == id
+            && copy.is_none_or(|game| {
+                client::family::viewer(state).is_some()
+                    && game.app_id == id
+                    && d.install_dir.as_ref() == Some(&game.install_dir)
+            })
+    })
+}
+
+fn queued_download_for_copy(
+    state: &client::State,
+    id: AppId,
+    copy: Option<&InstalledGame>,
+) -> bool {
+    state.download_queue.contains(&id)
+        && (copy.is_none()
+            || download_status_for_copy(state, id, copy)
+                .is_some_and(|d| d.phase == model::DownloadPhase::Queued))
+}
+
+pub(crate) fn download_action_for_copy(
+    state: &client::State,
+    id: AppId,
+    copy: Option<&InstalledGame>,
+) -> Option<MainAction> {
+    use model::DownloadPhase;
+    let status = download_status_for_copy(state, id, copy);
+    if let Some(d) = status.filter(|d| !matches!(d.phase, DownloadPhase::Done | DownloadPhase::Failed)) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if d.phase == DownloadPhase::Finishing {
+            return Some(MainAction::Finishing);
+        }
+        return Some(MainAction::Busy {
+            fraction: d.fraction(),
+            verifying: d.verifying(),
+            paused: d.paused,
+        });
+    }
+    if queued_download_for_copy(state, id, copy) {
+        return Some(MainAction::Queued);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use client::download::held::Reason;
+        let mut same_copy = state.held.rows.iter().filter(|row| {
+            let req = &row.request;
+            req.app_id == id
+                && copy.is_none_or(|game| {
+                    client::family::viewer(state).is_some()
+                        && game.app_id == id
+                        && req.library == game.library
+                        && req.target.as_ref().is_some_and(|target| {
+                            req.library.join("steamapps/common").join(target.folder()) == game.install_dir
+                        })
+                })
+        });
+        if let Some(row) = same_copy.next().filter(|_| same_copy.next().is_none()) {
+            return Some(match &row.reason {
+                Reason::Saved => MainAction::Queued,
+                Reason::Paused => MainAction::DownloadIssue { paused: true, failed: false },
+                Reason::PausedFailure(_) => MainAction::DownloadIssue { paused: true, failed: true },
+                _ => MainAction::DownloadIssue { paused: false, failed: true },
+            });
+        }
+        // The legacy pause marker carries neither an installation nor a job.
+        if copy.is_none() && state.held.paused.as_ref().is_some_and(|(app, _)| *app == id) {
+            return Some(MainAction::DownloadIssue { paused: true, failed: true });
+        }
+    }
+    status
+        .filter(|d| d.phase == DownloadPhase::Failed && !is_cancelled_download_error(d.error.as_deref()))
+        .map(|d| MainAction::DownloadIssue { paused: d.paused, failed: true })
+}
+
 fn installed_action(state: &client::State, game: &InstalledGame, available: impl FnOnce() -> bool) -> MainAction {
     let id = game.app_id;
     if state.playing == Some(id) {
@@ -7026,8 +7108,10 @@ impl Library {
             return;
         };
         let (name, installed, owned) = (name.clone(), installed.cloned(), owned.cloned());
-        let download = ctx.state.downloads.get(&id).cloned().filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed));
-        let queued = ctx.state.download_queue.contains(&id);
+        let download = download_status_for_copy(ctx.state, id, installed.as_ref())
+            .filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed))
+            .cloned();
+        let queued = queued_download_for_copy(ctx.state, id, installed.as_ref());
         let soundtrack = is_soundtrack_app(ctx, id);
 
         egui::ScrollArea::vertical().id_salt(("game", id)).auto_shrink([false, false]).show(ui, |ui| {
@@ -8441,29 +8525,8 @@ impl Library {
         if ctx.state.install_script.contains_key(&id) || ctx.state.shader_compiling.contains_key(&id) {
             return MainAction::Preparing;
         }
-        if let Some(d) = ctx.state.downloads.get(&id).filter(|d| !matches!(d.phase, model::DownloadPhase::Done | model::DownloadPhase::Failed)) {
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if d.phase == model::DownloadPhase::Finishing {
-                return MainAction::Finishing;
-            }
-            return MainAction::Busy { fraction: d.fraction(), verifying: d.verifying(), paused: d.paused };
-        }
-        if ctx.state.download_queue.contains(&id) {
-            return MainAction::Queued;
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(row) = ctx.state.held.rows.iter().find(|r| r.request.app_id == id) {
-            return match &row.reason {
-                client::download::held::Reason::Saved => MainAction::Queued,
-                client::download::held::Reason::Paused => MainAction::DownloadIssue { paused: true, failed: false },
-                client::download::held::Reason::PausedFailure(_) => MainAction::DownloadIssue { paused: true, failed: true },
-                _ => MainAction::DownloadIssue { paused: false, failed: true },
-            };
-        }
-        if let Some(d) = ctx.state.downloads.get(&id) {
-            if d.phase == model::DownloadPhase::Failed && !is_cancelled_download_error(d.error.as_deref()) {
-                return MainAction::DownloadIssue { paused: d.paused, failed: true };
-            }
+        if let Some(action) = download_action_for_copy(ctx.state, id, copy) {
+            return action;
         }
         let soundtrack = is_soundtrack_app(ctx, id);
         let installed = copy.cloned();
@@ -11100,6 +11163,81 @@ mod themed_library_tests {
         let mut type_music = Library::default();
         type_music.adv.kinds.insert("music".into());
         assert!(type_music.adv_match_kind(&entry, 0, true));
+    }
+
+    #[test]
+    fn w38_detail_actions_use_the_selected_installation_not_just_the_app() {
+        let id = 426;
+        let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let fixture = |library: &str| InstalledGame {
+            app_id: id,
+            name: "Fixture".into(),
+            install_dir: std::path::Path::new(library).join("steamapps/common/Fixture"),
+            library: library.into(),
+            size_on_disk: 1024,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let a = fixture("/fixture/library-a");
+        let b = fixture("/fixture/library-b");
+        let local = local::LocalState { games: vec![a.clone(), b.clone()], ..Default::default() };
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let mut library = Library::default();
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 13;
+        for (phase, paused) in [
+            (model::DownloadPhase::Downloading, true),
+            (model::DownloadPhase::Verifying, false),
+            (model::DownloadPhase::Finishing, false),
+            (model::DownloadPhase::Failed, true),
+        ] {
+            state.downloads.insert(id, model::DownloadStatus {
+                app_id: id,
+                phase,
+                paused,
+                install_dir: Some(a.install_dir.clone()),
+                ..Default::default()
+            });
+            let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            let current = library.action_for_copy(&ctx, id, Some(&a));
+            let other = library.action_for_copy(&ctx, id, Some(&b));
+            assert!(match current {
+                MainAction::Busy { paused: p, verifying, .. } => {
+                    p == paused && verifying == (phase == model::DownloadPhase::Verifying)
+                        && phase != model::DownloadPhase::Failed
+                }
+                MainAction::DownloadIssue { paused: true, failed: true } =>
+                    phase == model::DownloadPhase::Failed,
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                MainAction::Finishing => phase == model::DownloadPhase::Finishing,
+                _ => false,
+            });
+            assert!(matches!(other, MainAction::Play | MainAction::Update));
+        }
+
+        // Unknown path and an AppID-only pending row cannot replace either copy's action.
+        state.downloads.get_mut(&id).unwrap().install_dir = None;
+        state.download_queue.push(id);
+        assert!(download_action_for_copy(&state, id, Some(&a)).is_none());
+        assert!(download_action_for_copy(&state, id, Some(&b)).is_none());
+        assert_eq!(download_action_for_copy(&state, id, None), Some(MainAction::Queued));
+
+        let row = state.downloads.get_mut(&id).unwrap();
+        row.install_dir = Some(a.install_dir.clone());
+        row.app_id = id + 1;
+        assert!(download_status_for_copy(&state, id, Some(&a)).is_none());
+        state.downloads.get_mut(&id).unwrap().app_id = id;
+        state.steam_id = 0;
+        assert!(download_status_for_copy(&state, id, Some(&a)).is_none());
+        assert!(commands.try_recv().is_err(), "presentation must not send commands");
     }
 
     #[test]

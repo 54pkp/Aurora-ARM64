@@ -23,9 +23,10 @@ pub(super) struct DetailTabStyle {
 }
 
 pub(super) fn detail_tab_content_span(view: Rect, s: f32) -> (f32, f32) {
-    let gutter = (view.width() * SpMetrics::PAGE_GUTTER_VW)
-        .clamp(12.0 * s, (view.width() * 0.08).max(12.0 * s));
-    let avail_w = (view.width() - 2.0 * gutter).max(1.0);
+    let width = view.width().max(0.0);
+    // Give the logical gutters back on a very narrow or collapsed host.
+    let gutter = (width * SpMetrics::PAGE_GUTTER_VW).max(12.0 * s).min(width * 0.08);
+    let avail_w = width - 2.0 * gutter;
     let content_w = avail_w.min(SpMetrics::CONTENT_MAX_WIDTH * s);
     let content_left = view.center().x - content_w * 0.5;
     (content_left, content_w)
@@ -56,14 +57,23 @@ pub(crate) struct SpTabItem<'a> {
     pub unread_dot: bool,
 }
 
-fn layout_tab_label(p: &Painter, text: &str, s: f32, color: Color32) -> Option<Arc<Galley>> {
-    if text.is_empty() {
+fn layout_tab_label(
+    p: &Painter,
+    upper: &str,
+    s: f32,
+    color: Color32,
+    limit: f32,
+) -> Option<Arc<Galley>> {
+    if upper.is_empty() || limit <= 0.0 {
         return None;
     }
-    let upper = text.to_uppercase();
     let mut job = LayoutJob::default();
+    job.wrap.max_width = limit;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
     job.append(
-        &upper,
+        upper,
         0.0,
         TextFormat {
             font_id: w::font_bold(SpTypography::TAB_LABEL * s),
@@ -88,6 +98,53 @@ pub(crate) struct SpTabAddon {
     pub color: Color32,
 }
 
+// Solve the normal and compact branches in the same logical coordinate system
+// as the painter. DPR belongs to egui rasterization, not this calculation.
+struct TabBandFit {
+    gap: f32,
+    shoulders: bool,
+    floor: f32,
+    flex: f32,
+}
+
+impl TabBandFit {
+    fn new(width: f32, count: usize, desired: f32, gap: f32, flanks: f32) -> Self {
+        let n = count as f32;
+        let gaps = count.saturating_sub(1) as f32;
+        let shoulders = flanks > 0.0 && desired + gaps * gap + flanks <= width;
+        let room = if shoulders { width - flanks } else { width };
+        let minimum = paint::MIN_HIT_TARGET_PX;
+        let gap = if gaps > 0.0 {
+            gap.min((room - n * minimum).max(0.0) / gaps)
+        } else {
+            0.0
+        };
+        let room = (room - gap * gaps).max(0.0);
+        let floor = minimum.min(room / n);
+        let requested_flex = (desired - n * floor).max(0.0);
+        let flex = if requested_flex > 0.0 {
+            ((room - n * floor).max(0.0) / requested_flex).min(1.0)
+        } else {
+            0.0
+        };
+        Self { gap, shoulders, floor, flex }
+    }
+
+    fn width(&self, desired: f32) -> f32 {
+        self.floor + (desired - self.floor).max(0.0) * self.flex
+    }
+}
+
+fn reserve_tab_ink(remaining: &mut f32, preceded: &mut bool, width: f32, gap: f32) -> Option<f32> {
+    let inset = if *preceded { gap } else { 0.0 };
+    if width <= 0.0 || inset + width > *remaining {
+        return None;
+    }
+    *remaining -= inset + width;
+    *preceded = true;
+    Some(inset)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_tab_bar(
     p: &Painter,
@@ -102,12 +159,17 @@ pub(super) fn paint_tab_bar(
     [lb_glyph, rb_glyph]: [SteamGlyph; 2],
     mut state: impl FnMut(usize, Rect, Rect) -> TabState,
 ) {
-    if !primitives::rect_is_finite(rect) || tabs.is_empty() {
+    if !primitives::rect_is_finite(rect) || !rect.is_positive() || tabs.is_empty() {
         return;
     }
+    let rect = rect.intersect(p.clip_rect());
+    if !rect.is_positive() {
+        return;
+    }
+    let p = &p.with_clip_rect(rect);
     let s = primitives::sanitize_scale(scale);
     let library = style == SpTabStyle::Library;
-    let standard_h = (32.0 * s).min(rect.height()).max(26.0 * s);
+    let standard_h = (32.0 * s).min(rect.height());
     let visual_h = if library {
         (36.0 * s).min(rect.height())
     } else {
@@ -125,7 +187,7 @@ pub(super) fn paint_tab_bar(
         GlyphStyle::TabFlank
     };
 
-    let glyph_h = (22.0 * s).min(rect.height() * 0.72).max(14.0 * s);
+    let glyph_h = (22.0 * s).min(rect.height() * 0.72).max(14.0 * s).min(rect.height());
     let lb_w = glyphs::measure_glyph(p, lb_glyph, family, glyph_h, s);
     let rb_w = glyphs::measure_glyph(p, rb_glyph, family, glyph_h, s);
     let flank_gap = 12.0 * s;
@@ -137,17 +199,18 @@ pub(super) fn paint_tab_bar(
     let count_font = w::font_bold(((if library { 12.0 } else { 11.0 }) * s).max(8.0));
 
     struct MeasuredTab {
+        upper: String,
         label_w: f32,
         count_text: Option<String>,
         count_w: f32,
-        content_w: f32,
         pill_w: f32,
     }
 
     let mut measured = Vec::with_capacity(tabs.len());
     for (idx, tab) in tabs.iter().enumerate() {
-        let label_w =
-            layout_tab_label(p, tab.label, s, SpPalette::HIGH_EMPHASIS).map_or(0.0, |g| g.size().x);
+        let upper = tab.label.to_uppercase();
+        let label_w = layout_tab_label(p, &upper, s, SpPalette::HIGH_EMPHASIS, f32::INFINITY)
+            .map_or(0.0, |g| g.size().x);
         let count_text = tab.count.map(|n| n.to_string());
         let count_w = count_text
             .as_deref()
@@ -170,24 +233,20 @@ pub(super) fn paint_tab_bar(
         }
         let pill_w = (content_w + pad_x * 2.0).max(paint::MIN_HIT_TARGET_PX);
         measured.push(MeasuredTab {
+            upper,
             label_w,
             count_text,
             count_w,
-            content_w,
             pill_w,
         });
     }
 
-    let tabs_sum_w: f32 = measured.iter().map(|m| m.pill_w).sum();
-    let tabs_gaps_w = tab_gap * (tabs.len().saturating_sub(1) as f32);
-    let flanks_total_w = lb_w + flank_gap + flank_gap + rb_w;
-    let avail_tabs_w = (rect.width() - flanks_total_w - tabs_gaps_w).max(0.0);
-    let shrink = if tabs_sum_w > avail_tabs_w && tabs_sum_w > 0.0 && avail_tabs_w > 0.0 {
-        avail_tabs_w / tabs_sum_w
-    } else {
-        1.0
-    };
-    let total_w = flanks_total_w + tabs_sum_w * shrink + tabs_gaps_w;
+    let desired: f32 = measured.iter().map(|m| m.pill_w).sum();
+    let flanks = lb_w + 2.0 * flank_gap + rb_w;
+    let fit = TabBandFit::new(rect.width(), tabs.len(), desired, tab_gap, flanks);
+    let fitted_tabs: f32 = measured.iter().map(|m| fit.width(m.pill_w)).sum();
+    let total_w = fitted_tabs + fit.gap * tabs.len().saturating_sub(1) as f32
+        + if fit.shoulders { flanks } else { 0.0 };
     let start_x = (rect.center().x - total_w * 0.5).max(rect.left());
     let below_center = if library {
         (4.0 * s).min((rect.height() - visual_h) * 0.25)
@@ -196,18 +255,29 @@ pub(super) fn paint_tab_bar(
     };
     let cy = rect.center().y + below_center;
 
-    let lb_rect = Rect::from_min_size(pos2(start_x, cy - glyph_h * 0.5), vec2(lb_w, glyph_h));
-    glyphs::paint_glyph(p, lb_rect, lb_glyph, family, flank_style, s);
-
-    let mut x = lb_rect.right() + flank_gap;
-
-    for (idx, (tab, m)) in tabs.iter().zip(measured.iter()).enumerate() {
-        let pill_w = (m.pill_w * shrink).max(1.0);
-        let hit_w = pill_w.max(paint::MIN_HIT_TARGET_PX);
-        let pill_rect = Rect::from_min_size(pos2(x, cy - visual_h * 0.5), vec2(pill_w, visual_h));
-        let hit_rect = Rect::from_center_size(pill_rect.center(), vec2(hit_w, hit_h));
-
-        let TabState { focused, glow } = state(idx, hit_rect, p.clip_rect());
+    let mut x = start_x;
+    if fit.shoulders {
+        let lb_rect = Rect::from_min_size(pos2(x, cy - glyph_h * 0.5), vec2(lb_w, glyph_h));
+        glyphs::paint_glyph(p, lb_rect, lb_glyph, family, flank_style, s);
+        x = lb_rect.right() + flank_gap;
+    }
+    for (idx, (tab, m)) in tabs.iter().zip(&measured).enumerate() {
+        let right = (x + fit.width(m.pill_w)).min(rect.right());
+        if right <= x {
+            break;
+        }
+        let pill_rect = Rect::from_min_max(
+            pos2(x, cy - visual_h * 0.5),
+            pos2(right, cy + visual_h * 0.5),
+        ).intersect(rect);
+        // If the viewport cannot fit nominal 44px targets, paint and input
+        // must share the same non-overlapping horizontal lanes.
+        let hit_rect = Rect::from_min_max(
+            pos2(pill_rect.left(), cy - hit_h * 0.5),
+            pos2(pill_rect.right(), cy + hit_h * 0.5),
+        ).intersect(rect);
+        x = right + fit.gap;
+        let TabState { focused, glow } = state(idx, hit_rect, rect);
 
         let selected = idx == active_idx;
         if focused {
@@ -220,12 +290,21 @@ pub(super) fn paint_tab_bar(
             p.add(drop.as_shape(pill_rect, cr));
             p.rect_filled(pill_rect, cr, SpPalette::FOCUS_BG);
             if high_contrast {
-                p.rect_stroke(
-                    pill_rect.expand(1.0 * s),
-                    cr,
-                    Stroke::new((2.0 * s).max(1.5), SpPalette::BLUE_8),
-                    StrokeKind::Outside,
-                );
+                let stroke = (2.0 * s).max(1.5);
+                let expanded = pill_rect.expand(s);
+                if fit.gap >= 2.0 * (s + stroke) && rect.contains_rect(expanded.expand(stroke)) {
+                    p.rect_stroke(
+                        expanded, cr, Stroke::new(stroke, SpPalette::BLUE_8), StrokeKind::Outside,
+                    );
+                } else {
+                    // The normal focus outline must not paint over its neighbor
+                    // when the compact layout has consumed the horizontal gap.
+                    p.rect_stroke(
+                        pill_rect, cr,
+                        Stroke::new(stroke.min(pill_rect.width() / 2.0), SpPalette::BLUE_8),
+                        StrokeKind::Inside,
+                    );
+                }
             }
         } else if selected {
             p.rect_filled(pill_rect, cr, SpPalette::SURFACE_TRANSLUCENT_15);
@@ -258,59 +337,68 @@ pub(super) fn paint_tab_bar(
             SpPalette::LABEL_SUBTEXT
         };
 
-        let tab_p = p.with_clip_rect(pill_rect.intersect(p.clip_rect()));
-        let mut cx = (pill_rect.center().x - m.content_w * 0.5).max(pill_rect.left() + 4.0 * s);
-        if let Some(galley) = layout_tab_label(p, tab.label, s, label_color) {
-            let g_pos = Align2::LEFT_CENTER
-                .anchor_size(pos2(cx, cy), galley.size())
-                .min;
-            tab_p.galley(g_pos, galley, label_color);
-            cx += m.label_w;
-        }
-        if let Some(count_str) = &m.count_text {
-            if m.label_w > 0.0 {
-                cx += item_inner_gap;
+        let tab_p = p.with_clip_rect(pill_rect);
+        let inset = (4.0 * s).min(pill_rect.width() * 0.16);
+        let ink_width = pill_rect.width() - 2.0 * inset;
+        let label_floor = m.label_w.min(12.0 * s);
+        let mut available = (ink_width - label_floor).max(0.0);
+        let mut preceded = label_floor > 0.0;
+        let count_gap = reserve_tab_ink(&mut available, &mut preceded, m.count_w, item_inner_gap);
+        let dot_gap = tab.unread_dot.then(|| {
+            reserve_tab_ink(&mut available, &mut preceded, dot_d, item_inner_gap)
+        }).flatten();
+        let addon = addon.as_ref().filter(|a| a.index == idx).and_then(|a| {
+            // Preserve the ordinary addon spacing when there is only an icon.
+            let mut preceded = true;
+            reserve_tab_ink(&mut available, &mut preceded, addon_w, item_inner_gap).map(|g| (a, g))
+        });
+        let suffix = count_gap.map_or(0.0, |g| g + m.count_w)
+            + dot_gap.map_or(0.0, |g| g + dot_d)
+            + addon.map_or(0.0, |(_, g)| g + addon_w);
+        let label_limit = (ink_width - suffix).max(0.0);
+        let label = layout_tab_label(p, &m.upper, s, label_color, label_limit);
+        let label_w = label.as_ref().map_or(0.0, |g| g.size().x.min(label_limit));
+        let mut cx = pill_rect.center().x - (label_w + suffix) * 0.5;
+        if let Some(galley) = label {
+            let label_rect = Rect::from_min_max(pos2(cx, pill_rect.top()), pos2(cx + label_w, pill_rect.bottom()));
+            let g_pos = Align2::LEFT_CENTER.anchor_size(pos2(cx, cy), galley.size()).min;
+            if m.label_w > label_limit {
+                tab_p.with_clip_rect(label_rect).galley(g_pos, galley, label_color);
+            } else {
+                tab_p.galley(g_pos, galley, label_color);
             }
+            cx += label_w;
+        }
+        if let Some((count_str, gap)) = m.count_text.as_ref().zip(count_gap) {
+            cx += gap;
             let galley = p.layout_no_wrap(count_str.clone(), count_font.clone(), count_color);
-            let g_pos = Align2::LEFT_CENTER
-                .anchor_size(pos2(cx, cy), galley.size())
-                .min;
+            let g_pos = Align2::LEFT_CENTER.anchor_size(pos2(cx, cy), galley.size()).min;
             tab_p.galley(g_pos, galley, count_color);
             cx += m.count_w;
         }
-        if tab.unread_dot {
-            if m.label_w > 0.0 || m.count_w > 0.0 {
-                cx += item_inner_gap;
-            }
+        if let Some(gap) = dot_gap {
+            cx += gap;
             tab_p.circle_filled(pos2(cx + dot_d * 0.5, cy), dot_d * 0.5, SpPalette::BLUE_8);
             cx += dot_d;
         }
-        if let Some(addon) = addon.as_ref().filter(|a| a.index == idx) {
-            // Keep the icon inside the pill, even at a narrow viewport.
-            let icon_left = (cx + item_inner_gap).min(pill_rect.right() - addon_w - 4.0 * s);
+        if let Some((addon, gap)) = addon {
             tab_p.text(
-                pos2(icon_left + addon_w * 0.5, cy),
+                pos2(cx + gap + addon_w * 0.5, cy),
                 Align2::CENTER_CENTER,
                 addon.icon,
                 w::font(addon_w),
-                if focused {
-                    SpPalette::FOCUS_INK
-                } else {
-                    addon.color
-                },
+                if focused { SpPalette::FOCUS_INK } else { addon.color },
             );
         }
-
-        x = pill_rect.right()
-            + if idx + 1 < tabs.len() {
-                tab_gap
-            } else {
-                flank_gap
-            };
     }
 
-    let rb_rect = Rect::from_min_size(pos2(x, cy - glyph_h * 0.5), vec2(rb_w, glyph_h));
-    glyphs::paint_glyph(p, rb_rect, rb_glyph, family, flank_style, s);
+    if fit.shoulders {
+        let rb_rect = Rect::from_min_size(
+            pos2(x - fit.gap + flank_gap, cy - glyph_h * 0.5),
+            vec2(rb_w, glyph_h),
+        );
+        glyphs::paint_glyph(p, rb_rect, rb_glyph, family, flank_style, s);
+    }
 }
 
 /// Category-specific layout for the four detail tabs. First drop the optional
@@ -421,10 +509,13 @@ pub(super) fn paint_detail_tab_strip(
     mut state: impl FnMut(usize, Rect, Rect) -> TabState,
 ) {
     let DetailTabStyle { scale: s, high_contrast, .. } = style;
-    if !primitives::rect_is_finite(strip) {
+    if !primitives::rect_is_finite(strip) || !strip.is_positive() {
         return;
     }
     let clipped = clip.intersect(strip).intersect(p.clip_rect());
+    if !clipped.is_positive() {
+        return;
+    }
     let p = p.with_clip_rect(clipped);
     // The dsh44 detail golden has the same 34px face on first paint and
     // after scrolling, with 16px side padding and an approximately 2px gap.
@@ -558,3 +649,69 @@ fn detail_stock_tab_label(
     p.layout_job(job)
 }
 
+
+#[cfg(test)]
+mod w37_tab_band_tests {
+    use super::*;
+
+    #[test]
+    fn w37_tab_band_uses_one_visible_lane_for_input_and_selected_ink() {
+        use egui::epaint::Shape;
+
+        let labels = [
+            "\u{6599}\u{7406}\u{6d4b}\u{8bd5}",
+            "\u{0645}\u{0631}\u{062d}\u{0628}\u{0627} localized text that is extremely long",
+            "\u{1f469}\u{200d}\u{1f680}\u{1f31f}",
+            "Localized and counted",
+        ];
+        let tabs = labels.map(|label| SpTabItem {
+            id: Id::new(label),
+            label,
+            count: Some(12345),
+            unread_dot: true,
+        });
+        for (scale, dpr) in [(1.0, 1.0), (1.25, 1.0), (1.5, 1.5), (1.42, 1.42)] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(dpr);
+            for (width, selected) in [(0.0, 0), (1.0, 3), (65.0, 2), (150.0, 1), (600.0, 0)] {
+                let band = Rect::from_min_size(pos2(35.0, 40.0), vec2(width, 32.0 * scale));
+                let mut hits = Vec::new();
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    paint_tab_bar(
+                        ui.painter(), band, &tabs, selected, GlyphFamily::SteamDeck, scale,
+                        None, SpTabStyle::Standard, false, [SteamGlyph::Lb, SteamGlyph::Rb],
+                        |idx, hit, clip| {
+                            assert!(hit.is_positive());
+                            assert!(clip.contains_rect(hit));
+                            hits.push((idx, hit));
+                            TabState::default()
+                        },
+                    );
+                });
+                if width == 0.0 {
+                    assert!(hits.is_empty());
+                } else {
+                    assert_eq!(hits.len(), tabs.len(), "{width}@{scale}");
+                    let tab = hits[selected].1;
+                    for pair in hits.windows(2) {
+                        assert!(pair[0].1.right() <= pair[1].1.left());
+                    }
+                    assert!(output.shapes.iter().any(|shape| match &shape.shape {
+                        Shape::Rect(shape) if shape.fill == SpPalette::SURFACE_TRANSLUCENT_15 => {
+                            (shape.rect.left() - tab.left()).abs() < 0.001
+                                && (shape.rect.right() - tab.right()).abs() < 0.001
+                        }
+                        _ => false,
+                    }), "selected ink must track the currently registered lane: {width}@{scale}");
+                }
+                output.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w37_detail_zero_width_has_no_spurious_logical_pixel() {
+        let view = Rect::from_min_size(pos2(35.0, 40.0), vec2(0.0, 32.0));
+        assert_eq!(detail_tab_content_span(view, 1.5), (35.0, 0.0));
+    }
+}
