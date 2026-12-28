@@ -5,8 +5,6 @@
 use model::{AppId, SteamId};
 use net::Connection;
 
-/// Your discovery queue (Steam keeps it until you've been through it; with
-/// `rebuild` you get a fresh one).
 /// Shared admission for native scoped queue commands and their companion receipt.
 pub(crate) fn scoped_queue_current(owner:SteamId, epoch:u64, current_owner:SteamId, current_epoch:u64,
     online:bool, request:&std::sync::Weak<()>) -> bool {
@@ -26,6 +24,33 @@ fn w43_discovery_queue_scoped_identity_and_lifetime() {
     assert!(!scoped_queue_current(7,9,7,9,true,&request));
 }
 
+#[cfg(test)]
+#[test]
+fn w43_discovery_followed_receipt_is_current_and_legacy_stays_compatible() {
+    use crate::{Event,Link,State};
+    let mut state=State::default();
+    state.apply(&Event::LoggedIn{steam_id:7,account:"fixture".into()});
+    state.apply(&Event::LaunchEpoch{owner:7,epoch:11});
+    state.apply(&Event::Link(Link::Online));
+    state.apply(&Event::FollowedApps(vec![1]));
+    let token=std::sync::Arc::new(());
+    let request=std::sync::Arc::downgrade(&token);
+    let event=|owner,launch_epoch,ids| Event::DiscoveryQueueFollowedScoped{
+        owner,launch_epoch,request:request.clone(),ids};
+    state.apply(&event(7,10,vec![99]));
+    state.apply(&event(9,11,vec![99]));
+    assert!(state.followed_apps.contains(&1));
+    state.apply(&event(7,11,vec![2]));
+    assert!(state.followed_apps.contains(&2)&&!state.followed_apps.contains(&1));
+    drop(token);
+    state.apply(&event(7,11,vec![99]));
+    assert!(!state.followed_apps.contains(&99));
+    state.apply(&Event::FollowedApps(vec![3]));
+    assert!(state.followed_apps.contains(&3));
+}
+
+/// Your discovery queue (Steam keeps it until you've been through it; with
+/// `rebuild` you get a fresh one).
 pub async fn queue(conn: &Connection, country: &str, rebuild: bool) -> Result<Vec<AppId>, String> {
     if rebuild {
         // Like going through the queue on Steam: the games in it count as
