@@ -32,6 +32,11 @@ fn select(root: &Path, name: &str, required: &[(&str, &str)]) -> String {
         }
     }
     assert_eq!(used.len(), required.len(), "missing selection in {name}");
+    assert_test_safe(&code);
+    code
+}
+
+fn assert_test_safe(code: &str) {
     // Deliberately leave the process gate, authentication, network connector
     // and real filesystem inventory outside the test executable.
     for forbidden in [
@@ -49,6 +54,51 @@ fn select(root: &Path, name: &str, required: &[(&str, &str)]) -> String {
             "unexpected production access in selected declaration"
         );
     }
+}
+
+// The standalone contact tests must see the same two-level module boundary
+// as host::touch in the product. Select the real pure hit-map declaration and
+// its inherent implementation; importing the whole renderer would also bring
+// in the host/network integration tests.
+fn touch_presentation(root: &Path) -> String {
+    let path = root.join("renderer.rs");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let text = fs::read_to_string(&path).expect("production renderer");
+    let file = syn::parse_file(&text).expect("renderer Rust syntax");
+    let mut modules = file.items.iter().filter_map(|item| match item {
+        Item::Mod(module) if module.ident == "presentation" => Some(module),
+        _ => None,
+    });
+    let module = modules.next().expect("production presentation module");
+    assert!(modules.next().is_none(), "duplicate presentation module");
+    let (_, items) = module.content.as_ref().expect("inline presentation module");
+
+    let mut declaration = None;
+    let mut methods = None;
+    for item in items {
+        match item {
+            Item::Struct(value) if value.ident == "TextureHitMap" => {
+                assert!(declaration.replace(item).is_none(), "duplicate TextureHitMap declaration");
+            }
+            Item::Impl(value)
+                if value.trait_.is_none()
+                    && matches!(&*value.self_ty, syn::Type::Path(path)
+                        if path.qself.is_none() && path.path.is_ident("TextureHitMap")) =>
+            {
+                assert!(methods.replace(item).is_none(), "duplicate TextureHitMap implementation");
+            }
+            _ => {}
+        }
+    }
+    let mut code = String::from("use egui::{Pos2, Rect};\n");
+    for item in [
+        declaration.expect("production TextureHitMap declaration"),
+        methods.expect("production TextureHitMap methods"),
+    ] {
+        code.push_str(&item.to_token_stream().to_string());
+        code.push('\n');
+    }
+    assert_test_safe(&code);
     code
 }
 
@@ -89,6 +139,7 @@ fn main() {
             .unwrap();
         }
     }
+    fs::write(out.join("touch_presentation.rs"), touch_presentation(&root)).unwrap();
     let process_guard = repo.join("apps/desktop/src/bigpicture/system/process_guard.rs");
     assert!(process_guard.symlink_metadata().unwrap().is_file());
     println!("cargo:rerun-if-changed={}", process_guard.display());

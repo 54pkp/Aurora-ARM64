@@ -1,36 +1,71 @@
-//! Include only the pure production contact mapper in this test target.
-//! That also runs the in-tree tests beside host/touch.rs without starting
-//! the WebKit bridge or compiling the Loader's network integration tests.
+//! Include only the pure production contact mapper and its real hit-map
+//! dependency. Keep the same sibling module layout as the product so the
+//! in-tree tests compile without starting the renderer or Loader.
 #![cfg(test)]
 
-include!(concat!(env!("OUT_DIR"), "/touch_module.rs"));
+mod decky {
+    mod renderer {
+        pub(super) mod presentation {
+            include!(concat!(env!("OUT_DIR"), "/touch_presentation.rs"));
+        }
+    }
 
-use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+    mod host {
+        include!(concat!(env!("OUT_DIR"), "/touch_module.rs"));
 
-#[test]
-fn a_scaled_panel_maps_a_tap_to_the_last_visible_webkit_pixel() {
-    let ui_rect = Rect::from_min_size(pos2(20., 30.), vec2(720., 384.));
-    let button = |pressed| Event::PointerButton {
-        pos: ui_rect.max,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers: Default::default(),
-    };
-    let ctx = Context::default();
-    let input = RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
-        events: vec![button(true), button(false), Event::PointerGone],
-        ..RawInput::default()
-    };
-    let mut contact = None;
-    let mut batch = touch::Batch::default();
-    ctx.run_ui(input, |ui| {
-        batch = ui
-            .input(|input| touch::collect(&mut contact, input, ui_rect, ui_rect, [480, 256], 1.5));
-    })
-    .textures_delta
-    .clear();
-    assert_eq!(batch.events, [("down", [479, 255]), ("up", [479, 255])]);
-    assert_eq!(batch.tap, Some(true));
-    assert!(batch.wheel.is_none() && contact.is_none());
+        use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+        fn scaled_tap(ui_rect: Rect, pos: Pos2) -> (touch::Batch, bool) {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let ctx = Context::default();
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 480.))),
+                events: vec![button(true), button(false), Event::PointerGone],
+                ..RawInput::default()
+            };
+            let mut contact = None;
+            let mut batch = touch::Batch::default();
+            ctx.run_ui(input, |ui| {
+                batch = ui.input(|input| {
+                    touch::collect(&mut contact, input, ui_rect, ui_rect, [480, 256], 1.5)
+                });
+            })
+            .textures_delta
+            .clear();
+            (batch, contact.is_none())
+        }
+
+        #[test]
+        fn a_scaled_panel_maps_a_tap_to_the_last_visible_webkit_pixel() {
+            let ui_rect = Rect::from_min_size(pos2(20., 30.), vec2(720., 384.));
+            // The quad is half-open: the last visible pixel is still
+            // reachable, but the exact right and bottom edges are not.
+            let inside = ui_rect.max - vec2(0.25, 0.25);
+            let (batch, released) = scaled_tap(ui_rect, inside);
+            assert_eq!(batch.events, [("down", [479, 255]), ("up", [479, 255])]);
+            assert_eq!(batch.tap, Some(true));
+            assert!(batch.wheel.is_none() && released);
+        }
+
+        #[test]
+        fn a_scaled_panel_rejects_the_exclusive_right_and_bottom_edges() {
+            let ui_rect = Rect::from_min_size(pos2(20., 30.), vec2(720., 384.));
+            let inside = ui_rect.max - vec2(0.25, 0.25);
+            for pos in [
+                ui_rect.max,
+                pos2(ui_rect.max.x, inside.y),
+                pos2(inside.x, ui_rect.max.y),
+            ] {
+                let (batch, released) = scaled_tap(ui_rect, pos);
+                assert!(batch.events.is_empty());
+                assert_eq!(batch.tap, Some(false));
+                assert!(batch.wheel.is_none() && released);
+            }
+        }
+    }
 }
