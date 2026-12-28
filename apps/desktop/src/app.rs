@@ -1184,6 +1184,17 @@ pub struct Prefs {
     screenshot_ui_pending: Option<ScreenshotUiEdit>,
     #[serde(skip)]
     screenshot_ui_failed: Option<ScreenshotUiEdit>,
+    /// Local managed-game network sharing preference, never an IP address.
+    #[serde(default, deserialize_with = "deserialize_network_share_modes")]
+    bp_steam_networking_share_ip: std::collections::BTreeMap<u64, u8>,
+    #[serde(skip)]
+    network_share_pending: Option<NetworkShareEdit>,
+    #[serde(skip)]
+    network_share_failed: Option<NetworkShareEdit>,
+    #[serde(skip)]
+    network_share_guards: std::collections::BTreeMap<u64, u8>,
+    #[serde(skip)]
+    network_share_publication: Option<NetworkSharePublication>,
     pub bigpicture_swap_ab: bool,
     pub bigpicture_instant_menus: bool,
     pub(crate) display_resolution: DisplayResolutionPrefs,
@@ -1360,6 +1371,326 @@ impl Prefs {
         } else if verifying_safe_off && observed == Some((false, 0)) {
             self.screenshot_ui_failed = None;
         }
+    }
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NetworkShareEdit {
+    scope: ScreenshotUiScope,
+    before_saved: Option<u8>,
+    desired: u8,
+    tighten: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NetworkSharePublication {
+    scope: Option<ScreenshotUiScope>,
+    mode: u8,
+    confirmed: bool,
+    attempted_at: std::time::Instant,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NetworkShareView {
+    pub(crate) mode: u8,
+    pub(crate) pending: Option<u8>,
+    pub(crate) failed: Option<u8>,
+    pub(crate) published: bool,
+}
+
+pub(crate) fn network_share_valid(mode: u8) -> bool { mode <= 3 }
+
+/// Default inherits the existing policy; its relation to Friends is not
+/// necessarily known. Only provably narrower choices skip extra confirmation.
+pub(crate) fn network_share_requires_confirmation(before: u8, desired: u8) -> bool {
+    before != desired && desired != 1 && !(before == 3 && matches!(desired, 0 | 2))
+}
+
+fn deserialize_network_share_modes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<u64, u8>, D::Error> {
+    use serde::Deserialize;
+    let raw = std::collections::BTreeMap::<u64, serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.into_iter().filter_map(|(owner, value)| {
+        let mode = value.as_u64().and_then(|n| u8::try_from(n).ok())?;
+        (owner != 0 && network_share_valid(mode)).then_some((owner, mode))
+    }).collect())
+}
+
+impl Prefs {
+    fn network_share_mode(&self, owner: u64) -> u8 {
+        self.network_share_guards.get(&owner)
+            .or_else(|| self.bp_steam_networking_share_ip.get(&owner))
+            .copied().filter(|mode| network_share_valid(*mode)).unwrap_or(0)
+    }
+
+    pub(crate) fn network_share_view(&self, scope: Option<ScreenshotUiScope>) -> NetworkShareView {
+        let Some(scope) = scope else { return NetworkShareView::default() };
+        let mode = self.network_share_mode(scope.owner);
+        NetworkShareView {
+            mode,
+            pending: self.network_share_pending.filter(|edit| edit.scope == scope).map(|edit| edit.desired),
+            failed: self.network_share_failed.filter(|edit| edit.scope == scope).map(|edit| edit.desired)
+                .or_else(|| (!self.network_share_pending.is_some_and(|edit| edit.scope == scope))
+                    .then(|| self.network_share_guards.get(&scope.owner).copied()).flatten()),
+            published: self.network_share_publication.is_some_and(|p|
+                p.scope == Some(scope) && p.mode == mode && p.confirmed),
+        }
+    }
+
+    fn request_network_share(&mut self, scope: ScreenshotUiScope, shown: NetworkShareView,
+        desired: u8, confirmed_relaxation: bool) -> bool {
+        if scope.owner == 0 || scope.epoch == 0 || !network_share_valid(desired)
+            || self.network_share_view(Some(scope)) != shown
+            || (network_share_requires_confirmation(shown.mode, desired) && !confirmed_relaxation)
+        { return false; }
+        if let Some(pending) = self.network_share_pending {
+            if pending.scope != scope { return false; }
+            if desired == shown.mode && pending.desired != shown.mode {
+                // Explicit cancellation of a not-yet-authorized relaxation.
+                self.network_share_pending = None;
+                return true;
+            }
+            // Narrowing may supersede any older pending edit; a broader
+            // choice cannot jump ahead of a pending write.
+            if desired == shown.mode || network_share_requires_confirmation(shown.mode, desired) {
+                return false;
+            }
+        }
+        if desired == shown.mode && shown.failed.is_none() && shown.published { return false; }
+        let changed_tighten = desired != shown.mode && !network_share_requires_confirmation(shown.mode, desired);
+        let retry_tighten = self.network_share_guards.get(&scope.owner) == Some(&desired);
+        let tighten = changed_tighten || retry_tighten;
+        if tighten {
+            // A narrowing takes effect before any persistence attempt and
+            // cannot revive a more permissive previous live value on failure.
+            self.network_share_guards.insert(scope.owner, desired);
+        }
+        if desired == shown.mode && !shown.published {
+            self.network_share_publication = None; // explicit retry only
+        }
+        self.network_share_failed = None;
+        self.network_share_pending = Some(NetworkShareEdit {
+            scope, before_saved: self.bp_steam_networking_share_ip.get(&scope.owner).copied(),
+            desired, tighten,
+        });
+        true
+    }
+
+    fn reconcile_network_share(&mut self, current: Option<ScreenshotUiScope>,
+        mut publish: impl FnMut(u64, u8) -> bool)
+    {
+        if self.network_share_pending.is_some_and(|edit| Some(edit.scope) != current) {
+            self.network_share_failed = self.network_share_pending.take();
+        }
+        let mode = current.map_or(0, |scope| self.network_share_mode(scope.owner));
+        let now = std::time::Instant::now();
+        if self.network_share_publication.is_some_and(|p| p.scope == current && p.mode == mode
+            && (current.is_some() || p.confirmed
+                || now.saturating_duration_since(p.attempted_at) < std::time::Duration::from_secs(2)))
+        {
+            return; // no per-frame republish; failed logout clear retries slowly
+        }
+        let scope_changed = self.network_share_publication.is_none_or(|p| p.scope != current);
+        let cleared = !(scope_changed || current.is_none()) || publish(0, 0);
+        let confirmed = if let Some(scope) = current {
+            if cleared && publish(scope.owner, mode) { true }
+            else {
+                // Do not leave an earlier broader publication after failure.
+                let _ = publish(0, 0);
+                false
+            }
+        } else { cleared };
+        self.network_share_publication = Some(NetworkSharePublication { scope: current, mode, confirmed, attempted_at: now });
+    }
+
+    fn save_network_share_transaction(&mut self, current: Option<ScreenshotUiScope>,
+        mut write_read: impl FnMut(&mut Self, u64, bool) -> Option<u8>)
+    {
+        let Some(edit) = self.network_share_pending.take() else { return };
+        let owner = edit.scope.owner;
+        if current != Some(edit.scope) || !network_share_valid(edit.desired)
+            || self.bp_steam_networking_share_ip.get(&owner).copied() != edit.before_saved
+        {
+            self.network_share_failed = Some(edit);
+            return;
+        }
+        // The tentative relaxation is only in the synchronous serialize/get
+        // callback; no call to the publication ABI occurs inside it.
+        self.bp_steam_networking_share_ip.insert(owner, edit.desired);
+        if write_read(self, owner, true) == Some(edit.desired) {
+            self.network_share_guards.remove(&owner);
+            self.network_share_failed = None;
+            return;
+        }
+        if edit.tighten {
+            self.network_share_guards.insert(owner, edit.desired);
+            // Keep the narrower value even if readback fails. One safe
+            // repeat writes the same explicit narrower choice, not the old
+            // broader one. Never mark success without exact readback.
+            if write_read(self, owner, true) == Some(edit.desired) {
+                self.network_share_guards.remove(&owner);
+                self.network_share_failed = None;
+                return;
+            }
+        } else {
+            if let Some(old) = edit.before_saved { self.bp_steam_networking_share_ip.insert(owner, old); }
+            else { self.bp_steam_networking_share_ip.remove(&owner); }
+            // A failed relaxation never publishes the speculative value.
+            let _ = write_read(self, owner, false);
+        }
+        self.network_share_failed = Some(edit);
+    }
+}
+
+fn publish_network_share_policy(owner: u64, mode: u8) -> bool {
+    #[cfg(not(test))]
+    { client::publish_steam_networking_share_ip(owner, mode) }
+    #[cfg(test)]
+    { let _ = (owner, mode); false }
+}
+
+
+#[cfg(test)]
+mod network_share_tests {
+    use super::*;
+
+    fn scope(owner: u64, epoch: u64) -> ScreenshotUiScope {
+        ScreenshotUiScope::synthetic(owner, epoch, Some(13))
+    }
+
+    #[derive(Default)]
+    struct MemoryStorage(std::collections::BTreeMap<String,String>);
+    impl eframe::Storage for MemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> { self.0.get(key).cloned() }
+        fn set_string(&mut self, key: &str, value: String) { self.0.insert(key.into(), value); }
+        fn remove_string(&mut self, key: &str) { self.0.remove(key); }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn w50_network_share_real_eframe_memory_serialization_and_readback() {
+        let mut prefs = Prefs::default();
+        let mut storage = MemoryStorage::default();
+        let a = scope(7, 1);
+        prefs.reconcile_network_share(Some(a), |_,_| true);
+        assert!(prefs.request_network_share(a, prefs.network_share_view(Some(a)), 2, true));
+        prefs.save_network_share_transaction(Some(a), |p,owner,verify| {
+            eframe::set_value(&mut storage, "prefs", p);
+            if verify {
+                eframe::get_value::<Prefs>(&storage, "prefs")
+                    .and_then(|observed| observed.bp_steam_networking_share_ip.get(&owner).copied())
+            } else { None }
+        });
+        assert_eq!(prefs.network_share_view(Some(a)).mode, 2);
+        let observed: Prefs = eframe::get_value(&storage, "prefs").unwrap();
+        assert_eq!(observed.network_share_view(Some(a)).mode, 2);
+        assert_eq!(observed.network_share_view(Some(scope(8, 1))).mode, 0);
+        assert!(observed.network_share_pending.is_none());
+        assert!(observed.network_share_publication.is_none());
+    }
+
+    #[test]
+    fn w50_network_share_owner_bounds_and_conservative_confirmation_order() {
+        let prefs: Prefs = serde_json::from_str(r#"{"bp_steam_networking_share_ip":{"0":3,"7":2,"8":9,"9":"invalid"}}"#).unwrap();
+        assert_eq!(prefs.network_share_view(Some(scope(7,1))).mode, 2);
+        assert_eq!(prefs.network_share_view(Some(scope(8,1))).mode, 0);
+        assert_eq!(prefs.network_share_view(Some(scope(9,1))).mode, 0);
+        assert_eq!(prefs.network_share_view(None).mode, 0);
+        assert!(!prefs.bp_steam_networking_share_ip.contains_key(&0));
+        for from in 0..=3 {
+            assert!(!network_share_requires_confirmation(from, 1));
+            assert!(!network_share_requires_confirmation(from, from));
+        }
+        for (before, after) in [(0,2),(2,0),(0,3),(1,0),(1,2),(1,3),(2,3)] {
+            assert!(network_share_requires_confirmation(before, after));
+        }
+        assert!(!network_share_requires_confirmation(3,2));
+        assert!(!network_share_requires_confirmation(3,0));
+        assert!(!network_share_valid(4));
+    }
+
+    #[test]
+    fn w50_network_share_only_verified_relaxation_publishes_narrowing_is_immediate() {
+        let mut prefs = Prefs::default();
+        let a = scope(7, 1);
+        let b = scope(8, 1);
+        let mut calls = Vec::new();
+        prefs.reconcile_network_share(Some(a), |owner, mode| { calls.push((owner, mode)); true });
+        assert_eq!(calls, vec![(0,0),(7,0)]);
+        prefs.reconcile_network_share(Some(a), |_,_| panic!("identical frame"));
+        let shown = prefs.network_share_view(Some(a));
+        assert!(!prefs.request_network_share(a, shown, 4, true));
+        assert!(!prefs.request_network_share(a, shown, 3, false));
+        assert!(prefs.request_network_share(a, shown, 3, true));
+        assert_eq!(prefs.network_share_view(Some(a)).mode, 0);
+        prefs.reconcile_network_share(Some(a), |_,_| panic!("unverified broader request"));
+        prefs.save_network_share_transaction(Some(a), |_,_,_| Some(0));
+        assert_eq!(prefs.network_share_view(Some(a)).mode, 0);
+        assert_eq!(prefs.network_share_view(Some(a)).failed, Some(3));
+        assert!(prefs.request_network_share(a, prefs.network_share_view(Some(a)), 3, true));
+        prefs.save_network_share_transaction(Some(a), |p,owner,verify| {
+            assert!(verify);
+            p.bp_steam_networking_share_ip.get(&owner).copied()
+        });
+        assert_eq!(prefs.network_share_view(Some(a)).mode, 3);
+        assert!(!prefs.network_share_view(Some(a)).published);
+        prefs.reconcile_network_share(Some(a), |owner, mode| { calls.push((owner,mode)); true });
+        assert_eq!(calls.last(), Some(&(7,3)));
+        assert!(prefs.network_share_view(Some(a)).published);
+        assert!(prefs.request_network_share(a, prefs.network_share_view(Some(a)), 1, false));
+        assert_eq!(prefs.network_share_view(Some(a)).mode, 1);
+        prefs.reconcile_network_share(Some(a), |owner,mode| { calls.push((owner,mode)); true });
+        assert_eq!(calls.last(), Some(&(7,1)));
+        prefs.save_network_share_transaction(Some(a), |_,_,_| None);
+        assert_eq!(prefs.network_share_view(Some(a)).mode, 1);
+        assert_eq!(prefs.network_share_view(Some(a)).failed, Some(1));
+        prefs.reconcile_network_share(Some(b), |owner,mode| { calls.push((owner,mode)); true });
+        assert_eq!(&calls[calls.len()-2..], &[(0,0),(8,0)]);
+        let reacquired = scope(7,2);
+        prefs.reconcile_network_share(Some(reacquired), |owner,mode| { calls.push((owner,mode)); true });
+        assert_eq!(&calls[calls.len()-2..], &[(0,0),(7,1)]);
+        assert_eq!(prefs.network_share_view(Some(reacquired)).failed, Some(1));
+    }
+
+    #[test]
+    fn w50_network_share_cancel_supersede_and_old_generation_never_saves() {
+        let mut prefs = Prefs::default();
+        let a = scope(17, 9);
+        prefs.reconcile_network_share(Some(a), |_,_| true);
+        let shown = prefs.network_share_view(Some(a));
+        assert!(prefs.request_network_share(a, shown, 3, true));
+        let pending = prefs.network_share_view(Some(a));
+        assert_eq!(pending.pending, Some(3));
+        assert!(prefs.request_network_share(a, pending, 0, false)); // cancel broader
+        assert!(prefs.network_share_view(Some(a)).pending.is_none());
+        assert!(prefs.request_network_share(a, prefs.network_share_view(Some(a)), 3, true));
+        assert!(prefs.request_network_share(a, prefs.network_share_view(Some(a)), 1, false));
+        assert_eq!(prefs.network_share_view(Some(a)).mode, 1);
+        let later = scope(17, 10);
+        prefs.reconcile_network_share(Some(later), |_,_| true);
+        prefs.save_network_share_transaction(Some(later), |_,_,_| panic!("stale edit"));
+        assert_eq!(prefs.network_share_view(Some(later)).mode, 1);
+        assert_eq!(prefs.network_share_view(Some(later)).failed, Some(1));
+        assert!(!prefs.bp_steam_networking_share_ip.contains_key(&17));
+    }
+
+    #[test]
+    fn w50_network_share_failed_publication_clears_and_does_not_spin() {
+        let mut prefs = Prefs::default();
+        let a = scope(17, 1);
+        let mut calls = Vec::new();
+        prefs.reconcile_network_share(Some(a), |owner,mode| { calls.push((owner,mode)); owner == 0 });
+        assert_eq!(calls, vec![(0,0),(17,0),(0,0)]);
+        assert!(!prefs.network_share_view(Some(a)).published);
+        prefs.reconcile_network_share(Some(a), |_,_| panic!("no per-frame retry"));
+        let shown = prefs.network_share_view(Some(a));
+        assert!(prefs.request_network_share(a, shown, 0, false));
+        prefs.reconcile_network_share(Some(a), |_,_| true);
+        assert!(prefs.network_share_view(Some(a)).published);
+        prefs.reconcile_network_share(None, |owner,mode| { calls.push((owner,mode)); true });
+        assert_eq!(calls.last(), Some(&(0,0)));
     }
 }
 
@@ -1627,6 +1958,11 @@ impl Default for Prefs {
             menu_chord_failed: None,
             screenshot_ui_pending: None,
             screenshot_ui_failed: None,
+            bp_steam_networking_share_ip: Default::default(),
+            network_share_pending: None,
+            network_share_failed: None,
+            network_share_guards: Default::default(),
+            network_share_publication: None,
             bigpicture_swap_ab: false,
             bigpicture_instant_menus: false,
             display_resolution: DisplayResolutionPrefs::default(),
@@ -5059,6 +5395,14 @@ impl SteamApp {
                 // Includes re-authentication of the same account.
                 self.reset_voice_ptt();
             }
+            if matches!(&e, Event::LoggedIn { .. } | Event::LoggedOut { .. }
+                | Event::LoginFailed(_) | Event::LoginCancelled | Event::Connecting
+                | Event::ConnectionError { .. } | Event::LaunchEpoch { .. })
+            {
+                // Retire old authority before any new login/generation can
+                // become effective, including re-login to the same account.
+                self.clear_network_share();
+            }
             // Compare against the previous identity before applying the event.
             let switched = matches!(&e, Event::LoggedIn { steam_id, .. }
                 if self.state.steam_id != 0 && self.state.steam_id != *steam_id);
@@ -6499,6 +6843,33 @@ impl SteamApp {
 }
 
 impl SteamApp {
+    pub(crate) fn network_share_scope(&self) -> Option<ScreenshotUiScope> {
+        (!self.demo && !self.exiting && self.login.signing_in.is_none())
+            .then(|| ScreenshotUiScope::current(&self.state)).flatten()
+    }
+
+    fn sync_network_share(&mut self) {
+        let current = self.network_share_scope();
+        self.prefs.reconcile_network_share(current, publish_network_share_policy);
+    }
+
+    fn clear_network_share(&mut self) {
+        self.prefs.reconcile_network_share(None, publish_network_share_policy);
+    }
+
+    pub(crate) fn network_privacy_view(&self) -> NetworkShareView {
+        self.prefs.network_share_view(self.network_share_scope())
+    }
+
+    pub(crate) fn request_network_privacy(&mut self, scope: ScreenshotUiScope, shown: NetworkShareView,
+        desired: u8, confirmed_relaxation: bool) -> bool {
+        if self.network_share_scope() != Some(scope)
+            || !self.prefs.request_network_share(scope, shown, desired, confirmed_relaxation)
+        { return false; }
+        self.sync_network_share(); // immediate narrow; a broader value is still pending
+        true
+    }
+
     fn sync_client_preferences(&mut self, force: bool) {
         let revision = client::preferences_revision();
         if !force && self.preferences_revision == Some(revision) {
@@ -7388,6 +7759,7 @@ impl SteamApp {
                 } else {
                     self.close_exit_confirm();
                     self.exiting = true;
+                    self.clear_network_share();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -8522,6 +8894,7 @@ impl eframe::App for SteamApp {
         }
         let mut actions = Vec::new();
         self.drain_events(ctx, &mut actions);
+        self.sync_network_share();
         {
             use crate::bigpicture::steam_ui::chrome;
             let (login, game)=self.qam_identity_epochs();
@@ -8858,6 +9231,7 @@ impl eframe::App for SteamApp {
         self.sync_client_preferences(false);
         if !std::mem::take(&mut self.drained_in_logic) {
             self.drain_events(&ctx, &mut actions);
+            self.sync_network_share();
             self.handle_tray(&ctx, frame, &mut actions);
             if self.exiting && self.hidden {
                 return;
@@ -9357,6 +9731,20 @@ impl eframe::App for SteamApp {
                     .and_then(|observed| observed.bp_menu_chords.get(&owner).cloned())
             } else { None }
         });
+        let network_scope = self.network_share_scope();
+        self.prefs.save_network_share_transaction(network_scope, |prefs, owner, verify| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            prefs.with_save_snapshot(flags, precompile, |snapshot| {
+                eframe::set_value(storage, "prefs", snapshot);
+            });
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            eframe::set_value(storage, "prefs", prefs);
+            if verify {
+                eframe::get_value::<Prefs>(storage, "prefs")
+                    .and_then(|observed| observed.bp_steam_networking_share_ip.get(&owner).copied())
+            } else { None }
+        });
+        self.sync_network_share(); // only confirmed relaxation can change live publication
         // eframe restores its own "window" entry even with persist_window
         // off; an old maximized one reopened sign-in full screen. Blank it.
         storage.set_string("window", String::new());
@@ -9367,6 +9755,9 @@ impl eframe::App for SteamApp {
     /// left an invisible process behind, and the next launch handed itself to
     /// that stuck copy. Give the tasks a moment and stop waiting for them.
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        // Explicit final clear even if an earlier clear was unavailable.
+        self.prefs.network_share_publication = None;
+        self.clear_network_share();
         #[cfg(target_os = "linux")]
         self.reset_voice_ptt();
         drop(self.header_controller_observer.take());
