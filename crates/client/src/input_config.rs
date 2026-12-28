@@ -376,7 +376,7 @@ struct ActionRuntime {
     native: HashMap<u32, RuntimeActionReceipt>,
     legacy: HashMap<u32, RuntimeActionReceipt>,
     virtual_write: Option<VirtualActionWrite>,
-    native_write:HashMap<String,NativeWriteReceipt>,
+    native_write:HashMap<(String,NativeSource),NativeWriteReceipt>,
 }
 static ACTION_RUNTIME: OnceLock<Mutex<ActionRuntime>> = OnceLock::new();
 static ACTIVE_ACTIVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -392,6 +392,7 @@ fn latest_launch(runtime:&ActionRuntime,launch:&Arc<StagedActionLaunch>)->bool{
     launch.live.load(Acquire) && runtime.latest.get(&launch.key.app)
         .is_some_and(|latest|latest.ptr_eq(&Arc::downgrade(launch)))
 }
+#[derive(Clone)]
 struct CurrentAction {
     launch:Arc<StagedActionLaunch>,
     proof:Arc<ActionProof>,
@@ -1751,7 +1752,7 @@ impl BackPaddleBindings {
 
 /// The editor's twenty independently addressable sources. The variant includes
 /// side and slot; UI row offsets are never wire identifiers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all="snake_case")]
 #[repr(u8)]
 pub enum NativeSource {
@@ -2261,47 +2262,184 @@ fn active_game_controller_config_scoped(current:&CurrentAction,identity: &serde_
 /// A lookup never uses an identity from the setting as its own proof. The game
 /// foreground and layout digest come from the active launch, the device from
 /// the sole SDL handle and (when selected) the action set from the scoped handoff.
+#[derive(Clone)]
 pub(crate) struct NativeRoute {
     current:CurrentAction,scope:serde_json::Value,
+    // Only sources copied from an independently admitted old group use
+    // legacy_scope. Explicit V2 Unbound is still a V2-covered source.
+    legacy_scope:Option<serde_json::Value>,
+    legacy_sources:u32,
+    device_generation:Option<u32>,
     pub generation:(u64,u64,u64,u64),
     pub entries:BTreeMap<NativeSource,NativeTarget>,
     pub tuning:Option<ScopedAxisTuning>,
 }
 struct NativeWriteReceipt {
-    scope:serde_json::Value, sources:u32, generation:(u64,u64,u64,u64), at:Instant,
+    scope:serde_json::Value, target:NativeTarget, generation:(u64,u64,u64,u64),
+    device_generation:u32, launch:Weak<StagedActionLaunch>, proof:Weak<ActionProof>, at:Instant,
+}
+impl NativeWriteReceipt {
+    fn matches(&self,current:&CurrentAction,scope:&serde_json::Value,generation:u64,device_generation:u32,now:Instant)->bool {
+        self.scope==*scope && self.device_generation==device_generation
+            && self.launch.ptr_eq(&Arc::downgrade(&current.launch))
+            && self.proof.ptr_eq(&Arc::downgrade(&current.proof))
+            && self.generation==(current.active_epoch,current.launch.key.instance,current.proof.revision,generation)
+            && fresh(self.at,now,SDL_READY_MAX_AGE)
+    }
 }
 impl NativeRoute {
+    fn new(current:CurrentAction,scope:serde_json::Value,readback:u64,
+        entries:BTreeMap<NativeSource,NativeTarget>,tuning:Option<ScopedAxisTuning>,device_generation:Option<u32>)->Self {
+        let generation=(current.active_epoch,current.launch.key.instance,current.proof.revision,readback);
+        Self {current,scope,legacy_scope:None,legacy_sources:0,device_generation,generation,entries,tuning}
+    }
+    fn device_id(&self)->Option<&str> {
+        self.scope.get("device")?.get("id")?.as_str()
+    }
+    fn origin(&self,source:NativeSource)->Option<&serde_json::Value>{
+        self.entries.get(&source)?;
+        if (self.legacy_sources & source.bit())!=0 {self.legacy_scope.as_ref()}else{Some(&self.scope)}
+    }
     fn same_foreground(&self,runtime:&ActionRuntime)->bool {
         foreground_current(runtime,self.current.proof.app,Instant::now())
             .is_some_and(|current|same_publication(&current,&self.current))
     }
+    fn device_current(&self)->bool {
+        // The independent gyro-only route retains its dedicated producer gate.
+        // Button/axis routes must bind to this live physical vpad generation.
+        match self.device_generation{
+            Some(generation) if generation!=0=>self.device_id().and_then(crate::pads::action_input_device_generation)==Some(generation),
+            _=>self.entries.is_empty() && self.device_generation.is_none(),
+        }
+    }
     pub(crate) fn still_current(&self)->bool {
-        if game_config_cache().lock().map_or(true,|g|g.readback_generation!=self.generation.3){return false;}
+        if !self.device_current() || game_config_cache().lock().map_or(true,|g|g.readback_generation!=self.generation.3){return false;}
         action_runtime().lock().is_ok_and(|runtime|self.same_foreground(&runtime))
     }
+    fn retain_receipts(&self,runtime:&mut ActionRuntime,now:Instant){
+        let Some(id)=self.device_id() else{return;};
+        let Some(device_generation)=self.device_generation else{return;};
+        runtime.native_write.retain(|(device,source),w|fresh(w.at,now,SDL_READY_MAX_AGE) &&
+            (device!=id || (self.entries.get(source)==Some(&w.target) &&
+                w.target!=NativeTarget::Unbound && self.origin(*source).is_some_and(|scope|
+                    w.matches(&self.current,scope,self.generation.3,device_generation,now)))));
+    }
     pub(crate) fn receipt(&self,sources:u32) {
-        if sources==0{return;}
-        let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
-        if self.same_foreground(&runtime) {
-            let Some(id)=self.scope.get("device").and_then(|d|d.get("id")).and_then(|v|v.as_str()) else{return;};
-            runtime.native_write.retain(|_,w|fresh(w.at,Instant::now(),SDL_READY_MAX_AGE));
-            runtime.native_write.insert(id.to_owned(),NativeWriteReceipt{scope:self.scope.clone(),sources,generation:self.generation,at:Instant::now()});
+        if sources==0 || !self.device_current(){return;}
+        // Bind write acknowledgement to the same checked config read and
+        // foreground proof; unknown/contended state is not a receipt.
+        let Ok(mut runtime)=action_runtime().try_lock() else{return;};
+        if !self.same_foreground(&runtime) || !self.device_current(){return;}
+        let Ok(guard)=game_config_cache().try_lock() else{return;};
+        if guard.readback_generation!=self.generation.3{return;}
+        let Some(id)=self.device_id() else{return;};
+        let Some(device_generation)=self.device_generation else{return;};
+        let now=Instant::now();
+        self.retain_receipts(&mut runtime,now);
+        for (&source,&target) in &self.entries {
+            if (sources & source.bit())==0 || target==NativeTarget::Unbound{continue;}
+            let Some(scope)=self.origin(source) else{continue;};
+            runtime.native_write.insert((id.to_owned(),source),NativeWriteReceipt {
+                scope:scope.clone(),target,generation:self.generation,device_generation,
+                launch:Arc::downgrade(&self.current.launch),proof:Arc::downgrade(&self.current.proof),at:now,
+            });
         }
     }
 }
-/// True only for a fresh, attributable kernel transition on the same active
-/// game/layout/device. Absence means "not witnessed", not proof of failure.
+/// The two saved scope formats differ intentionally. Bind a legacy slot and
+/// a V2 endpoint only through independently produced common device identity,
+/// then compare the actual producer generation (not a number from old JSON).
+fn same_native_device(v2:&serde_json::Value,legacy:&serde_json::Value)->bool {
+    valid_native_endpoint(v2) && valid_sdl_device(legacy)
+        && ["backend","id","vendor","product"].iter().all(|key|
+            v2.get(*key).is_some_and(|value|legacy.get(*key)==Some(value)))
+}
+fn compatible_native_sets(a:&serde_json::Value,b:&serde_json::Value)->bool{
+    let a=(a.get("set"),a.get("index"));let b=(b.get("set"),b.get("index"));
+    // An independently admitted layout-wide group may coexist with an exact
+    // selected set. Two distinct selected sets must never be mixed.
+    a==(None,None) || b==(None,None) || a==b
+}
+fn compatible_native_routes(v2:&NativeRoute,legacy:&NativeRoute)->bool{
+    v2.generation==legacy.generation && same_publication(&v2.current,&legacy.current)
+        && v2.device_generation.is_some() && v2.device_generation==legacy.device_generation
+        && v2.scope.get("scope_version").and_then(|v|v.as_u64())==Some(2)
+        && legacy.scope.get("scope_version").is_none()
+        && v2.legacy_scope.is_none() && legacy.legacy_scope.is_none()
+        && v2.scope.get("device").zip(legacy.scope.get("device")).is_some_and(|(a,b)|
+            same_native_device(a,b) && a.get("generation").and_then(|v|v.as_u64())==v2.device_generation.map(u64::from))
+        && ["account","game","choice","layout_sha256"].iter().all(|key|v2.scope.get(*key)==legacy.scope.get(*key))
+        && compatible_native_sets(&v2.scope,&legacy.scope)
+}
+fn merge_native_sources_exact(v2:&NativeRoute,legacy:&NativeRoute)->NativeRoute {
+    let mut combined=v2.clone();
+    if !compatible_native_routes(v2,legacy){return combined;}
+    // A present V2 entry, including explicit Unbound, shadows legacy only
+    // for that source. No invented receipt or group-wide overwrite.
+    for (&source,&target) in &legacy.entries {
+        if let std::collections::btree_map::Entry::Vacant(entry)=combined.entries.entry(source){
+            entry.insert(target);combined.legacy_sources|=source.bit();
+        }
+    }
+    if combined.legacy_sources!=0{combined.legacy_scope=Some(legacy.scope.clone());}
+    combined
+}
+/// Forget only this endpoint's measured source receipts when the host loses
+/// the route or the actual output write. The caller supplies its real id.
+fn clear_native_source_receipts(runtime:&mut ActionRuntime,device_id:&str){
+    runtime.native_write.retain(|(device,_),_|device!=device_id);
+}
+pub(crate) fn revoke_native_source_receipts(device_id:&str){
+    // Call only outside the host write/foreground locks. Once called,
+    // revoke this endpoint synchronously rather than leaving a fresh old bit.
+    if let Some(mut runtime)=ACTION_RUNTIME.get().and_then(|m|m.lock().ok()){
+        clear_native_source_receipts(&mut runtime,device_id);
+    }
+}
+/// Combine source authorizations, not configurations or action-set receipts.
+/// The sole-device legacy selection remains the caller's independent gate.
+fn merge_native_sources_admitted(v2:Option<&NativeRoute>,legacy:Option<&NativeRoute>,v2_live:bool,legacy_live:bool)->Option<NativeRoute>{
+    match v2{
+        Some(_) if !v2_live=>None, // known V2 loss is not legacy permission
+        Some(new)=>Some(match legacy.filter(|_|legacy_live){
+            Some(old)=>merge_native_sources_exact(new,old),
+            None=>new.clone(),
+        }),
+        None=>legacy.filter(|_|legacy_live).cloned(),
+    }.filter(|route|!route.entries.is_empty())
+}
+pub(crate) fn merge_native_sources(v2:Option<&NativeRoute>,legacy:Option<&NativeRoute>)->Option<NativeRoute>{
+    let combined=merge_native_sources_admitted(v2,legacy,
+        v2.is_some_and(NativeRoute::still_current),legacy.is_some_and(NativeRoute::still_current))
+        .filter(NativeRoute::still_current);
+    if let Some(route)=&combined{
+        if let Some(mut runtime)=ACTION_RUNTIME.get().and_then(|m|m.try_lock().ok()){
+            route.retain_receipts(&mut runtime,Instant::now());
+        }
+    }else{
+        // If both are absent, the host must revoke using its actual endpoint;
+        // never clear another independently active device as a side effect.
+        for route in v2.into_iter().chain(legacy){
+            if let Some(id)=route.device_id(){revoke_native_source_receipts(id);}
+        }
+    }
+    combined
+}
+/// True only for a fresh, attributable kernel transition on the exact source's
+/// original scope, current launch, current config and physical generation.
 pub fn native_binding_written(app:AppId,scope:&serde_json::Value,source:NativeSource)->bool {
     if app==0 || active_game_app_id()!=app{return false;}
-    let Some(generation)=GAME_CONTROLLER_CONFIG_CACHE.get().and_then(|m|m.try_lock().ok()).map(|g|g.readback_generation) else{return false;};
-    let Some(runtime)=ACTION_RUNTIME.get().and_then(|m|m.try_lock().ok()) else{return false;};
     let Some(id)=scope.get("device").and_then(|d|d.get("id")).and_then(|v|v.as_str()) else{return false;};
+    let Some(device_generation)=crate::pads::action_input_device_generation(id) else{return false;};
     if let Some(g)=scope.get("device").and_then(|d|d.get("generation")).and_then(|v|v.as_u64())
-        && crate::pads::action_input_device_generation(id).map(u64::from)!=Some(g){return false;}
-    let Some(w)=runtime.native_write.get(id) else{return false;};
-    let Some(current)=foreground_current(&runtime,app,Instant::now()) else{return false;};
-    w.scope==*scope && (w.sources & source.bit())!=0 && fresh(w.at,Instant::now(),SDL_READY_MAX_AGE) &&
-        w.generation==(current.active_epoch,current.launch.key.instance,current.proof.revision,generation)
+        && u64::from(device_generation)!=g{return false;}
+    let Some(runtime)=ACTION_RUNTIME.get().and_then(|m|m.try_lock().ok()) else{return false;};
+    let Some(w)=runtime.native_write.get(&(id.to_owned(),source)) else{return false;};
+    let now=Instant::now();
+    let Some(current)=foreground_current(&runtime,app,now) else{return false;};
+    let Some(cache)=GAME_CONTROLLER_CONFIG_CACHE.get().and_then(|m|m.try_lock().ok()) else{return false;};
+    if crate::pads::action_input_device_generation(id)!=Some(device_generation){return false;}
+    w.matches(&current,scope,cache.readback_generation,device_generation,now)
 }
 pub(crate) fn native_route(app:AppId,device:Option<&serde_json::Value>,selection:&ScopedActionSet)->Option<NativeRoute>{
     let device=device.filter(|d|valid_sdl_device(d))?;
@@ -2309,17 +2447,25 @@ pub(crate) fn native_route(app:AppId,device:Option<&serde_json::Value>,selection
     // runtime_action_set_for_device in this poll has refreshed the file cache.
     if !game_config_cache().lock().ok()?.native_groups.contains_key(&app){return None;}
     let current=current_action_publication(app)?;
+    let device_generation=crate::pads::action_input_device_generation(device.get("id")?.as_str()?)?;
     let scope=match selection {
-        ScopedActionSet::Ready(_,stamp) if same_publication(&stamp.current,&current) &&
-            stamp.identity.get("device")==Some(device)=>stamp.identity.clone(),
+        ScopedActionSet::Ready(_,stamp) if same_publication(&stamp.current,&current)=>{
+            let index=usize::try_from(stamp.identity.get("index")?.as_u64()?).ok()?;
+            let selected_device=stamp.identity.get("device")?;
+            if identity_for_current(&current,selected_device,index).as_ref()!=Some(&stamp.identity){return None;}
+            if selected_device!=device && (!same_native_device(selected_device,device)
+                || selected_device.get("generation").and_then(|v|v.as_u64())!=Some(u64::from(device_generation))){return None;}
+            // Derive the old identity from the same actual proof and old
+            // sole-device address; require its OWN stored native binding group.
+            independently_scoped_identity(&current.proof,device,index)?
+        }
         ScopedActionSet::Legacy=>serde_json::json!({"account":current.proof.account,"game":app,
             "choice":current.proof.choice,"layout_sha256":current.proof.digest,"device":device}),
         _=>return None,
     };
     let guard=game_config_cache().lock().ok()?;
     let group=guard.native_groups.get(&app)?.iter().find(|g|g.scope==scope)?;
-    Some(NativeRoute{generation:(current.active_epoch,current.launch.key.instance,current.proof.revision,guard.readback_generation),
-        entries:group.entries.clone(),tuning:None,scope,current})
+    Some(NativeRoute::new(current,scope,guard.readback_generation,group.entries.clone(),None,Some(device_generation)))
 }
 
 /// V2 route applies only to the independently enumerated current native
@@ -2345,8 +2491,8 @@ pub(crate) fn scoped_native_route(app:AppId,device:&serde_json::Value)->Option<N
     let entries=guard.native_groups.get(&app).and_then(|groups|groups.iter().find(|g|g.scope==scope)).map(|g|g.entries.clone()).unwrap_or_default();
     let tuning=guard.native_axes.get(&app).and_then(|groups|groups.iter().find(|g|g.scope==scope)).map(|g|g.tuning);
     if entries.is_empty() && tuning.is_none(){return None;}
-    Some(NativeRoute{generation:(current.active_epoch,current.launch.key.instance,current.proof.revision,guard.readback_generation),
-        entries,tuning,scope,current})
+    let device_generation=u32::try_from(device.get("generation")?.as_u64()?).ok()?;
+    Some(NativeRoute::new(current,scope,guard.readback_generation,entries,tuning,Some(device_generation)))
 }
 /// Independent physical IMU setting lookup, before either native pad or
 /// companion relative output. Deliberately not an action-set/binding lookup.
@@ -2360,8 +2506,7 @@ pub(crate) fn scoped_gyro_route(app:AppId,device:&serde_json::Value)->Option<Nat
     // catalog and deserializing every scope at input poll frequency.
     let tuning=guard.native_axes.get(&app)?.iter().find(|g|g.scope==scope)?.tuning;
     if tuning.gyro_mode==GyroBehaviorMode::Inherit{return None;}
-    Some(NativeRoute{generation:(current.active_epoch,current.launch.key.instance,current.proof.revision,guard.readback_generation),
-        entries:BTreeMap::new(),tuning:Some(tuning),scope,current})
+    Some(NativeRoute::new(current,scope,guard.readback_generation,BTreeMap::new(),Some(tuning),None))
 }
 
 #[test]
@@ -2704,6 +2849,117 @@ mod tests {
         assert!(a!=ActionLaunchKey::new(a.owner+1,7,42,"fixture-token-a",11).unwrap());
         assert!(a!=ActionLaunchKey::new(a.owner,7,42,"fixture-token-a",12).unwrap());
         assert_ne!(a.token_hash,"fixture-token-a");
+    }
+
+    fn w30_merge_fixture_current(copy:&str,instance:u64)->CurrentAction{
+        let document=LayoutDocument::parse(SAMPLE_VDF).unwrap();
+        let (_,sets)=parse_vdf_summary(&document.write());
+        let proof=Arc::new(ActionProof{app:42,account:10,revision:5,choice:BindingChoice::Auto,
+            digest:layout_sha256(&document),document,sets,steam_root:PathBuf::from("fixture-steam"),install_dir:PathBuf::from(copy)});
+        let launch=Arc::new(StagedActionLaunch{
+            key:ActionLaunchKey::new(76561197960265738,1,42,"fixture-token",instance).unwrap(),
+            proof:Arc::downgrade(&proof),live:AtomicBool::new(true),layout_ack:AtomicBool::new(false),
+            observation_floor:Mutex::new(Instant::now()),
+        });
+        CurrentAction{launch,proof,active_epoch:9}
+    }
+    fn w30_merge_fixture_routes(current:CurrentAction,device_id:&str,device_generation:u32)->(NativeRoute,NativeRoute){
+        use NativeSource as S;use NativeTarget as T;
+        let native=serde_json::json!({"backend":"SDL3","id":device_id,"vendor":1,"product":2,
+            "generation":device_generation,"epoch":"fixture-reader"});
+        let old=serde_json::json!({"backend":"SDL3","id":device_id,"vendor":1,"product":2,"slot":0,"transport":"Usb"});
+        let scope=scoped_native_base(current.launch.key.owner,current.launch.key.login_epoch,42,
+            &current.proof.choice,&current.proof.digest,&current.proof.install_dir,&native).unwrap();
+        let legacy=serde_json::json!({"account":current.proof.account,"game":42,"choice":current.proof.choice,
+            "layout_sha256":current.proof.digest,"device":old});
+        (NativeRoute::new(current.clone(),scope,11,BTreeMap::from([
+            (S::RightPadUp,T::Unbound),(S::RightStickClick,T::Y)]),None,Some(device_generation)),
+         NativeRoute::new(current,legacy,11,BTreeMap::from([
+            (S::LeftPadUp,T::A),(S::RightPadUp,T::B),(S::RightStickClick,T::X)]),None,Some(device_generation)))
+    }
+
+    #[test]
+    fn w30_native_merge_right_edit_left_legacy_and_explicit_unbound(){
+        use NativeSource as S;use NativeTarget as T;
+        let (v2,legacy)=w30_merge_fixture_routes(w30_merge_fixture_current("fixture-volume-a",1),"one",7);
+        assert!(compatible_native_routes(&v2,&legacy));
+        let route=merge_native_sources_admitted(Some(&v2),Some(&legacy),true,true).unwrap();
+        assert_eq!(route.entries,BTreeMap::from([(S::LeftPadUp,T::A),(S::RightPadUp,T::Unbound),(S::RightStickClick,T::Y)]));
+        assert_eq!(route.origin(S::LeftPadUp),Some(&legacy.scope));
+        assert_eq!(route.origin(S::RightPadUp),Some(&v2.scope));
+        assert_eq!(route.origin(S::RightStickClick),Some(&v2.scope));
+        assert_eq!(route.origin(S::LeftStickTouch),None);
+        // A layout-wide V2 edit can coexist with an independently admitted
+        // exact old set, but two differing selected sets cannot.
+        let mut old_set=legacy.clone();
+        old_set.scope["set"]="InGame".into();old_set.scope["index"]=0.into();
+        assert!(compatible_native_routes(&v2,&old_set));
+        let mut new_set=v2.clone();new_set.scope["set"]="Menu".into();new_set.scope["index"]=1.into();
+        assert!(!compatible_native_routes(&new_set,&old_set));
+        let only_v2=merge_native_sources_admitted(Some(&v2),None,true,false).unwrap();
+        assert_eq!(only_v2.entries,v2.entries); // second device never inherits the sole legacy lease
+        assert_eq!(merge_native_sources_admitted(None,Some(&legacy),false,true).unwrap().entries,legacy.entries);
+        assert!(merge_native_sources_admitted(Some(&v2),Some(&legacy),false,true).is_none());
+        assert!(merge_native_sources_admitted(None,Some(&legacy),false,false).is_none());
+        assert_eq!(merge_native_sources_admitted(Some(&v2),Some(&legacy),true,false).unwrap().entries,v2.entries);
+    }
+
+    #[test]
+    fn w30_native_merge_rejects_device_reconnect_copy_revision_and_generation(){
+        use NativeSource as S;
+        let current=w30_merge_fixture_current("fixture-volume-a",1);
+        let (v2,legacy)=w30_merge_fixture_routes(current.clone(),"one",7);
+        let (_,other_device)=w30_merge_fixture_routes(current.clone(),"two",8);
+        let (_,replug)=w30_merge_fixture_routes(current.clone(),"one",8);
+        let (_,other_copy)=w30_merge_fixture_routes(w30_merge_fixture_current("fixture-volume-b",2),"one",7);
+        let mut stale=legacy.clone();stale.generation.3+=1;
+        let mut old_layout=legacy.clone();old_layout.scope["layout_sha256"]="c".repeat(64).into();
+        let mut other_vendor=legacy.clone();other_vendor.scope["device"]["vendor"]=9.into();
+        for old in [&other_device,&replug,&other_copy,&stale,&old_layout,&other_vendor]{
+            assert!(!compatible_native_routes(&v2,old));
+            let route=merge_native_sources_exact(&v2,old);
+            assert!(!route.entries.contains_key(&S::LeftPadUp));
+            assert_eq!(route.entries,v2.entries);
+        }
+    }
+
+    fn w30_source_receipt(route:&NativeRoute,source:NativeSource,now:Instant)->NativeWriteReceipt{
+        NativeWriteReceipt{scope:route.origin(source).unwrap().clone(),target:route.entries[&source],
+            generation:route.generation,device_generation:route.device_generation.unwrap(),
+            launch:Arc::downgrade(&route.current.launch),proof:Arc::downgrade(&route.current.proof),at:now}
+    }
+
+    #[test]
+    fn w30_native_receipts_keep_exact_origin_and_revoke_only_named_device(){
+        use NativeSource as S;
+        let current=w30_merge_fixture_current("fixture-volume-a",1);
+        let (v2,legacy)=w30_merge_fixture_routes(current.clone(),"one",7);
+        let (other,_)=w30_merge_fixture_routes(current.clone(),"two",8);
+        let merged=merge_native_sources_exact(&v2,&legacy);
+        let now=Instant::now();
+        let mut runtime=ActionRuntime::default();
+        runtime.native_write.insert(("one".into(),S::LeftPadUp),w30_source_receipt(&legacy,S::LeftPadUp,now));
+        runtime.native_write.insert(("one".into(),S::RightPadUp),w30_source_receipt(&legacy,S::RightPadUp,now));
+        runtime.native_write.insert(("one".into(),S::RightStickClick),w30_source_receipt(&legacy,S::RightStickClick,now));
+        runtime.native_write.insert(("two".into(),S::RightStickClick),w30_source_receipt(&other,S::RightStickClick,now));
+        merged.retain_receipts(&mut runtime,now);
+        // Old source cannot testify for new scope or the explicit V2 clear.
+        assert!(runtime.native_write.contains_key(&("one".into(),S::LeftPadUp)));
+        assert!(!runtime.native_write.contains_key(&("one".into(),S::RightPadUp)));
+        assert!(!runtime.native_write.contains_key(&("one".into(),S::RightStickClick)));
+        let left=runtime.native_write.get(&("one".into(),S::LeftPadUp)).unwrap();
+        assert!(left.matches(&current,&legacy.scope,11,7,now));
+        assert!(!left.matches(&current,&v2.scope,11,7,now));
+        assert!(!left.matches(&current,&legacy.scope,12,7,now));
+        assert!(!left.matches(&current,&legacy.scope,11,8,now));
+        assert!(!left.matches(&w30_merge_fixture_current("fixture-volume-b",2),&legacy.scope,11,7,now));
+        assert!(!left.matches(&current,&legacy.scope,11,7,now+Duration::from_secs(1)));
+        let new=w30_source_receipt(&merged,S::RightStickClick,now);
+        assert!(new.matches(&current,&v2.scope,11,7,now));
+        assert!(!new.matches(&current,&legacy.scope,11,7,now));
+        clear_native_source_receipts(&mut runtime,"one");
+        assert!(runtime.native_write.contains_key(&("two".into(),S::RightStickClick)));
+        assert!(!runtime.native_write.keys().any(|(id,_)|id=="one"));
     }
 
     #[test]

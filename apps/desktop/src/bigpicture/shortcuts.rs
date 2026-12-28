@@ -2809,6 +2809,85 @@ fn scoped_detail(f: &mut Frame, owner: u64, key: Id)
     }).flatten()
 }
 
+/// Exactly one real local playback and one unique running library row may
+/// establish this card. Names, profile AppIds and PIDs are not identities.
+fn running_shortcut_row(
+    serial: u64, running_serials: &[u64], rows: Vec<crate::builtin::library::ShortcutRow>,
+) -> Option<crate::builtin::library::ShortcutRow> {
+    if serial == 0 || running_serials != [serial] { return None; }
+    let mut running = rows.iter().filter(|row| row.running);
+    let key = running.next()?.key;
+    if running.next().is_some() { return None; }
+    unique_shortcut_row(rows, key).filter(|row| row.running)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn running_menu_playback(bp: &BigPicture, f: &Frame) -> Option<(u64, u64, u64)> {
+    if !bp.active || f.app.demo || f.app.state.playing.is_some() { return None; }
+    let owner = super::identity::viewer(&f.app.state)?;
+    if owner == 0 || bp.shortcut_snapshot_owner != Some(owner) { return None; }
+    let super::Playback::Shortcut { serial, .. } = &bp.playback else { return None; };
+    if *serial == 0 { return None; }
+    Some((owner, f.app.qam_identity_epochs().0, *serial))
+}
+
+pub(super) fn running_menu_shortcut(bp: &BigPicture, f: &mut Frame)
+    -> Option<super::steam_ui::main_menu::MainMenuRunningShortcut>
+{
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        use super::steam_ui::main_menu::{MainMenuRunningShortcut, ShortcutRunningIdentity};
+        let (owner, login, serial) = running_menu_playback(bp, f)?;
+        let in_game = bp.in_game();
+        // Bracket two independent row reads with the actual running-instance
+        // snapshot; never consume the launch/exit event or derive a key from PID.
+        let (row, can_details) = with_library(f.app, f.actions, |lib, ctx| {
+            active_shortcut_count(lib, ctx.state, owner)?;
+            let first_serials: Vec<_> = lib.running_shortcuts().into_iter().map(|item| item.launch_id).collect();
+            let first = running_shortcut_row(serial, &first_serials, lib.shortcut_rows(ctx))?;
+            let second_rows = lib.shortcut_rows(ctx);
+            let second_serials: Vec<_> = lib.running_shortcuts().into_iter().map(|item| item.launch_id).collect();
+            let second = running_shortcut_row(serial, &second_serials, second_rows)?;
+            if first.key != second.key || active_shortcut_count(lib, ctx.state, owner).is_none() {
+                return None;
+            }
+            let can_details = !in_game && lib.resolve_shortcut_launch_by_key(second.key)
+                .is_some_and(|target| target.key == second.key);
+            Some((second, can_details))
+        }).flatten()?;
+        if running_menu_playback(bp, f) != Some((owner, login, serial))
+            || bp.in_game() != in_game || (!in_game && !can_details)
+        { return None; }
+        Some(MainMenuRunningShortcut {
+            identity: ShortcutRunningIdentity { owner, login, serial, key: row.key },
+            name: row.name,
+            in_game,
+            details_available: can_details,
+        })
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = (bp, f);
+        None
+    }
+}
+
+#[test]
+fn w30_running_shortcut_rejects_ambiguous_and_stale_instances() {
+    let a = Id::new("first-local-row");
+    let b = Id::new("second-local-row");
+    let row = |key, running| crate::builtin::library::ShortcutRow {
+        key, name: "same synthetic name".into(), running, custom_cover: None,
+    };
+    assert_eq!(running_shortcut_row(7, &[7], vec![row(a, false), row(b, true)]).unwrap().key, b);
+    assert!(running_shortcut_row(7, &[7, 8], vec![row(a, true)]).is_none());
+    assert!(running_shortcut_row(7, &[8], vec![row(a, true)]).is_none());
+    assert!(running_shortcut_row(7, &[7], vec![row(a, true), row(b, true)]).is_none());
+    assert!(running_shortcut_row(7, &[7], vec![row(a, true), row(a, false)]).is_none());
+    assert!(running_shortcut_row(7, &[7], vec![row(a, false)]).is_none());
+    assert!(running_shortcut_row(0, &[0], vec![row(a, true)]).is_none());
+}
+
 pub(super) fn scoped_shortcut_row(f: &mut Frame, owner: u64, key: Id)
     -> Option<crate::builtin::library::ShortcutRow>
 {

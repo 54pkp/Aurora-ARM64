@@ -33,7 +33,76 @@ impl NativeEndpoint {
 }
 type NativeEndpointSnapshot=(ActionDeviceInstant,Vec<NativeEndpoint>);
 static NATIVE_ENDPOINTS:OnceLock<Mutex<NativeEndpointSnapshot>>=OnceLock::new();
-static NATIVE_GYRO_ENDPOINTS:OnceLock<Mutex<NativeEndpointSnapshot>>=OnceLock::new();
+// Capability facts are parallel to the existing exact IMU roster, not
+// additional identity fields. A capability change cannot invalidate W29's
+// scoped gyro identity or make an InputPlumber companion a binding target.
+type NativeGyroSnapshot=(ActionDeviceInstant,Vec<NativeEndpoint>,Vec<GyroActivationCapabilities>);
+static NATIVE_GYRO_ENDPOINTS:OnceLock<Mutex<NativeGyroSnapshot>>=OnceLock::new();
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum GyroActivationCapability {
+    #[default]
+    Unknown,
+    Missing,
+    Supported,
+}
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct GyroActivationCapabilities {
+    pub trackpad_touch:GyroActivationCapability,
+    pub back_paddle:GyroActivationCapability,
+}
+
+impl GyroActivationCapabilities {
+    pub fn for_mode(self,mode:gyro::GyroActivation)->GyroActivationCapability {
+        match mode {
+            gyro::GyroActivation::StickTouch=>self.trackpad_touch,
+            gyro::GyroActivation::BackPaddle=>self.back_paddle,
+            _=>GyroActivationCapability::Supported,
+        }
+    }
+}
+
+/// A capability receipt from the same current physical SDL connection and
+/// motion source. Revalidate it at dispatch; a menu cannot inherit a new
+/// connection's capabilities, even when its model/path/name match.
+#[derive(Clone,Debug)]
+pub struct GyroActivationReceipt {
+    endpoint:NativeEndpoint,
+    capabilities:GyroActivationCapabilities,
+}
+impl GyroActivationReceipt {
+    pub fn capabilities(&self)->GyroActivationCapabilities{self.capabilities}
+    pub fn allows_now(&self,mode:gyro::GyroActivation)->bool {
+        let Some(guard)=NATIVE_GYRO_ENDPOINTS.get().and_then(|s|s.try_lock().ok()) else{return false;};
+        gyro_activation_receipt_current(&guard,&self.endpoint,mode)
+    }
+}
+
+fn gyro_activation_receipt_current(snapshot:&NativeGyroSnapshot,endpoint:&NativeEndpoint,mode:gyro::GyroActivation)->bool {
+    if snapshot.0.elapsed()>ActionDeviceDuration::from_millis(250)
+        || unique_native_endpoint(&snapshot.1,&endpoint.id,Some(endpoint.generation))!=Some(endpoint) {return false;}
+    snapshot.1.iter().position(|e|e==endpoint).and_then(|i|snapshot.2.get(i))
+        .is_some_and(|caps|caps.for_mode(mode)==GyroActivationCapability::Supported)
+}
+
+fn physical_gyro_activation_capabilities(
+    connected:bool, touchpads:Option<i32>, contact_query:Option<bool>,
+    sdl_paddles:Option<bool>, deck_paddles_authorized:bool, confirmed_aux_paddles:bool,
+)->GyroActivationCapabilities{
+    use GyroActivationCapability::*;
+    if !connected {return Default::default();}
+    let trackpad_touch=match touchpads {
+        Some(0)=>Missing,
+        Some(n) if n>0 && contact_query==Some(true)=>Supported,
+        _=>Unknown,
+    };
+    let back_paddle=if !deck_paddles_authorized {Unknown}
+        else if confirmed_aux_paddles || sdl_paddles==Some(true){Supported}
+        else if sdl_paddles==Some(false){Missing}
+        else{Unknown};
+    GyroActivationCapabilities{trackpad_touch,back_paddle}
+}
 /// Do not revive a stored connection ticket if the SDL reader's process is
 /// restarted and the native numeric IDs happen to be reused.
 fn native_endpoint_epoch()->Option<&'static str>{
@@ -72,9 +141,19 @@ pub fn scoped_native_editor_scope(owner:u64,login:u64,app:AppId,choice:&crate::B
 }
 /// A separate producer roster authorizes IMU editing only. In particular an
 /// InputPlumber-owned native companion cannot become an Aurora vpad/binding target.
-fn publish_native_gyro_endpoints(devices:Vec<NativeEndpoint>){
+fn publish_native_gyro_endpoints(devices:Vec<(NativeEndpoint,GyroActivationCapabilities)>){
     let now=ActionDeviceInstant::now();
-    *NATIVE_GYRO_ENDPOINTS.get_or_init(||Mutex::new((now,vec![]))).lock().unwrap_or_else(|e|e.into_inner())=(now,devices);
+    let (endpoints,caps)=devices.into_iter().unzip();
+    *NATIVE_GYRO_ENDPOINTS.get_or_init(||Mutex::new((now,vec![],vec![]))).lock().unwrap_or_else(|e|e.into_inner())=(now,endpoints,caps);
+}
+pub fn native_gyro_activation_receipt(pad:&DetectedController)->Option<GyroActivationReceipt>{
+    if pad.backend!="SDL3" || !pad.has_gyro{return None;}
+    let guard=NATIVE_GYRO_ENDPOINTS.get()?.try_lock().ok()?;
+    if guard.0.elapsed()>ActionDeviceDuration::from_millis(250){return None;}
+    let one=unique_native_endpoint(&guard.1,&pad.id,None)?;
+    if one.gyro_source.is_none() || one.vendor!=pad.vendor_id || one.product!=pad.product_id{return None;}
+    let index=guard.1.iter().position(|e|e==one)?;
+    Some(GyroActivationReceipt{endpoint:one.clone(),capabilities:*guard.2.get(index)?})
 }
 pub fn native_gyro_edit_endpoint(pad:&DetectedController)->Option<NativeEndpoint>{
     if pad.backend!="SDL3" || !pad.has_gyro{return None;}
@@ -1943,6 +2022,58 @@ impl NativeAxisGate {
     }
 }
 #[test]
+fn w30_gyro_physical_caps_are_capability_not_pressed_samples(){
+    use GyroActivationCapability::*;
+    let live=physical_gyro_activation_capabilities(true,Some(1),Some(true),Some(true),true,false);
+    assert_eq!(live.trackpad_touch,Supported);
+    assert_eq!(live.back_paddle,Supported);
+    let absent=physical_gyro_activation_capabilities(true,Some(0),None,Some(false),true,false);
+    assert_eq!(absent,GyroActivationCapabilities{trackpad_touch:Missing,back_paddle:Missing});
+    assert_eq!(physical_gyro_activation_capabilities(true,None,None,None,true,false),Default::default());
+    assert_eq!(physical_gyro_activation_capabilities(false,Some(1),Some(true),Some(true),true,true),Default::default());
+    let incomplete=physical_gyro_activation_capabilities(true,Some(1),Some(false),None,true,false);
+    assert_eq!(incomplete.trackpad_touch,Unknown);
+    assert_eq!(incomplete.back_paddle,Unknown);
+    let deck_unverified=physical_gyro_activation_capabilities(true,Some(2),Some(true),Some(true),false,false);
+    assert_eq!(deck_unverified.back_paddle,Unknown);
+    let bound_aux=physical_gyro_activation_capabilities(true,Some(0),None,Some(false),true,true);
+    assert_eq!(bound_aux.back_paddle,Supported);
+}
+
+#[test]
+fn w30_gyro_activation_receipt_refuses_other_connection_generation_and_stale_snapshot(){
+    use gyro::GyroActivation::{StickTouch,BackPaddle,AlwaysOn};
+    use GyroActivationCapability::*;
+    let endpoint=|id:&str,generation,source:&str|NativeEndpoint{
+        id:id.into(),generation,vendor:7,product:8,epoch:"fixture".into(),gyro_source:Some(source.into())
+    };
+    let a=endpoint("same-model-a",1,"sdl3:11");
+    let b=endpoint("same-model-b",2,"sdl3:22");
+    let yes=GyroActivationCapabilities{trackpad_touch:Supported,back_paddle:Missing};
+    let no=GyroActivationCapabilities{trackpad_touch:Missing,back_paddle:Supported};
+    // Reorder does not pick the first/default device or its distinct proof.
+    let snapshot=(ActionDeviceInstant::now(),vec![b.clone(),a.clone()],vec![no,yes]);
+    assert!(gyro_activation_receipt_current(&snapshot,&a,StickTouch));
+    assert!(!gyro_activation_receipt_current(&snapshot,&a,BackPaddle));
+    assert!(gyro_activation_receipt_current(&snapshot,&b,BackPaddle));
+    assert!(!gyro_activation_receipt_current(&snapshot,&b,StickTouch));
+    let changed=(ActionDeviceInstant::now(),vec![a.clone()],vec![no]);
+    assert!(!gyro_activation_receipt_current(&changed,&a,StickTouch));
+    assert!(gyro_activation_receipt_current(&changed,&a,AlwaysOn));
+    let replug=(ActionDeviceInstant::now(),vec![endpoint("same-model-a",3,"sdl3:33")],vec![yes]);
+    assert!(!gyro_activation_receipt_current(&replug,&a,StickTouch));
+    assert!(!gyro_activation_receipt_current(&replug,&a,AlwaysOn));
+    let changed_sensor=(ActionDeviceInstant::now(),vec![endpoint("same-model-a",1,"sdl3:33")],vec![yes]);
+    assert!(!gyro_activation_receipt_current(&changed_sensor,&a,StickTouch));
+    let stale=(ActionDeviceInstant::now()-ActionDeviceDuration::from_millis(251),vec![a.clone()],vec![yes]);
+    assert!(!gyro_activation_receipt_current(&stale,&a,StickTouch));
+    let ambiguous=(ActionDeviceInstant::now(),vec![a.clone(),a.clone()],vec![yes,yes]);
+    assert!(!gyro_activation_receipt_current(&ambiguous,&a,StickTouch));
+    let unknown=(ActionDeviceInstant::now(),vec![a.clone()],vec![Default::default()]);
+    assert!(!gyro_activation_receipt_current(&unknown,&a,StickTouch));
+}
+
+#[test]
 fn w26_native_endpoint_selection_not_slot_or_model_and_axis_neutral(){
     let endpoint=|id:&str,generation|NativeEndpoint{id:id.into(),generation,vendor:7,product:8,epoch:"fixture".into(),gyro_source:None};
     let a=endpoint("sdl-a",1);let b=endpoint("sdl-b",2);
@@ -2058,6 +2189,97 @@ fn w28_native_dpad_same_frame_diagonals_release_opposites_and_generation(){
     assert_eq!(gate.project(same_generation_mode_change,5),0);
     assert_eq!(gate.project(same_generation_mode_change,0),0);
     assert_eq!(gate.project(same_generation_mode_change,5),5);
+}
+
+// Per SDL connection, separate from the projection gate. Once a route has
+// had the opportunity to publish a receipt, remember the exact producer id
+// until its native output is retired. Do not guess at a default device or
+// clear all receipts. The id includes the physical connection serial and
+// any actual InputPlumber lease suffix.
+#[derive(Default)]
+struct NativeReceiptOwner {
+    device:Option<String>,
+}
+impl NativeReceiptOwner {
+    fn retire(&mut self,mut revoke:impl FnMut(&str)){
+        if let Some(old)=self.device.take(){revoke(&old);}
+    }
+    fn rebind(&mut self,device_id:&str,revoke:impl FnMut(&str)){
+        if self.device.as_deref().is_some_and(|old|old!=device_id){
+            self.retire(revoke);
+        }
+    }
+    // Call after the output write and after its host guards have been
+    // dropped. An unchanged healthy route need not take the action-runtime
+    // lock at polling frequency. A loss transition clears synchronously.
+    fn reconcile_after_write(&mut self,device_id:&str,route_current:bool,revoked:bool,
+        write_ok:bool,vpad_live:bool,mut revoke:impl FnMut(&str))->bool{
+        self.rebind(device_id,&mut revoke);
+        let live=route_current && !revoked && write_ok && vpad_live && !device_id.is_empty();
+        if live{
+            if self.device.is_none(){self.device=Some(device_id.to_owned());}
+        }else{
+            self.retire(revoke);
+        }
+        live
+    }
+    // Reader teardown holds its lifecycle lock; take the exact id there and
+    // revoke it only after that lock is released.
+    fn take(&mut self)->Option<String>{self.device.take()}
+}
+
+#[cfg(test)]
+#[test]
+fn w30_host_native_receipts_loss_removes_only_real_endpoint_once(){
+    use std::collections::BTreeSet;
+    // The four independent output-boundary reasons all clear the endpoint's
+    // old measured receipt, while another current device remains untouched.
+    for (route_current,revoked,write_ok,vpad_live) in [
+        (false,false,true,true), // no route
+        (true,true,true,true),  // explicit revoke at write boundary
+        (true,false,false,true),// kernel write error
+        (true,false,true,false),// virtual pad no longer valid
+    ]{
+        let mut a=NativeReceiptOwner::default();
+        let mut b=NativeReceiptOwner::default();
+        let mut receipts=BTreeSet::from(["sdl-4-101".to_owned(),"sdl-7-102".to_owned()]);
+        let mut cleared=Vec::new();
+        assert!(a.reconcile_after_write("sdl-4-101",true,false,true,true,|_|panic!("healthy new route")));
+        assert!(b.reconcile_after_write("sdl-7-102",true,false,true,true,|_|panic!("healthy other route")));
+        assert!(a.reconcile_after_write("sdl-4-101",true,false,true,true,|_|panic!("healthy retained route")));
+        assert!(!a.reconcile_after_write("sdl-4-101",route_current,revoked,write_ok,vpad_live,|id|{
+            cleared.push(id.to_owned());receipts.remove(id);
+        }));
+        assert_eq!(cleared,vec!["sdl-4-101".to_owned()]);
+        assert!(!receipts.contains("sdl-4-101") && receipts.contains("sdl-7-102"));
+        assert!(!a.reconcile_after_write("sdl-4-101",false,false,true,true,|_|panic!("already revoked")));
+        assert!(b.reconcile_after_write("sdl-7-102",true,false,true,true,|_|panic!("other route unchanged")));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w30_host_native_receipts_scoped_rebind_and_deferred_old_generation_are_exact(){
+    use std::collections::BTreeSet;
+    let mut old=NativeReceiptOwner::default();
+    let old_id="sdl-9-101#ip=odin-uhid-3";
+    let changed_id="sdl-9-101#ip=odin-uhid-4";
+    let reconnect_id="sdl-9-105#ip=odin-uhid-4";
+    assert!(old.reconcile_after_write(old_id,true,false,true,true,|_|panic!("new route")));
+    let mut receipts=BTreeSet::from([old_id.to_owned(),changed_id.to_owned(),reconnect_id.to_owned()]);
+    old.rebind(changed_id,|id|{assert_eq!(id,old_id);receipts.remove(id);});
+    assert!(!receipts.contains(old_id) && receipts.contains(changed_id) && receipts.contains(reconnect_id));
+    assert!(old.reconcile_after_write(changed_id,true,false,true,true,|_|panic!("new scoped route")));
+    // Reader exit takes precisely the former producer id under the lifecycle
+    // lock; another connection can publish before deferred lock-free cleanup.
+    let to_retire=old.take().unwrap();
+    assert_eq!(to_retire,changed_id);
+    let mut new=NativeReceiptOwner::default();
+    assert!(new.reconcile_after_write(reconnect_id,true,false,true,true,|_|panic!("new generation")));
+    receipts.remove(&to_retire);
+    assert!(!receipts.contains(changed_id) && receipts.contains(reconnect_id));
+    old.retire(|_|panic!("old owner already drained"));
+    assert!(new.reconcile_after_write(reconnect_id,true,false,true,true,|_|panic!("new generation retained")));
 }
 
 #[derive(Default)]
@@ -2244,6 +2466,7 @@ mod sdl_dyn {
         pub connected: unsafe extern "C" fn(Gp) -> bool,
         pub update: unsafe extern "C" fn(),
         pub button: unsafe extern "C" fn(Gp, i32) -> bool,
+        pub has_button: Option<unsafe extern "C" fn(Gp, i32) -> bool>,
         pub axis: unsafe extern "C" fn(Gp, i32) -> i16,
         pub rumble: unsafe extern "C" fn(Gp, u16, u16, u32) -> bool,
         pub has_sensor: Option<unsafe extern "C" fn(Gp, i32) -> bool>,
@@ -2388,6 +2611,7 @@ mod sdl_dyn {
             connected: f!("SDL_GamepadConnected"),
             update: f!("SDL_UpdateGamepads"),
             button: f!("SDL_GetGamepadButton"),
+            has_button: opt!("SDL_GamepadHasButton"),
             axis: f!("SDL_GetGamepadAxis"),
             rumble: f!("SDL_RumbleGamepad"),
             has_sensor: opt!("SDL_GamepadHasSensor"),
@@ -2658,6 +2882,23 @@ mod sdl_dyn {
         unsafe { flush(GAMEPAD_SENSOR_UPDATE) };
         out.clear();
         false
+    }
+
+    // Query capabilities, never the instantaneous button or finger state.
+    // Contact activation uses the first two actual SDL touchpads, just as the
+    // existing physical poll does. The four rear buttons use the same SDL
+    // identities as read_raw; an absent optional symbol means unknown.
+    pub fn gyro_activation_capabilities(sdl:&Sdl,gp:Gp,deck_paddles_authorized:bool,
+        confirmed_aux_paddles:bool)->super::GyroActivationCapabilities {
+        if !unsafe{(sdl.connected)(gp)}{return Default::default();}
+        let touchpads=sdl.num_touchpads.map(|n|unsafe{n(gp)});
+        let contacts=match (touchpads,sdl.num_touchpad_fingers,sdl.touchpad_finger) {
+            (Some(n),Some(fingers),Some(_)) if n>0=>Some((0..n.min(2)).any(|i|unsafe{fingers(gp,i)}>0)),
+            _=>None,
+        };
+        let paddles=sdl.has_button.map(|has|(16..=19).any(|i|unsafe{has(gp,i)}));
+        super::physical_gyro_activation_capabilities(unsafe{(sdl.connected)(gp)},touchpads,contacts,
+            paddles,deck_paddles_authorized,confirmed_aux_paddles)
     }
 
     pub fn read_touchpads(sdl: &Sdl, gp: Gp, touchpad_btn: bool) -> [super::TouchpadFinger; 2] {
@@ -5410,6 +5651,7 @@ mod platform {
         launcher_id: u32,
         last_action_vpad_buttons: Option<u16>,
         native_source_gate: super::NativeSourceGate,
+        native_receipt_owner: super::NativeReceiptOwner,
         native_axis_gate: super::NativeAxisGate,
         native_dpad_gate: super::NativeDpadGate,
         gp: Gp,
@@ -5888,7 +6130,9 @@ mod platform {
                 if !reader_needed() {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
                     parked_vpads.clear();
-                    for o in pads.drain(..) {
+                    let mut retired_receipts=Vec::new();
+                    for mut o in pads.drain(..) {
+                        if let Some(id)=o.native_receipt_owner.take(){retired_receipts.push(id);}
                         super::cancel_pulse(&o.conn_id);
                         super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
                         if let Some(mut vp) = o.vpad { let _ = vp.flush_neutral(); }
@@ -5896,6 +6140,8 @@ mod platform {
                     }
                     unsafe { (sdl.quit_subsystem)(init_flags) };
                     *running = false;
+                    drop(running);
+                    for id in retired_receipts{crate::input_config::revoke_native_source_receipts(&id);}
                     return;
                 }
             }
@@ -5910,6 +6156,7 @@ mod platform {
                 super::revoke_gyro_foreground();
                 if let Some(imu) = pair.aux.imu.as_mut() { imu.discard_report(); }
                 for o in &mut pads {
+                    o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     o.gyro_endpoint.revoke();
                     o.r5 = Default::default();
                     o.aim.reset_motion();
@@ -5942,7 +6189,8 @@ mod platform {
                 publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
                 summary_dirty = true;
                 parked_vpads.clear();
-                for o in pads.drain(..) {
+                for mut o in pads.drain(..) {
+                    o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     super::cancel_pulse(o.scoped_id(&pair).as_ref());
                     super::cancel_pulse(&o.conn_id);
                     super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
@@ -6051,6 +6299,7 @@ mod platform {
                         launcher_id,
                         last_action_vpad_buttons: None,
                         native_source_gate: Default::default(),
+                        native_receipt_owner: Default::default(),
                         native_axis_gate: Default::default(),
                         native_dpad_gate: Default::default(),
                         gp,
@@ -6150,6 +6399,7 @@ mod platform {
             }
             pads.retain_mut(|o| {
                 if !unsafe { (sdl.connected)(o.gp) } {
+                    o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     super::cancel_pulse(o.scoped_id(&pair).as_ref());
                     super::cancel_pulse(&o.conn_id);
                     super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
@@ -6177,6 +6427,7 @@ mod platform {
                     return false;
                 }
                 if pair.defer_input(o.kernel_input.as_deref()) {
+                    o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     if let Some(mut vp) = o.vpad.take() { let _ = vp.flush_neutral(); }
                     o.r5 = Default::default();
                     o.last_action_vpad_buttons = None;
@@ -6197,6 +6448,7 @@ mod platform {
                 let deck_generation = deck_uhid.proof.generation(o.id, o.launcher_id, Instant::now());
                 let deck_changed = o.deck_generation != deck_generation;
                 if deck_changed {
+                    o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     super::cancel_pulse(o.scoped_id(&pair).as_ref());
                     o.deck_generation = deck_generation;
                     o.sdl_rates.discard();
@@ -6236,6 +6488,10 @@ mod platform {
                     sdl_dyn::connection_and_battery(sdl,o.gp)
                 } else { (super::ConnectionKind::Unknown,None) };
                 let device_id = o.scoped_id(&pair).into_owned();
+                // A physical connection's scoped identity can change when
+                // its paired lease changes. Retire the remembered old id
+                // before any current route/receipt can be produced.
+                o.native_receipt_owner.rebind(&device_id,crate::input_config::revoke_native_source_receipts);
                 let native_endpoint=super::unique_native_endpoint(&native_candidates,&device_id,Some(o.launcher_id));
                 if let Some(endpoint)=native_endpoint{native_devices.push(endpoint.clone());}
                 let device = sole_input.then(|| serde_json::json!({
@@ -6366,7 +6622,17 @@ mod platform {
                     let mut endpoint=super::unique_native_endpoint(&gyro_candidates,&device_id,Some(o.launcher_id))?.clone();
                     endpoint.gyro_source=Some(source);Some(endpoint)
                 });
-                if let Some(endpoint)=gyro_mode_endpoint.as_ref(){gyro_devices.push(endpoint.clone());}
+                if let Some(endpoint)=gyro_mode_endpoint.as_ref(){
+                    // The bound Odin auxiliary paddle endpoint is already
+                    // identity-verified and opened by the normal producer.
+                    // Do not promote arbitrary companion pads or read input
+                    // on the settings thread. Deck requires its existing lease.
+                    let aux_paddles=!o.deck_proof_required && pair.bound_primary(o.kernel_input.as_deref())
+                        && pair.aux.paddles.is_some();
+                    let caps=sdl_dyn::gyro_activation_capabilities(sdl,o.gp,
+                        !o.deck_proof_required || deck_ready,aux_paddles);
+                    gyro_devices.push((endpoint.clone(),caps));
+                }
                 let scoped_gyro=if crate::STANDALONE_ARM && !flush_neutral && !super::inspection::active() {
                     gyro_mode_endpoint.as_ref().and_then(|e|crate::input_config::scoped_gyro_route(game_id,&e.identity()))
                         .filter(|r|r.still_current())
@@ -6430,6 +6696,7 @@ mod platform {
                 // Do not duplicate the verified InputPlumber-owned game device.
                 if want_vpad {
                     if o.vpad.is_none() {
+                        o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                         let reused = o.conn_id.split_once("#hw=").and_then(|(_, key)| {
                             let mut matches = parked_vpads.iter().enumerate().filter(|(_, p)| {
                                 p.hardware == key && p.vendor == o.vendor && p.product == o.product
@@ -6458,12 +6725,13 @@ mod platform {
                         let allowed=!flush_neutral && !super::inspection::active() && (!o.deck_proof_required || deck_ready);
                         let v2=allowed.then(||native_endpoint.and_then(|e|
                             crate::input_config::scoped_native_route(game_id,&e.identity()))).flatten().filter(|r|r.still_current());
-                        // A tuning-only write must not discard an existing
-                        // exact legacy sole-device button route. It retains
-                        // its original separate mapping receipt and gate.
-                        let legacy=(allowed && sole_input && v2.as_ref().is_none_or(|r|r.entries.is_empty())).then(||
+                        // Preserve the existing exact sole-device legacy
+                        // admission, but do not discard its noncolliding
+                        // sources merely because V2 has a native entry.
+                        let legacy=(allowed && sole_input).then(||
                             crate::input_config::native_route(game_id,device.as_ref(),&scoped)).flatten().filter(|r|r.still_current());
-                        let mut native_route=v2.as_ref().filter(|r|!r.entries.is_empty()).or(legacy.as_ref());
+                        let combined=crate::input_config::merge_native_sources(v2.as_ref(),legacy.as_ref());
+                        let mut native_route=combined.as_ref();
                         // A D-pad-only saved setting must not gate unrelated axes.
                         let tune_route=v2.as_ref().filter(|r|r.tuning.is_some_and(|t|t.dpad_mode==super::NativeDpadMode::Unchanged || t.axis_adjusted()));
                         let dpad_route=v2.as_ref().filter(|r|r.tuning.is_some_and(|t|t.dpad_mode!=super::NativeDpadMode::Unchanged));
@@ -6588,13 +6856,25 @@ mod platform {
                             }
                         }
                         drop(scope_guard);
-                        if let Some(route)=native_route.as_ref() {
-                            if !projected && matches!(written,Ok(true)) {
-                                // A simultaneous gyro transition is not evidence for this binding.
-                                route.receipt(o.native_source_gate.introduced(route,raw,witness_base,vstate));
+                        // C13's synchronous revocation must never run under
+                        // the gyro/foreground write guard. Recheck the same
+                        // route and actual output result after that guard.
+                        let route_current=!revoked && written.is_ok() && !recreate_failed
+                            && native_route.is_some_and(|r|r.still_current())
+                            && unsafe{(sdl.connected)(o.gp)} && !super::inspection::active();
+                        let receipt_route_live=o.native_receipt_owner.reconcile_after_write(&device_id,
+                            route_current,revoked,written.is_ok(),!recreate_failed,
+                            crate::input_config::revoke_native_source_receipts);
+                        if receipt_route_live {
+                            if let Some(route)=native_route.as_ref() {
+                                if !projected && matches!(written,Ok(true)) {
+                                    // A simultaneous gyro transition is not evidence for this binding.
+                                    route.receipt(o.native_source_gate.introduced(route,raw,witness_base,vstate));
+                                }
+                                o.native_source_gate.previous=written.as_ref().ok().map(|_|vstate);
                             }
-                            o.native_source_gate.previous=written.as_ref().ok().map(|_|vstate);
-                            if written.is_err(){o.native_source_gate=Default::default();}
+                        }else{
+                            o.native_source_gate=Default::default();
                         }
                         if introduced && matches!(written, Ok(true))
                             && let crate::input_config::ScopedActionSet::Ready(_, stamp) = &scoped {
@@ -6618,6 +6898,7 @@ mod platform {
                         vpad_idx += 1;
                         action_devices.push((o.launcher_id, device_id.clone(), None));
                     } else {
+                        o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                         o.native_source_gate=Default::default();
                         o.native_axis_gate=Default::default();
                         o.native_dpad_gate.revoke();
@@ -6627,6 +6908,7 @@ mod platform {
                         o.gyro_output_aim.reset_motion();
                     }
                 } else {
+                    o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     o.native_source_gate=Default::default();
                     o.native_axis_gate=Default::default();
                     o.native_dpad_gate.revoke();

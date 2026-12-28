@@ -2073,6 +2073,10 @@ impl Cmds {
                             request.reject(crate::AppBetaResult::SessionChanged);
                             continue;
                         }
+                        Command::GoOnlineScoped(request) => {
+                            request.finish(crate::GoOnlineResult::Replaced);
+                            continue;
+                        }
                         _ => {
                             self.deferred.push_back(item);
                             continue;
@@ -3061,6 +3065,10 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 request.reject(crate::AppBetaResult::SessionChanged);
                 continue;
             }
+            Command::GoOnlineScoped(request) => {
+                request.finish(crate::GoOnlineResult::Replaced);
+                continue;
+            }
             Command::VerifyGameScoped { request } => {
                 reject_integrity_verify(&sink, request, "The originating verification login has ended.");
                 continue;
@@ -3833,7 +3841,7 @@ fn login_owner_must_match_and_old_denials_do_not_forget_new_sign_ins() {
 }
 
 /// `ClientLogon` with the saved refresh token, on a fresh connection.
-async fn logon(conn: &Connection, events: &mut net::connection::Events, account: &store::SavedAccount, remember: bool) -> Result<Logon, Error> {
+async fn logon(conn: &Connection, events: &mut net::connection::Events, account: &store::SavedAccount, remember: bool, preserve_offline: bool) -> Result<Logon, Error> {
     let device = Device::default();
     conn.set_session(account.steam_id, 0);
     conn.send(
@@ -3862,7 +3870,9 @@ async fn logon(conn: &Connection, events: &mut net::connection::Events, account:
     let resp: CMsgClientLogonResponse = reply.body()?;
     if resp.eresult() != eresult::OK {
         // A rejected request must not forget a different or renewed saved sign-in.
-        if matches!(resp.eresult(), eresult::ACCESS_DENIED | eresult::INVALID_PASSWORD | eresult::EXPIRED)
+        // An explicit attempt from offline must not discard the saved-account
+        // entry supplying the offline library. Reauthentication is user initiated.
+        if !preserve_offline && matches!(resp.eresult(), eresult::ACCESS_DENIED | eresult::INVALID_PASSWORD | eresult::EXPIRED)
             && store::credentials(&account.account_name).is_some_and(|saved| current_sign_in(account, &saved))
         {
             store::remove(&account.account_name);
@@ -3880,11 +3890,11 @@ async fn logon(conn: &Connection, events: &mut net::connection::Events, account:
 }
 
 /// A new connection and sign-in for a session that lost its connection.
-async fn reconnect(account: store::SavedAccount) -> Result<(Connection, net::connection::Events, Logon), Error> {
+async fn reconnect(account: store::SavedAccount, preserve_offline: bool) -> Result<(Connection, net::connection::Events, Logon), Error> {
     let (conn, mut events) = connect_any().await?;
     conn.send(emsg::CLIENT_HELLO, &CMsgClientHello { protocol_version: Some(PROTOCOL_VERSION) })?;
     let remember = !offline::is_ephemeral(account.steam_id);
-    let info = logon(&conn, &mut events, &account, remember).await?;
+    let info = logon(&conn, &mut events, &account, remember, preserve_offline).await?;
     Ok((conn, events, info))
 }
 
@@ -3944,7 +3954,7 @@ async fn session(login: Login, cmds: &mut Cmds, sink: &Sink, next: &mut Option<C
     };
 
     let remember = !is_interactive || cmds.remember_login;
-    let info = cmds.login_wait(next, logon(&conn, &mut events, &account, remember)).await??;
+    let info = cmds.login_wait(next, logon(&conn, &mut events, &account, remember, false)).await??;
     let account = store::SavedAccount { steam_id: info.steam_id, ..account };
     if remember {
         offline::clear_ephemeral(account.steam_id);
@@ -7348,6 +7358,84 @@ enum Ended {
     Dropped,
 }
 
+// Scoped operation cannot join an unrelated automatic reconnect. The actor
+// remembers the exact offline transport and internal connection generation.
+struct ScopedReconnect {
+    request: crate::GoOnlineRequest,
+    generation: u64,
+}
+
+fn admit_go_online(ticket: crate::GoOnlineTicket, owner: SteamId, transport: u64,
+    link: Link, busy: bool, last_operation: u64, needs_auth: bool) -> Result<(), crate::GoOnlineResult> {
+    use crate::GoOnlineResult::*;
+    if ticket.operation == 0 || ticket.operation <= last_operation || owner == 0 || ticket.owner != owner || ticket.transport == 0
+        || ticket.transport != transport || link != Link::Offline || busy {
+        return Err(Replaced);
+    }
+    if needs_auth { return Err(AuthenticationRequired); }
+    Ok(())
+}
+
+fn manual_online_failure(error: &Error) -> crate::GoOnlineResult {
+    use crate::GoOnlineResult::*;
+    match error {
+        Error::Net(net::Error::EResult(code, _)) | Error::Auth(auth::Error::Net(net::Error::EResult(code, _)))
+            if matches!(*code, eresult::ACCESS_DENIED | eresult::INVALID_PASSWORD | eresult::EXPIRED
+            | eresult::ACCOUNT_LOGON_DENIED | eresult::INVALID_LOGIN_AUTH_CODE
+            | eresult::NEED_TWO_FACTOR | eresult::TWO_FACTOR_MISMATCH
+            | eresult::LOGON_SESSION_REPLACED | eresult::LOGGED_IN_ELSEWHERE) => AuthenticationRequired,
+        // This specific local error is generated by the selected-account check
+        // after a successful logon response, not an arbitrary server detail.
+        Error::Other(reason) if reason == "Steam could not confirm the selected account. Sign in again." => AuthenticationRequired,
+        _ => FailedStillOffline,
+    }
+}
+
+#[cfg(test)]
+mod scoped_go_online_tests {
+    use super::*;
+    use crate::{GoOnlineTicket, GoOnlineRequest, GoOnlineResult::*};
+
+    #[test]
+    fn w30_admission_is_exact_offline_transport_and_single_operation() {
+        let ticket = GoOnlineTicket { operation: 9, owner: 7, transport: 16 };
+        assert_eq!(admit_go_online(ticket, 7, 16, Link::Offline, false, 8, false), Ok(()));
+        assert_eq!(admit_go_online(ticket, 7, 16, Link::Offline, false, 8, true), Err(AuthenticationRequired));
+        assert_eq!(admit_go_online(ticket, 7, 16, Link::Offline, false, 9, false), Err(Replaced));
+        assert_eq!(admit_go_online(ticket, 8, 16, Link::Offline, false, 0, false), Err(Replaced));
+        assert_eq!(admit_go_online(ticket, 7, 17, Link::Offline, false, 0, false), Err(Replaced));
+        assert_eq!(admit_go_online(ticket, 7, 16, Link::Offline, true, 0, false), Err(Replaced));
+        assert_eq!(admit_go_online(ticket, 7, 16, Link::Reconnecting { attempt: 1, retry_in: 0 }, false, 0, false), Err(Replaced));
+    }
+
+    #[test]
+    fn w30_terminal_does_not_cross_transport_generation_or_operation() {
+        let ticket = GoOnlineTicket { operation: 9, owner: 7, transport: 16 };
+        let (request, mut rx) = GoOnlineRequest::new(ticket).unwrap();
+        let duplicate = request.clone();
+        let mut pending = Some(ScopedReconnect { request, generation: 3 });
+        finish_scoped_reconnect(&mut pending, 7, 16, 4, Authenticated { transport: 17 });
+        assert_eq!(rx.try_recv().unwrap(), crate::GoOnlineReceipt { ticket, result: Replaced });
+        duplicate.finish(FailedStillOffline);
+        assert!(pending.is_none());
+        let (request, mut rx) = GoOnlineRequest::new(GoOnlineTicket { operation: 10, ..ticket }).unwrap();
+        let mut pending = Some(ScopedReconnect { request, generation: 3 });
+        finish_scoped_reconnect(&mut pending, 7, 16, 3, FailedStillOffline);
+        assert_eq!(rx.try_recv().unwrap().result, FailedStillOffline);
+        assert_eq!(manual_online_failure(&net::Error::EResult(eresult::EXPIRED, String::new()).into()), AuthenticationRequired);
+        assert_eq!(manual_online_failure(&net::Error::Timeout.into()), FailedStillOffline);
+    }
+}
+
+fn finish_scoped_reconnect(pending: &mut Option<ScopedReconnect>, owner: SteamId, origin: u64,
+    generation: u64, result: crate::GoOnlineResult) {
+    if let Some(pending) = pending.take() {
+        let ticket = pending.request.ticket;
+        pending.request.finish(if ticket.owner == owner && ticket.transport == origin
+            && pending.generation == generation { result } else { crate::GoOnlineResult::Replaced });
+    }
+}
+
 /// The signed-in session, connected or not. `link` is `None` for offline
 /// mode: everything comes from the cache saved at the last sign-in. A lost
 /// connection doesn't end it: running games and the UI carry on while it
@@ -7580,6 +7668,11 @@ async fn online(
     // Keep the attempt inside this login: a detached logon can still remove a
     // saved account on rejection after logout or a subsequent fresh login.
     let mut reconnecting = None;
+    let mut scoped_reconnect: Option<ScopedReconnect> = None;
+    let mut last_scoped_online_operation = 0;
+    // Keep an auth denial local to this offline login. Explicit sign-in is
+    // still available; repeated Go online cannot retry a denied token.
+    let mut offline_needs_sign_in = false;
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<(u64, bool)>();
     let (flush_tx, mut flush_rx) = mpsc::unbounded_channel::<()>();
     let mut retry_at: Option<tokio::time::Instant> = None;
@@ -8197,6 +8290,7 @@ async fn online(
                 // when the picker sends Cancel or another explicit selection.
                 Some(c @ (Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
                     | Command::LoginPassword { .. } | Command::StartOffline { .. })) => {
+                    finish_scoped_reconnect(&mut scoped_reconnect, st.me, st.launch_epoch, st.generation, crate::GoOnlineResult::Replaced);
                     st.voice.retire();
                     st.active_groups.retire();
                     if !matches!(c, Command::LogOut | Command::CancelLogin) {
@@ -8209,11 +8303,34 @@ async fn online(
                     let _ = conn.send(emsg::CLIENT_LOG_OFF, &CMsgClientLogOff {});
                     return Ok("Logged out".into());
                 }
+                Some(Command::GoOnlineScoped(request)) => {
+                    let ticket = request.ticket;
+                    // A cloned replay must not consume the original live sender
+                    // and report rejection while that very operation is running.
+                    if scoped_reconnect.as_ref().is_some_and(|p| p.request.same_reply(&request)) {
+                        continue;
+                    }
+                    let result = admit_go_online(ticket, st.me, st.launch_epoch, st.link,
+                        scoped_reconnect.is_some() || reconnecting.is_some() || retry_at.is_some(),
+                        last_scoped_online_operation, offline_needs_sign_in || account.refresh_token.is_empty());
+                    // Even a rejected operation is consumed, but never let an
+                    // unrelated identity/transport advance this login's floor.
+                    if ticket.owner == st.me && ticket.transport == st.launch_epoch {
+                        last_scoped_online_operation = last_scoped_online_operation.max(ticket.operation);
+                    }
+                    match result {
+                        Ok(()) => {
+                            scoped_reconnect = Some(ScopedReconnect { request, generation: st.generation });
+                            st.from_offline = true;
+                            retry_at = Some(reconnect_backoff.manual_retry_at(tokio::time::Instant::now()));
+                        }
+                        Err(result) => request.finish(result),
+                    }
+                }
                 Some(Command::GoOnline) => {
-                    if st.link != Link::Online && reconnecting.is_none() {
-                        // Offline mode needs a verified local catalog, not a live credential.
-                        // Do not send an empty token or lose access to that account on rejection.
-                        if account.refresh_token.is_empty() {
+                    if st.link != Link::Online && reconnecting.is_none() && scoped_reconnect.is_none() {
+                        // Do not send an empty or already denied token; keep the local library.
+                        if offline_needs_sign_in || account.refresh_token.is_empty() {
                             sink(Event::Error("No saved sign-in is available. Sign out and sign in again to go online.".into()));
                             continue;
                         }
@@ -8222,6 +8339,7 @@ async fn online(
                     }
                 }
                 Some(Command::GoOffline) => {
+                    finish_scoped_reconnect(&mut scoped_reconnect, st.me, st.launch_epoch, st.generation, crate::GoOnlineResult::Replaced);
                     st.voice.retire();
                     st.active_groups.retire();
                     reconnecting = None;
@@ -10905,14 +11023,24 @@ async fn online(
                 reconnect_backoff.note_attempt_started(tokio::time::Instant::now());
                 st.set_link(Link::Reconnecting { attempt, retry_in: 0 }, sink);
                 // Keep the name, id and credential from a single confirmed sign-in.
-                reconnecting = Some(Box::pin(reconnect(account.clone())));
+                reconnecting = Some(Box::pin(reconnect(account.clone(), st.from_offline)));
             }
             result = wait_reconnect(&mut reconnecting), if reconnecting.is_some() => {
                 reconnecting = None;
+                let (origin, generation) = (st.launch_epoch, st.generation);
                 match result {
                     Ok((_, _, info)) if !login_events::same_login(st.me, info.steam_id) => {
-                        // Never install a different identity into an existing Online.
-                        return Ok("Logged out".into());
+                        // Manual recovery must neither install another identity nor discard the offline session.
+                        if st.from_offline {
+                            st.from_offline = false;
+                            offline_needs_sign_in = true;
+                            clock_step_pending = false;
+                            st.set_link(Link::Offline, sink);
+                            finish_scoped_reconnect(&mut scoped_reconnect, st.me, origin, generation, crate::GoOnlineResult::AuthenticationRequired);
+                            sink(Event::Error("Steam could not confirm the selected account. Sign in again.".into()));
+                        } else {
+                            return Ok("Logged out".into());
+                        }
                     }
                     Ok((c, e, info)) => {
                         events = e;
@@ -10928,6 +11056,9 @@ async fn online(
                         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
                         { join_login = join_login.wrapping_add(1).max(1); }
                         st.reconnected(c, info, sink);
+                        offline_needs_sign_in = false;
+                        finish_scoped_reconnect(&mut scoped_reconnect, st.me, origin, generation,
+                            crate::GoOnlineResult::Authenticated { transport: st.launch_epoch });
                         st.pump(sink, &dl_tx);
                     }
                     Err(e) if is_transient(&e) => {
@@ -10938,6 +11069,7 @@ async fn online(
                                 st.from_offline = false;
                                 clock_step_pending = false;
                                 st.set_link(Link::Offline, sink);
+                                finish_scoped_reconnect(&mut scoped_reconnect, st.me, origin, generation, crate::GoOnlineResult::FailedStillOffline);
                                 sink(Event::Error(format!("Couldn't connect to Steam: {e}")));
                             }
                             Link::Reconnecting { .. } if std::mem::take(&mut clock_step_pending) => {
@@ -10958,7 +11090,20 @@ async fn online(
                             _ => {}
                         }
                     }
-                    // The saved login doesn't work any more: sign in again.
+                    // An explicit offline-to-online failure must keep the offline login
+                    // alive and point to the existing user-initiated sign-in path.
+                    Err(e) if st.from_offline => {
+                        st.from_offline = false;
+                        let result = manual_online_failure(&e);
+                        offline_needs_sign_in = result == crate::GoOnlineResult::AuthenticationRequired;
+                        clock_step_pending = false;
+                        st.set_link(Link::Offline, sink);
+                        finish_scoped_reconnect(&mut scoped_reconnect, st.me, origin, generation, result);
+                        sink(Event::Error(if offline_needs_sign_in {
+                            "Saved sign-in could not be confirmed. Sign in again to go online.".into()
+                        } else { "Couldn't connect to Steam. Still offline.".into() }));
+                    }
+                    // Preserve the existing automatic recovery's terminal behavior.
                     Err(e) => return Ok(e.to_string()),
                 }
             }
