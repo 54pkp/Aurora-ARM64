@@ -2649,6 +2649,25 @@ mod row_renderer {
                         y += height;
                     }
                 }
+                // The Friends and Chat labels are paint-only; focus enters the
+                // real toggle below each heading without an extra stop.
+                if steam_skin && section == FRIENDS_CHAT
+                    && let Row::Toggle { key, .. } = &row
+                    && let Some(title) = match key.as_str() {
+                        "friends-nickname-parens" => Some(t!("Friends list")),
+                        "friends-qam-compact" => Some(t!("Quick Access")),
+                        "notif-chat" => Some(t!("Chat notifications")),
+                        _ => None,
+                    }
+                {
+                    let r = settings_paint::section_subheader_rect(pos2(x, y), width, row_scale, index == 0);
+                    settings_paint::paint_section_subheader(
+                        &q, r, title,
+                        settings_paint::with_text_scale(w::font_medium(16.0 * row_scale), text),
+                        row_scale,
+                    );
+                    y = r.bottom();
+                }
                 // Scope headings are paint-only. Within the launcher Display list the
                 // existing row clip and scroll extent also contain their full height.
                 if steam_skin && steam_launcher && section == DISPLAY
@@ -3968,7 +3987,7 @@ mod categories {
                 DOWNLOADS => downloads::downloads_rows(f, flags, steam_launcher),
                 STORAGE => downloads::storage_rows(bp, f, ctx),
                 LIBRARY => account::library_rows(bp, f, flags),
-                FRIENDS_CHAT => account::friends_chat_rows(flags),
+                FRIENDS_CHAT => account::friends_chat_rows(&f.app.prefs, flags),
                 SETTINGS_HOME => account::home_rows(bp, f, flags),
                 INTERFACE => account::interface_rows(bp, f, ctx, flags, steam_launcher),
                 CLOUD_READOUT => cloud_readout::rows(flags.cloud, f.app.prefs.bp_manage_screenshots_after_game),

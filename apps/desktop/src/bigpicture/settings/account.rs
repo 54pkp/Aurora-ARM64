@@ -398,11 +398,51 @@ pub(super) fn library_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) 
     out
 }
 
-pub(super) fn friends_chat_rows(flags: AppFlags) -> Vec<Row> {
-    local_chat_notification_rows(
+fn friends_pref_toggle(
+    key: &'static str,
+    label: &str,
+    note: &str,
+    on: bool,
+    value: fn(&mut crate::app::Prefs) -> &mut bool,
+) -> Row {
+    toggle(key, label, note, on, act(move |_, f, ctx| {
+        let value = value(&mut f.app.prefs);
+        *value = !*value;
+        ctx.request_repaint();
+    }))
+}
+
+pub(super) fn friends_preference_rows(prefs: &crate::app::Prefs) -> Vec<Row> {
+    // The example is synthetic and updates from the same preference as both
+    // friend lists; it must never substitute an actual account or friend.
+    let name = t!("Example friend");
+    let preview = if prefs.friends_nickname_parens {
+        format!("{name} ({})", t!("Nickname"))
+    } else {
+        name.into()
+    };
+    let example = t!("Example: {name}", name = preview);
+    vec![
+        friends_pref_toggle("friends-nickname-parens", t!("Show nicknames in parentheses"), &example,
+            prefs.friends_nickname_parens, |p| &mut p.friends_nickname_parens),
+        friends_pref_toggle("friends-group-by-game", t!("Group friends by game"), "",
+            prefs.friends_group_by_game, |p| &mut p.friends_group_by_game),
+        friends_pref_toggle("friends-sort-status", t!("Sort friends by online status"), "",
+            prefs.friends_sort_status, |p| &mut p.friends_sort_status),
+        friends_pref_toggle("friends-compact", t!("Compact friends list"), "",
+            prefs.friends_compact, |p| &mut p.friends_compact),
+        friends_pref_toggle("friends-qam-compact", t!("Compact friends in Quick Access"), "",
+            prefs.qam_friends_compact, |p| &mut p.qam_friends_compact),
+    ]
+}
+
+pub(super) fn friends_chat_rows(prefs: &crate::app::Prefs, flags: AppFlags) -> Vec<Row> {
+    let mut rows = friends_preference_rows(prefs);
+    rows.extend(local_chat_notification_rows(
         flags.toast_messages, flags.hide_chat_previews,
         flag(|x| &mut x.toast_messages), flag(|x| &mut x.hide_chat_previews),
-    ).into()
+    ));
+    rows
 }
 
 pub(super) fn home_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags) -> Vec<Row> {
