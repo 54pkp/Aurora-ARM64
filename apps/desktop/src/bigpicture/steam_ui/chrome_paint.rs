@@ -1951,9 +1951,9 @@ fn paint_footer_chrome_with_text(
             glyphs::paint_glyph(&cell, gr, glyph, family, style, s);
             let tx = gr.right() + 8.0 * s;
             if tx < slot.right() {
-                if let Some(g) = galley {
+                if let Some(g) = galley.as_ref() {
                     let left = Align2::LEFT_CENTER.anchor_size(pos2(tx, cy), g.size()).min;
-                    cell.galley(left, g, SpPalette::HIGH_EMPHASIS);
+                    cell.galley(left, g.clone(), SpPalette::HIGH_EMPHASIS);
                 } else {
                     paint::line(&cell,pos2(tx,cy),Align2::LEFT_CENTER,&item.label.to_uppercase(),
                         w::font_bold(SpTypography::FOOTER_LABEL*s),SpPalette::HIGH_EMPHASIS,slot.right()-tx);
