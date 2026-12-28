@@ -23,6 +23,8 @@
 use crate::ifaces::{This, put, slice};
 use crate::protocol::Request;
 use crate::state::{Bytes, lock};
+mod privacy;
+use privacy::{Scope, Ticket, Tickets};
 use crate::vt::Fp;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
@@ -168,10 +170,11 @@ impl RelayPolicy {
 /// Things the endpoint needs from outside (Steam signalling, callbacks), so
 /// tests can run two endpoints without Steam.
 pub trait Outside: Send + Sync {
-    fn signal(&self, to: u64, payload: Vec<u8>);
+    fn direct_peer_scope(&self, me: u64, peer: u64) -> Option<Scope>;
+    fn signal(&self, to: u64, payload: Vec<u8>, ticket: Ticket);
     /// A libjingle candidate for an official client (no lobby message).
-    fn signal_official(&self, to: u64, payload: Vec<u8>) {
-        self.signal(to, payload)
+    fn signal_official(&self, to: u64, payload: Vec<u8>, ticket: Ticket) {
+        self.signal(to, payload, ticket)
     }
     fn session_request(&self, from: u64);
     fn connect_failed(&self, to: u64);
@@ -187,7 +190,8 @@ pub struct Endpoint {
     socket: UdpSocket,
     public: Mutex<Option<SocketAddr>>,
     peers: Mutex<HashMap<u64, Peer>>,
-    inbox: Mutex<HashMap<i32, crate::recv_queue::Queue<(u64, Vec<u8>)>>>,
+    privacy: Mutex<Tickets>,
+    inbox: Mutex<HashMap<i32, crate::recv_queue::Queue<(u64, Ticket, Vec<u8>)>>>,
     outside: Box<dyn Outside>,
     /// Sessions with official clients, and each one's own UDP socket.
     jingle: Mutex<crate::jingle::Jingle>,
@@ -214,6 +218,7 @@ impl Endpoint {
             socket,
             public: Mutex::new(None),
             peers: Mutex::new(HashMap::new()),
+            privacy: Mutex::new(Tickets::default()),
             inbox: Mutex::new(HashMap::new()),
             outside,
             jingle: Mutex::new(crate::jingle::Jingle::new()),
@@ -225,6 +230,75 @@ impl Endpoint {
         let e = ep.clone();
         std::thread::spawn(move || e.run(stun));
         Ok(ep)
+    }
+
+    fn current_scope(&self, peer: u64) -> Option<Scope> {
+        if self.me == 0 || peer == 0 || self.me == peer { return None; }
+        self.outside.direct_peer_scope(self.me, peer)
+            .filter(|(_, owner, _)| *owner == self.me)
+    }
+
+    fn ticket_valid(&self, peer: u64, ticket: &Ticket) -> bool {
+        ticket.valid_for(peer, self.current_scope(peer))
+    }
+
+    fn ticket(&self, peer: u64) -> Option<Ticket> {
+        let ticket = self.privacy.lock().unwrap().ticket(peer)?;
+        self.ticket_valid(peer, &ticket).then_some(ticket)
+    }
+
+    // Admission alone can mint a ticket. A late datagram, retry or queued
+    // output must never create a replacement after privacy revocation.
+    fn admit_peer(&self, peer: u64) -> Option<Ticket> {
+        let current = self.current_scope(peer);
+        if let Some(scope) = current {
+            if let Some(t) = self.privacy.lock().unwrap().admit(peer, scope) {
+                return self.ticket_valid(peer, &t).then_some(t);
+            }
+        }
+        self.retire_privacy(peer);
+        let scope = self.current_scope(peer)?;
+        let t = self.privacy.lock().unwrap().admit(peer, scope)?;
+        self.ticket_valid(peer, &t).then_some(t)
+    }
+
+    fn retire_privacy(&self, peer: u64) {
+        // Mark the ticket revoked before touching transport locks, and block
+        // fresh admission until the old queues/sockets have been retired.
+        if !self.privacy.lock().unwrap().begin_retire(peer) { return; }
+        if let Some(p) = self.peers.lock().unwrap().get_mut(&peer) {
+            p.expire();
+            p.candidates.clear();
+            p.answered = false;
+        }
+        {
+            let mut j = self.jingle.lock().unwrap();
+            j.forget(peer); // no close datagram on a forbidden direct route
+            privacy::discard_peer_output(&mut j.out, peer);
+        }
+        self.jsock.lock().unwrap().remove(&peer);
+        self.relay.lock().unwrap().advertised.remove(&peer);
+        // Inbound receipt tickets are already revoked, and available/read
+        // discard invalid entries in order. Don't drain/recharge other
+        // peers' shared accounting queue just to remove one owner.
+        self.privacy.lock().unwrap().finish_retire(peer);
+    }
+
+    fn retire_disallowed(&self) {
+        let peers = self.privacy.lock().unwrap().peers();
+        for peer in peers {
+            if self.ticket(peer).is_none() { self.retire_privacy(peer); }
+        }
+    }
+
+    // The legacy Aurora and libjingle sockets carry our actual source
+    // address. A remote "relay" label alone cannot prove a privacy-safe
+    // local allocation. Preserve the existing relay policy for admitted
+    // peers, never use a peer-advertised address as an exception to privacy.
+    fn send_direct(&self, peer: u64, ticket: &Ticket, sock: &UdpSocket, data: &[u8], addr: SocketAddr) -> bool {
+        if !self.ticket_valid(peer, ticket) { return false; }
+        let _ = sock.send_to(data, addr);
+        true
     }
 
     fn port(&self) -> u16 {
@@ -246,8 +320,9 @@ impl Endpoint {
         out
     }
 
-    fn signal_peer(&self, peer: u64, answer: bool) {
-        let Some(token) = self.peers.lock().unwrap().get(&peer).map(|p| p.receive_token) else { return };
+    fn signal_peer(&self, peer: u64, answer: bool, ticket: &Ticket) {
+        if !self.ticket_valid(peer, ticket) { return; }
+        let Some(token) = self.peers.lock().unwrap().get(&peer).filter(|p| !p.failed).map(|p| p.receive_token) else { return };
         let mut b = SIGNAL_MAGIC.to_vec();
         b.push(answer as u8);
         b.extend_from_slice(&token.to_le_bytes());
@@ -259,7 +334,7 @@ impl Endpoint {
                 b.extend_from_slice(&v4.port().to_le_bytes());
             }
         }
-        self.outside.signal(peer, b);
+        if self.ticket_valid(peer, ticket) { self.outside.signal(peer, b, ticket.clone()); }
     }
 
     /// A signalling message from `from` (through Steam): ours, or a
@@ -271,16 +346,28 @@ impl Endpoint {
             }
             return;
         };
+        let ticket = if answer { self.ticket(from) } else { self.admit_peer(from) };
+        let Some(ticket) = ticket else { return };
+        if !self.ticket_valid(from, &ticket) { return; }
         crate::log!("p2p: signal from {from}: {} address(es)", candidates.len());
         // A late answer is not a new inbound connection after Close/timeout.
         if answer && !self.peers.lock().unwrap().get(&from).is_some_and(|p| !p.failed) { return; }
         // They run Aurora: no libjingle session with them.
-        if self.jingle.lock().unwrap().knows(from) {
-            self.jingle.lock().unwrap().forget(from);
-            self.jsock.lock().unwrap().remove(&from);
+        let had_official = {
+            let mut j = self.jingle.lock().unwrap();
+            if !self.ticket_valid(from, &ticket) { return; }
+            let had = j.knows(from);
+            if had { j.forget(from); }
+            had
+        };
+        if had_official {
+            let mut socks = self.jsock.lock().unwrap();
+            if !self.ticket_valid(from, &ticket) { return; }
+            socks.remove(&from);
         }
         {
             let mut peers = self.peers.lock().unwrap();
+            if !self.ticket_valid(from, &ticket) { return; }
             let p = if answer {
                 let Some(p) = peers.get_mut(&from) else { return };
                 p
@@ -304,14 +391,15 @@ impl Endpoint {
             p.last_ping = Instant::now() - Duration::from_secs(1);
         }
         if !answer {
-            self.signal_peer(from, true);
+            self.signal_peer(from, true, &ticket);
         }
     }
 
     /// Start connecting to `to` (sends our addresses through Steam).
-    fn ensure_peer(self: &Arc<Self>, to: u64) {
+    fn ensure_peer(self: &Arc<Self>, to: u64, ticket: &Ticket) {
         let new = {
             let mut peers = self.peers.lock().unwrap();
+            if !self.ticket_valid(to, ticket) { return; }
             let fresh = !peers.contains_key(&to);
             let p = peers.entry(to).or_insert_with(Peer::new);
             if p.failed {
@@ -323,10 +411,10 @@ impl Endpoint {
         };
         if new {
             crate::log!("p2p: connecting to {to}");
-            self.signal_peer(to, false);
+            self.signal_peer(to, false, ticket);
             let known_sir = self.peers.lock().unwrap().get(&to).is_some_and(|p| p.answered);
             if !known_sir {
-                self.start_official(to);
+                self.start_official(to, ticket);
             }
         }
     }
@@ -334,8 +422,9 @@ impl Endpoint {
     // ------------------------------------------------- official clients
 
     /// The UDP socket for an official peer (made on first use) and its local addresses.
-    fn official_socket(self: &Arc<Self>, id: u64) -> Option<Vec<SocketAddr>> {
+    fn official_socket(self: &Arc<Self>, id: u64, ticket: &Ticket) -> Option<Vec<SocketAddr>> {
         let mut socks = self.jsock.lock().unwrap();
+        if !self.ticket_valid(id, ticket) { return None; }
         let sock = match socks.get(&id) {
             Some(s) => s.clone(),
             None => {
@@ -344,7 +433,8 @@ impl Endpoint {
                 socks.insert(id, s.clone());
                 let me = self.clone();
                 let thread_sock = s.clone();
-                std::thread::spawn(move || me.official_loop(id, thread_sock));
+                let ticket = ticket.clone();
+                std::thread::spawn(move || me.official_loop(id, thread_sock, ticket));
                 s
             }
         };
@@ -357,13 +447,13 @@ impl Endpoint {
     }
 
     /// Reads one official peer's socket until the session is dropped.
-    fn official_loop(self: Arc<Self>, id: u64, sock: Arc<UdpSocket>) {
+    fn official_loop(self: Arc<Self>, id: u64, sock: Arc<UdpSocket>, ticket: Ticket) {
         let mut buf = vec![0u8; 65536];
         let mut stun_at: Option<Instant> = None;
         let mut public = false;
         loop {
             let current = self.jsock.lock().unwrap().get(&id).is_some_and(|s| Arc::ptr_eq(s, &sock));
-            if !current {
+            if !current || !self.ticket_valid(id, &ticket) {
                 return;
             }
             if self.stun && !public && stun_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
@@ -375,27 +465,32 @@ impl Endpoint {
                     s
                 });
                 if let Some(s) = server {
-                    let _ = sock.send_to(&stun_request(), s);
+                    self.send_direct(id, &ticket, &sock, &stun_request(), s);
                 }
             }
             let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
             let d = &buf[..n];
             let current = self.jsock.lock().unwrap().get(&id).is_some_and(|s| Arc::ptr_eq(s, &sock));
-            if !current || !self.relay.lock().unwrap().permits(id, from) { continue; }
+            if !current || !self.ticket_valid(id, &ticket) || !self.relay.lock().unwrap().permits(id, from) { continue; }
             if let Some(addr) = parse_stun_response(d) {
                 public = true;
-                self.jingle.lock().unwrap().set_public(id, addr);
+                let mut j = self.jingle.lock().unwrap();
+                if !self.ticket_valid(id, &ticket) { return; }
+                j.set_public(id, addr);
             } else {
-                self.jingle.lock().unwrap().on_datagram(id, from, d);
+                let mut j = self.jingle.lock().unwrap();
+                if !self.ticket_valid(id, &ticket) { return; }
+                j.on_datagram(id, from, d);
             }
             self.flush_official();
         }
     }
 
-    fn start_official(self: &Arc<Self>, to: u64) {
-        let Some(local) = self.official_socket(to) else { return };
+    fn start_official(self: &Arc<Self>, to: u64, ticket: &Ticket) {
+        let Some(local) = self.official_socket(to, ticket) else { return };
         {
             let mut j = self.jingle.lock().unwrap();
+            if !self.ticket_valid(to, ticket) { return; }
             j.ensure(to, local);
             j.start(to);
         }
@@ -403,6 +498,7 @@ impl Endpoint {
     }
 
     fn on_official_candidate(self: &Arc<Self>, from: u64, c: crate::jingle::Candidate) {
+        let Some(ticket) = self.admit_peer(from) else { return };
         if self.peers.lock().unwrap().get(&from).is_some_and(|p| p.answered) {
             return; // a Aurora player: our own protocol
         }
@@ -410,17 +506,18 @@ impl Endpoint {
         if is_relay {
             let Ok(ip) = c.address.parse() else { return };
             let mut policy = self.relay.lock().unwrap();
-            if !policy.enabled { return; }
+            if !policy.enabled || !self.ticket_valid(from, &ticket) { return; }
             let set = policy.advertised.entry(from).or_default();
             let addr = SocketAddr::new(ip, c.port);
             if set.len() >= 64 && !set.contains(&addr) { return; }
             set.insert(addr);
         }
-        let Some(local) = self.official_socket(from) else { return };
+        let Some(local) = self.official_socket(from, &ticket) else { return };
         {
             let policy = self.relay.lock().unwrap();
             if is_relay && !policy.enabled { return; }
             let mut j = self.jingle.lock().unwrap();
+            if !self.ticket_valid(from, &ticket) { return; }
             j.ensure(from, local);
             j.on_candidate(from, c);
         }
@@ -430,7 +527,13 @@ impl Endpoint {
     /// Carry out what the libjingle side asked for.
     fn flush_official(&self) {
         loop {
-            let out = self.jingle.lock().unwrap().take_out();
+            let (out, tickets) = {
+                let mut j = self.jingle.lock().unwrap();
+                let tickets = self.privacy.lock().unwrap().snapshot();
+                (j.take_out(), tickets)
+            };
+            let valid = |peer: u64| tickets.get(&peer)
+                .filter(|ticket| self.ticket_valid(peer, ticket));
             if out.datagrams.is_empty() && out.signals.is_empty() && out.delivered.is_empty() && out.opened.is_empty() && out.closed.is_empty() && out.requests.is_empty() {
                 return;
             }
@@ -439,16 +542,16 @@ impl Endpoint {
                 let socks = self.jsock.lock().unwrap();
                 for (peer, to, d) in &out.datagrams {
                     if !relay.permits(*peer, *to) { continue; }
-                    if let Some(s) = socks.get(peer) {
-                        let _ = s.send_to(d, to);
+                    if let (Some(s), Some(ticket)) = (socks.get(peer), valid(*peer)) {
+                        self.send_direct(*peer, ticket, s, d, *to);
                     }
                 }
             }
             for (to, c) in out.signals {
-                self.outside.signal_official(to, c);
+                if let Some(ticket) = valid(to) { self.outside.signal_official(to, c, ticket.clone()); }
             }
             for id in out.requests {
-                self.outside.session_request(id);
+                if valid(id).is_some() { self.outside.session_request(id); }
             }
             if !out.delivered.is_empty() {
                 let mut by_peer: HashMap<u64, Vec<(i32, Vec<u8>)>> = HashMap::new();
@@ -456,13 +559,15 @@ impl Endpoint {
                     by_peer.entry(id).or_default().push((ch, data));
                 }
                 for (id, msgs) in by_peer {
-                    self.deliver(id, msgs);
+                    if let Some(ticket) = valid(id) { self.deliver(id, ticket, msgs); }
                 }
             }
             for id in out.opened {
+                let Some(ticket) = valid(id) else { continue };
                 // Send what the game queued while connecting.
                 let waiting: Vec<(i32, bool, Vec<u8>)> = {
                     let mut peers = self.peers.lock().unwrap();
+                    if !self.ticket_valid(id, ticket) { continue; }
                     let p = peers.entry(id).or_insert_with(Peer::new);
                     p.official = true;
                     p.failed = false;
@@ -470,14 +575,21 @@ impl Endpoint {
                 };
                 crate::log!("p2p: {id} is on the official client; {} queued packet(s) go now", waiting.len());
                 let mut j = self.jingle.lock().unwrap();
+                if !self.ticket_valid(id, ticket) { continue; }
                 for (ch, rel, data) in waiting {
                     j.send(id, ch, rel, &data);
                 }
             }
             for id in out.closed {
-                self.jsock.lock().unwrap().remove(&id);
+                let Some(ticket) = valid(id) else { continue };
+                {
+                    let mut socks = self.jsock.lock().unwrap();
+                    if !self.ticket_valid(id, ticket) { continue; }
+                    socks.remove(&id);
+                }
                 let had = {
                     let mut peers = self.peers.lock().unwrap();
+                    if !self.ticket_valid(id, ticket) { continue; }
                     match peers.get_mut(&id) {
                         Some(p) if p.addr.is_none() => {
                             p.expire();
@@ -487,7 +599,7 @@ impl Endpoint {
                         None => true,
                     }
                 };
-                if had {
+                if had && self.ticket_valid(id, ticket) {
                     self.outside.connect_failed(id);
                 }
             }
@@ -499,21 +611,27 @@ impl Endpoint {
         if data.is_empty() || data.len() > if rel { MAX_RELIABLE } else { MAX_UNRELIABLE } || to == 0 {
             return false;
         }
-        self.ensure_peer(to);
+        let Some(ticket) = self.admit_peer(to) else { return false };
+        self.ensure_peer(to, &ticket);
         let sir_connected = self.peers.lock().unwrap().get(&to).is_some_and(|p| p.addr.is_some());
         if !sir_connected {
-            let sent = self.jingle.lock().unwrap().send(to, channel, rel, data);
+            let sent = {
+                let mut j = self.jingle.lock().unwrap();
+                if !self.ticket_valid(to, &ticket) { return false; }
+                j.send(to, channel, rel, data)
+            };
             if sent {
                 self.flush_official();
-                return true;
+                return self.ticket_valid(to, &ticket);
             }
         }
         let mut peers = self.peers.lock().unwrap();
         let Some(p) = peers.get_mut(&to) else { return false };
+        if !self.ticket_valid(to, &ticket) || p.failed { return false; }
         match p.addr {
             Some(addr) => {
                 let token = p.token;
-                self.transmit(p, to, token, addr, channel, rel, data);
+                return self.transmit(p, to, &ticket, token, addr, channel, rel, data);
             }
             None => {
                 if p.waiting.len() < 1024 {
@@ -536,13 +654,12 @@ impl Endpoint {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn transmit(&self, p: &mut Peer, to: u64, token: u64, addr: SocketAddr, channel: i32, rel: bool, data: &[u8]) {
+    fn transmit(&self, p: &mut Peer, to: u64, ticket: &Ticket, token: u64, addr: SocketAddr, channel: i32, rel: bool, data: &[u8]) -> bool {
         if !rel {
             let mut b = self.header(UNRELIABLE, to, token);
             b.extend_from_slice(&channel.to_le_bytes());
             b.extend_from_slice(data);
-            let _ = self.socket.send_to(&b, addr);
-            return;
+            return self.send_direct(to, ticket, &self.socket, &b, addr);
         }
         let ch = p.channels.entry(channel).or_default();
         let parts: Vec<&[u8]> = data.chunks(CHUNK).collect();
@@ -556,24 +673,42 @@ impl Endpoint {
             b.extend_from_slice(&(i as u16).to_le_bytes());
             b.extend_from_slice(&count.to_le_bytes());
             b.extend_from_slice(part);
-            let _ = self.socket.send_to(&b, addr);
+            if !self.send_direct(to, ticket, &self.socket, &b, addr) { return false; }
             ch.unacked.insert(seq, (b, Instant::now(), 1));
         }
+        true
     }
 
     pub fn available(&self, channel: i32) -> Option<usize> {
-        self.inbox.lock().unwrap().get(&channel).and_then(|q| q.front()).map(|(_, d)| d.len())
+        let mut inbox = self.inbox.lock().unwrap();
+        let q = inbox.get_mut(&channel)?;
+        while let Some((peer, ticket, data)) = q.front() {
+            if self.ticket_valid(*peer, ticket) { return Some(data.len()); }
+            q.pop_front();
+        }
+        inbox.remove(&channel);
+        None
     }
 
     pub fn read(&self, channel: i32) -> Option<(u64, Vec<u8>)> {
         let mut inbox = self.inbox.lock().unwrap();
         let q = inbox.get_mut(&channel)?;
-        let message = q.pop_front();
+        let mut message = None;
+        while let Some((peer, ticket, data)) = q.pop_front() {
+            if self.ticket_valid(peer, &ticket) {
+                message = Some((peer, data));
+                break;
+            }
+        }
         if q.is_empty() { inbox.remove(&channel); }
         message
     }
 
     pub fn close(&self, peer: u64) -> bool {
+        if self.ticket(peer).is_none() {
+            self.retire_privacy(peer);
+            return self.peers.lock().unwrap().remove(&peer).is_some();
+        }
         let official = {
             let mut j = self.jingle.lock().unwrap();
             let k = j.knows(peer);
@@ -583,7 +718,9 @@ impl Endpoint {
         self.flush_official();
         self.jsock.lock().unwrap().remove(&peer);
         self.relay.lock().unwrap().advertised.remove(&peer);
-        self.peers.lock().unwrap().remove(&peer).is_some() || official
+        let existed = self.peers.lock().unwrap().remove(&peer).is_some() || official;
+        self.retire_privacy(peer);
+        existed
     }
 
     fn set_allow_relay(&self, allow: bool) {
@@ -606,14 +743,21 @@ impl Endpoint {
 
     /// (connected, connecting, failed, address).
     pub fn state(&self, peer: u64) -> Option<(bool, bool, bool, Option<SocketAddr>, usize)> {
+        let Some(ticket) = self.ticket(peer) else {
+            self.retire_privacy(peer);
+            let p = self.peers.lock().unwrap();
+            return p.contains_key(&peer).then_some((false, false, true, None, 0));
+        };
         {
             let j = self.jingle.lock().unwrap();
+            if !self.ticket_valid(peer, &ticket) { return Some((false, false, true, None, 0)); }
             if j.is_open(peer) {
                 return Some((true, false, false, j.link(peer).map(|l| l.0), j.queued(peer)));
             }
         }
         let peers = self.peers.lock().unwrap();
         let p = peers.get(&peer)?;
+        if !self.ticket_valid(peer, &ticket) { return Some((false, false, true, None, 0)); }
         let queued = p.waiting.len() + p.channels.values().map(|c| c.unacked.len()).sum::<usize>();
         Some((p.addr.is_some(), p.addr.is_none() && !p.failed, p.failed, p.addr, queued))
     }
@@ -623,13 +767,18 @@ impl Endpoint {
         let mut stun_server: Option<SocketAddr> = None;
         let mut buf = vec![0u8; 65536];
         loop {
-            if stun && self.public.lock().unwrap().is_none() && stun_at.elapsed() > Duration::from_secs(5) {
+            let admitted = self.privacy.lock().unwrap().peers();
+            if stun && admitted.into_iter().any(|peer| self.ticket(peer).is_some())
+                && self.public.lock().unwrap().is_none() && stun_at.elapsed() > Duration::from_secs(5) {
                 stun_at = Instant::now();
                 if stun_server.is_none() {
                     stun_server = resolve_stun();
                 }
                 if let Some(s) = stun_server {
-                    let _ = self.socket.send_to(&stun_request(), s);
+                    let admitted = self.privacy.lock().unwrap().peers();
+                    if admitted.into_iter().any(|peer| self.ticket(peer).is_some()) {
+                        let _ = self.socket.send_to(&stun_request(), s);
+                    }
                 }
             }
             match self.socket.recv_from(&mut buf) {
@@ -648,7 +797,9 @@ impl Endpoint {
                 // Tell peers we're still trying to reach about it.
                 let pending: Vec<u64> = self.peers.lock().unwrap().iter().filter(|(_, p)| p.addr.is_none()).map(|(id, _)| *id).collect();
                 for id in pending {
-                    self.signal_peer(id, false);
+                    if let Some(ticket) = self.ticket(id) {
+                        self.signal_peer(id, false, &ticket);
+                    }
                 }
             }
             return;
@@ -663,6 +814,7 @@ impl Endpoint {
         if dst != self.me {
             return;
         }
+        let Some(ticket) = self.ticket(src) else { return };
         let body = &d[HEADER..];
         let mut deliver: Vec<(i32, Vec<u8>)> = Vec::new();
         // (Routing to other modules happens in deliver().)
@@ -670,7 +822,7 @@ impl Endpoint {
         {
             let mut peers = self.peers.lock().unwrap();
             let Some(p) = peers.get_mut(&src) else { return };
-            if !p.accepts(token) {
+            if !self.ticket_valid(src, &ticket) || !p.accepts(token) {
                 return;
             }
             p.last_heard = Some(Instant::now());
@@ -684,13 +836,13 @@ impl Endpoint {
                 // Flush what waited for the connection.
                 let waiting: Vec<_> = p.waiting.drain(..).collect();
                 for (ch, rel, data) in waiting {
-                    self.transmit(p, src, their_token, from, ch, rel, &data);
+                    if !self.transmit(p, src, &ticket, their_token, from, ch, rel, &data) { return; }
                 }
             }
             match kind {
                 PING => {
                     let b = self.header(PONG, src, their_token);
-                    let _ = self.socket.send_to(&b, from);
+                    if !self.send_direct(src, &ticket, &self.socket, &b, from) { return; }
                 }
                 PONG => p.rtt = Some(p.last_ping.elapsed()),
                 UNRELIABLE if body.len() >= 4 => {
@@ -715,14 +867,14 @@ impl Endpoint {
                             let mut ack = self.header(ACK, src, their_token);
                             ack.extend_from_slice(&ch.to_le_bytes());
                             ack.extend_from_slice(&seq.to_le_bytes());
-                            let _ = self.socket.send_to(&ack, from);
+                            self.send_direct(src, &ticket, &self.socket, &ack, from);
                         }
                         return;
                     }
                     let mut ack = self.header(ACK, src, their_token);
                     ack.extend_from_slice(&ch.to_le_bytes());
                     ack.extend_from_slice(&seq.to_le_bytes());
-                    let _ = self.socket.send_to(&ack, from);
+                    if !self.send_direct(src, &ticket, &self.socket, &ack, from) { return; }
                     c.early.entry(seq).or_insert_with(|| (idx, count, part.to_vec()));
                     while let Some((idx, count, part)) = c.early.remove(&c.expect) {
                         c.expect = c.expect.wrapping_add(1);
@@ -761,24 +913,26 @@ impl Endpoint {
                 request = true;
             }
         }
-        if request {
+        if request && self.ticket_valid(src, &ticket) {
             self.outside.session_request(src);
         }
-        self.deliver(src, deliver);
+        self.deliver(src, &ticket, deliver);
     }
 
     /// Packets for ReadP2PPacket (or the module owning their channel).
-    fn deliver(&self, src: u64, mut msgs: Vec<(i32, Vec<u8>)>) {
-        msgs.retain(|(ch, data)| !self.outside.route(src, *ch, data));
+    fn deliver(&self, src: u64, ticket: &Ticket, mut msgs: Vec<(i32, Vec<u8>)>) {
+        if !self.ticket_valid(src, ticket) { return; }
+        msgs.retain(|(ch, data)| self.ticket_valid(src, ticket) && !self.outside.route(src, *ch, data));
         if msgs.is_empty() {
             return;
         }
         let mut inbox = self.inbox.lock().unwrap();
         for (ch, data) in msgs {
+            if !self.ticket_valid(src, ticket) { break; }
             if inbox.len() >= MAX_CHANNELS && !inbox.contains_key(&ch) { continue; }
             let q = inbox.entry(ch).or_default();
             if q.len() < 8192 {
-                q.push(src, data.capacity(), (src, data));
+                q.push(src, data.capacity(), (src, ticket.clone(), data));
                 if q.is_empty() { inbox.remove(&ch); }
             }
         }
@@ -786,6 +940,7 @@ impl Endpoint {
 
     /// Pings, retransmissions and timeouts (called ~20 times a second).
     fn tick(&self) {
+        self.retire_disallowed();
         self.jingle.lock().unwrap().tick();
         self.flush_official();
         let now = Instant::now();
@@ -797,6 +952,7 @@ impl Endpoint {
         };
         let mut peers = self.peers.lock().unwrap();
         for (id, p) in peers.iter_mut() {
+            let Some(ticket) = self.ticket(*id) else { continue };
             if p.official || official.contains(id) {
                 continue;
             }
@@ -808,7 +964,7 @@ impl Endpoint {
                     None => p.candidates.clone(),
                 };
                 for a in targets {
-                    let _ = self.socket.send_to(&b, a);
+                    if !self.send_direct(*id, &ticket, &self.socket, &b, a) { break; }
                 }
             }
             if p.timed_out(now) {
@@ -819,7 +975,7 @@ impl Endpoint {
             for c in p.channels.values_mut() {
                 for (_, (b, sent, tries)) in c.unacked.iter_mut() {
                     if sent.elapsed() > Duration::from_millis(150 * (*tries as u64).min(8)) {
-                        let _ = self.socket.send_to(b, addr);
+                        if !self.send_direct(*id, &ticket, &self.socket, b, addr) { break; }
                         *sent = now;
                         *tries += 1;
                     }
@@ -905,20 +1061,32 @@ fn parse_stun_response(d: &[u8]) -> Option<SocketAddr> {
 // ------------------------------------------------- the game's endpoint
 
 /// Signalling through Steam and callbacks into the game.
-struct Steam;
+struct Steam { me: u64 }
 
 impl Outside for Steam {
-    fn signal(&self, to: u64, payload: Vec<u8>) {
+    fn direct_peer_scope(&self, me: u64, peer: u64) -> Option<Scope> {
+        if me != self.me { return None; }
+        crate::state::direct_peer_scope(me, peer)
+    }
+
+    fn signal(&self, to: u64, payload: Vec<u8>, ticket: Ticket) {
+        let me = self.me;
         std::thread::spawn(move || {
+            if !ticket.valid_for(to, crate::state::direct_peer_scope(me, to)) { return; }
             // Steam's P2P signalling message, and a lobby message addressed
             // to that player when we share a lobby.
             let lobby = crate::lobby::members_of_joined().into_iter().find(|(_, m)| m.contains(&to)).map(|(id, _)| id).unwrap_or(0);
-            let _ = crate::ipc::request(Request::Signal { to, data: payload, lobby });
+            if ticket.valid_for(to, crate::state::direct_peer_scope(me, to)) {
+                let _ = crate::ipc::request(Request::Signal { to, data: payload, lobby });
+            }
         });
     }
-    fn signal_official(&self, to: u64, payload: Vec<u8>) {
+    fn signal_official(&self, to: u64, payload: Vec<u8>, ticket: Ticket) {
+        let me = self.me;
         std::thread::spawn(move || {
-            let _ = crate::ipc::request(Request::Signal { to, data: payload, lobby: 0 });
+            if ticket.valid_for(to, crate::state::direct_peer_scope(me, to)) {
+                let _ = crate::ipc::request(Request::Signal { to, data: payload, lobby: 0 });
+            }
         });
     }
     fn session_request(&self, from: u64) {
@@ -939,7 +1107,7 @@ static RELAY_PREFERENCE: Mutex<bool> = Mutex::new(true);
 
 fn make_endpoint(allow_relay: bool) -> Option<Arc<Endpoint>> {
     let me = lock().me();
-    match Endpoint::start(me, Box::new(Steam), true) {
+    match Endpoint::start(me, Box::new(Steam { me }), true) {
         Ok(e) => {
             e.set_allow_relay(allow_relay);
             crate::log!("p2p: listening on UDP {}", e.port());
@@ -959,8 +1127,20 @@ fn ep() -> Option<&'static Arc<Endpoint>> {
     EP.get_or_init(|| make_endpoint(*policy)).as_ref()
 }
 
+// A refused initial peer must not even start discovery. Existing endpoints
+// still retire their local receipts when the current policy rejects a peer.
+fn allowed_before_endpoint(peer: u64) -> bool {
+    let me = lock().me();
+    let allowed = crate::state::permits_direct_peer(me, peer);
+    if !allowed {
+        if let Some(Some(e)) = EP.get() { e.retire_privacy(peer); }
+    }
+    allowed
+}
+
 /// A signalling message arrived from another player.
 pub fn signal(from: u64, payload: &[u8]) {
+    if !allowed_before_endpoint(from) { return; }
     if let Some(e) = ep() {
         e.on_signal(from, payload);
     }
@@ -970,6 +1150,7 @@ pub fn lobby_changed(_lobby: u64) {}
 pub fn left_lobby(_lobby: u64) {}
 
 extern "C" fn send_p2p(_t: This, to: u64, data: *const u8, len: u32, send_type: i32, channel: i32) -> bool {
+    if !allowed_before_endpoint(to) { return false; }
     ep().is_some_and(|e| e.send(to, slice(data, len as usize), send_type, channel))
 }
 
@@ -997,8 +1178,9 @@ extern "C" fn read_p2p(_t: This, dest: *mut u8, cap: u32, size: *mut u32, remote
     true
 }
 
-extern "C" fn accept(_t: This, _user: u64) -> bool {
-    ep().is_some()
+extern "C" fn accept(_t: This, user: u64) -> bool {
+    if !allowed_before_endpoint(user) { return false; }
+    ep().is_some_and(|e| e.current_scope(user).is_some())
 }
 
 extern "C" fn close(_t: This, user: u64) -> bool {
@@ -1013,8 +1195,16 @@ extern "C" fn close_channel(_t: This, _user: u64, _channel: i32) -> bool {
 /// queued, remote IP and port.
 extern "C" fn session_state(_t: This, user: u64, out: *mut u8) -> bool {
     let Some(e) = ep() else { return false };
-    let Some((active, connecting, failed, addr, queued)) = e.state(user) else { return false };
-    let via_relay = e.jingle.lock().unwrap().link(user).is_some_and(|(_, _, via)| via);
+    let Some((mut active, mut connecting, mut failed, mut addr, mut queued)) = e.state(user) else { return false };
+    let mut via_relay = active && e.jingle.lock().unwrap().link(user).is_some_and(|(_, _, via)| via);
+    if e.ticket(user).is_none() {
+        active = false;
+        connecting = false;
+        failed = true;
+        addr = None;
+        via_relay = false;
+        queued = 0;
+    }
     if !out.is_null() {
         let mut b = Bytes::new(20);
         b.u8(0, active as u8).u8(1, connecting as u8).u8(2, if failed { 4 } else { 0 }).u8(3, via_relay as u8).i32(8, queued as i32);
@@ -1091,7 +1281,8 @@ mod tests {
     }
 
     impl Outside for Arc<Wire> {
-        fn signal(&self, _to: u64, payload: Vec<u8>) {
+        fn direct_peer_scope(&self, me: u64, peer: u64) -> Option<Scope> { privacy::synthetic_scope(me, peer) }
+        fn signal(&self, _to: u64, payload: Vec<u8>, _ticket: Ticket) {
             let other = self.other.lock().unwrap().upgrade();
             let me = self.me;
             std::thread::spawn(move || {
@@ -1179,11 +1370,12 @@ mod tests {
     }
 
     impl Outside for Arc<ToOfficial> {
-        fn signal(&self, _to: u64, payload: Vec<u8>) {
+        fn direct_peer_scope(&self, me: u64, peer: u64) -> Option<Scope> { privacy::synthetic_scope(me, peer) }
+        fn signal(&self, _to: u64, payload: Vec<u8>, _ticket: Ticket) {
             // Our own signal: an official client can't read it.
             assert!(crate::jingle::Candidate::decode(&payload).is_none());
         }
-        fn signal_official(&self, _to: u64, payload: Vec<u8>) {
+        fn signal_official(&self, _to: u64, payload: Vec<u8>, _ticket: Ticket) {
             let _ = self.tx.lock().unwrap().send(payload);
         }
         fn session_request(&self, from: u64) {
@@ -1296,7 +1488,8 @@ mod tests {
     fn bounds_channels_early_reliable_size_and_idx_overflow() {
         struct NoopOutside;
         impl Outside for NoopOutside {
-            fn signal(&self, _to: u64, _payload: Vec<u8>) {}
+            fn direct_peer_scope(&self, me: u64, peer: u64) -> Option<Scope> { privacy::synthetic_scope(me, peer) }
+            fn signal(&self, _to: u64, _payload: Vec<u8>, _ticket: Ticket) {}
             fn session_request(&self, _from: u64) {}
             fn connect_failed(&self, _to: u64) {}
         }
@@ -1304,6 +1497,7 @@ mod tests {
         let me = 76561198000000021u64;
         let peer_id = 76561198000000022u64;
         let ep = Endpoint::start(me, Box::new(NoopOutside), false).unwrap();
+        assert!(ep.admit_peer(peer_id).is_some());
         {
             let mut peers = ep.peers.lock().unwrap();
             let mut p = Peer::new();
