@@ -86,9 +86,44 @@ fn parse_proc_stat_ids(stat: &str) -> Option<(bool, u32, u32)> {
     Some((live, pgrp, sid))
 }
 
+/// A /proc entry can disappear or be recycled between getsid and reading
+/// stat. A failed observation is not proof of a remaining private worker;
+/// recheck the kernel identity, and reject any still-ours/unknown member.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn session_member_live(
+    leader: u32,
+    mut session_id: impl FnMut() -> std::io::Result<Option<u32>>,
+    stat: impl FnOnce() -> std::io::Result<String>,
+) -> std::io::Result<bool> {
+    use std::io;
+    let before = session_id();
+    if matches!(&before, Ok(None)) || matches!(&before, Ok(Some(sid)) if *sid != leader) {
+        return Ok(false);
+    }
+    let observation = stat().and_then(|s| {
+        parse_proc_stat_ids(&s).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid private session stat"))
+    });
+    match observation {
+        // A valid stat from a distinct session proves this observation is
+        // unrelated even if getsid failed. Never skip unreadable own tasks.
+        Ok((_, _, sid)) if sid != leader => Ok(false),
+        Ok((live, _, _)) => before.map(|_| live),
+        Err(error) => match session_id() {
+            // Do not mistake an exit/recycled PID for failed cleanup.
+            Ok(None) => Ok(false),
+            Ok(Some(sid)) if sid != leader => Ok(false),
+            // An error/empty stat of a still-owned or unidentifiable task
+            // is not clearance. Preserve the failure, never report Timeout
+            // as though cleanup succeeded.
+            Ok(Some(_)) => Err(error),
+            Err(identity) => Err(io::Error::new(error.kind(), format!("{error}; session recheck: {identity}"))),
+        },
+    }
+}
+
 #[cfg(all(target_os = "linux", any(test, target_arch = "aarch64")))]
 mod isolated {
-    use super::{Failure, parse_proc_stat_ids};
+    use super::{Failure, session_member_live};
     use std::io;
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
@@ -105,24 +140,16 @@ mod isolated {
                 continue;
             }
             // Use the kernel's session identity to dismiss unrelated tasks.
-            // Fail closed if visibility of one of our own tasks is lost.
+            // A just-exited worker may vanish during the stat read; only a
+            // verified departure permits skipping that failed observation.
             let native_pid = libc::pid_t::try_from(pid).map_err(|_| io::ErrorKind::InvalidData)?;
-            let sid = unsafe { libc::getsid(native_pid) };
-            if sid < 0 {
-                let e = io::Error::last_os_error();
-                if e.raw_os_error() == Some(libc::ESRCH) { continue }
-                return Err(e);
-            }
-            if sid as u32 != leader {
-                continue;
-            }
-            let stat = match std::fs::read_to_string(entry.path().join("stat")) {
-                Ok(s) => s,
-                Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => continue,
-                Err(e) => return Err(e),
+            let session_id = || {
+                let sid = unsafe { libc::getsid(native_pid) };
+                if sid >= 0 { return Ok(Some(sid as u32)); }
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ESRCH) { Ok(None) } else { Err(error) }
             };
-            let (live, _, sid) = parse_proc_stat_ids(&stat).ok_or(io::ErrorKind::InvalidData)?;
-            if live && sid == leader {
+            if session_member_live(leader, session_id, || std::fs::read_to_string(entry.path().join("stat")))? {
                 out.push(pid);
             }
         }
@@ -256,10 +283,11 @@ mod isolated {
     fn expire(child: &mut Child) -> Result<(), Failure> {
         // No wait/try_wait between TERM and KILL, even if the leader exits
         // immediately and its workers ignore the first signal.
-        let cleanup = signal_private_session(child, libc::SIGTERM).and_then(|_| {
+        let stage = |name: &str, error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}"));
+        let cleanup = signal_private_session(child, libc::SIGTERM).map_err(|e| stage("TERM", e)).and_then(|_| {
             std::thread::sleep(Duration::from_millis(500));
-            signal_private_session(child, libc::SIGKILL)?;
-            wait_for_private_session_exit(child.id())
+            signal_private_session(child, libc::SIGKILL).map_err(|e| stage("KILL", e))?;
+            wait_for_private_session_exit(child.id()).map_err(|e| stage("exit verification", e))
         });
         if cleanup.is_err() {
             // No broad fallback on failure. Only the direct child is ours
@@ -441,7 +469,7 @@ mod tests {
         let _ = unrelated.kill();
         unrelated.wait().unwrap();
         assert!(preserved);
-        assert!(matches!(result, Err(Failure::Timeout(1))));
+        assert!(matches!(&result, Err(Failure::Timeout(1))), "expected verified timeout; got {result:?}");
         assert!(temp.path().join("term").is_file());
         let pid = |name: &str| -> u32 {
             std::fs::read_to_string(temp.path().join(name))
@@ -467,6 +495,40 @@ mod tests {
         }
         assert!(!std::path::Path::new(&format!("/proc/{leader}")).exists());
         assert!(!live(worker));
+    }
+
+    #[test]
+    fn m9_private_session_observation_distinguishes_departures_from_unverified_workers() {
+        use std::io::{Error, ErrorKind};
+        let check = |after| {
+            let mut first = true;
+            let mut after = Some(after);
+            session_member_live(7, || {
+                if std::mem::replace(&mut first, false) { Ok(Some(7)) } else { after.take().unwrap() }
+            }, || Ok(String::new()))
+        };
+        // A partial or empty stat after the group signal is not an error
+        // when the kernel confirms the task has exited or changed identity.
+        assert!(!check(Ok(None)).unwrap());
+        assert!(!check(Ok(Some(99))).unwrap());
+        assert_eq!(check(Ok(Some(7))).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert!(check(Err(Error::from(ErrorKind::PermissionDenied))).is_err());
+
+        let mut first = true;
+        assert!(!session_member_live(7, || {
+            if std::mem::replace(&mut first, false) { Ok(Some(7)) } else { Ok(None) }
+        }, || Err(Error::from(ErrorKind::NotFound))).unwrap());
+        assert!(session_member_live(7, || Ok(Some(7)), || Err(Error::from(ErrorKind::NotFound))).is_err());
+
+        // An inaccessible unrelated task cannot poison a private scan; its
+        // valid stat must show a different session, not just an error.
+        assert!(!session_member_live(7, || Err(Error::from(ErrorKind::PermissionDenied)),
+            || Ok("10 (other) R 1 99 99".into())).unwrap());
+        assert!(session_member_live(7, || Err(Error::from(ErrorKind::PermissionDenied)),
+            || Ok("10 (own) R 1 7 7".into())).is_err());
+        assert!(session_member_live(7, || Ok(Some(7)), || Ok("10 (own) R 1 7 7".into())).unwrap());
+        assert!(!session_member_live(7, || Ok(Some(7)), || Ok("10 (own) Z 1 7 7".into())).unwrap());
+        assert!(!session_member_live(7, || Ok(Some(99)), || panic!("unrelated session must not be read")).unwrap());
     }
 
     #[test]
