@@ -1983,6 +1983,26 @@ impl BigPicture {
         true
     }
 
+    fn consume_private_editor_exit(&mut self, ctx: &egui::Context, state: &client::State) -> bool {
+        if !matches!(self.page(), Page::GameManage(_)) { return false; }
+        // Existing destructive confirmation always owns the first Back.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.cancel_move_review() {
+            self.focus.take_press();
+            ctx.request_repaint();
+            return true;
+        }
+        if self.manage.cancel_inline_confirm(&mut self.focus) {
+            self.focus.take_press();
+            ctx.request_repaint();
+            return true;
+        }
+        steam_ui::game_menus::consume_private_beta_editor_back(self, ctx,
+            (state.phase == client::state::Phase::LoggedIn && state.online()
+                && state.steam_id != 0 && state.launch_epoch != 0).then_some(state.steam_id),
+            state.launch_epoch)
+    }
+
     pub(crate) fn back(&mut self, now: f64) {
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         if screens::controller_view::handle_direct_back(self)
@@ -2498,6 +2518,45 @@ pub(crate) fn publish_qam_configure_generation(ctx: &egui::Context, generation: 
     });
 }
 
+#[derive(Default)]
+struct PrivateBetaInputBatch {
+    parent: Option<(Press, bool)>,
+    dir: Option<Dir>,
+    confirm: bool,
+}
+
+fn private_beta_input_batch(presses: &[(Press, bool)]) -> PrivateBetaInputBatch {
+    let parent = presses.iter().copied().find(|(press, _)| *press == Press::B)
+        .or_else(|| presses.iter().copied().find(|(press, _)|
+            matches!(press, Press::Guide | Press::QuickAccess)));
+    if parent.is_some() { return PrivateBetaInputBatch { parent, ..Default::default() }; }
+    let dir = presses.iter().rev().find_map(|(press, _)| match *press {
+        Press::Move(dir) => Some(dir),
+        _ => None,
+    });
+    PrivateBetaInputBatch { parent: None, dir,
+        confirm: dir.is_none() && presses.iter().filter(|(p, _)| *p == Press::A).count() == 1 }
+}
+
+#[test]
+fn w17_private_beta_batch_keeps_only_local_controls_and_one_parent_exit() {
+    let local = private_beta_input_batch(&[(Press::Lt, false), (Press::A, false), (Press::ToggleOsk, true)]);
+    assert!(local.parent.is_none() && local.dir.is_none() && local.confirm);
+    let moving = private_beta_input_batch(&[(Press::A, false), (Press::Move(Dir::Down), false)]);
+    assert_eq!(moving.dir, Some(Dir::Down));
+    assert!(!moving.confirm);
+    for batch in [[(Press::ToggleOsk, true), (Press::B, false)],
+                  [(Press::B, false), (Press::A, false)],
+                  [(Press::QuickAccess, false), (Press::B, false)]] {
+        let routed = private_beta_input_batch(&batch);
+        assert_eq!(routed.parent, Some((Press::B, false)));
+        assert!(!routed.confirm && routed.dir.is_none());
+    }
+    let covered = private_beta_input_batch(&[(Press::A, false), (Press::QuickAccess, false)]);
+    assert_eq!(covered.parent, Some((Press::QuickAccess, false)));
+    assert!(!covered.confirm);
+}
+
 fn qam_visible_configure_generation(ctx: &egui::Context, native: bool) -> Option<u64> {
     native.then(|| ctx.data(|data| data.get_temp::<u64>(qam_configure_id(ctx)))).flatten()
 }
@@ -2796,8 +2855,38 @@ pub(crate) use screens::media::RecordingTrimJobs;
 
 fn signed_recording_owner(app: &SteamApp) -> Option<u64> {
     (!app.demo && !app.exiting && app.state.phase == client::state::Phase::LoggedIn
-        && app.state.steam_id != 0 && !app.login.cancelling && app.login.signing_in.is_none())
+        && app.state.online() && app.state.launch_epoch != 0 && app.state.steam_id != 0
+        && !app.login.cancelling && app.login.signing_in.is_none())
         .then_some(app.state.steam_id)
+}
+
+/// All frames, including background/hidden gameplay, use actor truth, not
+/// currently painted power rows. The actor increments the consent revision
+/// on relevant events, even when pause/resume both arrive between two paints.
+fn current_power_review_scope(app: &SteamApp) -> Option<system::power::PowerReviewScope> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if app.resume.as_ref().is_some_and(|m| m.has_pending()) { return None; }
+    power_review_scope_from_state(&app.state, signed_recording_owner(app))
+}
+
+fn power_review_scope_from_state(state: &client::State, owner: Option<u64>)
+    -> Option<system::power::PowerReviewScope> {
+    let account = owner.filter(|&owner| owner != 0 && state.steam_id == owner)?;
+    if state.phase != client::state::Phase::LoggedIn || !state.online()
+        || state.launch_epoch == 0 || state.launching.is_some() { return None; }
+    let playing_instance = match state.playing {
+        Some(id) if id != 0 && state.playing_revision != 0 => Some((id, state.playing_revision)),
+        Some(_) => return None,
+        None => None,
+    };
+    Some(system::power::PowerReviewScope {
+        account,
+        login_generation: state.launch_epoch,
+        playing_revision: state.playing_revision,
+        playing_instance,
+        download_consent_version: state.download_consent_revision(),
+        download_consent: system::power::DownloadConsent::capture(state),
+    })
 }
 
 /// Per-account, per-title preference only. It carries no capture, source,
@@ -2824,9 +2913,18 @@ impl GameRecordingPolicy {
 
 type GameRecordingPolicies = std::collections::BTreeMap<u32, GameRecordingPolicy>;
 const GAME_RECORDING_POLICY_LIMIT: usize = 4096;
-fn game_recording_policy_cache() -> &'static std::sync::Mutex<std::collections::BTreeMap<u64, Result<GameRecordingPolicies, &'static str>>> {
-    static POLICIES: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<u64, Result<GameRecordingPolicies, &'static str>>>> = std::sync::OnceLock::new();
-    POLICIES.get_or_init(Default::default)
+type RecordingPolicyCache = std::sync::Mutex<std::collections::BTreeMap<u64, Result<GameRecordingPolicies, &'static str>>>;
+static GAME_RECORDING_POLICIES: std::sync::OnceLock<RecordingPolicyCache> = std::sync::OnceLock::new();
+
+fn game_recording_policy_cache() -> &'static RecordingPolicyCache {
+    GAME_RECORDING_POLICIES.get_or_init(Default::default)
+}
+
+fn try_effective_recording_mode(launch: Option<RecordingIdentity>, global: RecordingMode) -> Option<RecordingMode> {
+    let Some((owner, app_id, _)) = launch else { return Some(global); };
+    let cache = GAME_RECORDING_POLICIES.get()?.try_lock().ok()?;
+    let policies = cache.get(&owner)?.as_ref().ok()?;
+    Some(policies.get(&app_id).copied().unwrap_or_default().resolve(global))
 }
 
 fn game_recording_policy_path(owner: u64) -> Result<std::path::PathBuf, &'static str> {
@@ -3316,6 +3414,7 @@ pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
 /// Process boundary: immediately revoke grants, not just presentation state.
 /// Called for suspend, logout/game changes and exit, including no-draw paths.
 pub(crate) fn revoke_recording_ui(app: &mut SteamApp) {
+    app.bigpicture.power.publish_review_scope(None);
     clear_property_recording_review();
     app.recording_ui.revoke();
     let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
@@ -3339,14 +3438,19 @@ pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
     if app.demo || client::store::qa_transfers_active() { return; }
     let launch = recording_identity(app);
     let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-    if ordinary_menu && launch.is_some() {
-        seal_recording_tail(&mut manager, &mut app.recording_ui, launch, Instant::now());
+    if ordinary_menu && !recording_private_cover(app)
+        && launch.is_some_and(|(owner, _, _)| app.recording_ui.matches_session(
+            owner, app.state.launch_epoch, launch))
+    {
+        let now = Instant::now();
+        seal_recording_tail(&mut manager, &mut app.recording_ui, launch, now);
+        observe_recording_cover(&mut manager, &app.recording_ui, launch, now);
     } else {
         clear_property_recording_review();
         app.recording_ui.revoke();
         manager.clear_sealed_replay();
+        manager.observe_running_scope(None);
     }
-    manager.observe_running_scope(None);
 }
 
 fn seal_recording_tail(
@@ -3355,21 +3459,46 @@ fn seal_recording_tail(
     launch: Option<RecordingIdentity>,
     now: Instant,
 ) {
-    if effective_recording_mode(launch, manager.config().mode) == RecordingMode::Background
-        && let Some(scope) = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch)
-        && manager.seal_replay_for_cover(&scope).is_ok()
-    {
-        ui.remember_seal(scope, now);
+    let Some(scope) = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch) else {
+        return;
+    };
+    match effective_recording_mode(launch, manager.config().mode) {
+        RecordingMode::Background => {
+            if manager.seal_replay_for_cover(&scope).is_ok() { ui.remember_seal(scope, now); }
+        }
+        RecordingMode::Manual => {
+            if let Ok(ticket) = manager.seal_manual_for_cover(&scope) {
+                ui.remember_manual_seal(scope, ticket, now);
+            }
+        }
+        RecordingMode::Off => {}
+    }
+}
+
+/// A covered, already-fenced tail is not a running capture authorization.
+/// Calling observe_running_scope(None) on an ordinary cover would destroy
+/// the same-instance sealed tail and revoke an already admitted save.
+fn observe_recording_cover(
+    manager: &mut RecordingManager,
+    ui: &crate::app::client_lifecycle::RecordingUiLifecycle,
+    launch: Option<RecordingIdentity>,
+    now: Instant,
+) {
+    if let Some(scope) = ui.sealed(launch, now) {
+        manager.observe_covered_scope(scope);
+    } else {
+        manager.observe_running_scope(None);
     }
 }
 
 /// Called once by App root after applying runtime events and input state.
 /// This is the only destructive consumer of recording terminal receipts.
 pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
+    app.bigpicture.power.publish_review_scope(current_power_review_scope(app));
     if app.demo { return; }
     let current_owner = signed_recording_owner(app);
     let launch = recording_identity(app);
-    let boundary = app.recording_ui.bind(current_owner, launch);
+    let boundary = app.recording_ui.bind_session(current_owner, app.state.launch_epoch, launch);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (covered, private, uncovered) = {
         let app_id = launch.map_or(0, |(_, id, _)| id);
@@ -3397,9 +3526,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
             app.recording_ui.cancel();
             app.recording_ui.clear_seal();
             if revoke_publication { manager.clear_sealed_replay(); }
-            if manager.active_scope().is_some() {
-                manager.observe_running_scope(None);
-            }
+            manager.observe_running_scope(None);
         } else if !uncovered && !covered {
             // A focus loss without an ordinary authorized menu is revocation,
             // not a temporary pause which could re-arm an old review.
@@ -3429,7 +3556,11 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) {
             }
             app.recording_ui.observe(scope);
         }
-        manager.observe_running_scope(observed.clone().filter(|_| !private && mode != RecordingMode::Off && uncovered));
+        if covered && !hard {
+            observe_recording_cover(&mut manager, &app.recording_ui, launch, instant);
+        } else if !hard {
+            manager.observe_running_scope(observed.clone().filter(|_| uncovered));
+        }
         let mut notices = Vec::new();
         if timed_out && launch.is_some() {
             notices.push((t!("Recording"), t!("Recording authorization cancelled or expired").to_owned()));
@@ -3531,7 +3662,9 @@ fn publication_matches(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RecordingUiAction { Review, Confirm, Cancel, Revoke, SaveRecent }
+pub(crate) enum RecordingUiAction {
+    Review, Confirm, Cancel, Revoke, SaveRecent, SaveManual(u64), DiscardManual(u64),
+}
 
 pub(crate) struct RecordingControlSnapshot {
     pub mode: RecordingMode,
@@ -3542,6 +3675,7 @@ pub(crate) struct RecordingControlSnapshot {
     pub can_review: bool,
     pub can_save: bool,
     pub sealed_ticket: Option<Instant>,
+    pub manual_ticket: Option<u64>,
     pub savable_ms: Option<u64>,
     pub recent: Option<crate::app::client_lifecycle::RecentRecordingState>,
     pub can_revoke: bool,
@@ -3550,10 +3684,43 @@ pub(crate) struct RecordingControlSnapshot {
 }
 
 pub(crate) fn recording_controls(app: &SteamApp, surface: RecordingSurface) -> RecordingControlSnapshot {
-    let launch = recording_identity(app);
     let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-    let mode = effective_recording_mode(launch, manager.config().mode);
-    let active = manager.active_scope().filter(|scope| Some(recording_scope_identity(scope)) == launch);
+    project_recording_controls(app, surface, &manager, false)
+        .expect("blocking recording state supplies the shared projection")
+}
+
+/// A busy, uninitialized or poisoned manager is unknown, not stopped.
+/// Never initialize it or wait for the async-save worker on the Media draw path.
+pub(crate) fn try_recording_controls(app: &SteamApp, surface: RecordingSurface) -> Option<RecordingControlSnapshot> {
+    let manager = RecordingManager::try_global()?.try_lock().ok()?;
+    project_recording_controls(app, surface, &manager, true)
+}
+
+fn project_recording_controls(
+    app: &SteamApp, surface: RecordingSurface, manager: &RecordingManager, nonblocking: bool,
+) -> Option<RecordingControlSnapshot> {
+    let observed = recording_identity(app);
+    let launch = observed.filter(|&(owner, _, _)| app.recording_ui.matches_session(
+        owner, app.state.launch_epoch, observed));
+    let target = app.recording_ui.target(launch);
+    let (mode, state, active, review_ready, elapsed) = if nonblocking {
+        let mode = try_effective_recording_mode(launch, manager.config().mode)?;
+        let state = target.and_then(|scope| manager.try_state_for_scope(scope));
+        let (active, elapsed) = match state.as_ref() {
+            Some(RecordingState::Recording { started_unix_secs, app_id }) if *app_id == target.map(|s| s.app_id) =>
+                (true, system::recording::now_unix_secs().saturating_sub(*started_unix_secs)),
+            _ => (false, 0),
+        };
+        // None can mean a retired capture lane under the ordinary Media
+        // cover. Keep exact sealed tickets; never infer an idle or live state.
+        // Review only opens consent for a genuine target; writes revalidate.
+        (mode, state, active, manager.recording_review_ready(), elapsed)
+    } else {
+        let mode = effective_recording_mode(launch, manager.config().mode);
+        let active = manager.active_scope().is_some_and(|scope| Some(recording_scope_identity(&scope)) == launch);
+        let elapsed = if active { manager.elapsed_secs(system::recording::now_unix_secs()) } else { 0 };
+        (mode, target.map(|scope| manager.state_for_scope(scope)), active, true, elapsed)
+    };
     let now = Instant::now();
     let sealed = app.recording_ui.sealed(launch, now);
     let (sealed_ticket, savable_ms) = if mode == RecordingMode::Background && !app.recording_ui.recent_busy(launch) {
@@ -3562,25 +3729,30 @@ pub(crate) fn recording_controls(app: &SteamApp, surface: RecordingSurface) -> R
             .filter(|&ms| ms > 0);
         (duration.and_then(|_| app.recording_ui.sealed_ticket(launch, now)), duration)
     } else { (None, None) };
-    let reviewing = app.recording_ui.is_reviewing(surface);
-    let awaiting_return = app.recording_ui.awaiting_return();
-    let review_elsewhere = !reviewing && !awaiting_return && app.recording_ui.has_review();
-    RecordingControlSnapshot {
+    let manual_ticket = if mode == RecordingMode::Manual && !app.recording_ui.recent_busy(launch) {
+        app.recording_ui.sealed_manual(launch, now)
+            .and_then(|(scope, ticket)| (manager.sealed_manual_ticket(scope) == Some(ticket)).then_some(ticket))
+    } else { None };
+    let reviewing = launch.is_some() && app.recording_ui.is_reviewing(surface);
+    let awaiting_return = launch.is_some() && app.recording_ui.awaiting_return();
+    let review_elsewhere = launch.is_some() && !reviewing && !awaiting_return && app.recording_ui.has_review();
+    Some(RecordingControlSnapshot {
         mode,
-        state: app.recording_ui.target(launch).map(|scope| manager.state_for_scope(scope)),
+        state,
         reviewing,
         awaiting_return,
         review_elsewhere,
-        can_review: mode != RecordingMode::Off && active.is_none() && sealed.is_none()
-            && app.recording_ui.target(launch).is_some(),
+        can_review: review_ready && mode != RecordingMode::Off && !active && sealed.is_none()
+            && !app.recording_ui.recent_busy(launch) && target.is_some(),
         can_save: sealed_ticket.is_some() && savable_ms.is_some(),
         sealed_ticket,
+        manual_ticket,
         savable_ms,
         recent: app.recording_ui.recent_state(launch),
-        can_revoke: active.is_some() || sealed.is_some(),
-        elapsed: active.as_ref().map_or(0, |_| manager.elapsed_secs(system::recording::now_unix_secs())),
-        app_id: app.recording_ui.target(launch).map(|scope| scope.app_id),
-    }
+        can_revoke: active || (mode == RecordingMode::Background && sealed.is_some()),
+        elapsed,
+        app_id: target.map(|scope| scope.app_id),
+    })
 }
 
 pub(crate) fn recording_game_status(app: &SteamApp) -> (bool, u64) {
@@ -3611,32 +3783,70 @@ pub(crate) fn request_recording_control(app: &mut SteamApp, surface: RecordingSu
         }
     }
     let launch = recording_identity(app).ok_or("No authorized game recording session").map(Some)?;
+    let (owner, _, _) = launch.ok_or("No authorized game recording session")?;
+    if !app.recording_ui.matches_session(owner, app.state.launch_epoch, launch) {
+        return Err("Recording scope changed or expired");
+    }
     let instant = std::time::Instant::now();
     let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
     let mode = effective_recording_mode(launch, manager.config().mode);
     match action {
-        RecordingUiAction::Review if app.recording_ui.review(launch, mode, surface, instant) => Ok(()),
+        RecordingUiAction::Review if manager.active_scope().is_none()
+            && app.recording_ui.sealed(launch, instant).is_none()
+            && !app.recording_ui.recent_busy(launch)
+            && app.recording_ui.review(launch, mode, surface, instant) => Ok(()),
         RecordingUiAction::Confirm if app.recording_ui.confirm(launch, mode, surface, instant) => Ok(()),
+        RecordingUiAction::SaveManual(ticket) | RecordingUiAction::DiscardManual(ticket)
+            if mode == RecordingMode::Manual && matches!(surface, RecordingSurface::Media
+                | RecordingSurface::QuickAccess | RecordingSurface::Settings) =>
+        {
+            if app.recording_ui.recent_busy(launch) { return Err("Recording save is busy"); }
+            let (scope, expected) = app.recording_ui.sealed_manual(launch, instant)
+                .ok_or("Manual recording ticket expired or changed")?;
+            let scope = scope.clone();
+            if expected != ticket || manager.sealed_manual_ticket(&scope) != Some(ticket) {
+                return Err("Manual recording ticket expired or changed");
+            }
+            if matches!(action, RecordingUiAction::DiscardManual(_)) {
+                if !manager.discard_sealed_manual(&scope, ticket) {
+                    return Err("Manual recording ticket expired or changed");
+                }
+                app.recording_ui.spend_manual(&scope, ticket);
+            } else {
+                let admission = manager.save_sealed_manual(&scope, ticket)?;
+                app.recording_ui.record_recent_admission(admission.scope, admission.job_id, true);
+            }
+            clear_property_recording_review();
+            app.recording_ui.cancel();
+            Ok(())
+        }
         RecordingUiAction::Revoke => {
+            let active = manager.active_scope().filter(|scope| Some(recording_scope_identity(scope)) == launch);
+            // A sealed manual tail has its own exact UI ticket. A stale generic
+            // Stop cannot publish or erase a different pending recording.
+            if mode == RecordingMode::Manual && active.is_none() {
+                return Err("No active recording; use the current saved recording review");
+            }
+            if active.is_none() && app.recording_ui.sealed(launch, instant).is_none() {
+                return Err("No active recording");
+            }
             clear_property_recording_review();
             app.recording_ui.cancel();
             app.recording_ui.clear_seal();
             manager.clear_sealed_replay();
-            if let Some(scope) = manager.active_scope().filter(|scope| Some(recording_scope_identity(scope)) == launch) {
-                if mode == RecordingMode::Manual {
-                    // Explicit stop-and-save already shuts off capture. Do not
-                    // immediately revoke the freshly admitted publication;
-                    // a later real focus/owner/scope edge still revokes it.
-                    match manager.stop_and_save_scoped(&scope) {
-                        Ok(_) => Ok(()),
-                        Err(reason) => { manager.observe_running_scope(None); Err(reason) }
+            if mode == RecordingMode::Manual {
+                let scope = active.ok_or("Recording scope changed")?;
+                match manager.stop_and_save_scoped(&scope) {
+                    Ok(Some(admission)) => {
+                        app.recording_ui.record_recent_admission(admission.scope, admission.job_id, false);
+                        Ok(())
                     }
-                } else {
-                    manager.stop_background_capture();
-                    manager.observe_running_scope(None);
-                    Ok(())
+                    Ok(None) => Err("No recording was admitted for saving"),
+                    Err(reason) => { manager.observe_running_scope(None); Err(reason) }
                 }
             } else {
+                manager.stop_background_capture();
+                manager.observe_running_scope(None);
                 Ok(())
             }
         }
@@ -3755,6 +3965,34 @@ mod w12_recording_publication_tests {
     use std::path::PathBuf;
 
     #[test]
+    fn w16_power_review_root_projects_current_actor_not_visible_menu() {
+        let mut state = client::State::default();
+        assert!(power_review_scope_from_state(&state, None).is_none());
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 11;
+        state.link = client::Link::Online;
+        let idle = power_review_scope_from_state(&state, Some(7)).unwrap();
+        assert_eq!(idle.account, 7);
+        assert_eq!(idle.login_generation, 11);
+        assert_eq!(idle.playing_instance, None);
+        assert_eq!(idle.download_consent_version, state.download_consent_revision());
+        assert!(power_review_scope_from_state(&state, Some(8)).is_none());
+        state.playing = Some(42);
+        assert!(power_review_scope_from_state(&state, Some(7)).is_none());
+        state.playing_revision = 9;
+        let first = power_review_scope_from_state(&state, Some(7)).unwrap();
+        assert_eq!(first.playing_instance, Some((42, 9)));
+        state.playing_revision = 10;
+        assert_ne!(first, power_review_scope_from_state(&state, Some(7)).unwrap());
+        state.launch_epoch = 12;
+        let relogged = power_review_scope_from_state(&state, Some(7)).unwrap();
+        assert_eq!(relogged.login_generation, 12);
+        state.link = client::Link::Offline;
+        assert!(power_review_scope_from_state(&state, Some(7)).is_none());
+    }
+
+    #[test]
     fn w13_recording_publication_revokes_only_at_hard_boundary_edge() {
         let mut gate = super::RecordingBoundaryLatch::default();
         let first = Some((7, 42, 9));
@@ -3866,6 +4104,11 @@ pub fn show_login(app: &mut SteamApp, ui: &mut Ui) {
 
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    // App UI can drain newer actor events after App logic's ROOT poll; do not
+    // authorize menu input against the earlier state in that same frame.
+    if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+        app.bigpicture.power.publish_review_scope(current_power_review_scope(app));
+    }
     let mut bp = std::mem::take(&mut app.bigpicture);
     let _skin_frame_guard = SteamSkinFrameGuard::enter(false);
     bp.check_clock_jump();
@@ -4471,7 +4714,30 @@ impl BigPicture {
         let s = self.launcher_page_scale(picture_scale);
         self.sys_status = self.system.snapshot(self.quick_access.is_some() || self.level_hud.needs_audio_refresh(now), Some(&ctx));
         self.level_hud.observe(&self.sys_status, now, self.quick_access.is_some());
+        let signed_private_owner = (app.state.phase == client::state::Phase::LoggedIn
+            && app.state.online() && app.state.steam_id != 0 && app.state.launch_epoch != 0)
+            .then_some(app.state.steam_id);
+        let private_beta_owned = steam_ui::game_menus::prepare_private_beta_input(
+            self, &ctx, signed_private_owner, app.state.launch_epoch,
+            self.is_steam_skin() && !app.demo && !app.exiting && !self.in_game()
+                && !conflict_open && !activate_open && !pin_open && !self.launch_dialog
+                && !self.launch_modal_owns_input() && !self.is_lock_screen_active()
+                && self.menu.is_none() && self.quick_access.is_none() && self.game_gear_menu.is_none()
+                && self.library_filter_drawer.is_none() && !self.guide_chord_sheet
+                && self.shortcut_picker.is_none() && !self.osk_open(),
+        );
         if !self.launch_dialog && !conflict_open && !activate_open && !pin_open && exit_shortcut(&ctx) {
+            if self.menu.is_none() && self.quick_access.is_none() && self.game_gear_menu.is_none()
+                && self.library_filter_drawer.is_none() && !self.guide_chord_sheet
+                && self.shortcut_picker.is_none() && !self.is_lock_screen_active()
+                && self.consume_private_editor_exit(&ctx, &app.state)
+            {
+                // This input belongs only to the private field; never hide or
+                // expose another page on the same edge.
+                self.queued.clear();
+                self.pointer_hint = None;
+                return;
+            }
             self.leave(&ctx);
             return;
         }
@@ -4510,7 +4776,10 @@ impl BigPicture {
         let lib_typing = page.library_field() && self.library_search_open;
         let prof_typing = self.profile.active_text_open(&page);
         let activate_typing = activate_open && !self.activate_product.is_busy();
-        let typing = if activate_open {
+        // The private editor owns its own OskState. Never advertise it as the
+        // shared OSK or send its events through split_osk_field.
+        let private_beta_fenced = steam_ui::game_menus::private_beta_input_fenced(&ctx);
+        let typing = !private_beta_fenced && if activate_open {
             activate_typing && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         } else {
             (page == Page::Search || chat || lib_typing || prof_typing || self.manage.launch.is_some()
@@ -4521,12 +4790,13 @@ impl BigPicture {
             page == Page::Search && typing, activate_open || pin_open,
             i18n::language() == i18n::Lang::SimplifiedChinese,
         );
-        let osk_active = self.osk_open() && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog;
+        let osk_active = !private_beta_fenced && self.osk_open()
+            && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog;
         // MT01 transforms paint, not its live hit rectangles. Fence input
         // against the last DISPLAYED pose, even if its deadline expired or
         // reduce-motion changed before the next paint. A pointer/key gesture
         // which began under that pose stays retired through its release.
-        let top_input_owner = self.is_steam_skin() && !self.in_game()
+        let top_input_owner = !private_beta_fenced && self.is_steam_skin() && !self.in_game()
             && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open
             && !self.launch_dialog && !self.guide_chord_sheet && self.shortcut_picker.is_none();
         let top_unsettled = top_input_owner && self.top_level_motion.input_unsettled(
@@ -4630,7 +4900,7 @@ impl BigPicture {
             + ctx.input(|i| i.events.iter().filter(|e| matches!(e, egui::Event::Key {
                 key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: false, .. })).count());
         let raw_recording_a = raw_a_count == 1 && self.pointer_hint.is_none()
-            && !typing && !embedded_typing && !family_owns_input;
+            && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input;
         let mut presses = if family_owns_input || embedded_typing || self.launch_dialog {
             self.drain_presses(Vec::new(), now)
         } else {
@@ -4647,11 +4917,11 @@ impl BigPicture {
                     p
                 }
                 quick_access::web_input_guard::KeyboardRouteMode::Normal => {
-                    self.drain_pad_and_keys(&ctx, typing)
+                    self.drain_pad_and_keys(&ctx, typing || private_beta_owned)
                 }
             };
             #[cfg(not(target_os = "linux"))]
-            let presses = self.drain_pad_and_keys(&ctx, typing);
+            let presses = self.drain_pad_and_keys(&ctx, typing || private_beta_owned);
             presses
         };
 
@@ -4666,7 +4936,25 @@ impl BigPicture {
             }
             self.bridge_family_controls(&ctx, &mut presses, now, embedded_typing);
         }
-        if !family_owns_input && !typing && self.should_route_start_to_page(&page) && handoff::focused(&ctx) {
+        if private_beta_owned {
+            let routed = private_beta_input_batch(&presses);
+            presses.clear();
+            if let Some(edge) = routed.parent {
+                if edge.0 != Press::B {
+                    // Guide/QAM may cover the editor, but only after revoking
+                    // it and disposing of the rest of the old input batch.
+                    steam_ui::game_menus::prepare_private_beta_input(
+                        self, &ctx, signed_private_owner, app.state.launch_epoch, false);
+                }
+                presses.push(edge);
+            } else {
+                steam_ui::game_menus::route_private_beta_edges(&ctx, routed.dir, routed.confirm);
+            }
+        } else if private_beta_fenced {
+            presses.clear();
+        }
+        if !private_beta_fenced && !family_owns_input && !typing
+            && self.should_route_start_to_page(&page) && handoff::focused(&ctx) {
             for &(key, press) in Self::footer_bindings(&page) {
                 if input::take_footer_key(&ctx, key) {
                     self.gap6_keyboard_edge();
@@ -4695,6 +4983,14 @@ impl BigPicture {
         if let Some(back) = presses.iter().find(|(press, _)| *press == Press::B).copied() {
             presses.clear();
             presses.push(back);
+        }
+        if self.is_steam_skin() && !self.in_game_normal_play()
+            && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open
+            && !self.launch_dialog && !self.guide_chord_sheet && self.shortcut_picker.is_none()
+            && !self.launch_modal_owns_input() && !app.exiting && !app.demo
+            && !self.is_lock_screen_active() && !self.chat_input_blocked && handoff::focused(&ctx)
+        {
+            screens::hub_reader::route_input(self, &ctx, &mut presses);
         }
         if self.launch_modal_owns_input() {
             for (press, _) in presses.drain(..) {
@@ -4926,7 +5222,8 @@ impl BigPicture {
                         break;
                     }
                     Press::B => {
-                        if dismiss_recording_policy_on_back(self, &ctx, signed_recording_owner(app))
+                        if self.consume_private_editor_exit(&ctx, &app.state)
+                            || dismiss_recording_policy_on_back(self, &ctx, signed_recording_owner(app))
                             || (!from_keys && steam_ui::game_menus::consume_properties_physical_back(
                                 self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id)))
                             || steam_ui::game_menus::dismiss_properties_dropdown_on_back(
@@ -4937,6 +5234,7 @@ impl BigPicture {
                             // Do not replay movement or activation on the newly exposed parent.
                             press = false;
                             dir = None;
+                            submit = false;
                             (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
                             stick_scroll = 0.0;
                             ctx.request_repaint();
@@ -5395,6 +5693,7 @@ impl BigPicture {
         let view_layout_transition = false;
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
         if !drawer_open && !view_layout_transition
+            && !steam_ui::game_menus::private_beta_input_fenced(&ctx)
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
         {
             let page_has_own_scroll = matches!(self.page(), Page::Settings | Page::ProfileEdit);
@@ -5452,7 +5751,7 @@ impl BigPicture {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
             if overlay_blocks_bg {
                 bar_ui.disable();
-            } else if top_input.pointer {
+            } else if top_input.pointer || steam_ui::game_menus::private_beta_input_fenced(&ctx) {
                 // A held pointer can cross into the stationary chrome; do not
                 // turn its release into a fresh navigation action there.
                 disable_top_level_ui(&mut bar_ui);
@@ -5657,7 +5956,9 @@ impl BigPicture {
         if let Some(msg) = self.chat_navigation_notice.take() {
             f.actions.push(Action::Toast(msg));
         }
-        if !drawer_open && !self.cloud_conflict.is_open() && !self.pin_modal_open() && !self.launch_dialog && self.osk_open() {
+        let private_beta_fenced = steam_ui::game_menus::private_beta_input_fenced(&ctx);
+        if !private_beta_fenced && !drawer_open && !self.cloud_conflict.is_open()
+            && !self.pin_modal_open() && !self.launch_dialog && self.osk_open() {
             let go_label = if self.activate_product.is_open() {
                 t!("Done")
             } else {
@@ -5716,8 +6017,9 @@ impl BigPicture {
             }
         } else {
             let mut hint_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
-            if top_input.pointer {
+            if top_input.pointer || private_beta_fenced {
                 disable_top_level_ui(&mut hint_ui);
+                if private_beta_fenced { self.pointer_hint = None; }
             }
             let hints = f.app.prefs.bigpicture_hints;
             if settings::draw_settings_dropdown(
@@ -5742,6 +6044,7 @@ impl BigPicture {
                 self.hint_bar(&mut hint_ui, &mut f, screen);
             }
         }
+        if private_beta_fenced { self.pointer_hint = None; }
         if top_block_body && self.pointer_hint.is_some_and(top_level_activation) {
             // Footer/body synthesized activation is also a stale edge. Never
             // let it enter the queued presses of the next settled frame.
@@ -5786,8 +6089,10 @@ impl BigPicture {
         }
 
         if !self.in_game() {
-            let suppressed = self.level_hud.same_target_slider_visible(&ctx,
-                self.quick_access.as_ref(), &self.sys_status);
+            let suppressed = !modal_covers_drawers && !self.pin_modal_open()
+                && !self.cloud_conflict.is_open() && !self.launch_dialog && !self.activate_product.is_open()
+                && self.level_hud.same_target_slider_visible_for_visit(
+                    &ctx, self.quick_access.as_ref(), &self.sys_status, Some(self.page_focus_epoch));
             self.level_hud.paint(&ctx, &t, self.level_hud.presentation_time(now), paint::is_reduced_motion_ctx(&ctx),
                 suppressed, self.is_steam_skin());
         } else {
@@ -6182,7 +6487,9 @@ impl BigPicture {
             self.focus.ring_around(exit, 22.0 * s);
         }
         if exit_hit.activated && !self.launch_dialog {
-            self.leave(&ui.ctx().clone());
+            if !self.consume_private_editor_exit(ui.ctx(), &f.app.state) {
+                self.leave(&ui.ctx().clone());
+            }
             return;
         }
         left_edge = exit.right() + cluster_gap;

@@ -228,42 +228,131 @@ fn apply_for_root(cmd: &mut Command, install_dir: &Path, app_id: model::AppId, r
     Ok(())
 }
 
-/// Shaders a game has that weren't compiled yet for this GPU driver.
+/// A plan pins the database set, tool and observed stamp. Only clones of this
+/// plan's token address its worker; a fresh probe has a fresh identity.
 pub struct Pending {
     app_id: model::AppId,
     cache: PathBuf,
     dbs: Vec<PathBuf>,
+    tool: PathBuf,
     stamp: String,
+    cancel: ShaderCancel,
 }
 
-/// The pipeline databases to replay: all of `fozpipelinesv6/`, except
-/// Fossilize's own bookkeeping (replay caches, whitelists).
-fn databases(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
-        let p = e.path();
-        let name = e.file_name().to_string_lossy().into_owned();
-        if p.is_dir() {
-            databases(&p, out);
-        } else if name.ends_with(".foz") && !name.starts_with("replay_cache") && !name.contains("whitelist") && e.metadata().is_ok_and(|m| m.len() > 0) {
-            out.push(p);
+#[derive(Clone, Debug)]
+pub struct ShaderCancel(std::sync::Arc<Ticket>);
+
+#[derive(Debug, Default)]
+struct Ticket {
+    flags: std::sync::atomic::AtomicU8,
+    // The session must retain this token while blocked. On an unconfirmed
+    // wait the original process handle is retained, not just its numeric PID.
+    held: std::sync::Mutex<Option<std::process::Child>>,
+}
+
+const CLAIMED: u8 = 1;
+const SKIP: u8 = 2;
+const CLOSED: u8 = 4;
+
+impl ShaderCancel {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(Ticket::default()))
+    }
+
+    /// True only for the first accepted request, never proof that a child exited.
+    pub fn request_skip(&self) -> bool {
+        self.0.flags.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+            (s & (CLOSED | SKIP) == 0).then_some(s | SKIP)
+        }).is_ok()
+    }
+
+    /// Recheck only the quarantined child, without re-signalling a numeric PID.
+    /// False means there was no such handle. True attests exit, not compilation.
+    pub fn retry_reap(&self) -> io::Result<bool> {
+        let mut slot = self.0.held.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(child) = slot.as_mut() else { return Ok(false) };
+        reap_child(child)?;
+        slot.take();
+        Ok(true)
+    }
+
+    fn hold(&self, child: std::process::Child) {
+        *self.0.held.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
+    }
+
+    fn claim(&self, owner: &Self) -> Result<(), String> {
+        if !std::sync::Arc::ptr_eq(&self.0, &owner.0) {
+            return Err("shader worker ticket does not match the plan".into());
+        }
+        self.0.flags.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+            (s & (CLAIMED | CLOSED) == 0).then_some(s | CLAIMED)
+        }).map(|_| ()).map_err(|_| "shader worker ticket already claimed".into())
+    }
+
+    fn requested(&self) -> bool { self.0.flags.load(Ordering::Acquire) & SKIP != 0 }
+    fn close(&self) -> bool { self.0.flags.fetch_or(CLOSED, Ordering::AcqRel) & SKIP != 0 }
+}
+
+impl Pending {
+    pub fn cancel_token(&self) -> ShaderCancel { self.cancel.clone() }
+}
+
+pub enum PendingState {
+    Disabled,
+    PrivateScope,
+    NoDatabase,
+    AlreadyCompiled,
+    /// Legacy negative cache: preserve the optional fallback, not "compiled".
+    PreviouslyDegraded,
+    ToolUnavailable,
+    Ready(Pending),
+}
+
+/// Missing top-level database directory is normal. Broken entries, I/O
+/// errors and inaccessible nested directories are not an empty library.
+fn databases(dir: &Path, top: bool, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Err(e) if top && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    if !meta.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid shader database directory"));
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let path = entry.path();
+        if ty.is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "aliased shader database entry"));
+        }
+        if ty.is_dir() {
+            databases(&path, false, out)?;
+        } else {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if ty.is_file() && name.ends_with(".foz") && !name.starts_with("replay_cache")
+                && !name.contains("whitelist") && entry.metadata()?.len() > 0 {
+                out.push(path);
+            }
         }
     }
+    Ok(())
 }
+
 
 /// What the compiled cache depends on: the databases, the driver and
 /// Valve's replayer. A change in any of them means compiling again.
-fn stamp(dbs: &[PathBuf], replayer: &Path, cache: &Path) -> String {
+fn stamp(dbs: &[PathBuf], replayer: &Path, cache: &Path) -> io::Result<String> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let meta = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
     for p in dbs.iter().map(PathBuf::as_path).chain([replayer]) {
+        let m = std::fs::metadata(p)?;
+        // Same encoding as the pre-W16 successful metadata probe.
         p.hash(&mut h);
-        meta(p).hash(&mut h);
+        Some((m.len(), Some(m.modified()?))).hash(&mut h);
     }
-    driver().hash(&mut h);
+    driver()?.hash(&mut h);
     if ARM_HOST {
-        // A previous replay into a different cache cannot satisfy this launch.
         for key in env_vars(cache).into_iter().map(|(k, _)| k).chain([
             "MESA_SHADER_CACHE_DISABLE", "MESA_GLSL_CACHE_DISABLE", "DXVK_STATE_CACHE",
         ]) {
@@ -272,30 +361,77 @@ fn stamp(dbs: &[PathBuf], replayer: &Path, cache: &Path) -> String {
             }
         }
     }
-    format!("{:016x}", h.finish())
+    Ok(format!("{:016x}", h.finish()))
 }
 
-/// The GPU driver in use: NVIDIA's module version, else the Vulkan drivers
-/// installed (Mesa updates change their files).
-fn driver() -> String {
-    if let Ok(v) = std::fs::read_to_string("/sys/module/nvidia/version") {
-        return format!("nvidia {}", v.trim());
+/// A missing optional directory is not a failed read of a present driver.
+/// Include the manifest itself (soname-only drivers need not be absolute).
+fn driver() -> io::Result<String> {
+    match std::fs::read_to_string("/sys/module/nvidia/version") {
+        Ok(v) if !v.trim().is_empty() => return Ok(format!("nvidia {}", v.trim())),
+        Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "empty driver version")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    let mut icds: Vec<String> = ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"]
-        .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let lib = std::fs::read_to_string(e.path()).ok()?;
-            let lib = lib.split("\"library_path\"").nth(1)?.split('"').nth(1)?.to_string();
-            let m = std::fs::metadata(&lib).ok()?;
-            Some(format!("{lib}:{}:{:?}", m.len(), m.modified().ok()))
-        })
-        .collect();
+    let mut icds = Vec::new();
+    let mut identified = false;
+    for dir in ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"] {
+        let entries = match std::fs::read_dir(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") { continue; }
+            let manifest = std::fs::read(&path)?;
+            let doc: serde_json::Value = serde_json::from_slice(&manifest)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid driver manifest"))?;
+            let lib = doc.pointer("/ICD/library_path").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing driver library path"))?;
+            let m = std::fs::metadata(&path)?;
+            let lib_meta = if lib.contains('/') {
+                let library = Path::new(dir).join(lib);
+                match std::fs::metadata(library) {
+                    Ok(m) if m.is_file() => Some((m.len(), m.modified()?)),
+                    Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid driver library")),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                // bare soname: fingerprint the resolved library, not just the manifest.
+                let mut dirs: Vec<_> = std::env::var_os("LD_LIBRARY_PATH").iter()
+                    .flat_map(std::env::split_paths).filter(|p| p.is_absolute()).collect();
+                let triple = if ARM_HOST { "aarch64-linux-gnu" } else if cfg!(target_arch = "x86_64") { "x86_64-linux-gnu" } else { "" };
+                for base in ["/usr/lib", "/lib", "/usr/lib64", "/lib64", "/usr/local/lib"] {
+                    if !triple.is_empty() { dirs.push(Path::new(base).join(triple)); }
+                    dirs.push(PathBuf::from(base));
+                }
+                let mut found = None;
+                for folder in dirs {
+                    match std::fs::metadata(folder.join(lib)) {
+                        Ok(m) if m.is_file() => { found = Some((m.len(), m.modified()?)); break; }
+                        Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid driver library")),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                found
+            };
+            identified |= lib_meta.is_some();
+            // Keep valid legacy stamps when discovery and library identity are
+            // unchanged. Unlike before, partial/missing manifests are tracked.
+            if let Some((len, modified)) = lib_meta.as_ref().filter(|_| Path::new(lib).is_absolute()) {
+                icds.push(format!("{lib}:{len}:{:?}", Some(modified)));
+            } else {
+                icds.push(format!("{}:{}:{:?}:{lib}:{lib_meta:?}", path.display(), m.len(), m.modified()?));
+            }
+        }
+    }
+    if !identified { return Err(io::Error::new(io::ErrorKind::NotFound, "no driver identity available")); }
     icds.sort();
-    icds.join(";")
+    Ok(icds.join(";"))
 }
+
 
 fn done_file(app_id: model::AppId) -> PathBuf {
     crate::store::config_dir().join("shaders").join(format!("{app_id}.done"))
@@ -314,29 +450,58 @@ fn arm64_replayer(header: &[u8], mode: u32) -> bool {
         && header[52..54] == 64u16.to_le_bytes()
 }
 
-fn replayer() -> Option<PathBuf> {
+#[cfg(target_os = "linux")]
+fn replay_root_checked() -> io::Result<Option<PathBuf>> {
+    // Match local::find_steam_root's existing order, without projecting an
+    // inaccessible steamapps directory to "no optional native tool".
+    if let Some(root) = std::env::var_os("STEAM_ROOT") { return Ok(Some(root.into())); }
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return Ok(None) };
+    for name in [".local/share/Steam", ".steam/steam", "Library/Application Support/Steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam"] {
+        let root = home.join(name);
+        match std::fs::metadata(root.join("steamapps")) {
+            Ok(m) if m.is_dir() => return Ok(Some(root)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn replay_root_checked() -> io::Result<Option<PathBuf>> { Ok(local::find_steam_root()) }
+
+fn replayer_checked() -> io::Result<Option<PathBuf>> {
     let runtime = if ARM_HOST { "steamrtarm64" } else { "ubuntu12_64" };
-    let path = local::find_steam_root()?.join(runtime).join("fossilize_replay");
-    if !path.is_file() {
-        return None;
+    let Some(root) = replay_root_checked()? else { return Ok(None) };
+    let path = root.join(runtime).join("fossilize_replay");
+    let m = match std::fs::metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    if !m.is_file() { return Ok(None); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if m.permissions().mode() & 0o111 == 0 { return Ok(None); }
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         use std::io::Read;
         use std::os::unix::fs::PermissionsExt;
-        if !path.is_absolute() {
-            return None;
-        }
-        let mut file = std::fs::File::open(&path).ok()?;
-        let mode = file.metadata().ok()?.permissions().mode();
+        if !path.is_absolute() { return Ok(None); }
+        let mut file = std::fs::File::open(&path)?;
+        let mode = file.metadata()?.permissions().mode();
         let mut header = [0; 64];
-        file.read_exact(&mut header).ok()?;
-        if !arm64_replayer(&header, mode) {
-            return None;
+        match file.read_exact(&mut header) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            other => other?,
         }
+        if !arm64_replayer(&header, mode) { return Ok(None); }
     }
-    Some(path)
+    Ok(Some(path))
 }
+
 
 // No replay in explicit QA: the private tree has no downloaded FOZs. Never
 // scan the real library, run a host replayer, or read/write a shared .done.
@@ -347,30 +512,49 @@ fn ordinary_replay(root: io::Result<Option<PathBuf>>) -> io::Result<()> {
     }
 }
 
-/// The game's shaders, if there are some to compile before it starts.
-pub fn pending(install_dir: &Path, app_id: model::AppId) -> Option<Pending> {
-    if !precompile() || ordinary_replay(play_root(app_id)).is_err() {
-        return None;
-    }
-    let cache = library_cache_dir(install_dir, app_id)?;
-    // On ARM64 missing native tools are common. Avoid scanning the library
-    // in that case. Other hosts keep their original lazy tool lookup.
-    let tool = if ARM_HOST { Some(replayer()?) } else { None };
-    let mut dbs = Vec::new();
-    databases(&cache.join("fozpipelinesv6"), &mut dbs);
-    if dbs.is_empty() {
-        return None;
-    }
-    dbs.sort();
-    let stamp = stamp(&dbs, &tool.or_else(replayer)?, &cache);
-    if std::fs::read_to_string(done_file(app_id)).is_ok_and(|s| {
-        let value = s.trim();
-        value == stamp || value.strip_prefix("degraded:") == Some(stamp.as_str())
-    }) {
-        return None;
-    }
-    Some(Pending { app_id, cache, dbs, stamp })
+/// Optional choices are explicit. An error is never evidence of no shader work.
+pub fn pending_checked(install_dir: &Path, app_id: model::AppId) -> io::Result<PendingState> {
+    if !precompile() { return Ok(PendingState::Disabled); }
+    if play_root(app_id)?.is_some() { return Ok(PendingState::PrivateScope); }
+    let cache = library_cache_dir(install_dir, app_id)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid shader library path"))?;
+    probe(app_id, &cache, || done_file(app_id), replayer_checked, stamp)
 }
+
+fn probe(
+    app_id: model::AppId,
+    cache: &Path,
+    done: impl FnOnce() -> PathBuf,
+    lookup: impl FnOnce() -> io::Result<Option<PathBuf>>,
+    fingerprint: impl FnOnce(&[PathBuf], &Path, &Path) -> io::Result<String>,
+) -> io::Result<PendingState> {
+    let mut dbs = Vec::new();
+    databases(&cache.join("fozpipelinesv6"), true, &mut dbs)?;
+    if dbs.is_empty() { return Ok(PendingState::NoDatabase); }
+    let Some(tool) = lookup()? else { return Ok(PendingState::ToolUnavailable); };
+    dbs.sort();
+    let stamp = fingerprint(&dbs, &tool, cache)?;
+    match std::fs::read_to_string(done()) {
+        Ok(s) if s.trim() == stamp => return Ok(PendingState::AlreadyCompiled),
+        Ok(s) if s.trim().strip_prefix("degraded:") == Some(stamp.as_str()) => return Ok(PendingState::PreviouslyDegraded),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(PendingState::Ready(Pending {
+        app_id, cache: cache.to_owned(), dbs, tool, stamp, cancel: ShaderCancel::new(),
+    }))
+}
+
+/// Legacy callers need a job only. Scoped launch consumes the checked result.
+pub fn pending(install_dir: &Path, app_id: model::AppId) -> Option<Pending> {
+    match pending_checked(install_dir, app_id) {
+        Ok(PendingState::Ready(p)) => Some(p),
+        Err(e) => { tracing::warn!("shader probe for {app_id}: {e}"); None }
+        _ => None,
+    }
+}
+
 
 /// `Overall 1234 / 5678` from Fossilize's progress report.
 fn overall(line: &str) -> Option<(u32, u32)> {
@@ -379,106 +563,423 @@ fn overall(line: &str) -> Option<(u32, u32)> {
     Some((done.trim().parse().ok()?, total.trim().parse().ok()?))
 }
 
-/// Compile the shaders, reporting `(done, total)` as it goes. Stops early
-/// (without remembering it as done) when `cancel` is set. Pipelines already
-/// in the driver's cache go fast, so a skipped run picks up where it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompileOutcome {
+pub enum CompileEvent {
+    Progress { done: u32, total: u32 },
+    SkipRequested,
+    Reaping,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompileEnd {
+    /// Successful exit, unchanged inputs, and persisted + read-back stamp.
     Compiled,
-    Skipped,
+    NotStarted,
+    /// A skip was requested and the exact spawned worker was reaped.
+    Cancelled,
+    OptionalUnavailable,
     Degraded,
+    /// Not a launch release. Keep the owning session ticket on hold.
+    ReapFailed(String),
 }
 
-/// Legacy caller compatibility. New scoped launch producers consume
-/// compile_outcome, not the historical optional-success projection.
-pub fn compile(p: &Pending, cancel: &AtomicBool, progress: impl FnMut(u32, u32)) -> Result<(), String> {
-    compile_outcome(p, cancel, progress).map(|_| ())
+trait Worker {
+    fn progress(&mut self, event: &mut impl FnMut(CompileEvent));
+    fn poll(&mut self) -> io::Result<Option<bool>>;
+    fn stop(&mut self);
+    fn reap(&mut self) -> io::Result<()>;
 }
 
-pub fn compile_outcome(p: &Pending, cancel: &AtomicBool, mut progress: impl FnMut(u32, u32)) -> Result<CompileOutcome, String> {
-    // Recheck even if a Pending was built before selection of the QA scope.
-    ordinary_replay(play_root(p.app_id)).map_err(|e| e.to_string())?;
-    // A queued job may have been skipped or disabled before it started.
-    if cancel.load(Ordering::Relaxed) || !precompile() {
-        return Ok(CompileOutcome::Skipped);
+struct ReplayWorker {
+    child: std::process::Child,
+    updates: std::sync::mpsc::Receiver<(u32, u32)>,
+}
+
+impl Worker for ReplayWorker {
+    fn progress(&mut self, event: &mut impl FnMut(CompileEvent)) {
+        // Stay responsive to Skip even with a continuously writing helper.
+        for (done, total) in self.updates.try_iter().take(32) {
+            event(CompileEvent::Progress { done, total });
+        }
     }
-    let replayer = replayer().ok_or(if ARM_HOST {
-        "Steam's fossilize_replay is missing or incompatible"
-    } else {
-        "Steam's fossilize_replay is missing"
-    })?;
-    let _ = std::fs::create_dir_all(p.cache.join("nvidiav1"));
-    // Leave a core for the rest of the desktop.
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(1).max(1));
-    let mut cmd = Command::new(&replayer);
-    cmd.arg("--progress").arg("--num-threads").arg(threads.to_string()).args(&p.dbs);
-    let vars = if ARM_HOST {
-        arm_env(&p.cache)
-    } else {
-        env_vars(&p.cache)
+
+    fn poll(&mut self) -> io::Result<Option<bool>> {
+        self.child.try_wait().map(|status| status.map(|s| s.success()))
+    }
+
+    fn stop(&mut self) {
+        // Only the process group created below. Sending a signal is not a wait.
+        crate::launch::kill_tree(self.child.id());
+    }
+
+    fn reap(&mut self) -> io::Result<()> {
+        reap_child(&mut self.child)
+    }
+}
+
+fn reap_child(child: &mut std::process::Child) -> io::Result<()> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) if replay_group_gone(child.id())? => return Ok(()),
+            Err(e) if e.kind() != io::ErrorKind::Interrupted => return Err(e),
+            _ => {}
+        }
+        if std::time::Instant::now() >= end {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "shader worker/group exit not confirmed"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn replay_group_gone(pid: u32) -> io::Result<bool> {
+    let pgid = libc::pid_t::try_from(pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid shader process group"))?;
+    if pgid <= 1 { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid shader process group")); }
+    // SAFETY: signal zero queries existence; it does not signal any process.
+    if unsafe { libc::kill(-pgid, 0) } == 0 { return Ok(false); }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::ESRCH) { Ok(true) } else { Err(e) }
+}
+
+#[cfg(not(unix))]
+fn replay_group_gone(_: u32) -> io::Result<bool> { Ok(true) }
+
+/// A successfully reaped child may still have failed the optional replay.
+/// No "compiled" outcome exists here: only the caller can attest the stamp.
+enum Observed {
+    Success,
+    Terminal(CompileEnd),
+}
+
+fn stopped(
+    w: &mut impl Worker, event: &mut impl FnMut(CompileEvent), signal: bool,
+    after_reap: Result<CompileEnd, String>,
+) -> Result<CompileEnd, String> {
+    event(CompileEvent::Reaping);
+    if signal { w.stop(); }
+    match w.reap() {
+        Ok(()) => after_reap,
+        Err(e) => Ok(CompileEnd::ReapFailed(e.to_string())),
+    }
+}
+
+fn monitor(
+    w: &mut impl Worker, requested: impl Fn() -> bool, event: &mut impl FnMut(CompileEvent),
+) -> Result<Observed, String> {
+    loop {
+        w.progress(event);
+        if requested() {
+            event(CompileEvent::SkipRequested);
+            return stopped(w, event, true, Ok(CompileEnd::Cancelled)).map(Observed::Terminal);
+        }
+        match w.poll() {
+            Ok(Some(ok)) => {
+                // try_wait reaps the leader. Check for a lingering helper too;
+                // never send a signal to a numeric PID after it was reaped.
+                if let Err(e) = w.reap() {
+                    return Ok(Observed::Terminal(CompileEnd::ReapFailed(e.to_string())));
+                }
+                return Ok(if ok { Observed::Success } else { Observed::Terminal(CompileEnd::Degraded) });
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(80)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return stopped(w, event, false, Err(format!("shader worker status unavailable: {e}")))
+                .map(Observed::Terminal),
+        }
+    }
+}
+
+fn checked_inputs(p: &Pending, tool: &Path) -> io::Result<()> {
+    let mut dbs = Vec::new();
+    databases(&p.cache.join("fozpipelinesv6"), true, &mut dbs)?;
+    dbs.sort();
+    if tool != p.tool || dbs != p.dbs || stamp(&dbs, tool, &p.cache)? != p.stamp {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "shader inputs changed since probe"));
+    }
+    Ok(())
+}
+
+fn verify_written(done: &Path, expected: &str) -> io::Result<()> {
+    if std::fs::read_to_string(done)? != expected {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "shader stamp read-back mismatch"));
+    }
+    Ok(())
+}
+
+fn persist_success(done: &Path, value: &str) -> io::Result<()> {
+    use std::io::Write;
+    let dir = done.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid shader stamp path"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(value.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(done).map_err(|e| e.error)?;
+    verify_written(done, value)
+}
+
+struct FinishToken<'a>(&'a ShaderCancel);
+impl Drop for FinishToken<'_> {
+    fn drop(&mut self) { self.0.close(); }
+}
+
+/// Reports events and the terminal state of this particular worker. In
+/// particular, ReapFailed must not release the launch ticket.
+pub fn compile_checked(
+    p: &Pending, token: &ShaderCancel, event: impl FnMut(CompileEvent),
+) -> Result<CompileEnd, String> {
+    compile_inner(p, token, || false, event)
+}
+
+fn before_spawn(skip: bool, enabled: bool, event: &mut impl FnMut(CompileEvent)) -> Option<CompileEnd> {
+    if skip { event(CompileEvent::SkipRequested); }
+    (skip || !enabled).then_some(CompileEnd::NotStarted)
+}
+
+fn compile_inner(
+    p: &Pending, token: &ShaderCancel, old_cancel: impl Fn() -> bool, mut event: impl FnMut(CompileEvent),
+) -> Result<CompileEnd, String> {
+    token.claim(&p.cancel)?;
+    let _finish = FinishToken(token);
+    let requested = || token.requested() || old_cancel();
+    ordinary_replay(play_root(p.app_id)).map_err(|e| e.to_string())?;
+    if let Some(outcome) = before_spawn(requested(), precompile(), &mut event) { return Ok(outcome); }
+    let Some(tool) = replayer_checked().map_err(|e| e.to_string())? else {
+        return Ok(CompileEnd::OptionalUnavailable);
     };
-    cmd.envs(vars).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    checked_inputs(p, &tool).map_err(|e| e.to_string())?;
+    ordinary_replay(play_root(p.app_id)).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(p.cache.join("nvidiav1")).map_err(|e| e.to_string())?;
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(1).max(1));
+    let mut cmd = Command::new(&tool);
+    cmd.arg("--progress").arg("--num-threads").arg(threads.to_string()).args(&p.dbs);
+    cmd.envs(if ARM_HOST { arm_env(&p.cache) } else { env_vars(&p.cache) });
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    tracing::info!("compiling shaders for {} ({} databases, {threads} threads)", p.app_id, p.dbs.len());
-    let mut child = cmd.spawn().map_err(|e| format!("couldn't start fossilize_replay: {e}"))?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    let stderr = child.stderr.take().ok_or("no stderr")?;
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if let Some(o) = overall(&line) {
-                let _ = tx.send(o);
-            }
-        }
-    });
-    let status = loop {
-        while let Ok((done, total)) = rx.try_recv() {
-            progress(done, total);
-        }
-        if cancel.load(Ordering::Relaxed) {
-            crate::launch::kill_tree(child.id());
-            let _ = child.wait();
-            tracing::info!("shader compile for {} skipped", p.app_id);
-            return Ok(CompileOutcome::Skipped);
-        }
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
-            Err(e) => return Err(e.to_string()),
-        }
-    };
-    // Even a run that crashed in the driver is remembered: running it again
-    // would only crash again. The game compiles what's missing itself.
-    let (outcome, marker) = compile_marker(status.success(), &p.stamp);
-    if outcome == CompileOutcome::Degraded {
-        tracing::warn!("fossilize_replay for {} ended with {status}; game compiles remaining shaders", p.app_id);
-    }
     ordinary_replay(play_root(p.app_id)).map_err(|e| e.to_string())?;
-    let done = done_file(p.app_id);
-    if let Some(dir) = done.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(done, marker).map_err(|e| e.to_string())?;
-    Ok(outcome)
+    if let Some(outcome) = before_spawn(requested(), precompile(), &mut event) { return Ok(outcome); }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CompileEnd::OptionalUnavailable),
+        Err(e) => return Err(format!("couldn't start fossilize_replay: {e}")),
+    };
+    let stderr = child.stderr.take();
+    let (tx, updates) = std::sync::mpsc::sync_channel(32);
+    let mut worker = ReplayWorker { child, updates };
+    let observed = (|| -> Result<Observed, String> {
+        let Some(stderr) = stderr else {
+            return stopped(&mut worker, &mut event, true, Err("shader progress pipe unavailable".into())).map(Observed::Terminal);
+        };
+        if let Err(e) = std::thread::Builder::new().name("shader-progress".into()).spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(o) = overall(&line) { let _ = tx.try_send(o); }
+            }
+        }) {
+            return stopped(&mut worker, &mut event, true, Err(format!("shader progress reader unavailable: {e}"))).map(Observed::Terminal);
+        }
+        monitor(&mut worker, requested, &mut event)
+    })()?;
+    if matches!(&observed, Observed::Terminal(CompileEnd::ReapFailed(_))) { token.hold(worker.child); }
+    // Arbitrate a concurrent Skip at the completion boundary before any write.
+    let late_skip = token.close() || old_cancel();
+    settle(observed, late_skip, &mut event, || {
+        ordinary_replay(play_root(p.app_id))?;
+        let selected = replayer_checked()?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "shader tool disappeared"))?;
+        checked_inputs(p, &selected)?;
+        persist_success(&done_file(p.app_id), &p.stamp)
+    })
 }
 
-fn compile_marker(success: bool, stamp: &str) -> (CompileOutcome, String) {
-    if success { (CompileOutcome::Compiled, stamp.to_owned()) }
-    else { (CompileOutcome::Degraded, format!("degraded:{stamp}")) }
+fn settle(
+    observed: Observed, late_skip: bool, event: &mut impl FnMut(CompileEvent),
+    commit: impl FnOnce() -> io::Result<()>,
+) -> Result<CompileEnd, String> {
+    match observed {
+        Observed::Terminal(CompileEnd::ReapFailed(why)) => Ok(CompileEnd::ReapFailed(why)),
+        Observed::Terminal(CompileEnd::Cancelled) => Ok(CompileEnd::Cancelled),
+        _ if late_skip => { event(CompileEvent::SkipRequested); Ok(CompileEnd::Cancelled) }
+        Observed::Terminal(outcome) => Ok(outcome),
+        Observed::Success => {
+            commit().map_err(|e| e.to_string())?;
+            Ok(CompileEnd::Compiled)
+        }
+    }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileOutcome { Compiled, Skipped, Degraded }
+
+pub fn compile(p: &Pending, cancel: &AtomicBool, progress: impl FnMut(u32, u32)) -> Result<(), String> {
+    match compile_outcome(p, cancel, progress)? {
+        CompileOutcome::Compiled => Ok(()),
+        CompileOutcome::Skipped => Err("shader replay skipped; not compiled".into()),
+        CompileOutcome::Degraded => Err("optional shader replay unavailable or incomplete".into()),
+    }
+}
+
+pub fn compile_outcome(p: &Pending, cancel: &AtomicBool, mut progress: impl FnMut(u32, u32)) -> Result<CompileOutcome, String> {
+    match compile_inner(p, &p.cancel, || cancel.load(Ordering::Acquire), |event| {
+        if let CompileEvent::Progress { done, total } = event { progress(done, total); }
+    })? {
+        CompileEnd::Compiled => Ok(CompileOutcome::Compiled),
+        CompileEnd::NotStarted | CompileEnd::Cancelled => Ok(CompileOutcome::Skipped),
+        CompileEnd::OptionalUnavailable | CompileEnd::Degraded => Ok(CompileOutcome::Degraded),
+        CompileEnd::ReapFailed(reason) => Err(format!("shader worker exit not confirmed: {reason}")),
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // Only disposable files and scripted workers, never the system shader
+    // directory, a host replay binary, process signalling or a GPU.
+    fn fixture(cache: &Path, done: &Path, tool: bool) -> io::Result<PendingState> {
+        probe(42, cache, || done.to_owned(), || Ok(tool.then(|| cache.join("mock-tool"))),
+            |_, _, _| Ok("current".into()))
+    }
+
     #[test]
     fn w11_shader_completion_and_degradation_have_distinct_markers() {
-        assert_eq!(compile_marker(true, "fixture"), (CompileOutcome::Compiled, "fixture".into()));
-        assert_eq!(compile_marker(false, "fixture"), (CompileOutcome::Degraded, "degraded:fixture".into()));
+        let tmp = tempfile::tempdir().unwrap();
+        let dbs = tmp.path().join("fozpipelinesv6");
+        std::fs::create_dir(&dbs).unwrap();
+        std::fs::write(dbs.join("one.foz"), b"fixture").unwrap();
+        let done = tmp.path().join("42.done");
+        std::fs::write(&done, "degraded:current").unwrap();
+        assert!(matches!(fixture(tmp.path(), &done, true), Ok(PendingState::PreviouslyDegraded)));
+        persist_success(&done, "current").unwrap();
+        assert!(matches!(fixture(tmp.path(), &done, true), Ok(PendingState::AlreadyCompiled)));
         assert_ne!(CompileOutcome::Skipped, CompileOutcome::Compiled);
     }
+
+    #[test]
+    fn w16_shader_absent_tool_stale_and_current_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let done = cache.join("42.done");
+        assert!(matches!(fixture(cache, &done, false), Ok(PendingState::NoDatabase)));
+        let dbs = cache.join("fozpipelinesv6");
+        std::fs::create_dir_all(dbs.join("inner")).unwrap();
+        for f in ["replay_cache1.foz", "xwhitelistx.foz", "other.txt"] {
+            std::fs::write(dbs.join(f), b"ignored").unwrap();
+        }
+        std::fs::write(dbs.join("empty.foz"), b"").unwrap();
+        assert!(matches!(fixture(cache, &done, true), Ok(PendingState::NoDatabase)));
+        std::fs::write(dbs.join("inner/pipelines.foz"), b"fixture").unwrap();
+        assert!(matches!(fixture(cache, &done, false), Ok(PendingState::ToolUnavailable)));
+        for prior in ["stale", "degraded:stale"] {
+            std::fs::write(&done, prior).unwrap();
+            let PendingState::Ready(p) = fixture(cache, &done, true).unwrap() else { panic!("stale stamp hid work") };
+            assert_eq!(p.dbs.as_slice(), &[dbs.join("inner/pipelines.foz")]);
+            assert_eq!(std::fs::read_to_string(&done).unwrap(), prior);
+        }
+    }
+
+    #[test]
+    fn w16_shader_read_and_metadata_errors_are_not_absence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad = tmp.path().join("bad");
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(bad.join("fozpipelinesv6"), b"not a directory").unwrap();
+        let done = tmp.path().join("42.done");
+        assert!(fixture(&bad, &done, true).is_err());
+        let dbs = tmp.path().join("fozpipelinesv6");
+        std::fs::create_dir(&dbs).unwrap();
+        std::fs::write(dbs.join("x.foz"), b"x").unwrap();
+        let cache = tmp.path();
+        assert!(probe(42, cache, || done.clone(), || Err(denied()), |_,_,_| panic!("unexpected hash")).is_err());
+        assert!(probe(42, cache, || done.clone(), || Ok(Some("mock".into())), |_,_,_| Err(denied())).is_err());
+        std::fs::write(&done, [0xff]).unwrap();
+        assert!(fixture(cache, &done, true).is_err());
+    }
+
+    #[test]
+    fn w16_shader_skip_binds_one_worker_and_is_one_shot() {
+        let first = ShaderCancel::new();
+        let later = ShaderCancel::new();
+        assert!(first.claim(&later).is_err());
+        assert!(first.clone().request_skip());
+        assert!(!later.requested());
+        assert!(first.claim(&first).is_ok());
+        assert!(first.claim(&first).is_err());
+        let mut events = Vec::new();
+        assert_eq!(before_spawn(first.requested(), true, &mut |e| events.push(e)), Some(CompileEnd::NotStarted));
+        assert_eq!(events, [CompileEvent::SkipRequested]);
+        assert_eq!(before_spawn(false, false, &mut |_| panic!()), Some(CompileEnd::NotStarted));
+        assert!(first.close());
+        assert!(!first.request_skip());
+        assert!(!later.retry_reap().unwrap());
+        later.close();
+        assert!(!later.request_skip());
+    }
+
+    #[derive(Default)]
+    struct MockWorker {
+        fail_poll: bool, fail_wait: bool, ok_exit: bool,
+        killed: usize, waits: usize,
+    }
+
+    impl Worker for MockWorker {
+        fn progress(&mut self, _: &mut impl FnMut(CompileEvent)) {}
+        fn poll(&mut self) -> io::Result<Option<bool>> {
+            if self.fail_poll { Err(io::Error::other("poll fixture")) } else { Ok(Some(self.ok_exit)) }
+        }
+        fn stop(&mut self) { self.killed += 1; }
+        fn reap(&mut self) -> io::Result<()> {
+            self.waits += 1;
+            if self.fail_wait { Err(io::Error::other("wait fixture")) } else { Ok(()) }
+        }
+    }
+
+    #[test]
+    fn w16_shader_skip_kill_is_not_wait_proof() {
+        for fail_wait in [false, true] {
+            let mut w = MockWorker { fail_wait, ..Default::default() };
+            let mut events = Vec::new();
+            let observed = monitor(&mut w, || true, &mut |e| events.push(e)).unwrap();
+            assert_eq!((w.killed, w.waits), (1, 1));
+            assert_eq!(events, [CompileEvent::SkipRequested, CompileEvent::Reaping]);
+            let out = settle(observed, true, &mut |_| panic!(), || panic!("cancel wrote stamp")).unwrap();
+            if fail_wait { assert!(matches!(out, CompileEnd::ReapFailed(_))); }
+            else { assert_eq!(out, CompileEnd::Cancelled); }
+        }
+    }
+
+    #[test]
+    fn w16_shader_poll_and_wait_errors_do_not_release_the_ticket() {
+        let mut w = MockWorker { fail_poll: true, fail_wait: true, ..Default::default() };
+        let observed = monitor(&mut w, || false, &mut |_| {}).unwrap();
+        assert!(matches!(settle(observed, false, &mut |_| {}, || panic!()), Ok(CompileEnd::ReapFailed(_))));
+        assert_eq!((w.killed, w.waits), (0, 1));
+        w.fail_wait = false;
+        assert!(monitor(&mut w, || false, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn w16_shader_only_verified_success_publishes_a_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let done = tmp.path().join("42.done");
+        std::fs::write(&done, "old").unwrap();
+        let mut w = MockWorker::default();
+        let failed = monitor(&mut w, || false, &mut |_| {}).unwrap();
+        assert_eq!(settle(failed, false, &mut |_| {}, || panic!("failed replay wrote stamp")).unwrap(), CompileEnd::Degraded);
+        assert_eq!(std::fs::read_to_string(&done).unwrap(), "old");
+        w.ok_exit = true;
+        let success = monitor(&mut w, || false, &mut |_| {}).unwrap();
+        assert!(settle(success, false, &mut |_| {}, || verify_written(&done, "new")).is_err());
+        assert_eq!(settle(Observed::Success, true, &mut |_| {}, || panic!()).unwrap(), CompileEnd::Cancelled);
+        assert_eq!(settle(Observed::Success, false, &mut |_| {}, || persist_success(&done, "new")).unwrap(), CompileEnd::Compiled);
+        assert_eq!(std::fs::read_to_string(&done).unwrap(), "new");
+        assert!(persist_success(&done.join("not-a-dir"), "bad").is_err());
+    }
+
 
     #[test]
     fn reads_fossilize_progress() {

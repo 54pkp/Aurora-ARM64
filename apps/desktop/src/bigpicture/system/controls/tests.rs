@@ -945,12 +945,42 @@ fn new_output_switch_does_not_inherit_an_expired_read_timestamp() {
 }
 
 #[test]
-fn quantized_brightness_overlay_matches_readback_and_stale_requests_report_errors() {
+fn quantized_brightness_is_actual_even_while_another_value_is_pending() {
     let mut state = State::default();
     state.report.light = Some(Light { id: panel(), raw: 1, writable: true });
     state.queued.light = Some((panel(), 50));
-    // raw_target(50) on max=7 is 4 -> 57%, avoiding a 50% -> 57% slider bounce on readback.
+    // Coarse requested 50% would quantize to 57%; only the sampled 14% is known.
+    assert_eq!(state.cached().brightness_percent, Some(14));
+    assert!(state.cached().controls.pending_light);
+    assert!(!state.cached().can_set_brightness);
+    state.next_fast();
+    state.complete_fast(Report {
+        light: Some(Light { id: panel(), raw: 1, writable: true }),
+        light_error: true,
+        ..Default::default()
+    });
+    assert_eq!(state.cached().brightness_percent, Some(14));
+    assert!(state.cached().controls.light_error);
+    assert!(!state.cached().controls.pending_light);
+
+    // A passive probe cannot certify the failed request afterward.
+    state.queued.read_levels = true;
+    state.next_fast();
+    state.complete_fast(Report {
+        light: Some(Light { id: panel(), raw: 4, writable: true }),
+        ..Default::default()
+    });
     assert_eq!(state.cached().brightness_percent, Some(57));
+    assert!(state.cached().controls.light_error);
+
+    state.queued.light = Some((panel(), 30));
+    state.next_fast();
+    state.complete_fast(Report {
+        light: Some(Light { id: panel(), raw: 2, writable: true }),
+        ..Default::default()
+    });
+    assert_eq!(state.cached().brightness_percent, Some(29));
+    assert!(!state.cached().controls.light_error);
 
     let mut script = Script::default();
     script.pulse("speakers");
@@ -1957,4 +1987,203 @@ fn w15_qam_endpoint_accessors_require_concrete_current_publications() {
     published.switching = true;
     assert_eq!(published.qam_audio_endpoint(), None);
     assert_eq!(published.qam_microphone_target(), None);
+}
+
+
+fn w16_mic(serial: u64, gain: Option<u8>, muted: Option<bool>) -> MixerSnapshot {
+    MixerSnapshot {
+        mic_target: Some(Target::Wire { id: 17, serial, name: "synthetic-mic".into() }),
+        mic_source_id: Some(format!("wire:17:{serial}:synthetic-mic")),
+        mic_volume_pct: gain,
+        mic_muted: muted,
+        ..Default::default()
+    }
+}
+
+fn w16_owner(login: u64) -> AudioScope {
+    AudioScope { account: 1, login, playing: None, playing_revision: 0 }
+}
+
+fn w16_monitor(now: Instant, mic: MixerSnapshot) -> SystemMonitor {
+    let mut monitor = SystemMonitor::default();
+    monitor.started = true; // no workers; the test drives the reducer and fake backend.
+    monitor.publish_qam_audio_scope(Some(w16_owner(1)));
+    {
+        let mut state = monitor.shared.0.lock().unwrap();
+        state.mixer_at = Some(now);
+        state.refresh.last = Some(now);
+        state.report.mixer = Some(mic);
+    }
+    monitor
+}
+
+#[test]
+fn w16_mixer_exact_six_second_sample_boundary_and_loss_clear_both_mic_columns() {
+    let now = Instant::now();
+    let mic = w16_mic(40, Some(0), Some(false));
+    let monitor = w16_monitor(now, mic.clone());
+    let mut state = monitor.shared.0.lock().unwrap();
+    let (endpoint, id, gain, muted) = state.cached().controls.qam_microphone_readback()
+        .map(|(endpoint, id, gain, muted)| (endpoint.clone(), id.to_owned(), gain, muted)).unwrap();
+    assert_eq!(endpoint, mic.mic_target.unwrap());
+    assert_eq!(Some(id), mic.mic_source_id);
+    assert_eq!((gain, muted), (Some(0), Some(false)));
+    assert!(state.fresh_mixer_sample(now + MIXER_SAMPLE_VALID - Duration::from_millis(1)).is_some());
+    assert!(state.fresh_mixer_sample(now + MIXER_SAMPLE_VALID).is_none());
+
+    state.mixer_at = Some(now - MIXER_SAMPLE_VALID);
+    let stale = state.cached();
+    assert!(stale.controls.qam_microphone_readback().is_none());
+    assert_eq!(stale.controls.mic_volume_pct, None);
+    assert_eq!(stale.controls.mic_muted, None);
+    assert!(!stale.can_set_mic);
+
+    state.mixer_at = Some(now);
+    state.report.mixer = Some(MixerSnapshot::default());
+    assert!(state.cached().controls.qam_microphone_readback().is_none());
+}
+
+struct W16MicIo {
+    after: MixerSnapshot,
+    ok: bool,
+    gain_writes: Vec<(Target, u8)>,
+    reads: usize,
+}
+
+impl Backend for W16MicIo {
+    fn audio(&mut self) -> Option<Audio> { unreachable!() }
+    fn set_volume(&mut self, _: &Target, _: u8) -> bool { unreachable!() }
+    fn set_mute(&mut self, _: &Target, _: bool) -> bool { unreachable!() }
+    fn select(&mut self, _: &Target) -> bool { unreachable!() }
+    fn light(&mut self) -> Option<Light> { unreachable!() }
+    fn set_light(&mut self, _: &Backlight, _: u32) -> bool { unreachable!() }
+    fn telemetry(&mut self) -> Health { unreachable!() }
+    fn mixer_snapshot(&mut self) -> MixerSnapshot {
+        self.reads += 1;
+        self.after.clone()
+    }
+    fn set_mic_gain(&mut self, target: &Target, gain: u8, fresh: &dyn Fn() -> bool) -> bool {
+        assert!(fresh());
+        self.gain_writes.push((target.clone(), gain));
+        self.ok
+    }
+    fn set_mic_mute(&mut self, _: &Target, _: bool, _: &dyn Fn() -> bool) -> bool {
+        panic!("a gain intent must not send a mute/unmute write");
+    }
+}
+
+#[test]
+fn w16_mic_gain_admission_is_not_success_and_zero_preserves_mute() {
+    let now = Instant::now();
+    let mic = w16_mic(40, Some(60), Some(true));
+    let mut monitor = w16_monitor(now, mic.clone());
+    let ctx = egui::Context::default();
+    let target = mic.mic_target.as_ref().unwrap();
+    let source = mic.mic_source_id.as_deref().unwrap();
+    assert_eq!(monitor.set_qam_mic_gain_receipted(target, "reused-alias", 0, &ctx), QamMixerSubmit::RejectedStale);
+    let result = monitor.set_qam_mic_gain_receipted(target, source, 0, &ctx);
+    let request_id = result.accepted_request_id().unwrap();
+    assert!(monitor.set_qam_mic_mute_receipted(target, source, false, &ctx).is_busy());
+
+    let mut state = monitor.shared.0.lock().unwrap();
+    let snapshot = state.cached();
+    let receipt = snapshot.controls.qam_mixer_receipt().unwrap();
+    assert!(receipt.is_pending());
+    assert_eq!(receipt.request_id(), request_id);
+    assert_eq!(receipt.confirmed_levels(), None);
+    assert_eq!(snapshot.controls.mic_volume_pct, Some(60));
+    let job = state.next_fast();
+    let mut io = W16MicIo { after: w16_mic(40, Some(0), Some(true)), ok: true, gain_writes: Vec::new(), reads: 0 };
+    let result = execute(&mut io, &job);
+    state.complete_fast(result);
+    assert_eq!(io.gain_writes, [(target.clone(), 0)]);
+    assert_eq!(io.reads, 1);
+    assert!(state.queued.mixer.is_none());
+    let actual = state.cached();
+    let receipt = actual.controls.qam_mixer_receipt().unwrap();
+    assert_eq!(receipt.request_id(), request_id);
+    assert_eq!(receipt.confirmed_levels(), Some((Some(0), Some(true))));
+    assert_eq!(actual.controls.mic_volume_pct, Some(0));
+    assert_eq!(actual.controls.mic_muted, Some(true));
+}
+
+#[test]
+fn w16_timeout_and_replaced_invocation_never_publish_or_retry_a_late_result() {
+    let now = Instant::now();
+    let mic = w16_mic(40, Some(12), Some(true));
+    let mut monitor = w16_monitor(now, mic.clone());
+    let ctx = egui::Context::default();
+    let target = mic.mic_target.as_ref().unwrap();
+    let source = mic.mic_source_id.as_deref().unwrap();
+    let first = monitor.set_qam_mic_gain_receipted(target, source, 3, &ctx).accepted_request_id().unwrap();
+    let old = {
+        let mut state = monitor.shared.0.lock().unwrap();
+        state.next_fast()
+    };
+    let late = old.qam_mixer_ticket.as_ref().unwrap();
+    let old_actual = w16_mic(40, Some(3), Some(true));
+    let old_reply = late.report(now, true, Some(&old_actual));
+    assert_eq!(old_reply.confirmed_levels(), Some((Some(3), Some(true))));
+    assert!(late.report(late.deadline(), true, Some(&old_actual)).is_timed_out());
+
+    let mut expired = old.clone();
+    let timeout = expired.qam_mixer_ticket.as_mut().unwrap();
+    timeout.admitted = now - MIXER_WRITE_WINDOW;
+    let mut io = W16MicIo { after: old_actual.clone(), ok: true, gain_writes: Vec::new(), reads: 0 };
+    let elapsed = execute(&mut io, &expired);
+    assert!(elapsed.qam_mixer_receipt.unwrap().is_timed_out());
+    assert!(elapsed.mixer.is_none());
+    assert_eq!(io.reads, 0);
+    assert!(io.gain_writes.is_empty());
+
+    monitor.invalidate_status();
+    monitor.publish_qam_audio_scope(Some(w16_owner(2)));
+    let fresh_mic = w16_mic(41, Some(35), Some(false));
+    {
+        let mut state = monitor.shared.0.lock().unwrap();
+        state.report.mixer = Some(fresh_mic.clone());
+        state.mixer_at = Some(Instant::now());
+    }
+    assert!(late.report(now, true, Some(&old_actual)).is_rejected_stale());
+    let second = monitor.set_qam_mic_gain_receipted(
+        fresh_mic.mic_target.as_ref().unwrap(), fresh_mic.mic_source_id.as_deref().unwrap(), 5, &ctx,
+    ).accepted_request_id().unwrap();
+    assert_ne!(first, second);
+    let mut state = monitor.shared.0.lock().unwrap();
+    state.complete_mixer(&old, Some(old_reply), Some(old_actual), Some(now), None);
+    assert_eq!(state.qam_mixer_receipt.as_ref().unwrap().request_id(), second);
+    assert_eq!(state.report.mixer.as_ref(), Some(&fresh_mic));
+    assert!(state.qam_mixer_receipt.as_ref().unwrap().is_pending());
+}
+
+#[test]
+fn w16_same_numeric_track_after_reopen_cannot_confirm_or_inherit_the_previous_ticket() {
+    let orig = PulseStreamReceipt {
+        sink: 3, serial: 80, game: Some(8), process_pid: Some(21),
+        observed_gain: true, observed_mute: Some(false),
+        track_owner: Some(audio_mixer::PulseTrackOwner { daemon_cookie: 5, process_start: 30, sink_serial: 75 }),
+    };
+    let now = Instant::now();
+    let ticket = QamMixerTicket {
+        receipt: QamMixerReceipt {
+            request_id: 21, invocation_generation: 1,
+            endpoint: QamMixerEndpoint::Track { id: "11".into(), original: orig },
+            outcome: QamMixerOutcome::Accepted,
+        },
+        lease: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        admitted: now, sample: now, before: (Some(10), Some(false)), change: TrackChange::Volume(0),
+    };
+    let after = |r, id: &str, pct| MixerSnapshot {
+        streams: vec![AppAudioStream {
+            stream_id: id.into(), app_name: "Synthetic".into(), binary_name: "synthetic".into(),
+            app_id: Some(8), pulse_receipt: Some(r), volume_pct: pct, muted: false,
+        }],
+        stream_backend: Some(StreamBackend::ObservedPulseSinkInput),
+        ..Default::default()
+    };
+    assert_eq!(ticket.report(now, true, Some(&after(orig, "11", 0))).confirmed_levels(), Some((Some(0), Some(false))));
+    assert!(ticket.report(now, true, Some(&after(orig, "11", 1))).is_unconfirmed());
+    assert!(ticket.report(now, false, Some(&after(orig, "11", 0))).is_unconfirmed());
+    assert!(ticket.report(now, true, Some(&after(PulseStreamReceipt { serial: 81, ..orig }, "11", 0))).is_rejected_stale());
+    assert!(ticket.report(now, true, Some(&after(PulseStreamReceipt { track_owner: None, ..orig }, "11", 0))).is_rejected_stale());
 }

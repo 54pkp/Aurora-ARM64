@@ -271,6 +271,24 @@ pub(crate) enum RecordingState {
     },
 }
 
+/// Current backend evidence, not a new entitlement to record or publish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordingReadbackPhase {
+    Idle,
+    Starting,
+    Healthy { started_unix_secs: u64 },
+    Stopping,
+    Failed { reason: &'static str },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecordingCapabilityReadback {
+    pub phase: RecordingReadbackPhase,
+    /// Background only. Zero means no closed interval for this exact scope.
+    /// None means not Background; busy/stale callers receive no readback.
+    pub sealed_replay_ms: Option<u64>,
+}
+
 /// Inclusive-start / exclusive-end trim window in seconds for local clip export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClipTrimRange {
@@ -428,7 +446,14 @@ impl PublicationPermit {
     pub(crate) fn new()->Self{Self::through(None)}
     fn through(until:Option<Instant>)->Self{Self(Arc::new(Mutex::new(true)),until)}
     pub(crate) fn revoke(&self){if let Ok(mut valid)=self.0.lock(){*valid=false;}}
-    pub(crate) fn valid(&self)->bool{self.0.lock().is_ok_and(|v|*v)&&self.1.is_none_or(|until|Instant::now()<until)}
+    pub(crate) fn valid(&self)->bool{self.0.lock().is_ok_and(|v|*v)&&self.not_expired()}
+    fn not_expired(&self)->bool{self.1.is_none_or(|until|Instant::now()<until)}
+    // Trim also has a cancellation flag checked inside the publish gate.
+    // A UI revocation does not wait for a worker's already-claimed commit.
+    #[cfg(target_os="linux")]
+    pub(crate) fn revoke_trim_if_idle(&self){
+        if let Ok(mut valid)=self.0.try_lock(){*valid=false;}
+    }
     pub(crate) fn publish<T>(&self, action:impl FnOnce()->Result<T,&'static str>)->Result<T,&'static str>{
         let mut valid=self.0.lock().map_err(|_|"Recording publication authorization unavailable")?;
         if !*valid||self.1.is_some_and(|until|Instant::now()>=until){return Err("Recording publication authorization revoked");}
@@ -618,6 +643,25 @@ impl ReplayLedger{
     }
 }
 #[cfg(any(target_os="linux",test))]
+fn current_closed_replay_ms(state: &ReplayLedgerState) -> u64 {
+    let Some(end) = state.last_end.map(|end|end.min(state.latest_ms)) else { return 0; };
+    let mut begin = end;
+    let mut next_seq: Option<u64> = None;
+    for segment in state.closed.iter().rev() {
+        if segment.start_ms >= end { continue; }
+        if next_seq.is_none() {
+            if segment.end_ms < end { return 0; }
+        } else if next_seq != segment.seq.checked_add(1) || segment.end_ms.abs_diff(begin) > SEGMENT_GAP_TOL_MS {
+            break;
+        }
+        begin = segment.start_ms;
+        next_seq = Some(segment.seq);
+        if end.saturating_sub(begin) >= u64::from(DEFAULT_CLIP_DURATION_SECS)*1000 { break; }
+    }
+    end.saturating_sub(begin).min(u64::from(DEFAULT_CLIP_DURATION_SECS)*1000)
+}
+
+#[cfg(any(target_os="linux",test))]
 struct ReplayReadLease{ledger:Arc<ReplayLedger>,begin:u64,end:u64,sealed:Option<Vec<ClosedReplaySegment>>}
 #[cfg(target_os="linux")]
 struct SealedManual {
@@ -699,6 +743,27 @@ impl RingCapture {
         for mut child in children.drain(..){ok=child.finish() && ok;}
         ok
     }
+    fn capture_readback(&self) -> Option<(RecordingReadbackPhase, u64)> {
+        let mut children = self.children.try_lock().ok()?;
+        let state = self.ledger.state.try_lock().ok()?;
+        let result = if let Some(reason) = state.error {
+            (RecordingReadbackPhase::Failed { reason }, 0)
+        } else if self.stop_flag.load(Ordering::Acquire) {
+            (RecordingReadbackPhase::Stopping, 0)
+        } else if state.ended || children.is_empty() || !children.iter_mut().all(Capture::running) {
+            (RecordingReadbackPhase::Failed { reason: capture_exited_reason() }, 0)
+        } else if state.last_frame.is_none() || !children.iter().all(Capture::ready) {
+            (RecordingReadbackPhase::Starting, 0)
+        } else if state.last_frame.is_none_or(|at| at.elapsed().as_millis() > u128::from(MAX_CAPTURE_GAP_MS)) {
+            // A stall may recover but this observation cannot certify health.
+            return None;
+        } else {
+            (RecordingReadbackPhase::Healthy { started_unix_secs: self.started_unix_secs },
+                current_closed_replay_ms(&state))
+        };
+        Some(result)
+    }
+
     fn healthy(&self) -> bool {
         let mut children = self.children.lock().unwrap_or_else(|e| e.into_inner());
         self.ledger.healthy() && !children.is_empty() && children.iter_mut().all(Capture::running)
@@ -1474,7 +1539,7 @@ fn mux_output(cmd: &mut std::process::Command, phase: &'static str, duration_sec
     }
 }
 
-fn copy_trim_with(ffmpeg: &Path, source: &Path, range: ClipTrimRange, mut staged: fs::File) -> Result<(), &'static str> {
+fn copy_trim_with(ffmpeg: &Path, source: &Path, pinned: Option<fs::File>, range: ClipTrimRange, mut staged: fs::File) -> Result<(), &'static str> {
     use std::io::{Seek, SeekFrom};
     use std::process::Stdio;
     // Only inherited, already-open file descriptors are offered to the output
@@ -1484,13 +1549,18 @@ fn copy_trim_with(ffmpeg: &Path, source: &Path, range: ClipTrimRange, mut staged
     #[cfg(not(target_os = "linux"))]
     let (sink, check) = ("fd:", "fd:");
     let writer = staged.try_clone().map_err(|_| i18n::t!("Failed to trim clip locally"))?;
-    let encoded = mux_output(media_command(ffmpeg)
-        .args(["-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
-               "-format_whitelist", TRIM_FORMATS, "-ss", &range.start_secs.to_string(), "-i"])
-        .arg(source)
+    let mut cmd = media_command(ffmpeg);
+    cmd.args(["-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
+              "-format_whitelist", TRIM_FORMATS, "-ss", &range.start_secs.to_string(), "-i"]);
+    if let Some(file) = pinned {
+        cmd.arg("/proc/self/fd/0").stdin(Stdio::from(file));
+    } else {
+        cmd.arg(source).stdin(Stdio::null());
+    }
+    let encoded = mux_output(cmd
         .args(["-t", &range.duration_secs().to_string(), "-map", "0:v:0", "-map", "0:a?",
                "-c", "copy", "-f", "mp4", sink])
-        .stdin(Stdio::null()).stdout(writer).stderr(Stdio::null()), "trim", range.duration_secs());
+        .stdout(writer).stderr(Stdio::null()), "trim", range.duration_secs());
     if encoded.is_none() { return Err(i18n::t!("FFmpeg could not export the clip")); }
     if staged.metadata().map_err(|_| i18n::t!("Failed to trim clip locally"))?.len() == 0 {
         return Err(i18n::t!("Trim produced an empty clip"));
@@ -1658,6 +1728,10 @@ pub(crate) struct RecordingManager {
     observed: Option<(RecordingScope, Instant)>,
     consent: Option<CaptureGrant>,
     capture_scope: Option<RecordingScope>,
+    // Passive reporting survives a failed start or asynchronous stop only
+    // while the same trusted running/covered scope still exists.
+    readback_scope: Option<(RecordingScope, RecordingMode)>,
+    start_failure: Option<(RecordingScope, &'static str)>,
     usage_probe: Arc<Mutex<UsageProbe>>,
     #[cfg(target_os = "linux")]
     pending_ring: Option<PendingRing>,
@@ -1691,6 +1765,31 @@ extern "C" fn shutdown_recording() {
 }
 
 impl RecordingManager {
+    /// Passive surfaces must not initialize/probe the backend on paint.
+    pub(crate) fn try_global() -> Option<&'static Mutex<Self>> {
+        GLOBAL_MANAGER.get()
+    }
+
+    /// Eligibility to open a review, not permission to start a capture.
+    pub(crate) fn recording_review_ready(&self) -> bool {
+        if self.capture_scope.is_some() || self.config.mode == RecordingMode::Off {
+            return false;
+        }
+        #[cfg(target_os="linux")]
+        if self.pending_ring.is_some() || self.ring.is_some()
+            || self.ring_stopping.as_ref().is_some_and(|stop|!stop.load(Ordering::Acquire))
+        { return false; }
+        if !self.async_save.try_lock().is_ok_and(|state|state.in_flight==0) { return false; }
+        let caps = self.backend_override.clone().or_else(|| {
+            let state=BACKEND_PROBE.get()?.try_lock().ok()?;
+            state.done.then(||state.caps.clone())
+        });
+        #[cfg(any(target_os="linux",test))]
+        { caps.is_some_and(|caps|matches!(caps.recorder,Some(RecorderBackend::NativeGameCaptureFfmpeg { .. }))) }
+        #[cfg(not(any(target_os="linux",test)))]
+        { let _=caps; false }
+    }
+
     /// Access the process-wide shared [`RecordingManager`] (poison-safe).
     pub(crate) fn global() -> &'static Mutex<RecordingManager> {
         GLOBAL_MANAGER.get_or_init(|| {
@@ -1727,6 +1826,8 @@ impl RecordingManager {
             observed: None,
             consent: None,
             capture_scope: None,
+            readback_scope: None,
+            start_failure: None,
             usage_probe: Arc::new(Mutex::new(UsageProbe::default())),
             #[cfg(target_os = "linux")]
             pending_ring: None,
@@ -1773,6 +1874,8 @@ impl RecordingManager {
             observed: None,
             consent: None,
             capture_scope: None,
+            readback_scope: None,
+            start_failure: None,
             usage_probe: Arc::new(Mutex::new(UsageProbe::default())),
             #[cfg(target_os = "linux")]
             pending_ring: None,
@@ -1822,6 +1925,10 @@ impl RecordingManager {
                 next.as_ref()==Some(s)&&now<*until) }
             #[cfg(not(target_os="linux"))] {false}
         };
+        if !returning_to_cover_owner && (self.observed.as_ref().map(|(s, _)| s) != next.as_ref() || !same) {
+            self.readback_scope = None;
+            self.start_failure = None;
+        }
         if !returning_to_cover_owner && (self.observed.is_some()||next.is_some()){self.revoke_save_permits();}
         if let Some(grant) = self.consent.take() { grant.revoke(); }
         if self.background_armed { self.stop_background_capture(); }
@@ -1848,6 +1955,100 @@ impl RecordingManager {
         self.capture_scope.as_ref().filter(|s| self.running_scope().as_ref()==Some(*s)
             && self.consent.as_ref().is_some_and(CaptureGrant::valid) && self.is_recording()).cloned()
     }
+    /// Account, login generation and actual compositor target are certified
+    /// by ROOT before calling. This projection never waits on a worker lock,
+    /// enumerates receipts, or substitutes a different device/game's scope.
+    pub(crate) fn scope_capability_readback(&self, expected: &RecordingScope) -> Option<RecordingCapabilityReadback> {
+        if !expected.valid() { return None; }
+        let live = self.observed.as_ref().is_some_and(|(scope, seen)|
+            scope == expected && seen.elapsed().as_millis() <= u128::from(CAPTURE_LEASE_MS));
+        #[cfg(target_os="linux")]
+        let covered = self.covered.as_ref().is_some_and(|(scope, until)|
+            scope == expected && Instant::now() < *until);
+        #[cfg(not(target_os="linux"))]
+        let covered = false;
+        if !live && !covered { return None; }
+        let initiated = self.readback_scope.as_ref().filter(|(scope, _)| scope == expected);
+        let mode = initiated.map_or(self.config.mode, |(_, mode)| *mode);
+        #[allow(unused_mut)]
+        let mut sealed_replay_ms = (mode == RecordingMode::Background)
+            .then(|| self.sealed_replay_duration_ms(expected, DEFAULT_CLIP_DURATION_SECS).unwrap_or(0));
+        let save = self.async_save.try_lock().ok()?;
+        let saving = save.scoped_pending.values().any(|scope| scope == expected);
+        let issue = initiated.and(save.ring_issue).or_else(|| self.start_failure
+            .as_ref().filter(|(scope, _)| scope == expected).map(|&(_, reason)| reason));
+        drop(save);
+        let phase = if saving {
+            RecordingReadbackPhase::Stopping
+        } else if let Some(reason) = issue {
+            RecordingReadbackPhase::Failed { reason }
+        } else {
+            #[cfg(target_os="linux")]
+            {
+                if initiated.is_some() && self.ring_stopping.as_ref().is_some_and(|done| !done.load(Ordering::Acquire)) {
+                    RecordingReadbackPhase::Stopping
+                } else if covered && self.sealed_manual.as_ref().is_some_and(|s|
+                    &s.scope == expected && Instant::now() < s.expires && !s.closed.is_finished()) {
+                    RecordingReadbackPhase::Stopping
+                } else if !live || self.capture_scope.as_ref() != Some(expected) {
+                    RecordingReadbackPhase::Idle
+                } else if !self.consent.as_ref().filter(|g| &g.scope == expected)?.seen
+                    .try_lock().ok()?.is_some_and(|seen| seen.elapsed().as_millis() <= u128::from(CAPTURE_LEASE_MS)) {
+                    return None;
+                } else if let Some(ring) = &self.ring {
+                    let (phase, ms) = ring.capture_readback()?;
+                    if !covered && mode == RecordingMode::Background { sealed_replay_ms = Some(ms); }
+                    phase
+                } else if let Some(pending) = &self.pending_ring {
+                    let result = pending.result.try_lock().ok()?;
+                    match result.as_ref() {
+                        Some(Ok(ring)) => {
+                            let (phase, ms) = ring.capture_readback()?;
+                            if !covered && mode == RecordingMode::Background { sealed_replay_ms = Some(ms); }
+                            phase
+                        }
+                        Some(Err(reason)) => RecordingReadbackPhase::Failed { reason: *reason },
+                        None => RecordingReadbackPhase::Starting,
+                    }
+                } else if let RecordingState::Recording { started_unix_secs, .. } = self.state {
+                    let mut child = self.child.try_lock().ok()?;
+                    match child.as_mut() {
+                        Some(c) => {
+                            if !c.running() { RecordingReadbackPhase::Failed { reason: capture_exited_reason() } }
+                            else if c.ready() { RecordingReadbackPhase::Healthy { started_unix_secs } }
+                            else { RecordingReadbackPhase::Starting }
+                        },
+                        None => RecordingReadbackPhase::Failed { reason: "Recording source unavailable" },
+                    }
+                } else {
+                    RecordingReadbackPhase::Idle
+                }
+            }
+            #[cfg(not(target_os="linux"))]
+            { RecordingReadbackPhase::Idle }
+        };
+        Some(RecordingCapabilityReadback { phase, sealed_replay_ms })
+    }
+
+    pub(crate) fn healthy_scope_readback(&self, expected: &RecordingScope) -> Option<bool> {
+        self.scope_capability_readback(expected).map(|readback|
+            matches!(readback.phase, RecordingReadbackPhase::Healthy { .. }))
+    }
+
+    pub(crate) fn try_state_for_scope(&self, scope: &RecordingScope) -> Option<RecordingState> {
+        Some(match self.scope_capability_readback(scope)?.phase {
+            RecordingReadbackPhase::Healthy { started_unix_secs } => RecordingState::Recording {
+                started_unix_secs, app_id: Some(scope.app_id),
+            },
+            RecordingReadbackPhase::Starting => RecordingState::Unavailable {
+                reason: "Waiting for the approved game stream",
+            },
+            RecordingReadbackPhase::Stopping => RecordingState::Saving,
+            RecordingReadbackPhase::Failed { reason } => RecordingState::Unavailable { reason },
+            RecordingReadbackPhase::Idle => RecordingState::Idle,
+        })
+    }
+
     pub(crate) fn state_for_scope(&self, scope: &RecordingScope) -> RecordingState {
         if self.active_scope().as_ref()==Some(scope) { return self.state(); }
         if self.async_save.lock().is_ok_and(|s|s.scoped_pending.values().any(|v|v==scope)) { return RecordingState::Saving; }
@@ -1993,6 +2194,20 @@ impl RecordingManager {
     }
     fn start_background_capture_inner(&mut self, grant: CaptureGrant) -> Result<(), &'static str> {
         self.poll_ring_start();
+        #[cfg(target_os="linux")]
+        if self.pending_ring.is_some() || self.ring_stopping.is_some() || self.ring.is_some() {
+            return Err(i18n::t!("Recording is busy"));
+        }
+        let scope = grant.scope.clone();
+        self.readback_scope = Some((scope.clone(), RecordingMode::Background));
+        self.start_failure = None;
+        self.async_save.lock().unwrap_or_else(|e|e.into_inner()).ring_issue = None;
+        let result = self.start_background_capture_attempt(grant);
+        if let Err(reason) = result { self.start_failure = Some((scope, reason)); }
+        result
+    }
+
+    fn start_background_capture_attempt(&mut self, grant: CaptureGrant) -> Result<(), &'static str> {
         if grant.effective_mode(self.config.mode) != RecordingMode::Background { return Err(i18n::t!("Enable background recording in Settings first")); }
         if self.manual_recording() { return Err(i18n::t!("Stop the manual recording first")); }
         #[cfg(target_os = "linux")]
@@ -2442,6 +2657,20 @@ impl RecordingManager {
     }
     fn start_manual_inner(&mut self, app_id:Option<u32>,now_unix_secs:u64,grant:CaptureGrant)->Result<(),&'static str> {
         self.sync_async_state();
+        #[cfg(target_os="linux")]
+        if self.pending_ring.is_some() || self.ring_stopping.is_some() || self.ring.is_some() {
+            return Err(i18n::t!("Stop background recording first"));
+        }
+        let scope = grant.scope.clone();
+        self.readback_scope = Some((scope.clone(), RecordingMode::Manual));
+        self.start_failure = None;
+        self.async_save.lock().unwrap_or_else(|e|e.into_inner()).ring_issue = None;
+        let result = self.start_manual_attempt(app_id, now_unix_secs, grant);
+        if let Err(reason) = result { self.start_failure = Some((scope, reason)); }
+        result
+    }
+
+    fn start_manual_attempt(&mut self, app_id:Option<u32>,now_unix_secs:u64,grant:CaptureGrant)->Result<(),&'static str> {
         #[cfg(target_os = "linux")]
         if self.pending_ring.is_some() || self.ring_stopping.is_some() || self.ring.is_some() {
             return Err(i18n::t!("Stop background recording first"));
@@ -2954,15 +3183,20 @@ impl RecordingManager {
         Self::trim_clip_local_checked(source,TrimSourceStamp::read(source)?,range)
     }
     pub(crate) fn trim_clip_local_checked(source:&Path, expected:TrimSourceStamp, range:ClipTrimRange)->Result<PathBuf,&'static str>{
-        Self::trim_clip_inner(source,expected,range,None)
+        Self::trim_clip_inner(source,expected,range,None,||true)
     }
     #[cfg(target_os="linux")]
-    pub(crate) fn trim_clip_owned(source:&Path,expected:TrimSourceStamp,range:ClipTrimRange,asset:&RecordingAssetReceipt,job_id:u64,permit:&PublicationPermit)->Result<PathBuf,&'static str>{
-        if !permit.valid()||asset.path!=source||asset.stamp!=expected{return Err("Recording source authorization changed");}
-        Self::trim_clip_inner(source,expected,range,Some((asset,job_id,permit)))
+    pub(crate) fn trim_clip_owned(source:&Path,expected:TrimSourceStamp,range:ClipTrimRange,asset:&RecordingAssetReceipt,
+        job_id:u64,permit:&PublicationPermit,cancelled:&AtomicBool)->Result<PathBuf,&'static str>{
+        if cancelled.load(Ordering::Acquire)||!permit.valid()||asset.path!=source||asset.stamp!=expected{
+            return Err("Recording source authorization changed");
+        }
+        Self::trim_clip_inner(source,expected,range,Some((asset,job_id,permit)),||
+            !cancelled.load(Ordering::Acquire)&&permit.not_expired())
     }
     fn trim_clip_inner(source:&Path,expected:TrimSourceStamp,range:ClipTrimRange,
-        owner:Option<(&RecordingAssetReceipt,u64,&PublicationPermit)>)->Result<PathBuf,&'static str>{
+        owner:Option<(&RecordingAssetReceipt,u64,&PublicationPermit)>,
+        current:impl Fn()->bool)->Result<PathBuf,&'static str>{
         if !range.is_valid() {
             return Err(i18n::t!("Trim start must be earlier than trim end"));
         }
@@ -2972,7 +3206,25 @@ impl RecordingManager {
         let Some(ffmpeg) = resolve_backend_caps().ffmpeg else { return Err(i18n::t!("Clip export requires ffmpeg")); };
         let before = TrimSourceStamp::read(&validated)?;
         if before!=expected{return Err(i18n::t!("Clip source changed before export"));}
-        let total = trim_duration(&validated).ok_or_else(|| {
+        if !current() { return Err("Recording source authorization changed"); }
+        #[cfg(target_os="linux")]
+        let mut original = if let Some((asset,_,permit))=owner {
+            const CHANGED: &str = "Recording source authorization changed";
+            if !permit.valid() || read_published_asset(&root,asset.scope.account,asset.job_id).as_ref()!=Some(asset) {
+                return Err(CHANGED);
+            }
+            let mut file=open_trim_asset(asset).map_err(|_|CHANGED)?;
+            if digest_open_asset(&mut file,&validated,before,&current).ok().as_deref()!=Some(asset.sha256.as_str()){
+                return Err(CHANGED);
+            }
+            Some(file)
+        } else { None };
+        #[cfg(target_os="linux")]
+        let actual_duration = original.as_mut().map_or_else(||trim_duration(&validated),
+            |file|local::media_manager::clip_trim_limit_secs(file));
+        #[cfg(not(target_os="linux"))]
+        let actual_duration = trim_duration(&validated);
+        let total = actual_duration.ok_or_else(|| {
             tracing::warn!(codec = "stream-copy", start = range.start_secs, end = range.end_secs,
                 "trim source duration unavailable");
             i18n::t!("Duration unknown")
@@ -2984,24 +3236,37 @@ impl RecordingManager {
                 i18n::t!("Trim end exceeds source duration")
             })?;
         let out_path = trimmed_output_path(&root, &validated, range)?;
-        let render=|output|copy_trim_with(&ffmpeg,&validated,range,output);
         #[cfg(target_os="linux")]
         if let Some((asset,job,permit))=owner {
-            if read_published_asset(&root,asset.scope.account,asset.job_id).as_ref()!=Some(asset){return Err("Recording source authorization changed");}
+            const CHANGED: &str = "Recording source authorization changed";
+            use std::io::{Seek,SeekFrom};
+            if !current() || !permit.valid(){return Err(CHANGED);}
+            let mut pinned=original.take().ok_or(CHANGED)?;
+            pinned.seek(SeekFrom::Start(0)).map_err(|_|CHANGED)?;
+            // /proc/self/fd/0 uses the verified original descriptor; the
+            // gallery pathname is never reopened as an encoder input.
+            let input = pinned.try_clone().map_err(|_|CHANGED)?;
+            let render=|output|copy_trim_with(&ffmpeg,&validated,Some(input),range,output);
             return export_trim_with_publication(&root,&validated,before,&out_path,render,|stage|{
-                // Hash/decoder checks run before the irreversible publish.
+                if !current() || !permit.valid(){return Err(CHANGED);}
                 let probe=find_executable_in_path("ffprobe").ok_or("Trim duration validation requires ffprobe")?;
                 let measured=verified_video(&ffmpeg,&probe,stage.path()).ok_or("Trim output could not be decoded")?;
                 if !tail_output_duration_ok(measured,u64::from(range.duration_secs())*1000){return Err("Trim duration mismatch");}
+                if digest_open_asset(&mut pinned,&validated,before,&current).ok().as_deref()!=Some(asset.sha256.as_str()) {
+                    return Err(CHANGED);
+                }
                 permit.publish(||{
-                    if read_published_asset(&root,asset.scope.account,asset.job_id).as_ref()!=Some(asset){return Err("Recording source authorization changed");}
+                    if !current() || !trim_asset_metadata_matches(&pinned, before)
+                        || read_published_asset(&root,asset.scope.account,asset.job_id).as_ref()!=Some(asset)
+                    {return Err(CHANGED);}
                     let path=publish_trim(stage,&validated,before,&out_path)?;
                     persist_published_asset(&root,&asset.scope,job,&path,measured).map_err(|_|"Trim asset index could not be committed")?;
                     Ok(path)
                 })
             });
         }
-        let _=owner;
+        let _=(owner,current);
+        let render=|output|copy_trim_with(&ffmpeg,&validated,None,range,output);
         export_trim_in(&root,&validated,before,&out_path,render)
     }
 }
@@ -3122,6 +3387,49 @@ fn verified_asset_digest(path:&Path,stamp:TrimSourceStamp)->io::Result<String>{
     Ok(format!("{:x}",digest.finalize()))
 }
 #[cfg(target_os="linux")]
+fn trim_asset_metadata_matches(file:&fs::File, stamp:TrimSourceStamp)->bool {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().is_ok_and(|m| {
+        // SAFETY: geteuid takes no arguments.
+        m.is_file() && m.uid()==unsafe{libc::geteuid()} && m.mode()&0o022==0
+            && m.len()==stamp.len && m.modified().ok()==Some(stamp.modified)
+            && (m.dev(),m.ino(),m.ctime(),m.ctime_nsec())==stamp.unix
+    })
+}
+
+#[cfg(target_os="linux")]
+fn open_trim_asset(asset:&RecordingAssetReceipt)->io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(&asset.path)?;
+    if !trim_asset_metadata_matches(&file,asset.stamp){return Err(io::ErrorKind::PermissionDenied.into());}
+    Ok(file)
+}
+
+#[cfg(target_os="linux")]
+fn digest_open_asset(file:&mut fs::File,path:&Path,stamp:TrimSourceStamp,current:&impl Fn()->bool)->io::Result<String>{
+    use sha2::{Digest,Sha256};
+    use std::io::{Read,Seek,SeekFrom};
+    if !trim_asset_metadata_matches(file,stamp){return Err(io::ErrorKind::InvalidData.into());}
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes=[0u8;32*1024];
+    let mut length=0u64;
+    let mut digest=Sha256::new();
+    loop {
+        if !current(){return Err(io::ErrorKind::Interrupted.into());}
+        let n=file.read(&mut bytes)?;
+        if n==0{break;}
+        length=length.saturating_add(n as u64);
+        if length>stamp.len{return Err(io::ErrorKind::InvalidData.into());}
+        digest.update(&bytes[..n]);
+    }
+    if length!=stamp.len||!trim_asset_metadata_matches(file,stamp)||TrimSourceStamp::read(path).ok()!=Some(stamp) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(format!("{:x}",digest.finalize()))
+}
+
+#[cfg(target_os="linux")]
 fn persist_published_asset(root:&Path,scope:&RecordingScope,job_id:u64,path:&Path,ms:u64)
     ->io::Result<RecordingAssetReceipt>{
     use std::io::Write;
@@ -3162,12 +3470,18 @@ fn read_published_asset(root:&Path,owner:u64,job_id:u64)->Option<RecordingAssetR
 
 #[cfg(target_os="linux")]
 pub(crate) fn owned_recording_assets(root:&Path,owner:u64)->std::collections::BTreeMap<PathBuf,RecordingAssetReceipt>{
+    collect_recording_assets(root,owner,||true)
+}
+
+#[cfg(target_os="linux")]
+fn collect_recording_assets(root:&Path,owner:u64,current:impl Fn()->bool)->std::collections::BTreeMap<PathBuf,RecordingAssetReceipt>{
     let mut assets=std::collections::BTreeMap::new();
     let mut ambiguous=std::collections::BTreeSet::new();
     let Ok(dir)=published_asset_dir(root,false) else{return assets};
     let Ok(entries)=fs::read_dir(dir) else{return assets};
     let prefix=format!("{owner}-");
     for entry in entries.flatten(){
+        if !current() { return Default::default(); }
         let name=entry.file_name();let Some(name)=name.to_str() else{continue};
         let Some(job)=name.strip_prefix(&prefix).and_then(|n|n.strip_suffix(".json")).and_then(|n|n.parse::<u64>().ok()) else{continue};
         if name!=format!("{owner}-{job}.json"){continue;}
@@ -3188,6 +3502,32 @@ pub(crate) fn owned_recording_asset(root:&Path,owner:u64,path:&Path)->Option<Rec
     let asset=owned_recording_assets(root,owner).remove(path)?;
     (verified_asset_digest(path,asset.stamp).ok().as_deref()==Some(asset.sha256.as_str())).then_some(asset)
 }
+#[cfg(target_os="linux")]
+pub(crate) fn trim_source_receipt(root:&Path,owner:u64,path:&Path,expected:TrimSourceStamp,
+    cancelled:&AtomicBool,permit:&PublicationPermit)->Option<RecordingAssetReceipt>{
+    let current=||!cancelled.load(Ordering::Acquire)&&permit.not_expired();
+    if !current(){return None;}
+    let asset=collect_recording_assets(root,owner,current).remove(path)?;
+    (current()&&asset.stamp==expected).then_some(asset)
+}
+
+#[cfg(target_os="linux")]
+pub(crate) fn checked_trim_publication(root:&Path,expected:&RecordingScope,job:u64,path:&Path,cancelled:&AtomicBool)
+    ->Option<RecordingAssetReceipt>{
+    if cancelled.load(Ordering::Acquire){return None;}
+    let asset=read_published_asset(root,expected.account,job)?;
+    if &asset.scope!=expected||asset.path!=path{return None;}
+    let mut file=open_trim_asset(&asset).ok()?;
+    let digest=digest_open_asset(&mut file,path,asset.stamp,&||!cancelled.load(Ordering::Acquire)).ok()?;
+    (digest==asset.sha256&&read_published_asset(root,expected.account,job).as_ref()==Some(&asset)
+        &&!cancelled.load(Ordering::Acquire)).then_some(asset)
+}
+
+#[cfg(target_os="linux")]
+pub(crate) fn new_trim_publication_permit()->PublicationPermit{
+    PublicationPermit::through(Some(Instant::now()+Duration::from_secs(120)))
+}
+
 #[cfg(target_os="linux")]
 pub(crate) fn new_trim_job()->u64{next_recording_save_job()}
 fn is_valid_non_empty_file(path: &Path) -> bool {
@@ -4981,5 +5321,74 @@ mod ui_w12_publication_tests{
         assert!(persist_published_asset(dir.path(),&scope,job,&actual,5000).is_err());
         fs::write(&actual,b"different synthetic bytes").unwrap();
         assert!(read_published_asset(dir.path(),7,job).is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod w16_recording_readback_fixtures {
+    use super::*;
+
+    #[test]
+    fn closed_tail_reports_zero_seven_thirty_and_does_not_bridge_a_gap() {
+        fn segment(seq:u64,start_ms:u64,end_ms:u64)->ClosedReplaySegment {
+            ClosedReplaySegment { seq,start_ms,end_ms,path:PathBuf::from("fixture.ts"),
+                stamp:TrimSourceStamp { len:1,modified:UNIX_EPOCH,#[cfg(unix)] unix:(0,0,0,0) } }
+        }
+        let mut state=ReplayLedgerState::default();
+        assert_eq!(current_closed_replay_ms(&state),0);
+        state.latest_ms=9500;
+        state.last_end=Some(7000);
+        state.closed.push_back(segment(1,0,7000));
+        assert_eq!(current_closed_replay_ms(&state),7000);
+        state.latest_ms=37_000;
+        state.last_end=Some(37_000);
+        state.closed.push_back(segment(2,7000,37_000));
+        assert_eq!(current_closed_replay_ms(&state),30_000);
+        state.latest_ms=43_000;
+        state.last_end=Some(43_000);
+        state.closed.push_back(segment(4,42_000,43_000));
+        assert_eq!(current_closed_replay_ms(&state),1000);
+    }
+
+    #[test]
+    fn capability_is_bound_to_current_identity_and_never_blocks_if_busy() {
+        let temp=tempfile::tempdir().unwrap();
+        let mut manager=RecordingManager::new_for_test(temp.path().join("settings.json"),
+            temp.path().join("captures"),BackendCaps::default());
+        let scope=RecordingScope { account:7,app_id:42,session:9,output:"OUT".into() };
+        manager.config.mode=RecordingMode::Manual;
+        manager.observed=Some((scope.clone(),Instant::now()));
+        manager.readback_scope=Some((scope.clone(),RecordingMode::Manual));
+        manager.start_failure=Some((scope.clone(),"fixture start failed"));
+        let actual=manager.scope_capability_readback(&scope).unwrap();
+        assert_eq!(actual.phase,RecordingReadbackPhase::Failed { reason:"fixture start failed" });
+        assert_eq!(actual.sealed_replay_ms,None);
+        assert_eq!(manager.healthy_scope_readback(&scope),Some(false));
+        let other=RecordingScope { output:"OTHER".into(),..scope.clone() };
+        assert_eq!(manager.healthy_scope_readback(&other),None);
+        {
+            let _busy=manager.async_save.lock().unwrap();
+            assert_eq!(manager.healthy_scope_readback(&scope),None);
+        }
+        manager.observed=Some((scope.clone(),Instant::now()-std::time::Duration::from_secs(1)));
+        assert_eq!(manager.healthy_scope_readback(&scope),None);
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn an_already_revoked_worker_cannot_scan_or_check_publication() {
+        let temp=tempfile::tempdir().unwrap();
+        let path=temp.path().join("never-opened.mp4");
+        let cancelled=AtomicBool::new(true);
+        let scope=RecordingScope { account:7,app_id:42,session:9,output:"OUT".into() };
+        let stamp=TrimSourceStamp { len:1,modified:UNIX_EPOCH,unix:(0,0,0,0) };
+        let permit=PublicationPermit::new();
+        assert!(trim_source_receipt(temp.path(),7,&path,stamp,&cancelled,&permit).is_none());
+        cancelled.store(false,Ordering::Release);
+        let expired=PublicationPermit::through(Some(Instant::now()));
+        assert!(trim_source_receipt(temp.path(),7,&path,stamp,&cancelled,&expired).is_none());
+        cancelled.store(true,Ordering::Release);
+        assert!(checked_trim_publication(temp.path(),&scope,9,&path,&cancelled).is_none());
     }
 }

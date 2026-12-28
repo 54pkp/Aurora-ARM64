@@ -28,6 +28,7 @@ pub(super) fn cancel_waiting(cmds: &mut super::Cmds, login: u64, app: AppId) -> 
 
 // Queue order is preserved for all runnable titles. A check never races
 // the updater for the same title, including automatic updates.
+#[cfg(test)]
 pub(super) fn next_ready<T>(
     queue: &mut std::collections::VecDeque<T>, mut busy: impl FnMut(&T) -> bool,
 ) -> Option<T> {
@@ -57,9 +58,10 @@ pub(super) fn start(
     steam_root: PathBuf,
     selection: Result<LibraryId, StorageError>,
     progress: Arc<Progress>,
+    files: super::cloud_policy::CopyUse,
     sink: Sink,
     qa_request: Option<crate::VerifyQaRequest>,
-    tx: UnboundedSender<(AppId, VerifyReport, Option<crate::VerifyQaRequest>)>,
+    tx: UnboundedSender<(AppId, Arc<Progress>, VerifyReport, Option<crate::VerifyQaRequest>)>,
 ) {
     let app_id = game.app_id;
     tokio::spawn(async move {
@@ -68,6 +70,8 @@ pub(super) fn start(
         }
         let worker = progress.clone();
         let mut task = tokio::task::spawn_blocking(move || {
+            // Keep the same copy reserved even if the actor drops the task.
+            if !files.matches(&game.install_dir) { return VerifyReport::default(); }
             verify(&steam_root, &game, &worker, selection).unwrap_or_default()
         });
         let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -81,7 +85,7 @@ pub(super) fn start(
                 }
                 result = &mut task => {
                     super::qa_verify::worker_finished(app_id, qa_request);
-                    let _ = tx.send((app_id, result.unwrap_or_default(), qa_request));
+                    let _ = tx.send((app_id, progress.clone(), result.unwrap_or_default(), qa_request));
                     break;
                 }
                 _ = tick.tick() => {
