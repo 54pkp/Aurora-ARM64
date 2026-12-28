@@ -1656,6 +1656,7 @@ const GAME_CONFIG_RELOAD_POLL_MS: u64 = 250;
 #[serde(rename_all = "snake_case")]
 pub enum GyroBehaviorMode {
     #[default]
+    Inherit,
     Off,
     AsRightStick,
     AsMouse,
@@ -1754,7 +1755,7 @@ impl Default for GameControllerRuntimeConfig {
     fn default() -> Self {
         Self {
             active_action_set: 0,
-            gyro_behavior: GyroBehaviorMode::Off,
+            gyro_behavior: GyroBehaviorMode::Inherit,
             stick_deadzone_pct: 10,
             trigger_curve: TriggerCurvePreset::Linear,
             extended_buttons_enabled: true,
@@ -1847,6 +1848,8 @@ struct CachedGameControllerConfigs {
     scoped_games: std::collections::BTreeSet<AppId>,
     action_only_games: std::collections::BTreeSet<AppId>,
     identities: BTreeMap<AppId, Vec<serde_json::Value>>,
+    readback_generation: u64,
+    paddle_poll: Option<(AppId, u64, Instant)>,
 }
 
 impl CachedGameControllerConfigs {
@@ -1867,6 +1870,8 @@ impl CachedGameControllerConfigs {
         if !force && self.path.as_deref() == Some(path) && self.mtime == next_mtime && self.len == next_len {
             return;
         }
+        self.readback_generation = self.readback_generation.wrapping_add(1);
+        self.paddle_poll = None;
         // Parse runtime records and scoped markers from the same bounded
         // read; a failed second read cannot accidentally un-gate a selection.
         let raw = storage::read_file(path).ok();
@@ -1918,6 +1923,7 @@ pub fn set_active_game_app_id(app_id: AppId) {
         action_runtime().lock().unwrap_or_else(|e|e.into_inner()).foreground=None;
         let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
         guard.last_checked = None;
+        guard.paddle_poll = None;
     }
 }
 
@@ -1930,6 +1936,7 @@ pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConf
     if app_id == 0 {
         return None;
     }
+    let epoch = ACTIVE_ACTIVATION.load(Acquire);
     let path = game_controller_config_path();
     let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
     guard.refresh_if_stale(&path, false);
@@ -1938,7 +1945,87 @@ pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConf
     // Legacy callers do not carry current account/device/document proof. Keep
     // their unrelated settings but do not consume the scoped action-set index.
     if guard.scoped_games.contains(&app_id) { config.active_action_set = 0; }
+    if active_game_app_id() == app_id && ACTIVE_ACTIVATION.load(Acquire) == epoch {
+        guard.paddle_poll = Some((app_id, epoch, Instant::now()));
+    }
     Some(config)
+}
+
+/// Current scoped SDL handoff, not a physical button or receiver receipt. Use
+/// only already-published selection and foreground caches; never initialize,
+/// refresh files, block, or hold the selection and runtime locks together.
+fn cached_paddle_scope(app: AppId, epoch: u64, now: Instant) -> Option<(ActionLaunchKey, serde_json::Value)> {
+    let selected = {
+        let bindings = APP_BINDINGS.get()?.try_lock().ok()?;
+        (bindings.revisions.get(&app).copied().unwrap_or(0),
+            bindings.choices.get(&app).cloned().unwrap_or_default())
+    };
+    let runtime = ACTION_RUNTIME.get()?.try_lock().ok()?;
+    let current = checked_foreground(&runtime, app, active_game_app_id(), epoch, &selected, now)?;
+    let ready = runtime.foreground.as_ref()?.sdl_ready.as_ref()?;
+    if !fresh(ready.at, now, SDL_READY_MAX_AGE) { return None; }
+    Some((current.launch.key.clone(), ready.identity.clone()))
+}
+
+#[derive(PartialEq, Eq)]
+struct PaddleConfigSnapshot {
+    generation: u64,
+    config: GameControllerRuntimeConfig,
+    scoped: bool,
+}
+
+fn paddle_config_snapshot(cache: &CachedGameControllerConfigs, app: AppId, epoch: u64,
+    now: Instant, scope: Option<&serde_json::Value>) -> Option<PaddleConfigSnapshot> {
+    let (polled_app, polled_epoch, at) = cache.paddle_poll?;
+    if app == 0 || polled_app != app || polled_epoch != epoch
+        || !fresh(at, now, SDL_READY_MAX_AGE) || cache.action_only_games.contains(&app) {
+        return None;
+    }
+    let scoped = cache.scoped_games.contains(&app);
+    if scoped && !cache.identities.get(&app)?.contains(scope?) { return None; }
+    Some(PaddleConfigSnapshot { generation: cache.readback_generation,
+        config: cache.store.games.get(&app)?.clone(), scoped })
+}
+
+fn paddle_readback_masks(config: &GameControllerRuntimeConfig, slot: usize, reorder: u16)
+    -> Option<(u16, u16, bool, bool)> {
+    let mut physical = [false; 4];
+    *physical.get_mut(slot)? = true;
+    let enabled = config.extended_buttons_enabled;
+    let r5_owned = slot == 2 && config.r5_program.is_some();
+    let actual_reorder = if enabled && !r5_owned { reorder } else { 0 };
+    Some((config.legacy_paddle_mask(physical), actual_reorder, enabled, r5_owned))
+}
+
+/// Configured legacy/reorder contributions (both post-gate) for SDL order
+/// R4/L4/R5/L5, plus extended-enabled and this slot's R5 ownership. A fresh
+/// active-game poll and already-loaded reorder cache are mandatory; None is
+/// unknown rather than unbound. This is not physical output/activation proof.
+pub fn paddle_binding_readback(app: u32, slot: usize) -> Option<(u16, u16, bool, bool)> {
+    if app == 0 || slot >= 4 || active_game_app_id() != app { return None; }
+    let epoch = ACTIVE_ACTIVATION.load(Acquire);
+    let scope = cached_paddle_scope(app, epoch, Instant::now());
+    let cache = GAME_CONTROLLER_CONFIG_CACHE.get()?;
+    let snapshot = {
+        let guard = cache.try_lock().ok()?;
+        paddle_config_snapshot(&guard, app, epoch, Instant::now(), scope.as_ref().map(|s| &s.1))?
+    };
+    // The reorder getter owns its own nonblocking lock. No other lock may
+    // be held across it; check the same config/foreground generation again.
+    let reorder = crate::pads::cached_reorder_mask(app, slot)?;
+    let next_scope = if snapshot.scoped {
+        let next = cached_paddle_scope(app, epoch, Instant::now())?;
+        if scope.as_ref() != Some(&next) { return None; }
+        Some(next)
+    } else { None };
+    let verified = {
+        let guard = cache.try_lock().ok()?;
+        paddle_config_snapshot(&guard, app, epoch, Instant::now(), next_scope.as_ref().map(|s| &s.1))?
+    };
+    if snapshot != verified || active_game_app_id() != app || ACTIVE_ACTIVATION.load(Acquire) != epoch {
+        return None;
+    }
+    paddle_readback_masks(&verified.config, slot, reorder)
 }
 
 /// Exact scoped consumer entry for the native/legacy receiver. The caller must
@@ -2419,6 +2506,24 @@ mod tests {
     }
 
     #[test]
+    fn w23_runtime_gyro_default_inherits_and_saved_off_is_explicit() {
+        for source in [r#"{}"#, r#"{"stick_deadzone_pct":20}"#, r#"{"r5_program":{}}"#] {
+            let cfg: GameControllerRuntimeConfig = serde_json::from_str(source).unwrap();
+            assert_eq!(cfg.gyro_behavior,GyroBehaviorMode::Inherit);
+            let raw = serde_json::to_value(cfg).unwrap();
+            assert_eq!(raw["gyro_behavior"], "inherit");
+        }
+        for (wire, expected) in [("off",GyroBehaviorMode::Off),
+            ("as_mouse",GyroBehaviorMode::AsMouse),("as_right_stick",GyroBehaviorMode::AsRightStick),
+            ("inherit",GyroBehaviorMode::Inherit)] {
+            let cfg: GameControllerRuntimeConfig = serde_json::from_value(
+                serde_json::json!({"gyro_behavior":wire})).unwrap();
+            assert_eq!(cfg.gyro_behavior,expected);
+            assert_eq!(serde_json::to_value(cfg).unwrap()["gyro_behavior"],wire);
+        }
+    }
+
+    #[test]
     fn w183_r5_legacy_fallback_does_not_double_fire_or_mask_another_paddle() {
         let mut cfg: GameControllerRuntimeConfig = serde_json::from_str("{}").unwrap();
         cfg.back_paddles.r4 = "B".into();
@@ -2429,6 +2534,47 @@ mod tests {
         assert_eq!(cfg.legacy_paddle_mask([false; 4]), 0);
         cfg.r5_program = None;
         assert_eq!(cfg.legacy_paddle_mask([false, false, true, false]), 0x8000);
+    }
+
+    #[test]
+    fn w23_paddle_readback_both_masks_are_post_gate_in_sdl_order() {
+        let mut cfg = GameControllerRuntimeConfig::default();
+        let reorder = 0x0100;
+        for (slot, legacy) in [0x2000, 0x1000, 0x8000, 0x4000].into_iter().enumerate() {
+            assert_eq!(paddle_readback_masks(&cfg, slot, reorder), Some((legacy, reorder, true, false)));
+        }
+        cfg.r5_program = Some(Default::default());
+        assert_eq!(paddle_readback_masks(&cfg, 2, reorder), Some((0, 0, true, true)));
+        assert_eq!(paddle_readback_masks(&cfg, 0, reorder), Some((0x2000, reorder, true, false)));
+        cfg.extended_buttons_enabled = false;
+        for slot in 0..4 {
+            assert_eq!(paddle_readback_masks(&cfg, slot, reorder), Some((0, 0, false, slot == 2)));
+        }
+        assert_eq!(paddle_readback_masks(&cfg, 4, reorder), None);
+        assert_eq!(paddle_binding_readback(0, 0), None);
+    }
+
+    #[test]
+    fn w23_paddle_snapshot_rejects_stale_uncorrelated_or_ambiguous_cache() {
+        let now = Instant::now();
+        let mut cache = CachedGameControllerConfigs::default();
+        cache.store.games.insert(42, GameControllerRuntimeConfig::default());
+        assert!(paddle_config_snapshot(&cache, 42, 7, now, None).is_none());
+        cache.paddle_poll = Some((42, 7, now));
+        let first = paddle_config_snapshot(&cache, 42, 7, now, None).unwrap();
+        assert!(paddle_config_snapshot(&cache, 43, 7, now, None).is_none());
+        assert!(paddle_config_snapshot(&cache, 42, 8, now, None).is_none());
+        assert!(paddle_config_snapshot(&cache, 42, 7, now + SDL_READY_MAX_AGE + Duration::from_millis(1), None).is_none());
+        cache.readback_generation += 1;
+        assert!(first != paddle_config_snapshot(&cache, 42, 7, now, None).unwrap());
+        let exact = serde_json::json!({"game":42,"index":1});
+        cache.scoped_games.insert(42);
+        cache.identities.insert(42, vec![exact.clone()]);
+        assert!(paddle_config_snapshot(&cache, 42, 7, now, None).is_none());
+        assert!(paddle_config_snapshot(&cache, 42, 7, now, Some(&serde_json::json!({"game":42,"index":2}))).is_none());
+        assert!(paddle_config_snapshot(&cache, 42, 7, now, Some(&exact)).is_some());
+        cache.action_only_games.insert(42);
+        assert!(paddle_config_snapshot(&cache, 42, 7, now, Some(&exact)).is_none());
     }
 
     #[test]
