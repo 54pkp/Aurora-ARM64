@@ -134,6 +134,124 @@ enum PreviewKind {
     Friend,
 }
 
+#[derive(Clone, Copy)]
+struct NoticePress {
+    id: Id,
+    rect: Rect,
+    frame: u64,
+    touch: Option<(egui::TouchDeviceId, egui::TouchId)>,
+}
+
+#[derive(Default)]
+struct NoticeContact {
+    press: Option<egui::Pos2>,
+    release: Option<egui::Pos2>,
+    touch: Option<(egui::TouchDeviceId, egui::TouchId)>,
+    touch_start: bool,
+    touch_end: bool,
+    invalid: bool,
+}
+
+impl NoticeContact {
+    fn from_events(events: &[egui::Event], rect: Rect) -> Self {
+        use egui::{Event, PointerButton, TouchPhase};
+        let mut input = Self::default();
+        let mut gone = false;
+        for event in events {
+            match *event {
+                Event::WindowFocused(false) => input.invalid = true,
+                Event::PointerGone => gone = true,
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
+                    input.invalid |= pressed && input.release.is_some();
+                    let point = if pressed { &mut input.press } else { &mut input.release };
+                    input.invalid |= point.replace(pos).is_some();
+                }
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    let id = (device_id, id);
+                    input.invalid |= input.touch.replace(id).is_some_and(|old| old != id);
+                    match phase {
+                        TouchPhase::Start => {
+                            input.invalid |= input.touch_start || input.touch_end || !rect.contains(pos);
+                            input.touch_start = true;
+                        }
+                        TouchPhase::End => {
+                            input.invalid |= input.touch_end || !rect.contains(pos);
+                            input.touch_end = true;
+                        }
+                        TouchPhase::Cancel => input.invalid = true,
+                        TouchPhase::Move => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Touch release is normally followed by PointerGone in the same batch.
+        input.invalid |= gone && input.release.is_none();
+        input
+    }
+}
+
+/// Egui may attribute a release using the previous pass's widget bounds.
+/// The host still validates (index, id) for routing; this visual receipt
+/// additionally prevents an older press following the row through a relayout.
+fn notice_pointer_allows(
+    ui: &Ui,
+    id: Id,
+    rect: Rect,
+    active: bool,
+    response: Option<&egui::Response>,
+) -> bool {
+    let ctx = ui.ctx();
+    let frame = ctx.cumulative_frame_nr();
+    let key = ui.id().with(("qam-notice-press", ctx.viewport_id()));
+    let (input, down) =
+        ui.input(|i| (NoticeContact::from_events(&i.events, rect), i.pointer.primary_down()));
+    let clicked = response.is_some_and(|r| r.clicked());
+    let pointer_click = clicked
+        && (input.release.is_some() || response.is_some_and(|r| r.interact_pointer_pos().is_some()));
+    let eligible = active && ui.is_visible() && ui.is_enabled()
+        && rect.is_positive() && rect.is_finite() && !ctx.will_discard();
+    ctx.data_mut(|data| {
+        let previous = data.get_temp::<NoticePress>(key);
+        let same = previous.filter(|old| {
+            old.id == id && old.rect == rect && eligible && !input.invalid
+                && (old.frame == frame || old.frame.checked_add(1) == Some(frame))
+                && input.touch.is_none_or(|touch| old.touch == Some(touch))
+        });
+        let fresh = eligible && !input.invalid
+            && input.press.is_some_and(|pos| rect.contains(pos))
+            && (input.touch.is_none() || input.touch_start)
+            && response.is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
+        if previous.is_some_and(|old| old.id == id) {
+            data.remove::<NoticePress>(key);
+        }
+        if eligible && down && input.release.is_none() {
+            if fresh {
+                data.insert_temp(key, NoticePress { id, rect, frame, touch: input.touch });
+            } else if let Some(old) = same {
+                data.insert_temp(key, NoticePress { frame, ..old });
+            }
+        }
+        if !pointer_click {
+            return true;
+        }
+        if !eligible || input.invalid || !input.release.is_some_and(|pos| rect.contains(pos)) {
+            return false;
+        }
+        let contact = if fresh {
+            input.touch
+        } else if let Some(old) = same.filter(|_| input.press.is_none()) {
+            old.touch
+        } else {
+            return false;
+        };
+        match contact {
+            Some(touch) => input.touch == Some(touch) && input.touch_end,
+            None => input.touch.is_none(),
+        }
+    })
+}
+
 struct Preview<'a> {
     title: &'a str,
     meta: &'a str,
@@ -274,10 +392,16 @@ impl Rows<'_> {
         // it into view. A slice at any edge must not flash a half-card,
         // fetch an avatar, or become an invisible pointer/controller action.
         let Some(visible) = super::rail::complete_activity_row(rect, viewport) else {
+            if !friend {
+                notice_pointer_allows(self.ui, id, Rect::NOTHING, false, None);
+            }
             self.register_for_reveal(id, rect);
             return false;
         };
-        let hit = self.focus.item(self.ui, id, rect, visible.intersect(self.clip), self.place);
+        let hit_rect = visible.intersect(self.clip);
+        let hit = self.focus.item(self.ui, id, rect, hit_rect, self.place);
+        let pointer_ok = friend
+            || notice_pointer_allows(self.ui, id, hit_rect, self.active, hit.response.as_ref());
         {
             let p = self.ui.painter().with_clip_rect(visible);
             if hit.focused {
@@ -399,7 +523,7 @@ impl Rows<'_> {
                 }
             }
         }
-        self.active && hit.activated
+        self.active && hit.activated && pointer_ok
     }
 }
 
@@ -1165,6 +1289,65 @@ mod tests {
                     &model, true, |_, _, _, _| panic!("sliced notice has no thumbnail receiver"))
             });
             assert_eq!(action, None);
+        }
+    }
+
+    #[test]
+    #[test]
+    fn w46_notice_press_does_not_follow_relayout_or_replacement() {
+        use egui::{Event, Modifiers, PointerButton};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0));
+        let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(450.0, 640.0));
+        let span = Rangef::new(72.0, 428.0);
+        let tap = |pos, pressed| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        for scale in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut focus = Focus::default();
+            let mut model = w27_live_notice_fixture();
+            let header = if wide_notice_timeline(span, scale) { 30.0 } else { 36.0 };
+            let pos = pos2(155.0, 80.0 + paint::row_height(header, scale) + 33.0);
+            let mut frame = |model: &NotificationsModel, start, events| {
+                let mut action = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                    |ui| {
+                        focus.begin(ui, None, false);
+                        (_, action) = draw_notifications(
+                            ui, &mut focus, pane, span, start, scale, true, Place::Page,
+                            model, false, |_, _, _, _| {},
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+                action
+            };
+
+            assert_eq!(frame(&model, 80.0, vec![Event::PointerMoved(pos)]), None);
+            assert_eq!(frame(&model, 80.0, vec![tap(pos, true)]), None);
+            // The point is still inside both rectangles. A mere release containment
+            // check would let the old down act on the moved card.
+            assert_eq!(frame(&model, 92.0, vec![]), None);
+            assert_eq!(frame(&model, 92.0, vec![tap(pos, false)]), None);
+            assert_eq!(frame(&model, 92.0, vec![tap(pos, true)]), None);
+            assert_eq!(
+                frame(&model, 92.0, vec![tap(pos, false)]),
+                Some(ActivityAction::OpenNotification { id: 42, index: 0 }),
+            );
+
+            assert_eq!(frame(&model, 92.0, vec![tap(pos, true)]), None);
+            model.items.swap(0, 1);
+            for (index, item) in model.items.iter_mut().enumerate() {
+                item.index = index;
+            }
+            assert_eq!(frame(&model, 92.0, vec![tap(pos, false)]), None);
+            assert_eq!(frame(&model, 92.0, vec![tap(pos, true)]), None);
+            assert_eq!(
+                frame(&model, 92.0, vec![tap(pos, false)]),
+                Some(ActivityAction::OpenNotification { id: 77, index: 0 }),
+            );
         }
     }
 
