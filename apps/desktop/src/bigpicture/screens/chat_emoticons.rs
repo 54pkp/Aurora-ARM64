@@ -83,6 +83,16 @@ pub(super) fn has_preview_media(pieces: &[Piece]) -> bool {
         .any(|p| matches!(p, Piece::Emoticon(..) | Piece::Emoji(..) | Piece::Sticker(..)))
 }
 
+// Match the enlarged, at-most-three picture row in steam_text::show_pieces.
+fn picture_only_count(pieces: &[Piece]) -> Option<usize> {
+    let count = pieces.iter().filter(|p| matches!(p, Piece::Emoticon(..) | Piece::Emoji(..))).count();
+    ((1..=3).contains(&count) && pieces.iter().all(|p| match p {
+        Piece::Text(text, _) => text.trim().is_empty(),
+        Piece::Emoticon(..) | Piece::Emoji(..) => true,
+        _ => false,
+    })).then_some(count)
+}
+
 /// Minimum bubble `(width, height)` for a chat message containing inline media,
 /// ensuring enlarged `pic_only` emoji/emoticon bubbles never clip or wrap prematurely.
 pub(super) fn media_bubble_min_size(pieces: &[Piece], font_size: f32, s: f32, wrap: f32) -> egui::Vec2 {
@@ -91,18 +101,10 @@ pub(super) fn media_bubble_min_size(pieces: &[Piece], font_size: f32, s: f32, wr
         .filter(|p| matches!(p, Piece::Emoticon(..) | Piece::Emoji(..)))
         .count();
     let has_sticker = pieces.iter().any(|p| matches!(p, Piece::Sticker(..)));
-    let pic_only = media_count > 0
-        && media_count <= 3
-        && !has_sticker
-        && pieces.iter().all(|p| match p {
-            Piece::Text(t, _) => t.trim().is_empty(),
-            Piece::Emoticon(..) | Piece::Emoji(..) => true,
-            _ => false,
-        });
     let pad_x = 36.0 * s;
     let pad_y = 24.0 * s;
     let max_w = wrap + pad_x;
-    if pic_only {
+    if let Some(media_count) = picture_only_count(pieces) {
         let side = (font_size * 2.6).round();
         // show_pieces uses a wrapped row and a two-point vertical gap.
         // Reserving the width but only one row's height used to clip row two.
@@ -302,6 +304,29 @@ pub(super) fn insert_token(osk: &mut OskState, text: &mut String, token: &str) -
 
 /// Paint a compact inline preview strip above the composer when the draft contains
 /// `:emoticon:` tokens, stickers, or Unicode emoji. Returns total vertical height consumed.
+// This strip must keep its existing stack budget: giving its rich content
+// a larger height would remove a real picker/transcript row above it.
+fn draft_preview_columns(rect: Rect, s: f32, label_width: f32) -> Option<(Rect, Rect)> {
+    let inner = rect.shrink2(vec2((16.0 * s).min(rect.width() * 0.10), 8.0 * s));
+    if !inner.is_positive() {
+        return None;
+    }
+    let label_width = label_width.min(inner.width() * 0.38);
+    let label = Rect::from_min_size(inner.min, vec2(label_width, inner.height()));
+    let gap = (14.0 * s).min(inner.width() * 0.10);
+    let content = Rect::from_min_max(pos2(label.right() + gap, inner.top()), inner.max);
+    content.is_positive().then_some((label, content))
+}
+
+fn draft_preview_piece_size(pieces: &[Piece], content: Rect, base_size: f32) -> f32 {
+    let Some(count) = picture_only_count(pieces) else { return base_size; };
+    // A bubble may enlarge these token-only pictures to 2.6× text. In the
+    // preview keep every image whole in the existing strip instead of hiding
+    // its lower edge or forcing a second, invisible image row.
+    let rounded_side = content.height().min(content.width() / count as f32).floor();
+    base_size.min(((rounded_side - 0.5) / 2.6).max(0.0))
+}
+
 pub(super) fn draw_draft_preview(
     ui: &mut Ui,
     f: &Frame,
@@ -321,8 +346,16 @@ pub(super) fn draw_draft_preview(
     let s = f.s;
     let strip_h = 52.0 * s;
     let gap = 10.0 * s;
-    let rect = Rect::from_min_max(pos2(left, bottom - strip_h), pos2(right, bottom));
-    let p = ui.painter().clone();
+    let rect = Rect::from_min_max(pos2(left, bottom - strip_h), pos2(right, bottom))
+        .intersect(ui.clip_rect()).intersect(f.view);
+    let label = t!("Preview");
+    let label_font = w::font_semibold(16.0 * s);
+    let Some((label_rect, content_rect)) = draft_preview_columns(
+        rect, s, paint::text_width(ui.painter(), label, label_font.clone()),
+    ) else {
+        return 0.0;
+    };
+    let p = ui.painter().with_clip_rect(rect);
     let rad = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 14.0 * s });
     let fill = if steam_skin {
         SpPalette::GREYNEUTRAL_6
@@ -337,27 +370,16 @@ pub(super) fn draw_draft_preview(
     p.rect_filled(rect, rad, fill);
     p.rect_stroke(rect, rad, Stroke::new(1.0 * s, border), StrokeKind::Inside);
 
-    let label = t!("Preview");
-    let label_font = w::font_semibold(16.0 * s);
     let label_col = if steam_skin {
         SpPalette::GREYNEUTRAL_12
     } else {
         f.t.text_dim
     };
-    let label_galley = p.layout_no_wrap(label.to_owned(), label_font, label_col);
-    let label_w = label_galley.size().x;
-    p.galley(
-        pos2(rect.left() + 16.0 * s, rect.center().y - label_galley.size().y * 0.5),
-        label_galley,
-        label_col,
-    );
+    paint::line(&p.with_clip_rect(label_rect), label_rect.left_center(), Align2::LEFT_CENTER,
+        label, label_font, label_col, label_rect.width());
 
-    let content_left = rect.left() + 16.0 * s + label_w + 14.0 * s;
-    let content_rect = Rect::from_min_max(
-        pos2(content_left, rect.top() + 8.0 * s),
-        pos2(rect.right() - 16.0 * s, rect.bottom() - 8.0 * s),
-    );
-    if content_rect.is_positive() {
+    let piece_size = draft_preview_piece_size(&pieces, content_rect, 20.0 * s);
+    if piece_size > 0.0 {
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(content_rect)
@@ -367,7 +389,7 @@ pub(super) fn draw_draft_preview(
         let skin_t = steam_skin.then(|| super::super::steam_skin_modals::steam_surface_theme(&f.t));
         let pt = skin_t.as_ref().unwrap_or(&f.t);
         let preview_fg = if steam_skin { SpPalette::HIGH_EMPHASIS } else { f.t.text };
-        let _ = steam_text::show_pieces(&mut child, pt, &pieces, 20.0 * s, preview_fg);
+        let _ = steam_text::show_pieces(&mut child, pt, &pieces, piece_size, preview_fg);
     }
 
     strip_h + gap
@@ -600,6 +622,35 @@ struct TrayCursor {
     draft: Id,
     tap: VisibleTap,
     inventory_requested_at: Option<f64>,
+}
+
+fn current_tray_cursor(
+    cached: Option<TrayCursor>, scope: Id, frame: u64, active: bool,
+) -> Option<TrayCursor> {
+    cached.filter(|c| active && c.scope == scope
+        && frame.checked_sub(c.frame).is_some_and(|gap| gap <= 1))
+}
+
+fn tray_owns_focus(cursor: &TrayCursor, id: Id) -> bool {
+    // The search editor deliberately has no painted buttons while editing.
+    // Its scoped anchor still belongs to this tray when reflow hides the row.
+    id == cursor.scope.with("emoticon-search") || id == cursor.scope.with("emoticon-clear")
+        || cursor.painted.iter().any(|(key, _)| *key == id)
+}
+
+fn tray_reflow_focus(
+    prior: &TrayCursor, current: Option<Id>, controls: &[(Id, Rect)],
+    selected_cell: Option<Id>, current_tab: Id,
+) -> Option<Id> {
+    let old = prior.focus.filter(|&id| tray_owns_focus(prior, id))?;
+    let visible = |id| controls.iter().any(|(key, _)| *key == id);
+    if current.is_some_and(visible) {
+        return None; // A real destination is already selected.
+    }
+    let search = prior.scope.with("emoticon-search");
+    let clear_to_search = (old == prior.scope.with("emoticon-clear")).then_some(search);
+    [Some(old), clear_to_search, selected_cell, Some(search), Some(current_tab)]
+        .into_iter().flatten().find(|&id| visible(id))
 }
 
 fn tab_id(scope: Id, tab: TrayTab) -> Id {
@@ -870,10 +921,14 @@ pub(super) fn draw_tray(
             let owned_focus = bp.focus.current == Some(first_item_id())
                 || bp.focus.current == Some(search)
                 || cached.as_ref().is_some_and(|c| c.scope == scope
-                    && bp.focus.current.is_some_and(|id| c.painted.iter().any(|(key, _)| *key == id)));
+                    && frame.checked_sub(c.frame).is_some_and(|gap| gap <= 1)
+                    && bp.focus.current.is_some_and(|id| tray_owns_focus(c, id)));
             if active {
                 bp.chat_emoticon_picker = false;
-                if owned_focus { bp.focus.current = Some(super::chat_input_id()); }
+                if owned_focus {
+                    let _ = bp.focus.take_press();
+                    bp.focus.redirect_direction(super::chat_input_id());
+                }
             }
         }
         return (0.0, None);
@@ -888,6 +943,11 @@ pub(super) fn draw_tray(
             let reopened = bp.focus.current == Some(first_item_id());
             bp.drafts.emoticon_search.observe(scope, frame, reopened);
         } else {
+            if active {
+                // The tray can remain visible when its search row stops
+                // fitting. Retire only this exact vanished query widget.
+                ui.ctx().memory_mut(|m| m.surrender_focus(search_id.with("query")));
+            }
             bp.drafts.emoticon_search = Default::default();
         }
     }
@@ -898,7 +958,7 @@ pub(super) fn draw_tray(
     let query = if search { bp.drafts.emoticon_search.query.clone() } else { String::new() };
     let mut history = ui.ctx().data(|d| d.get_temp::<TrayHistory>(history_key)).unwrap_or_default();
     history.bind(owner_key);
-    let prior = cached.filter(|c| c.scope == scope && frame.saturating_sub(c.frame) <= 1 && active);
+    let prior = current_tray_cursor(cached, scope, frame, active);
     let inv = owner_inventory(&f.app.state);
     let mut requested_at = prior.as_ref().and_then(|c| c.inventory_requested_at);
     // A missing cache is not an empty inventory. Use the normal read path once
@@ -1116,6 +1176,23 @@ pub(super) fn draw_tray(
     }
     let stable = prior.as_ref().filter(|p| p.frame.checked_add(1) == Some(frame)
         && p.tab == tab && p.draft == draft && p.painted == controls);
+    // A width/height/scale change or a vanished Clear button must not let
+    // the global geometry fallback walk from this open tray to the composer.
+    // This is restoration only; the old press/tap cannot act on the new row.
+    let reflowed = if can_input && first_pass && !restored && !shoulder
+        && stable.is_none()
+        && (!bp.focus.by_pointer || prior.as_ref().is_some_and(|prev| bp.focus.current == prev.focus))
+    {
+        prior.as_ref().and_then(|prev| tray_reflow_focus(
+            prev, bp.focus.current, &controls,
+            selected.as_ref().map(|item| cell_id(scope, tab, item)), tab_id(scope, tab),
+        ))
+    } else { None };
+    if let Some(id) = reflowed {
+        let _ = bp.focus.take_press();
+        bp.focus.redirect_direction(id);
+        bp.preferred = Some(id);
+    }
     let mut tap = stable.map_or_else(VisibleTap::default, |p| p.tap);
     let released = if activation_ok && stable.is_some() {
         tap.release(ui, &controls)
@@ -1135,8 +1212,8 @@ pub(super) fn draw_tray(
         (id, rect, label, enabled, register(bp, id, rect))).collect::<Vec<_>>();
     let cells = cell_rects.into_iter().map(|(id, rect, item)| (id, rect, register(bp, id, rect), item))
         .collect::<Vec<_>>();
-    // A physical pointer from this pass cannot override a just-restored token.
-    if let Some(id) = restore_id {
+    // A physical pointer from this pass cannot override a just-restored target.
+    if let Some(id) = restore_id.or(reflowed) {
         bp.focus.redirect_direction(id);
     }
     let final_focus = browse.then_some(bp.focus.current).flatten();
@@ -1715,6 +1792,68 @@ mod tests {
         assert_eq!(picker_scale(1.5, 100.0, 100.0), None);
         assert_eq!(picker_scale(1.5, 300.0, 70.0), None);
     }
+
+    #[test]
+    fn w44_preview_columns_keep_long_label_and_three_whole_pictures_at_100_150() {
+        let pictures = crate::builtin::chat_render::chat_pieces("😀😂😊");
+        assert_eq!(picture_only_count(&pictures), Some(3));
+        let multiline = crate::builtin::chat_render::chat_pieces("第一行 😀\n另一个很长的草稿行");
+        assert_eq!(picture_only_count(&multiline), None);
+        for scale in [1.0, 1.5] {
+            let strip = Rect::from_min_size(pos2(30.0, 100.0), vec2(175.0, 52.0 * scale));
+            let (label, content) = draft_preview_columns(strip, scale, 480.0).unwrap();
+            assert!(popup_fully_visible(label, strip));
+            assert!(popup_fully_visible(content, strip));
+            assert!(label.right() < content.left() && content.width() > label.width());
+            let compact = draft_preview_piece_size(&pictures, content, 20.0 * scale);
+            let image = (compact * 2.6).round();
+            assert!(image > 0.0 && image <= content.height() && 3.0 * image <= content.width());
+            assert!((20.0_f32 * scale * 2.6).round() > content.height());
+            assert_eq!(draft_preview_piece_size(&multiline, content, 20.0 * scale), 20.0 * scale);
+        }
+    }
+
+    #[test]
+    fn w44_tray_reflow_restores_only_its_visible_scope_without_retargeting_a_press() {
+        use super::super::super::{chat_drafts::EmoticonSearch, ChatTarget};
+        let scope = EmoticonSearch::scope(7, 4, 11, ChatTarget::Friend(20), 5, true);
+        let other = EmoticonSearch::scope(7, 4, 11, ChatTarget::Group(3, 9), 6, true);
+        let bounds = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 300.0));
+        assert!(tray_layout(bounds, picker_scale(1.0, 620.0, 300.0).unwrap()).unwrap().search);
+        assert!(!tray_layout(bounds, picker_scale(1.5, 620.0, 300.0).unwrap()).unwrap().search);
+        let search = scope.with("emoticon-search");
+        let clear = scope.with("emoticon-clear");
+        let tab = tab_id(scope, TrayTab::All);
+        let pick = PickerItem::Emoticon { name: "steamhappy".into() };
+        let cell = cell_id(scope, TrayTab::All, &pick);
+        let old_rect = Rect::from_min_size(pos2(30.0, 180.0), vec2(80.0, 40.0));
+        let new_rect = old_rect.translate(vec2(0.0, 15.0));
+        let draft = Id::new("synthetic multiline draft");
+        let old = TrayCursor {
+            scope, frame: 17, tab: TrayTab::All, item: Some(pick),
+            focus: Some(clear), painted: vec![(search, old_rect), (clear, new_rect)],
+            draft, tap: VisibleTap::default(), inventory_requested_at: None,
+        };
+        let provider = Some(Id::new("composer"));
+        // Narrow 150% aperture: fallback stays in the newly visible tray.
+        assert_eq!(tray_reflow_focus(&old, provider, &[(tab, old_rect), (cell, new_rect)],
+            Some(cell), tab), Some(cell));
+        // Clear disappears after filtering while the search field remains.
+        assert_eq!(tray_reflow_focus(&old, provider, &[(search, new_rect), (cell, old_rect)],
+            Some(cell), tab), Some(search));
+        // If the layout moved but the target is already visible, do not steal it.
+        assert_eq!(tray_reflow_focus(&old, Some(cell), &[(cell, new_rect)], Some(cell), tab), None);
+        assert!(!exact_cell(Some(&old), 18, draft, cell, new_rect));
+        assert!(!exact_cell(Some(&old), 18, draft, search, new_rect));
+        // No old search, selection or touch ownership survives a switched chat,
+        // Back with no active tray, or a backwards/pass-discontinuous clock.
+        assert!(current_tray_cursor(Some(old.clone()), other, 18, true).is_none());
+        assert!(current_tray_cursor(Some(old.clone()), scope, 18, false).is_none());
+        assert!(current_tray_cursor(Some(old.clone()), scope, 16, true).is_none());
+        assert!(current_tray_cursor(Some(old.clone()), scope, 19, true).is_none());
+        assert!(current_tray_cursor(Some(old), scope, 18, true).is_some());
+    }
+
 
     #[test]
     fn w37_picker_recent_is_admitted_only_if_atomic_caret_insert_fits() {

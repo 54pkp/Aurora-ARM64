@@ -83,6 +83,26 @@ pub(crate) struct GameDetailHeroLayout {
     pub icon_btn_rects: [Option<Rect>; 3],
 }
 
+/// Reserve the auxiliary controls before capping the main face. A runtime
+/// Stop square is a real extra control, not part of the metadata column.
+fn detail_action_lane_widths(
+    inner: f32, desired_play: f32, desired_icon: f32, desired_gap: f32, stop: bool,
+) -> (f32, f32, f32) {
+    let min = paint::MIN_HIT_TARGET_PX;
+    let squares = if stop { 3.0 } else { 2.0 };
+    if inner < (1.0 + squares) * min {
+        // There is no room for separate minimum targets. Paint non-overlapping
+        // slots; the presenter will not arm undersized hit regions.
+        let slot = inner / (1.0 + squares);
+        return (slot, slot, 0.0);
+    }
+    let gap = desired_gap.min(((inner - (1.0 + squares) * min) / squares).max(0.0));
+    let icon = desired_icon.min(((inner - min) / squares - gap).max(min));
+    let play = desired_play.min((inner * 0.45).max(min))
+        .min((inner - squares * (icon + gap)).max(min));
+    (play.max(min), icon, gap)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn detail_hero_layout_scoped(
     viewport: Rect,
@@ -181,7 +201,10 @@ pub(super) fn detail_hero_layout_scoped(
         )
     };
     let play_h = (play_h * s).max(paint::MIN_HIT_TARGET_PX);
-    let icon_side = (icon_side * s).max(paint::MIN_HIT_TARGET_PX);
+    let show_stop = show_stop_square && !is_soundtrack;
+    let (play_w, icon_side, icon_gap) = detail_action_lane_widths(
+        inner_w, play_w * s, (icon_side * s).max(paint::MIN_HIT_TARGET_PX), icon_gap * s, show_stop,
+    );
     let row_h = play_h.max(icon_side);
     let action_row_rect = Rect::from_min_size(
         pos2(safe_vp.left(), hero_rect.bottom()),
@@ -189,17 +212,13 @@ pub(super) fn detail_hero_layout_scoped(
     );
     let row_cy = action_row_rect.top() + lead * s + row_h * 0.5;
 
-    let play_w = (play_w * s)
-        .min((inner_w * 0.45).max(paint::MIN_HIT_TARGET_PX))
-        .max(paint::MIN_HIT_TARGET_PX);
     let play_btn_rect = Rect::from_min_size(
         pos2(inner_left, row_cy - play_h * 0.5),
         vec2(play_w, play_h),
     );
 
-    let icon_gap = icon_gap * s;
     let icon_y = row_cy - icon_side * 0.5;
-    let stop_btn_rect = if show_stop_square && !is_soundtrack {
+    let stop_btn_rect = if show_stop {
         Some(Rect::from_min_size(
             pos2(play_btn_rect.right() + icon_gap, icon_y),
             vec2(icon_side, icon_side),
@@ -306,7 +325,10 @@ pub(super) fn detail_hero_layout_golden(
     let logo_rect = Rect::from_min_size(pos2(logo_left, logo_top), vec2(logo_w, logo_h));
 
     let play_h = (DETAIL_GOLDEN_CONTROL_SIDE_CSS * s).max(paint::MIN_HIT_TARGET_PX);
-    let icon_side = (DETAIL_GOLDEN_CONTROL_SIDE_CSS * s).max(paint::MIN_HIT_TARGET_PX);
+    let show_stop = show_stop_square && !is_soundtrack;
+    let (play_w, icon_side, icon_gap) = detail_action_lane_widths(
+        inner_w, DETAIL_GOLDEN_PLAY_WIDTH_CSS * s, play_h, DETAIL_GOLDEN_ICON_GAP_CSS * s, show_stop,
+    );
     let row_h = play_h.max(icon_side);
     let lead = DETAIL_GOLDEN_ROW_LEADING_PAD_CSS * s;
     let trail = DETAIL_GOLDEN_ROW_TRAILING_PAD_CSS * s;
@@ -316,17 +338,13 @@ pub(super) fn detail_hero_layout_golden(
     );
     let row_cy = action_row_rect.top() + lead + row_h * 0.5;
 
-    let play_w = (DETAIL_GOLDEN_PLAY_WIDTH_CSS * s)
-        .min((inner_w * 0.45).max(paint::MIN_HIT_TARGET_PX))
-        .max(paint::MIN_HIT_TARGET_PX);
     let play_btn_rect = Rect::from_min_size(
         pos2(inner_left, row_cy - play_h * 0.5),
         vec2(play_w, play_h),
     );
 
-    let icon_gap = DETAIL_GOLDEN_ICON_GAP_CSS * s;
     let icon_y = row_cy - icon_side * 0.5;
-    let stop_btn_rect = if show_stop_square && !is_soundtrack {
+    let stop_btn_rect = if show_stop {
         Some(Rect::from_min_size(
             pos2(play_btn_rect.right() + icon_gap, icon_y),
             vec2(icon_side, icon_side),
@@ -1553,6 +1571,35 @@ mod detail_material_tests {
             _ => None,
         }).expect("only the explicitly resolved avatar should draw");
         assert!(mesh.vertices.iter().all(|v| (0.25..=0.75).contains(&v.uv.x)));
+    }
+
+    #[test]
+    fn w44_compact_running_detail_retains_disjoint_action_targets() {
+        for width in [128.0_f32, 245.0, 320.0, 400.0, 520.0, 1920.0] {
+            for scale in [1.0_f32, 1.5, 1.8] {
+                let vp = Rect::from_min_size(Pos2::ZERO, vec2(width, 740.0));
+                let golden = detail_hero_layout_golden(vp, 40.0, 40.0, false, true, scale);
+                let compact = detail_hero_layout_scoped(vp, 40.0, 40.0, false, true, scale, false, false);
+                for row in [golden, compact] {
+                    let [Some(controller), Some(gear), None] = row.icon_btn_rects else {
+                        panic!("expected game controls");
+                    };
+                    let stop = row.stop_btn_rect.expect("running uses a separate Stop");
+                    let ordered = [row.play_btn_rect, stop, controller, gear];
+                    for target in ordered {
+                        let body = row.action_row_rect.expand(0.01);
+                        assert!(target.is_positive() && body.contains_rect(target), "{target:?}");
+                        if width >= 245.0 {
+                            assert!(target.width() >= paint::MIN_HIT_TARGET_PX - 0.01);
+                            assert!(target.height() >= paint::MIN_HIT_TARGET_PX - 0.01);
+                        }
+                    }
+                    for pair in ordered.windows(2) {
+                        assert!(pair[0].right() <= pair[1].left() + 0.01, "{ordered:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

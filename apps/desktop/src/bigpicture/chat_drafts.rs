@@ -1814,6 +1814,43 @@ mod tests {
     }
 
     #[test]
+    fn w44_multiline_picker_switch_never_reuses_the_previous_conversation_confirmation() {
+        let owner = 71;
+        let friend = Friend(20);
+        let group = Group(3, 9);
+        for (before, after) in [(friend, group), (group, friend)] {
+            // No account binding, recovery directory, client or transport.
+            let mut d = Drafts { owner, ..Default::default() };
+            let old_text = "第一行\n第二行 😀";
+            let new_text = "另一个会话\n多行草稿";
+            d.select(Some(before));
+            d.text = old_text.into();
+            d.rendered(before);
+            d.request(before);
+            assert!(d.pending.is_some());
+
+            let ctx = egui::Context::default();
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                d.select(Some(after));
+                d.text = new_text.into();
+                d.rendered(after);
+                assert!(d.pending.is_none());
+                d.observe_emoticon_input(ui.ctx()); // Signed C45's whole-tray witness.
+                d.request(before); // Late old A release.
+                d.request(after); // Same input is still owned by the picker.
+                assert!(d.take_send(owner, before, true, false).is_none());
+                assert!(d.take_send(owner, after, true, false).is_none());
+                assert_eq!(d.text, new_text);
+            });
+            d.select(Some(before));
+            d.rendered(before);
+            assert!(d.take_send(owner, before, true, false).is_none());
+            assert_eq!(d.text, old_text);
+        }
+    }
+
+
+    #[test]
     fn w11_seventeenth_draft_refuses_eviction_and_existing_room_can_be_revisited() {
         let mut d = ready();
         let last = Friend(9 + PARKED as u64);

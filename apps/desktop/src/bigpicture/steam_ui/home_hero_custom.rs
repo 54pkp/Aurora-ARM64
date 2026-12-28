@@ -8,7 +8,7 @@ use std::{
     fs,
     io::Read,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -107,12 +107,40 @@ struct Entry {
     playback: bool,
     state: Arc<Mutex<State>>,
 }
+type CacheCell = Arc<Mutex<Cache>>;
+type ResultWitness = Weak<Mutex<State>>;
+
 #[derive(Default)]
-struct Cache(VecDeque<Entry>);
+struct Cache {
+    entries: VecDeque<Entry>,
+    foreground: Option<(ResultWitness, egui::ViewportId)>,
+}
+
+impl Cache {
+    fn take_completion_view(&mut self, result: &ResultWitness) -> Option<egui::ViewportId> {
+        if !self.foreground.as_ref().is_some_and(|(cell, _)| cell.ptr_eq(result)) {
+            return None;
+        }
+        self.foreground.take().map(|(_, viewport)| viewport)
+    }
+}
+
+fn cache_id() -> Id {
+    Id::unique("steam-home-owner-hero-cache")
+}
+
+/// Hide/freeze without dropping already decoded art. Old in-flight work may
+/// still populate the cache, but cannot wake a viewport without a painter.
+pub(super) fn retire_repaint(ctx: &Context) {
+    let cache = ctx.data(|d| d.get_temp::<CacheCell>(cache_id()));
+    if let Some(cache) = cache && let Ok(mut cache) = cache.lock() {
+        cache.foreground = None;
+    }
+}
 
 /// Release the compressed/decompressed artwork and GPU handles when the stage disappears.
 pub(super) fn clear(ctx: &Context) {
-    ctx.data_mut(|d| d.remove::<Arc<Mutex<Cache>>>(Id::unique("steam-home-owner-hero-cache")));
+    ctx.data_mut(|d| d.remove::<CacheCell>(cache_id()));
 }
 
 pub(super) fn frame(
@@ -124,6 +152,9 @@ pub(super) fn frame(
 ) -> Result<Option<(String, egui::TextureHandle)>, ()> {
     let Some((root, rt, uid)) = art.filter(|(r, _, u)| r.is_absolute() && *u != 0 && app != 0)
     else {
+        if !paint.is_preload() {
+            retire_repaint(ctx);
+        }
         return Ok(None);
     };
     frame_with_decoder_mode(
@@ -163,18 +194,19 @@ fn frame_with_decoder_mode(
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
     load: impl FnOnce(&Key, bool, &dyn Fn() -> bool) -> Option<Asset> + Send + 'static,
 ) -> Result<Option<(String, egui::TextureHandle)>, ()> {
-    let id = Id::unique("steam-home-owner-hero-cache");
+    let viewport = ctx.viewport_id();
     let cache = ctx.data_mut(|d| {
-        d.get_temp_mut_or_insert_with(id, || Arc::new(Mutex::new(Cache::default())))
+        d.get_temp_mut_or_insert_with(cache_id(), || Arc::new(Mutex::new(Cache::default())))
             .clone()
     });
     let mut c = cache.lock().map_err(|_| ())?;
     let animate = paint.wants_animation();
+    let mut job: Option<Box<dyn FnOnce() + Send>> = None;
     let mut previous = None;
     let mut state = None;
     let mut keep_poster_on_failed_upgrade = false;
-    if let Some(pos) = c.0.iter().position(|e| e.key == key) {
-        let entry = c.0.remove(pos).ok_or(())?;
+    if let Some(pos) = c.entries.iter().position(|e| e.key == key) {
+        let entry = c.entries.remove(pos).ok_or(())?;
         let valid = entry.stamp.elapsed() < Duration::from_secs(180);
         // Upgrade a static probe on the first visible frame only when it
         // actually found custom art. Cache misses remain valid.
@@ -187,7 +219,7 @@ fn frame_with_decoder_mode(
                 .is_some_and(|s| matches!(&*s, State::Ready(Some(a)) if a.clip.can_play));
         if valid && !needs_upgrade {
             state = Some(entry.state.clone());
-            c.0.push_back(entry);
+            c.entries.push_back(entry);
         } else {
             keep_poster_on_failed_upgrade = valid && needs_upgrade;
             previous = Some(entry);
@@ -201,7 +233,10 @@ fn frame_with_decoder_mode(
             // A saturated playback upgrade is transient, not a cached miss. Keep the exact
             // same-key poster, retry after capacity returns and never mark it upgraded here.
             let resident = previous.as_ref().map(|e| e.state.clone());
-            if let Some(previous) = previous { c.0.push_back(previous); }
+            if let Some(previous) = previous { c.entries.push_back(previous); }
+            if !paint.is_preload() {
+                c.foreground = None;
+            }
             drop(c);
             if !paint.is_preload() {
                 ctx.request_repaint_after(Duration::from_millis(50));
@@ -220,26 +255,28 @@ fn frame_with_decoder_mode(
             })
             .unwrap_or(State::Loading);
         let entry = Arc::new(Mutex::new(prior));
-        if c.0.len() >= CACHE_ENTRIES {
+        if c.entries.len() >= CACHE_ENTRIES {
             // At most two painted entries are held. A neighbor or pending
             // focus must not discard their decoded clips and reset phase.
-            let Some(victim) = c.0.iter().position(|e| {
+            let Some(victim) = c.entries.iter().position(|e| {
                 e.key.0 != key.0 || e.key.1 != key.1 || !keep.contains(&Some(e.key.2))
             }) else { return Err(()); };
-            c.0.remove(victim);
+            c.entries.remove(victim);
         }
-        c.0.push_back(Entry {
+        c.entries.push_back(Entry {
             key: key.clone(),
             stamp: Instant::now(),
             playback: animate,
             state: entry.clone(),
         });
         let weak = Arc::downgrade(&entry);
-        let ctx = ctx.clone();
-        spawn(Box::new(move || {
+        let wake_cache = Arc::downgrade(&cache);
+        let repaint_ctx = ctx.clone();
+        job = Some(Box::new(move || {
             // Do not keep the cache cell alive during I/O, decoding or resize.
             // Leaving Home, a scope change or eviction invalidates the job.
             let live = || weak.strong_count() != 0;
+            let mut published = false;
             if live() {
                 let found = load(&key, animate, &live);
                 if (found.is_some() || !keep_poster_on_failed_upgrade)
@@ -250,17 +287,31 @@ fn frame_with_decoder_mode(
                         .lock()
                         .ok()
                         .map(|mut slot| replace_ready(&mut slot, found));
+                    published = replaced.is_some();
                     drop(replaced);
                 }
             }
-            // A later focus may have been throttled while both workers were
-            // busy. One completion wake after returning the permit is enough.
             drop(permit);
-            ctx.request_repaint();
+            // The visible selection can adopt a pending warm job, or leave
+            // before its own job completes. Match the result cell at delivery,
+            // not the launch mode or AppID. Busy foreground polls retry on
+            // their own deadline; stale or warm jobs need not wake any view.
+            if published && let Some(view) = wake_cache.upgrade().and_then(|cache| {
+                let mut cache = cache.lock().ok()?;
+                cache.take_completion_view(&weak)
+            }) {
+                repaint_ctx.request_repaint_of(view);
+            }
         }));
         entry
     };
+    if !paint.is_preload() {
+        c.foreground = Some((Arc::downgrade(&state), viewport));
+    }
     drop(c);
+    if let Some(job) = job {
+        spawn(job);
+    }
     render_state(ctx, &state, paint)
 }
 
@@ -780,11 +831,92 @@ mod tests {
             d.get_temp::<Arc<Mutex<Cache>>>(Id::unique("steam-home-owner-hero-cache"))
         }).unwrap();
         let cache = cache.lock().unwrap();
-        let entry = cache.0.iter().find(|e| &e.key == key)?;
+        let entry = cache.entries.iter().find(|e| &e.key == key)?;
         let state = entry.state.lock().unwrap();
         match &*state {
             State::Ready(Some(asset)) => asset.gpu.as_ref().and_then(|(index, _)| *index),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn w44_decoder_completion_is_owned_by_the_current_foreground_result_cell() {
+        use std::cell::RefCell;
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        for bytes in [APNG, WEBP] {
+            let ctx = Context::default();
+            let key = |app| (std::path::PathBuf::from("fixture"), 7, app);
+            let jobs = RefCell::new(VecDeque::<Box<dyn FnOnce() + Send>>::new());
+            let run = |index| {
+                let job = jobs.borrow_mut().remove(index).unwrap();
+                job();
+            };
+            let paint = |app, mode| frame_with_decoder_mode(
+                &ctx, key(app), mode, [None; 2], &POOL,
+                |job| jobs.borrow_mut().push_back(job),
+                move |k, play, live| {
+                    if k.2 == 45 { return None; }
+                    Some(Asset {
+                        uri: format!("fixture:{}", k.2),
+                        clip: decode(bytes, play, live)?,
+                        phase: Phase::default(),
+                        gpu: None,
+                    })
+                },
+            );
+            let foreground = || {
+                let cache = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())).unwrap();
+                let demand = cache.lock().unwrap().foreground.clone();
+                demand.map(|(cell, view)| {
+                    assert_eq!(view, egui::ViewportId::ROOT);
+                    cell
+                })
+            };
+            let follow = Paint::Follow { elapsed: 0.0, continuing: false };
+
+            // A decode-only warm job creates no demand; it may be adopted in place.
+            assert!(paint(41, Paint::Preload { animate: true }).is_err());
+            assert!(foreground().is_none());
+            assert!(paint(42, follow).is_err());
+            let stale = foreground().unwrap();
+            assert!(paint(41, follow).is_err());
+            let current = foreground().unwrap();
+            assert!(!stale.ptr_eq(&current));
+            assert_eq!(jobs.borrow().len(), 2, "promotion reuses its pending job");
+            run(1);
+            assert!(foreground().unwrap().ptr_eq(&current), "old completion cannot claim wake");
+            assert_eq!(uploaded_frame(&ctx, &key(42)), None);
+            run(0);
+            assert!(foreground().is_none(), "exact promoted completion consumes the demand");
+            assert_eq!(uploaded_frame(&ctx, &key(41)), None, "no GPU upload on completion");
+            assert_eq!(paint(41, follow).unwrap().unwrap().0, "fixture:41");
+
+            // The real hide/freeze hook revokes wake authority, but keeps pixels reusable.
+            assert!(paint(43, follow).is_err());
+            retire_repaint(&ctx);
+            run(0);
+            assert!(foreground().is_none());
+            assert_eq!(uploaded_frame(&ctx, &key(43)), None);
+            assert!(paint(43, follow).unwrap().is_some());
+
+            // A new visit may select the same AppID. Its job must own a distinct cell.
+            assert!(paint(44, follow).is_err());
+            let old_visit = foreground().unwrap();
+            clear(&ctx);
+            assert!(paint(44, follow).is_err());
+            let new_visit = foreground().unwrap();
+            assert!(!old_visit.ptr_eq(&new_visit));
+            run(0);
+            assert!(foreground().unwrap().ptr_eq(&new_visit));
+            run(0);
+            assert!(foreground().is_none());
+
+            // A current miss also wakes: the next paint may pick a normal still.
+            assert!(paint(45, follow).is_err());
+            assert!(foreground().is_some());
+            run(0);
+            assert!(foreground().is_none());
+            assert!(paint(45, follow).unwrap().is_none());
         }
     }
 

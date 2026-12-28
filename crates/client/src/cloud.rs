@@ -75,6 +75,57 @@ impl CloudCapacity {
     }
 }
 
+/// Pure account metadata: neither request nor response contains a filesystem path.
+/// Missing fields are not zero. Available bytes are derived only from the same reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PropertiesQuota {
+    pub used: Option<u64>,
+    pub limit: Option<u64>,
+}
+impl PropertiesQuota {
+    pub fn available(self) -> Option<u64> { Some(self.limit?.saturating_sub(self.used?)) }
+}
+impl From<CCloudClientGetAppQuotaUsageResponse> for PropertiesQuota {
+    fn from(r: CCloudClientGetAppQuotaUsageResponse) -> Self {
+        Self { used: r.existing_bytes, limit: r.max_num_bytes }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertiesQuotaStatus { Pending, Ready(PropertiesQuota), Failed }
+
+/// A new, unforgeable observation per Properties visit or deliberate retry. The
+/// state owns the strong token; actors and receipts cannot prolong the visit.
+#[derive(Clone, Debug)]
+pub struct PropertiesQuotaTicket {
+    pub(crate) owner: model::SteamId,
+    pub(crate) epoch: u64,
+    pub(crate) app: AppId,
+    pub(crate) lease: std::sync::Weak<std::sync::atomic::AtomicBool>,
+}
+impl PropertiesQuotaTicket {
+    pub(crate) fn current(&self, owner: model::SteamId, epoch: u64) -> bool {
+        owner != 0 && epoch != 0 && self.app != 0 && self.owner == owner && self.epoch == epoch
+            && self.lease.upgrade().is_some_and(|live| live.load(std::sync::atomic::Ordering::Acquire))
+    }
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.epoch == other.epoch && self.app == other.app
+            && self.lease.ptr_eq(&other.lease)
+    }
+}
+
+/// One quota RPC only. No list, save scan, configured fallback, transfer or automatic retry.
+pub(crate) async fn properties_quota_rpc(conn: &Connection, ticket: &PropertiesQuotaTicket)
+    -> Option<PropertiesQuota>
+{
+    if !ticket.current(conn.steam_id(), ticket.epoch) || !conn.is_logged_on() || conn.is_closed() { return None; }
+    let request = CCloudClientGetAppQuotaUsageRequest { appid: Some(ticket.app) };
+    let reply: CCloudClientGetAppQuotaUsageResponse = tokio::time::timeout(
+        Duration::from_secs(15), conn.call("Cloud.ClientGetAppQuotaUsage#1", &request)
+    ).await.ok()?.ok()?;
+    (ticket.current(conn.steam_id(), ticket.epoch) && conn.is_logged_on() && !conn.is_closed())
+        .then(|| reply.into())
+}
+
 fn apply_quota_readout(report: &mut CloudReport, q: CCloudClientGetAppQuotaUsageResponse) -> Option<u64> {
     if let Some(limit) = q.max_num_bytes { report.quota_bytes = limit; }
     // Presence matters: explicit zero overrides the list total; absent retains it.

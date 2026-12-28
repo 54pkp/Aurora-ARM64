@@ -1466,6 +1466,8 @@ pub enum Command {
     LoadFriendsGameplayInfo { app_id: AppId },
     /// Read-only verification of the requested copy (no write or launch arguments).
     CheckCloudCopy { source: CloudReportSource, request: u64 },
+    /// Account/app quota, without enumerating any cloud or local files.
+    ReadPropertiesQuota(cloud::PropertiesQuotaTicket),
     LoadAppUserNews { app_id: AppId, language: String },
     PostStatusToFriends { app_id: AppId, status_text: String, language: String },
     /// Explicit actual-login-scoped status post; receipt only via its handle.
@@ -1634,6 +1636,7 @@ impl std::fmt::Debug for Command {
             Command::SkipShaderCompileScoped { ticket } => f.debug_struct("SkipShaderCompileScoped").field("ticket", ticket).finish(),
             Command::CloudPreferences { enabled, disabled, .. } => f.debug_struct("CloudPreferences").field("enabled", enabled).field("excluded", &disabled.len()).finish(),
             Command::CloudSettings { steam_root, disabled } => f.debug_struct("CloudSettings").field("steam_root", steam_root).field("disabled", disabled).finish(),
+            Command::ReadPropertiesQuota(_) => f.write_str("ReadPropertiesQuota"),
             Command::CheckCloudCopy { source, request } => f.debug_struct("CheckCloudCopy").field("source", source).field("request", request).finish(),
             Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => f.debug_struct("CloudSync").field("app_id", app_id).field("install_dir", install_dir).field("mode", mode).field("keep_local", keep_local).field("keep_cloud", keep_cloud).field("then_launch", then_launch).finish(),
             Command::CloudDelete { app_id, install_dir, names } => f.debug_struct("CloudDelete").field("app_id", app_id).field("install_dir", install_dir).field("names", names).finish(),
@@ -2393,6 +2396,7 @@ pub enum Event {
     CloudSourceRead { source: CloudReportSource, read: u64, request: Option<u64>, report: model::CloudReport },
     /// The selected read did not yield a verified result for this copy.
     CloudSourceReadRejected { source: CloudReportSource, request: u64, busy: bool },
+    PropertiesQuotaResult { ticket: cloud::PropertiesQuotaTicket, result: Option<cloud::PropertiesQuota> },
     /// Same actor read as CloudSyncing / CloudReport; optional quota is not a sentinel.
     CloudQuotaReadStarted { owner: SteamId, epoch: u64, app_id: AppId, read: u64 },
     CloudQuotaReadFinished { owner: SteamId, epoch: u64, app_id: AppId, read: u64, limit: Option<u64> },
@@ -3478,6 +3482,10 @@ impl Client {
     pub fn try_launch_selected(&self, ticket: LaunchCopyTicket, args: LaunchArgs) -> bool {
         !ticket.expired() && matches!(&self.tx, ClientTx::Engine(..))
             && self.send_with_review(Command::LaunchSelected { ticket, args }, None)
+    }
+
+    pub fn try_read_properties_quota(&self, ticket: cloud::PropertiesQuotaTicket) -> bool {
+        self.send_with_review(Command::ReadPropertiesQuota(ticket), None)
     }
 
     pub fn try_check_cloud_copy(&self, source: CloudReportSource) -> Option<u64> {
