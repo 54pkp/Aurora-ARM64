@@ -5768,6 +5768,7 @@ fn paint_steam_play_compatibility_rows(
     opener: Id,
     all_key: Id,
     tool_summary: Option<&str>,
+    tool_note: Option<&str>,
     blocked: Option<&str>,
     read_only_navigation: bool,
     show_all: Option<bool>,
@@ -5828,7 +5829,7 @@ fn paint_steam_play_compatibility_rows(
         let tool_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
         if paint_properties_card_dropdown(
             ui, focus, opener, tool_rect, clip,
-            &select_label, None, tool_summary, s,
+            &select_label, tool_note, tool_summary, s,
         ) {
             out.open_tool_picker = true;
         }
@@ -5848,7 +5849,7 @@ fn paint_steam_play_compatibility_rows(
         let compat_rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
         let compat_hit = primitives::sp_row_action(
             ui, focus, opener, compat_rect, clip,
-            &select_label, None, Some(tool_summary), false, s,
+            &select_label, tool_note, Some(tool_summary), false, s,
         );
         record_qa_focus_label(opener, compat_rect, clip, compat_hit.focused, &select_label);
         if compat_hit.activated {
@@ -6783,10 +6784,14 @@ fn draw_properties_inner(
                     if compat_scope.as_ref().is_some_and(|scope| scope.copy.as_ref()
                         .is_none_or(|(_, copy)| copy.still_current()))
                         && client::runtime_config::get(id).compat_tool == sheet.current
-                        && fresh.options.iter().any(|(k,_)| k == choice)
+                        && sheet.selection_still_eligible(&fresh, choice.as_deref())
                     {
                         match client::runtime_config::set_compat_tool(id,choice.clone()) {
-                            Ok(_) => manage::invalidate_gap5_choice(bp,id,installed.as_ref()),
+                            Ok(saved) if saved.compat_tool.as_deref() == choice.as_deref() =>
+                                manage::invalidate_gap5_choice(bp,id,installed.as_ref()),
+                            Ok(_) => f.actions.push(extensions::Action::Toast(
+                                t!("The saved compatibility selection could not be verified.").into(),
+                            )),
                             Err(err) => f.actions.push(extensions::Action::Toast(t!("Compatibility tool could not be saved: {err}", err = err.to_string()))),
                         }
                     } else {
@@ -8246,6 +8251,16 @@ fn draw_properties_inner(
                 });
                 let summary = summary.as_deref().filter(|s|
                     compat_block.is_none() || *s != t!("Unavailable"));
+                let unavailable = if compat_block.is_none() && (show_all == Some(true)
+                    || summary == Some(t!("Unavailable")))
+                {
+                    owned.as_ref().zip(compat_scope.as_ref()).and_then(|(app, scope)| {
+                        // The incompatible/stale names are a reason on the
+                        // real field, not picker rows that could activate.
+                        manage::gap5_unavailable_tool_rows(bp, scope.owner, id, installed.as_ref(),
+                            app, show_all.unwrap_or(false)).into_iter().next()
+                    })
+                } else { None };
                 let (next_y, outcome) = paint_steam_play_compatibility_rows(
                     ui,
                     &mut bp.focus,
@@ -8256,6 +8271,7 @@ fn draw_properties_inner(
                     opener,
                     all_key,
                     summary,
+                    unavailable.as_deref(),
                     compat_block,
                     false,
                     show_all,
@@ -8297,6 +8313,7 @@ fn draw_properties_inner(
                     width,
                     opener,
                     all_key,
+                    None,
                     None,
                     compat_block.or(Some(t!("Unavailable"))),
                     compat_block.is_none(),
@@ -10870,7 +10887,7 @@ mod tests {
                     let mut f = Focus::default();
                     f.begin(ui, None, false);
                     let (_, action) = paint_steam_play_compatibility_rows(ui, &mut f, viewport,
-                        10.0, 12.0, 700.0, a, b, None, Some(reason), false, None, wide,
+                        10.0, 12.0, 700.0, a, b, None, None, Some(reason), false, None, wide,
                         48.0, (45.0, 62.0, 35.0, 5.0), 1.0);
                     assert!(!action.open_tool_picker && !action.toggled_show_all);
                     assert!(!f.exists(a) && !f.exists(b));
@@ -10897,7 +10914,7 @@ mod tests {
                     focus.current = Some(b);
                     focus.begin(ui, None, true);
                     let (_, action) = paint_steam_play_compatibility_rows(
-                        ui, &mut focus, viewport, 30.0, 48.0, 810.0, a, b, summary,
+                        ui, &mut focus, viewport, 30.0, 48.0, 810.0, a, b, summary, None,
                         Some(t!("Busy")), false, show_all, odin, 58.0, (46.0, 64.0, 36.0, 6.0), 1.0,
                     );
                     assert_eq!(action, SteamPlayCompatOutcome::default());
@@ -10944,7 +10961,7 @@ mod tests {
                     focus.current = Some(selected);
                     focus.begin(ui, None, press);
                     let (_, action) = paint_steam_play_compatibility_rows(ui, &mut focus, viewport,
-                        10.0, 12.0, 700.0, a, b, None, Some(t!("Unavailable")),
+                        10.0, 12.0, 700.0, a, b, None, None, Some(t!("Unavailable")),
                         true, None, wide, 48.0, (45.0, 62.0, 35.0, 5.0), 1.0);
                     assert_eq!(action, SteamPlayCompatOutcome::default());
                     assert!(focus.exists(a) && focus.exists(b));
@@ -14597,6 +14614,7 @@ mod tests {
                                 Id::unique("re8-compat-tool"),
                                 Id::unique("re8-compat-show-all"),
                                 Some(&summary),
+                                None,
                                 None,
                                 false,
                                 Some(true),
