@@ -905,6 +905,7 @@ mod row_renderer {
     impl SettingsRowPass {
         pub(in crate::bigpicture::settings) fn render(
             self, bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, list_rows: Vec<Row>,
+            body_input: &dropdowns::W21BodyInput,
         ) -> RenderedSettingsRows {
             let Self {
                 area, rows_top, x, width, header_scrolls, reduced_motion,
@@ -1009,13 +1010,10 @@ mod row_renderer {
                 let row_idx = rendered_rows.len();
                 rendered_rows.push(bounds);
                 first_row.get_or_insert(bounds);
-                let hit = if gap_group.is_some_and(|group| group.key() == key) {
-                    bp.focus.item(child, id, r, row_clip, Place::Bar)
-                } else if steam_skin {
-                    steam_settings_row_item(&mut bp.focus, child, &q, id, r, row_clip, row_scale, calibrated || gap2 || gap7_screen || gap1b_cards || download_unit.is_some())
-                } else {
-                    bp.focus.item(child, id, r, row_clip, Place::Bar)
-                };
+                let hit = body_input.focus_item(&mut bp.focus, child, id, r, row_clip);
+                if steam_skin && !gap_group.is_some_and(|group| group.key() == key) {
+                    steam_skin_settings::paint_settings_field_card(&q, r, hit.focused, row_scale);
+                }
                 if hit.focused {
                     bp.settings.last_row_index = Some(row_idx);
                     *reveal = Some(bounds);
@@ -1033,6 +1031,18 @@ mod row_renderer {
                         bp.focus.ring_around_clipped(shown, 14.0 * s, row_clip);
                     }
                     (id, hit, shown)
+                }
+            };
+
+            use dropdowns::W21BodyActivation as Activation;
+            // Borrow the live child only during each dispatch. The color
+            // preview row needs a mutable borrow of the same Ui between rows.
+            let dispatch_body = |child: &Ui, picked: &mut Option<Act>, actions: &mut Vec<Action>, id: Id,
+                hit: &Hit, row: Rect, primary: Option<Rect>, allowed: bool, note: Option<&str>, act: Act| {
+                let activation = body_input.activate(child, id, hit, row, primary);
+                if allowed && activation != Activation::None {
+                    route_settings_action(picked, actions, true, note, act);
+                    if note.is_none() { body_input.confirm(child.ctx(), activation); }
                 }
             };
 
@@ -1202,9 +1212,13 @@ mod row_renderer {
                             let bounds = (id, r.top() - row_top, r.bottom() - row_top);
                             rendered_rows.push(bounds);
                             first_row.get_or_insert(bounds);
-                            let hit = bp.focus.item(&child, id, r, row_clip, Place::Bar);
-                            if local_disclosure && hit.activated {
-                                ui.ctx().data_mut(|d| d.insert_temp(security_more_id, !security_more_open));
+                            let hit = body_input.focus_item(&mut bp.focus, &child, id, r, row_clip);
+                            if local_disclosure {
+                                let activation = body_input.activate(&child, id, &hit, r, None);
+                                if activation != Activation::None {
+                                    ui.ctx().data_mut(|d| d.insert_temp(security_more_id, !security_more_open));
+                                    body_input.confirm(child.ctx(), activation);
+                                }
                             }
                             if hit.focused {
                                 bp.settings.last_row_index = Some(rendered_rows.len() - 1);
@@ -1429,11 +1443,11 @@ mod row_renderer {
                         };
                         let enabled = !skin_overlay && child.is_enabled() && !settings_dropdown_open(bp);
                         let step = if enabled { horizontal.or(shoulder) } else { None };
-                        if let Some(i) = step {
+                        let mixed_confirm = if let Some(i) = step {
                             bp.focus.redirect_direction(ids[i]);
                             // A combined with an explicit volume change cannot launch an old card.
-                            bp.focus.take_press();
-                        }
+                            bp.focus.take_press()
+                        } else { false };
                         bp.settings.storage_volume_tab_ids = ids.clone();
                         for (i, tab) in tabs.into_iter().enumerate() {
                             let r = Rect::from_min_size(
@@ -1444,8 +1458,8 @@ mod row_renderer {
                             let bounds = (id, r.top() - row_top, r.bottom() - row_top);
                             rendered_rows.push(bounds);
                             first_row.get_or_insert(bounds);
-                            let hit = bp.focus.item(&child, id, r,
-                                if enabled { row_clip } else { Rect::NOTHING }, Place::Bar);
+                            let hit = body_input.focus_item(&mut bp.focus, &child, id, r,
+                                if enabled { row_clip } else { Rect::NOTHING });
                             if let Some(response) = &hit.response {
                                 response.widget_info(|| egui::WidgetInfo::selected(
                                     egui::WidgetType::Button, enabled, active, &tab.title));
@@ -1475,9 +1489,12 @@ mod row_renderer {
                             paint::line(&q, pos2(label_x, r.top() + 0.68 * h), Align2::LEFT_CENTER,
                                 &tab.capacity, field_note_font.clone(), steam_skin_settings::COLOR_SETTING_SECONDARY,
                                 available);
-                            if enabled && (step == Some(i) || (step.is_none() && hit.activated
-                                && row_clip.contains_rect(r))) {
+                            let activation = body_input.activate(&child, id, &hit, r, None);
+                            let step_visible = step == Some(i) && (!body_input.native || !mixed_confirm)
+                                && body_input.step(&child, id, &hit, r, None, Some(1)).is_some();
+                            if enabled && (step_visible || (step.is_none() && activation != Activation::None)) {
                                 volume_pick = Some(Act::SelectStorageVolume { before: selected.clone(), after: tab.key });
+                                body_input.confirm(child.ctx(), activation);
                             }
                         }
                         y += ids.len().div_ceil(per_row) as f32 * (h + gap) + row_gap;
@@ -1662,9 +1679,10 @@ mod row_renderer {
                                 q.galley(pos2(text_x, label_y + total_h - ng.size().y), ng, note_col);
                             }
                         }
-                        route_settings_action(
-                            &mut picked, f.actions, hit.activated, (!enabled).then_some(note.as_str()), act,
-                        );
+                        let primary = steam_skin.then(|| steam_skin_settings::settings_toggle_geometry(
+                            shown, control_scale, note_geometry).track);
+                        dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary, true,
+                            (!enabled).then_some(note.as_str()), act);
                     }
                     Row::Choice { key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step } => {
 
@@ -1692,7 +1710,15 @@ mod row_renderer {
                             let touch = track.intersect(visible);
                             let allowed = audio.enabled && !skin_overlay && child.is_enabled() && touch.is_positive()
                                 && !dropdowns::settings_dropdown_open(bp)
-                                && !dropdowns::settings_dropdown_closed_this_frame(bp, child.ctx());
+                                && !dropdowns::settings_dropdown_closed_this_frame(bp, child.ctx())
+                                && (!body_input.native || (body_input.active && !body_input.scrolling
+                                    && body_input.visible(card, Some(track))));
+                            // A only reveals this slider, never changes its value or plays a cue.
+                            body_input.activate(&child, id, &hit, card, Some(track));
+                            if audio.enabled && !skin_overlay && child.is_enabled() {
+                                bp.settings.choice_ids.insert(id);
+                                if !at_start { bp.settings.choice_can_step_left.insert(id); }
+                            }
                             let fraction = audio.percent.map(|pct| f32::from(pct.min(audio.maximum)) / f32::from(audio.maximum.max(1)));
                             let paint_track = |p: &egui::Painter, fraction| {
                                 primitives::paint_sp_slider_full_track(p, track, fraction, hit.focused && allowed, u)
@@ -1737,19 +1763,19 @@ mod row_renderer {
                                 else { data.remove::<AudioPointerLease<system::AudioSliderView>>(drag_id); }
                                 apply
                             });
-                            if allowed {
-                                bp.settings.choice_ids.insert(id);
-                                if !at_start { bp.settings.choice_can_step_left.insert(id); }
-                                if commit && let (Some(pos), Some(pct)) = (pos, audio.percent) && span.width() > 0.0 {
-                                    let desired = (((pos.x-span.left())/span.width()).clamp(0., 1.)
-                                        * f32::from(audio.maximum)).round() as u8;
-                                    if desired != pct { picked_step = Some((step, ChoiceChange::Pick(usize::from(desired)))); }
-                                } else if let Some((target, delta)) = bp.settings.pending_step
-                                    && target == id && hit.focused && !released && !down
-                                    && ((delta < 0 && !at_start) || (delta > 0 && !at_end)) {
-                                    picked_step = Some((step, ChoiceChange::Step(delta)));
-                                }
-                            }
+                            let change = if allowed && commit
+                                && let (Some(pos), Some(pct)) = (pos, audio.percent) && span.width() > 0.0 {
+                                let desired = (((pos.x-span.left())/span.width()).clamp(0., 1.)
+                                    * f32::from(audio.maximum)).round() as u8;
+                                (desired != pct).then_some(ChoiceChange::Pick(usize::from(desired)))
+                            } else if audio.enabled && !skin_overlay && child.is_enabled()
+                                && (body_input.native || allowed) {
+                                let pending = bp.settings.pending_step.filter(|(target, delta)| *target == id
+                                    && hit.focused && !released && !down
+                                    && ((*delta < 0 && !at_start) || (*delta > 0 && !at_end))).map(|(_, delta)| delta);
+                                body_input.step(&child, id, &hit, card, Some(track), pending).map(ChoiceChange::Step)
+                            } else { None };
+                            if let Some(change) = change { picked_step = Some((step, change)); }
                             continue;
                         }
                         let disabled_update_selector = section == SYSTEM
@@ -1762,14 +1788,14 @@ mod row_renderer {
                             let u = control_scale;
                             let h = field_height(16.0*u, if note.is_empty() { 0.0 } else { 12.0*u }, !note.is_empty());
                             let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                            let (activated, shown) = if disabled_update_selector {
+                            let (hit, shown) = if disabled_update_selector {
                                 // An unavailable managed update provider is not an actionable focus stop.
                                 q.rect_filled(r, paint::radius(2.*u), Color32::from_rgb(36,39,46));
-                                (false, r)
+                                (None, r)
                             } else {
-                                let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows,
+                                let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows,
                                     &mut first_row, &mut reveal, &key, r, paint::qa_choice_label(&label).unwrap_or(""));
-                                (hit.activated, shown)
+                                (Some((id, hit)), shown)
                             };
                             let p = q.with_clip_rect(shown.intersect(row_clip));
                             let inset = steam_skin_settings::settings_field_inset(width, u);
@@ -1792,7 +1818,9 @@ mod row_renderer {
                             let bottom = yy + title.size().y;
                             p.galley(pos2(shown.left()+inset, yy), title, SpPalette::HIGH_EMPHASIS);
                             if !note.is_empty() { p.galley(pos2(shown.left()+inset, bottom+3.*u), why, ink); }
-                            if activated && !skin_overlay && child.is_enabled() && shown.intersects(row_clip) && !note.is_empty() {
+                            if hit.as_ref().is_some_and(|(id, hit)|
+                                body_input.activate(&child, *id, hit, r, Some(selector)) != Activation::None)
+                                && !skin_overlay && child.is_enabled() && shown.intersects(row_clip) && !note.is_empty() {
                                 f.actions.push(Action::Toast(note));
                             }
                             y = r.bottom()+row_gap;
@@ -1809,7 +1837,7 @@ mod row_renderer {
                             key, label, note, value, at_start, at_end, slider_fraction, wide_slider, step,
                         };
                         let (next_y, next_step) = dropdowns::draw_choice(bp, f, &child, y, appearance, entry,
-                            field_height, |bp, key, rect| register_row(bp, &child, &mut rendered_rows,
+                            field_height, body_input, |bp, key, rect| register_row(bp, &child, &mut rendered_rows,
                                 &mut first_row, &mut reveal, key, rect, qa_title.unwrap_or("")));
                         y = next_y;
                         if next_step.is_some() { picked_step = next_step; }
@@ -1852,7 +1880,7 @@ mod row_renderer {
                             let u = control_scale;
                             let h = (58.0*u).max(paint::MIN_HIT_TARGET_PX);
                             let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                            let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
+                            let (id, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                             let pad = steam_skin_settings::settings_field_inset(width, u);
                             let btn_w = (160.0*u).min(width*0.44);
                             let button = Rect::from_center_size(pos2(r.right()-pad-btn_w/2.0, r.center().y),
@@ -1870,9 +1898,9 @@ mod row_renderer {
                                     i.pointer.primary_released() && i.pointer.interact_pos().is_some_and(|point| button.intersect(row_clip).contains(point))
                                 } else { true }
                             });
-                            route_settings_action(&mut picked, f.actions, hit.activated && deliberate
-                                && !skin_overlay && child.is_enabled() && button.intersects(row_clip)
-                                && !dropdowns::settings_dropdown_open(bp), None, act);
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(button),
+                                deliberate && !skin_overlay && child.is_enabled() && button.intersects(row_clip)
+                                    && !dropdowns::settings_dropdown_open(bp), None, act);
                             y = r.bottom()+row_gap;
                             continue;
                         }
@@ -1885,7 +1913,7 @@ mod row_renderer {
                                 (122.0 * u).max(paint::MIN_HIT_TARGET_PX)
                             };
                             let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                            let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
+                            let (id, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                             let (pad, cw, ch) = gap7::action(width, h, u);
                             let button = Rect::from_center_size(pos2(r.right()-pad-cw/2.0, r.center().y), vec2(cw,ch));
                             let hidden = key == "manage-hidden-games";
@@ -1905,7 +1933,7 @@ mod row_renderer {
                             let cta_font = if calibrated { w::font(16.0 * control_scale) } else { w::font_medium(28.0 * u) };
                             paint::line(&q, button.center(), Align2::CENTER_CENTER, cta, cta_font,
                                 btn_ink, (button.width() - 12.0 * row_scale).max(1.0));
-                            route_settings_action(&mut picked, f.actions, hit.activated, None, act);
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(button), true, None, act);
                             y = r.bottom()+row_gap;
                             continue;
                         }
@@ -1913,17 +1941,17 @@ mod row_renderer {
                             let closed = group.is_closed(bp.settings.gap1a_fold_toggled[group as usize]);
                             if group == gap1a::Group::Remote {
                                 let (row, button) = style.remote_help_bounds(pos2(x, y), width);
-                                let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, row, &label);
+                                let (id, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, row, &label);
                                 style.paint_remote_help(&q, row, button, closed, hit.focused);
-                                route_settings_action(&mut picked, f.actions, hit.activated, None, act);
+                                dispatch_body(&child, &mut picked, f.actions, id, &hit, row, Some(button), true, None, act);
                                 y = row.bottom() + row_gap;
                                 continue;
                             }
                             let h = (82.0 * style.unit).max(paint::MIN_HIT_TARGET_PX);
                             let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                            let (_, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
+                            let (id, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                             style.paint_group(&q, r, &label, closed, hit.focused);
-                            route_settings_action(&mut picked, f.actions, hit.activated, None, act);
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r, None, true, None, act);
                             y = r.bottom() + row_gap;
                             continue;
                         }
@@ -1977,8 +2005,10 @@ mod row_renderer {
                             let mut label_g = layout_wrapped(&q, title, field_label_font.clone(), c, field.title.width(), 2);
                             let h = settings_action_card_height(label_g.size().y, control_scale);
                             let r = column.next(&mut y, h, row_gap);
-                            let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
-                            if let Some(field) = action_field(shown) {
+                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
+                            let field = action_field(shown);
+                            let primary = field.as_ref().map(|field| field.button);
+                            if let Some(field) = field {
                                 let title_col = if steam_skin && !danger && hit.focused {
                                     label_g = layout_wrapped(&q, title, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, field.title.width(), 2);
                                     SpPalette::HIGH_EMPHASIS
@@ -1997,7 +2027,7 @@ mod row_renderer {
                             }
                             // The right button is paint only; the existing row owns
                             // the one semantic focus, click and activation path.
-                            route_settings_action(&mut picked, f.actions, hit.activated, None, act);
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r, primary, true, None, act);
                             continue;
                         }
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2020,7 +2050,7 @@ mod row_renderer {
                             let mut galley = layout_wrapped(&q, &label, field_label_font.clone(), c, label_room, usize::MAX);
                             let h = field_height(galley.size().y, 0.0, false);
                             let r = column.next(&mut y, h, row_gap);
-                            let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
+                            let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                             let peer_ink = if hit.focused {
                                 galley = layout_wrapped(&q, &label, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, label_room, usize::MAX);
                                 SpPalette::HIGH_EMPHASIS
@@ -2045,7 +2075,7 @@ mod row_renderer {
                                 left + 24.0 * u
                             } else { left };
                             p.galley(pos2(text_left, shown.center().y - galley.size().y * 0.5), galley, peer_ink);
-                            route_settings_action(&mut picked, f.actions, hit.activated, None, act);
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, r, None, true, None, act);
                             continue;
                         }
                         let btn_s = row_scale;
@@ -2059,7 +2089,7 @@ mod row_renderer {
                         let mut label_g = layout_wrapped(&q, &label, field_label_font.clone(), c, room, settings_text_rows(steam_skin, 2));
                         let h = field_height(label_g.size().y, 0.0, false);
                         let r = column.next(&mut y, h, row_gap);
-                        let (_, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
+                        let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                         let row_ink = if steam_skin && !danger && hit.focused {
                             label_g = layout_wrapped(&q, &label, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, room, settings_text_rows(steam_skin, 2));
                             SpPalette::HIGH_EMPHASIS
@@ -2075,7 +2105,7 @@ mod row_renderer {
                         let right = shown.right() - pad;
                         let icon_cx = if steam_skin { text_x + 10.0 * btn_s } else { text_x + 14.0 * s };
                         let icon_sz = if steam_skin { 20.0 * btn_s } else { 25.0 * s };
-                        q.text(pos2(icon_cx, shown.center().y), Align2::CENTER_CENTER, icon, w::font(icon_sz), row_ink);
+                        let primary = q.text(pos2(icon_cx, shown.center().y), Align2::CENTER_CENTER, icon, w::font(icon_sz), row_ink);
                         q.galley(pos2(text_x + icon_slot, shown.center().y - label_g.size().y * 0.5), label_g, row_ink);
                         if checked {
                             let check_col = if steam_skin {
@@ -2090,9 +2120,9 @@ mod row_renderer {
                             q.text(pos2(right - 14.0 * btn_s, shown.center().y), Align2::CENTER_CENTER, icons::CHECK, w::font(20.0 * btn_s), check_col);
                         }
                         let storage_reveal = matches!(&act, Act::InspectStorageCopy(_) | Act::EnterStorageDetails(_));
-                        let activated = hit.activated && (!storage_reveal
-                            || (!skin_overlay && child.is_enabled() && row_clip.contains_rect(r)));
-                        route_settings_action(&mut picked, f.actions, activated, None, act);
+                        dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(primary),
+                            !storage_reveal || (!skin_overlay && child.is_enabled() && row_clip.contains_rect(r)),
+                            None, act);
                     }
                 }
             }
@@ -3159,6 +3189,21 @@ mod columns {
             downloads::restore_storage_copy_anchor(bp, f.app.state.steam_id, &list_rows);
             let painted_contents = !list_rows.is_empty() && area.intersect(ui.clip_rect()).is_positive();
             let painted_text = super::settings_paint::settings_text_scale_pct(ctx);
+            let wheel = if ui.rect_contains_pointer(area) {
+                ui.input(|i| i.smooth_scroll_delta.y)
+            } else { 0.0 };
+            let scroll = bp.scroller("rows");
+            let scrolling = wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt
+                || (scroll.pos - scroll.target).abs() > 0.5;
+            let body_input = dropdowns::W21BodyInput {
+                native: steam_skin,
+                active: !mixed_section && !skin_overlay && ui.is_enabled()
+                    && matches!(bp.page(), Page::Settings) && crate::bigpicture::handoff::focused(ctx),
+                scrolling,
+                direction: dir,
+                clip: area.intersect(ui.clip_rect()),
+                reveal: std::cell::Cell::new(None),
+            };
             let RenderedSettingsRows { height, first_row, mut reveal, rendered_rows, picked, picked_step } =
                 SettingsRowPass {
                     area, rows_top, x, width, header_scrolls, reduced_motion,
@@ -3167,7 +3212,15 @@ mod columns {
                     gap19_security, download_unit, controller_inventory, visible_controller_cards, gap18_inventory,
                     gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
                     dir,
-                }.render(bp, ui, f, list_rows);
+                }.render(bp, ui, f, list_rows, &body_input);
+            if steam_skin {
+                bp.settings.pending_step = None;
+            }
+            let reveal_only = body_input.reveal.get();
+            if let Some((id, target)) = reveal_only {
+                let origin = if header_scrolls { area.top() } else { rows_top } - bp.scroller("rows").pos;
+                reveal = Some((id, target.top() - origin, target.bottom() - origin));
+            }
             if let Some((rail, pane)) = footer_backdrop_columns {
                 super::settings_paint::paint_footer_backdrop(&p, screen, rail, pane);
             }
@@ -3189,11 +3242,6 @@ mod columns {
                 bp.settings.root_row_ids.extend(rendered_rows.iter().map(|(id, _, _)| *id));
             }
             let view = if display_pane { area.height() } else { area.height() - 8.0 * s };
-            let wheel = if ui.rect_contains_pointer(area) {
-                ui.input(|i| i.smooth_scroll_delta.y)
-            } else {
-                0.0
-            };
             // Keep gamepad focus inside the right pane if a conditional or theme-option row vanished.
             if column_move == SettingsColumnMove::Stay && from_row
                 && !is_nav(bp.focus.current)
@@ -3225,10 +3273,11 @@ mod columns {
             let reveal = Self::follow_row(
                 &mut bp.settings.rows_paused,
                 entry.or(reveal),
-                entry.is_none() && !activated_row && manual,
-                entry.is_some() || dir.is_some() || activated_row,
+                entry.is_none() && !activated_row && reveal_only.is_none() && manual,
+                entry.is_some() || dir.is_some() || activated_row || reveal_only.is_some(),
             );
-            let reveal = Self::adjust_first_row_reveal(reveal, bp.focus.current, first_row, view);
+            let reveal = if reveal_only.is_some() { reveal }
+                else { Self::adjust_first_row_reveal(reveal, bp.focus.current, first_row, view) };
             let sc = bp.scroller("rows");
             sc.target -= wheel;
             if f.stick_scroll != 0.0 {
@@ -3261,6 +3310,36 @@ mod columns {
 // Shared page lifecycle; both skins use the same host state and dispatch paths.
 mod page_session {
     use super::host::*;
+
+    impl BigPicture {
+        /// Pre-input ownership for the ordinary Settings body only. The cue
+        /// still requires a current-pass acceptance after this owner's draw.
+        pub(in crate::bigpicture) fn w21_settings_body_confirm_scope(&self) -> bool {
+            self.is_steam_skin()
+                && matches!(self.page(), Page::Settings)
+                && !settings_dropdown_visible(self)
+                && self.settings.bt_pair_modal.is_none()
+                && self.settings.eject_confirm.is_none()
+                && self.settings.input_test.is_none()
+                && !self.settings.steam_theme_nav.is_open()
+                && self.settings.controller_hub.is_none()
+                && self.settings.gap18_advanced_parent.is_none()
+                && !controller_calibration_active(self)
+                && self.settings.bluetooth_overview_parent.is_none()
+                && !storage_details_open(self)
+                && !network_details_open(self)
+                && self.focus.current.or(self.settings.last_focus)
+                    .is_some_and(|id| !crate::bigpicture::is_bar_id(id)
+                        && !(0..=VOICE_READOUT).any(|i| id == nav_id(i)))
+                && {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    { self.settings.wifi_modal.is_none() }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    { true }
+                }
+        }
+    }
+
     impl SettingsState {
         pub(in crate::bigpicture) fn stop_input_test(&mut self) {
             // Also called when Big Picture loses visibility or the window loses focus.
