@@ -179,7 +179,7 @@ fn observe_lifecycle(
 enum Summary {
     Moving((u64, u64)),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    MoveTerminal(local::manage::MovePhase),
+    MoveTerminal(local::manage::MovePhase, Option<local::odin_storage::StorageError>),
     BackingUp((u64, u64)),
     Restoring((u64, u64)),
     Transfer(&'static str, (u64, u64)),
@@ -263,7 +263,7 @@ impl Summary {
 
     fn opens_downloads(self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if matches!(self, Self::MoveTerminal(_)) { return false; }
+        if matches!(self, Self::MoveTerminal(..)) { return false; }
         !matches!(self, Self::Moving(_) | Self::BackingUp(_) | Self::Restoring(_))
     }
 }
@@ -391,6 +391,44 @@ fn move_status_distinguishes_stopping_publishing_and_terminal_outcomes() {
     assert_ne!(move_phase_label(Completed), move_phase_label(Failed));
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn move_terminal_label(
+    phase: local::manage::MovePhase,
+    failure: Option<local::odin_storage::StorageError>,
+) -> String {
+    use i18n::t;
+    use local::{manage::MovePhase, odin_storage::StorageError};
+
+    if phase == MovePhase::Failed {
+        match failure {
+            Some(StorageError::Insufficient { required, available }) => {
+                return t!("Not enough space: need {need}, {free} free",
+                    need = ui::bytes(required), free = ui::bytes(available));
+            }
+            Some(error) => return crate::builtin::library::install_storage::message(error).to_owned(),
+            None => {}
+        }
+    }
+    move_phase_label(phase).to_owned()
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn ui_w38_move_terminal_uses_the_typed_reason_only_for_failed() {
+    use local::{manage::MovePhase::*, odin_storage::StorageError};
+
+    let required = 80 * 1024 * 1024;
+    let available = 16 * 1024 * 1024;
+    let space = StorageError::Insufficient { required, available };
+    let label = move_terminal_label(Failed, Some(space));
+    assert!(label.contains(&ui::bytes(required)));
+    assert!(label.contains(&ui::bytes(available)));
+    assert_ne!(move_terminal_label(Failed, Some(StorageError::Unavailable)), move_phase_label(Failed));
+    assert_eq!(move_terminal_label(Failed, None), move_phase_label(Failed));
+    assert_eq!(move_terminal_label(Cancelled, Some(space)), move_phase_label(Cancelled));
+    assert_eq!(move_terminal_label(Completed, Some(space)), move_phase_label(Completed));
+}
+
 /// Return true when opening a review or leaving Manage so the old page stops registering actions.
 pub(super) fn show(
     bp: &mut super::BigPicture,
@@ -422,8 +460,8 @@ pub(super) fn show(
     ).or_else(|| worker.then_some(Summary::Transfer("Preparing…", (0, 0))));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let summary = summary.or_else(|| {
-        let phase = scoped_move?.phase;
-        phase.is_terminal().then_some(Summary::MoveTerminal(phase))
+        let snapshot = scoped_move?;
+        snapshot.phase.is_terminal().then(|| Summary::MoveTerminal(snapshot.phase, snapshot.storage_failure()))
     });
     let Some(summary) = summary else {
         return false;
@@ -438,7 +476,7 @@ pub(super) fn show(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         Summary::Moving(_) => t!("Moving game…").to_owned(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        Summary::MoveTerminal(phase) => move_phase_label(phase).to_owned(),
+        Summary::MoveTerminal(phase, failure) => move_terminal_label(phase, failure),
         Summary::Transfer(key, _) => download
             .filter(|d| d.paused && d.phase != DownloadPhase::Finishing)
             .and_then(|_| crate::builtin::downloads::held_ui::pause_error(&state.held, id))

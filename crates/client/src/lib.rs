@@ -387,6 +387,28 @@ impl NotificationReadRequest {
     }
 }
 
+/// The last *applied* UI owner and transport, not actor state sampled after
+/// a queued legacy mode change. Countdown ticks do not change link identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyLinkKind { Online, Offline, Reconnecting }
+
+impl LegacyLinkKind {
+    pub(crate) fn of(link: Link) -> Self {
+        match link {
+            Link::Online => Self::Online,
+            Link::Offline => Self::Offline,
+            Link::Reconnecting { .. } => Self::Reconnecting,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LegacyLinkOrigin {
+    pub(crate) owner: SteamId,
+    pub(crate) transport: u64,
+    pub(crate) kind: LegacyLinkKind,
+}
+
 /// A manual offline-to-online operation is tied to the UI's originating
 /// account and globally unique launch/transport epoch. A transport epoch
 /// also identifies its login; the UI independently retains its login lifetime.
@@ -1310,6 +1332,8 @@ pub enum Command {
     RetryQueueSave,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     GameDownloadPause { job: u64, game: AppId, playing: bool },
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    ManualDownloadScoped(ManualDownloadRequest),
     PauseDownload { app_id: AppId },
     ResumeDownload { app_id: AppId },
     CancelDownload { app_id: AppId },
@@ -1733,6 +1757,8 @@ impl std::fmt::Debug for Command {
             Command::RetryQueueSave => f.write_str("RetryQueueSave"),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::GameDownloadPause { job, game, playing } => f.debug_tuple("GameDownloadPause").field(job).field(game).field(playing).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::ManualDownloadScoped(request) => f.debug_tuple("ManualDownloadScoped").field(&request.intent.direction).finish(),
             Command::PauseDownload { app_id } => f.debug_struct("PauseDownload").field("app_id", app_id).finish(),
             Command::ResumeDownload { app_id } => f.debug_struct("ResumeDownload").field("app_id", app_id).finish(),
             Command::CancelDownload { app_id } => f.debug_struct("CancelDownload").field("app_id", app_id).finish(),
@@ -2225,6 +2251,9 @@ pub enum Event {
     ChatAttachmentFailed(String),
     ChatTextUnconfirmed,
     Connecting,
+    /// Native actor login attempt. The desktop projects an admitted event to
+    /// the existing Connecting view; a stale attempt must never reset it.
+    ConnectingScoped { attempt: u64 },
     /// Show this URL as a QR code (it may be replaced by a newer one).
     QrChallenge { url: String },
     /// Steam Guard needs the user. `guards` lists allowed options, preferred first.
@@ -2236,6 +2265,8 @@ pub enum Event {
     /// A saved login couldn't reach Steam (no network, servers down). The
     /// login itself is fine; offline mode is possible if `offline_ready`.
     ConnectionError { account: String, message: String, offline_ready: bool },
+    /// A saved-account connection failure carries the actual login attempt.
+    ConnectionErrorScoped { attempt: u64, account: String, message: String, offline_ready: bool },
     /// The connection to Steam changed (online, offline mode, reconnecting).
     Link(Link),
     /// Play sessions recorded while not connected: (game, seconds in all,
@@ -2573,6 +2604,92 @@ pub enum Link {
 
 pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
+/// Direction chosen on the native queue. This is a deliberate manual action,
+/// never an automatic sleep/wake grant or an AppID-only toggle.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManualDownloadDirection { Pause, Resume }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone)]
+pub struct ManualDownloadIntent {
+    owner: SteamId,
+    login_epoch: u64,
+    app: AppId,
+    job: u64,
+    phase: model::DownloadPhase,
+    direction: ManualDownloadDirection,
+    consumed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ManualDownloadIntent {
+    /// Use the original raw sample admitted by the native frame; display-only
+    /// labels such as Waiting and Paused intentionally do not encode depot phase.
+    pub fn permits(sample: &model::DownloadStatus, direction: ManualDownloadDirection) -> bool {
+        sample.error.is_none() && matches!(sample.phase,
+            model::DownloadPhase::Preparing | model::DownloadPhase::Downloading)
+            && sample.paused == (direction == ManualDownloadDirection::Resume)
+    }
+
+    pub fn capture(owner: SteamId, login_epoch: u64, worker: (AppId, u64),
+        sample: &model::DownloadStatus, direction: ManualDownloadDirection) -> Option<Self> {
+        let (app, job) = worker;
+        if owner == 0 || login_epoch == 0 || app == 0 || job == 0
+            || sample.app_id != app || !Self::permits(sample, direction) { return None; }
+        Some(Self { owner, login_epoch, app, job, phase: sample.phase, direction,
+            consumed: Arc::new(std::sync::atomic::AtomicBool::new(false)) })
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone)]
+pub struct ManualDownloadRequest {
+    intent: ManualDownloadIntent,
+    origin: Arc<std::sync::Mutex<TransferOrigin>>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ManualDownloadRequest {
+    /// Actor-only gate. Validate before storage preflight, which runs outside
+    /// the phase lock, then recheck phase, bit and origin at the actual mutation.
+    fn consume<T>(&self, owner: SteamId, login_epoch: u64, worker: Option<(AppId, u64)>,
+        active: AppId, active_request: AppId, progress: &depot::Progress,
+        prepare: impl FnOnce() -> T,
+        apply: impl FnOnce(T, &std::sync::atomic::AtomicBool)) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, AcqRel};
+        let i = &self.intent;
+        if i.consumed.swap(true, AcqRel) || (i.owner, i.login_epoch) != (owner, login_epoch)
+            || worker != Some((i.app, i.job)) || active != i.app || active_request != i.app {
+            return false;
+        }
+        let resume = i.direction == ManualDownloadDirection::Resume;
+        let current = |p: depot::Phase, origin: &TransferOrigin| {
+            origin.worker == Some((owner, active, i.job)) && !origin.cancelled
+                && !progress.cancel.load(Acquire) && !progress.ended.load(Acquire)
+                && progress.paused.load(Acquire) == resume
+                && matches!((i.phase, p),
+                    (model::DownloadPhase::Preparing, depot::Phase::Preparing)
+                    | (model::DownloadPhase::Downloading, depot::Phase::Downloading))
+        };
+        {
+            let Ok(origin) = self.origin.lock() else { return false; };
+            let Ok(phase) = progress.phase.lock() else { return false; };
+            if !current(*phase, &origin) { return false; }
+        }
+        let prepared = prepare();
+        let Ok(mut origin) = self.origin.lock() else { return false; };
+        let Ok(phase) = progress.phase.lock() else { return false; };
+        if !current(*phase, &origin) { return false; }
+        // Only the accepted manual intent can supersede this worker's sleep
+        // lease. A stale click never touches a replacement's origin or flags.
+        origin.revoke();
+        origin.origin = (!resume).then_some(download::PauseOrigin::Manual);
+        apply(prepared, &progress.paused);
+        true
+    }
+}
+
 // A typed front-door command keeps the old public PauseDownload syntax intact.
 // The transfer ticket and its origin never survive a session or job replacement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2667,13 +2784,114 @@ impl TransferOrigin {
 }
 
 #[cfg(test)]
+mod w38_manual_download_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    use ManualDownloadDirection::{Pause, Resume};
+
+    fn fixture(job: u64, direction: ManualDownloadDirection) -> (ManualDownloadRequest, depot::Progress) {
+        let mut origin = TransferOrigin::default();
+        origin.observe(7, Some((19, job)));
+        let paused = direction == Resume;
+        let sample = model::DownloadStatus { app_id: 19, phase: model::DownloadPhase::Downloading,
+            paused, ..Default::default() };
+        let request = ManualDownloadRequest {
+            intent: ManualDownloadIntent::capture(7, 3, (19, job), &sample, direction).unwrap(),
+            origin: Arc::new(std::sync::Mutex::new(origin)),
+        };
+        let progress = depot::Progress::default();
+        progress.set_phase(depot::Phase::Downloading);
+        progress.paused.store(paused, Release);
+        (request, progress)
+    }
+
+    #[test]
+    fn old_41_is_inert_on_same_app_42_including_live_sleep_ownership() {
+        for direction in [Pause, Resume] {
+            let (r, p) = fixture(41, direction);
+            let grant = {
+                let mut origin = r.origin.lock().unwrap();
+                origin.observe(7, Some((19, 42)));
+                origin.control(Command::sleep_download(7, (19, 42), false)).unwrap()
+            };
+            let paused = p.paused.load(Acquire);
+            let entered = r.consume(7, 3, Some((19, 42)), 19, 19, &p,
+                || panic!("stale action must not probe storage"),
+                |_: (), _| panic!("replacement must not change"));
+            assert!(!entered);
+            assert_eq!(p.paused.load(Acquire), paused);
+            assert!(grant.while_live(|| true));
+            assert_eq!(r.origin.lock().unwrap().origin, Some(download::PauseOrigin::Sleep));
+        }
+    }
+
+    #[test]
+    fn fresh_41_applies_once_even_after_pause_bit_returns_to_original_value() {
+        for direction in [Pause, Resume] {
+            let (r, p) = fixture(41, direction);
+            let clone = r.clone();
+            let writes = Cell::new(0);
+            let resume = direction == Resume;
+            let applied = r.consume(7, 3, Some((19, 41)), 19, 19, &p, || (), |(), bit| {
+                bit.store(!resume, Release);
+                writes.set(writes.get() + 1);
+            });
+            assert!(applied);
+            assert_eq!(p.paused.load(Acquire), !resume);
+            assert_eq!(r.origin.lock().unwrap().origin, (!resume).then_some(download::PauseOrigin::Manual));
+            p.paused.store(resume, Release); // an independent later action: no replay
+            assert!(!clone.consume(7, 3, Some((19, 41)), 19, 19, &p, || (), |(), _| writes.set(99)));
+            assert_eq!(writes.get(), 1);
+        }
+    }
+
+    #[test]
+    fn wrong_identity_phase_direction_and_worker_flags_reject_before_preflight() {
+        for case in 0..13 {
+            let (r, p) = fixture(41, Pause);
+            let (mut owner, mut epoch, mut job, mut active, mut req) = (7, 3, Some((19, 41)), 19, 19);
+            match case {
+                0 => owner = 8, 1 => epoch = 4, 2 => job = None, 3 => job = Some((20, 41)),
+                4 => active = 20, 5 => req = 20, 6 => p.set_phase(depot::Phase::Preparing),
+                7 => p.set_phase(depot::Phase::Checking), 8 => p.set_phase(depot::Phase::Finishing),
+                9 => p.set_phase(depot::Phase::Done), 10 => p.paused.store(true, Release),
+                11 => p.cancel.store(true, Release), _ => p.ended.store(true, Release),
+            }
+            assert!(!r.consume(owner, epoch, job, active, req, &p,
+                || panic!("case {case}: no storage inspection"), |_: (), _| panic!("no effects")));
+        }
+        for phase in [model::DownloadPhase::Checking, model::DownloadPhase::Verifying,
+            model::DownloadPhase::Queued, model::DownloadPhase::Finishing,
+            model::DownloadPhase::Done, model::DownloadPhase::Failed] {
+            let d = model::DownloadStatus { app_id: 19, phase, ..Default::default() };
+            assert!(ManualDownloadIntent::capture(7, 3, (19, 41), &d, Pause).is_none());
+        }
+    }
+
+    #[test]
+    fn phase_or_pause_or_origin_changed_during_storage_check_cannot_commit() {
+        for case in 0..3 {
+            let (r, p) = fixture(41, Resume);
+            let origin = r.origin.clone();
+            assert!(!r.consume(7, 3, Some((19, 41)), 19, 19, &p, || match case {
+                0 => p.set_phase(depot::Phase::Finishing),
+                1 => p.paused.store(false, Release),
+                _ => origin.lock().unwrap().observe(7, Some((19, 42))),
+            }, |(), _| panic!("no commit after a preflight race")));
+        }
+    }
+}
+
+#[cfg(test)]
 mod sleep_transfer_origin_tests {
     use super::*;
 
     fn engine() -> (Client, mpsc::UnboundedReceiver<session::Queued>) {
         let (tx, rx) = mpsc::unbounded_channel();
         (Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()),
-            transfer_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default() }, rx)
+            transfer_origin: Default::default(), legacy_link_origin: Default::default(),
+            generations: Default::default(), voice_rooms: Default::default() }, rx)
     }
 
     fn grant(rx: &mut mpsc::UnboundedReceiver<session::Queued>) -> SleepGrant {
@@ -2803,6 +3021,7 @@ impl VoiceRooms {
 pub struct Client {
     tx: ClientTx,
     transfer_origin: Arc<std::sync::Mutex<TransferOrigin>>,
+    legacy_link_origin: Arc<std::sync::Mutex<Option<LegacyLinkOrigin>>>,
     generations: Arc<std::sync::Mutex<launch::LaunchGenerations>>,
     voice_rooms: VoiceRooms,
 }
@@ -2821,15 +3040,23 @@ impl Client {
         let inbox = session::CloudInbox::default();
         let voice_rooms = VoiceRooms::default();
         rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone()));
-        Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(), generations: Default::default(), voice_rooms }
+        Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(),
+            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms }
     }
 
     /// Create a client whose commands go to a custom channel (e.g. demo mode or tests).
     pub fn from_sender(tx: mpsc::UnboundedSender<Command>) -> Self {
-        Self { tx: ClientTx::Custom(tx), transfer_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default() }
+        Self { tx: ClientTx::Custom(tx), transfer_origin: Default::default(),
+            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default() }
     }
 
     /// Event-driven mirror of the actual GUI state revision, never a polling clock.
+    /// The host publishes only its accepted State after the event reducer.
+    /// An actor/UI race must not stamp a press with the actor's newer session.
+    pub fn observe_recovery_state(&self, state: &State) {
+        *self.legacy_link_origin.lock().unwrap_or_else(|e| e.into_inner()) = state.legacy_link_origin();
+    }
+
     pub fn observe_playing_revision(&self, owner: SteamId, revision: u64) {
         self.generations.lock().unwrap_or_else(|e| e.into_inner()).observe(owner, revision);
     }
@@ -2837,6 +3064,15 @@ impl Client {
     /// Observe the authoritative worker ticket already supplied by the event stream.
     pub fn observe_transfer_worker(&self, owner: SteamId, worker: Option<(AppId, u64)>) {
         self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner()).observe(owner, worker);
+    }
+
+    /// Admission only, not a pause/resume success receipt. Custom/demo senders
+    /// cannot consume authoritative worker identities.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn try_manual_download(&self, intent: ManualDownloadIntent) -> bool {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return false; };
+        let request = ManualDownloadRequest { intent, origin: self.transfer_origin.clone() };
+        tx.send(session::Queued::new(Command::ManualDownloadScoped(request), inbox)).is_ok()
     }
 
     /// Enqueue at most once, serialized with manual input from all Client clones.
@@ -2981,7 +3217,9 @@ impl Client {
         if matches!(&command, Command::LoginSaved { .. } | Command::StartOffline { .. }) {
             self.transfer_origin.lock().unwrap_or_else(|e| e.into_inner()).observe(0, None);
         }
-        if matches!(&command, Command::LoginSaved { .. } | Command::StartOffline { .. } | Command::GoOffline) {
+        if matches!(&command, Command::LoginSaved { .. } | Command::StartOffline { .. })
+            || !cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(&command, Command::GoOffline)
+        {
             self.voice_rooms.retire();
         }
         self.send_with_review(command, None)
@@ -3087,9 +3325,13 @@ impl Client {
             let _ = self.try_join_voice_room(*ticket);
             return;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(&cmd, Command::ManualDownloadScoped(_)) { return; } // engine-owned manual API
         if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_)) { return; } // sole deliberate one-shot API above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
-            | Command::LoginPassword { .. } | Command::StartOffline { .. } | Command::GoOffline) {
+            | Command::LoginPassword { .. } | Command::StartOffline { .. })
+            || !cfg!(all(target_os = "linux", target_arch = "aarch64")) && matches!(&cmd, Command::GoOffline)
+        {
             self.voice_rooms.retire();
         }
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
@@ -3211,7 +3453,17 @@ impl Client {
         }
         match &self.tx {
             ClientTx::Engine(tx, inbox) => {
+                let legacy = matches!(&cmd, Command::GoOnline | Command::GoOffline);
                 let mut queued = session::Queued::new(cmd, inbox);
+                if legacy {
+                    let origin = *self.legacy_link_origin.lock().unwrap_or_else(|e| e.into_inner());
+                    // Native legacy UI actions cannot acquire a later actor
+                    // identity or retire voice before the actor's admission.
+                    if cfg!(all(target_os = "linux", target_arch = "aarch64")) && origin.is_none() {
+                        return false;
+                    }
+                    queued.stamp_legacy_link(origin);
+                }
                 queued.cloud_review = review;
                 tx.send(queued).is_ok()
             }
