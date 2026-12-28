@@ -4119,6 +4119,59 @@ fn public_version_order_is_stable_across_input_orders() {
 #[cfg(any(test, target_os = "linux"))]
 type PropertyResolutionLimit = (u32, u32, bool);
 
+fn display_preference_value(cfg: &client::runtime_config::AppRuntimeConfig) -> (Option<String>, bool) {
+    (cfg.resolution_override.clone(), cfg.apply_resolution_to_internal)
+}
+
+enum DisplayPreferenceEdit<'a> {
+    Resolution(&'a str),
+    Internal(bool),
+}
+
+fn commit_display_preference(
+    ui: &Ui,
+    f: &mut Frame<'_>,
+    id: AppId,
+    displayed: &client::runtime_config::AppRuntimeConfig,
+    edit: DisplayPreferenceEdit<'_>,
+) {
+    use super::super::settings::property_input::{PropertyCommit, commit_property_value};
+    let rendered = display_preference_value(displayed);
+    let mut wanted = rendered.clone();
+    match &edit {
+        DisplayPreferenceEdit::Resolution(mode) => wanted.0 = (*mode != "Default").then(|| (*mode).to_owned()),
+        DisplayPreferenceEdit::Internal(value) => wanted.1 = *value,
+    }
+    let current = display_preference_value(&client::runtime_config::get(id));
+    let result = commit_property_value(&rendered, Some(current), wanted, |wanted| {
+        // Both setters return the committed snapshot after the existing atomic
+        // store or private QA transport succeeds. Do not publish a draft here.
+        let receipt = match &edit {
+            DisplayPreferenceEdit::Resolution(_) => client::runtime_config::set_resolution_override(id, wanted.0.clone()),
+            DisplayPreferenceEdit::Internal(_) => client::runtime_config::set_apply_resolution_to_internal(id, wanted.1),
+        }?;
+        Ok::<_, std::io::Error>((display_preference_value(&receipt) == *wanted)
+            .then(|| display_preference_value(&client::runtime_config::get(id))))
+    });
+    match result {
+        PropertyCommit::Unchanged => {}
+        PropertyCommit::Verified => {
+            if matches!(edit, DisplayPreferenceEdit::Internal(_))
+                && matches!(rendered.0.as_deref(), None | Some("Default"))
+            {
+                f.actions.push(extensions::Action::Toast(
+                    t!("Internal display permission saved for this game. The global cap is unchanged.").to_owned()));
+            }
+        }
+        PropertyCommit::Failed(_) => f.actions.push(extensions::Action::Toast(
+            t!("Could not save the display preference for this game. Try again.").to_owned())),
+        PropertyCommit::Unverified | PropertyCommit::Stale => f.actions.push(extensions::Action::Toast(
+            t!("Could not confirm the display preference.").to_owned())),
+    }
+    ui.ctx().request_repaint();
+}
+
+
 // The managed launch freezes the same per-title cap and internal-output
 // authorization. Global Default means no cap, and Native explicitly bypasses
 // any inherited cap. Keep this value separate from the physical mode label.
@@ -6847,6 +6900,7 @@ fn draw_properties_inner(
         // activation to the exact live choices instead, including selection.
         let signature = Id::new(("properties-dropdown-options", sheet.scope, dd_kind,
             dd_title, &options, selected, &choices, &language_codes,
+            resolution_cfg.as_ref().map(display_preference_value),
             (dd_kind == PropertiesDropdownKind::Language).then(|| (
                 snap.language.as_str(), installed_language.as_deref(),
                 snap.branch.as_str(), &bp.manage.installed_build,
@@ -6939,9 +6993,8 @@ fn draw_properties_inner(
                         }
                     }
                     PropertiesDropdownKind::Resolution => {
-                        if let Some(&choice) = choices.get(idx)
-                            && let Err(err) = client::runtime_config::set_resolution_override(id, (choice != "Default").then(|| choice.to_owned())) {
-                            f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string())));
+                        if let (Some(&choice), Some(displayed)) = (choices.get(idx), resolution_cfg.as_ref()) {
+                            commit_display_preference(ui, f, id, displayed, DisplayPreferenceEdit::Resolution(choice));
                         }
                     }
                     PropertiesDropdownKind::AutoUpdate => {
@@ -7424,7 +7477,7 @@ fn draw_properties_inner(
                 };
                 let internal_value = cfg.as_ref().map(|cfg| cfg.apply_resolution_to_internal);
                 let internal_input = preference_key.filter(|_| resolution_block.is_none() && clean_input)
-                    .map(|key| key.with(internal_value));
+                    .map(|key| key.with((mode, internal_value)));
                 let internal_act = guarded_complete_property_row(ui, &mut bp.focus, internal_id,
                     internal_rect, clip, internal_input, |ui, focus| {
                     if let Some(reason) = resolution_block {
@@ -7454,22 +7507,10 @@ fn draw_properties_inner(
                     && property_preference_key(bp, ui, id,
                         identity::viewer(&f.app.state).filter(|owner| Some(*owner) == dropdown_owner),
                         &f.app.state, has_inline_confirm) == Some(key)
-                    && client::runtime_config::get(id).apply_resolution_to_internal == cfg.apply_resolution_to_internal
                 {
-                    // The setter only updates saved per-game output permission.
-                    // Do not materialize a cap or claim the active physical output changed.
-                    let wanted = !cfg.apply_resolution_to_internal;
-                    match client::runtime_config::set_apply_resolution_to_internal(id, wanted) {
-                        Err(err) => f.actions.push(extensions::Action::Toast(t!("Display preference could not be saved: {err}", err = err.to_string()))),
-                        Ok(_) if client::runtime_config::get(id).apply_resolution_to_internal != wanted => {
-                            f.actions.push(extensions::Action::Toast(t!("Could not confirm the display preference.").to_owned()));
-                        }
-                        Ok(_) if matches!(cfg.resolution_override.as_deref(), None | Some("Default")) => {
-                            f.actions.push(extensions::Action::Toast(t!("Internal display permission saved for this game. The global cap is unchanged.").to_owned()));
-                            ui.ctx().request_repaint();
-                        }
-                        Ok(_) => ui.ctx().request_repaint(),
-                    }
+                    // No optimistic state and no physical-output operation.
+                    commit_display_preference(ui, f, id, cfg,
+                        DisplayPreferenceEdit::Internal(!cfg.apply_resolution_to_internal));
                 }
                 y += int_h + if !compact && odin_body { card_gap } else { 0.0 };
             }
