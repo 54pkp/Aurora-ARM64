@@ -60,7 +60,7 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  #include "sway/desktop/transaction.h"
  #include "sway/input/input-manager.h"
  #include "sway/input/seat.h"
-@@ -277,6 +278,7 @@
+@@ -277,8 +278,9 @@
  		return 0;
  	}
  
@@ -69,6 +69,8 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
 -
 +	odin_sampling_configure(output);
  	struct wlr_scene_output_state_options opts = {
+ 		.color_transform = output->color_transform,
+ 	};
 @@ -291,6 +293,7 @@
  	struct wlr_output_state pending;
  	wlr_output_state_init(&pending);
