@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod quick_chat;
+
 /// Minimum allowed OSK scale percentage.
 pub const SCALE_PCT_MIN: u8 = 75;
 /// Maximum allowed OSK scale percentage.
@@ -154,6 +156,9 @@ pub struct OskPreferences {
     pub opacity_pct: u8,
     pub trackpad_sensitivity_pct: u8,
     pub key_hover_haptics: bool,
+    /// LT/RT click the active left/right trackpad key only when enabled.
+    /// Older preferences omit this field and retain the prior enabled behavior.
+    pub trigger_clicks: bool,
     pub enabled_languages: Vec<OskInputLanguage>,
 }
 
@@ -166,6 +171,7 @@ impl Default for OskPreferences {
             opacity_pct: DEFAULT_OPACITY_PCT,
             trackpad_sensitivity_pct: DEFAULT_TRACKPAD_SENSITIVITY_PCT,
             key_hover_haptics: true,
+            trigger_clicks: true,
             enabled_languages: Self::default_enabled_languages(),
         }
     }
@@ -390,6 +396,7 @@ mod tests {
             DEFAULT_TRACKPAD_SENSITIVITY_PCT
         );
         assert!(prefs.key_hover_haptics);
+        assert!(prefs.trigger_clicks);
         assert_eq!(
             prefs.enabled_languages,
             vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty]
@@ -480,6 +487,7 @@ mod tests {
             opacity_pct: 85,
             trackpad_sensitivity_pct: 140,
             key_hover_haptics: false,
+            trigger_clicks: false,
             enabled_languages: vec![
                 OskInputLanguage::ZhCnPinyin,
                 OskInputLanguage::RuRu,
@@ -509,6 +517,7 @@ mod tests {
         assert_eq!(parsed.theme, OskThemePreset::HighContrast);
         assert_eq!(parsed.scale_pct, SCALE_PCT_MAX);
         assert_eq!(parsed.opacity_pct, OPACITY_PCT_MIN);
+        assert!(parsed.trigger_clicks);
         assert_eq!(
             parsed.enabled_languages,
             vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty]
