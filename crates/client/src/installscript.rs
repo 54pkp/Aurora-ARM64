@@ -18,9 +18,38 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-/// Games whose scripts were run (or tried) this session: a step that fails
-/// (admin rights refused) doesn't hold up every later Play.
-static TRIED: Mutex<BTreeSet<AppId>> = Mutex::new(BTreeSet::new());
+// Serialize marker-file readback and appends within this process. The durable
+// per-group create_new fence also excludes another process.
+static MARKERS: Mutex<()> = Mutex::new(());
+
+const DISCOVERY_FAILED:&str="Could not read the game installation script. The game was not started.";
+const PLAN_FAILED:&str="The game installation script is incomplete or unsupported. The game was not started.";
+const MARKER_READ_FAILED:&str="Could not verify the installation completion record. The game was not started.";
+const MARKER_WRITE_FAILED:&str="Could not safely record an installation attempt. The game was not started.";
+const PREVIOUS_UNCONFIRMED:&str="An earlier installation step was attempted but not confirmed. Review the installer before retrying; it will not be run again automatically.";
+const MEMBER_FAILED:&str="A game installation step failed. The game was not started. Review the installer before retrying.";
+const EXECUTED_UNCONFIRMED:&str="Installation ran but its completion record could not be confirmed. The game was not started; do not repeat the installer automatically.";
+
+pub enum PendingCheck { NotApplicable, Confirmed, Rejected(&'static str), Pending(Pending) }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum RunOutcome {
+    Completed,
+    Rejected(&'static str),
+    PartialFailure{completed:usize,reason:&'static str},
+    ExecutedUnconfirmed{completed:usize,reason:&'static str},
+}
+impl RunOutcome {
+    pub fn into_result(self)->Result<(),&'static str>{
+        match self {Self::Completed=>Ok(()),Self::Rejected(reason)|Self::PartialFailure{reason,..}|Self::ExecutedUnconfirmed{reason,..}=>Err(reason)}
+    }
+    pub fn completed_members(self)->usize{
+        match self {Self::PartialFailure{completed,..}|Self::ExecutedUnconfirmed{completed,..}=>completed,_=>0}
+    }
+}
+fn rejected_after(completed:usize,reason:&'static str)->RunOutcome{
+    if completed==0{RunOutcome::Rejected(reason)}else{RunOutcome::PartialFailure{completed,reason}}
+}
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod odin_install;
@@ -30,6 +59,7 @@ pub struct Pending {
     app: OwnedApp,
     install_dir: PathBuf,
     steps: Vec<Step>,
+    root:PathBuf,
 }
 
 struct Step {
@@ -38,6 +68,8 @@ struct Step {
     /// Remembered once done.
     key: String,
     kind: Kind,
+    script:PathBuf,
+    script_digest:[u8;20],
 }
 
 enum Kind {
@@ -212,68 +244,116 @@ mod qa_script_discovery {
     }
 }
 
-/// Steps still to do before `app` starts, or `None`.
-pub fn pending(app: &OwnedApp, install_dir: &Path) -> Option<Pending> {
-    // The launch caller MUST propagate qa_play_check first. A private scope
-    // never probes in_prefix, reads real registry/completion state or runs
-    // install scripts. A required script is a hard launch error, not TRIED.
-    if crate::store::qa_play_active() {return None;}
-    let mut tried = TRIED.lock().unwrap();
-    if tried.contains(&app.app_id) {
-        return None;
+/// Full, read-only discovery and planning. Missing/malformed members,
+/// uncertain marker state and unsafe declarations are explicit launch errors.
+pub fn pending_checked(app:&OwnedApp,install_dir:&Path)->PendingCheck{
+    if crate::store::qa_play_active(){
+        return match qa_play_check(app,install_dir){
+            Ok(())=>PendingCheck::NotApplicable,
+            Err(e)=>PendingCheck::Rejected(if e==QA_SCRIPT_PRESENT{QA_SCRIPT_PRESENT}else if e==QA_SCRIPT_SCOPE{QA_SCRIPT_SCOPE}else{QA_SCRIPT_UNKNOWN}),
+        };
     }
-    // Native Linux games don't run Windows scripts.
+    if app.app_id==0{return PendingCheck::Rejected(PLAN_FAILED);}
+    // An actual native build is not a Windows installer target. Do not call
+    // in_prefix to guess applicability: it can fail or prepare a prefix.
     #[cfg(not(windows))]
-    if crate::launch::in_prefix(app, install_dir, "cmd", &[]).is_none() {
-        return None;
+    if crate::launch::native_build(app,install_dir).is_some_and(|(native,_)|native){return PendingCheck::NotApplicable;}
+    match prepare_checked(app,install_dir){
+        Ok((_,false))=>PendingCheck::NotApplicable,
+        Ok((p,true)) if p.steps.is_empty()=>PendingCheck::Confirmed,
+        Ok((p,true))=>PendingCheck::Pending(p),
+        Err(reason)=>PendingCheck::Rejected(reason),
     }
-    let done = load_done();
-    let scope = scope(app.app_id);
-    let mut steps = Vec::new();
-    for script in find(app, install_dir) {
-        let Some(kv) = std::fs::read_to_string(&script).ok().and_then(|t| vdf::parse(t.trim_start_matches('\u{feff}')).ok()) else { continue };
-        let Some(root) = kv.obj("installscript") else { continue };
-        steps.extend(plan(root, &script, install_dir, &scope, app, &done));
-    }
-    if steps.is_empty() {
-        return None;
-    }
-    let pending = Pending { app: app.clone(), install_dir: install_dir.to_path_buf(), steps };
-    // In the private ARM session, only the supervising ticket can accept
-    // this batch after all steps actually succeeded within the deadline.
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if odin_install::enabled() {
-        return Some(pending);
-    }
-    tried.insert(app.app_id);
-    Some(pending)
 }
 
-/// Run the steps (blocking). `progress` gets each step's label.
-pub fn run(p: Pending, mut progress: impl FnMut(&str)) {
-    for step in &p.steps {
-        progress(&step.label);
-        let ok = match &step.kind {
-            Kind::Registry(text) => import(&p.app, &p.install_dir, text),
-            Kind::Run(procs) => {
-                let mut res = Ok(());
-                for (exe, args) in procs {
-                    if let Err(e) = run_process(&p.app, &p.install_dir, exe, args) {
-                        res = Err(e);
-                        break;
-                    }
-                }
-                res
-            }
-        };
-        match ok {
-            Ok(()) => {
-                tracing::info!("install script for {}: {} done", p.app.app_id, step.label);
-                mark_done(&step.key);
-            }
-            Err(e) => tracing::warn!("install script for {}: {} failed: {e}", p.app.app_id, step.label),
+fn prepare_checked(app:&OwnedApp,install_dir:&Path)->Result<(Pending,bool),&'static str>{
+    let root=std::fs::canonicalize(install_dir).map_err(|_|DISCOVERY_FAILED)?;
+    if !root.is_dir(){return Err(DISCOVERY_FAILED);}
+    let scripts=find_checked(app,&root)?;
+    let mut pending=Pending{app:app.clone(),install_dir:install_dir.to_path_buf(),steps:Vec::new(),root:root.clone()};
+    if scripts.is_empty(){return Ok((pending,false));}
+    let markers=MarkerStore::production()?;
+    let done=markers.load_done()?;
+    let mut applicable=false;
+    let mut keys=BTreeSet::new();
+    let scope=scope(app.app_id);
+    for script in scripts{
+        let text=read_script(&script)?;
+        let kv=parse_script(&text)?;
+        let root_obj=object_field(&kv,"installscript")?.ok_or(PLAN_FAILED)?;
+        let plan=plan_checked(root_obj,&script,&text,&root,&scope,app,&done,&markers,
+            |key,name|has_run_value_checked(app,&root,key,name))?;
+        applicable|=plan.1;
+        for step in plan.0{
+            if !keys.insert(step.key.clone()){return Err(PLAN_FAILED);}
+            pending.steps.push(step);
         }
     }
+    Ok((pending,applicable))
+}
+
+fn digest(bytes:&[u8])->[u8;20]{use sha1::Digest;sha1::Sha1::digest(bytes).into()}
+fn prevalidate(p:&Pending,step:&Step)->Result<(),&'static str>{
+    if std::fs::canonicalize(&p.install_dir).ok().as_ref()!=Some(&p.root){return Err(PLAN_FAILED);}
+    let path=step.script.strip_prefix(&p.root).map_err(|_|PLAN_FAILED)?;
+    if resolve_inside_install_dir(&p.root,path.to_str().ok_or(PLAN_FAILED)?).as_ref()!=Some(&step.script)
+        ||digest(read_script(&step.script)?.as_bytes())!=step.script_digest{return Err(PLAN_FAILED);}
+    if let Kind::Run(procs)=&step.kind{
+        for (exe,_) in procs{
+            let relative=exe.strip_prefix(&p.root).map_err(|_|PLAN_FAILED)?;
+            if resolve_inside_install_dir(&p.root,relative.to_str().ok_or(PLAN_FAILED)?).as_ref()!=Some(exe){return Err(PLAN_FAILED);}
+        }
+    }
+    Ok(())
+}
+
+/// Same execution contract used by ordinary and supervised Odin launches.
+/// Every whole group is fenced before its first member can cause side effects.
+fn execute_checked_with(p:&Pending,mut progress:impl FnMut(&str)->Result<(),&'static str>,
+    mut permit:impl FnMut()->Result<(),&'static str>,mut validate:impl FnMut(&Pending,&Step)->Result<(),&'static str>,
+    mut begin:impl FnMut(&str)->Result<(),&'static str>,mut finish:impl FnMut(&str)->Result<(),&'static str>,
+    mut action:impl FnMut(&Pending,&Step,usize)->Result<(),String>,mut observed:impl FnMut(usize,bool))->RunOutcome{
+    let mut completed=0;
+    // Validate the entire batch before any installer/registry side effect.
+    for step in &p.steps{
+        if let Err(reason)=validate(p,step){return RunOutcome::Rejected(reason);}
+    }
+    for step in &p.steps{
+        if let Err(reason)=permit().and_then(|_|progress(&step.label)).and_then(|_|validate(p,step)).and_then(|_|begin(&step.key)){
+            return rejected_after(completed,reason);
+        }
+        // A durable start fence exists; any subsequent uncertainty must not
+        // replay this group, even after process exit/restart.
+        observed(completed,true);
+        let members=match &step.kind{Kind::Registry(_)=>1,Kind::Run(procs)=>procs.len()};
+        if members==0{return RunOutcome::ExecutedUnconfirmed{completed,reason:PLAN_FAILED};}
+        for index in 0..members{
+            if let Err(reason)=permit().and_then(|_|validate(p,step)){
+                return RunOutcome::ExecutedUnconfirmed{completed,reason};
+            }
+            if action(p,step,index).is_err(){
+                return RunOutcome::PartialFailure{completed,reason:MEMBER_FAILED};
+            }
+            completed+=1;
+            observed(completed,true);
+        }
+        if let Err(reason)=permit(){return RunOutcome::ExecutedUnconfirmed{completed,reason};}
+        if finish(&step.key).is_err(){return RunOutcome::ExecutedUnconfirmed{completed,reason:EXECUTED_UNCONFIRMED};}
+    }
+    RunOutcome::Completed
+}
+fn execute_member(p:&Pending,step:&Step,index:usize)->Result<(),String>{
+    match &step.kind{
+        Kind::Registry(text) if index==0=>import(&p.app,&p.install_dir,text),
+        Kind::Run(procs)=>procs.get(index).ok_or_else(||PLAN_FAILED.to_owned()).and_then(|(exe,args)|run_process(&p.app,&p.install_dir,exe,args)),
+        _=>Err(PLAN_FAILED.into()),
+    }
+}
+pub fn run_checked(p:Pending,mut progress:impl FnMut(&str))->RunOutcome{
+    if crate::store::qa_play_active(){return RunOutcome::Rejected(QA_SCRIPT_SCOPE);}
+    let markers=match MarkerStore::production(){Ok(m)=>m,Err(reason)=>return RunOutcome::Rejected(reason)};
+    execute_checked_with(&p,|label|{progress(label);Ok(())},||Ok(()),prevalidate,
+        |key|markers.begin(key),|key|markers.finish(key),execute_member,|_,_|{})
 }
 
 /// Resolve a relative path strictly inside `install_dir` (no `..`, no absolute
@@ -306,42 +386,72 @@ fn resolve_inside_install_dir(install_dir: &Path, rel: &str) -> Option<PathBuf> 
 /// The game's scripts: the one its app info names, and any other
 /// `installscript` files near the top of its folder (most games only flag
 /// theirs in the depot manifest).
-fn find(app: &OwnedApp, install_dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Some(rel) = &app.install_script {
-        if let Some(p) = resolve_inside_install_dir(install_dir, rel) {
-            out.push(p);
-        } else {
-            tracing::warn!("ignoring unsafe install_script path {:?} for app {}", rel, app.app_id);
-        }
-    }
-    walk(install_dir, 0, &mut out);
-    out.sort();
-    out.dedup();
-    out
-}
-
-fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-    let Ok(read) = std::fs::read_dir(dir) else { return };
-    for e in read.flatten() {
-        let path = e.path();
-        let Ok(kind) = e.file_type() else { continue };
-        if kind.is_dir() && depth < 3 {
-            walk(&path, depth + 1, out);
-        } else if kind.is_file() && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("vdf")) && is_script(&path) {
-            out.push(path);
-        }
-    }
-}
-
-/// Starts with the `"installscript"` key (any case)?
-fn is_script(path: &Path) -> bool {
+const MAX_SCRIPT: u64=2*1024*1024;
+fn read_script(path:&Path)->Result<String,&'static str>{
     use std::io::Read;
-    let mut head = [0u8; 256];
-    let Ok(n) = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) else { return false };
-    let text = String::from_utf8_lossy(&head[..n]);
-    let text = text.trim_start_matches('\u{feff}').trim_start();
-    text.get(..15).is_some_and(|t| t.eq_ignore_ascii_case("\"installscript\""))
+    let before=std::fs::symlink_metadata(path).map_err(|_|DISCOVERY_FAILED)?;
+    if !before.is_file()||before.file_type().is_symlink()||before.len()>MAX_SCRIPT{return Err(DISCOVERY_FAILED);}
+    let file=std::fs::File::open(path).map_err(|_|DISCOVERY_FAILED)?;
+    let mut data=Vec::new();
+    file.take(MAX_SCRIPT+1).read_to_end(&mut data).map_err(|_|DISCOVERY_FAILED)?;
+    if data.len() as u64!=before.len()||data.len() as u64>MAX_SCRIPT{return Err(DISCOVERY_FAILED);}
+    String::from_utf8(data).map_err(|_|DISCOVERY_FAILED)
+}
+fn script_name(path:&Path)->bool{
+    path.file_name().and_then(|s|s.to_str()).is_some_and(|n|n.chars().filter(|c|c.is_ascii_alphanumeric()).map(|c|c.to_ascii_lowercase()).collect::<String>().contains("installscript"))
+}
+fn find_checked(app:&OwnedApp,install_dir:&Path)->Result<Vec<PathBuf>,&'static str>{
+    let mut out=Vec::new();
+    if let Some(rel)=&app.install_script{
+        out.push(resolve_inside_install_dir(install_dir,rel).ok_or(DISCOVERY_FAILED)?);
+    }
+    let mut count=0usize;
+    walk_checked(install_dir,0,&mut count,&mut out)?;
+    out.sort();out.dedup();Ok(out)
+}
+fn walk_checked(dir:&Path,depth:u32,count:&mut usize,out:&mut Vec<PathBuf>)->Result<(),&'static str>{
+    for entry in std::fs::read_dir(dir).map_err(|_|DISCOVERY_FAILED)?{
+        let entry=entry.map_err(|_|DISCOVERY_FAILED)?;
+        *count+=1;if *count>100_000{return Err(DISCOVERY_FAILED);}
+        let path=entry.path();
+        let kind=entry.file_type().map_err(|_|DISCOVERY_FAILED)?;
+        let vdf=path.extension().is_some_and(|x|x.eq_ignore_ascii_case("vdf"));
+        if kind.is_symlink()&&(vdf||script_name(&path)){return Err(DISCOVERY_FAILED);}
+        if kind.is_dir()&&script_name(&path){return Err(DISCOVERY_FAILED);}
+        if kind.is_dir()&&depth<3{walk_checked(&path,depth+1,count,out)?;}
+        else if kind.is_file()&&vdf{
+            let text=read_script(&path)?;
+            // Recognize comments/BOM before the key and reject an explicitly
+            // script-like corrupt file instead of silently ignoring it.
+            if script_name(&path)||text.to_ascii_lowercase().contains("installscript"){
+                let kv=parse_script(&text)?;
+                if object_field(&kv,"installscript")?.is_some(){out.push(path);}
+                else if script_name(&path){return Err(PLAN_FAILED);}
+            }
+        }else if script_name(&path){return Err(DISCOVERY_FAILED);}
+    }
+    Ok(())
+}
+fn parse_script(text:&str)->Result<vdf::Obj,&'static str>{
+    let text=text.trim_start_matches('\u{feff}');
+    let lower=text.to_ascii_lowercase();
+    if text.trim().is_empty()||text.contains('\0')||lower.contains("#include")||lower.contains("#base"){return Err(PLAN_FAILED);}
+    vdf::parse(text).map_err(|_|PLAN_FAILED)
+}
+fn field<'a>(o:&'a vdf::Obj,key:&str)->Result<Option<&'a vdf::Value>,&'static str>{
+    let mut entries=o.iter().filter(|(k,_)|k.eq_ignore_ascii_case(key));
+    let first=entries.next().map(|(_,v)|v);
+    if entries.next().is_some(){return Err(PLAN_FAILED);}Ok(first)
+}
+fn object_field<'a>(o:&'a vdf::Obj,key:&str)->Result<Option<&'a vdf::Obj>,&'static str>{
+    field(o,key)?.map(|v|v.as_obj().ok_or(PLAN_FAILED)).transpose()
+}
+fn str_field<'a>(o:&'a vdf::Obj,key:&str)->Result<Option<&'a str>,&'static str>{
+    field(o,key)?.map(|v|v.as_str().ok_or(PLAN_FAILED)).transpose()
+}
+fn unique_fields(o:&vdf::Obj)->Result<(),&'static str>{
+    let mut names=BTreeSet::new();
+    if o.iter().all(|(name,_)|names.insert(name.to_ascii_lowercase())){Ok(())}else{Err(PLAN_FAILED)}
 }
 
 /// Where "already done" applies: the whole PC on Windows, the game's
@@ -350,49 +460,118 @@ fn scope(app: AppId) -> String {
     if cfg!(windows) { "pc".into() } else { format!("app{app}") }
 }
 
-fn plan(root: &vdf::Obj, script: &Path, install_dir: &Path, scope: &str, app: &OwnedApp, done: &BTreeSet<String>) -> Vec<Step> {
-    let mut steps = Vec::new();
-    let vars = Vars::new(install_dir);
-    // Registry keys: once per script version.
-    if let Some(reg) = root.obj("registry") {
-        let stamp = std::fs::metadata(script).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-        let key = format!("{scope}|reg|{}|{stamp}", script.display());
-        let text = reg_file(reg, &vars);
-        if !done.contains(&key) && text.lines().count() > 2 {
-            steps.push(Step { label: "Registry".into(), key, kind: Kind::Registry(text) });
-        }
+#[allow(clippy::too_many_arguments)]
+fn plan_checked(root:&vdf::Obj,script:&Path,text:&str,install_dir:&Path,scope:&str,_app:&OwnedApp,done:&BTreeSet<String>,
+    markers:&MarkerStore,mut has_run:impl FnMut(&str,&str)->Result<Option<u64>,&'static str>)->Result<(Vec<Step>,bool),&'static str>{
+    unique_fields(root)?;
+    for (name,_) in root.iter(){
+        if !["registry","run process","run process on uninstall"].iter().any(|k|name.eq_ignore_ascii_case(k)){return Err(PLAN_FAILED);}
     }
-    let Some(runs) = root.obj("run process") else { return steps };
-    for (name, v) in runs.iter() {
-        let Some(o) = v.as_obj() else { continue };
-        if !os_ok(o) {
-            continue;
-        }
-        let has_run = o.str("hasrunkey").unwrap_or_default();
-        let key = format!("{scope}|run|{}|{name}", if has_run.is_empty() { script.display().to_string() } else { has_run.to_lowercase() });
-        let minimum = o.u64("minimumhasrunvalue").unwrap_or(1);
-        if done.contains(&key) || (!has_run.is_empty() && has_run_value(app, install_dir, has_run, name).is_some_and(|v| v >= minimum)) {
-            continue;
-        }
-        let mut procs = Vec::new();
-        for n in 1.. {
-            let Some(process) = o.str(&format!("process {n}")) else { break };
-            let Some(exe) = vars.real_path(&vars.expand(process)) else {
-                tracing::warn!("install script step {name}: refusing unsafe process path {:?}", process);
-                continue;
-            };
-            let args = vars.expand(o.str(&format!("command {n}")).unwrap_or_default());
-            if !exe.is_file() {
-                tracing::debug!("install script step {name}: {} isn't there", exe.display());
-                continue;
+    let mut steps=Vec::new();let mut applicable=false;
+    let vars=Vars::new(install_dir);
+    let proof=digest(text.as_bytes());
+    if let Some(reg)=object_field(root,"registry")?{
+        validate_registry(reg,&vars)?;
+        let generated=reg_file(reg,&vars);
+        if generated.lines().count()>2{
+            applicable=true;
+            let stamp=std::fs::metadata(script).and_then(|m|m.modified()).ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d|d.as_secs()).ok_or(DISCOVERY_FAILED)?;
+            let key=format!("{scope}|reg|{}|{stamp}",script.display());
+            if !done.contains(&key){
+                markers.require_unstarted(&key)?;
+                steps.push(Step{label:"Registry".into(),key,kind:Kind::Registry(generated),script:script.to_path_buf(),script_digest:proof});
             }
-            procs.push((exe, args));
-        }
-        if !procs.is_empty() {
-            steps.push(Step { label: name.to_string(), key, kind: Kind::Run(procs) });
         }
     }
-    steps
+    if let Some(runs)=object_field(root,"run process")?{
+        unique_fields(runs)?;
+        for (name,v) in runs.iter(){
+            let o=v.as_obj().ok_or(PLAN_FAILED)?;
+            unique_fields(o)?;
+            if let Some(req)=object_field(o,"requirement_os")?{
+                unique_fields(req)?;
+                if req.iter().any(|(k,_)|!k.eq_ignore_ascii_case("is64bitwindows")){return Err(PLAN_FAILED);}
+                if let Some(bit)=str_field(req,"is64bitwindows")?{
+                    if !matches!(bit.trim(),"0"|"1"){return Err(PLAN_FAILED);}
+                    if bit.trim()=="0"{continue;}
+                }
+            }
+            applicable=true;
+            let has_run_key=str_field(o,"hasrunkey")?.unwrap_or_default();
+            if !has_run_key.is_empty()&&!is_safe_reg_key(has_run_key){return Err(PLAN_FAILED);}
+            if has_reg_control(name){return Err(PLAN_FAILED);}
+            let minimum=str_field(o,"minimumhasrunvalue")?.map(|v|v.trim().parse::<u64>().ok().filter(|n|*n>0).ok_or(PLAN_FAILED)).transpose()?.unwrap_or(1);
+            let key=format!("{scope}|run|{}|{name}",if has_run_key.is_empty(){script.display().to_string()}else{has_run_key.to_lowercase()});
+            // Validate all actual members before considering a persisted
+            // completion record; a shortened/partially parsed group is invalid.
+            let mut procs=Vec::new();
+            let mut indexes=BTreeSet::new();let mut commands=BTreeSet::new();
+            for (key,v) in o.iter(){
+                let lower=key.to_ascii_lowercase();
+                if let Some((field,index))=lower.split_once(' ').filter(|(field,_)|matches!(*field,"process"|"command")){
+                    let n=index.parse::<usize>().ok().filter(|n|(1..=64).contains(n)&&n.to_string()==index).ok_or(PLAN_FAILED)?;
+                    if v.as_str().is_none(){return Err(PLAN_FAILED);}
+                    if field=="process"{indexes.insert(n);}else{commands.insert(n);}
+                }else if !["hasrunkey","minimumhasrunvalue","requirement_os"].contains(&lower.as_str()){
+                    return Err(PLAN_FAILED);
+                }
+            }
+            if indexes.is_empty()||!indexes.iter().copied().eq(1..=indexes.len())||!commands.is_subset(&indexes){return Err(PLAN_FAILED);}
+            for n in indexes{
+                let process=str_field(o,&format!("process {n}"))?.ok_or(PLAN_FAILED)?;
+                let exe=vars.real_path(&vars.expand(process)).ok_or(PLAN_FAILED)?;
+                let args=vars.expand(str_field(o,&format!("command {n}"))?.unwrap_or_default());
+                if args.contains(['\0','\r','\n'])||args.chars().filter(|c|*c=='"').count()%2!=0{return Err(PLAN_FAILED);}
+                procs.push((exe,args));
+            }
+            if done.contains(&key){continue;}
+            // A durable unresolved attempt is never overridden by a later
+            // opaque HasRunKey result for just one member of the group.
+            markers.require_unstarted(&key)?;
+            if !has_run_key.is_empty()&&has_run(has_run_key,name)?.is_some_and(|v|v>=minimum){continue;}
+            steps.push(Step{label:name.to_owned(),key,kind:Kind::Run(procs),script:script.to_path_buf(),script_digest:proof});
+        }
+    }
+    Ok((steps,applicable))
+}
+
+fn validate_registry(reg:&vdf::Obj,vars:&Vars)->Result<(),&'static str>{
+    unique_fields(reg)?;
+    fn values(o:&vdf::Obj,vars:&Vars)->Result<(),&'static str>{
+        unique_fields(o)?;
+        for (kind,value) in o.iter(){
+            if !kind.eq_ignore_ascii_case("string")&&!kind.eq_ignore_ascii_case("dword"){return Err(PLAN_FAILED);}
+            let rows=value.as_obj().ok_or(PLAN_FAILED)?;
+            unique_fields(rows)?;
+            for (name,val) in rows.iter(){
+                let val=val.as_str().ok_or(PLAN_FAILED)?;
+                if has_reg_control(name){return Err(PLAN_FAILED);}
+                if kind.eq_ignore_ascii_case("string"){
+                    if has_reg_control(&vars.expand(val)){return Err(PLAN_FAILED);}
+                }else{
+                    let n=val.trim().parse::<i64>().map_err(|_|PLAN_FAILED)?;
+                    if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&n){return Err(PLAN_FAILED);}
+                }
+            }
+        }
+        Ok(())
+    }
+    for (key,v) in reg.iter(){
+        if !is_safe_reg_key(key){return Err(PLAN_FAILED);}
+        let o=v.as_obj().ok_or(PLAN_FAILED)?;
+        unique_fields(o)?;
+        let mut standard=vdf::Obj::default();
+        for (kind,val) in o.iter(){
+            if kind.eq_ignore_ascii_case("english"){values(val.as_obj().ok_or(PLAN_FAILED)?,vars)?;}
+            else if crate::game_language::platform_key(kind)&&!kind.eq_ignore_ascii_case("english"){
+                // Non-English sections are intentionally non-applicable,
+                // preserving the existing English-only execution boundary.
+                if val.as_obj().is_none(){return Err(PLAN_FAILED);}
+            }else{standard.0.push((kind.to_owned(),val.clone()));}
+        }
+        values(&standard,vars)?;
+    }
+    Ok(())
 }
 
 /// `Requirement_OS`: only "64-bit Windows" (or 32-bit) matters here; the
@@ -530,35 +709,78 @@ fn esc(s: &str) -> String {
 }
 
 /// The value `name` under a `HasRunKey` (Steam sets it once a step ran).
-fn has_run_value(app: &OwnedApp, install_dir: &Path, key: &str, name: &str) -> Option<u64> {
+fn has_run_value_checked(app:&OwnedApp,install_dir:&Path,key:&str,name:&str)->Result<Option<u64>,&'static str>{
+    if !is_safe_reg_key(key)||has_reg_control(name){return Err(PLAN_FAILED);}
     #[cfg(windows)]
     {
-        let _ = (app, install_dir);
-        let out = quiet(Command::new("reg").args(["query", key, "/v", name, "/reg:32"]))
-            .stdout(std::process::Stdio::piped())
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let hex = text.lines().find(|l| l.contains("REG_DWORD"))?.split_whitespace().last()?;
-        return u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok();
+        let _=(app,install_dir);
+        // Query only the same 32-bit registry view as the original reg query.
+        // Unlike reg.exe's generic exit 1, Win32 distinguishes absent from
+        // denied/unreadable state. No writes or elevation.
+        #[link(name="advapi32")]
+        unsafe extern "system"{
+            fn RegOpenKeyExW(key:isize,sub:*const u16,options:u32,access:u32,result:*mut isize)->i32;
+            fn RegQueryValueExW(key:isize,name:*const u16,reserved:*mut u32,kind:*mut u32,data:*mut u8,size:*mut u32)->i32;
+            fn RegCloseKey(key:isize)->i32;
+        }
+        let (hive,sub)=key.split_once('\\').ok_or(PLAN_FAILED)?;
+        let hive=if hive.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE"){0x80000002u32 as i32 as isize}
+            else if hive.eq_ignore_ascii_case("HKEY_CURRENT_USER"){0x80000001u32 as i32 as isize}else{return Err(PLAN_FAILED);};
+        let wide=|v:&str|v.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
+        let sub=wide(sub);let name=wide(name);let mut handle=0isize;
+        let rc=unsafe{RegOpenKeyExW(hive,sub.as_ptr(),0,0x0200|1,&mut handle)};
+        if matches!(rc,2|3){return Ok(None);}
+        if rc!=0||handle==0{return Err(MARKER_READ_FAILED);}
+        let mut kind=0u32;let mut value=0u32;let mut size=4u32;
+        let rc=unsafe{RegQueryValueExW(handle,name.as_ptr(),std::ptr::null_mut(),&mut kind,(&mut value as *mut u32).cast(),&mut size)};
+        unsafe{RegCloseKey(handle);}
+        if matches!(rc,2|3){Ok(None)}
+        else if rc==0&&kind==4&&size==4{Ok(Some(u64::from(value)))}
+        else{Err(MARKER_READ_FAILED)}
     }
     #[cfg(not(windows))]
     {
-        // The prefix's registry files: HKLM in system.reg, HKCU in user.reg.
-        let pfx = local::compat::compat_data(install_dir, app.app_id)?.join("pfx");
-        let (file, sub) = match key.split_once('\\') {
-            Some((hive, sub)) if hive.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE") => ("system.reg", sub),
-            Some((hive, sub)) if hive.eq_ignore_ascii_case("HKEY_CURRENT_USER") => ("user.reg", sub),
-            _ => return None,
+        let pfx=local::compat::compat_data(install_dir,app.app_id).ok_or(PLAN_FAILED)?.join("pfx");
+        let (file,sub)=match key.split_once('\\'){
+            Some((hive,sub)) if hive.eq_ignore_ascii_case("HKEY_LOCAL_MACHINE")=>("system.reg",sub),
+            Some((hive,sub)) if hive.eq_ignore_ascii_case("HKEY_CURRENT_USER")=>("user.reg",sub),
+            _=>return Err(PLAN_FAILED),
         };
-        let text = std::fs::read_to_string(pfx.join(file)).ok()?;
-        // Steam writes the 32-bit view (Wow6432Node); look in both.
-        let wow = match sub.split_once('\\') {
-            Some((first, rest)) if first.eq_ignore_ascii_case("software") => format!("Software\\Wow6432Node\\{rest}"),
-            _ => sub.to_string(),
+        match std::fs::symlink_metadata(&pfx){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+            Ok(m) if m.is_dir()&&!m.file_type().is_symlink()=>{},
+            _=>return Err(MARKER_READ_FAILED),
+        }
+        let path=pfx.join(file);
+        let meta=std::fs::symlink_metadata(&path).map_err(|_|MARKER_READ_FAILED)?;
+        if !meta.is_file()||meta.file_type().is_symlink()||meta.len()>64*1024*1024{return Err(MARKER_READ_FAILED);}
+        let text=std::fs::read_to_string(path).map_err(|_|MARKER_READ_FAILED)?;
+        let wow=match sub.split_once('\\'){
+            Some((first,rest)) if first.eq_ignore_ascii_case("software")=>format!("Software\\Wow6432Node\\{rest}"),
+            _=>sub.to_string(),
         };
-        [sub.to_string(), wow].iter().find_map(|k| reg_text_dword(&text, k, name))
+        let direct=reg_text_dword_checked(&text,sub,name)?;
+        let redirected=reg_text_dword_checked(&text,&wow,name)?;
+        Ok(redirected.or(direct))
     }
+}
+#[cfg(not(windows))]
+fn reg_text_dword_checked(text:&str,key:&str,name:&str)->Result<Option<u64>,&'static str>{
+    let header=format!("[{}]",key.replace('\\',"\\\\")).to_ascii_lowercase();
+    let want=format!("\"{}\"=",esc(name)).to_ascii_lowercase();
+    let mut in_key=false;let mut found=None;
+    for line in text.lines(){
+        if line.starts_with('['){in_key=line.to_ascii_lowercase().starts_with(&header);continue;}
+        if !in_key{continue;}
+        let lower=line.to_ascii_lowercase();
+        if let Some(value)=lower.strip_prefix(&want){
+            if found.is_some(){return Err(MARKER_READ_FAILED);}
+            let hex=value.strip_prefix("dword:").ok_or(MARKER_READ_FAILED)?.trim();
+            let n=u32::from_str_radix(hex,16).map_err(|_|MARKER_READ_FAILED)?;
+            found=Some(u64::from(n));
+        }
+    }
+    Ok(found)
 }
 
 /// A dword in a Wine `.reg` file (`[Key\\Sub] …` then `"name"=dword:…`).
@@ -581,11 +803,15 @@ fn import(app: &OwnedApp, install_dir: &Path, text: &str) -> Result<(), String> 
         {
             let _ = install_dir;
             let path = file.display().to_string();
-            let status = quiet(Command::new("reg").args(["import", &path, "/reg:32"])).status().map_err(|e| e.to_string())?;
-            if status.success() {
-                return Ok(());
-            }
-            return elevated::run_wait(Path::new("reg.exe"), &format!("import \"{path}\" /reg:32"), &data_dir());
+            // A nonzero import can have applied earlier registry values.
+            // Do not blindly repeat it elevated. Only a verified pre-spawn
+            // ERROR_ELEVATION_REQUIRED may take the existing elevation path.
+            return match quiet(Command::new("reg").args(["import",&path,"/reg:32"])).status(){
+                Ok(status) if status.success()=>Ok(()),
+                Ok(_)=>Err("registry import failed or partially applied".into()),
+                Err(e) if e.raw_os_error()==Some(740)=>elevated::run_wait(Path::new("reg.exe"),&format!("import \"{path}\" /reg:32"),&data_dir()),
+                Err(e)=>Err(e.to_string()),
+            };
         }
         #[cfg(not(windows))]
         {
@@ -693,18 +919,80 @@ fn data_dir() -> PathBuf {
     dir
 }
 
-fn done_file() -> PathBuf {
-    data_dir().join("install-scripts.txt")
-}
-
-fn load_done() -> BTreeSet<String> {
-    std::fs::read_to_string(done_file()).map(|t| t.lines().map(String::from).collect()).unwrap_or_default()
-}
-
-fn mark_done(key: &str) {
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(done_file()) {
-        let _ = writeln!(f, "{key}");
+const MAX_MARKER_BYTES:u64=16*1024*1024;
+struct MarkerStore{dir:PathBuf}
+impl MarkerStore{
+    fn production()->Result<Self,&'static str>{
+        let dir=directories::ProjectDirs::from("dev","SteamInRust","SteamInRust").map(|d|d.data_dir().to_path_buf()).ok_or(MARKER_READ_FAILED)?;
+        Ok(Self{dir})
+    }
+    fn done_path(&self)->PathBuf{self.dir.join("install-scripts.txt")}
+    fn attempt_dir(&self)->PathBuf{self.dir.join("install-script-attempts")}
+    fn key_valid(key:&str)->bool{!key.is_empty()&&key.len()<=8192&&!key.chars().any(char::is_control)}
+    fn attempt_path(&self,key:&str)->Result<PathBuf,&'static str>{
+        if !Self::key_valid(key){return Err(PLAN_FAILED);}
+        let hash=digest(key.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+        Ok(self.attempt_dir().join(format!("{hash}.started")))
+    }
+    fn load_done(&self)->Result<BTreeSet<String>,&'static str>{
+        use std::io::Read;
+        let path=self.done_path();
+        let meta=match std::fs::symlink_metadata(&path){
+            Ok(m)=>m,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(BTreeSet::new()),Err(_)=>return Err(MARKER_READ_FAILED),
+        };
+        if !meta.is_file()||meta.file_type().is_symlink()||meta.len()>MAX_MARKER_BYTES{return Err(MARKER_READ_FAILED);}
+        let mut data=String::new();
+        std::fs::File::open(path).map_err(|_|MARKER_READ_FAILED)?.take(MAX_MARKER_BYTES+1).read_to_string(&mut data).map_err(|_|MARKER_READ_FAILED)?;
+        if data.len() as u64!=meta.len()||(!data.is_empty()&&!data.ends_with('\n')){return Err(MARKER_READ_FAILED);}
+        if data.lines().any(|key|!Self::key_valid(key)){return Err(MARKER_READ_FAILED);}
+        Ok(data.lines().map(str::to_owned).collect())
+    }
+    fn require_unstarted(&self,key:&str)->Result<(),&'static str>{
+        match std::fs::symlink_metadata(self.attempt_path(key)?){
+            Ok(_)=>Err(PREVIOUS_UNCONFIRMED),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),
+            Err(_)=>Err(MARKER_READ_FAILED),
+        }
+    }
+    fn sync_dir(path:&Path)->Result<(),&'static str>{
+        #[cfg(unix)]
+        {std::fs::File::open(path).and_then(|f|f.sync_all()).map_err(|_|MARKER_WRITE_FAILED)?;}
+        #[cfg(not(unix))]
+        let _=path;
+        Ok(())
+    }
+    fn begin(&self,key:&str)->Result<(),&'static str>{
+        use std::io::Write;
+        let _lock=MARKERS.lock().map_err(|_|MARKER_WRITE_FAILED)?;
+        if self.load_done()?.contains(key){return Err(MARKER_READ_FAILED);}
+        self.require_unstarted(key)?;
+        let dir=self.attempt_dir();
+        std::fs::create_dir_all(&dir).map_err(|_|MARKER_WRITE_FAILED)?;
+        let meta=std::fs::symlink_metadata(&dir).map_err(|_|MARKER_WRITE_FAILED)?;
+        if !meta.is_dir()||meta.file_type().is_symlink(){return Err(MARKER_WRITE_FAILED);}
+        let path=self.attempt_path(key)?;
+        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|_|MARKER_WRITE_FAILED)?;
+        // Any failure leaves the fence intact. Never remove and replay an
+        // uncertain attempt. Sync before allowing the first member to start.
+        file.write_all(key.as_bytes()).and_then(|_|file.sync_all()).map_err(|_|MARKER_WRITE_FAILED)?;
+        Self::sync_dir(&dir)?;Self::sync_dir(&self.dir)?;
+        if let Some(parent)=self.dir.parent(){Self::sync_dir(parent)?;}
+        if std::fs::read_to_string(&path).ok().as_deref()!=Some(key){return Err(MARKER_WRITE_FAILED);}
+        Ok(())
+    }
+    fn finish(&self,key:&str)->Result<(),&'static str>{
+        use std::io::Write;
+        let _lock=MARKERS.lock().map_err(|_|MARKER_WRITE_FAILED)?;
+        let path=self.attempt_path(key)?;
+        if std::fs::read_to_string(path).ok().as_deref()!=Some(key){return Err(PREVIOUS_UNCONFIRMED);}
+        let done=self.load_done()?;
+        if !done.contains(key){
+            let mut file=std::fs::OpenOptions::new().create(true).append(true).open(self.done_path()).map_err(|_|MARKER_WRITE_FAILED)?;
+            file.write_all(format!("{key}\n").as_bytes()).and_then(|_|file.sync_all()).map_err(|_|MARKER_WRITE_FAILED)?;
+            Self::sync_dir(&self.dir)?;
+        }
+        if !self.load_done()?.contains(key){return Err(MARKER_READ_FAILED);}
+        Ok(())
     }
 }
 
@@ -782,12 +1070,13 @@ mod elevated {
         if info.process != 0 {
             // SAFETY: a process handle we own (SEE_MASK_NOCLOSEPROCESS).
             unsafe {
-                WaitForSingleObject(info.process, u32::MAX);
-                got_code = GetExitCodeProcess(info.process, &mut exit_code) != 0;
+                got_code = WaitForSingleObject(info.process, u32::MAX)==0
+                    && GetExitCodeProcess(info.process, &mut exit_code) != 0;
                 CloseHandle(info.process);
             }
         }
-        if got_code && !super::installer_exit_ok(Some(exit_code as i32)) {
+        if !got_code {return Err("installer process completion could not be confirmed".into());}
+        if !super::installer_exit_ok(Some(exit_code as i32)) {
             return Err(format!("{} exited with code {exit_code}", exe.display()));
         }
         Ok(())
@@ -797,6 +1086,75 @@ mod elevated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthetic_plan()->Pending{
+        Pending{app:OwnedApp{app_id:42,..Default::default()},install_dir:PathBuf::from("fixture-only"),
+            root:PathBuf::from("fixture-only"),steps:vec![Step{label:"fake".into(),key:"fixture|group".into(),
+                kind:Kind::Run(vec![(PathBuf::from("fake-1.exe"),String::new()),(PathBuf::from("fake-2.exe"),String::new())]),
+                script:PathBuf::from("fixture.vdf"),script_digest:[0;20]}]}
+    }
+
+    #[test]
+    fn w16_checked_member_and_marker_failures_never_commit_reduced_group(){
+        let p=synthetic_plan();
+        let partial=execute_checked_with(&p,|_|Ok(()),||Ok(()),|_,_|Ok(()),|_|Ok(()),
+            |_|panic!("partial group must not mark complete"),|_,_,index|if index==0{Ok(())}else{Err("fixture".into())},|_,_|{});
+        assert_eq!(partial,RunOutcome::PartialFailure{completed:1,reason:MEMBER_FAILED});
+        let unconfirmed=execute_checked_with(&p,|_|Ok(()),||Ok(()),|_,_|Ok(()),|_|Ok(()),
+            |_|Err(MARKER_WRITE_FAILED),|_,_,_|Ok(()),|_,_|{});
+        assert_eq!(unconfirmed,RunOutcome::ExecutedUnconfirmed{completed:2,reason:EXECUTED_UNCONFIRMED});
+        // Read-only or ENOSPC before the durable start means no member at all.
+        let denied=execute_checked_with(&p,|_|Ok(()),||Ok(()),|_,_|Ok(()),|_|Err(MARKER_WRITE_FAILED),
+            |_|panic!("no marker after refused start"),|_,_,_|panic!("no execution before durable start"),|_,_|{});
+        assert_eq!(denied,RunOutcome::Rejected(MARKER_WRITE_FAILED));
+        let completed=execute_checked_with(&p,|_|Ok(()),||Ok(()),|_,_|Ok(()),|_|Ok(()),|_|Ok(()),|_,_,_|Ok(()),|_,_|{});
+        assert_eq!(completed,RunOutcome::Completed);
+        assert!(unconfirmed.into_result().is_err());
+    }
+
+    #[test]
+    fn w16_attempt_fence_survives_new_store_and_done_readback(){
+        let sandbox=tempfile::tempdir().unwrap();
+        let store=MarkerStore{dir:sandbox.path().join("markers")};
+        let key="fixture|script|group";
+        store.begin(key).unwrap();
+        let restarted=MarkerStore{dir:store.dir.clone()};
+        assert_eq!(restarted.require_unstarted(key),Err(PREVIOUS_UNCONFIRMED));
+        assert!(restarted.begin(key).is_err());
+        assert!(!restarted.load_done().unwrap().contains(key));
+        // Only after all simulated members succeeded can the persistent marker
+        // be written and read back; an unresolved fence remains on disk.
+        restarted.finish(key).unwrap();
+        assert!(MarkerStore{dir:store.dir.clone()}.load_done().unwrap().contains(key));
+        assert!(restarted.begin(key).is_err());
+        let unknown="fixture|second";
+        restarted.begin(unknown).unwrap();
+        assert!(MarkerStore{dir:store.dir.clone()}.require_unstarted(unknown).is_err());
+    }
+
+    #[test]
+    fn w16_malformed_script_and_missing_or_gap_member_refuse_whole_plan(){
+        let sandbox=tempfile::tempdir().unwrap();
+        let root=std::fs::canonicalize(sandbox.path()).unwrap();
+        let script=root.join("installscript.vdf");
+        let app=OwnedApp{app_id:42,..Default::default()};
+        std::fs::write(&script,"\"InstallScript\" {").unwrap();
+        assert!(find_checked(&app,&root).is_err());
+        std::fs::write(root.join("first.exe"),b"fixture not executable").unwrap();
+        for text in [
+            r#""InstallScript" {"Run Process" {"Demo" {"Process 1" "%INSTALLDIR%/first.exe" "Process 2" "%INSTALLDIR%/missing.exe"}}}"#,
+            r#""InstallScript" {"Run Process" {"Demo" {"Process 1" "%INSTALLDIR%/first.exe" "Process 3" "%INSTALLDIR%/first.exe"}}}"#,
+            r#""InstallScript" {"Run Process" {"Demo" {"Process 1" "%INSTALLDIR%/first.exe" "Command 2" "orphan"}}}"#,
+            r#""InstallScript" {"Registry" {"HKEY_LOCAL_MACHINE\\Software\\Demo" {"dword" {"Bad" "not-a-dword"}}}}"#,
+        ]{
+            std::fs::write(&script,text).unwrap();
+            let doc=parse_script(text).unwrap();
+            let markers=MarkerStore{dir:root.join("synthetic-markers")};
+            assert!(plan_checked(doc.obj("installscript").unwrap(),&script,text,&root,"fixture",&app,
+                &BTreeSet::new(),&markers,|_,_|panic!("must validate before HasRunKey")).is_err());
+        }
+    }
+
 
     #[test]
     fn w114_private_qa_scope_and_declared_script_fail_closed_without_probing() {

@@ -19,14 +19,85 @@ const BATTERY_TEXT_SAVE_ERROR: &str = "aurora_battery_percentage_display_save_er
 const SLEEP_SAVE_ERROR: &str = "aurora_power_sleep_save_error";
 #[cfg(target_os = "linux")]
 const POWER_SENSOR_KEY: &str = "aurora_power_sensor_readback";
-static CHARGE_PREFERENCE_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-#[cfg(target_os = "linux")]
-static CHARGE_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(target_os = "linux")]
-static CHARGE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-#[cfg(target_os = "linux")]
-static CHARGE_REPLY: std::sync::Mutex<Option<(u64, bool)>> = std::sync::Mutex::new(None);
-
+static CHARGE_PREFERENCE_SAVED: std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(true);
+static CHARGE_REQUEST:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static CHARGE_PREF_SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
+const CHARGE_CAP_TTL:Duration=Duration::from_secs(15);
+#[derive(Clone)]
+struct ChargeProbeMemo {
+    request:Instant, running:bool, observed:Option<(Instant,armada_power::ChargeProbe)>,
+}
+#[derive(Clone)]
+struct ChargeJournal {
+    request:armada_power::ChargeRequest, result:Option<armada_power::ChargeResult>,
+}
+fn cap_key()->Id{Id::unique("w16-charge-capability")}
+fn journal_key()->Id{Id::unique("w16-charge-request")}
+fn charge_journal(ctx:&egui::Context)->Option<ChargeJournal>{
+    let seq=CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire);
+    ctx.data(|d|d.get_temp::<ChargeJournal>(journal_key())).filter(|j|j.request.ticket==seq)
+}
+fn charge_pending(ctx:&egui::Context)->bool{charge_journal(ctx).is_some_and(|j|j.result.is_none())}
+#[derive(Clone)]
+enum ChargeView { Waiting, Stale, Probe(armada_power::ChargeProbe) }
+impl ChargeView {
+    fn writable(&self)->Option<&armada_power::ChargeCapability>{
+        match self{Self::Probe(armada_power::ChargeProbe::Writable(c))=>Some(c),_=>None}
+    }
+    fn message(&self)->&'static str{
+        use armada_power::ChargeProbe::*;
+        match self{
+            Self::Waiting=>t!("Checking charge limit capability…"),
+            Self::Stale=>t!("Charge limit observation expired"),
+            Self::Probe(Unknown)=>t!("Charge limit capability unknown"),
+            Self::Probe(Unsupported)=>t!("Charge limit unsupported on this kernel"),
+            Self::Probe(ReadOnly(_))=>t!("Charge limit read-only; control unavailable"),
+            Self::Probe(Writable(_))=>t!("Charge limit control available"),
+        }
+    }
+}
+fn current_charge_view(ctx:&egui::Context)->ChargeView{
+    #[cfg(not(target_os="linux"))]
+    {let _=ctx;ChargeView::Probe(armada_power::ChargeProbe::Unsupported)}
+    #[cfg(target_os="linux")]
+    {
+        let Some(m)=ctx.data(|d|d.get_temp::<ChargeProbeMemo>(cap_key()))else{return ChargeView::Waiting;};
+        match m.observed{
+            None=>ChargeView::Waiting,
+            Some((at,value)) if !m.running && at.elapsed()<CHARGE_CAP_TTL=>ChargeView::Probe(value),
+            Some(_)=>ChargeView::Stale,
+        }
+    }
+}
+fn refresh_charge_probe(f:&Frame,ctx:&egui::Context)->ChargeView{
+    #[cfg(target_os="linux")]
+    if !f.app.demo&&!charge_pending(ctx){
+        let now=Instant::now();
+        let launch=ctx.data_mut(|d|{
+            let old=d.get_temp::<ChargeProbeMemo>(cap_key());
+            let due=old.as_ref().is_none_or(|m|if m.running{
+                now.saturating_duration_since(m.request)>=Duration::from_secs(30)
+            }else{m.observed.as_ref().is_none_or(|(at,_)|now.saturating_duration_since(*at)>=CHARGE_CAP_TTL)});
+            if due{d.insert_temp(cap_key(),ChargeProbeMemo{request:now,running:true,observed:old.and_then(|m|m.observed)});}
+            due
+        });
+        if launch{
+            let ctx=ctx.clone();
+            f.app._rt.spawn_blocking(move||{
+                let value=armada_power::probe_charge_capability();
+                ctx.data_mut(|d|{
+                    if d.get_temp::<ChargeProbeMemo>(cap_key()).is_some_and(|m|m.request==now&&m.running){
+                        d.insert_temp(cap_key(),ChargeProbeMemo{request:now,running:false,observed:Some((Instant::now(),value))});
+                    }
+                });
+                ctx.request_repaint();
+            });
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+    let _=f;
+    current_charge_view(ctx)
+}
 
 pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     if !bp.settings.charge_limit_loaded {
@@ -170,80 +241,68 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             value: reason,
         });
     }
-    let charge_limit_supported = bp
-        .settings
-        .hw_probe
-        .as_ref()
-        .is_some_and(|(_, hw)| hw.charge_limit.supported);
-    if charge_limit_supported {
-        let pol = bp.settings.charge_limit_policy.sanitized();
-        let pct = pol.threshold_pct;
-        let thresh_label = t!("Charge limit threshold ({pct}%)", pct = pct);
-        let frac = f32::from(pct.saturating_sub(armada_power::CHARGE_LIMIT_MIN_PCT))
-            / f32::from(armada_power::CHARGE_LIMIT_MAX_PCT - armada_power::CHARGE_LIMIT_MIN_PCT);
-        out.push(toggle(
-            "power-charge-limit-enable",
-            t!("Battery charge limit"),
-            t!("Cap maximum battery charge to extend long-term battery health (default 80%)."),
-            pol.enabled,
-            act(|bp, f, _| {
-                bp.settings.charge_limit_policy.enabled =
-                    !bp.settings.charge_limit_policy.enabled;
-                let updated = bp.settings.charge_limit_policy.sanitized();
-                bp.settings.charge_limit_policy = updated;
-                save_charge_limit_policy_to_disk(updated);
-                spawn_hardware_charge_limit(f, updated);
-            }),
-        ));
-        #[cfg(target_os = "linux")]
-        {
-            use std::sync::atomic::Ordering;
-            let seq = CHARGE_REQUEST.load(Ordering::Acquire);
-            let reply = *CHARGE_REPLY.lock().unwrap_or_else(|p| p.into_inner());
-            if seq != 0 {
-                let message = match reply {
-                    Some((n, true)) if n == seq => t!("Charge limit command accepted; see last sensor reading"),
-                    Some((n, false)) if n == seq => t!("Charge limit command failed"),
-                    _ => t!("Charge limit request pending"),
-                };
-                out.push(Row::Info { label: t!("Charge limit request").into(), value: message.into() });
-            }
+    // Keep the actual Toggle/Slider even while probing, unavailable or stale.
+    // The value is the saved preference; only a matching request readback
+    // below it may say that this attempt was applied.
+    let charge=refresh_charge_probe(f,ctx);
+    let pending=charge_pending(ctx);
+    let cap=charge.writable().cloned();
+    let enabled=cap.is_some()&&!pending;
+    let pol=bp.settings.charge_limit_policy.sanitized();
+    let pct=pol.threshold_pct;
+    let note=if pending{t!("Charge limit request pending")}else{charge.message()};
+    let toggle_cap=cap.clone();
+    let visit=bp.page_focus_epoch;
+    out.push(toggle_enabled("power-charge-limit-enable",t!("Battery charge limit"),note,pol.enabled,enabled,
+        act(move|bp,f,ctx|{
+            let mut next=pol;next.enabled=!pol.enabled;
+            charge_edit(bp,f,ctx,visit,toggle_cap,pol,next,true);
+        })));
+    let step_cap=cap.clone();
+    let thresh_label=t!("Charge limit threshold ({pct}%)",pct=pct);
+    let frac=f32::from(pct.saturating_sub(armada_power::CHARGE_LIMIT_MIN_PCT))
+        /f32::from(armada_power::CHARGE_LIMIT_MAX_PCT-armada_power::CHARGE_LIMIT_MIN_PCT);
+    out.push(slider_choice("power-charge-limit-pct",&thresh_label,note,format!("{pct}%"),
+        !enabled||pct<=armada_power::CHARGE_LIMIT_MIN_PCT,!enabled||pct>=armada_power::CHARGE_LIMIT_MAX_PCT,frac,
+        step_act(move|bp,f,ctx,delta|{
+            let mut next=pol;next.set_threshold_pct(super::step_charge_limit_pct(pol.threshold_pct,delta));
+            charge_edit(bp,f,ctx,visit,step_cap,pol,next,next.enabled);
+        })));
+    out.push(Row::Info{label:t!("Battery charge limit").into(),value:note.into()});
+    if let ChargeView::Probe(sample)=&charge{
+        let value=match sample{
+            armada_power::ChargeProbe::Writable(cap)=>Some(cap.threshold_pct),
+            armada_power::ChargeProbe::ReadOnly(pct)=>Some(*pct),
+            _=>None,
+        };
+        if let Some(value)=value{out.push(Row::Info{label:t!("Charge limit (current hardware reading)").into(),value:format!("{value}%")});}
+    }
+    if let Some(j)=charge_journal(ctx){
+        use armada_power::ChargeResult::*;
+        let same=j.request.policy==pol&&cap.as_ref().is_some_and(|c|c.generation==j.request.before.generation);
+        let message=match j.result{
+            None=>t!("Charge limit request pending").into(),
+            Some(Applied(v)|AlreadyObserved(v)) if same&&cap.as_ref().is_some_and(|c|c.threshold_pct==v)=>
+                format!("{}: {v}%",if matches!(j.result,Some(Applied(_))){t!("Charge limit applied")}else{t!("Charge limit already observed")}),
+            Some(Applied(_)|AlreadyObserved(_))=>t!("Charge limit confirmation expired").into(),
+            Some(Stale)=>t!("Charge limit review expired; effect not confirmed").into(),
+            Some(Unconfirmed(Some(v)))=>format!("{}: {v}%",t!("Charge limit not confirmed; observed")),
+            Some(Unconfirmed(None))=>t!("Charge limit not confirmed").into(),
+        };
+        out.push(Row::Info{label:t!("Charge limit request").into(),value:message});
+        if enabled&&j.result.is_some_and(|r|matches!(r,Stale|Unconfirmed(_))){
+            let retry_cap=cap.clone();
+            out.push(Row::Button{key:"power-charge-limit-retry".into(),icon:icons::POWER,label:t!("Retry").into(),danger:false,checked:false,
+                act:act(move|bp,f,ctx|charge_edit(bp,f,ctx,visit,retry_cap,pol,pol,true))});
         }
-        if !CHARGE_PREFERENCE_SAVED.load(std::sync::atomic::Ordering::Acquire) {
-            out.push(Row::Info { label: t!("Battery charge limit").into(), value: t!("Charge limit preference was not saved").into() });
-        }
-        out.push(slider_choice(
-            "power-charge-limit-pct",
-            &thresh_label,
-            t!("Stop charging once battery reaches this percentage (60%–100%)."),
-            format!("{pct}%"),
-            pct <= armada_power::CHARGE_LIMIT_MIN_PCT,
-            pct >= armada_power::CHARGE_LIMIT_MAX_PCT,
-            frac,
-            step_act(|bp, f, _, delta| {
-                let cur = bp.settings.charge_limit_policy.threshold_pct;
-                let next = super::step_charge_limit_pct(cur, delta);
-                bp.settings.charge_limit_policy.set_threshold_pct(next);
-                let updated = bp.settings.charge_limit_policy.sanitized();
-                bp.settings.charge_limit_policy = updated;
-                save_charge_limit_policy_to_disk(updated);
-                if updated.enabled {
-                    spawn_hardware_charge_limit(f, updated);
-                }
-            }),
-        ));
-    } else {
-        out.push(Row::Info {
-            label: t!("Battery charge limit").into(),
-            value: t!("Charge limit unsupported on this kernel").into(),
-        });
+    }
+    if !CHARGE_PREFERENCE_SAVED.load(std::sync::atomic::Ordering::Acquire){
+        out.push(Row::Info{label:t!("Battery charge limit").into(),value:t!("Charge limit preference was not saved").into()});
     }
     #[cfg(target_os = "linux")]
     if let Some(readback) = ctx.data(|d| d.get_temp::<hardware_info::PowerSensorReadback>(Id::unique(POWER_SENSOR_KEY))) {
-        let limit = readback.charge_limit_pct.map(|v| format!("{v}%")).unwrap_or_else(|| t!("Unknown").to_owned());
         let fans = if readback.fan_rpms.is_empty() { t!("Unknown").to_owned() }
             else { readback.fan_rpms.iter().map(u32::to_string).collect::<Vec<_>>().join(" / ") };
-        out.push(Row::Info { label: t!("Charge limit (last sensor reading)").into(), value: limit });
         out.push(Row::Info { label: t!("Cooling fans (RPM, read-only)").into(), value: fans });
     }
     if let Some((_, hw)) = &bp.settings.hw_probe {
@@ -263,7 +322,13 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         label: t!("Power").into(),
         danger: false,
         checked: false,
-        act: act(|bp, f, _| bp.open_menu(f.now)),
+        act: act(|bp,f,ctx|{
+            // Coder-08 consumes this exact source once on the freshly opened
+            // menu, refreshes Power capabilities, and returns B to this row.
+            let source=(bp.page_focus_epoch,ctx.cumulative_frame_nr(),bp.focus.current,f.app.state.steam_id,f.now.to_bits());
+            ctx.data_mut(|d|d.insert_temp(Id::unique("w16-power-menu-from-settings"),source));
+            bp.open_menu(f.now);
+        }),
     });
     out
 }
@@ -477,40 +542,133 @@ pub(super) fn format_power_sleep_mins(mins: u16, is_dim: bool) -> String {
     }
 }
 
-pub(super) fn load_charge_limit_policy_from_disk() -> armada_power::ChargeLimitPolicy {
-    let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<armada_power::ChargeLimitPolicy>(&raw).ok())
-        .map(armada_power::ChargeLimitPolicy::sanitized)
-        .unwrap_or_default()
+fn read_charge_pref(path:&std::path::Path)->std::io::Result<Option<armada_power::ChargeLimitPolicy>>{
+    use std::io::{Read,Error,ErrorKind};
+    let meta=match std::fs::symlink_metadata(path){Ok(m)=>m,Err(e)if e.kind()==ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
+    if !meta.is_file()||meta.len()>16*1024{return Err(Error::new(ErrorKind::InvalidData,"charge preference is not a small regular file"));}
+    let mut opts=std::fs::OpenOptions::new();opts.read(true);
+    #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.custom_flags(libc::O_NOFOLLOW);}
+    let file=opts.open(path)?;let mut buf=Vec::new();file.take(16*1024+1).read_to_end(&mut buf)?;
+    if buf.len()>16*1024{return Err(Error::new(ErrorKind::InvalidData,"charge preference oversized"));}
+    serde_json::from_slice::<armada_power::ChargeLimitPolicy>(&buf).map(|p|Some(p.sanitized()))
+        .map_err(|_|Error::new(ErrorKind::InvalidData,"charge preference invalid"))
 }
-
-pub(super) fn save_charge_limit_policy_to_disk(policy: armada_power::ChargeLimitPolicy) {
-    let path = client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
-    let saved = serde_json::to_string_pretty(&policy.sanitized()).ok()
-        .is_some_and(|json| save_json_atomic(&path, &json).is_ok());
-    CHARGE_PREFERENCE_SAVED.store(saved, std::sync::atomic::Ordering::Release);
+pub(super) fn load_charge_limit_policy_from_disk()->armada_power::ChargeLimitPolicy{
+    read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME)).ok().flatten().unwrap_or_default()
 }
-
-pub(super) fn spawn_hardware_charge_limit(f: &Frame, policy: armada_power::ChargeLimitPolicy) {
-    let clean = policy.sanitized();
-    #[cfg(target_os = "linux")]
+fn persist_charge_policy_with(previous:armada_power::ChargeLimitPolicy,next:armada_power::ChargeLimitPolicy,
+    mut read:impl FnMut()->std::io::Result<Option<armada_power::ChargeLimitPolicy>>,
+    write:impl FnOnce()->std::io::Result<()>)->std::io::Result<()>{
+    use std::io::{Error,ErrorKind};
+    let snapshot=read()?;
+    if snapshot.unwrap_or_default()!=previous||read()?!=snapshot{
+        return Err(Error::new(ErrorKind::WouldBlock,"charge preference changed"));
+    }
+    write()?;
+    if read()?!=Some(next){return Err(Error::new(ErrorKind::InvalidData,"charge preference readback differs"));}
+    Ok(())
+}
+pub(super) fn save_charge_limit_policy_to_disk(previous:armada_power::ChargeLimitPolicy,policy:armada_power::ChargeLimitPolicy)->std::io::Result<()>{
+    use std::io::{Error,ErrorKind};
+    let _serial=CHARGE_PREF_SERIAL.lock().unwrap_or_else(|p|p.into_inner());
+    let path=client::store::config_dir().join(CHARGE_LIMIT_FILENAME);
+    let policy=policy.sanitized();
+    let result=(||{
+        // Cooperating Aurora processes serialize the compare/save/readback on a
+        // stable sidecar rather than locking the inode replaced by atomic rename.
+        #[cfg(unix)]
+        let _file={
+            use std::os::unix::{fs::OpenOptionsExt,io::AsRawFd};
+            if let Some(parent)=path.parent(){std::fs::create_dir_all(parent)?;}
+            let file=std::fs::OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK).open(path.with_extension("lock"))?;
+            if !file.metadata()?.is_file(){return Err(Error::new(ErrorKind::InvalidInput,"invalid charge lock"));}
+            if unsafe{libc::flock(file.as_raw_fd(),libc::LOCK_EX|libc::LOCK_NB)}!=0{return Err(Error::last_os_error());}
+            file
+        };
+        let json=serde_json::to_string_pretty(&policy).map_err(|_|Error::new(ErrorKind::InvalidData,"charge preference serialization"))?;
+        persist_charge_policy_with(previous,policy,||read_charge_pref(&path),||display_ergonomics::save_json_atomic_private(&path,&json))
+    })();
+    CHARGE_PREFERENCE_SAVED.store(result.is_ok(),std::sync::atomic::Ordering::Release);
+    result
+}
+fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,visit:u64,captured:Option<armada_power::ChargeCapability>,
+    before:armada_power::ChargeLimitPolicy,next:armada_power::ChargeLimitPolicy,apply:bool){
+    let Some(cap)=captured else{return;};
+    // Revalidate the exact row's current observation before even saving a new
+    // hardware-affecting preference. Background result/visit cannot retarget it.
+    if bp.page_focus_epoch!=visit||bp.page()!=Page::Settings||bp.settings.section!=super::POWER
+        ||charge_pending(ctx)||bp.settings.charge_limit_policy.sanitized()!=before
+        ||current_charge_view(ctx).writable()!=Some(&cap)||f.app.demo{return;}
+    let next=next.sanitized();
+    if save_charge_limit_policy_to_disk(before,next).is_err(){
+        // Reload an actual competing saved preference if present; never send.
+        if let Ok(Some(p))=read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME)){
+            bp.settings.charge_limit_policy=p;
+        }
+        CHARGE_REQUEST.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
+        ctx.data_mut(|d|d.remove::<ChargeJournal>(journal_key()));
+        ctx.request_repaint();return;
+    }
+    bp.settings.charge_limit_policy=next;
+    let ticket=CHARGE_REQUEST.fetch_add(1,std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
+    if !apply||ticket==0{
+        ctx.data_mut(|d|d.remove::<ChargeJournal>(journal_key()));
+        ctx.request_repaint();return;
+    }
+    spawn_hardware_charge_limit(f,ctx,armada_power::ChargeRequest{ticket,before:cap,policy:next});
+}
+pub(super) fn spawn_hardware_charge_limit(f:&Frame,ctx:&egui::Context,request:armada_power::ChargeRequest){
+    #[cfg(target_os="linux")]
     {
+        use armada_power::{ChargeCapability,ChargeProbe,ChargeResult};
         use std::sync::atomic::Ordering;
-        let seq = CHARGE_REQUEST.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        f.app._rt.spawn_blocking(move || {
-            let _guard = CHARGE_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-            if CHARGE_REQUEST.load(Ordering::Acquire) != seq { return; }
-            let accepted = armada_power::cmd_set_hardware_charge_limit(clean.enabled, clean.threshold_pct)
-                .ok().and_then(|cmd| cmd.to_std_command().ok())
-                .and_then(|mut cmd| cmd.status().ok()).is_some_and(|s| s.success());
-            *CHARGE_REPLY.lock().unwrap_or_else(|p| p.into_inner()) = Some((seq, accepted));
+        ctx.data_mut(|d|d.insert_temp(journal_key(),ChargeJournal{request:request.clone(),result:None}));
+        let ctx=ctx.clone();
+        f.app._rt.spawn_blocking(move||{
+            let current=||CHARGE_REQUEST.load(Ordering::Acquire)==request.ticket
+                &&read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME)).ok().flatten()==Some(request.policy);
+            let result=armada_power::apply_charge_request_blocking(&request,current);
+            if CHARGE_REQUEST.load(Ordering::Acquire)!=request.ticket{return;}
+            ctx.data_mut(|d|{
+                if d.get_temp::<ChargeJournal>(journal_key()).is_none_or(|j|j.request!=request||j.result.is_some()){return;}
+                d.insert_temp(journal_key(),ChargeJournal{request:request.clone(),result:Some(result)});
+                let now=Instant::now();
+                match result{
+                    ChargeResult::Applied(v)|ChargeResult::AlreadyObserved(v)=>{
+                        d.insert_temp(cap_key(),ChargeProbeMemo{request:now,running:false,observed:Some((now,ChargeProbe::Writable(ChargeCapability{generation:request.before.generation.clone(),threshold_pct:v})))});
+                    }
+                    _=>d.remove::<ChargeProbeMemo>(cap_key()),
+                }
+            });
+            ctx.request_repaint();
         });
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (f, clean);
+    #[cfg(not(target_os="linux"))]
+    {let _=(f,ctx,request);}
+}
+
+#[cfg(test)]
+mod w16_charge_pref_tests{
+    use super::*;
+    use std::{cell::Cell,io::{Error,ErrorKind}};
+    #[test]
+    fn w16_charge_save_conflict_and_failure_cannot_be_success(){
+        let old=armada_power::ChargeLimitPolicy::default();
+        let mut next=old;next.enabled=true;
+        let wrote=Cell::new(false);
+        assert!(persist_charge_policy_with(old,next,||Ok(Some(next)),||{wrote.set(true);Ok(())}).is_err());
+        assert!(!wrote.get());
+        assert!(persist_charge_policy_with(old,next,||Ok(Some(old)),||Err(Error::new(ErrorKind::PermissionDenied,"fixture"))).is_err());
+        assert!(persist_charge_policy_with(old,next,||Ok(Some(old)),||Ok(())).is_err());
+        let disk=Cell::new(Some(old));
+        assert!(persist_charge_policy_with(old,next,||Ok(disk.get()),||{disk.set(Some(next));Ok(())}).is_ok());
+    }
+    #[test]
+    fn w16_charge_conflict_between_reads_zero_save(){
+        let old=armada_power::ChargeLimitPolicy::default();let mut next=old;next.enabled=true;
+        let n=Cell::new(0);
+        assert!(persist_charge_policy_with(old,next,||{n.set(n.get()+1);Ok(Some(if n.get()==1{old}else{next}))},||panic!("stale save")).is_err());
     }
 }
 

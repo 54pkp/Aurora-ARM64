@@ -916,3 +916,170 @@ mod w12_cloud_ticket_regression {
         assert!(!b.exact_report(&a.report_key()));
     }
 }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod copy_gate {
+    use model::{AppId, SteamId};
+    use std::{
+        collections::BTreeMap, fs, io,
+        path::{Path, PathBuf},
+        sync::{Arc, LazyLock, Mutex, Weak},
+    };
+
+    pub(in super::super) const COPY_BUSY: &str =
+        "The selected game copy is in use or unavailable. Wait for its file operation to finish and try again.";
+
+    #[derive(Clone, Debug)]
+    pub(in super::super) struct CopyKey {
+        path: PathBuf,
+        #[cfg(unix)]
+        volume: u64,
+        #[cfg(unix)]
+        inode: Option<u64>,
+    }
+
+    impl CopyKey {
+        pub(in super::super) fn new(path: &Path) -> io::Result<Self> {
+            if !path.is_absolute() || path.file_name().is_none() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let mut at = path;
+            let mut tail = Vec::new();
+            loop {
+                match fs::canonicalize(at) {
+                    Ok(mut canonical) => {
+                        let meta = fs::metadata(&canonical)?;
+                        if !meta.is_dir() { return Err(io::ErrorKind::InvalidInput.into()); }
+                        #[cfg(unix)]
+                        use std::os::unix::fs::MetadataExt;
+                        #[cfg(unix)]
+                        let inode = tail.is_empty().then(|| meta.ino());
+                        for name in tail.into_iter().rev() { canonical.push(name); }
+                        return Ok(Self { path: canonical, #[cfg(unix)] volume: meta.dev(), #[cfg(unix)] inode });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        // Downloads can target a not-yet-created folder. Follow
+                        // existing ancestors, but never normalize a broken link,
+                        // missing traversal segment, or another I/O error.
+                        match fs::symlink_metadata(at) {
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            _ => return Err(e),
+                        }
+                        tail.push(at.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?.to_owned());
+                        at = at.parent().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        pub(in super::super) fn path(&self) -> &Path { &self.path }
+
+        pub(in super::super) fn overlaps(&self, other: &Self) -> bool {
+            if self.path.starts_with(&other.path) || other.path.starts_with(&self.path) { return true; }
+            #[cfg(unix)]
+            return self.volume == other.volume && self.inode.is_some() && self.inode == other.inode;
+            #[cfg(not(unix))]
+            false
+        }
+
+        fn still_same(&self, fresh: &Self) -> bool {
+            if self.path != fresh.path { return false; }
+            #[cfg(unix)]
+            return self.volume == fresh.volume && self.inode.is_none_or(|inode| fresh.inode == Some(inode));
+            #[cfg(not(unix))]
+            true
+        }
+    }
+
+    #[derive(Clone)]
+    pub(in super::super) struct CopyUse(Arc<ActiveCopy>);
+    struct ActiveCopy {
+        key: CopyKey,
+        // Owner/login/App accompany every file worker's copy reservation.
+        // Physical disk overlap excludes even work left by an earlier login.
+        _owner: SteamId,
+        _login: u64,
+        app: AppId,
+    }
+
+    static ACTIVE: Mutex<Vec<Weak<ActiveCopy>>> = Mutex::new(Vec::new());
+    static DRAINING_INSTALL: LazyLock<Mutex<BTreeMap<AppId, CopyUse>>> = LazyLock::new(Mutex::default);
+    static UNKNOWN_SHADER: Mutex<Vec<CopyUse>> = Mutex::new(Vec::new());
+
+    impl CopyUse {
+        pub(in super::super) fn claim(owner: SteamId, login: u64, app: AppId, path: &Path) -> Result<Self, &'static str> {
+            if owner == 0 || login == 0 || app == 0 { return Err(COPY_BUSY); }
+            let key = CopyKey::new(path).map_err(|_| COPY_BUSY)?;
+            let mut active = ACTIVE.lock().map_err(|_| COPY_BUSY)?;
+            active.retain(|job| job.strong_count() != 0);
+            if active.iter().filter_map(Weak::upgrade).any(|job| job.key.overlaps(&key)) {
+                return Err(COPY_BUSY);
+            }
+            let job = Arc::new(ActiveCopy { key, _owner: owner, _login: login, app });
+            active.push(Arc::downgrade(&job));
+            Ok(Self(job))
+        }
+
+        pub(in super::super) fn busy(path: &Path) -> bool {
+            let Ok(key) = CopyKey::new(path) else { return true; };
+            ACTIVE.lock().map_or(true, |active| active.iter().filter_map(Weak::upgrade).any(|job| job.key.overlaps(&key)))
+        }
+
+        pub(in super::super) fn key(&self) -> &CopyKey { &self.0.key }
+
+        pub(in super::super) fn matches(&self, path: &Path) -> bool {
+            CopyKey::new(path).is_ok_and(|fresh| self.key().still_same(&fresh))
+        }
+
+        #[cfg(test)]
+        pub(in super::super) fn same_job(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+    }
+
+    pub(in super::super) fn retain_install_drain(app: AppId, copy: CopyUse) {
+        if copy.0.app == app {
+            DRAINING_INSTALL.lock().unwrap_or_else(|e| e.into_inner()).entry(app).or_insert(copy);
+        }
+    }
+    pub(in super::super) fn release_install_drain(app: AppId) {
+        DRAINING_INSTALL.lock().unwrap_or_else(|e| e.into_inner()).remove(&app);
+    }
+    pub(in super::super) fn retain_unknown_shader(copy: CopyUse) {
+        UNKNOWN_SHADER.lock().unwrap_or_else(|e| e.into_inner()).push(copy);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn native_file_gate_checks_aliases_retention_and_independent_copies() {
+            let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let root = std::env::temp_dir().join(format!("aurora-w16-copy-{}-{n}", std::process::id()));
+            let a = root.join("copy");
+            let b = root.join("other");
+            std::fs::create_dir_all(&a).unwrap();
+            std::fs::create_dir_all(&b).unwrap();
+            let run = CopyUse::claim(23, 7, 42, &a).unwrap();
+            let terminal = run.clone();
+            assert!(run.same_job(&terminal));
+            assert!(CopyUse::claim(23, 8, 42, &root.join(".").join("copy")).is_err());
+            assert!(CopyUse::claim(55, 8, 99, &a).is_err());
+            let another_copy = CopyUse::claim(23, 7, 42, &b).unwrap();
+            assert!(!run.same_job(&another_copy));
+            #[cfg(unix)]
+            {
+                let alias = root.join("alias");
+                std::os::unix::fs::symlink(&a, &alias).unwrap();
+                assert!(CopyUse::claim(23, 7, 42, &alias).is_err());
+            }
+            drop(run);
+            assert!(CopyUse::busy(&a));
+            drop(terminal);
+            assert!(!CopyUse::busy(&a));
+            assert!(CopyUse::busy(&b));
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) use copy_gate::{COPY_BUSY, CopyKey, CopyUse, release_install_drain, retain_install_drain, retain_unknown_shader};
