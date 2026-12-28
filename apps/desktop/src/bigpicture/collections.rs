@@ -2552,18 +2552,32 @@ pub(crate) fn commit_dynamic(f: &mut Frame, review: &DynamicReview, fresh_rows: 
         fresh_rows.iter().map(|r| (&r.member,&r.facts)),&review.members)
 }
 
+fn verified_collection_visibility(
+    scope: (SteamId, u64), viewer: Option<SteamId>, login: u64, hidden: Option<&BTreeSet<AppId>>,
+) -> Option<&BTreeSet<AppId>> {
+    let (owner, opened_login) = scope;
+    if owner == 0 || viewer != Some(owner) || opened_login == 0 || login != opened_login {
+        return None;
+    }
+    // Awaiting the same-owner hidden snapshot is not an empty hidden set.
+    // Do not reveal or activate a hidden member while a library is rebinding.
+    hidden
+}
+
 pub(crate) fn collection_catalog(f: &mut Frame, owner: SteamId) -> Option<Vec<CollectionCatalogRow>> {
-    if f.app.demo || super::identity::viewer(&f.app.state) != Some(owner) { return None; }
+    let login = f.app.state.launch_epoch;
+    if f.app.demo || login == 0 || super::identity::viewer(&f.app.state) != Some(owner) { return None; }
     super::screens::with_library(f.app, f.actions, |lib, ctx| {
-        if super::identity::viewer(ctx.state) != Some(owner) || lib.bp_shortcut_count_for(owner).is_none() { return None; }
+        let hidden = verified_collection_visibility((owner, login), super::identity::viewer(ctx.state),
+            ctx.state.launch_epoch, lib.managed_hidden(owner, ctx.state.steam_id))?;
+        if lib.bp_shortcut_count_for(owner).is_none() { return None; }
         let apps = ctx.state.apps.as_ref()?;
-        let hidden = lib.managed_hidden(owner, ctx.state.steam_id);
         let mut by_id = std::collections::BTreeMap::new();
         // Current, actual account catalog. Never infer an AppID from a title,
         // installed path, historical archive row or another account's list.
         for (&id, app) in apps {
             if id == 0 || app.app_id != id || !matches!(app.kind.as_str(), "game" | "demo" | "")
-                || !usable_title(&app.name) || hidden.is_some_and(|h| h.contains(&id))
+                || !usable_title(&app.name) || hidden.contains(&id)
                 || !lib.visible_to_plugins(id) { continue; }
             insert_create_candidate(&mut by_id, CollectionCatalogRow {
                 owner, member: Member::Steam(id), title: app.name.clone(), route: CollectionMemberRoute::Steam(id),
@@ -2573,7 +2587,7 @@ pub(crate) fn collection_catalog(f: &mut Frame, owner: SteamId) -> Option<Vec<Co
         }
         for row in lib.collection_shortcut_members(owner) {
             let id = row.member.app_id();
-            if id != 0 && usable_title(&row.title) && !hidden.is_some_and(|h| h.contains(&id)) {
+            if id != 0 && usable_title(&row.title) && !hidden.contains(&id) {
                 // Preserve current collision safety, even for an excluded Steam ID.
                 if apps.contains_key(&id) { by_id.insert(id, None); }
                 else { insert_create_candidate(&mut by_id, CollectionCatalogRow {
@@ -4478,6 +4492,48 @@ mod tests {
         assert!(upsert_local_shelf_collection(41, &"A".repeat(129), &[10]).is_err());
         let too_many: Vec<u32> = (1..=4097).collect();
         assert!(upsert_local_shelf_collection(41, "Huge", &too_many).is_err());
+    }
+
+    #[test]
+    fn w40_collection_favorites_scope_intersects_500_rows_without_title_fallback() {
+        let owner = 41;
+        let login = 19;
+        let hidden: BTreeSet<AppId> = (1..=500).filter(|id| id % 11 == 0 || *id == 210).collect();
+        assert!(verified_collection_visibility((owner, login), Some(owner), login, None).is_none());
+        assert!(verified_collection_visibility((owner, login), None, login, Some(&hidden)).is_none());
+        assert!(verified_collection_visibility((owner, login), Some(42), login, Some(&hidden)).is_none());
+        assert!(verified_collection_visibility((owner, login), Some(owner), 20, Some(&hidden)).is_none());
+        assert!(verified_collection_visibility((owner, login), Some(owner), login, Some(&BTreeSet::new())).is_some());
+        let visible = verified_collection_visibility((owner, login), Some(owner), login, Some(&hidden)).unwrap();
+
+        let mut rows: Vec<_> = (1..=500).filter(|id| !visible.contains(id)).map(|id| CollectionCatalogRow {
+            owner, login, member: Member::Steam(id), route: CollectionMemberRoute::Steam(id),
+            title: "Simulated duplicate title • ".repeat(24),
+            facts: local::FacetFacts {
+                categories: if id % 5 == 0 { vec![2] } else { vec![1] },
+                languages: vec!["English".into()], installed_local: Some(id % 7 == 0),
+                ..Default::default()
+            },
+        }).collect();
+        let favorites: BTreeSet<_> = (1..=500).filter(|id| id % 2 == 0).map(Member::Steam).collect();
+        let collection: BTreeSet<_> = (1..=500).filter(|id| id % 3 == 0).map(Member::Steam).collect();
+        let mut filter = LibraryFilterState { install_scope: LibraryInstallScope::InstalledLocal,
+            ..Default::default() };
+        filter.extra.categories.insert(2);
+        let project = |rows: &[CollectionCatalogRow], filter: &LibraryFilterState| {
+            let rule = dynamic_rule(filter).unwrap();
+            let eligible = project_catalog(owner, &rule, rows).unwrap();
+            let keys = collection.intersection(&favorites)
+                .filter(|key| eligible.contains(*key)).cloned().collect();
+            resolve_collection_set(owner, &keys, rows).rows.into_iter().map(|row| row.route).collect::<Vec<_>>()
+        };
+        assert_eq!(project(&rows, &filter), [CollectionMemberRoute::Steam(420)]);
+        rows.reverse();
+        assert_eq!(project(&rows, &filter), [CollectionMemberRoute::Steam(420)]);
+        assert!(resolve_collection_member(owner, &Member::Steam(210), &rows).is_none());
+        filter.extra.language = Some("French".into());
+        assert!(project(&rows, &filter).is_empty());
+        assert!(resolve_collection_member(42, &Member::Steam(420), &rows).is_none());
     }
 
     #[test]
