@@ -654,6 +654,57 @@ pub(crate) fn paint_footer_backdrop(p: &Painter, screen: Rect, rail: Rect, pane:
     paint_columns(&clipped, rail_bottom, pane_bottom);
 }
 
+/// Independent focus/hit columns for a real notification event. The same
+/// geometry is used for its heading, label and both actual on/off controls.
+/// Return None rather than shrinking touch targets on an impossibly narrow pane.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NotificationMatrixGeometry {
+    pub(crate) label: Rect,
+    pub(crate) cells: [Rect; 2],
+}
+
+pub(crate) fn notification_matrix_geometry(row: Rect, scale: f32) -> Option<NotificationMatrixGeometry> {
+    if !row.is_finite() || !row.is_positive() || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let width = row.width();
+    let inset = (12.0 * scale).min(width * 0.04);
+    let gap = (8.0 * scale).min(width * 0.025);
+    let min_label = (48.0 * scale).max(32.0);
+    let min_cell = (44.0 * scale).max(44.0);
+    let cell_width = ((width - 2.0 * inset - 2.0 * gap - min_label) * 0.5)
+        .min((122.0 * scale).max(min_cell));
+    if !cell_width.is_finite() || cell_width < min_cell { return None; }
+    let right = row.right() - inset;
+    let sound = Rect::from_min_max(pos2(right - cell_width,row.top()),pos2(right,row.bottom()));
+    let popup = Rect::from_min_max(pos2(sound.left() - gap - cell_width,row.top()),
+        pos2(sound.left() - gap,row.bottom()));
+    let label = Rect::from_min_max(pos2(row.left() + inset,row.top()),
+        pos2(popup.left() - gap,row.bottom()));
+    (label.is_positive() && label.width() >= min_label - 0.01
+        && row.contains_rect(label) && row.contains_rect(popup) && row.contains_rect(sound))
+        .then_some(NotificationMatrixGeometry { label, cells: [popup,sound] })
+}
+
+#[cfg(test)]
+#[test]
+fn w46_notification_matrix_columns_are_distinct_touch_targets_at_supported_widths() {
+    for (width, scale) in [(1430.0,1.42),(920.0,1.0),(320.0,1.5),(320.0,1.0)] {
+        let row = Rect::from_min_size(pos2(12.0,7.0),vec2(width,96.0));
+        let geometry = notification_matrix_geometry(row,scale).unwrap();
+        let [popup,sound] = geometry.cells;
+        assert!(row.contains_rect(geometry.label) && row.contains_rect(popup) && row.contains_rect(sound));
+        assert!(geometry.label.right() < popup.left() && popup.right() < sound.left());
+        assert!(popup.width() >= 44.0 && sound.width() >= 44.0);
+        assert_eq!(popup.height(),row.height());
+        assert_eq!(sound.height(),row.height());
+    }
+    let narrow = Rect::from_min_size(Pos2::ZERO,vec2(90.0,48.0));
+    assert!(notification_matrix_geometry(narrow,1.0).is_none());
+    assert!(notification_matrix_geometry(Rect::NOTHING,1.0).is_none());
+    assert!(notification_matrix_geometry(Rect::from_min_size(Pos2::ZERO,vec2(320.0,48.0)),f32::NAN).is_none());
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct RowColumn {
     pub(crate) x: f32,

@@ -779,6 +779,7 @@ const BTN_Y: u16 = 0x8000;
 /// Each press wakes the UI.
 pub fn spawn(ctx: egui::Context) -> mpsc::Receiver<PadEvent> {
     let (tx, rx) = mpsc::channel();
+    ctx.data_mut(|data| data.insert_temp(qam_fps_pad_key(), QamFpsPadInput::default()));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let frames = {
         ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, PadFocus::default()));
@@ -925,8 +926,190 @@ const TRACKED_BUTTONS: [u16; 11] = [
     BTN_BACK,
 ];
 
+// Parallel evidence for the ROOT Steam QAM FPS rail only. Keep the ordinary
+// Press::Move stream (including repeats) unchanged for every existing consumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct QamFpsPadHold { source: u32, generation: u64, dir: Dir }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct QamFpsPadTick {
+    pub(super) hold: QamFpsPadHold,
+    pub(super) fresh: bool,
+    began_under: Option<(egui::Id, u64)>,
+}
+
+#[derive(Default)]
+struct QamFpsRawPad {
+    stick: [bool; 2],
+    down: [bool; 2],
+    tick: Option<QamFpsPadTick>,
+}
+
+impl QamFpsRawPad {
+    fn observe(&mut self, sample: &client::LauncherPadSample, generation: &mut u64,
+        active: bool, scope: Option<(egui::Id, u64)>)
+    {
+        let (on, off) = stick_edges(STICK_LEVEL.load(Ordering::Relaxed));
+        for (i, x) in [-sample.lx, sample.lx].into_iter().enumerate() {
+            self.stick[i] = x > if self.stick[i] { off } else { on };
+        }
+        let before = self.down;
+        self.down = [
+            sample.buttons & BTN_DPAD_LEFT != 0 || self.stick[0],
+            sample.buttons & BTN_DPAD_RIGHT != 0 || self.stick[1],
+        ];
+        // Becoming unopposed is not a press if this direction was already
+        // held. Nor can an axis/D-pad priority change reset the raw hold.
+        self.tick = match self.down {
+            [true, false] if active => self.edge(0, Dir::Left, before, sample.id, generation, scope),
+            [false, true] if active => self.edge(1, Dir::Right, before, sample.id, generation, scope),
+            _ => None,
+        };
+    }
+
+    fn edge(&self, i: usize, dir: Dir, before: [bool; 2], source: u32,
+        generation: &mut u64, scope: Option<(egui::Id, u64)>) -> Option<QamFpsPadTick>
+    {
+        if before[i] {
+            return self.tick.filter(|tick| tick.hold.dir == dir);
+        }
+        *generation = generation.checked_add(1)?;
+        Some(QamFpsPadTick {
+            hold: QamFpsPadHold { source, generation: *generation, dir },
+            fresh: true, began_under: scope,
+        })
+    }
+}
+
+#[derive(Default)]
+struct QamFpsPadInbox {
+    target: Option<(egui::Id, u64)>,
+    scope: Option<(egui::Id, u64)>,
+    tick: Option<QamFpsPadTick>,
+    ambiguous: bool,
+}
+
+impl QamFpsPadInbox {
+    fn paint(&mut self, target: Option<(egui::Id, u64)>) {
+        if self.target != target {
+            let continuous = self.target.zip(target).is_some_and(|((a, frame), (b, next))| {
+                a == b && frame.checked_add(1) == Some(next)
+            });
+            if !continuous { self.scope = target; }
+            self.target = target;
+            self.tick = None;
+            self.ambiguous = false;
+        }
+    }
+
+    fn sent(&mut self, next: Option<QamFpsPadTick>) {
+        if self.target.is_none() || self.ambiguous { return; }
+        let next = next.filter(|tick| tick.began_under == self.scope);
+        self.tick = match (self.tick, next) {
+            (None, Some(next)) => Some(next),
+            (Some(old), Some(mut next)) if old.hold == next.hold => {
+                next.fresh |= old.fresh;
+                Some(next)
+            }
+            _ => { self.ambiguous = true; None }
+        };
+    }
+
+    fn take(&mut self, target: (egui::Id, u64), dir: Dir) -> Option<QamFpsPadTick> {
+        if self.target != Some(target) { return None; }
+        self.tick.take().filter(|tick| !self.ambiguous && tick.hold.dir == dir)
+    }
+}
+
+#[derive(Clone, Default)]
+struct QamFpsPadInput(std::sync::Arc<std::sync::Mutex<QamFpsPadInbox>>);
+
+impl QamFpsPadInput {
+    fn lock(&self) -> std::sync::MutexGuard<'_, QamFpsPadInbox> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn qam_fps_pad_key() -> egui::Id { egui::Id::unique("w46-root-qam-fps-pad") }
+
+fn qam_fps_pad_input(ctx: &egui::Context) -> Option<QamFpsPadInput> {
+    ctx.data(|data| data.get_temp(qam_fps_pad_key()))
+}
+
+pub(super) fn paint_qam_fps_pad(ctx: &egui::Context, target: Option<(egui::Id, u64)>) {
+    if let Some(input) = qam_fps_pad_input(ctx) {
+        input.lock().paint(target);
+    }
+}
+
+pub(super) fn take_qam_fps_pad(ctx: &egui::Context, owner: egui::Id, frame: u64, dir: Dir)
+    -> Option<QamFpsPadTick>
+{
+    let input = qam_fps_pad_input(ctx)?;
+    let tick = input.lock().take((owner, frame), dir);
+    tick
+}
+
+#[cfg(test)]
+pub(super) fn qam_fps_test_sender(ctx: &egui::Context)
+    -> impl FnMut(&client::LauncherPadSample, bool) + use<>
+{
+    let input = QamFpsPadInput::default();
+    ctx.data_mut(|data| data.insert_temp(qam_fps_pad_key(), input.clone()));
+    let mut raw = QamFpsRawPad::default();
+    let mut generation = 0;
+    move |sample, send| {
+        let mut inbox = input.lock();
+        raw.observe(sample, &mut generation, true, inbox.scope);
+        if send { inbox.sent(raw.tick); }
+        if let Some(tick) = &mut raw.tick { tick.fresh = false; }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w46_raw_fps_receipts_distinguish_held_and_rearm_only_on_an_edge() {
+    let ctx = egui::Context::default();
+    let mut input = qam_fps_test_sender(&ctx);
+    let a = egui::Id::new("rail-a");
+    let b = egui::Id::new("rail-b");
+    let sample = |id, buttons| client::LauncherPadSample { id, buttons, ..Default::default() };
+    input(&sample(1, BTN_DPAD_RIGHT), true);
+    paint_qam_fps_pad(&ctx, Some((a, 10)));
+    input(&sample(1, BTN_DPAD_RIGHT), true);
+    assert!(take_qam_fps_pad(&ctx, a, 10, Dir::Right).is_none(),
+        "a pre-existing hold has no rail scope, even when navigation timers reset");
+    input(&sample(1, 0), false);
+    paint_qam_fps_pad(&ctx, Some((a, 11)));
+    input(&sample(1, BTN_DPAD_RIGHT), true);
+    let fresh = take_qam_fps_pad(&ctx, a, 11, Dir::Right).unwrap();
+    assert!(fresh.fresh);
+    assert!(take_qam_fps_pad(&ctx, a, 11, Dir::Right).is_none(), "single-use");
+    paint_qam_fps_pad(&ctx, Some((a, 12)));
+    input(&sample(1, BTN_DPAD_RIGHT), true);
+    let held = take_qam_fps_pad(&ctx, a, 12, Dir::Right).unwrap();
+    assert!(!held.fresh);
+    assert_eq!(held.hold, fresh.hold);
+    paint_qam_fps_pad(&ctx, Some((b, 13)));
+    input(&sample(1, BTN_DPAD_RIGHT), true);
+    assert!(take_qam_fps_pad(&ctx, b, 13, Dir::Right).is_none());
+    paint_qam_fps_pad(&ctx, Some((a, 14)));
+    input(&sample(1, BTN_DPAD_RIGHT), true);
+    assert!(take_qam_fps_pad(&ctx, a, 14, Dir::Right).is_none(), "A → B → A retires the old hold");
+    input(&sample(1, BTN_DPAD_LEFT | BTN_DPAD_RIGHT), false);
+    input(&sample(1, BTN_DPAD_RIGHT), true);
+    assert!(take_qam_fps_pad(&ctx, a, 14, Dir::Right).is_none(), "releasing an opposing direction isn't a new edge");
+    input(&sample(1, 0), false);
+    paint_qam_fps_pad(&ctx, Some((a, 15)));
+    input(&sample(1, BTN_DPAD_LEFT), true);
+    let reversed = take_qam_fps_pad(&ctx, a, 15, Dir::Left).unwrap();
+    assert!(reversed.fresh);
+    assert_ne!(reversed.hold, fresh.hold);
+}
+
 #[derive(Default)]
 struct HeldDirections {
+    fps_raw: QamFpsRawPad,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     last_raw: client::LauncherPadSample,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1096,7 +1279,9 @@ impl HeldDirections {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn baseline(sample: client::LauncherPadSample) -> Self {
-        Self { last_raw: sample, blocked: sample, ..Default::default() }
+        let mut fps_raw = QamFpsRawPad::default();
+        fps_raw.observe(&sample, &mut 0, false, None);
+        Self { last_raw: sample, blocked: sample, fps_raw, ..Default::default() }
     }
 
     // A held button at wake is not a new press. Release each control
@@ -1767,6 +1952,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut seen_focus = 0;
     let mut held = HashMap::<u32, HeldDirections>::new();
+    let fps_pad_input = qam_fps_pad_input(&ctx);
+    let mut fps_pad_generation = 0;
     let mut connected: Option<usize> = None;
     let mut glyph_owner = None;
     let mut touches = PadTouches::default();
@@ -1799,6 +1986,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         let frame = if let Some(input) = &input {
             let current = input.stamp();
             if current != stamp {
+                paint_qam_fps_pad(&ctx, None);
                 pad_voice::arm(None);
                 revoked_force_quit = force_quit.revoke().or(revoked_force_quit);
                 force_quit_raw = client::LauncherPadFrame::default();
@@ -1831,6 +2019,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         let active = {
             let current = focus.stamp();
             if current != seen_focus {
+                paint_qam_fps_pad(&ctx, None);
                 revoked_force_quit = force_quit.revoke().or(revoked_force_quit);
                 force_quit_raw = client::LauncherPadFrame::default();
                 seen_focus = current;
@@ -1845,7 +2034,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         };
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let active = true;
-        let send = |e: PadEvent| {
+        let send_event = |e: PadEvent, fps_tick: Option<QamFpsPadTick>| {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let e = match e {
                 PadEvent::Press(Press::SaveClip) => {
@@ -1855,6 +2044,18 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 other => other,
             };
             let is_press = matches!(e, PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
+            let horizontal = matches!(e, PadEvent::Press(Press::Move(Dir::Left | Dir::Right)));
+            let deliver = |tx: &mpsc::Sender<PadEvent>, e: PadEvent| {
+                if horizontal && let Some(input) = &fps_pad_input {
+                    // A routed Move can't beat its matching receipt to the
+                    // QAM consumer. Do not record dropped/epoch-stale sends.
+                    let mut inbox = input.lock();
+                    if tx.send(e).is_err() { return false; }
+                    inbox.sent(fps_tick);
+                    return true;
+                }
+                tx.send(e).is_ok()
+            };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let is_press = is_press || matches!(e, PadEvent::Replay(_));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1868,17 +2069,17 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 let Some(sent) = input.if_current(stamp, || {
                     if let Some(route) = &mut route {
                         route.rotate(stamp);
-                        route.tx.send(e).is_ok()
+                        deliver(&route.tx, e)
                     } else {
-                        tx.send(e).is_ok()
+                        deliver(&tx, e)
                     }
                 }) else { return true };
                 sent
             } else {
-                tx.send(e).is_ok()
+                deliver(&tx, e)
             };
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-            let ok = tx.send(e).is_ok();
+            let ok = deliver(&tx, e);
             if ok {
                 if active && is_press {
                     crate::perf_trace::mark_input();
@@ -1887,6 +2088,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             }
             ok
         };
+        let send = |e| send_event(e, None);
         if std::mem::take(&mut revoked_osk_x) && !send(PadEvent::CancelOskXHold) { return; }
         if let Some(revoked) = revoked_force_quit.take() {
             if !send(PadEvent::ForceQuitWitness(revoked)) { return; }
@@ -1924,6 +2126,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     }
                     #[cfg(all(target_os="linux",target_arch="aarch64"))]
                     pad_voice::sample(&mut frame,active && focus.stamp()==seen_focus);
+                    // A lost or replaced source can't lend its old receipt.
+                    let same_fps_inventory = held.len() == frame.pads.len()
+                        && frame.pads.iter().all(|sample| held.contains_key(&sample.id));
                     // Drop disconnected pads.
                     held.retain(|id, _| frame.pads.iter().any(|p| p.id == *id));
                     presses.clear();
@@ -1933,8 +2138,14 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     let mut multiple_glyph_sources = false;
                     let mut x_source = None;
                     let mut x_presses = 0;
+                    let fps_inventory_unchanged = same_fps_inventory;
+                    if !fps_inventory_unchanged { paint_qam_fps_pad(&ctx, None); }
+                    let fps_scope = fps_pad_input.as_ref().and_then(|input| input.lock().scope);
                     for sample in &mut frame.pads {
                         let before = presses.len();
+                        let known_pad = held.contains_key(&sample.id);
+                        let raw_sample = force_quit_raw.pads.iter().find(|raw| raw.id == sample.id)
+                            .copied().unwrap_or(*sample);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let state = held.entry(sample.id).or_default();
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1948,6 +2159,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                                 HeldDirections::baseline(*sample)
                             }
                         });
+                        state.fps_raw.observe(&raw_sample, &mut fps_pad_generation, active && known_pad && raw_sample.buttons & BTN_GUIDE == 0, fps_scope);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         state.suppress_held(sample);
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2046,6 +2258,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 #[cfg(all(target_os="linux",target_arch="aarch64"))]
                 pad_voice::arm(None);
+                paint_qam_fps_pad(&ctx, None);
                 // End of the producer is a cancellation, never a release.
                 if let Some(witness) = force_quit.revoke() { send(PadEvent::ForceQuitWitness(witness)); }
                 if !cfg!(test) { ACTIVE_PAD_GLYPH.store(0, Ordering::Relaxed); }
@@ -2071,9 +2284,14 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         let now = Instant::now();
         let mut quit_sources = Vec::new();
         let x_current = OskXHold::sole_unmodified_x(&force_quit_raw.pads);
+        let exclusive_fps_source = (held.values().filter(|pad| pad.fps_raw.down.iter().any(|&down| down)).count() == 1)
+            && active;
         for (&source, state) in held.iter_mut() {
+            let physical_tick = state.fps_raw.tick;
+            if let Some(tick) = &mut state.fps_raw.tick { tick.fresh = false; }
             for dir in state.due(now, first, repeat) {
-                if !send(PadEvent::Press(Press::Move(dir))) {
+                let fps_tick = physical_tick.filter(|tick| exclusive_fps_source && tick.hold.dir == dir);
+                if !send_event(PadEvent::Press(Press::Move(dir)), fps_tick) {
                     return;
                 }
             }
