@@ -1245,6 +1245,7 @@ struct Drawer {
     idle_close_deadline: Option<Instant>,
     osk_after_close: Option<OskHandoff>,
     dirty: bool,
+    color_output: Option<super::color_pass::native_drawer::PaintOutput>,
     hud_timer: super::level_hud::LayerHudTimer,
     hud_wake: Option<Instant>,
     last_notice_state: Option<(NativeToastSignature, super::system::notif_rules::ToastCorner, Option<u8>)>,
@@ -1787,6 +1788,7 @@ impl Drawer {
             idle_close_deadline: None,
             osk_after_close: None,
             dirty: true,
+            color_output: None,
             hud_timer: Default::default(),
             hud_wake: None,
             last_notice_state: None,
@@ -2137,6 +2139,17 @@ impl Drawer {
         if let Some(at) = next_layer_wake(&mut self.hud_wake, Instant::now(), wait) {
             if !rt.host.wake_at(at) { return false; }
         }
+        // A broker OUTPUT/wake revocation can wake ROOT rather than the
+        // private native egui context. Consult it before the idle/slot gate,
+        // otherwise the last SDR tint can remain in the retained layer.
+        use super::color_pass::native_drawer::PaintOutput;
+        let color_output = (!probe && !app.demo && !app.exiting && self.mapped
+            && self.input_epoch != 0 && self.editor.is_none() && self.sheet.active
+            && self.sheet.surface == PictureSurface::Drawer && root.playback != Playback::Idle
+            && self.keyboard_focus != Some(false) && crate::odin_session::is_drm_session()
+            && native_color_peer(self.navigation.as_ref(), app))
+            .then(PaintOutput::capture);
+        self.dirty |= PaintOutput::observe(&mut self.color_output, color_output);
         // Keep the dirty bit across frame-slot backpressure.
         if !self.slot { return true; }
         let ctx = rt.ctx.clone();
@@ -2415,17 +2428,6 @@ impl Drawer {
             let s = bp.compute_scale(ui.ctx(), screen, view_multiplier);
             use super::color_pass::native_drawer::{PaintStart, Side};
             let color_side = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
-            let color_wake = crate::odin_resume::recovery::global_wake_epoch();
-            let color_peer = |app: &SteamApp| {
-                // A grant was made on this real layer only after its Wayland
-                // fd and current game were verified against managed Sway.
-                // Keyboard/bridge focus and the warm pool alone prove neither.
-                self.navigation.as_ref().is_some_and(|route| {
-                    route.live() && route.granted()
-                        && (route.game.0, Some(route.game.1), route.game.2)
-                            == (app.state.steam_id, app.state.playing, app.state.playing_revision)
-                })
-            };
             let color_uncovered = |bp: &BigPicture| {
                 bp.active && bp.playback != Playback::Idle && bp.surface == PictureSurface::Drawer
                     && !bp.chat_input_blocked && !bp.osk_open() && !bp.pin_modal_open()
@@ -2433,9 +2435,8 @@ impl Drawer {
                     && !bp.activate_product.is_open() && !bp.launch_dialog && !bp.guide_chord_sheet
                     && bp.game_gear_menu.is_none() && bp.shortcut_picker.is_none()
             };
-            let mut color_start = if !probe && !app.demo && !app.exiting && self.mapped
-                && self.input_epoch != 0 && bp.is_steam_skin() && color_uncovered(bp)
-                && crate::odin_session::is_drm_session() && color_peer(app)
+            let mut color_start = if color_output.is_some() && bp.is_steam_skin()
+                && color_uncovered(bp) && native_color_peer(self.navigation.as_ref(), app)
             {
                 color_side.and_then(|side| PaintStart::begin(ui, match side {
                     NativeDrawerSide::Guide => Side::Guide,
@@ -2516,15 +2517,14 @@ impl Drawer {
                 drop(qa_labels);
             }
             if let Some(panel) = color_panel
+                && let Some(observed) = color_output
                 && native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some()) == color_side
-                && color_uncovered(bp) && !app.exiting && color_peer(app)
+                && color_uncovered(bp) && !app.exiting && native_color_peer(self.navigation.as_ref(), app)
             {
-                // Both sides read the canonical confirmed ROOT settings and
-                // the same wake-scoped SDR plan, after the real panel paint.
-                // The broker only certifies a single powered physical output
-                // of this authenticated compositor, never a multi-output guess.
+                // Exactly one canonical confirmed ROOT plan for the real
+                // painted side. No whole-viewport color layer on this host.
                 let plan = root.active_color_pass_plan(ui.ctx());
-                panel.paint(ui, &plan, color_wake, color_peer(app));
+                panel.paint(ui, &plan, observed, native_color_peer(self.navigation.as_ref(), app));
             }
             if let Some(wait) = self.native_decky_input.finish_paint(shield_now, saw_input) {
                 ui.ctx().request_repaint_after(wait);
@@ -4834,6 +4834,17 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
 }
 
+fn native_color_peer(navigation: Option<&odin_layer::Navigation>, app: &SteamApp) -> bool {
+    // A grant was made on this real layer only after its Wayland fd and
+    // current game were verified against managed Sway. Keyboard/bridge
+    // focus and the warm pool alone prove neither.
+    navigation.is_some_and(|route| {
+        route.live() && route.granted()
+            && (route.game.0, Some(route.game.1), route.game.2)
+                == (app.state.steam_id, app.state.playing, app.state.playing_revision)
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NativeDrawerSide { Guide, Qam }
 
@@ -5984,6 +5995,7 @@ mod tests {
             idle_close_deadline: None,
             osk_after_close: None,
             dirty: false,
+            color_output: None,
             hud_timer: Default::default(),
             hud_wake: None,
             last_notice_state: None,
