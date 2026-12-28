@@ -301,11 +301,13 @@ impl Machine {
         (current == revision && a.roster.account(ssrc).map(person) == Some(who)).then_some(ssrc)
     }
 
-    pub fn confirmed_device(&mut self, input: bool) {
-        if let Some(active) = &mut self.active {
-            if input { active.no_mic = None; }
-            else { active.no_speakers = None; }
-        }
+    pub fn confirmed_device(&mut self, scope: VoiceCallScope, input: bool) -> bool {
+        if self.call_scope() != Some(scope) { return false; }
+        let Some(active) = &mut self.active else { return false; };
+        if active.phase != CallPhase::InCall || active.media_lost { return false; }
+        if input { active.no_mic = None; }
+        else { active.no_speakers = None; }
+        true
     }
 
     pub fn deaf(&self) -> bool {
@@ -880,6 +882,38 @@ mod tests {
 
     fn phase(m: &Machine) -> Option<CallPhase> {
         m.state().call.map(|c| c.phase)
+    }
+
+    #[test]
+    fn ui_w17_route_confirmation_is_current_call_only_and_never_regrants_mic() {
+        let mut m = machine();
+        let session = VoiceSessionScope { account: ME_ID, epoch: 1 };
+        m.bind_session(session);
+        m.handle_session(session, Input::Op(VoiceOp::JoinRoom { group: 10, room: 20 }));
+        let call = m.call_scope().unwrap();
+        m.handle_call(call, Input::Reply(Reply::Offer(Ok("fake answer".into()))));
+        m.handle_call(call, Input::Engine(EngineEvent::Connected));
+        m.handle_call(call, Input::Notice(Notice::SessionConnected(SESSION)));
+        m.handle_call(call, Input::Reply(Reply::Joined(Ok(77))));
+        m.handle_call(call, Input::Reply(Reply::Reported(Ok(()))));
+        assert_eq!(phase(&m), Some(CallPhase::InCall));
+        let later = VoiceCallScope { generation: call.generation + 1, ..call };
+        m.handle_call(call, Input::Engine(EngineEvent::NoSpeakers("fake graph unavailable".into())));
+        assert!(!m.confirmed_device(later, false));
+        assert!(m.state().call.unwrap().speaker_problem.is_some());
+        assert!(m.confirmed_device(call, false));
+        assert!(m.state().call.unwrap().speaker_problem.is_none());
+
+        m.grant_microphone(call);
+        assert!(m.microphone_authorized());
+        assert!(m.handle_session(session, Input::Op(VoiceOp::SetMuted(true))).contains(&Action::Transmit(false)));
+        assert!(!m.microphone_authorized());
+        assert!(m.confirmed_device(call, true));
+        assert!(!m.microphone_authorized());
+        m.handle_call(call, Input::Engine(EngineEvent::MediaLost));
+        assert!(!m.confirmed_device(call, true));
+        m.handle_call(call, Input::Engine(EngineEvent::MediaBack));
+        assert!(!m.microphone_authorized());
     }
 
     #[test]

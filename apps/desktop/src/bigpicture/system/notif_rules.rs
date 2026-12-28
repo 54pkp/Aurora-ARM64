@@ -319,6 +319,130 @@ impl Default for LivePolicyCache {
 }
 
 static LIVE_POLICY: OnceLock<Mutex<LivePolicyCache>> = OnceLock::new();
+static POLICY_WRITER: Mutex<()> = Mutex::new(());
+
+/// The read receipt belongs to the exact profile path and bytes displayed,
+/// not to a later callback's mutable SettingsState. None revision is a
+/// positively observed first-use absence, never an unreadable file.
+#[derive(Clone, Debug)]
+pub(crate) struct PolicyObservation {
+    path: PathBuf,
+    revision: Option<Vec<u8>>,
+    pub(crate) policy: NotificationPolicy,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PolicyEdit {
+    Schedule(PopupSchedule),
+    MasterSound(bool),
+    Corner(ToastCorner),
+    Cell(NotificationCategory, PresentationChannel, bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PolicyWriteError { ScopeChanged, Conflict, Invalid, Failed }
+
+fn read_optional_revision(path: &Path) -> Result<Option<Vec<u8>>, PolicyWriteError> {
+    match read_policy_revision(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => Err(PolicyWriteError::Invalid),
+        Err(_) => Err(PolicyWriteError::Failed),
+    }
+}
+
+fn canonical_from_revision(revision: Option<&[u8]>) -> Result<(serde_json::Value, NotificationPolicy), PolicyWriteError> {
+    match revision {
+        Some(bytes) => {
+            let raw: serde_json::Value = serde_json::from_slice(bytes).map_err(|_|PolicyWriteError::Invalid)?;
+            if !raw.is_object() { return Err(PolicyWriteError::Invalid); }
+            let policy = serde_json::from_value(raw.clone()).map_err(|_|PolicyWriteError::Invalid)?;
+            Ok((raw, policy))
+        }
+        None => {
+            let policy = NotificationPolicy::default();
+            let raw = serde_json::to_value(&policy).map_err(|_|PolicyWriteError::Invalid)?;
+            Ok((raw, policy))
+        }
+    }
+}
+
+fn edit_latest(raw: &mut serde_json::Value, displayed: &NotificationPolicy,
+    latest: &NotificationPolicy, edit: PolicyEdit) -> Result<NotificationPolicy, PolicyWriteError>
+{
+    use PolicyEdit::*;
+    let mut next = latest.clone();
+    let root = raw.as_object_mut().ok_or(PolicyWriteError::Invalid)?;
+    match edit {
+        Schedule(schedule) => {
+            if (latest.do_not_disturb, latest.auto_dnd_in_game) != (displayed.do_not_disturb, displayed.auto_dnd_in_game) {
+                return Err(PolicyWriteError::Conflict);
+            }
+            next.set_popup_schedule(schedule);
+            root.insert("do_not_disturb".into(), next.do_not_disturb.into());
+            root.insert("auto_dnd_in_game".into(), next.auto_dnd_in_game.into());
+        }
+        MasterSound(on) => {
+            if latest.play_popup_sounds != displayed.play_popup_sounds { return Err(PolicyWriteError::Conflict); }
+            next.play_popup_sounds = on;
+            root.insert("play_popup_sounds".into(), on.into());
+        }
+        Corner(corner) => {
+            if latest.corner != displayed.corner { return Err(PolicyWriteError::Conflict); }
+            next.corner = corner;
+            root.insert("corner".into(), serde_json::to_value(corner).map_err(|_|PolicyWriteError::Invalid)?);
+        }
+        Cell(category, channel, value) => {
+            let expected = displayed.cell_value(category, channel).ok_or(PolicyWriteError::Invalid)?;
+            if latest.cell_value(category, channel) != Some(expected)
+                || (channel == PresentationChannel::Sound && (!displayed.play_popup_sounds || !latest.play_popup_sounds))
+            { return Err(PolicyWriteError::Conflict); }
+            let mut rule = latest.rule_for(category);
+            channel.set(&mut rule, value);
+            next.rules.insert(category, rule);
+            // Preserve unknown and unrelated fields, including other cells in
+            // the same category. A missing stored category uses real defaults.
+            let rules = root.entry("rules").or_insert(serde_json::to_value(&latest.rules).map_err(|_|PolicyWriteError::Invalid)?)
+                .as_object_mut().ok_or(PolicyWriteError::Invalid)?;
+            let key = serde_json::to_value(category).map_err(|_|PolicyWriteError::Invalid)?;
+            let key = key.as_str().ok_or(PolicyWriteError::Invalid)?;
+            let cell = rules.entry(key).or_insert(serde_json::to_value(latest.rule_for(category)).map_err(|_|PolicyWriteError::Invalid)?)
+                .as_object_mut().ok_or(PolicyWriteError::Invalid)?;
+            let field = match channel { PresentationChannel::Popup => "show_toast",
+                PresentationChannel::Sound => "play_sound", PresentationChannel::WhilePlaying => "show_in_game" };
+            cell.insert(field.into(), value.into());
+        }
+    }
+    Ok(next)
+}
+
+/// One in-process writer fence; re-read exact bytes immediately before
+/// atomic publication, then verify the actual destination. External changes
+/// to other fields merge, a same-field change requires fresh review.
+pub(crate) fn transact_policy(
+    current_path: &Path, observed: &PolicyObservation, edit: PolicyEdit,
+    write: impl FnOnce(&Path, &str) -> io::Result<()>,
+) -> Result<NotificationPolicy, PolicyWriteError> {
+    if current_path != observed.path { return Err(PolicyWriteError::ScopeChanged); }
+    let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
+    let (_, rendered) = canonical_from_revision(observed.revision.as_deref())?;
+    if rendered != observed.policy { return Err(PolicyWriteError::Invalid); }
+    let latest_rev = read_optional_revision(current_path)?;
+    if latest_rev.is_none() && observed.revision.is_some() { return Err(PolicyWriteError::Conflict); }
+    let (mut raw, latest) = canonical_from_revision(latest_rev.as_deref())?;
+    let next = edit_latest(&mut raw, &rendered, &latest, edit)?;
+    if serde_json::from_value::<NotificationPolicy>(raw.clone()).map_err(|_|PolicyWriteError::Invalid)? != next {
+        return Err(PolicyWriteError::Invalid);
+    }
+    let json = serde_json::to_string_pretty(&raw).map_err(|_|PolicyWriteError::Invalid)?;
+    if json.len() as u64 > MAX_POLICY_BYTES { return Err(PolicyWriteError::Invalid); }
+    if read_optional_revision(current_path)? != latest_rev { return Err(PolicyWriteError::Conflict); }
+    write(current_path, &json).map_err(|_|PolicyWriteError::Failed)?;
+    let readback = read_policy_revision(current_path).map_err(|_|PolicyWriteError::Failed)?;
+    let (read_raw, read_policy) = canonical_from_revision(Some(&readback))?;
+    if read_raw != raw || read_policy != next { return Err(PolicyWriteError::Conflict); }
+    Ok(read_policy)
+}
 
 /// Load `NotificationPolicy` from `path`, falling back to defaults if absent or invalid.
 #[cfg(test)]
@@ -331,6 +455,7 @@ pub(crate) fn load_policy_from_path(path: &Path) -> NotificationPolicy {
 /// refreshing within `<= 250 ms` whenever Settings persists an update.
 #[must_use]
 pub(crate) fn live_policy() -> NotificationPolicy {
+    let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
     let lock = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()));
     let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
     cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME))
@@ -339,10 +464,28 @@ pub(crate) fn live_policy() -> NotificationPolicy {
 /// The bounded cache tracks the last actual disk read separately from
 /// the last valid active policy. A warm settings view uses both.
 pub(crate) fn live_policy_readback() -> (NotificationPolicy, PolicyReadState) {
+    let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
     let mut cache = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()))
         .lock().unwrap_or_else(|e| e.into_inner());
     let policy = cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME));
     (policy, cache.read)
+}
+
+/// Snapshot the actual cached read and its exact identity for row callbacks.
+pub(crate) fn live_policy_observation() -> (NotificationPolicy, PolicyReadState, Option<PolicyObservation>) {
+    let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
+    let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
+    let mut cache = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()))
+        .lock().unwrap_or_else(|e| e.into_inner());
+    let policy = cache.get(&path);
+    let observation = match cache.read {
+        PolicyReadState::Saved => cache.last_good.clone().map(|bytes|PolicyObservation {
+            path, revision: Some(bytes), policy: policy.clone(),
+        }),
+        PolicyReadState::FirstUse => Some(PolicyObservation { path, revision: None, policy: policy.clone() }),
+        PolicyReadState::Invalid | PolicyReadState::Unreadable => None,
+    };
+    (policy, cache.read, observation)
 }
 
 pub(crate) fn invalidate_live_policy_readback() {
@@ -352,8 +495,8 @@ pub(crate) fn invalidate_live_policy_readback() {
 }
 
 pub(crate) fn read_policy_revision(path: &Path) -> io::Result<Vec<u8>> {
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
         return Err(io::Error::new(io::ErrorKind::Other, "Notification policy path is not a regular file"));
     }
     if meta.len() > MAX_POLICY_BYTES {
@@ -426,6 +569,98 @@ impl LivePolicyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_observation(path: &Path) -> PolicyObservation {
+        let revision = read_optional_revision(path).unwrap();
+        let (_,policy) = canonical_from_revision(revision.as_deref()).unwrap();
+        PolicyObservation { path: path.to_owned(), revision, policy }
+    }
+
+    #[test]
+    fn w18_notification_transaction_merges_other_cells_and_unknown_fields() {
+        use NotificationCategory::*;
+        use PresentationChannel::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        let mut raw = serde_json::to_value(NotificationPolicy::default()).unwrap();
+        raw["opaque"] = serde_json::json!({"future":17});
+        raw["rules"]["ChatMessage"]["future_cell"] = serde_json::json!("retained");
+        std::fs::write(&path,serde_json::to_vec(&raw).unwrap()).unwrap();
+        let shown = fixture_observation(&path);
+        // A separate editor changes another attribute of the same category.
+        raw["rules"]["ChatMessage"]["play_sound"] = false.into();
+        raw["corner"] = serde_json::json!("TopLeft");
+        std::fs::write(&path,serde_json::to_vec(&raw).unwrap()).unwrap();
+        let saved = transact_policy(&path,&shown,PolicyEdit::Cell(ChatMessage,Popup,false),
+            |p,s|std::fs::write(p,s)).unwrap();
+        assert_eq!(saved.corner,ToastCorner::TopLeft);
+        assert_eq!(saved.cell_value(ChatMessage,Popup),Some(false));
+        assert_eq!(saved.cell_value(ChatMessage,Sound),Some(false));
+        let bytes = std::fs::read(&path).unwrap();
+        let after:serde_json::Value=serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(after["opaque"],raw["opaque"]);
+        assert_eq!(after["rules"]["ChatMessage"]["future_cell"],raw["rules"]["ChatMessage"]["future_cell"]);
+        // Same rendered target, but it already changed; do not overwrite it.
+        assert_eq!(transact_policy(&path,&shown,PolicyEdit::Cell(ChatMessage,Popup,false),
+            |_,_|panic!("stale target wrote")),Err(PolicyWriteError::Conflict));
+        assert_eq!(std::fs::read(&path).unwrap(),bytes);
+    }
+
+    #[test]
+    fn w18_notification_transaction_sound_gate_and_profile_switch_fail_closed() {
+        use NotificationCategory::*;
+        use PresentationChannel::*;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("profile-a.json");
+        let other=dir.path().join("profile-b.json");
+        let shown=fixture_observation(&path);
+        assert_eq!(transact_policy(&other,&shown,PolicyEdit::MasterSound(false),
+            |_,_|panic!("wrong path wrote")),Err(PolicyWriteError::ScopeChanged));
+        let first=transact_policy(&path,&shown,PolicyEdit::MasterSound(false),
+            |p,s|std::fs::write(p,s)).unwrap();
+        assert!(!first.play_popup_sounds);
+        assert_eq!(first.cell_value(ChatMessage,Sound),Some(true));
+        assert_eq!(transact_policy(&path,&shown,PolicyEdit::Cell(ChatMessage,Sound,false),
+            |_,_|panic!("muted sound cell wrote")),Err(PolicyWriteError::Conflict));
+        // An independent target can still merge a first-use observation.
+        let second=transact_policy(&path,&shown,PolicyEdit::Corner(ToastCorner::TopLeft),
+            |p,s|std::fs::write(p,s)).unwrap();
+        assert!(!second.play_popup_sounds);
+        assert_eq!(second.corner,ToastCorner::TopLeft);
+    }
+
+    #[test]
+    fn w18_notification_transaction_corruption_refusal_and_readback_mismatch_never_commit() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("rules.json");
+        std::fs::write(&path,serde_json::to_vec(&NotificationPolicy::default()).unwrap()).unwrap();
+        let shown=fixture_observation(&path);
+        let original=std::fs::read(&path).unwrap();
+        assert_eq!(transact_policy(&path,&shown,PolicyEdit::MasterSound(false),
+            |_,_|Err(io::ErrorKind::PermissionDenied.into())),Err(PolicyWriteError::Failed));
+        assert_eq!(std::fs::read(&path).unwrap(),original);
+        assert_eq!(transact_policy(&path,&shown,PolicyEdit::MasterSound(false),
+            |_,_|Ok(())),Err(PolicyWriteError::Conflict));
+        assert_eq!(std::fs::read(&path).unwrap(),original);
+        std::fs::write(&path,b"{bad json").unwrap();
+        assert_eq!(transact_policy(&path,&shown,PolicyEdit::MasterSound(false),
+            |_,_|panic!("corrupt source wrote")),Err(PolicyWriteError::Invalid));
+        assert_eq!(std::fs::read(&path).unwrap(),b"{bad json".to_vec());
+    }
+
+    #[test]
+    fn w18_notification_transaction_schedule_treats_both_fields_as_one_target() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("rules.json");
+        let mut original=NotificationPolicy::default();
+        original.do_not_disturb=true;
+        std::fs::write(&path,serde_json::to_vec(&original).unwrap()).unwrap();
+        let shown=fixture_observation(&path);
+        original.auto_dnd_in_game=true; // same visible Never, different stored target
+        std::fs::write(&path,serde_json::to_vec(&original).unwrap()).unwrap();
+        assert_eq!(transact_policy(&path,&shown,PolicyEdit::Schedule(PopupSchedule::Always),
+            |_,_|panic!("stale hidden schedule bit wrote")),Err(PolicyWriteError::Conflict));
+    }
 
     #[test]
     fn local_event_cells_are_independent_and_unsupported_channels_never_mutate() {
