@@ -15,6 +15,41 @@ pub(super) struct GyroCalUi {
     pub(super) progress: f32,
     pub(super) bias: GyroBias,
     pub(super) can_calibrate: bool,
+    pub(super) failure: Option<super::MotionFailure>,
+}
+
+fn gyro_status_notice(cal: GyroCalUi) -> Option<String> {
+    if let Some(failure)=cal.failure {
+        return Some(match failure {
+            super::MotionFailure::Lost => t!("The selected controller or motion source changed. Select it again."),
+            super::MotionFailure::TimedOut => t!("No new stationary motion samples. Retry calibration."),
+            super::MotionFailure::Rejected => t!("Gyro calibration could not be verified. Select the controller again."),
+        }.into());
+    }
+    match cal.state {
+        CalibrationState::Sampling{collected,target,..} =>
+            Some(t!("Keep the controller still · {collected}/{target}",collected=collected,target=target)),
+        CalibrationState::Completed if cal.bias.calibrated =>
+            Some(t!("Gyro calibrated and verified for this connection.").into()),
+        _=>None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w39_calibration_notice_does_not_mistake_rejected_candidate_for_success() {
+    let prior=GyroBias {calibrated:true,offset_deg_s:[0.1,0.2,0.3]};
+    let mut ui=GyroCalUi { state:CalibrationState::Sampling{collected:3,target:120,rejected_spikes:2},
+        progress:3./120.,bias:prior,can_calibrate:true,failure:None };
+    assert_eq!(gyro_status_notice(ui),Some(t!("Keep the controller still · {collected}/{target}",collected=3,target=120)));
+    ui.state=CalibrationState::Cancelled;ui.failure=Some(super::MotionFailure::TimedOut);
+    assert_eq!(gyro_status_notice(ui).as_deref(),Some(t!("No new stationary motion samples. Retry calibration.")));
+    ui.state=CalibrationState::Completed;ui.failure=Some(super::MotionFailure::Rejected);
+    assert_eq!(gyro_status_notice(ui).as_deref(),Some(t!("Gyro calibration could not be verified. Select the controller again.")));
+    ui.failure=None;ui.bias=GyroBias::default();
+    assert!(gyro_status_notice(ui).is_none()); // local state alone is not readback
+    ui.bias=prior;
+    assert_eq!(gyro_status_notice(ui).as_deref(),Some(t!("Gyro calibrated and verified for this connection.")));
 }
 
 #[derive(Clone, Copy)]
@@ -794,8 +829,9 @@ fn draw(
                         let bias_txt = format!("Bias ({bx:+.2}, {by:+.2}, {bz:+.2})");
                         d.center(640., 590., 350., &bias_txt, dim_col, 13.);
                     }
+                    let action=if cal_ui.failure.is_some(){t!("Retry")}else{t!("Calibrate Gyro Zero-Drift")};
                     calibrate_clicked = d.action(ui, "calibrate-gyro-drift", 0,
-                        t!("Calibrate Gyro Zero-Drift"), !leaving);
+                        action, !leaving);
                 }
                 _ => {}
             }
@@ -808,12 +844,15 @@ fn draw(
         };
         d.center(640., 356., 1160., message, text_col, 27.);
     }
+    // Use the full footer width for a potentially long localized reason.
+    // Keep the existing compact progress count inside its small gauge.
+    let gyro_notice=gyro.and_then(gyro_status_notice);
     let notice = if leaving {
         t!("Release the controls and center the sticks to return.")
     } else if detail.is_some() {
         t!("Read-only")
-    } else if gyro.is_some_and(|g| matches!(g.state, CalibrationState::Sampling { .. })) {
-        t!("Calibrating…")
+    } else if let Some(status)=gyro_notice.as_deref() {
+        status
     } else if c.nintendo_layout {
         t!("Showing input before Nintendo button remapping.")
     } else {
@@ -864,7 +903,7 @@ mod tests {
         let view = View { live: Some(LiveInput { has_motion: true, ..Default::default() }),
             ..Default::default() };
         let controls = TestControls {
-            gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0,
+            gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0, failure: None,
                 bias: GyroBias::default(), can_calibrate: true }),
             can_probe: true, probe_count: 2, probe_interval_ms: Some(600), receipt: super::super::ProbeReceipt::Unverified,
         };
@@ -953,7 +992,7 @@ mod tests {
         let next = Device { id: "fixture-B".into(), ..initial.clone() };
         let view = View { live: Some(LiveInput { has_motion: true, ..Default::default() }), ..Default::default() };
         let controls = TestControls {
-            gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0,
+            gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0, failure: None,
                 bias: GyroBias::default(), can_calibrate: true }),
             can_probe: false, probe_count: 0, probe_interval_ms: None,
             receipt: super::super::ProbeReceipt::NoEndpoint,
