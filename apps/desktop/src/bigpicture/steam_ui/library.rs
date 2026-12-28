@@ -2918,8 +2918,22 @@ fn trigger_page_target(
     ids.get(next).copied()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LibraryGridFocusScope {
+    parent: FilterScope,
+    login: u64,
+}
+
+fn library_grid_focus_scope(input: &LibraryDrawInput<'_>, model: &LibraryModel) -> Option<LibraryGridFocusScope> {
+    let parent = model.filter_scope?;
+    let state = input.family_state?;
+    (state.launch_epoch != 0 && super::super::identity::viewer(state) == Some(parent.owner))
+        .then_some(LibraryGridFocusScope { parent, login: state.launch_epoch })
+}
+
 #[derive(Clone)]
 struct LibraryGridFocusObservation {
+    scope: Option<LibraryGridFocusScope>,
     tab: LibraryTab,
     collection: Option<CollectionKey>,
     focused: Option<(Id, usize)>,
@@ -2927,6 +2941,36 @@ struct LibraryGridFocusObservation {
     revealing: Option<Id>,
     // A manual scroll can keep animating after its last wheel/stick event.
     manual_owner: Option<Id>,
+    // A real empty frame may own focus without erasing the last exact card.
+    empty: bool,
+}
+
+impl LibraryGridFocusObservation {
+    fn matches(
+        &self,
+        scope: Option<LibraryGridFocusScope>,
+        tab: LibraryTab,
+        collection: Option<&CollectionKey>,
+    ) -> bool {
+        self.scope == scope && self.tab == tab && self.collection.as_ref() == collection
+    }
+
+    fn after_empty(&self, current: Option<Id>, by_pointer: bool) -> Option<Id> {
+        let id = self.focused?.0;
+        let empty_control = current == Some(Id::unique("bp-steam-lib-empty-clear-filters"))
+            || (self.collection.is_some() && current == Some(Id::unique("bp-steam-lib-collection-back")));
+        // Do not replace a tab, a search control, or a new card that the
+        // user actually picked. An empty view has no neighboring item.
+        (self.empty && self.scope.is_some()
+            && (empty_control || (!by_pointer && current.is_none_or(|current| current == id))))
+            .then_some(id)
+    }
+}
+
+fn grid_focus_interactive(ui: &Ui, model: &LibraryModel, clip: Rect) -> bool {
+    ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && super::super::handoff::focused(ui.ctx()) && !ui.ctx().will_discard()
+        && !model.search_open && clip.is_positive()
 }
 
 pub(crate) fn forget_grid_focus(ui: &Ui, in_game: bool) {
@@ -2942,15 +2986,16 @@ fn recover_repacked_game_focus(
     bp: &mut BigPicture, ui: &Ui, model: &LibraryModel,
     focus: Option<(Id, usize)>, card: impl Fn(usize) -> Rect, row: impl Fn(usize) -> usize,
     interact: Rect, manual_scroll: bool, paging: bool, replaced: bool,
+    scope: Option<LibraryGridFocusScope>,
 ) -> Option<Id> {
-    if !ui.is_enabled() || model.search_open || !interact.is_positive() {
+    if !grid_focus_interactive(ui, model, interact) {
         // A drawer or text entry must not overwrite the last interactive layout.
         return None;
     }
     let key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
     let collection = model.drilled_collection.as_ref().map(|(key, _)| key.clone());
     let previous = ui.ctx().data(|data| data.get_temp::<LibraryGridFocusObservation>(key))
-        .filter(|old| old.tab == model.active_tab && old.collection == collection);
+        .filter(|old| old.matches(scope, model.active_tab, collection.as_ref()));
     let manual_owner = focus.map(|(id, _)| id).filter(|&id|
         !paging && (manual_scroll || previous.as_ref().is_some_and(|p| p.manual_owner == Some(id))));
     let revealing = focus.and_then(|(id, index)| {
@@ -2974,7 +3019,8 @@ fn recover_repacked_game_focus(
         Some(id)
     });
     ui.ctx().data_mut(|data| data.insert_temp(key, LibraryGridFocusObservation {
-        tab: model.active_tab, collection, focused: focus.map(|(id, index)| (id, row(index))), revealing, manual_owner,
+        scope, tab: model.active_tab, collection, focused: focus.map(|(id, index)| (id, row(index))),
+        revealing, manual_owner, empty: false,
         anchor: focus.and_then(|(_, index)| super::super::screens::library_search::GridAnchor::at(
             index, model.games.len(), |i| model.games[i].focus_id)),
     }));
@@ -3194,12 +3240,26 @@ fn draw_capsule_grid(
     model: &LibraryModel,
     s: f32,
 ) -> (f32, Option<LibraryAction>) {
+    let scope = library_grid_focus_scope(input, model);
+    let collection = model.drilled_collection.as_ref().map(|(key, _)| key);
+    let observation_key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
+    let interactive = grid_focus_interactive(ui, model, clip.intersect(input.view));
     if model.games.is_empty() {
         let key = library_grid_cache_key(ui, bp.in_game());
         ui.data_mut(|data| data.remove::<std::sync::Arc<LibraryGridCache>>(key));
-        if ui.is_enabled() && !model.search_open {
-            let key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
-            ui.ctx().data_mut(|data| data.remove::<LibraryGridFocusObservation>(key));
+        if interactive {
+            ui.ctx().data_mut(|data| {
+                let keep = data.get_temp::<LibraryGridFocusObservation>(observation_key)
+                    .filter(|old| scope.is_some() && old.matches(scope, model.active_tab, collection)
+                        && old.focused.is_some() && !model.loading_library && !model.offline_library_empty);
+                if let Some(mut old) = keep {
+                    old.empty = true;
+                    old.revealing = None;
+                    data.insert_temp(observation_key, old);
+                } else {
+                    data.remove::<LibraryGridFocusObservation>(observation_key);
+                }
+            });
         }
         return draw_empty_state(bp, ui, left, top, width, clip, model, s);
     }
@@ -3255,22 +3315,46 @@ fn draw_capsule_grid(
             }
         }
     }
+    let old = ui.ctx().data(|d| d.get_temp::<LibraryGridFocusObservation>(observation_key))
+        .filter(|old| old.matches(scope, model.active_tab, collection));
+    let pointer_in_view = ui.rect_contains_pointer(input.view);
+    let reported_scroll = input.stick_scroll != 0.0 || ui.input(|i| i.is_scrolling()
+        || (pointer_in_view && (i.smooth_scroll_delta.y != 0.0
+            || i.raw.events.iter().any(|event| matches!(event,
+                egui::Event::MouseWheel { delta, phase: egui::TouchPhase::Move, .. } if delta.y != 0.0)))));
+    let manual_tail = !bp.focus.moved && old.as_ref().is_some_and(|old| old.manual_owner.is_some())
+        && {
+            let sc = bp.scroller("page");
+            (sc.pos - sc.target).abs() > 0.5
+        };
+    let manual_scroll = reported_scroll || manual_tail;
     let mut focused = bp.focus.current.and_then(|id| plan.index_of(id).map(|index| (id, index)));
-    let mut replaced = false;
-    if focused.is_none() && ui.is_enabled() && !model.search_open && !bp.focus.by_pointer
-        && let Some(current) = bp.focus.current
+    let pointer_gesture = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    let resumed = if focused.is_none() && interactive && !bp.focus.moved && !pointer_gesture
+        && !input.x && !input.y && !input.lb && !input.rb && !input.lt && !input.rt
     {
-        let key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
-        let old = ui.ctx().data(|d| d.get_temp::<LibraryGridFocusObservation>(key));
-        if let Some(anchor) = old.filter(|o| o.tab == model.active_tab
-            && o.collection.as_ref() == model.drilled_collection.as_ref().map(|(k, _)| k)).and_then(|o| o.anchor)
-            && let Some(next) = anchor.replacement(Some(current), ids.len(), |i| ids[i])
-        {
-            bp.focus.take_press();
-            bp.focus.redirect_direction(next);
-            focused = plan.index_of(next).map(|i| (next, i));
-            replaced = true;
-        }
+        old.as_ref().and_then(|old| old.after_empty(bp.focus.current, bp.focus.by_pointer))
+            .and_then(|id| plan.index_of(id).map(|index| (id, index)))
+    } else {
+        None
+    };
+    let mut replaced = resumed.is_some();
+    if let Some((id, _)) = resumed {
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = false;
+        focused = resumed;
+    } else if focused.is_none() && interactive && !bp.focus.by_pointer
+        && let Some(current) = bp.focus.current
+        && let Some(anchor) = old.as_ref().filter(|old| !old.empty).and_then(|old| old.anchor.as_ref())
+        && let Some(next) = anchor.replacement(Some(current), ids.len(), |i| ids[i])
+    {
+        bp.focus.take_press();
+        bp.focus.redirect_direction(next);
+        focused = plan.index_of(next).map(|i| (next, i));
+        replaced = true;
     }
     let jump = if let Some(packed) = shelves {
         if input.lt == input.rt || model.search_open { None } else {
@@ -3288,16 +3372,14 @@ fn draw_capsule_grid(
         Rect::from_min_size(pos2(left + x, top + y), card_size)
     };
     let tile = |index: usize| recent_tile_target(card(index), date_h, timestamp(index).is_some());
-    // Exactly the inputs the host will consume after painting: never replace
-    // its scroll target on the same frame as an active wheel/right-stick gesture.
-    let manual_scroll = input.stick_scroll != 0.0
-        || (ui.rect_contains_pointer(input.view) && ui.input(|i| i.smooth_scroll_delta.y != 0.0));
+    // Keep the saved identity while physical scrolling or its tail owns the
+    // offset. An off-screen returned card reveals only after motion settles.
     let recovering = recover_repacked_game_focus(
         bp, ui, model, focused, tile, row_of, clip.intersect(input.view),
-        manual_scroll, jump.is_some(), replaced,
+        manual_scroll, jump.is_some(), replaced, scope,
     );
     if !model.search_open {
-        bp.preferred = Some(model.games[0].focus_id);
+        bp.preferred = Some(resumed.map_or(model.games[0].focus_id, |(id, _)| id));
     }
 
     let mut activation = LibraryCardActivation::begin(bp, ui, input, model, "capsules", jump.is_some());
@@ -3338,7 +3420,7 @@ fn draw_capsule_grid(
         }
         let allowed = activation.allow(bp, ui, item.focus_id.with(item.app_id), hit_rect,
             clip.intersect(input.view), &hit);
-        if allowed && action.is_none() && recovering != Some(item.focus_id) {
+        if allowed && resumed.is_none() && action.is_none() && recovering != Some(item.focus_id) {
             action = collection_member_action(model, item.focus_id, LibraryAction::OpenGame(item.app_id));
         }
         if near {
@@ -5007,6 +5089,8 @@ fn draw_empty_state(
         (t!("No matching games"), t!("Try clearing the search filter."))
     } else if model.active_filter_count > 0 {
         (t!("No matching games"), t!("Clear filters"))
+    } else if model.drilled_collection.is_some() {
+        (t!("No games in this collection."), "")
     } else {
         (t!("No games here"), t!("Switch to All games to see everything you own."))
     };
@@ -6393,6 +6477,38 @@ mod tests {
         input.smooth_scroll_delta = vec2(0.0, 0.5);
         assert!(library_vertical_wheel_active(&input));
         assert_eq!(input.smooth_scroll_delta, vec2(0.0, 0.5));
+    }
+
+    #[test]
+    fn w38_empty_library_restores_only_the_same_scope_and_exact_card() {
+        let scope = super::LibraryGridFocusScope {
+            parent: super::FilterScope { owner: 7, visit: 17, epoch: 3 },
+            login: 4,
+        };
+        let key = super::CollectionKey::LocalGroup { owner: 7, id: 9 };
+        let card = egui::Id::new("last exact card");
+        let old = super::LibraryGridFocusObservation {
+            scope: Some(scope),
+            tab: super::LibraryTab::Collections,
+            collection: Some(key.clone()),
+            focused: Some((card, 2)),
+            anchor: None,
+            revealing: None,
+            manual_owner: Some(card),
+            empty: true,
+        };
+        assert!(old.matches(Some(scope), super::LibraryTab::Collections, Some(&key)));
+        assert!(!old.matches(Some(super::LibraryGridFocusScope { login: 5, ..scope }),
+            super::LibraryTab::Collections, Some(&key)));
+        assert!(!old.matches(Some(scope), super::LibraryTab::Collections, None));
+        let clear = egui::Id::unique("bp-steam-lib-empty-clear-filters");
+        assert_eq!(old.after_empty(Some(clear), true), Some(card));
+        assert_eq!(old.after_empty(Some(egui::Id::new("other toolbar")), false), None);
+        assert_eq!(old.after_empty(None, false), Some(card));
+        let restored = [egui::Id::new("same old index"), card];
+        let returned = old.after_empty(Some(clear), false).unwrap();
+        assert_eq!(restored.iter().position(|id| *id == returned), Some(1));
+        assert!(![egui::Id::new("same old index")].contains(&returned));
     }
 
     #[test]
