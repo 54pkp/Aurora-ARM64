@@ -1966,7 +1966,7 @@ impl State {
             Event::ChatAttachmentFailed(_) | Event::ChatTextUnconfirmed => {}
             Event::Error(msg) => { self.last_error = Some(msg.clone()); }
             Event::StoreError(_) => {} // A store operation does not own a launch turn.
-            Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } => {}
+            Event::KeyActivated(_) | Event::WorkshopUnsubscribed { .. } | Event::WorkshopMutationResult { .. } => {}
             Event::WorkshopResults { .. } | Event::WorkshopSubscribed { .. } | Event::WorkshopSync { .. } | Event::FreeLicense { .. } => {}
             // The requesting catalog owns its pending/displayed state. Do not
             // change unrelated launch state or a global error on a query failure.

@@ -1029,8 +1029,8 @@
                     &snap.branch,&target_name,branch.build_id,branch.updated))
             }).unwrap_or(false);
             ui.ctx().data_mut(|d| {
-                if committed { d.remove::<(Option<model::SteamId>, u64, (u64,u64))>(branch_failure_key); }
-                else { d.insert_temp(branch_failure_key,note_scope); }
+                if committed { d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(branch_failure_key); }
+                else { d.insert_temp(note_key,note_scope); d.insert_temp(branch_failure_key,note_scope); }
             });
             bp.focus.take_press();bp.focus.moved=true;
             ui.ctx().data_mut(|d|d.insert_temp(fence_key,frame));

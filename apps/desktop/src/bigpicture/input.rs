@@ -547,6 +547,140 @@ pub enum Press {
     ForceQuitPrompt,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+pub(super) struct NativeDeckyInputDrain {
+    until: Option<Instant>,
+    queued_guide_until: Option<Instant>,
+    keys: Vec<Key>,
+    buttons: Vec<egui::PointerButton>,
+    touches: Vec<(egui::TouchDeviceId, egui::TouchId)>,
+    raw_activity: bool,
+}
+
+// The native bridge first repeats at 380 ms; SDL's slow setting is 480 ms.
+// Neither gives this drawer a release in a flattened Press. Drain a full
+// first-repeat interval and extend on every repeat/scroll tick. Physical
+// keyboard and touch remain blocked until the actual raw release as well.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const NATIVE_DECKY_QUIET: Duration = Duration::from_millis(500);
+
+// The bridge Gate emits Guide on release, with a 3 s held-button escape.
+// A press-only Guide during that bound is ambiguous, unlike a fresh raw
+// keyboard edge. Keep QAM freely available, with no capture reset/device IO.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const NATIVE_DECKY_GUIDE_TAIL: Duration = Duration::from_millis(3100);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl NativeDeckyInputDrain {
+    pub(super) fn arm(&mut self, now: Instant) {
+        self.until = Some(now + NATIVE_DECKY_QUIET);
+        self.queued_guide_until = Some(now + NATIVE_DECKY_GUIDE_TAIL);
+    }
+
+    pub(super) fn blocked(&self) -> bool {
+        self.until.is_some()
+    }
+
+    /// Track actual seat levels before egui translates or consumes anything.
+    /// During retirement egui needs releases to clear old state, but not a
+    /// pointer-up at the location of an unrelated widget on the returned page.
+    pub(super) fn prepare_raw(&mut self, events: &mut Vec<egui::Event>, now: Instant) {
+        use egui::{Event, TouchPhase};
+        let blocked = self.blocked();
+        let mut wheel = false;
+        self.raw_activity = false;
+        events.retain_mut(|event| {
+            match event {
+                Event::Key { key, physical_key, pressed, repeat, .. } => {
+                    let seat_key = physical_key.unwrap_or(*key);
+                    let was_down = self.keys.contains(&seat_key);
+                    if *pressed && !was_down {
+                        self.keys.push(seat_key);
+                    } else if !*pressed {
+                        self.keys.retain(|held| *held != seat_key);
+                    }
+                    self.raw_activity = true;
+                    !blocked || !*pressed || (*key == Key::F2 && !was_down && !*repeat)
+                }
+                Event::PointerButton { pos, button, pressed, .. } => {
+                    if *pressed && !self.buttons.contains(button) {
+                        self.buttons.push(*button);
+                    } else if !*pressed {
+                        self.buttons.retain(|held| *held != *button);
+                    }
+                    self.raw_activity = true;
+                    if blocked && !*pressed {
+                        *pos = egui::pos2(-100.0, -100.0);
+                    }
+                    !blocked || !*pressed
+                }
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    let touch = (*device_id, *id);
+                    let released = matches!(*phase, TouchPhase::End | TouchPhase::Cancel);
+                    if released {
+                        self.touches.retain(|held| *held != touch);
+                    } else if !self.touches.contains(&touch) {
+                        self.touches.push(touch);
+                    }
+                    self.raw_activity = true;
+                    if blocked && released {
+                        *phase = TouchPhase::Cancel;
+                        *pos = egui::pos2(-100.0, -100.0);
+                    }
+                    !blocked || released
+                }
+                Event::MouseWheel { .. } => {
+                    wheel = true;
+                    self.raw_activity = true;
+                    !blocked
+                }
+                Event::PointerGone => true,
+                Event::PointerMoved(_) => !blocked,
+                Event::Text(_) | Event::Ime(_) | Event::Paste(_) | Event::Copy | Event::Cut => {
+                    self.raw_activity = true;
+                    !blocked
+                }
+                _ => !blocked,
+            }
+        });
+        if blocked && wheel {
+            self.until = Some(now + NATIVE_DECKY_QUIET);
+        }
+    }
+
+    pub(super) fn observe_presses(&mut self, presses: &[Press], now: Instant) {
+        if self.blocked() && presses.iter().any(|p| matches!(p, Press::Move(_) | Press::Scroll(_))) {
+            self.until = Some(now + NATIVE_DECKY_QUIET);
+        }
+    }
+
+    pub(super) fn permits(&self, press: Press, raw_keyboard: bool, now: Instant) -> bool {
+        press == Press::QuickAccess || (!self.blocked()
+            && (press != Press::Guide || raw_keyboard
+                || self.queued_guide_until.is_none_or(|until| now >= until)))
+    }
+
+    /// This paint was already inert. Do not deliver its input as part of the
+    /// following active paint, including a release arriving at the deadline.
+    pub(super) fn finish_paint(&mut self, now: Instant, queued: bool) -> Option<Duration> {
+        let until = self.until?;
+        if let Some(wait) = until.checked_duration_since(now).filter(|wait| !wait.is_zero()) {
+            return Some(wait);
+        }
+        if !queued && !self.raw_activity && self.keys.is_empty()
+            && self.buttons.is_empty() && self.touches.is_empty()
+        {
+            self.until = None;
+            return None;
+        }
+        if self.keys.is_empty() && self.buttons.is_empty() && self.touches.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        None
+    }
+}
+
 /// Only system hotkeys cross the background boundary. A/B and navigation
 /// stay with the fullscreen game, including the partner of a Guide chord.
 fn is_background_hotkey(p: Press) -> bool {
@@ -2219,6 +2353,80 @@ mod tests {
             assert!(!ui.input(|i| i.events.contains(&edge(Key::Enter))));
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w40_c48_decky_return_retires_keyboard_pointer_release_and_wheel() {
+        use egui::{Event, Modifiers, PointerButton, pos2};
+        let t = Instant::now();
+        let key = |key, pressed, repeat| Event::Key { key, physical_key: None,
+            pressed, repeat, modifiers: Modifiers::NONE };
+        let pointer = |pressed| Event::PointerButton {
+            pos: pos2(64.0, 64.0), button: PointerButton::Primary, pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut shield = NativeDeckyInputDrain::default();
+        let mut outgoing = vec![key(Key::Enter, true, false), pointer(true)];
+        shield.prepare_raw(&mut outgoing, t);
+        assert_eq!(outgoing.len(), 2);
+        shield.arm(t);
+        let late = t + Duration::from_secs(1);
+        let mut repeat_and_wheel = vec![
+            key(Key::Enter, true, true),
+            Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 14.0),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Momentum,
+                modifiers: Modifiers::NONE },
+            Event::Text("old".to_owned()), key(Key::F2, true, false), key(Key::F2, true, false),
+        ];
+        shield.prepare_raw(&mut repeat_and_wheel, late);
+        assert_eq!(repeat_and_wheel, [key(Key::F2, true, false)]);
+        assert_eq!(shield.finish_paint(late, false), Some(NATIVE_DECKY_QUIET));
+
+        let after_wheel = late + NATIVE_DECKY_QUIET;
+        shield.prepare_raw(&mut Vec::new(), after_wheel);
+        assert_eq!(shield.finish_paint(after_wheel, false), None);
+        assert!(shield.blocked(), "elapsed time without raw release isn't neutral");
+        let mut release = vec![pointer(false), key(Key::Enter, false, false), key(Key::F2, false, false)];
+        shield.prepare_raw(&mut release, after_wheel);
+        assert!(matches!(&release[0], Event::PointerButton { pos, pressed: false, .. }
+            if *pos == pos2(-100.0, -100.0)));
+        assert_eq!(shield.finish_paint(after_wheel, false), Some(Duration::ZERO));
+        assert!(shield.blocked(), "release paint itself must be inert");
+        shield.prepare_raw(&mut Vec::new(), after_wheel);
+        assert_eq!(shield.finish_paint(after_wheel, false), None);
+        assert!(!shield.blocked());
+        let mut fresh = vec![pointer(true), key(Key::Enter, true, false)];
+        shield.prepare_raw(&mut fresh, after_wheel);
+        assert_eq!(fresh, [pointer(true), key(Key::Enter, true, false)]);
+    }
+
+    #[test]
+    fn w40_c48_decky_return_drains_flattened_pad_repeats_but_not_explicit_qam() {
+        let t = Instant::now();
+        let mut shield = NativeDeckyInputDrain::default();
+        shield.arm(t);
+        let tail = [Press::A, Press::B, Press::Guide, Press::Start,
+            Press::Move(Dir::Down), Press::Scroll(1), Press::Rt];
+        for press in tail {
+            assert!(!shield.permits(press, false, t));
+        }
+        assert!(shield.permits(Press::QuickAccess, false, t));
+        let during = t + Duration::from_millis(380);
+        shield.observe_presses(&tail, during);
+        assert_eq!(shield.finish_paint(t + NATIVE_DECKY_QUIET, false), Some(Duration::from_millis(380)));
+        let next = during + NATIVE_DECKY_QUIET;
+        assert_eq!(shield.finish_paint(next, true), Some(Duration::ZERO));
+        assert!(shield.blocked());
+        assert_eq!(shield.finish_paint(next, false), None);
+        for press in tail {
+            assert!(shield.permits(press, true, next));
+        }
+        assert!(shield.permits(Press::B, false, next));
+        assert!(shield.permits(Press::Start, false, next));
+        let old_guide = t + Duration::from_secs(2);
+        assert!(!shield.permits(Press::Guide, false, old_guide));
+        assert!(shield.permits(Press::QuickAccess, false, old_guide));
+        assert!(shield.permits(Press::Guide, false, t + NATIVE_DECKY_GUIDE_TAIL));
     }
 
     #[test]

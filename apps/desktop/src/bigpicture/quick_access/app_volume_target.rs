@@ -946,7 +946,9 @@ impl Gate {
             return None;
         }
         let result = self.draw(rows, step, scope, latest, usable, pending);
-        if !grouped && latest.and_then(|p| select(scope, p))
+        if pending {
+            rows.note(super::t!("Applying the confirmed change…"));
+        } else if !grouped && latest.and_then(|p| select(scope, p))
             .is_none_or(|binding| !self.track_births.permits(&binding))
         {
             rows.note(super::t!("Unavailable"));

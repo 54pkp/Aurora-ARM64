@@ -60,7 +60,7 @@ pub(crate) fn label(key: &str) -> &str {
 pub(crate) struct Update {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     target: Option<client::download::odin::Target>,
-    owner: model::SteamId,
+    scope: PreferenceScope,
     id: AppId,
     language: String,
     library: PathBuf,
@@ -75,9 +75,14 @@ pub(crate) struct Update {
 }
 
 impl Update {
-    fn plan(app: &OwnedApp, game: &InstalledGame, chosen: &str, state: &super::manage::ManageState, owner: model::SteamId) -> Option<Self> {
+    fn plan(
+        app: &OwnedApp, game: &InstalledGame, chosen: &str,
+        state: &super::manage::ManageState, scope: PreferenceScope,
+    ) -> Option<Self> {
         let (build, branch) = &state.installed_build;
-        if game.app_id != app.app_id || app.is_dlc() || owner == 0
+        let owner = scope.owner;
+        if game.app_id != app.app_id || app.is_dlc()
+            || owner == 0 || scope.login == 0 || scope.app != game.app_id
             || state.app_id != Some(game.app_id)
             || *build == 0
             || state.installed_depots.is_empty()
@@ -110,7 +115,7 @@ impl Update {
         Some(Self {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: None,
-            owner,
+            scope,
             id: game.app_id,
             language: canonical,
             library: game.library.clone(),
@@ -127,8 +132,16 @@ impl Update {
 
     // A review is not a download capability. Revalidate the exact account and
     // mounted installation at the only point that constructs an Install command.
-    fn can_download(&self, online: bool, viewer: Option<model::SteamId>, current: Option<&Self>) -> bool {
-        online && self.owner != 0 && viewer == Some(self.owner) && current == Some(self)
+    fn can_download(&self, online: bool, scope: Option<PreferenceScope>, current: Option<&Self>) -> bool {
+        online && scope == Some(self.scope) && current == Some(self)
+    }
+
+    fn presentation_id(&self, visit: Id) -> Id {
+        visit.with((
+            self.scope, &self.language, &self.library, &self.install_dir,
+            &self.branch, self.installed_build, self.target_build,
+            &self.previous, &self.depots, &self.platform, &self.target_depots,
+        ))
     }
 
     fn request(&self, root: &std::path::Path) -> client::download::InstallRequest {
@@ -312,13 +325,19 @@ fn lang_row(
 }
 
 fn next_update(bp: &BigPicture, f: &Frame, id: AppId, language: &str, busy: bool) -> Option<Update> {
-    let owner = super::identity::viewer(&f.app.state)?;
-    if busy || f.app.demo || language.is_empty() {
+    if busy || language.is_empty() {
         return None;
     }
+    let scope = preference_scope(f, id)?;
     let game = bp.installation(f.app, id)?;
     let app = f.app.state.apps.as_ref()?.get(&id)?;
-    Update::plan(app, game, language, &bp.manage, owner)
+    Update::plan(app, game, language, &bp.manage, scope)
+}
+
+// Native held/review/paused plans can exist without a raw queued or working
+// download. Match the General page's guard before saving or making a new plan.
+fn language_busy(state: &client::State, app: AppId, busy: bool, launch_pending: bool) -> bool {
+    busy || launch_pending || state.download_held(app)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -343,9 +362,7 @@ pub(super) fn save_preference(
         PropertyCommit::Stale
     } else {
         with_library(f.app, f.actions, |lib, cx| {
-            if lib.is_app_busy(cx, scope.app) || lib.launch_dialog_pending()
-                || cx.state.playing == Some(scope.app) || cx.state.launching == Some(scope.app)
-            {
+            if language_busy(cx.state, scope.app, lib.is_app_busy(cx, scope.app), lib.launch_dialog_pending()) {
                 return PropertyCommit::Stale;
             }
             let current = lib.game_manage_snapshot(scope.app).language;
@@ -389,7 +406,8 @@ impl Shown {
 fn readiness(bp: &BigPicture, ui: &Ui, visit: Id, rows: Id, empty: bool) -> (bool, bool) {
     let key = Id::unique("game-language-shown");
     if !ui.is_enabled() || !super::handoff::focused(ui.ctx()) || bp.menu.is_some()
-        || bp.quick_access.is_some() || bp.launch_dialog
+        || bp.quick_access.is_some() || bp.game_gear_menu.is_some()
+        || bp.launch_dialog || bp.osk_open()
     {
         ui.ctx().data_mut(|d| d.remove::<Shown>(key));
         return (false, false);
@@ -427,8 +445,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let s = f.s;
     let steam_skin = f.is_steam_skin();
     let (saved, busy) = with_library(f.app, f.actions, |lib, cx| {
-        (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id) || lib.launch_dialog_pending()
-            || cx.state.playing == Some(id) || cx.state.launching == Some(id))
+        (lib.game_manage_snapshot(id).language,
+            language_busy(cx.state, id, lib.is_app_busy(cx, id), lib.launch_dialog_pending()))
     })
     .unwrap_or_else(|| (String::new(), true));
     let installed = bp.installation(f.app, id);
@@ -467,8 +485,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id
     let clip = ui.clip_rect();
     let geometry = (left.to_bits(), width.to_bits(), s.to_bits(),
         clip.left().to_bits(), clip.top().to_bits(), clip.right().to_bits(), clip.bottom().to_bits());
-    let target = update.as_ref().map(|u| (&u.language, &u.library, &u.branch, u.installed_build, u.target_build));
-    let rows = visit.with((&options, &saved, has_owned, target, geometry));
+    let target = update.as_ref().map(|u| u.presentation_id(visit));
+    let rows = visit.with((&options, &saved, has_owned, busy, target, geometry));
     let (ready, initial_load) = readiness(bp, ui, visit, rows, options.is_empty());
     if initial_load
         && current_in_options
@@ -649,9 +667,16 @@ fn review_action(cancel: bool, apply: bool) -> Option<ReviewAction> {
 // explicit apply action, also force a fresh mount read and target validation.
 fn current_review(bp: &mut BigPicture, f: &mut Frame, review: &Update, apply: bool) -> Option<Update> {
     let id = review.id;
+    if preference_scope(f, id) != Some(review.scope) {
+        return None;
+    }
     let (choice, busy) = with_library(f.app, f.actions, |lib, cx| {
-        (lib.game_manage_snapshot(id).language, lib.is_app_busy(cx, id))
+        (lib.game_manage_snapshot(id).language,
+            language_busy(cx.state, id, lib.is_app_busy(cx, id), lib.launch_dialog_pending()))
     })?;
+    if busy || client::game_language::canonical_token(&choice).as_deref() != Some(review.language.as_str()) {
+        return None;
+    }
     let game = bp.installation(f.app, id)?;
     if apply {
         if !game.install_dir.is_dir() { return None; }
@@ -706,7 +731,7 @@ fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Op
         // Re-read the installation on confirmation, including a removed SD card
         // or a newly busy download, rather than trusting the visible preview.
         let current = current_review(bp, f, update, true);
-        update.can_download(f.app.state.online(), super::identity::viewer(&f.app.state), current.as_ref())
+        update.can_download(f.app.state.online(), preference_scope(f, update.id), current.as_ref())
     };
     if let Some(notice) = submit_review(action, valid, || {
         f.app.client.send(client::Command::Install(update.request(&f.app.local.steam_root)));
@@ -716,15 +741,33 @@ fn finish_review(bp: &mut BigPicture, f: &mut Frame, update: &Update, action: Op
     bp.back(f.now);
 }
 
+// Once this visit observed a changed choice, mount or job, seeing the same
+// values again is not a fresh review. Offline by itself is preview-only.
+#[derive(Clone, Copy)]
+struct ReviewLifetime {
+    visit: Id,
+    retired: bool,
+}
+
+impl ReviewLifetime {
+    fn observe(old: Option<Self>, visit: Id, same_plan: bool) -> Self {
+        Self {
+            visit,
+            retired: !same_plan || old.is_some_and(|old| old.visit == visit && old.retired),
+        }
+    }
+}
+
 pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, update: Update) -> f32 {
     use super::steam_ui::modals::{confirm_card_width, zoo};
 
     let s = f.s;
     let steam_skin = f.is_steam_skin();
     let id = update.id;
-    let viewer = super::identity::viewer(&f.app.state);
-    if viewer != Some(update.owner) || update.owner == 0 {
-        // Do not render a previous account's captured installation path.
+    let scope = preference_scope(f, id);
+    if scope != Some(update.scope) {
+        // Do not render an installation or reuse input from a retired login.
+        bp.focus.take_press();
         bp.back(f.now);
         return 0.0;
     }
@@ -755,10 +798,17 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         id, bp.page_since.to_bits(), bp.page_focus_epoch, ui.ctx().viewport_id()));
     let online = f.app.state.online();
     let current = current_review(bp, f, &update, false);
-    let eligible = update.can_download(online, viewer, current.as_ref());
+    let review = update.presentation_id(visit);
+    let lifetime_key = Id::unique(("game-language-review-lifetime", ui.ctx().viewport_id()));
+    let retired = ui.ctx().data_mut(|d| {
+        let next = ReviewLifetime::observe(d.get_temp(lifetime_key), review, current.as_ref() == Some(&update));
+        d.insert_temp(lifetime_key, next);
+        next.retired
+    });
+    let eligible = !retired && update.can_download(online, scope, current.as_ref());
     // A catalog title refresh is visible immediately; never accept input left
     // over from the preceding title or a no-longer-applicable review.
-    let rows = visit.with((&title, &update.language, &update.library, &update.branch, update.installed_build, update.target_build, eligible));
+    let rows = review.with((&title, eligible));
     let (can_act, _) = readiness(bp, ui, visit, rows, false);
     let cancel = Id::unique(("language-cancel", id));
     bp.preferred = Some(cancel);
@@ -1028,21 +1078,21 @@ mod tests {
             state
         };
         let state = read(&game);
-        let plan = Update::plan(&app, &game, "schinese", &state, 11).unwrap();
+        let plan = Update::plan(&app, &game, "schinese", &state, test_scope(11)).unwrap();
         assert_eq!(plan.platform,"linux");
         assert_eq!(plan.target_depots,vec![(43,222)]);
-        assert!(Update::plan(&app,&game,"schinese",&state,12).is_none());
+        assert!(Update::plan(&app,&game,"schinese",&state,test_scope(12)).is_none());
         // User preference cannot substitute for the mounted receipt; an
         // old manifest remains pending, and a same-build catalog change
         // must change the exact reviewed target.
         assert!(state.proven_language(Some(&app),Some(&game),Some(11)).is_none());
         let mut different_target=app.clone();
         different_target.depots[0].manifests[0].1=333;
-        assert_ne!(Update::plan(&different_target,&game,"schinese",&state,11).as_ref(),Some(&plan));
+        assert_ne!(Update::plan(&different_target,&game,"schinese",&state,test_scope(11)).as_ref(),Some(&plan));
         let mut unavailable=app.clone();
         unavailable.depots.push(model::DepotInfo { id:44, os:"windows".into(),
             language:"schinese".into(), manifests:vec![("preview".into(),444,1)], ..Default::default() });
-        assert!(Update::plan(&unavailable,&game,"schinese",&state,11).is_none());
+        assert!(Update::plan(&unavailable,&game,"schinese",&state,test_scope(11)).is_none());
         assert_eq!(state.language_available(Some(&unavailable),Some(&game),Some(11),"schinese"),Some(false));
         // Another viewer must see unknown, not this installation's unavailable result.
         assert_eq!(state.language_available(Some(&unavailable), Some(&game), Some(12), "schinese"), None);
@@ -1053,7 +1103,7 @@ mod tests {
         fs::write(&file,&current).unwrap();
         let current_state=read(&game);
         assert_eq!(current_state.proven_language(Some(&app),Some(&game),Some(11)).as_deref(),Some("japanese"));
-        assert!(Update::plan(&app,&game,"japanese",&current_state,11).is_none());
+        assert!(Update::plan(&app,&game,"japanese",&current_state,test_scope(11)).is_none());
         assert!(current_state.proven_language(Some(&app),Some(&game),Some(12)).is_none());
         let mut wrong_copy=game.clone();
         wrong_copy.library=root.clone();
@@ -1065,7 +1115,7 @@ mod tests {
             candidate.install_dir = invalid.to_string();
             let mut install = game.clone();
             install.install_dir = game.library.join("steamapps/common").join(invalid);
-            assert!(Update::plan(&candidate, &install, "schinese", &state, 11).is_none());
+            assert!(Update::plan(&candidate, &install, "schinese", &state, test_scope(11)).is_none());
         }
         // Clear the per-game override: with the original mounted Japanese build,
         // following the installed game must not stage any language or library move.
@@ -1074,7 +1124,7 @@ mod tests {
         assert_eq!(lib.game_manage_snapshot(42).language, "schinese");
         lib.set_game_language(42, "");
         let restored = lib.game_manage_snapshot(42).language;
-        assert!(Update::plan(&app, &game, &restored, &state, 11).is_none());
+        assert!(Update::plan(&app, &game, &restored, &state, test_scope(11)).is_none());
         for menu in ["english", "zh-CN"] {
             assert!(state.proven_language(Some(&app),Some(&game),Some(11)).is_none());
             // Runtime preference compatibility is independent of proof on UI.
@@ -1090,33 +1140,37 @@ mod tests {
             "linux"
         );
         assert_eq!(req.language, "schinese");
-        assert_eq!(Update::plan(&app, &game, "SCHINESE", &state, 11).as_ref(), Some(&plan));
-        assert_eq!(Update::plan(&app, &game, "zh-CN", &state, 11).as_ref(), Some(&plan));
+        assert_eq!(Update::plan(&app, &game, "SCHINESE", &state, test_scope(11)).as_ref(), Some(&plan));
+        assert_eq!(Update::plan(&app, &game, "zh-CN", &state, test_scope(11)).as_ref(), Some(&plan));
         for unsupported in ["", "bad,value", "welsh", "english"] {
-            assert!(Update::plan(&app, &game, unsupported, &state, 11).is_none());
+            assert!(Update::plan(&app, &game, unsupported, &state, test_scope(11)).is_none());
         }
         app.branches[0].password = true;
-        assert!(Update::plan(&app, &game, "schinese", &state, 11).is_none());
+        assert!(Update::plan(&app, &game, "schinese", &state, test_scope(11)).is_none());
         app.branches[0].password = false;
         app.branches[0].build_id += 1;
-        assert_ne!(Update::plan(&app, &game, "schinese", &state, 11).as_ref(), Some(&plan));
+        assert_ne!(Update::plan(&app, &game, "schinese", &state, test_scope(11)).as_ref(), Some(&plan));
         app.branches[0].build_id -= 1;
         game.state = InstallState::Downloading;
-        assert!(Update::plan(&app, &game, "schinese", &state, 11).is_none());
+        assert!(Update::plan(&app, &game, "schinese", &state, test_scope(11)).is_none());
         game.state = InstallState::Installed;
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
         fs::write(&file, original.replace("111", "777")).unwrap();
-        assert_ne!(Update::plan(&app, &game, "schinese", &read(&game), 11).as_ref(), Some(&plan));
+        assert_ne!(Update::plan(&app, &game, "schinese", &read(&game), test_scope(11)).as_ref(), Some(&plan));
         fs::rename(&card, tmp.path().join("ejected")).unwrap();
-        assert!(Update::plan(&app, &game, "schinese", &read(&game), 11).is_none());
+        assert!(Update::plan(&app, &game, "schinese", &read(&game), test_scope(11)).is_none());
         assert!(!card.exists() && !root.exists());
+    }
+
+    fn test_scope(owner: model::SteamId) -> PreferenceScope {
+        PreferenceScope { owner, login: 5, app: 42 }
     }
 
     fn reviewed_language_update() -> Update {
         Update {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             target: None,
-            owner: 11, id: 42, language: "german".into(), library: PathBuf::from("card-a"),
+            scope: test_scope(11), id: 42, language: "german".into(), library: PathBuf::from("card-a"),
             install_dir: PathBuf::from("card-a/steamapps/common/Original"), branch: "public".into(),
             installed_build: 1, target_build: 2, previous: None, depots: vec![(7, 9)],
             platform:"linux".into(),target_depots:vec![(7,10)],
@@ -1182,15 +1236,36 @@ mod tests {
     fn language_review_is_preview_only_until_exact_online_receipt_matches() {
         let reviewed = reviewed_language_update();
         let moved = Update { library: PathBuf::from("card-b"), ..reviewed.clone() };
-        assert!(!reviewed.can_download(false, Some(11), Some(&reviewed)));
+        assert!(!reviewed.can_download(false, Some(test_scope(11)), Some(&reviewed)));
         assert!(!reviewed.can_download(true, None, Some(&reviewed)));
-        assert!(!reviewed.can_download(true, Some(12), Some(&reviewed)));
-        assert!(!reviewed.can_download(true, Some(11), Some(&moved)));
+        assert!(!reviewed.can_download(true, Some(test_scope(12)), Some(&reviewed)));
+        assert!(!reviewed.can_download(true, Some(test_scope(11)), Some(&moved)));
         let renamed = Update { install_dir: PathBuf::from("card-a/steamapps/common/Renamed"), ..reviewed.clone() };
-        assert!(!reviewed.can_download(true, Some(11), Some(&renamed)));
-        assert!(!reviewed.can_download(true, Some(11), None));
-        assert!(reviewed.can_download(true, Some(11), Some(&reviewed)));
+        assert!(!reviewed.can_download(true, Some(test_scope(11)), Some(&renamed)));
+        assert!(!reviewed.can_download(true, Some(test_scope(11)), None));
+        assert!(reviewed.can_download(true, Some(test_scope(11)), Some(&reviewed)));
         assert_eq!(reviewed.request(std::path::Path::new("internal")).library, reviewed.library);
+    }
+
+    #[test]
+    fn w40_language_review_cannot_cross_relogin_or_revive_after_plan_change() {
+        let reviewed = reviewed_language_update();
+        let relogin = PreferenceScope { login: 6, ..reviewed.scope };
+        let new = Update { scope: relogin, ..reviewed.clone() };
+        assert!(!reviewed.can_download(true, Some(relogin), Some(&new)));
+        assert!(!reviewed.can_download(true, Some(relogin), Some(&reviewed)));
+        let blank = Update { scope: PreferenceScope { login: 0, ..reviewed.scope }, ..reviewed.clone() };
+        assert_ne!(blank.presentation_id(Id::new(1)), reviewed.presentation_id(Id::new(1)));
+
+        let old_visit = reviewed.presentation_id(Id::new(1));
+        let opened = ReviewLifetime::observe(None, old_visit, true);
+        assert!(!opened.retired);
+        assert!(!reviewed.can_download(false, Some(reviewed.scope), Some(&reviewed)));
+        let changed = ReviewLifetime::observe(Some(opened), old_visit, false);
+        let restored = ReviewLifetime::observe(Some(changed), old_visit, true);
+        assert!(changed.retired && restored.retired);
+        let fresh = ReviewLifetime::observe(Some(restored), reviewed.presentation_id(Id::new(2)), true);
+        assert!(!fresh.retired);
     }
 
     #[test]
