@@ -1480,6 +1480,35 @@ fn framegen_steam_launch(
     }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn native_scaling_text(status: crate::odin_sway::game_scaling::Status) -> Option<String> {
+    use crate::odin_sway::game_scaling::{FailureKind, Mode, Status};
+    let note = match status {
+        Status::NoManagedForeground => return None,
+        Status::ProviderUnavailable => t!("No verified provider for this game"),
+        Status::Checking => t!("Not confirmed"),
+        Status::ResolutionPending | Status::Pending { .. } => t!("Waiting for a runtime receipt"),
+        Status::Ready(_) => t!("Available for this game"),
+        Status::Failed { failure, .. } => match failure.kind {
+            FailureKind::Rejected => t!("The current request was rejected"),
+            FailureKind::TimedOut => t!("The runtime response timed out"),
+            FailureKind::Unconfirmed => t!("Not confirmed"),
+        },
+        Status::Applied(receipt) => {
+            let mode = match receipt.mode {
+                Mode::Auto => t!("Auto"), Mode::Integer => t!("Integer"),
+                Mode::Fit => t!("Fit"), Mode::Stretch => t!("Stretch"), Mode::Fill => t!("Fill"),
+            };
+            // Sizes are compositor logical rectangles, not display output
+            // mode, physical presentation or the sampler's filter.
+            return Some(format!("{mode} · {}×{} → {}×{}",
+                receipt.source.width, receipt.source.height,
+                receipt.destination.width, receipt.destination.height));
+        }
+    };
+    Some(note.to_owned())
+}
+
 fn session_framegen_readout(
     snapshot: Option<&FrameGenSnapshot>,
     scanout: DirectScanoutStatus,
@@ -2335,6 +2364,21 @@ impl Panel {
                 rows.ui.ctx().request_repaint_after(delay);
             }
             return;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if super::is_steam_skin(rows.ui.ctx())
+            && f.app.state.phase == client::state::Phase::LoggedIn
+            && let Some((app, playing_revision)) = live_launch
+            && let Some(scope) = crate::odin_sway::game_scaling::Scope::new(
+                f.app.state.steam_id, f.app.state.launch_epoch, app, playing_revision)
+            && let Some(value) = native_scaling_text(crate::odin_sway::game_scaling::current_readback(scope))
+        {
+            let mode = format!("Sway · {}", t!("Scaling mode"));
+            status_row(rows, "perf-native-game-scaling", icons::MONITOR, &mode, &value, false);
+            // Native geometry is not a filter receipt. In particular do not
+            // claim a launch preference or SGSR counters are the Sway filter.
+            let filter = format!("Sway · {}", t!("Scaling filter"));
+            status_row(rows, "perf-native-game-scaling-filter", icons::SLIDERS, &filter, t!("Not measured"), false);
         }
         let hud_level = rows
             .ui
