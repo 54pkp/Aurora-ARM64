@@ -311,14 +311,18 @@
     }
     fn beta_row_text(p: &egui::Painter, branch: &model::Branch, status: Option<&str>,
         width: f32, minimum: f32, wide: bool, s: f32) -> BetaRowText {
-        let name = if branch.name == "public" { t!("Default public version") } else { &branch.name };
+        let name = if branch.name == "public" {
+            if wide { t!("Default public version") } else { t!("None (default version)") }
+        } else { branch.name.as_str() };
         let date = (wide && branch.updated != 0).then(|| ui::date(branch.updated));
         let stacked = date.as_ref().is_some_and(|date| width < 260.0*s
             || paint::text_width(p,date,w::font(SpTypography::FIELD_DESC*s)) > width*0.26);
         let left_pad = (40.0*s).min(width*0.22);
         let right_pad = (9.0*s).min(width*0.08);
         let split_date = date.is_some() && !stacked;
-        let text_w = WideBody { top: 0.0, unit: s }.beta_text_width(width,left_pad,right_pad,split_date);
+        let row_geometry = WideBody { top: 0.0, unit: s };
+        let text_w = row_geometry.beta_text_width(width,left_pad,right_pad,split_date);
+        let text_w = if split_date { text_w.min((width * 0.71 - left_pad - right_pad).max(1.0)) } else { text_w };
         let layout = |value: &str, font, ink| {
             let mut job=egui::text::LayoutJob::simple(value.to_owned(),font,ink,text_w);
             job.wrap.break_anywhere=true;
@@ -330,9 +334,12 @@
         let status=status.map(|value|layout(value,w::font(SpTypography::FIELD_DESC*s),SpPalette::FIELD_LABEL));
         let stacked_date=date.as_deref().filter(|_|stacked).map(|value|layout(value,
             w::font(SpTypography::FIELD_DESC*s),SpPalette::GREYNEUTRAL_12));
-        let height = (name.size().y + description.as_ref().map_or(0.0, |g|g.size().y + 3.0*s)
+        let measured = (name.size().y + description.as_ref().map_or(0.0, |g|g.size().y + 3.0*s)
             + status.as_ref().map_or(0.0, |g|g.size().y + 3.0*s)
             + stacked_date.as_ref().map_or(0.0,|g|g.size().y+3.0*s)+12.0*s).max(minimum);
+        let name_and_status = name.size().y + status.as_ref().map_or(0.0, |g|g.size().y + 3.0*s);
+        let height = measured.max(row_geometry.beta_wrapped_height(minimum, name_and_status,
+            description.as_ref().map(|g|g.size().y), stacked_date.as_ref().map(|g|g.size().y)));
         BetaRowText {name,description,status,stacked_date,left_pad,right_pad,height}
     }
 
@@ -344,7 +351,9 @@
         let focused=hit.as_ref().is_some_and(|h|h.focused);
         let activated=hit.as_ref().is_some_and(|h|h.activated);
         if enabled {
-            let label=if branch.name=="public" {t!("Default public version")}else{&branch.name};
+            let label=if branch.name=="public" {
+                if wide {t!("Default public version")} else {t!("None (default version)")}
+            } else {branch.name.as_str()};
             record_qa_focus_label(id,target,clip,focused,label);
         }
         if focused {focus.hide_ring();}

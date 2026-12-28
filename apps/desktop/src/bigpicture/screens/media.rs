@@ -5292,7 +5292,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let rail = Rect::from_min_max(pos2(prev.right() + gap, y), pos2(next.left() - gap, y + btn_h));
             let rail_visible = media_d01_visible(ui, rail, controls_clip) && rail.width() >= 32.0;
             let rail_id = trim_control_id("rail").with(draft_instance);
-            let view = (source_current && !dismissed && rail_visible && pointer_live)
+            let view = (source_current && !dismissed && rail_visible && pointer_live && !ui.ctx().will_discard())
                 .then(|| TimelineGeometry::new(rail, rail, ui.ctx().pixels_per_point(), s)).flatten()
                 .zip(draft_key.as_ref()).map(|(geometry,key)| TrimRailView {
                     geometry,owner:f.app.state.steam_id,login_epoch:f.app.state.launch_epoch,
@@ -5389,7 +5389,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let can_preview = source_current && !mutating && !unconfirmed
                 && !f.app.recording_trim.is_pending()
                 && !matches!(bp.media.trim_review.as_ref(), Some(TrimReview::Pending(_)))
-                && player::can_offer(bp.media.album.as_ref(), bp.media.shared);
+                && draft_key.as_ref().is_some_and(|key|
+                    player::can_offer_selection(bp.media.album.as_ref(), bp.media.shared, key.range));
             let preview = button(bp, preview_id, preview_rect, t!("Preview selection (muted)"),
                 can_preview, false, controls_clip);
             y += stride;
@@ -6226,7 +6227,7 @@ fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaR
         match control.recent {
             Some(RecentRecordingState::Saved { duration_ms })=>
                 add(format!("{} ({})",t!("Clip saved"),media_recording_duration(duration_ms)),None),
-            Some(RecentRecordingState::Failed)=>
+            Some(RecentRecordingState::Failed { .. })=>
                 add(t!("Recording save not confirmed").into(),None),
             _=>{}
         }

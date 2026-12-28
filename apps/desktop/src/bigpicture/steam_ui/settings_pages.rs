@@ -3459,7 +3459,7 @@ mod categories {
                     RecentRecordingState::Saving => t!("Saving recording clip…").into(),
                     RecentRecordingState::Saved { duration_ms } =>
                         format!("{} ({:.1}s)", t!("Clip saved locally"), *duration_ms as f64 / 1000.0),
-                    RecentRecordingState::Failed => t!("Unable to save clip").into(),
+                    RecentRecordingState::Failed { reason } => reason.message().into(),
                 };
                 rows.push(Row::Info { label: t!("Recording status").into(), value });
             }
