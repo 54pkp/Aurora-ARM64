@@ -1124,6 +1124,8 @@ fn shortcut_direct_child_birth(pid: u32) -> Option<u64> {
 struct ShortcutLaunches {
     entries: HashMap<egui::Id, RunningShortcut>,
     lease: Option<ShortcutRunLease>,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    last_history_serial: u64,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     lepton_stop: Option<lepton_stop::Managed>,
     // Anonymous, process-derived, single-use receipt. Never infer exit from
@@ -1162,6 +1164,30 @@ impl ShortcutLaunches {
         (self.entries.len()==1 && lease.owner==owner && lease.launch_epoch==epoch
             && lease.serial==serial && self.entries.get(&lease.key).is_some_and(|entry|
                 entry.launch_id==serial && entry.pid==lease.pid)).then_some(lease)
+    }
+
+    // Mark the exact newly registered child as a history producer, once.
+    // Merely requesting Play, receiving Ok, or observing an old entry is not proof.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn admit_launch_history(
+        &mut self,
+        owner: SteamId,
+        epoch: u64,
+        key: egui::Id,
+        child: RunningShortcut,
+        live: impl FnOnce(&ShortcutRunLease) -> bool,
+    ) -> bool {
+        if child.launch_id <= self.last_history_serial {
+            return false;
+        }
+        let Some(lease) = self.matching_lease(owner, epoch, child.launch_id) else {
+            return false;
+        };
+        if lease.key != key || lease.pid != child.pid || !live(lease) {
+            return false;
+        }
+        self.last_history_serial = child.launch_id;
+        true
     }
 
     fn finished(&mut self, key: egui::Id, serial: u64, confirmed: bool) {
@@ -2402,6 +2428,138 @@ mod w124_verify_lifetime {
 
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) mod shortcut_launch_history {
+    use super::{Library, ResolvedShortcutLaunch, ShortcutPrefixChoice, SteamId};
+    use client::collections::member_identity::{Member, ShortcutSource};
+    use egui::Id;
+    use local::shortcuts::launch_history::{Definition, Identity, Source};
+    use sha2::{Digest, Sha256};
+    use std::collections::{HashMap, HashSet};
+
+    #[derive(Clone, PartialEq, Eq)]
+    pub(crate) struct Entity {
+        pub(crate) id: Identity,
+        app_id: u32,
+        plugin: bool,
+    }
+
+    // Use the existing stable owned catalog. No egui key, display name, raw
+    // command, process id or Steam AppID alone is persisted as identity.
+    pub(crate) fn entities(lib: &Library, owner: u64) -> HashMap<Id, Entity> {
+        let mut map = HashMap::new();
+        let mut dup_keys = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut dup_entities = HashSet::new();
+        for row in lib.collection_shortcut_members(owner) {
+            let Member::Shortcut { owner: actual, app_id, source, entity } = row.member else { continue };
+            if actual != owner { continue; }
+            let (source, plugin) = match source {
+                ShortcutSource::UserImport => (Source::UserImport, false),
+                ShortcutSource::Plugin => (Source::Plugin, true),
+            };
+            let Some(id) = Identity::new(source, app_id, entity) else { continue };
+            if !seen.insert(id.clone()) { dup_entities.insert(id.clone()); }
+            if map.insert(row.key, Entity { id, app_id, plugin }).is_some() { dup_keys.insert(row.key); }
+        }
+        map.retain(|key, row| !dup_keys.contains(key) && !dup_entities.contains(&row.id));
+        map
+    }
+
+    pub(crate) fn definition(lib: &Library, key: Id, entity: &Entity) -> Option<Definition> {
+        definition_of(&lib.resolve_shortcut_launch_by_key(key)?, key, entity)
+    }
+
+    fn definition_of(target: &ResolvedShortcutLaunch, key: Id, entity: &Entity) -> Option<Definition> {
+        if target.key != key || target.steam_app_id != Some(entity.app_id) || target.is_plugin != entity.plugin {
+            return None;
+        }
+        let version = serde_json::to_vec(&(&target.exe, &target.start_dir, &target.launch_options,
+            &target.compat_tool, &target.source_plugin)).ok()?;
+        let mut digest = Sha256::new();
+        digest.update(b"aurora.nonsteam.launch-definition.v1\0");
+        digest.update(version);
+        Some(digest.finalize().into())
+    }
+
+    #[derive(PartialEq, Eq)]
+    pub(super) struct Target {
+        entity: Entity,
+        definition: Definition,
+    }
+
+    impl Target {
+        pub(super) fn capture(lib: &Library, owner: SteamId, key: Id) -> Option<Self> {
+            Self::capture_resolved(lib, owner, key, &lib.resolve_shortcut_launch_by_key(key)?)
+        }
+
+        pub(super) fn capture_resolved(lib: &Library, owner: SteamId, key: Id,
+            resolved: &ResolvedShortcutLaunch) -> Option<Self> {
+            let entity = entities(lib, owner).remove(&key)?;
+            let definition = definition_of(resolved, key, &entity)?;
+            Some(Self { entity, definition })
+        }
+
+        pub(super) fn matches_review(&self, review: Option<&ShortcutPrefixChoice>,
+            owner: SteamId, epoch: u64, key: Id) -> bool {
+            review.is_none_or(|review| {
+                (review.owner, review.epoch, review.key) == (owner, epoch, key)
+                    && review.history.as_ref() == Some(self)
+            })
+        }
+    }
+
+    #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+    use std::{path::PathBuf, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{SystemTime, UNIX_EPOCH}};
+
+    #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) static REVISION: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn now() -> Option<u64> {
+        Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()).filter(|n| *n != 0)
+    }
+
+    // Same C12 private data root; readout must not initialize directories.
+    #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn root() -> Option<PathBuf> {
+        let dirs = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")?;
+        dirs.data_local_dir().is_absolute().then(|| dirs.data_local_dir().to_path_buf())
+    }
+
+    #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn record(rt: &tokio::runtime::Handle, ui: &egui::Context, owner: SteamId,
+        target: Target, login_generation: &Arc<AtomicU64>) {
+        use local::shortcuts::launch_history::Book;
+        if client::store::preview_root().is_some() { return; }
+        let (Some(root), Some(unix)) = (root(), now()) else { return };
+        let stamp = login_generation.load(Ordering::Acquire);
+        let login = Arc::downgrade(login_generation);
+        let ui = ui.clone();
+        rt.spawn_blocking(move || {
+            let still_signed_in = || login.upgrade().is_some_and(|g| g.load(Ordering::Acquire) == stamp);
+            if !still_signed_in() || client::store::local_data_dir() != root || !still_signed_in() {
+                return;
+            }
+            match Book::record_confirmed(&root, owner, target.entity.id, target.definition, unix) {
+                Ok(()) => {
+                    REVISION.fetch_add(1, Ordering::Release);
+                    ui.request_repaint();
+                }
+                Err(error) => tracing::warn!(kind = ?error.kind(), "Could not save local non-Steam launch history"),
+            }
+        });
+    }
+}
+
+struct ShortcutPrefixChoice {
+    owner: SteamId,
+    epoch: u64,
+    key: egui::Id,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    history: Option<shortcut_launch_history::Target>,
+}
+
 #[derive(Default)]
 pub struct Library {
     pending_dlc: BTreeMap<u64,FrozenDlcReview>,
@@ -2430,7 +2588,9 @@ pub struct Library {
     /// Key of the selected Decky plugin shortcut in desktop library view.
     plugin_selected: Option<egui::Id>,
     adding: Option<CustomGame>,
-    prefix_choice: Option<(SteamId, u64, egui::Id)>,
+    prefix_choice: Option<ShortcutPrefixChoice>,
+    #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+    shortcut_history_login: Arc<std::sync::atomic::AtomicU64>,
     /// Steam's non-Steam games being picked for import (shortcut, ticked).
     importing: Option<(SteamId, Vec<(local::shortcuts::Shortcut, bool)>)>,
     /// In-flight background read of Steam's `shortcuts.vdf`.
@@ -2640,6 +2800,14 @@ impl Extension for Library {
             for job in self.uninstalling.values() {
                 job.admission.retire_for_context(context, retire, || job.review.revoke());
             }
+        }
+        // Retire pending history writes at the same login/epoch boundaries as native launches.
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }
+            | client::Event::LaunchEpoch { .. })
+        {
+            self.shortcut_history_login.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         {
             let mut launches=self.running_shortcuts.lock().unwrap();
@@ -6404,20 +6572,38 @@ impl Library {
             && let Some((exe, id)) = self.prefix_entry(key, cx.state.steam_id)
             && client::previous_shortcut_prefix(exe, id)
         {
-            self.prefix_choice = Some((cx.state.steam_id, cx.state.launch_epoch, key));
+            let owner = cx.state.steam_id;
+            self.prefix_choice = Some(ShortcutPrefixChoice {
+                owner,
+                epoch: cx.state.launch_epoch,
+                key,
+                history: shortcut_launch_history::Target::capture(self, owner, key),
+            });
             ctx.request_repaint();
             return Ok(());
         }
-        self.launch_shortcut(key, ctx, self.shortcut_lease_scope(cx.state))
+        self.launch_shortcut(key, ctx, self.shortcut_lease_scope(cx.state), None)
     }
 
-    fn take_prefix_choice(&mut self, owner: SteamId, epoch:u64, proceed: bool) -> Option<egui::Id> {
-        let (expected, expected_epoch, key) = self.prefix_choice.take()?;
-        (proceed && expected == owner && expected_epoch==epoch && self.prefix_entry(key, owner).is_some()).then_some(key)
+    fn take_prefix_choice(&mut self, owner: SteamId, epoch: u64, proceed: bool) -> Option<ShortcutPrefixChoice> {
+        let choice = self.prefix_choice.take()?;
+        if !proceed || choice.owner != owner || choice.epoch != epoch
+            || self.prefix_entry(choice.key, owner).is_none()
+        {
+            return None;
+        }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        if choice.history.as_ref().is_some_and(|shown| {
+            shortcut_launch_history::Target::capture(self, owner, choice.key).as_ref() != Some(shown)
+        }) {
+            return None;
+        }
+        Some(choice)
     }
 
     fn prefix_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let Some((owner, epoch, key)) = self.prefix_choice else { return };
+        let Some(choice) = self.prefix_choice.as_ref() else { return };
+        let (owner, epoch, key) = (choice.owner, choice.epoch, choice.key);
         if !self.can_import_shortcuts(ctx) || owner != ctx.state.steam_id ||epoch!=ctx.state.launch_epoch|| self.prefix_entry(key, owner).is_none() {
             self.prefix_choice = None;
             return;
@@ -6441,19 +6627,27 @@ impl Library {
         });
         cancel |= modal.should_close();
         if (cancel || proceed)
-            && let Some(key) = self.take_prefix_choice(ctx.state.steam_id,ctx.state.launch_epoch, proceed && !cancel)
-            && let Err(error) = self.launch_shortcut(key, ui.ctx(),self.shortcut_lease_scope(ctx.state))
+            && let Some(choice) = self.take_prefix_choice(ctx.state.steam_id, ctx.state.launch_epoch, proceed && !cancel)
+            && let Err(error) = self.launch_shortcut(choice.key, ui.ctx(), self.shortcut_lease_scope(ctx.state), Some(choice))
         {
             ctx.toast(format_shortcut_error(&error));
         }
     }
 
-    fn launch_shortcut(&mut self, key: egui::Id, ctx: &egui::Context,scope:Option<(u64,u64)>) -> Result<(), String> {
+    fn launch_shortcut(&mut self, key: egui::Id, ctx: &egui::Context, scope: Option<(u64, u64)>,
+        review: Option<ShortcutPrefixChoice>) -> Result<(), String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(1);
         let resolved = self
             .resolve_shortcut_launch_by_key(key)
             .ok_or_else(|| t!("No matching games").to_string())?;
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        let mut history = scope.and_then(|(owner, epoch)| {
+            let target = shortcut_launch_history::Target::capture_resolved(self, owner, key, &resolved)?;
+            target.matches_review(review.as_ref(), owner, epoch, key).then_some((owner, epoch, target))
+        });
+        #[cfg(not(all(not(test), target_os = "linux", target_arch = "aarch64")))]
+        let _ = review;
         {
             let mut running=self.running_shortcuts.lock().unwrap();
             if running.entries.contains_key(&key) { return Err(t!("Running").to_string()); }
@@ -6500,6 +6694,12 @@ impl Library {
         {
             let mut state = running.lock().unwrap();
             state.started_with_lease(key, launch,lease.clone());
+            #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+            if history.as_ref().is_some_and(|(owner, epoch, _)| {
+                !state.admit_launch_history(*owner, *epoch, key, launch, ShortcutRunLease::is_live)
+            }) {
+                history = None;
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 if let Some(stop) = lepton_stop {
@@ -6511,6 +6711,12 @@ impl Library {
         let wake = crate::odin_layer::Wake::new(ctx);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         wake.request();
+        // Launch history is side evidence, not a second launcher. Both confirmation routes
+        // reach this single verified child registration; no handle means no history.
+        #[cfg(all(not(test), target_os = "linux", target_arch = "aarch64"))]
+        if let (Some(rt), Some((owner, _, target))) = (&self.rt, history) {
+            shortcut_launch_history::record(rt, ctx, owner, target, &self.shortcut_history_login);
+        }
         let ctx = ctx.clone();
         ctx.request_repaint();
         std::thread::spawn(move || {
@@ -11170,23 +11376,98 @@ mod themed_library_tests {
         assert!(lib.prefix_entry(key, 42).is_none());
         lib.custom[0].visible_import_owner = Some(42);
         assert_eq!(lib.prefix_entry(key, 42), Some(("/games/a.exe", 100)));
-        lib.prefix_choice = Some((42,9,key));
+        lib.prefix_choice = Some(ShortcutPrefixChoice { owner: 42, epoch: 9, key, history: None });
         assert!(lib.launch_dialog_pending());
-        assert_eq!(lib.take_prefix_choice(42,9,false), None);
+        assert_eq!(lib.take_prefix_choice(42,9,false).map(|c| c.key), None);
         assert!(!lib.launch_dialog_pending());
-        lib.prefix_choice = Some((42,9,key));
-        assert_eq!(lib.take_prefix_choice(7,9,true), None);
-        lib.prefix_choice = Some((42,9,key));
+        lib.prefix_choice = Some(ShortcutPrefixChoice { owner: 42, epoch: 9, key, history: None });
+        assert_eq!(lib.take_prefix_choice(7,9,true).map(|c| c.key), None);
+        lib.prefix_choice = Some(ShortcutPrefixChoice { owner: 42, epoch: 9, key, history: None });
         lib.cancel_shortcut_dialogs();
-        assert_eq!(lib.take_prefix_choice(42,9,true), None);
+        assert_eq!(lib.take_prefix_choice(42,9,true).map(|c| c.key), None);
         lib.custom[0].visible_import_owner = None;
         lib.custom[0].prefix_owner = Some(42);
-        lib.prefix_choice = Some((42,9,key));
-        assert_eq!(lib.take_prefix_choice(42,9,true), Some(key));
-        assert_eq!(lib.take_prefix_choice(42,9,true), None);
-        lib.prefix_choice = Some((42,9,key));
+        lib.prefix_choice = Some(ShortcutPrefixChoice { owner: 42, epoch: 9, key, history: None });
+        assert_eq!(lib.take_prefix_choice(42,9,true).map(|c| c.key), Some(key));
+        assert_eq!(lib.take_prefix_choice(42,9,true).map(|c| c.key), None);
+        lib.prefix_choice = Some(ShortcutPrefixChoice { owner: 42, epoch: 9, key, history: None });
         lib.custom[0].args = "--changed".into();
-        assert_eq!(lib.take_prefix_choice(42,9,true), None);
+        assert_eq!(lib.take_prefix_choice(42,9,true).map(|c| c.key), None);
+    }
+
+    #[test]
+    fn w35_delayed_prefix_history_consumes_exact_review_and_rejects_replacement() {
+        let mut lib = Library { account: Some(42), ..Default::default() };
+        let pick = local::shortcuts::Shortcut {
+            name: "Fixture".into(),
+            exe: "/synthetic/test.exe".into(),
+            app_id: 101,
+            ..Default::default()
+        };
+        assert_eq!(lib.import_shortcuts(vec![pick]), 1);
+        let key = lib.custom[0].key();
+        let choice = |lib: &Library| ShortcutPrefixChoice {
+            owner: 42, epoch: 9, key,
+            history: shortcut_launch_history::Target::capture(lib, 42, key),
+        };
+        let current = shortcut_launch_history::Target::capture(&lib, 42, key).unwrap();
+        let pending = choice(&lib);
+        assert!(current.matches_review(Some(&pending), 42, 9, key));
+        assert!(!current.matches_review(Some(&pending), 42, 10, key));
+        assert!(!current.matches_review(Some(&pending), 7, 9, key));
+        let unproven = ShortcutPrefixChoice { history: None, ..choice(&lib) };
+        assert!(!current.matches_review(Some(&unproven), 42, 9, key));
+        lib.prefix_choice = Some(pending);
+        assert!(lib.take_prefix_choice(42, 9, false).is_none());
+        assert!(lib.take_prefix_choice(42, 9, true).is_none());
+        lib.prefix_choice = Some(choice(&lib));
+        assert!(lib.take_prefix_choice(42, 10, true).is_none());
+        lib.prefix_choice = Some(choice(&lib));
+        assert!(lib.take_prefix_choice(42, 9, true).is_some());
+        assert!(lib.take_prefix_choice(42, 9, true).is_none());
+        lib.prefix_choice = Some(choice(&lib));
+        let replacement = "b".repeat(64);
+        let changed = if lib.custom[0].shortcut_entity.as_deref() == Some(replacement.as_str()) {
+            "c".repeat(64)
+        } else {
+            replacement
+        };
+        lib.custom[0].shortcut_entity = Some(changed);
+        assert_eq!(lib.custom[0].key(), key); // Same UI key, different stable entity.
+        assert!(lib.take_prefix_choice(42, 9, true).is_none());
+    }
+
+    #[test]
+    fn w35_central_history_requires_exact_live_child_and_issues_once() {
+        let mut state = ShortcutLaunches::default();
+        let lifetime = Arc::new(());
+        let key = egui::Id::new("synthetic-entitled-nonsteam");
+        let other = egui::Id::new("different-shortcut");
+        let child = RunningShortcut { launch_id: 17, pid: 101, app_id: Some(1) };
+        let live = |lease: &ShortcutRunLease| lease.live_with(|_| Some(303));
+        assert!(!state.admit_launch_history(42, 9, key, child, live)); // failed/handleless
+        let lease = ShortcutRunLease::new(42, 9, key, child, 303, &lifetime).unwrap();
+        state.started_with_lease(key, child, Some(lease));
+        assert!(!state.admit_launch_history(42, 10, key, child, live));
+        assert!(!state.admit_launch_history(7, 9, key, child, live));
+        assert!(!state.admit_launch_history(42, 9, other, child, live));
+        assert!(!state.admit_launch_history(42, 9, key, RunningShortcut { pid: 102, ..child }, live));
+        assert!(!state.admit_launch_history(42, 9, key, child, |_| false));
+        assert!(state.admit_launch_history(42, 9, key, child, live));
+        assert!(!state.admit_launch_history(42, 9, key, child, live));
+        state.finished(key, child.launch_id, true);
+        let next = RunningShortcut { launch_id: 18, ..child };
+        let next_lease = ShortcutRunLease::new(42, 9, key, next, 303, &lifetime).unwrap();
+        state.started_with_lease(key, next, Some(next_lease));
+        assert!(!state.admit_launch_history(42, 9, key, child, live));
+        assert!(state.admit_launch_history(42, 9, key, next, live));
+
+        let mut ambiguous = ShortcutLaunches::default();
+        ambiguous.started(other, RunningShortcut { launch_id: 16, pid: 102, app_id: None });
+        let lease = ShortcutRunLease::new(42, 9, key, child, 303, &lifetime).unwrap();
+        ambiguous.started_with_lease(key, child, Some(lease));
+        assert!(!ambiguous.admit_launch_history(42, 9, key, child, live));
+        assert!(ShortcutRunLease::new(42, 9, key, RunningShortcut { pid: 0, ..child }, 303, &lifetime).is_none());
     }
 
     #[test]
@@ -11221,12 +11502,12 @@ mod themed_library_tests {
             exe: "/bin/sleep".into(), args: "1".into(), steam_app_id: Some(0x9000_1234), ..Default::default()
         });
         let key = library.custom[0].key();
-        library.launch_shortcut(key, &ctx,None).unwrap();
+        library.launch_shortcut(key, &ctx, None, None).unwrap();
         let launches = library.running_shortcuts();
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0].app_id, Some(0x9000_1234));
         assert!(launches[0].pid > 1 && launches[0].launch_id > 0);
-        assert!(library.launch_shortcut(key, &ctx,None).is_err());
+        assert!(library.launch_shortcut(key, &ctx, None, None).is_err());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !library.running_shortcuts().is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
