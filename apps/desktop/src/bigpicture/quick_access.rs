@@ -72,12 +72,15 @@ const OPEN_SECS: f32 = 0.24;
 const STOP_CONFIRM_SECS: f64 = 4.0;
 
 
-// The three surfaces use the same draft and the same observed Link receipt.
+// The three surfaces share the draft and exact GoOnline actor receipt.
+// Link remains the actual displayed state, not proof of a particular attempt.
 // Nothing writes preference, radio or Steam from the initial row activation.
 pub(super) mod steam_offline_switch {
     use super::*;
     use std::sync::{Arc, Weak, atomic::AtomicBool};
     use std::time::Instant;
+    use client::{GoOnlineTicket, GoOnlineReceipt, GoOnlineResult};
+    use tokio::sync::oneshot::{Receiver, error::TryRecvError};
 
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -91,16 +94,15 @@ pub(super) mod steam_offline_switch {
         // only its identity, not the profile-write bit, and do not keep it alive.
         lifetime: Weak<AtomicBool>,
         transport: u64,
-        play_revision: u64,
     }
 
     impl Login {
         fn from_state(state: &client::State) -> Option<Self> {
+            if state.launch_epoch == 0 { return None; }
             Some(Self {
                 owner: crate::offline_ui::session_owner(state)?,
                 lifetime: Arc::downgrade(&state.profile_write),
                 transport: state.launch_epoch,
-                play_revision: state.playing_revision,
             })
         }
 
@@ -108,13 +110,8 @@ pub(super) mod steam_offline_switch {
             self.owner == current.owner && self.lifetime.ptr_eq(&current.lifetime)
         }
 
-        fn current_for(&self, live: &Self, target: bool, actual: Option<bool>) -> bool {
-            self.same_login(live) && (self.transport == live.transport
-                // GoOnline's genuine Link::Online and new transport can drain
-                // in one frame. An identity/play revision change in that batch
-                // makes it unsafe to attribute the observation to this ticket.
-                || (!target && actual == Some(false) && live.transport > self.transport
-                    && self.play_revision == live.play_revision))
+        fn current_for(&self, live: &Self) -> bool {
+            self.same_login(live) && self.transport == live.transport
         }
     }
 
@@ -141,10 +138,18 @@ pub(super) mod steam_offline_switch {
         offline: bool,
     }
 
+    impl Request {
+        fn online_ticket(&self) -> GoOnlineTicket {
+            GoOnlineTicket { operation: self.id, owner: self.login.owner, transport: self.login.transport }
+        }
+    }
+
     #[derive(Debug)]
     struct Pending {
         request: Request,
         deadline: Instant,
+        reply: Option<Receiver<GoOnlineReceipt>>,
+        terminal: Option<GoOnlineResult>,
     }
 
     #[derive(Default)]
@@ -152,6 +157,7 @@ pub(super) mod steam_offline_switch {
         review: Option<Review>,
         pending: Option<Pending>,
         unconfirmed: Option<Request>,
+        online_failure: Option<(Request, GoOnlineResult)>,
         last_request: u64,
     }
 
@@ -220,13 +226,64 @@ pub(super) mod steam_offline_switch {
             if self.unconfirmed.as_ref().is_some_and(|r| !live.is_some_and(|l| r.login.same_login(l))) {
                 self.unconfirmed = None;
             }
-            let p = self.pending.as_ref()?;
-            if !live.is_some_and(|l| p.request.login.current_for(l, p.request.offline, actual)) {
+            if self.online_failure.as_ref().is_some_and(|(r, _)| !live.is_some_and(|l| r.login.current_for(l))) {
+                self.online_failure = None;
+            }
+            let p = self.pending.as_mut()?;
+            let Some(live) = live.filter(|l| p.request.login.same_login(l)) else {
                 self.pending = None;
-            } else if now >= p.deadline {
+                return None;
+            };
+            if p.request.offline {
+                // The legacy GoOffline path still uses observed Link.
+                if !p.request.login.current_for(live) {
+                    self.pending = None;
+                } else if now >= p.deadline {
+                    self.unconfirmed = self.pending.take().map(|p| p.request);
+                } else if actual == Some(true) {
+                    return self.pending.take().map(|p| p.request.id);
+                }
+                return None;
+            }
+
+            if p.terminal.is_none() {
+                if let Some(rx) = p.reply.as_mut() {
+                    match rx.try_recv() {
+                        Ok(receipt) if receipt.ticket == p.request.online_ticket() => p.terminal = Some(receipt.result),
+                        Ok(_) | Err(TryRecvError::Closed) => p.terminal = Some(GoOnlineResult::Replaced),
+                        Err(TryRecvError::Empty) => {}
+                    }
+                }
+            }
+            match p.terminal {
+                Some(GoOnlineResult::Authenticated { transport }) if transport > p.request.login.transport => {
+                    // Receipt and State events have separate queues. Wait for
+                    // the exact new transport rather than a bare online flag.
+                    if live.transport == transport && actual == Some(false) {
+                        return self.pending.take().map(|p| p.request.id);
+                    }
+                    if live.transport != p.request.login.transport && live.transport != transport {
+                        self.pending = None;
+                        return None;
+                    }
+                }
+                Some(result) => {
+                    if p.request.login.current_for(live) {
+                        self.online_failure = self.pending.take().map(|p| (p.request, result));
+                    } else {
+                        self.pending = None;
+                    }
+                    return None;
+                }
+                None => {
+                    // Success may be queued across the transport change; only
+                    // the exact receipt can attribute the new Link to this request.
+                }
+            }
+            // This is a UI wait bound, not an actor result. A real terminal
+            // refusal bypasses it above. No late result can confirm another click.
+            if now >= p.deadline {
                 self.unconfirmed = self.pending.take().map(|p| p.request);
-            } else if actual == Some(p.request.offline) {
-                return self.pending.take().map(|p| p.request.id);
             }
             None
         }
@@ -253,7 +310,8 @@ pub(super) mod steam_offline_switch {
             self.last_request = id;
             self.review = None;
             self.unconfirmed = None;
-            self.pending = Some(Pending { request, deadline });
+            self.online_failure = None;
+            self.pending = Some(Pending { request, deadline, reply: None, terminal: None });
             Some(id)
         }
     }
@@ -287,10 +345,17 @@ pub(super) mod steam_offline_switch {
                 t!("Unavailable")
             } else if switch.pending.is_some() {
                 t!("Reconnecting…")
-            } else if switch.unconfirmed.is_some() {
-                t!("Unknown")
             } else if matches!(f.app.state.link, client::Link::Reconnecting { .. }) {
                 t!("Reconnecting…")
+            } else if let Some((_, result)) = switch.online_failure.as_ref() {
+                match result {
+                    GoOnlineResult::AuthenticationRequired => t!("Sign in again to go online."),
+                    GoOnlineResult::FailedStillOffline => t!("Couldn't connect to Steam. Still offline."),
+                    GoOnlineResult::Replaced => t!("Request no longer current."),
+                    GoOnlineResult::Authenticated { .. } => t!("Unknown"),
+                }
+            } else if switch.unconfirmed.is_some() {
+                t!("Unknown")
             } else {
                 ""
             };
@@ -331,11 +396,23 @@ pub(super) mod steam_offline_switch {
             };
             let id = switch.take(scope, known(f.app.state.link), f.now, Instant::now(), confirm && safe)?;
             let ticket = &switch.pending.as_ref()?.request;
-            (ticket.id == id).then_some(ticket.offline)
+            (ticket.id == id).then_some((ticket.offline, ticket.online_ticket()))
         });
         ctx.request_repaint();
-        if let Some(offline) = decision {
-            f.app.client.send(if offline { Command::GoOffline } else { Command::GoOnline });
+        if let Some((offline, ticket)) = decision {
+            if offline {
+                f.app.client.send(Command::GoOffline);
+            } else {
+                let wake = ctx.clone();
+                let reply = f.app.client.try_go_online(ticket, move || wake.request_repaint());
+                SWITCH.with(|slot| {
+                    let mut switch = slot.borrow_mut();
+                    if let Some(p) = switch.pending.as_mut().filter(|p| p.request.online_ticket() == ticket) {
+                        if reply.is_none() { p.terminal = Some(GoOnlineResult::Replaced); }
+                        p.reply = reply;
+                    }
+                });
+            }
             ctx.request_repaint_after(REQUEST_TIMEOUT);
             true
         } else {
@@ -480,6 +557,8 @@ pub(super) mod steam_offline_switch {
             state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
             state.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
             let reopened = scope(&state, Surface::Account, 4, 40);
+            assert_eq!(tx.observe(Some(&reopened.login), known(state.link), online_at + Duration::from_secs(18)), None);
+            tx.pending.as_mut().unwrap().terminal = Some(GoOnlineResult::Authenticated { transport: 11 });
             assert_eq!(tx.observe(Some(&reopened.login), known(state.link), online_at + Duration::from_secs(19)), Some(online));
             assert_eq!(tx.observe(Some(&reopened.login), known(state.link), online_at + Duration::from_secs(19)), None);
         }
@@ -525,6 +604,48 @@ pub(super) mod steam_offline_switch {
                 assert_ne!(old, fresh);
                 assert_eq!(tx.observe(Some(&live.login), Some(false), start + Duration::from_secs(3)), None);
             }
+        }
+
+        #[test]
+        fn w30_go_online_refusal_resolves_without_deadline_and_late_receipt_cannot_complete_retry() {
+            let state = state(7, Link::Offline, 30);
+            let s = scope(&state, Surface::Account, 1, 1);
+            let now = Instant::now();
+            let mut tx = Transition::default();
+            let old = issue(&mut tx, &s, Link::Offline, now);
+            let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.pending.as_mut().unwrap().reply = Some(rx);
+            reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::AuthenticationRequired }).unwrap();
+            assert_eq!(tx.observe(Some(&s.login), Some(true), now), None);
+            assert!(tx.pending.is_none() && tx.unconfirmed.is_none());
+            assert_eq!(tx.online_failure.as_ref().map(|(r,x)| (r.id,*x)), Some((old, GoOnlineResult::AuthenticationRequired)));
+            let fresh = issue(&mut tx, &s, Link::Offline, now);
+            assert_ne!(old, fresh);
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.pending.as_mut().unwrap().reply = Some(rx);
+            reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::Authenticated { transport: 31 } }).unwrap();
+            assert_eq!(tx.observe(Some(&s.login), Some(true), now), None);
+            assert_eq!(tx.online_failure.as_ref().map(|(r,x)| (r.id,*x)), Some((fresh, GoOnlineResult::Replaced)));
+        }
+
+        #[test]
+        fn w30_go_online_receipt_requires_same_login_and_exact_new_transport() {
+            let mut state = state(7, Link::Offline, 30);
+            let s = scope(&state, Surface::Account, 1, 1);
+            let now = Instant::now();
+            let mut tx = Transition::default();
+            let id = issue(&mut tx, &s, Link::Offline, now);
+            let ticket = tx.pending.as_ref().unwrap().request.online_ticket();
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.pending.as_mut().unwrap().reply = Some(rx);
+            reply.send(GoOnlineReceipt { ticket, result: GoOnlineResult::Authenticated { transport: 31 } }).unwrap();
+            assert_eq!(tx.observe(Some(&s.login), Some(true), now), None);
+            state.apply(&Event::Link(Link::Online));
+            state.apply(&Event::LaunchEpoch { owner: 7, epoch: 31 });
+            let live = scope(&state, Surface::QuickAccess, 2, 2);
+            assert_eq!(tx.observe(Some(&live.login), Some(false), now), Some(id));
+            assert_eq!(tx.observe(Some(&live.login), Some(false), now), None);
         }
 
         #[test]

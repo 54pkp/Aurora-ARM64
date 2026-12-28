@@ -48,6 +48,9 @@ pub(crate) enum MainMenuRoute {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MainMenuTarget {
     OpenRunningGame(AppId),
+    OpenRunningShortcut(ShortcutRunningIdentity),
+    ResumeShortcut(ShortcutRunningIdentity),
+    ShortcutDetails(ShortcutRunningIdentity),
     ResumeGame,
     ControllerSettings(AppId),
     Achievements(AppId),
@@ -97,6 +100,54 @@ pub(crate) struct RunningRecording {
     pub sealed_ticket: Option<std::time::Instant>,
     pub savable_ms: Option<u64>,
     pub recent: Option<crate::app::client_lifecycle::RecentRecordingState>,
+}
+
+/// Local shortcut identity is never a Steam AppId. The launch serial, account
+/// and stable row key all participate in visible action admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ShortcutRunningIdentity {
+    pub owner: u64,
+    pub login: u64,
+    pub key: Id,
+    pub serial: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MainMenuRunningShortcut {
+    pub identity: ShortcutRunningIdentity,
+    pub name: String,
+    pub in_game: bool,
+    pub details_available: bool,
+}
+
+pub(crate) fn running_shortcut_item_id(identity: ShortcutRunningIdentity) -> Id {
+    main_menu_item_id("running-shortcut").with(identity)
+}
+
+fn shortcut_entry(running: &MainMenuRunningShortcut, opened: bool) -> MainMenuRow {
+    MainMenuRow {
+        id: running_shortcut_item_id(running.identity),
+        icon: icons::PLAY,
+        label: if running.name.trim().is_empty() { t!("Running game").into() } else { running.name.clone() },
+        end_mark: icons::CARET_RIGHT,
+        active_route: opened,
+        danger: false,
+        target: MainMenuTarget::OpenRunningShortcut(running.identity),
+    }
+}
+
+fn build_running_shortcut_rows(running: &MainMenuRunningShortcut) -> Vec<MainMenuRow> {
+    let (key, icon, label, target) = if running.in_game {
+        ("resume-shortcut", icons::PLAY, t!("Resume game"), MainMenuTarget::ResumeShortcut(running.identity))
+    } else if running.details_available {
+        ("shortcut-details", icons::INFO, t!("View game details"), MainMenuTarget::ShortcutDetails(running.identity))
+    } else {
+        return Vec::new();
+    };
+    vec![MainMenuRow {
+        id: main_menu_item_id(key).with(running.identity), icon, label: label.to_owned(),
+        end_mark: "", active_route: false, danger: false, target,
+    }]
 }
 
 /// Read-only presentation model built by `menu.rs::build_main_menu_model`.
@@ -398,6 +449,7 @@ struct MenuPresentation {
     scope: MainMenuScope,
     viewport: egui::ViewportId,
     running: Option<(AppId, bool)>,
+    shortcut: Option<(ShortcutRunningIdentity, bool, bool)>,
     right_pane: bool,
     in_game_drawer: bool,
 }
@@ -501,6 +553,7 @@ fn paint_menu_row(
         let previous=ui.ctx().data(|d|d.get_temp::<(u64,u64)>(Id::unique("w16-window-seen")));
         let switch_ready=!switch_row||window_plan_fresh(plan,previous,frame);
         let pointer_id = match row.target {
+            MainMenuTarget::OpenRunningShortcut(identity) | MainMenuTarget::ResumeShortcut(identity) | MainMenuTarget::ShortcutDetails(identity) => ui.id().with((row.id, identity)),
             MainMenuTarget::SwitchWindows(_) => ui.id().with((row.id,owner_game,plan.map(|(_,g)|g))),
             MainMenuTarget::SaveRecentRecording(launch, ticket) => ui.id().with((row.id, owner_game, launch, ticket)),
             MainMenuTarget::RecordingMedia(launch) => ui.id().with((row.id, owner_game, launch)),
@@ -563,12 +616,12 @@ fn paint_menu_row(
     let p = ui.painter();
     if active {
         // Record the whole interactive row before either the one- or two-line painter.
-        let label = if matches!(row.target, MainMenuTarget::OpenRunningGame(_)) { t!("Running game") } else { row.label.as_str() };
+        let label = if matches!(row.target, MainMenuTarget::OpenRunningGame(_) | MainMenuTarget::OpenRunningShortcut(_)) { t!("Running game") } else { row.label.as_str() };
         paint::qa_record_menu_control(p, row.id, rect.intersect(body_clip), label);
     }
     paint_main_menu_row_face(
         p, rect, pane, s, &row.label, row.end_mark, row.icon, row.danger,
-        row.active_route, matches!(row.target, MainMenuTarget::OpenRunningGame(_)),
+        row.active_route, matches!(row.target, MainMenuTarget::OpenRunningGame(_) | MainMenuTarget::OpenRunningShortcut(_)),
         focused, glow, high_contrast, content_scale,
         |icon_rect| icon_uri.is_some_and(|uri| w::paint_cover(ui, icon_rect, uri, CornerRadius::ZERO)),
     );
@@ -606,6 +659,36 @@ pub(crate) fn draw(
     model: &MainMenuModel,
     idle_grid: Option<IdleLauncherGrid>,
 ) -> (Option<MainMenuTarget>, bool) {
+    draw_with_shortcut(focus, scroll, selection, scope, ui, screen, scale, extent,
+        stick_delta, stick_input, active, is_ingame_drawer, running_panel, model, None, idle_grid)
+}
+
+/// Same presentation/admission as the Steam-only entry point, with an
+/// independently typed local shortcut. Only one owning running card is shown.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_with_shortcut(
+    focus: &mut Focus,
+    scroll: &mut Scroller,
+    selection: &mut MainMenuSelection,
+    scope: MainMenuScope,
+    ui: &mut Ui,
+    screen: Rect,
+    scale: f32,
+    extent: f32,
+    stick_delta: f32,
+    stick_input: bool,
+    active: bool,
+    is_ingame_drawer: bool,
+    running_panel: bool,
+    model: &MainMenuModel,
+    shortcut: Option<&MainMenuRunningShortcut>,
+    idle_grid: Option<IdleLauncherGrid>,
+) -> (Option<MainMenuTarget>, bool) {
+    // An actual Steam game takes the existing Steam-only path, even if a
+    // background shortcut is still present.
+    let shortcut = shortcut.filter(|_| model.running_game.is_none());
+    let local_rows = shortcut.map(build_running_shortcut_rows).unwrap_or_default();
+    let has_running = model.running_game.is_some() || shortcut.is_some();
     let s = primitives::sanitize_scale(idle_grid.map_or(scale, |g| 1.9 * g.unit));
     let mut layout = compute_main_menu_layout(screen, s, is_ingame_drawer);
     if let Some(grid) = idle_grid {
@@ -616,7 +699,7 @@ pub(crate) fn draw(
         return (None, false);
     }
 
-    let running_panel = running_panel && model.running_game.is_some();
+    let running_panel = running_panel && (model.running_game.is_some() || !local_rows.is_empty());
     let right_width = if running_panel {
         running_controls_width(layout.bounds, s)
     } else {
@@ -670,7 +753,8 @@ pub(crate) fn draw(
     // The non-VR Steam Guide keeps BackgroundGlass darkblur during AppRunning;
     // QAM deliberately does not. On the game drawer we can reproduce the
     // single dim, but cannot sample the game's current buffer for a blur.
-    let has_running_game = model.running_game.as_ref().is_some_and(|game| game.in_game);
+    let has_running_game = model.running_game.as_ref().is_some_and(|game| game.in_game)
+        || shortcut.is_some_and(|game| game.in_game);
     let paint_scrim = if is_ingame_drawer && !has_running_game {
         primitives::paint_standard_drawer_scrim
     } else {
@@ -702,7 +786,7 @@ pub(crate) fn draw(
         + (idle_rows.len() as f32) * row_h
         + (idle_rows.len().saturating_sub(2) as f32) * row_gap
         + divider_h
-        + if model.running_game.is_some() { row_h + divider_h } else { 0.0 };
+        + if has_running { row_h + divider_h } else { 0.0 };
     let center_h = idle_grid.map_or(viewport.height(), |g| g.center_height);
     let top_offset = ((center_h - content_h) * 0.5 + idle_grid.map_or(0.0, |g| 2.2 * g.unit)).max(0.0);
     // Clamp before painting as well as after input. On a pane/scale change,
@@ -712,6 +796,12 @@ pub(crate) fn draw(
         let height = 2.0 * pad_y + rows.len() as f32 * row_h
             + rows.len().saturating_sub(1) as f32 * row_gap;
         (rows, height)
+    }).or_else(|| {
+        (running_panel && !local_rows.is_empty()).then(|| {
+            let height = 2.0 * pad_y + local_rows.len() as f32 * row_h
+                + local_rows.len().saturating_sub(1) as f32 * row_gap;
+            (local_rows.clone(), height)
+        })
     });
     let height = controls.as_ref().map_or(content_h, |(_, h)| *h);
     let drag_pane = if running_panel {
@@ -740,6 +830,7 @@ pub(crate) fn draw(
         scope,
         viewport: ui.ctx().viewport_id(),
         running: model.running_game.as_ref().map(|game| (game.app_id, game.in_game)),
+        shortcut: shortcut.map(|game| (game.identity, game.in_game, game.details_available)),
         right_pane: running_panel,
         in_game_drawer: is_ingame_drawer,
     };
@@ -759,6 +850,21 @@ pub(crate) fn draw(
             Some(&mut admission),
         ) {
             record_menu_target(&mut activated,&mut ambiguous,entry.target);
+        }
+        y += row_h;
+        let divider = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), divider_h));
+        paint_menu_divider(body_ui.painter(), divider, s);
+        y += divider_h;
+    }
+
+    if let Some(running) = shortcut {
+        let entry = shortcut_entry(running, running_panel);
+        let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
+        if paint_menu_row(
+            &body_ui, (!running_panel).then_some(&mut *focus), &entry, MenuPane::Root,
+            rect, body_clip, s, active, None, None, Some(&mut admission),
+        ) {
+            record_menu_target(&mut activated, &mut ambiguous, entry.target);
         }
         y += row_h;
         let divider = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), divider_h));
@@ -814,8 +920,12 @@ pub(crate) fn draw(
         let child_selected = focus.current.is_some_and(|id| !focus.exists(id)
             && model.running_game.as_ref().is_some_and(|game|
                 build_running_game_rows(game).iter().any(|row| row.id == id)));
+        let local_child_selected = focus.current.is_some_and(|id| !focus.exists(id)
+            && local_rows.iter().any(|row| row.id == id));
         if child_selected { focus.end(&[running_game_item_id(), home], home); }
-        else { focus.end(&[home], home); }
+        else if let Some(running) = shortcut.filter(|_| local_child_selected) {
+            focus.end(&[running_shortcut_item_id(running.identity), home], home);
+        } else { focus.end(&[home], home); }
         primitives::sp_scroll_fades(
             body_ui.painter(), viewport, scroll_pos, content_h, SpPalette::GREYNEUTRAL_2, s,
         );
@@ -838,6 +948,35 @@ pub(crate) fn draw(
 mod tests {
     use super::*;
     use super::super::super::focus::Dir;
+
+    #[test]
+    fn w30_shortcut_actions_use_local_identity_and_exclusive_surface() {
+        let a = ShortcutRunningIdentity { owner: 1, login: 8, key: Id::new("a"), serial: 10 };
+        let b = ShortcutRunningIdentity { serial: 11, ..a };
+        let c = ShortcutRunningIdentity { owner: 2, ..a };
+        let d = ShortcutRunningIdentity { key: Id::new("b"), ..a };
+        let e = ShortcutRunningIdentity { login: 9, ..a };
+        let mut running = MainMenuRunningShortcut {
+            identity: a, name: "same name".into(), in_game: true, details_available: false,
+        };
+        let entry = shortcut_entry(&running, false);
+        assert_eq!(entry.target, MainMenuTarget::OpenRunningShortcut(a));
+        assert_eq!(build_running_shortcut_rows(&running)[0].target, MainMenuTarget::ResumeShortcut(a));
+        for identity in [b, c, d, e] {
+            running.identity = identity;
+            let changed = shortcut_entry(&running, false);
+            assert_ne!(entry.id, changed.id);
+            assert_ne!(entry.target, changed.target);
+        }
+        running.identity = a;
+        running.in_game = false;
+        assert!(build_running_shortcut_rows(&running).is_empty());
+        running.details_available = true;
+        assert_eq!(build_running_shortcut_rows(&running)[0].target, MainMenuTarget::ShortcutDetails(a));
+        running.in_game = true;
+        assert_eq!(build_running_shortcut_rows(&running).len(), 1);
+        assert_eq!(build_running_shortcut_rows(&running)[0].target, MainMenuTarget::ResumeShortcut(a));
+    }
 
     #[test]
     fn w34_multiline_menu_label_centers_true_height_without_top_clip() {

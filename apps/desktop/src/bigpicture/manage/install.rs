@@ -929,6 +929,163 @@ fn repair_text_at(ui:&Ui,f:&Frame,left:f32,y:&mut f32,width:f32,text:&str){
 fn repair_text(ui:&Ui,f:&Frame,y:&mut f32,width:f32,text:&str){
     repair_text_at(ui,f,f.view.left()+f.pad,y,width,text);
 }
+// Properties and Downloads share one existing request/rejection/cancel
+// owner. Never synthesize a legacy VerifyFinished or a new AppID cache.
+use crate::builtin::downloads::{Downloads, IntegrityCopy, IntegrityView};
+
+fn with_properties_verify<R>(f: &mut Frame, run: impl FnOnce(&mut Downloads, &mut extensions::Ctx) -> R) -> Option<R> {
+    let env = extensions::Env { state: &f.app.state, local: &f.app.local,
+        theme: &f.app.prefs.theme, zoom: f.app.prefs.zoom, client: &f.app.client, actions: &mut *f.actions };
+    f.app.registry.with_ext::<Downloads, R>("downloads", env, run)
+}
+
+fn integrity_copy_matches(copy: &IntegrityCopy, game: &model::InstalledGame,
+    owner: model::SteamId, epoch: u64, volume: &local::odin_storage::LibraryId) -> bool
+{
+    owner != 0 && epoch != 0 && copy.owner == owner && copy.epoch == epoch
+        && copy.app == game.app_id && copy.library == game.library && copy.install_dir == game.install_dir
+        && copy.updated == game.last_updated && copy.state == game.state && &copy.volume == volume
+}
+
+fn integrity_selected_copy_matches(selected: &model::InstalledGame, expected: &model::InstalledGame) -> bool {
+    selected.app_id == expected.app_id && selected.library == expected.library
+        && selected.install_dir == expected.install_dir && selected.last_updated == expected.last_updated
+        && selected.state == expected.state && selected.size_on_disk == expected.size_on_disk
+}
+
+pub(in crate::bigpicture) fn properties_integrity_view(bp: &BigPicture, f: &mut Frame,
+    expected: &model::InstalledGame) -> Option<IntegrityView>
+{
+    if !bp.installation(f.app, expected.app_id).is_some_and(|g| integrity_selected_copy_matches(g, expected)) {
+        return None;
+    }
+    let volume = local::odin_storage::scanned_library(&expected.library).ok()?;
+    let (owner, epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);
+    let rows = with_properties_verify(f, |dl, cx| dl.integrity_views(cx, Some(expected.app_id)))?;
+    let mut exact = rows.into_iter().filter(|row| integrity_copy_matches(&row.copy, expected, owner, epoch, &volume));
+    let row = exact.next()?;
+    exact.next().is_none().then_some(row)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum PropertiesIntegrityIntent<T = client::IntegrityVerifyTicket> {
+    Start(IntegrityCopy, Option<T>),
+    Cancel(IntegrityCopy, T),
+}
+
+pub(in crate::bigpicture) fn properties_integrity_intent(
+    row: &IntegrityView, start_allowed: bool, cancel_allowed: bool,
+) -> Option<PropertiesIntegrityIntent> {
+    if row.can_cancel && cancel_allowed {
+        row.ticket.clone().map(|ticket| PropertiesIntegrityIntent::Cancel(row.copy.clone(), ticket))
+    } else if row.can_start && start_allowed {
+        Some(PropertiesIntegrityIntent::Start(row.copy.clone(), row.ticket.clone()))
+    } else { None }
+}
+
+#[derive(Clone, PartialEq)]
+struct PropertiesIntegrityStamp<T = client::IntegrityVerifyTicket> {
+    action: PropertiesIntegrityIntent<T>,
+    visit: (u64, u64), control: Id, rect: Rect, clip: Rect,
+}
+#[derive(Clone)]
+struct PropertiesIntegrityWitness {
+    stamp: PropertiesIntegrityStamp,
+    frame: u64,
+    focused: bool,
+    down: Option<super::super::RecordingContactDown>,
+}
+
+// Bind a fresh press/release only to the exact continuously visible action.
+// A worker acceptance/restart can change the same row from Start to Cancel.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::bigpicture) fn properties_integrity_permitted(bp: &BigPicture, ui: &Ui,
+    intent: Option<&PropertiesIntegrityIntent>, row: Id, rect: Rect, clip: Rect,
+    activated: bool, controller_before: bool, live: bool) -> bool
+{
+    let ctx = ui.ctx();
+    let cache = Id::unique(("bp-properties-integrity", ctx.viewport_id(), row));
+    let Some(intent) = intent else {
+        ctx.data_mut(|d| d.remove::<PropertiesIntegrityWitness>(cache));
+        return false;
+    };
+    let stamp = PropertiesIntegrityStamp { action: intent.clone(), control: row, rect,
+        clip: clip.intersect(ui.clip_rect()).intersect(ctx.content_rect()),
+        visit: (bp.page_focus_epoch, bp.page_since.to_bits()) };
+    let frame = ctx.cumulative_frame_nr();
+    let prior = ctx.data(|d| d.get_temp::<PropertiesIntegrityWitness>(cache));
+    let response = ctx.read_response(row);
+    let shown = live && !bp.focus.moved && !ctx.will_discard() && ui.is_enabled()
+        && super::super::recording_full_rect(rect, stamp.clip)
+        && response.as_ref().is_some_and(|r| r.enabled() && r.layer_id == ui.layer_id()
+            && r.rect == rect && r.interact_rect == rect);
+    let stable = shown && prior.as_ref().is_some_and(|p| p.frame.checked_add(1) == Some(frame) && p.stamp == stamp);
+    let (pointer_busy, down, released) = ui.input(|i| {
+        let busy = i.pointer.primary_down() || i.pointer.primary_pressed() || i.pointer.primary_released()
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        let (down, release) = super::super::recording_contact_edges(&i.events, rect,
+            prior.as_ref().filter(|_| stable).and_then(|p| p.down),
+            stable && !controller_before && !bp.recording_fresh_a);
+        (busy, down, release)
+    });
+    let clicked = response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let focused = bp.focus.current == Some(row);
+    let pad = controller_before && bp.recording_fresh_a && !pointer_busy && !bp.focus.moved
+        && bp.focus.last_dir.is_none() && focused && prior.as_ref().is_some_and(|p| p.focused);
+    let accept = stable && activated && ((!clicked && pad)
+        || (clicked && released && !controller_before && !bp.recording_fresh_a));
+    ctx.data_mut(|d| {
+        if shown && !accept { d.insert_temp(cache, PropertiesIntegrityWitness { stamp, frame, focused,
+            down: down.filter(|_| !controller_before && !bp.recording_fresh_a) }); }
+        else { d.remove::<PropertiesIntegrityWitness>(cache); }
+    });
+    accept
+}
+
+pub(in crate::bigpicture) fn submit_properties_integrity(bp: &BigPicture, f: &mut Frame,
+    selected: &model::InstalledGame, intent: &PropertiesIntegrityIntent) -> bool
+{
+    // Recheck the actual selected game AND exact current scan volume, then
+    // let the shared Downloads owner atomically recheck its request/ticket.
+    let Some(view) = properties_integrity_view(bp, f, selected) else { return false; };
+    match intent {
+        PropertiesIntegrityIntent::Start(copy, old) if view.copy == *copy && view.can_start && view.ticket == *old =>
+            with_properties_verify(f, |dl, cx| dl.begin_integrity(cx, copy, old.as_ref())).unwrap_or(false),
+        PropertiesIntegrityIntent::Cancel(copy, ticket) if view.copy == *copy && view.can_cancel && view.ticket.as_ref() == Some(ticket) =>
+            with_properties_verify(f, |dl, cx| dl.cancel_integrity(cx, copy, ticket)).unwrap_or(false),
+        _ => false,
+    }
+}
+
+pub(in crate::bigpicture) fn properties_integrity_review(state: &client::State, selected: &model::InstalledGame,
+    view: Option<&IntegrityView>) -> Option<client::IntegrityVerifyTicket> {
+    let view = view?;
+    let ticket = view.ticket.as_ref()?;
+    let snapshot = state.integrity_verify_for(selected, &view.copy.volume)?;
+    (snapshot.ticket == *ticket && matches!(snapshot.phase,
+        client::IntegrityVerifyPhase::Terminal(client::IntegrityVerifyOutcome::NeedsReview { .. })))
+        .then(|| ticket.clone())
+}
+
+pub(in crate::bigpicture) fn retire_properties_integrity_repair(bp: &mut BigPicture, ctx: &egui::Context,
+    qa: bool, review: Option<&client::IntegrityVerifyTicket>)
+{
+    let key = Id::unique(("bp-properties-integrity-repair", ctx.viewport_id()));
+    type Receipt = (client::IntegrityVerifyTicket, (u64, u64));
+    let current = review.filter(|_| !qa).map(|ticket|
+        (ticket.clone(), (bp.page_focus_epoch, bp.page_since.to_bits())));
+    let old = ctx.data(|d| d.get_temp::<Receipt>(key));
+    if bp.manage.repair.is_some() && (if qa { old.is_some() } else { current.is_none() || old != current }) {
+        bp.manage.repair = None;
+        bp.focus.pause_frame();
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| {
+        if let Some(receipt) = current { d.insert_temp(key, receipt); }
+        else { d.remove::<Receipt>(key); }
+    });
+}
+
 pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,busy:bool,y:&mut f32,width:f32)->bool{
     use local::manage::RepairFileState;
     let owner=f.app.state.steam_id;
@@ -988,6 +1145,92 @@ pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn w30_verify_fixture(mount: u64) -> (IntegrityCopy, model::InstalledGame) {
+        let volume = serde_json::from_value(serde_json::json!({
+            "root":"/synthetic-library","canonical":"/synthetic-library","boot":"fixture",
+            "mount":mount,"unique_mount":mount,"mount_point":"/synthetic-library",
+            "device":1,"root_inode":2,"apps_inode":3,"apps_device":1
+        })).unwrap();
+        let game = model::InstalledGame {
+            app_id: 42, name: "synthetic".into(), library: "/synthetic-library".into(),
+            install_dir: "/synthetic-library/steamapps/common/synthetic".into(),
+            size_on_disk: 400, last_updated: Some(1), last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let copy = IntegrityCopy { owner: 7, epoch: 11, app: game.app_id, library: game.library.clone(),
+            install_dir: game.install_dir.clone(), updated: game.last_updated, state: game.state, volume };
+        (copy, game)
+    }
+
+    #[test]
+    fn w30_properties_verify_copy_proof_rejects_same_path_remount_owner_epoch_and_update() {
+        let (copy, game) = w30_verify_fixture(3);
+        let (other_volume, _) = w30_verify_fixture(4);
+        assert!(integrity_copy_matches(&copy, &game, 7, 11, &copy.volume));
+        assert!(!integrity_copy_matches(&copy, &game, 7, 11, &other_volume.volume));
+        assert!(!integrity_copy_matches(&copy, &game, 0, 11, &copy.volume));
+        assert!(!integrity_copy_matches(&copy, &game, 8, 11, &copy.volume));
+        assert!(!integrity_copy_matches(&copy, &game, 7, 12, &copy.volume));
+        let mut changed = game.clone();
+        changed.install_dir = "/synthetic-library/steamapps/common/another".into();
+        assert!(!integrity_copy_matches(&copy, &changed, 7, 11, &copy.volume));
+        changed = game.clone();
+        changed.library = "/another-library".into();
+        assert!(!integrity_copy_matches(&copy, &changed, 7, 11, &copy.volume));
+        changed = game.clone();
+        changed.last_updated = Some(2);
+        assert!(!integrity_copy_matches(&copy, &changed, 7, 11, &copy.volume));
+        assert!(!integrity_selected_copy_matches(&game, &changed));
+        changed = game.clone();
+        changed.state = model::InstallState::UpdateRequired;
+        assert!(!integrity_copy_matches(&copy, &changed, 7, 11, &copy.volume));
+        changed = game.clone();
+        changed.size_on_disk += 1;
+        assert!(!integrity_selected_copy_matches(&game, &changed));
+    }
+
+    #[test]
+    fn w30_properties_verify_action_stamp_retires_old_ticket_visit_geometry_and_copy() {
+        let (copy, _) = w30_verify_fixture(3);
+        let (remounted, _) = w30_verify_fixture(4);
+        let rect = Rect::from_min_size(pos2(20.0, 40.0), vec2(500.0, 60.0));
+        let stamp = PropertiesIntegrityStamp { action: PropertiesIntegrityIntent::Cancel(copy.clone(), 7u64),
+            visit: (1, 2), control: Id::new("synthetic-verify"), rect, clip: rect };
+        let mut changed = stamp.clone();
+        changed.action = PropertiesIntegrityIntent::Cancel(copy.clone(), 8);
+        assert!(changed != stamp);
+        changed.action = PropertiesIntegrityIntent::Start(copy.clone(), Some(7));
+        assert!(changed != stamp);
+        changed.action = PropertiesIntegrityIntent::Cancel(remounted, 7);
+        assert!(changed != stamp);
+        changed = stamp.clone();
+        changed.visit.0 += 1;
+        assert!(changed != stamp);
+        changed = stamp.clone();
+        changed.clip = rect.shrink(1.0);
+        assert!(changed != stamp);
+    }
+
+    #[test]
+    fn w30_properties_verify_rejection_and_unknown_total_have_no_fabricated_ticket() {
+        let (copy, _) = w30_verify_fixture(3);
+        let mut row = IntegrityView { copy: copy.clone(), title: "synthetic".into(),
+            status: "rejected".into(), fraction: None, ticket: None,
+            can_start: true, can_cancel: false, has_job: true };
+        assert_eq!(properties_integrity_intent(&row, true, true),
+            Some(PropertiesIntegrityIntent::Start(copy, None)));
+        assert_eq!(row.status, "rejected");
+        assert_eq!(row.fraction, None);
+        assert!(properties_integrity_intent(&row, false, true).is_none());
+        row.status = "waiting, total unknown".into();
+        row.can_start = false;
+        assert!(properties_integrity_intent(&row, true, true).is_none());
+        row.can_cancel = true;
+        assert!(properties_integrity_intent(&row, true, true).is_none());
+        assert_eq!(row.fraction, None);
+    }
+
 
     #[test]
     fn w112_retirement_d01_requires_presented_ready_row_and_unclipped_geometry() {

@@ -13,6 +13,115 @@ pub(super) const THEME_CRUMB: &str = "subpage-breadcrumb";
 pub(super) const SKIN: &str = "appearance-interface-skin";
 pub(super) const DEFAULT_THEME: &str = "theme-default";
 
+// Report only the real Audio row painted in this exact viewport/pass and
+// visit. A focused slider is not a Select action even when unavailable
+// or clipped; its actual left/right step capability is a separate fact.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SettingsAudioFooterStamp {
+    viewport: egui::ViewportId,
+    frame: u64,
+    pass: u64,
+    visit: u64,
+    opened: u64,
+    row: egui::Id,
+    track: egui::Rect,
+    clip: egui::Rect,
+    left: bool,
+    right: bool,
+}
+
+fn settings_audio_footer_key(row: egui::Id) -> egui::Id {
+    egui::Id::unique(("w30-settings-audio-footer", row))
+}
+
+fn clear_audio_footer(ctx: &egui::Context) {
+    let keys = ["audio-master-volume", "audio-mic-gain"].map(|key|
+        settings_audio_footer_key(egui::Id::unique(("bp-set-row", host::AUDIO, key))));
+    ctx.data_mut(|data| {
+        for key in keys { data.remove::<SettingsAudioFooterStamp>(key); }
+    });
+}
+
+fn audio_footer_steps(allowed: bool, observed: Option<u8>, maximum: u8, at_start: bool,
+    at_end: bool, track: egui::Rect, clip: egui::Rect) -> (bool, bool)
+{
+    let finite = [track.min.x, track.min.y, track.max.x, track.max.y,
+        clip.min.x, clip.min.y, clip.max.x, clip.max.y].into_iter().all(f32::is_finite);
+    let Some(pct) = observed else { return (false, false); };
+    if !allowed || !finite || !track.is_positive() || !clip.is_positive()
+        || !clip.contains_rect(track) { return (false, false); }
+    (!at_start && pct > 0, !at_end && pct < maximum)
+}
+
+fn publish_audio_footer(ctx: &egui::Context, row: egui::Id, visit: u64, opened: u64,
+    track: egui::Rect, clip: egui::Rect, (left, right): (bool, bool))
+{
+    // Never evaluate Context methods under its data_mut write lock.
+    let stamp = SettingsAudioFooterStamp { viewport: ctx.viewport_id(), frame: ctx.cumulative_frame_nr(),
+        pass: ctx.cumulative_pass_nr(), visit, opened, row, track, clip, left, right };
+    let key = settings_audio_footer_key(row);
+    ctx.data_mut(|data| data.insert_temp(key, stamp));
+}
+
+fn read_audio_footer(ctx: &egui::Context, row: egui::Id, visit: u64, opened: u64) -> Option<(bool, bool)> {
+    let stamp = ctx.data(|data| data.get_temp::<SettingsAudioFooterStamp>(settings_audio_footer_key(row)))?;
+    if stamp.viewport != ctx.viewport_id() || stamp.frame != ctx.cumulative_frame_nr()
+        || stamp.pass != ctx.cumulative_pass_nr() || stamp.visit != visit || stamp.opened != opened
+        || stamp.row != row || ctx.will_discard() { return None; }
+    Some(if stamp.track.is_positive() && stamp.clip.intersect(ctx.content_rect()).contains_rect(stamp.track) {
+        (stamp.left, stamp.right)
+    } else { (false, false) })
+}
+
+#[cfg(test)]
+#[test]
+fn w30_settings_audio_adjust_requires_actual_complete_range_and_available_direction() {
+    use egui::{pos2, vec2, Rect};
+    for scale in [1.0, 1.3, 1.5] {
+        let track = Rect::from_min_size(pos2(10., 20.), vec2(160., 32.) * scale);
+        let full = track.expand(2.);
+        let partial = Rect::from_min_max(track.min, pos2(track.right(), track.bottom()-1.));
+        assert_eq!(audio_footer_steps(true, Some(25), 100, false, false, track, full), (true, true));
+        assert_eq!(audio_footer_steps(true, Some(0), 100, true, false, track, full), (false, true));
+        assert_eq!(audio_footer_steps(true, Some(100), 100, false, true, track, full), (true, false));
+        assert_eq!(audio_footer_steps(true, Some(20), 0, false, true, track, full), (true, false));
+        assert_eq!(audio_footer_steps(false, Some(25), 100, false, false, track, full), (false, false));
+        assert_eq!(audio_footer_steps(true, None, 100, false, false, track, full), (false, false));
+        assert_eq!(audio_footer_steps(true, Some(25), 100, false, false, track, partial), (false, false));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w30_settings_audio_footer_receipt_is_current_pass_visit_and_row_only() {
+    use egui::{pos2, vec2, Id, Rect};
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0., 0.), vec2(400., 300.));
+    let track = Rect::from_min_size(pos2(30., 40.), vec2(180., 30.));
+    let row = Id::new("actual audio fixture");
+    let other = Id::new("other row");
+    let mut frame = 0;
+    for _ in 0..2 {
+        ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            assert_eq!(read_audio_footer(ui.ctx(), row, 9, 11), None, "old pass cannot grant new hint");
+            publish_audio_footer(ui.ctx(), row, 9, 11, track, screen, (frame == 0, true));
+            assert_eq!(read_audio_footer(ui.ctx(), row, 9, 11), Some((frame == 0, true)));
+            assert_eq!(read_audio_footer(ui.ctx(), other, 9, 11), None);
+            assert_eq!(read_audio_footer(ui.ctx(), row, 10, 11), None);
+            assert_eq!(read_audio_footer(ui.ctx(), row, 9, 12), None);
+            publish_audio_footer(ui.ctx(), row, 9, 11, track, Rect::NOTHING, (false, false));
+            assert_eq!(read_audio_footer(ui.ctx(), row, 9, 11), Some((false, false)),
+                "rendered unavailable range is not a Select button");
+            frame += 1;
+            let actual = Id::unique(("bp-set-row", host::AUDIO, "audio-master-volume"));
+            publish_audio_footer(ui.ctx(), actual, 9, 11, track, screen, (true, true));
+            clear_audio_footer(ui.ctx());
+            assert_eq!(read_audio_footer(ui.ctx(), actual, 9, 11), None,
+                "new layout clears earlier same-pass real row proof");
+        }).textures_delta.clear();
+    }
+}
+
 /// Native recording only filters rows; the shared production row owns its
 /// translated note, value, limit and activation semantics.
 fn steam_recording_parameter_visible(mode: crate::bigpicture::system::recording::RecordingMode, choice_key: Option<&str>) -> bool {
@@ -2267,7 +2376,7 @@ mod row_renderer {
                                 && (!body_input.native || (body_input.active && !body_input.scrolling
                                     && body_input.visible(card, Some(track))));
                             // A only reveals this slider, never changes its value or plays a cue.
-                            body_input.activate(&child, id, &hit, card, Some(track));
+                            body_input.reveal_range(&child, id, &hit, card, track);
                             if audio.enabled && !skin_overlay && child.is_enabled() {
                                 bp.settings.choice_ids.insert(id);
                                 if !at_start { bp.settings.choice_can_step_left.insert(id); }
@@ -2287,6 +2396,18 @@ mod row_renderer {
                                 p.rect_filled(rail, paint::radius(3.0*u), SpPalette::SLIDER_TRACK_UNFILLED);
                                 track
                             };
+                            // Bind the exact drawn rail/control to this visit. Even a
+                            // clipped, busy or unavailable slider suppresses false
+                            // Select; only a fully shown real adjustable rail gives
+                            // the horizontal D-pad Adjust hint.
+                            let real_target = audio.target.as_ref().is_some_and(|target| target.serial > 0);
+                            let actual_clip = row_clip.intersect(child.ctx().content_rect());
+                            let steps = super::audio_footer_steps(
+                                allowed && real_target && span.width() > 0.0,
+                                audio.percent, audio.maximum, at_start, at_end, track, actual_clip,
+                            );
+                            super::publish_audio_footer(child.ctx(), id, bp.page_focus_epoch,
+                                bp.page_since.to_bits(), track, actual_clip, steps);
                             if !audio.enabled && !note.is_empty() {
                                 let badge = layout_wrapped(&p, &note, field_note_font.clone(), ink,
                                     (track.width()-20.0*u).max(1.), 1);
@@ -3538,6 +3659,7 @@ mod columns {
         pub(in crate::bigpicture::settings) fn draw_columns(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, steam_skin: bool, s: f32) -> f32 {
             let steam_launcher = !bp.in_game();
             let ctx = &ui.ctx().clone();
+            super::clear_audio_footer(ctx); // even early return/another same-pass layout retires old rows
             let screen = ctx.content_rect();
             let ppp = ctx.pixels_per_point();
             let section = bp.settings.section;
@@ -4029,6 +4151,15 @@ mod page_session {
     use super::host::*;
 
     impl BigPicture {
+        /// Chrome consumes this only after the actual Settings body pass.
+        /// Some(false,false) means a real focused range with no currently
+        /// executable direction, not permission to invent a Select action.
+        pub(in crate::bigpicture) fn settings_audio_footer_adjust(&self, ctx: &egui::Context) -> Option<(bool, bool)> {
+            if self.in_game() || self.settings.section != AUDIO || !self.w21_settings_body_confirm_scope()
+                || !crate::bigpicture::handoff::focused(ctx) { return None; }
+            super::read_audio_footer(ctx, self.focus.current?, self.page_focus_epoch, self.page_since.to_bits())
+        }
+
         /// Pre-input ownership for the ordinary Settings body only. The cue
         /// still requires a current-pass acceptance after this owner's draw.
         pub(in crate::bigpicture) fn w21_settings_body_confirm_scope(&self) -> bool {
