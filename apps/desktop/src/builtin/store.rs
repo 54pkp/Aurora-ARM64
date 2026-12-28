@@ -770,6 +770,7 @@ impl Store {
     }
 
     fn cancel_on_page_exit(&mut self) {
+        self.retire_points_visit();
         self.cart_browser = None;
         self.cart_popup = None;
         self.gift = None;
@@ -883,6 +884,7 @@ impl Store {
     }
 
     fn open(&mut self, view: View) {
+        if self.view==View::Points || view==View::Points { self.retire_points_visit(); }
         self.discovery_skip = None;
         self.discovery_bp_pending = None;
         self.discovery_bp_ready = None;
@@ -1476,7 +1478,8 @@ impl Extension for Store {
             self.stop_trailer();
             self.micro = Default::default();
         }
-        if let Some(arg) = self.nav_out.take() {
+        let native_points=Self::native_points_present(ui.ctx());
+        if let Some(arg) = self.nav_out.take() && !native_points {
             ctx.navigate("store", arg);
         }
         let t = ctx.theme.clone();
@@ -1487,6 +1490,27 @@ impl Extension for Store {
             self.owned_installed = installed.collect();
             self.owned = ctx.state.apps.as_ref().map(|a| a.keys().copied().collect()).unwrap_or_default();
             self.owned.extend(self.owned_installed.iter().copied());
+        }
+        if native_points {
+            // Only the existing Points catalog is exposed inside this native
+            // visit. Do not draw the regular store subnav, cart, gifting,
+            // wishlist or recommendation actions in this read-only shell.
+            if self.view!=View::Points || !Self::native_points_allowed(ui.ctx()) {
+                self.retire_points_visit();
+                if Self::native_points_restricted(ui.ctx()) {
+                    ui.label(w::text(t!("Restricted by Family View PIN"),15.0,t.text));
+                }
+                return;
+            }
+            if !self.sync_locale(ctx) {
+                self.retire_points_visit();
+                ui.label(w::text(t!("Waiting for your store region. Prices will appear when Steam provides it."),15.0,t.text));
+                return;
+            }
+            let visit=Self::native_points_visit(ui.ctx());
+            egui::ScrollArea::vertical().id_salt(("native-read-only-points",visit))
+                .auto_shrink([false,false]).show(ui,|ui|self.points_page(ui,&t,ctx));
+            return;
         }
         if self.view == View::Cart && (!ctx.state.online() || ctx.state.account == "demo" || ctx.state.steam_id == 0) {
             // A local snapshot does not need a country, recommendations, or store metadata.

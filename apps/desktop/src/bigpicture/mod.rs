@@ -3399,6 +3399,8 @@ impl BigPicture {
         let gated_surface = match &page {
             Page::Settings | Page::ControllerCalibration(..) => Some(system::family_pin::RestrictedSurface::Settings),
             Page::Embedded(name, _) if name == "bp-family-management" => Some(system::family_pin::RestrictedSurface::Settings),
+            Page::Embedded(name,arg) if name=="store"&&arg.as_deref()==Some("points") =>
+                Some(system::family_pin::RestrictedSurface::Store),
             Page::StoreApp(_)
             | Page::Shots(..)
             | Page::Cart
@@ -7641,6 +7643,20 @@ impl BigPicture {
         if !self.in_game() {
             let qam = self.quick_access.is_some();
             presses.retain(|&(key, _)| !self.apply_level_press(key, &ctx, now, qam));
+        }
+        if matches!(&page,Page::Embedded(name,arg) if name=="store"&&arg.as_deref()==Some("points")) {
+            // Exact read-only Points visit; never broaden the other embedded
+            // pages or let an inherited Family View authorization linger.
+            let restricted=self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Store);
+            let active=self.active && self.is_steam_skin() && !self.in_game()
+                && !drawer_open && !osk_active && !conflict_open && !activate_open
+                && !pin_open && !self.launch_dialog && self.menu.is_none()
+                && !self.guide_chord_sheet && !self.is_lock_screen_active()
+                && handoff::focused(&ctx) && !app.exiting && !app.demo
+                && app.state.phase==client::state::Phase::LoggedIn
+                && app.state.steam_id!=0 && app.state.launch_epoch!=0;
+            crate::builtin::store::Store::route_native_points_input(&ctx,app.state.steam_id,
+                app.state.launch_epoch,self.page_focus_epoch,active,restricted,&mut presses);
         }
         if family_owns_input {
             let submodal = ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_submodal_open"))).unwrap_or(false);
