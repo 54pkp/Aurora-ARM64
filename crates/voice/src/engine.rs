@@ -139,7 +139,7 @@ struct Gate {
     input_route: Option<DeviceRoute>,
     input_checked: bool,
     capture_context: Option<InputCaptureContext>,
-    live_capture: Option<InputCaptureProof>,
+    live_capture: Option<LiveCapture>,
 }
 impl Gate {
     fn new(config: &EngineConfig) -> Self {
@@ -409,8 +409,9 @@ impl Engine {
     /// The closure must not perform I/O, take external locks or call Engine.
     pub fn with_current_input_capture<R>(&self, proof: &InputCaptureProof, accept: impl FnOnce() -> R) -> Option<R> {
         let gate = self.shared.gate.lock().unwrap_or_else(|p| p.into_inner());
-        if self.shared.retired.load(Ordering::Acquire) || gate.live_capture.as_ref() != Some(proof) || gate.capture_context != Some(proof.context)
-            || gate.input_route.as_ref() != Some(&proof.route) { return None; }
+        if self.shared.retired.load(Ordering::Acquire) || gate.capture_context != Some(proof.context)
+            || gate.input_route.as_ref() != Some(&proof.route)
+            || !gate.live_capture.as_ref().is_some_and(|live| live.confirms(proof)) { return None; }
         ptt::with_key(gate.key.as_deref(), |key|
             (gate.permit(key) == Some(proof.permit())).then(accept))
     }
@@ -421,6 +422,9 @@ impl Engine {
         if !gate.stop && (!gate.consent || gate.pad_scope!=scope || gate.capture_context != context) {
             gate.pad_scope=scope;
             gate.capture_context = context;
+            // Rejoin/renewed consent must verify the saved pin again. This
+            // does not silently select a different default or replacement.
+            gate.input_checked = false;
             gate.consent = true;
             gate.cut();
             self.shared.reset_key();
@@ -561,10 +565,30 @@ impl Drop for Engine {
 
 fn finite_gain(gain: f32) -> f32 { if gain.is_finite() { gain.clamp(0.0, 4.0) } else { 0.0 } }
 
+type InputStream = Mutex<Box<dyn Stream>>;
+
+struct LiveCapture {
+    proof: InputCaptureProof,
+    // Do not prolong capture (or form a cycle through its callback).
+    stream: std::sync::Weak<InputStream>,
+}
+
+impl LiveCapture {
+    fn confirms(&self, requested: &InputCaptureProof) -> bool {
+        self.proof == *requested && self.stream.upgrade().is_some_and(|stream| {
+            // These are the backend's local stream observations, not a new
+            // device enumeration/open. Reject observed loss before the
+            // queued worker fault or actor close message has arrived.
+            let stream = stream.lock().unwrap_or_else(|p| p.into_inner());
+            stream.failure().is_none() && stream.route().as_ref() == Some(&requested.route)
+        })
+    }
+}
+
 struct Capture {
     permit: Permit,
     // Drop stream first; the callback's only producer disappears before the queue.
-    stream: Box<dyn Stream>,
+    stream: Arc<InputStream>,
     frames: Receiver<[f32; FRAME]>,
     pinned_route: Option<DeviceRoute>,
     proof: Option<InputCaptureProof>,
@@ -593,12 +617,13 @@ fn open_mic(backend: &dyn Backend, device: Option<&str>, expected: Option<&Devic
         }
     }
     if let Some(error) = stream.failure() { return Err(error); }
-    Ok(Capture { permit, stream, frames, pinned_route: expected.cloned(), proof: None })
+    Ok(Capture { permit, stream: Arc::new(Mutex::new(stream)), frames, pinned_route: expected.cloned(), proof: None })
 }
 
 fn capture_fault(c: &Capture) -> Option<String> {
-    c.stream.failure().or_else(||
-        c.pinned_route.as_ref().filter(|p| c.stream.route().as_ref() != Some(*p))
+    let stream = c.stream.lock().unwrap_or_else(|p| p.into_inner());
+    stream.failure().or_else(||
+        c.pinned_route.as_ref().filter(|p| stream.route().as_ref() != Some(*p))
             .map(|_| "The live microphone route changed; select and authorize it again".to_owned()))
 }
 /// A single current speaker generation and its exact nonblocking backend
@@ -985,7 +1010,12 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
             // PTT key is up. Later presses can't silently adopt a replacement
             // node with the same saved name or a newly assigned default.
             if gate.consent && gate.joined && gate.connected && !gate.input_checked {
-                match backend.resolve_input(gate.input.as_deref()) {
+                let checked = backend.resolve_input(gate.input.as_deref()).and_then(|route| {
+                    if gate.input_route.as_ref().is_some_and(|pin| route.as_ref() != Some(pin)) {
+                        Err("The microphone route changed; select and authorize it again".into())
+                    } else { Ok(route) }
+                });
+                match checked {
                     Ok(route) => { gate.input_route = route; gate.input_checked = true; }
                     Err(error) => {
                         mic_error = Some((gate.capture_context, error));
@@ -1005,7 +1035,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                             let proof = InputCaptureProof { context, permission_generation: permit.generation,
                                 key_epoch: permit.key_epoch, route };
                             stream.proof = Some(proof.clone());
-                            gate.live_capture = Some(proof.clone());
+                            gate.live_capture = Some(LiveCapture { proof: proof.clone(), stream: Arc::downgrade(&stream.stream) });
                             capture_events.push(EngineEvent::InputCaptureOpened(proof));
                         }
                         capture = Some(stream);
@@ -1066,33 +1096,44 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         let step = {
             let mut gate = shared.gate.lock().unwrap_or_else(|p| p.into_inner());
             if gate.stop || shared.retired.load(Ordering::Acquire) { break 'worker; }
-            // A service replacement after the first poll must not send even
-            // one queued frame on its old route. Do not hold the key lock
-            // during the actual stream drop or transport purge.
-            if let Some(e) = capture.as_ref().and_then(capture_fault) {
-                late_error = Some((gate.capture_context, e));
+            let _life = shared.life.lock().unwrap_or_else(|p| p.into_inner());
+            if shared.retired.load(Ordering::Acquire) { break 'worker; }
+            let mut final_fault = None;
+            let result = ptt::with_key(gate.key.as_deref(), |key| {
+                let permitted = gate.permit(key);
+                if transport_epoch.is_some_and(|e| Some(e) != permitted) {
+                    transport.discard_pending()?;
+                    transport_epoch = None;
+                }
+                if let Some(c) = capture.as_ref() {
+                    if let Some(error) = capture_fault(c) {
+                        final_fault = Some(error);
+                        return Ok(());
+                    }
+                    if Some(c.permit) == permitted && let Ok(frame) = c.frames.try_recv() {
+                        transport_epoch = permitted;
+                        sender.frame(&frame, transport.as_mut())?;
+                    }
+                }
+                // Encoding may have raced native route retirement. The
+                // transport stages encoded bytes until step: purge instead
+                // of flushing this or any previously held packet on loss.
+                if transport_epoch.is_some() && let Some(error) = capture.as_ref().and_then(capture_fault) {
+                    final_fault = Some(error);
+                    return Ok(());
+                }
+                transport.step(Duration::from_millis(4), &mut events)
+            });
+            drop(_life);
+            if let Some(error) = final_fault {
+                late_error = Some((gate.capture_context, error));
                 gate.revoke(); shared.reset_key();
                 match clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut()) {
                     Ok(proof) => late_closed = proof,
                     Err(error) => { failure = Some(error); break 'worker; }
                 }
             }
-            let _life = shared.life.lock().unwrap_or_else(|p| p.into_inner());
-            if shared.retired.load(Ordering::Acquire) { break 'worker; }
-            ptt::with_key(gate.key.as_deref(), |key| {
-                let permitted = gate.permit(key);
-                if transport_epoch.is_some_and(|e| Some(e) != permitted) {
-                    transport.discard_pending()?;
-                    transport_epoch = None;
-                }
-                if let Some(c) = capture.as_ref() && Some(c.permit) == permitted {
-                    if let Ok(frame) = c.frames.try_recv() {
-                        transport_epoch = permitted;
-                        sender.frame(&frame, transport.as_mut())?;
-                    }
-                }
-                transport.step(Duration::from_millis(4), &mut events)
-            })
+            result
         };
         if let Some(proof) = late_closed { on_event(EngineEvent::InputCaptureClosed(proof)); }
         if let Some((context, reason)) = late_error {
@@ -1242,6 +1283,9 @@ mod tests {
         input_failure: AtomicBool,
         input_serial: AtomicU64,
         input_actual_serial: AtomicU64,
+        replace_input_on_enqueue: AtomicU64,
+        // Optional two-packet ring, only connecting synthetic test endpoints.
+        ring: Mutex<Option<FakeRing>>,
         block_input_open: AtomicBool,
         input_open_entered: AtomicBool,
         release_input_open: AtomicBool,
@@ -1252,6 +1296,10 @@ mod tests {
         pulls: Mutex<Vec<Pull>>,
         output_lives: Mutex<Vec<Arc<AtomicBool>>>,
         injection: Mutex<Option<(usize, ControlSender<()>)>>,
+    }
+    struct FakeRing {
+        peer: std::sync::Weak<FakeState>,
+        packets: std::collections::VecDeque<LinkEvent>,
     }
     struct FakeAudio(Arc<FakeState>);
     struct FakeStream {
@@ -1336,18 +1384,26 @@ mod tests {
     struct FakeTransport(Arc<FakeState>);
     impl Transport for FakeTransport {
         fn ssrc(&self)->u32 { 1234 }
-        fn send_audio(&mut self,_:u64,_:u32,payload:&[u8]) {
+        fn send_audio(&mut self,seq:u64,_:u32,payload:&[u8]) {
             assert!(!payload.is_empty());
             self.0.writes.fetch_add(1,Ordering::SeqCst);
             self.0.queue.fetch_add(1,Ordering::SeqCst);
+            if let Some(ring) = self.0.ring.lock().unwrap().as_mut() && ring.packets.len() < 2 {
+                ring.packets.push_back(LinkEvent::Audio { ssrc: 99, seq, payload: payload.to_vec() });
+            }
+            let replacement = self.0.replace_input_on_enqueue.swap(0, Ordering::SeqCst);
+            if replacement != 0 { self.0.input_actual_serial.store(replacement, Ordering::SeqCst); }
         }
         fn expect_speakers(&mut self,_:&[u32]) {}
         fn step(&mut self,_:Duration,events:&mut Vec<LinkEvent>)->Result<(),String>{
-            let mut e=self.0.events.lock().unwrap();
-            events.append(&mut e);
+            events.append(&mut self.0.events.lock().unwrap());
             if !self.0.hold.load(Ordering::SeqCst) {
                 let count=self.0.queue.swap(0,Ordering::SeqCst);
                 self.0.wire.fetch_add(count,Ordering::SeqCst);
+                if let Some(ring) = self.0.ring.lock().unwrap().as_mut()
+                    && let Some(peer) = ring.peer.upgrade() {
+                    peer.events.lock().unwrap().extend(ring.packets.drain(..));
+                }
             }
             Ok(())
         }
@@ -1367,9 +1423,11 @@ mod tests {
         fn discard_pending(&mut self)->Result<(),String>{
             self.0.purges.fetch_add(1,Ordering::SeqCst);
             if self.0.refuse_purge.load(Ordering::SeqCst) { return Err("fake purge failure".into()); }
+            if let Some(ring) = self.0.ring.lock().unwrap().as_mut() { ring.packets.clear(); }
             self.0.queue.store(0,Ordering::SeqCst); Ok(())
         }
         fn close(&mut self) {
+            if let Some(ring) = self.0.ring.lock().unwrap().as_mut() { ring.packets.clear(); }
             self.0.queue.store(0,Ordering::SeqCst);
             self.0.closed.store(true,Ordering::SeqCst);
         }
@@ -1539,6 +1597,72 @@ mod tests {
             assert_eq!(f.writes.load(Ordering::SeqCst), 0);
             assert_eq!(f.queue.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn w36_capture_stale_proof_and_staged_packet_fail_closed_then_rejoin_revalidates() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let (peer, receiver, _) = engine(EngineConfig::default());
+        peer.set_speakers(vec![99]);
+        wait_for(|| w17_active(&peer) == Some(0));
+        let (e, f, events) = engine(EngineConfig { push_to_talk: Some("F20".into()), ..Default::default() });
+        *f.ring.lock().unwrap() = Some(FakeRing { peer: Arc::downgrade(&receiver), packets: Default::default() });
+        f.input_serial.store(77, Ordering::SeqCst);
+        authorize_proof(&e, proof_context(24));
+        ptt::set_key("F20", true);
+        let first = next_opened(&events);
+        assert!(e.input_capture_is_current(&first));
+        {
+            // Freeze the worker: no Closed/Fault event can rescue a cached
+            // readback. The observed native replacement alone must revoke it.
+            let gate = e.shared.gate.lock().unwrap();
+            f.input_actual_serial.store(78, Ordering::SeqCst);
+            assert!(!gate.live_capture.as_ref().unwrap().confirms(&first));
+            f.input_actual_serial.store(0, Ordering::SeqCst);
+        }
+        // Fake transport observes the route changing *after* encoding and
+        // staging the packet but before the first possible network step.
+        f.replace_input_on_enqueue.store(78, Ordering::SeqCst);
+        inject(&f, 0);
+        wait_for(|| f.closes.load(Ordering::SeqCst) == 1 && f.purges.load(Ordering::SeqCst) != 0);
+        assert!(!e.input_capture_is_current(&first));
+        assert_eq!(f.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(f.queue.load(Ordering::SeqCst), 0);
+        assert_eq!(f.wire.load(Ordering::SeqCst), 0);
+        assert_eq!(w17_sample_output(&receiver, 0), [0.0; FRAME]);
+
+        // New consent is not permission to adopt a same-name replacement.
+        f.input_serial.store(78, Ordering::SeqCst);
+        f.input_actual_serial.store(0, Ordering::SeqCst);
+        let renewed = proof_context(25);
+        authorize_proof(&e, renewed);
+        loop {
+            if let EngineEvent::InputCaptureFault { context, .. } = events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                if context == renewed { break; }
+            }
+        }
+        assert_eq!(f.opens.load(Ordering::SeqCst), 1);
+        e.set_input_device_scoped(120, None);
+        authorize_proof(&e, proof_context(26));
+        ptt::set_key("F20", true);
+        let fresh = next_opened(&events);
+        assert_eq!(fresh.route.serial, 78);
+        assert!(!e.input_capture_is_current(&first) && e.input_capture_is_current(&fresh));
+        inject(&f, 0);
+        assert_eq!(f.wire.load(Ordering::SeqCst), 0);
+        for _ in 0..8 { inject(&f, 1); }
+        wait_for(|| rms(&w17_sample_output(&receiver, 0)) > 0.001);
+        assert_eq!(receiver.opens.load(Ordering::SeqCst), 0);
+        pending_frame(&f, 1);
+        e.set_muted(true);
+        let sent = f.wire.load(Ordering::SeqCst);
+        f.hold.store(false, Ordering::SeqCst);
+        inject(&f, 1);
+        e.retire_call();
+        (f.callbacks.lock().unwrap()[1])(&[0.25; FRAME]);
+        assert!(!e.input_capture_is_current(&fresh));
+        assert_eq!(f.wire.load(Ordering::SeqCst), sent);
+        assert_eq!(f.queue.load(Ordering::SeqCst), 0);
     }
 
     #[test]

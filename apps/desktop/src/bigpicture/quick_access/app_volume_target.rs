@@ -9,15 +9,17 @@ use egui::Id;
 use model::AppId;
 
 use super::super::system::audio_mixer::{
-    AppAudioStream, PulseStreamReceipt, clamp_safe_volume_ceiling, parse_pactl_list_sink_inputs,
-    PulseTrackOwner, set_stream_mute, set_stream_volume_clamped,
+    AppAudioStream, PulseStreamReceipt, PulseStreamSample, PulseTrackOwner,
+    parse_pulse_stream_sample, set_stream_mute,
 };
+#[cfg(test)]
+use super::super::system::audio_mixer::parse_pactl_list_sink_inputs;
 use super::{DrawerRows, Step, level, qa_id};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::bigpicture) enum StreamBackend {
     PulseSinkInput,
-    // Published only by parse_observed_pulse_streams on an actual snapshot.
+    // Published only after collecting observed Pulse sink-input metadata.
     ObservedPulseSinkInput,
     WirePlumberNode,
 }
@@ -183,8 +185,9 @@ fn display(playing: Option<AppId>, latest: Publication<'_>) -> Option<&AppAudioS
 /// Preserve all competing rows and never interpret an unproven legacy
 /// default as a value. The same shared parser now vouches per stream, so an
 /// unrelated unreadable stream cannot block a known, exact mixer target.
-pub(in crate::bigpicture) fn parse_observed_pulse_streams(raw: &str) -> Vec<AppAudioStream> {
-    parse_pactl_list_sink_inputs(raw)
+#[cfg(test)]
+fn parse_observed_pulse_streams(raw: &str) -> Vec<AppAudioStream> {
+    parse_pulse_stream_sample(raw).streams
 }
 
 impl Binding {
@@ -422,7 +425,11 @@ fn process_start(pid: u32, stat: &str) -> Option<u64> {
     if numeric_id(raw_pid)? != pid {
         return None;
     }
-    fields.split_whitespace().nth(19)?.parse::<u64>().ok().filter(|n| *n > 0)
+    let mut fields = fields.split_whitespace();
+    if !matches!(fields.next()?, "R" | "S" | "D" | "T" | "t" | "W" | "K" | "P" | "I") {
+        return None;
+    }
+    fields.nth(18)?.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
 fn sink_serials(raw: &str) -> BTreeMap<u32,u64> {
@@ -451,12 +458,19 @@ pub(in crate::bigpicture) fn observe_pulse_tracks(
     command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
     only_pid: Option<u32>,
 ) -> Option<Vec<AppAudioStream>> {
+    Some(sample_pulse_tracks(command, only_pid)?.streams)
+}
+
+fn sample_pulse_tracks(
+    command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
+    only_pid: Option<u32>,
+) -> Option<PulseStreamSample> {
     let before = command("pactl", &["info"]).as_deref().and_then(server_cookie);
-    let mut streams = parse_observed_pulse_streams(&command("pactl", &["list", "sink-inputs"])?);
-    let Some(cookie) = before else { return Some(streams) };
+    let mut sample = parse_pulse_stream_sample(&command("pactl", &["list", "sink-inputs"])?);
+    let Some(cookie) = before else { return Some(sample) };
     let sinks = command("pactl", &["list", "sinks"]).as_deref().map(sink_serials).unwrap_or_default();
     let mut starts = BTreeMap::new();
-    for receipt in streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
+    for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
         let Some(pid) = receipt.process_pid else { continue };
         let Some(&sink_serial) = sinks.get(&receipt.sink) else { continue };
         if only_pid.is_some_and(|selected| pid != selected)
@@ -474,11 +488,11 @@ pub(in crate::bigpicture) fn observe_pulse_tracks(
         }
     }
     if command("pactl", &["info"]).as_deref().and_then(server_cookie) != Some(cookie) {
-        for receipt in streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
+        for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
             receipt.track_owner = None;
         }
     }
-    Some(streams)
+    Some(sample)
 }
 
 /// The same runner is used by the worker and fake command sink. Pulse CLI
@@ -493,12 +507,12 @@ pub(in crate::bigpicture) fn execute_pulse(
     fn sample(
         intent: &Intent,
         command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
-    ) -> Option<Vec<AppAudioStream>> {
+    ) -> Option<PulseStreamSample> {
         if cfg!(test) && intent.owner().is_none() {
             return command("pactl", &["list", "sink-inputs"])
-                .as_deref().map(parse_observed_pulse_streams);
+                .as_deref().map(parse_pulse_stream_sample);
         }
-        observe_pulse_tracks(command, intent.binding.receipt.process_pid)
+        sample_pulse_tracks(command, intent.binding.receipt.process_pid)
     }
     fn publication(owner: Option<AudioScope>, streams: &[AppAudioStream]) -> Publication<'_> {
         Publication { backend: StreamBackend::ObservedPulseSinkInput, owner, streams }
@@ -506,36 +520,80 @@ pub(in crate::bigpicture) fn execute_pulse(
     if !live() {
         return false;
     }
-    let Some(streams) = sample(intent, &mut command) else { return false };
-    let latest = publication(intent.owner(), &streams);
+    let Some(snapshot) = sample(intent, &mut command) else { return false };
+    let latest = publication(intent.owner(), &snapshot.streams);
     let Some((id, change)) = intent.authorize(latest) else { return false };
     let Some(before) = intent.binding.verified_stream(latest) else { return false };
-    let prior_gain = before.observed_pulse_volume();
+    let prior_gains = snapshot.gains.get(id);
     let prior_mute = before.observed_pulse_mute();
-    let cap = clamp_safe_volume_ceiling(ceiling);
-    let action = match change {
-        TrackChange::Volume(pct) => set_stream_volume_clamped(id, pct.into(), cap),
-        TrackChange::Mute { set, .. } => set_stream_mute(id, set),
+    let (cmd, expected_gains) = match change {
+        TrackChange::Volume(pct) => {
+            let Some((cmd, gains)) = prior_gains.and_then(|g| g.command(id, pct, ceiling)) else {
+                return false;
+            };
+            (cmd, Some(gains))
+        }
+        TrackChange::Mute { set, .. } => {
+            let Ok(cmd) = set_stream_mute(id, set) else { return false };
+            (cmd, None)
+        }
     };
-    let Ok(cmd) = action else { return false };
     let args: Vec<_> = cmd.args.iter().map(String::as_str).collect();
     if !live() || command(&cmd.program, &args).is_none() || !live() {
         return false;
     }
     let Some(observed) = sample(intent, &mut command) else { return false };
-    let Some(after) = intent.binding.verified_stream(publication(intent.owner(), &observed)) else {
+    let Some(after) = intent.binding.verified_stream(publication(intent.owner(), &observed.streams)) else {
         return false;
     };
+    let after_gains = observed.gains.get(id);
     live() && match change {
-        TrackChange::Volume(pct) => after.observed_pulse_volume()
-            .is_some_and(|actual| actual.abs_diff(pct.min(cap)) <= 1)
+        TrackChange::Volume(_) => after_gains == expected_gains.as_ref()
             && after.observed_pulse_mute() == prior_mute,
         TrackChange::Mute { set, .. } => after.observed_pulse_mute() == Some(set)
-            && after.observed_pulse_volume() == prior_gain,
+            && after_gains == prior_gains,
     }
 }
 
 type AppProcess = (AppId, u32, u64);
+type TrackNode = (u32, u64); // Pulse-server incarnation, PipeWire node serial.
+type ProcessBirth = (u32, u64); // Process ID and kernel start ticks.
+
+/// A stale Pulse node does not acquire the identity of a newly recycled PID.
+/// Keep this observation across row retirement and background/foreground changes.
+#[derive(Default)]
+struct TrackBirths(BTreeMap<TrackNode, Option<ProcessBirth>>);
+
+impl TrackBirths {
+    fn identity(receipt: PulseStreamReceipt) -> Option<(TrackNode, ProcessBirth)> {
+        let owner = receipt.track_owner?;
+        Some(((owner.daemon_cookie, receipt.serial), (receipt.process_pid?, owner.process_start)))
+    }
+
+    fn observe(&mut self, latest: Publication<'_>) {
+        if latest.backend != StreamBackend::ObservedPulseSinkInput {
+            return;
+        }
+        for (node, birth) in latest.streams.iter()
+            .filter_map(|stream| stream.pulse_receipt.and_then(Self::identity))
+        {
+            if let Some(prior) = self.0.get_mut(&node) {
+                if *prior != Some(birth) {
+                    *prior = None;
+                }
+            } else if self.0.len() < 4096 {
+                self.0.insert(node, Some(birth));
+            }
+        }
+    }
+
+    fn permits(&self, binding: &Binding) -> bool {
+        match Self::identity(binding.receipt) {
+            Some((node, birth)) => self.0.get(&node) == Some(&Some(birth)),
+            None => cfg!(test) && binding.owner.is_none(),
+        }
+    }
+}
 
 /// A live app identity may survive an exit event briefly in the Pulse graph.
 /// Never grant a new app-shortcut visit to a known process from an older launch.
@@ -577,6 +635,7 @@ impl GameProcesses {
 pub(super) struct Gate {
     displayed: Option<Binding>,
     game_processes: GameProcesses,
+    track_births: TrackBirths,
     pointer_owner: bool,
     mute_pointer_owner: bool,
     gain_visible: Option<Arc<AtomicBool>>,
@@ -690,6 +749,9 @@ impl Gate {
         let scope = Some(game);
         let latest = latest.filter(|p| p.backend.is_pulse());
         if latest.and_then(|p| display(scope, p)).is_none() {
+            if let Some(latest) = latest {
+                self.track_births.observe(latest);
+            }
             self.reset();
             level(rows, step, "app-volume-unknown", super::icons::SPEAKER_HIGH,
                 super::t!("Per-app volume"), None, 0, false);
@@ -699,7 +761,9 @@ impl Gate {
         let result = self.draw(rows, step, scope, latest, usable, pending);
         if pending {
             rows.note(super::t!("Applying the confirmed change…"));
-        } else if latest.and_then(|p| select(scope, p)).is_none() {
+        } else if latest.and_then(|p| select(scope, p))
+            .is_none_or(|binding| !self.track_births.permits(&binding))
+        {
             rows.note(super::t!("Unavailable"));
         }
         result
@@ -716,6 +780,9 @@ impl Gate {
         usable: bool,
         pending: bool,
     ) -> Option<Intent> {
+        if let Some(latest) = latest {
+            self.track_births.observe(latest);
+        }
         let selected = authority.zip(latest)
             .and_then(|(authority, latest)| select_shortcut(authority, latest).map(|binding| (binding, latest)));
         let Some((binding, latest)) = selected else {
@@ -732,8 +799,13 @@ impl Gate {
         let name = format!("{} · {}", super::t!("Per-app volume"), stream.app_name);
         // Only a receipt for this exact row may be described as applying by
         // the host. An unrelated pending operation merely blocks input.
-        let binding = (usable && rows.active).then_some(binding);
-        self.draw_stream(rows, step, stream, latest.backend, &name, binding, pending, false)
+        let permitted = self.track_births.permits(&binding);
+        let binding = (usable && rows.active && permitted).then_some(binding);
+        let result = self.draw_stream(rows, step, stream, latest.backend, &name, binding, pending, false);
+        if !permitted {
+            rows.note(super::t!("Unavailable"));
+        }
+        result
     }
 
     /// Reuse exactly the existing `level` widget (not a second focus/slider
@@ -751,6 +823,7 @@ impl Gate {
             self.reset();
             return None;
         };
+        self.track_births.observe(latest);
         let Some(stream) = display(playing, latest) else {
             self.reset();
             return None;
@@ -758,6 +831,7 @@ impl Gate {
         let binding = (usable && rows.active)
             .then(|| select(playing, latest))
             .flatten()
+            .filter(|binding| self.track_births.permits(binding))
             .filter(|binding| self.game_processes.permits(binding, latest));
         let name = if has_label(stream) {
             format!(
@@ -934,6 +1008,7 @@ fn fully_visible(rows: &DrawerRows<'_>, rect: egui::Rect) -> bool {
 #[derive(Default)]
 pub(super) struct Mixer {
     rows: BTreeMap<u32, Gate>,
+    track_births: TrackBirths,
 }
 
 fn active_tracks(latest: Publication<'_>) -> Vec<&AppAudioStream> {
@@ -962,6 +1037,7 @@ impl Mixer {
             rows.note(super::t!("Cannot read audio output."));
             return None;
         };
+        self.track_births.observe(latest);
         let tracks = active_tracks(latest);
         if tracks.is_empty() {
             self.reset();
@@ -983,7 +1059,8 @@ impl Mixer {
         for stream in tracks {
             let binding = (usable && rows.active)
                 .then(|| select_stream(None, latest, stream))
-                .flatten();
+                .flatten()
+                .filter(|binding| self.track_births.permits(binding));
             let name = if !has_label(stream) {
                 std::borrow::Cow::Borrowed(super::t!("Per-app volume"))
             } else if let Some(total) = duplicates.get(stream.app_name.as_str()).filter(|n| **n > 1) {
@@ -1488,16 +1565,24 @@ mod tests {
         );
     }
 
+    fn fixture_gain(value: u8) -> u32 {
+        u32::from(value) * 65536 / 100
+    }
+
+    fn replace_fixture_gain(raw: &str, value: u8) -> String {
+        raw.replace("17039 / 26%", &format!("{} / {value}%", fixture_gain(value)))
+    }
+
     fn raw(id: &str, sink: u32, serial: u64, game: Option<u32>, name: &str) -> String {
         let game_prop = game.map_or(String::new(), |id| format!("\t\tsteam.app_id = \"{id}\"\n"));
         format!(
-            "Sink Input #{id}\n\tSink: {sink}\n\tVolume: front-left: 17039 / 26% / 0.00 dB\n\tProperties:\n\t\tapplication.name = \"{name}\"\n\t\tapplication.process.binary = \"binary\"\n\t\tobject.serial = \"{serial}\"\n{game_prop}\n"
+            "Sink Input #{id}\n\tSink: {sink}\n\tVolume: mono: 17039 / 26% / 0.00 dB\n\tProperties:\n\t\tapplication.name = \"{name}\"\n\t\tapplication.process.binary = \"binary\"\n\t\tobject.serial = \"{serial}\"\n{game_prop}\n"
         )
     }
 
     #[test]
     fn w09_qam_game_volume_requires_an_observed_sample_and_uncontested_owner() {
-        let one = raw("41", 7, 341, Some(42), "Game").replace("26%", "100%");
+        let one = replace_fixture_gain(&raw("41", 7, 341, Some(42), "Game"), 100);
         let valid = parse_observed_pulse_streams(&one);
         let publish = |streams| Publication { owner: None, backend: StreamBackend::ObservedPulseSinkInput, streams };
         assert_eq!(display(Some(42), publish(&valid)).unwrap().volume_pct, 100);
@@ -1523,7 +1608,7 @@ mod tests {
             raw(&id.to_string(), 7, 340+id, None, &format!("App {id}"))
         ).collect();
         let missing = raw("7", 7, 347, None, "Unreadable").replace("26%", "unknown");
-        let alternate = raw("8", 7, 348, None, "Real 100").replace("26%", "100%");
+        let alternate = replace_fixture_gain(&raw("8", 7, 348, None, "Real 100"), 100);
         let streams = parse_observed_pulse_streams(&format!("{known}{missing}{alternate}"));
         let publication = pulse(&streams);
         let tracks = active_tracks(publication);
@@ -1566,7 +1651,7 @@ mod tests {
                 // The server accepted the action but did not apply the level.
                 Some(first.clone())
             } else {
-                assert_eq!(args, ["set-sink-input-volume", "5", "65%"]);
+                assert_eq!(args, ["set-sink-input-volume", "5", "42598"]);
                 writes += 1;
                 Some(String::new())
             }
@@ -1575,9 +1660,9 @@ mod tests {
         assert!(execute_pulse(&intent, 80, || true, |tool, args| {
             assert_eq!(tool, "pactl");
             if args == ["list", "sink-inputs"] {
-                Some(if writes == 1 { first.clone() } else { first.replace("26%", "65%") })
+                Some(if writes == 1 { first.clone() } else { replace_fixture_gain(&first, 65) })
             } else {
-                assert_eq!(args, ["set-sink-input-volume", "5", "65%"]);
+                assert_eq!(args, ["set-sink-input-volume", "5", "42598"]);
                 writes += 1;
                 Some(String::new())
             }
@@ -1718,10 +1803,10 @@ mod tests {
                     calls.push(format!("{command} {}", args.join(" ")));
                     if args == ["list", "sink-inputs"] {
                         live.set(live_after_read);
-                        if calls.len() > 1 { read.as_ref().map(|s| s.replace("26%", "60%")) } else { read.clone() }
+                        if calls.len() > 1 { read.as_ref().map(|s| replace_fixture_gain(s, 60)) } else { read.clone() }
                     } else {
                         assert_eq!(command, "pactl");
-                        assert_eq!(args, ["set-sink-input-volume", "41", "60%"]);
+                        assert_eq!(args, ["set-sink-input-volume", "41", "39321"]);
                         respond.then(String::new)
                     }
                 },
@@ -1740,9 +1825,9 @@ mod tests {
             if args == ["list", "sink-inputs"] {
                 reads += 1;
                 if reads == 2 { still_fresh.set(false); }
-                Some(first.replace("26%", "60%"))
+                Some(replace_fixture_gain(&first, 60))
             } else {
-                assert_eq!(args, ["set-sink-input-volume", "41", "60%"]);
+                assert_eq!(args, ["set-sink-input-volume", "41", "39321"]);
                 Some(String::new())
             }
         }));
@@ -1774,7 +1859,7 @@ mod tests {
     const W15_SINK: &str = "Sink #9\n    Properties:\n        object.serial = \"500\"\n";
 
     fn w15_stream(id: u32, serial: u64, pid: u32, gain: Option<u8>, mute: &str) -> String {
-        let gain = gain.map_or_else(String::new, |v| format!("Volume: mono: 0 / {v}% / -1 dB\n"));
+        let gain = gain.map_or_else(String::new, |v| format!("Volume: mono: {} / {v}% / -1 dB\n", fixture_gain(v)));
         format!("Sink Input #{id}\nSink: 9\nMute: {mute}\n{gain}Properties:\n\t\tapplication.name = \"Twin\"\n\t\tapplication.process.binary = \"fixture\"\n\t\tsteam.app_id = \"42\"\n\t\tapplication.process.id = \"{pid}\"\n\t\tobject.serial = \"{serial}\"\n")
     }
 
@@ -1942,12 +2027,118 @@ mod tests {
                     if fault == "scrolled" { lease.store(false, Ordering::Release); }
                     Some(w15_start(19, if fault == "process" { 734 } else { 732 }))
                 }
-                ("pactl", ["set-sink-input-volume","41","45%"]) => { writes += 1; Some(String::new()) }
+                ("pactl", ["set-sink-input-volume","41","29491"]) => { writes += 1; Some(String::new()) }
                 _ => panic!("unexpected fake command: {tool} {args:?}"),
             });
             assert!(!result, "{fault}");
             assert_eq!(writes, if fault == "late" { 1 } else { 0 }, "{fault}");
         }
+    }
+
+
+    fn w36_stereo(serial: u64, left: u32, right: u32) -> String {
+        let percent = |gain| (gain * 100 + 32768) / 65536;
+        w15_stream(41, serial, 19, None, "no").replace(
+            "Properties:",
+            &format!("Channel Map: front-left,front-right\nVolume: front-left: {left} / {}% / -1 dB,\n        front-right: {right} / {}% / -1 dB\nProperties:",
+                percent(left), percent(right)),
+        )
+    }
+
+    #[test]
+    fn w36_worker_preserves_channel_balance_and_needs_exact_readback() {
+        let input = w36_stereo(74, 16384, 49152);
+        let exact = w36_stereo(74, 19661, 58983);
+        let flat = w36_stereo(74, 39322, 39322);
+        let capped = w36_stereo(74, 17476, 52428);
+        let reordered = exact.replace("front-left,front-right", "front-right,front-left");
+        let unmapped = input.replace("Channel Map: front-left,front-right\n", "");
+        let observed = |raw| parse_pulse_stream_sample(raw).streams[0].observed_pulse_volume();
+        assert_eq!(observed(&input), Some(50));
+        assert_eq!(observed(&exact), Some(60));
+        assert_eq!(observed(&flat), Some(60)); // Same average does not certify either side.
+        assert_eq!(observed(&capped), Some(53));
+        assert_eq!(observed(&unmapped), None);
+
+        for (before, after, request, cap, expected_native, expected_reads, success) in [
+            (&input, Some(&exact), 60, 100, Some(("19661", "58983")), 2, true),
+            (&input, Some(&flat), 60, 100, Some(("19661", "58983")), 2, false),
+            (&input, Some(&reordered), 60, 100, Some(("19661", "58983")), 2, false),
+            (&input, Some(&capped), 100, 80, Some(("17476", "52428")), 2, true),
+            (&input, None, 60, 100, Some(("19661", "58983")), 1, false),
+            (&unmapped, Some(&exact), 60, 100, None, 1, false),
+        ] {
+            let intent = w15_intent(&input, TrackChange::Volume(request));
+            let mut reads = 0;
+            let mut writes = 0;
+            let result = execute_pulse(&intent, cap, || true, |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+                ("pactl", ["list", "sink-inputs"]) => {
+                    reads += 1;
+                    if reads == 1 { Some(before.to_string()) } else { after.cloned() }
+                }
+                ("pactl", ["set-sink-input-volume", "41", left, right]) => {
+                    writes += 1;
+                    assert_eq!(Some((*left, *right)), expected_native);
+                    after.map(|_| String::new())
+                }
+                _ => panic!("unexpected fake call {tool} {args:?}"),
+            });
+            assert_eq!((result, reads, writes), (success, expected_reads, usize::from(expected_native.is_some())));
+        }
+    }
+
+    #[test]
+    fn w36_reused_pid_cannot_rebind_stale_node_and_fresh_node_needs_new_gesture() {
+        let sample = |serial, ticks, exited| {
+            observe_pulse_tracks(&mut |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("pactl", ["list", "sink-inputs"]) => Some(w15_stream(41, serial, 19, Some(38), "no")),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => {
+                    let stat = w15_start(19, ticks);
+                    Some(if exited { stat.replace(") S ", ") Z ") } else { stat })
+                }
+                _ => None,
+            }, None).unwrap()
+        };
+        fn live_game(streams: &[AppAudioStream]) -> Publication<'_> {
+            Publication { owner: Some(w15_owner()), streams, backend: StreamBackend::ObservedPulseSinkInput }
+        }
+        let first = sample(74, 732, false);
+        let old = select(Some(42), live_game(&first)).unwrap();
+        let mut gate = Gate::default();
+        gate.track_births.observe(live_game(&first));
+        assert!(gate.track_births.permits(&old));
+        let pressed = Gesture::Pointer { pressed: true, down: true, released: false, captured: true };
+        let released = Gesture::Pointer { pressed: false, down: false, released: true, captured: false };
+        assert!(gate.reduce(1, Some(&old), pressed, false, Some(55)).is_none());
+        let old_drag = gate.reduce(2, Some(&old), pressed, false, Some(55)).unwrap();
+        assert!(old_drag.active());
+
+        let exited = sample(74, 732, true);
+        assert!(select(Some(42), live_game(&exited)).is_none());
+        assert!(old.verified_stream(live_game(&exited)).is_none());
+        assert!(gate.reduce(3, None, released, false, Some(55)).is_none());
+        assert!(!old_drag.active());
+
+        let reused = sample(74, 900, false);
+        let same_node = select(Some(42), live_game(&reused)).unwrap();
+        gate.track_births.observe(live_game(&reused));
+        assert!(!gate.track_births.permits(&same_node));
+        assert!(!gate.track_births.permits(&old));
+        assert!(old.verified_stream(live_game(&reused)).is_none());
+
+        let replacement = sample(102, 900, false);
+        let new = select(Some(42), live_game(&replacement)).unwrap();
+        gate.track_births.observe(live_game(&replacement));
+        assert!(gate.track_births.permits(&new));
+        assert_ne!(old.row_id(), new.row_id());
+        assert!(gate.reduce(4, Some(&new), released, false, Some(55)).is_none());
+        let directed = Gesture::Pad { previous: Some(new.row_id()), current: Some(new.row_id()) };
+        assert!(gate.reduce(5, Some(&new), directed, false, Some(55)).is_some());
     }
 
     #[test]
@@ -1986,7 +2177,8 @@ mod tests {
     }
 
     fn w33_track(id: u32, serial: Option<u64>, reported: u32, secure: Option<u32>, gain: u8) -> String {
-        let mut row = format!("Sink Input #{id}\nSink: 9\nMute: no\nVolume: mono: 0 / {gain}% / -1 dB\nProperties:\n\t\tapplication.name = \"Twin\"\n\t\tapplication.process.binary = \"fixture\"\n\t\tapplication.process.id = \"{reported}\"\n");
+        let native_gain = fixture_gain(gain);
+        let mut row = format!("Sink Input #{id}\nSink: 9\nMute: no\nVolume: mono: {native_gain} / {gain}% / -1 dB\nProperties:\n\t\tapplication.name = \"Twin\"\n\t\tapplication.process.binary = \"fixture\"\n\t\tapplication.process.id = \"{reported}\"\n");
         if let Some(secure) = secure {
             row.push_str(&format!("\t\tpipewire.sec.pid = \"{secure}\"\n"));
         }
@@ -2136,7 +2328,7 @@ mod tests {
             ("pactl", ["list", "sink-inputs"]) => Some(current.clone()),
             ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
             ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
-            ("pactl", ["set-sink-input-volume", "41", "45%"]) => {
+            ("pactl", ["set-sink-input-volume", "41", "29491"]) => {
                 writes += 1; current = w33_track(41, Some(74), 20, Some(19), 45);
                 Some(String::new())
             }

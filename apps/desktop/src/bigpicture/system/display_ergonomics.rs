@@ -424,6 +424,13 @@ impl NightModeEvaluation {
 }
 
 impl NightModeConfig {
+    /// A missing or out-of-range wall-clock sample is never midnight.
+    pub(crate) fn configured_active(&self, local_minute: Option<u16>) -> bool {
+        self.enabled && (!self.use_schedule || local_minute.is_some_and(|minute| {
+            minute < MINUTES_PER_DAY && self.schedule.is_active_at(minute)
+        }))
+    }
+
     /// Returns the color temperature clamped to `2700..=6500 K`.
     pub(crate) const fn clamped_kelvin(&self) -> u16 {
         clamp_color_temp_kelvin(self.color_temp_kelvin)
@@ -461,7 +468,7 @@ impl NightModeConfig {
             };
         }
 
-        let in_active_window = !self.use_schedule || self.schedule.is_active_at(minute_of_day);
+        let in_active_window = self.configured_active(Some(minute_of_day));
         if !in_active_window {
             return NightModeEvaluation {
                 status: NightModeStatus::ScheduledInactive,
