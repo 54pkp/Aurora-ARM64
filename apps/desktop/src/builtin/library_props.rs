@@ -405,22 +405,26 @@ fn refresh_custom_art(ctx: &egui::Context, app: AppId, kind: &str) {
     ctx.request_repaint();
 }
 
-/// A sync report measures usage before any uploads in that sync.
+/// Use the exact current State readout, including the paired quota RPC's
+/// Option limit (Some(0) is a real limit). A raw sync report alone is not a
+/// current capacity observation, and a configured limit is not measured usage.
 fn cloud_usage_and_remaining(
-    report: Option<&model::CloudReport>,
-    configured_quota: u64,
+    state: &client::State,
+    app: AppId,
     live: bool,
     syncing: bool,
     pending: bool,
 ) -> (Option<u64>, Option<u64>) {
-    let Some(r) = report else { return (None, None) };
+    let Some(r) = state.cloud.get(&app) else { return (None, None) };
     if !live || syncing || pending || !r.errors.is_empty() || r.uploaded != 0
         || r.review_changed || (!r.conflicts.is_empty() && r.review.is_none())
     {
         return (None, None);
     }
-    let quota = if r.quota_bytes > 0 { r.quota_bytes } else { configured_quota };
-    (Some(r.cloud_bytes), (quota > 0).then(|| quota.saturating_sub(r.cloud_bytes)))
+    let capacity = state.cloud_capacity(app);
+    let used = capacity.used;
+    let remaining = capacity.limit.zip(used).map(|(limit, used)| limit.saturating_sub(used));
+    (used, remaining)
 }
 
 impl Library {
@@ -514,10 +518,10 @@ impl Library {
     /// Steam Cloud, as in Steam's Properties: toggle, usage, sync now.
     #[allow(clippy::too_many_arguments)]
     fn tab_cloud(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, name: &str, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
-        let Some(cfg) = owned.and_then(|o| o.cloud.clone()) else {
+        if owned.and_then(|o| o.cloud.as_ref()).is_none() {
             if let Some(p) = &mut self.props { p.browser = Default::default(); }
             return;
-        };
+        }
         let report = ctx.state.cloud.get(&app).cloned();
         let syncing = ctx.state.cloud_syncing.contains(&app);
         let live = crate::offline_ui::cloud_live(ctx.state);
@@ -550,7 +554,7 @@ impl Library {
                 });
             });
         });
-        let (used, remaining) = cloud_usage_and_remaining(report.as_ref(), cfg.quota, live, syncing, pending);
+        let (used, remaining) = cloud_usage_and_remaining(ctx.state, app, live, syncing, pending);
         let size_label = |size: Option<u64>| size.map(ui::bytes).unwrap_or_else(|| "…".into());
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1769,35 +1773,104 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
 #[cfg(test)]
 mod cloud_quota_tests {
     use super::cloud_usage_and_remaining;
-    use model::CloudReport;
+    use client::{Event, Link, State, state::Phase};
+    use model::{CloudConfig, CloudReport, OwnedApp};
+    use std::collections::BTreeMap;
+
+    const APP: u32 = 42;
+
+    fn fixture(configured_quota: u64) -> State {
+        let mut state = State {
+            steam_id: 7, account: "fixture".into(), launch_epoch: 9,
+            phase: Phase::LoggedIn, link: Link::Online, ..Default::default()
+        };
+        state.apps = Some(BTreeMap::from([(APP, OwnedApp {
+            app_id: APP, cloud: Some(CloudConfig {
+                quota: configured_quota, max_files: 5, save_files: vec![], root_overrides: vec![],
+            }), ..Default::default()
+        })]));
+        state
+    }
+
+    fn report(quota: u64, used: u64) -> CloudReport {
+        CloudReport { app_id: APP, finished: 11, quota_bytes: quota, cloud_bytes: used,
+            ..Default::default() }
+    }
+
+    fn admit(state: &mut State, report: &CloudReport) {
+        state.apply(&Event::CloudSyncing { app_id: APP });
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+    }
+
+    fn usage(state: &State) -> (Option<u64>, Option<u64>) {
+        cloud_usage_and_remaining(state, APP, true, false, false)
+    }
 
     #[test]
     fn remaining_subtracts_usage_and_saturates() {
-        let mut r = CloudReport { quota_bytes: 100, cloud_bytes: 80, ..Default::default() };
-        assert_eq!(cloud_usage_and_remaining(Some(&r), 500, true, false, false), (Some(80), Some(20)));
+        let mut state = fixture(500);
+        let mut r = report(100, 80);
+        admit(&mut state, &r);
+        assert_eq!(usage(&state), (Some(80), Some(20)));
         r.cloud_bytes = 120;
-        assert_eq!(cloud_usage_and_remaining(Some(&r), 500, true, false, false), (Some(120), Some(0)));
+        admit(&mut state, &r);
+        assert_eq!(usage(&state), (Some(120), Some(0)));
         r.quota_bytes = 0;
-        assert_eq!(cloud_usage_and_remaining(Some(&r), 500, true, false, false), (Some(120), Some(380)));
-        assert_eq!(cloud_usage_and_remaining(Some(&r), 0, true, false, false), (Some(120), None));
+        admit(&mut state, &r);
+        assert_eq!(usage(&state), (Some(120), Some(380))); // no paired quota field
+        let mut no_limit = fixture(0);
+        admit(&mut no_limit, &r);
+        assert_eq!(usage(&no_limit), (Some(120), None));
     }
 
     #[test]
     fn untrusted_usage_hides_remaining() {
         let unknown = (None, None);
-        let mut r = CloudReport { quota_bytes: 100, cloud_bytes: 80, ..Default::default() };
-        assert_eq!(cloud_usage_and_remaining(None, 100, true, false, false), unknown);
+        let mut state = fixture(100);
+        let mut r = report(100, 80);
+        assert_eq!(usage(&state), unknown);
+        admit(&mut state, &r);
         for (live, syncing, pending) in [(false, false, false), (true, true, false), (true, false, true)] {
-            assert_eq!(cloud_usage_and_remaining(Some(&r), 100, live, syncing, pending), unknown);
+            assert_eq!(cloud_usage_and_remaining(&state, APP, live, syncing, pending), unknown);
         }
         r.uploaded = 1;
-        assert_eq!(cloud_usage_and_remaining(Some(&r), 100, true, false, false), unknown);
+        admit(&mut state, &r);
+        assert_eq!(usage(&state), unknown);
         r.uploaded = 0;
         r.errors.push(("save".into(), "failed".into()));
-        assert_eq!(cloud_usage_and_remaining(Some(&r), 100, true, false, false), unknown);
+        admit(&mut state, &r);
+        assert_eq!(usage(&state), unknown);
         r.errors.clear();
         r.conflicts.push(Default::default());
-        assert_eq!(cloud_usage_and_remaining(Some(&r), 100, true, false, false), unknown);
+        admit(&mut state, &r);
+        assert_eq!(usage(&state), unknown);
+    }
+
+    #[test]
+    fn w15_classic_cloud_capacity_rejects_unpaired_and_keeps_explicit_zero() {
+        let mut state = fixture(500);
+        let r = report(0, 120);
+        state.apply(&Event::CloudReport { report: r.clone(), held_launch: None });
+        assert_eq!(usage(&state), (None, None)); // unpaired app event is rejected
+        state.cloud.insert(APP, r.clone()); // a legacy cached report is not a stamp
+        assert_eq!(usage(&state), (None, None));
+        state.apply(&Event::CloudSyncing { app_id: APP });
+        state.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch: 9, app_id: APP, read: 1 });
+        state.apply(&Event::CloudReport { report: r.clone(), held_launch: None });
+        state.apply(&Event::CloudQuotaReadFinished { owner: 7, epoch: 9, app_id: APP, read: 1, limit: Some(0) });
+        assert_eq!(usage(&state), (Some(120), Some(0)));
+        state.apply(&Event::CloudSyncing { app_id: APP });
+        state.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch: 9, app_id: APP, read: 2 });
+        state.apply(&Event::CloudReport { report: r.clone(), held_launch: None });
+        state.apply(&Event::CloudQuotaReadFinished { owner: 7, epoch: 9, app_id: APP, read: 1, limit: Some(0) });
+        assert_eq!(usage(&state), (Some(120), Some(380))); // older limit is not current
+        state.apply(&Event::CloudQuotaReadFinished { owner: 7, epoch: 9, app_id: APP, read: 2, limit: None });
+        assert_eq!(usage(&state), (Some(120), Some(380)));
+        state.apply(&Event::Link(Link::Offline));
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 10 });
+        state.apply(&Event::CloudReport { report: r, held_launch: None });
+        assert_eq!(usage(&state), (None, None));
     }
 }
 

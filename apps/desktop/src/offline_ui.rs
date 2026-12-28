@@ -115,6 +115,154 @@ fn legacy_queue_events_cannot_publish_personal_rows() {
     assert!(pending_save_rows_for(&s, &[], &[]).is_empty());
 }
 
+#[test]
+fn pending_saves_survive_a_missing_catalog_without_exposing_other_logins() {
+    use client::{Event, Link, State};
+    use client::cloud::{CloudPendingPublication, CloudPendingPublicationState as P};
+
+    let mut s = State::default();
+    let login = |steam_id| Event::LoggedIn { steam_id, account: "fixture".into() };
+    let event = |key, state| Event::CloudPendingPaired(CloudPendingPublication { key, state });
+    let ready = |app| P::Ready {
+        pending: [app].into_iter().collect(),
+        owned: [app].into_iter().collect(),
+    };
+    let rows = |s: &State| pending_save_rows_for(s, &[], &[]);
+    let mut catalog_app = model::OwnedApp { app_id: 9, name: "Sample".into(), ..Default::default() };
+    let game = model::InstalledGame {
+        app_id: 9, name: "local-only".into(), install_dir: "private-dir".into(), library: "private-lib".into(),
+        size_on_disk: 0, last_updated: None, last_update_bytes: None, last_played: None, playtime_minutes: None,
+        state: model::InstallState::Installed,
+    };
+    let copies = std::slice::from_ref(&game);
+
+    s.apply(&login(1));
+    s.apply(&Event::Link(Link::Online));
+    s.apply(&Event::LaunchEpoch { owner: 1, epoch: 9 });
+    let first = CloudPendingKey { owner: 1, login_epoch: 9, connection: 1, read: 1 };
+    let other = CloudPendingKey { owner: 2, ..first };
+
+    // Neither a stale/different account nor an unmatched completion is authority.
+    s.apply(&event(other, P::Loading));
+    s.apply(&event(other, ready(5)));
+    s.apply(&event(first, ready(9)));
+    assert!(rows(&s).is_empty());
+    s.apply(&event(first, P::Loading));
+    s.apply(&event(other, ready(5)));
+    assert!(rows(&s).is_empty());
+    s.apply(&event(first, ready(9)));
+    assert!(s.apps.is_none());
+    let missing = rows(&s);
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].app, 9);
+    assert_eq!(missing[0].label, t!("App {id}", id = 9));
+    assert_eq!(missing[0].note, Some(t!("Not in the current library")));
+    assert!(owns_pending_save(&s, first, 9));
+    assert!(!owns_pending_save(&s, first, 5));
+    assert!(!owns_pending_save(&s, other, 9));
+    let without_catalog = pending_save_rows_for(&s, copies, &[]);
+    assert_eq!(without_catalog[0].label, missing[0].label);
+    assert_eq!(without_catalog[0].note, missing[0].note);
+
+    s.apps = Some([(9, catalog_app.clone())].into());
+    assert_eq!(pending_save_rows_for(&s, copies, &[])[0].note, Some(t!("Cloud settings unavailable")));
+    catalog_app.cloud = Some(Default::default());
+    s.apps = Some([(9, catalog_app)].into());
+    let installed = pending_save_rows_for(&s, copies, &[]);
+    assert!(installed[0].note.is_none() && installed[0].label.contains("Sample"));
+    assert!(!installed[0].label.contains("local-only") && !installed[0].label.contains("private-"));
+    assert_eq!(pending_save_rows_for(&s, &[], &[])[0].note, Some(t!("Not installed")));
+    assert_eq!(pending_save_rows_for(&s, &[game.clone(), game.clone()], &[])[0].note, Some(t!("Multiple installations")));
+    assert_eq!(pending_save_rows_for(&s, copies, &[game.library.clone()])[0].note, Some(t!("Cloud settings unavailable")));
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let mut local = local::LocalState::default();
+        local.games.push(game.clone());
+        local.installations.push(game.clone());
+        assert!(pending_save_rows(&s, &local)[0].note.is_none());
+        let mut sd = game.clone();
+        sd.library = "/run/media/fixture".into();
+        sd.install_dir = "/run/media/fixture/steamapps/common/Demo".into();
+        local.installations.push(sd);
+        assert_eq!(pending_save_rows(&s, &local)[0].note, Some(t!("Multiple installations")));
+        local.installations.pop();
+        local.incomplete_scans.push(game.library.clone());
+        assert_eq!(pending_save_rows(&s, &local)[0].note, Some(t!("Cloud settings unavailable")));
+        local.installations.clear();
+        assert_eq!(pending_save_rows(&s, &local)[0].note, Some(t!("Cloud settings unavailable")));
+    }
+
+    // A newer in-flight read, or a disconnected/replaced login, immediately
+    // hides old rows and their action scope. Old completions cannot restore them.
+    let next = CloudPendingKey { read: 2, ..first };
+    s.apply(&event(next, P::Loading));
+    s.apply(&event(first, ready(9)));
+    assert!(rows(&s).is_empty());
+    assert!(!owns_pending_save(&s, first, 9));
+    s.apply(&event(next, ready(9)));
+    assert!(owns_pending_save(&s, next, 9));
+    s.apply(&Event::Link(Link::Offline));
+    assert!(rows(&s).is_empty());
+    s.apply(&Event::Link(Link::Reconnecting { attempt: 1, retry_in: 1 }));
+    assert!(rows(&s).is_empty());
+    s.apply(&Event::Link(Link::Online));
+    s.apply(&event(next, P::Loading));
+    s.apply(&event(next, ready(9)));
+    assert!(rows(&s).is_empty());
+
+    // A same-account re-login also establishes a new epoch, not a replay.
+    s.apply(&login(1));
+    s.apply(&Event::LaunchEpoch { owner: 1, epoch: 10 });
+    s.apply(&event(next, P::Loading));
+    s.apply(&event(next, ready(9)));
+    assert!(rows(&s).is_empty());
+    let reconnected = CloudPendingKey { login_epoch: 10, connection: 2, read: 3, ..first };
+    s.apply(&event(reconnected, P::Loading));
+    s.apply(&event(reconnected, ready(9)));
+    let fresh = rows(&s);
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].app, 9);
+    assert!(owns_pending_save(&s, reconnected, 9));
+    assert!(!owns_pending_save(&s, next, 9));
+
+    s.apply(&login(2));
+    assert!(s.apps.is_none());
+    s.apply(&Event::LaunchEpoch { owner: 2, epoch: 11 });
+    s.apply(&event(reconnected, P::Loading));
+    s.apply(&event(reconnected, ready(9)));
+    assert!(rows(&s).is_empty());
+    assert!(!owns_pending_save(&s, reconnected, 9));
+    let own = CloudPendingKey { owner: 2, login_epoch: 11, connection: 3, read: 4 };
+    s.apply(&event(own, P::Loading));
+    s.apply(&event(own, ready(5)));
+    let other_login = rows(&s);
+    assert_eq!(other_login.len(), 1);
+    assert_eq!(other_login[0].app, 5);
+    assert_eq!(other_login[0].label, t!("App {id}", id = 5));
+    assert!(!owns_pending_save(&s, own, 9));
+
+    // Even a new owner's valid receipt for the same app gets only a generic
+    // ID until that owner's catalog arrives, never the former owner's name.
+    let shared_app = CloudPendingKey { read: 5, ..own };
+    s.apply(&event(shared_app, P::Loading));
+    s.apply(&event(shared_app, ready(9)));
+    let shared_rows = pending_save_rows_for(&s, copies, &[]);
+    assert_eq!(shared_rows.len(), 1);
+    assert_eq!(shared_rows[0].label, t!("App {id}", id = 9));
+    assert!(!shared_rows[0].label.contains("Sample"));
+    let unpaired = CloudPendingKey { read: 6, ..own };
+    s.apply(&event(unpaired, P::Loading));
+    s.apply(&event(unpaired, P::Ready {
+        pending: [9, 5].into_iter().collect(), owned: [9].into_iter().collect(),
+    }));
+    assert!(rows(&s).is_empty());
+    let invalid_id = CloudPendingKey { read: 7, ..own };
+    s.apply(&event(invalid_id, P::Loading));
+    s.apply(&event(invalid_id, ready(0)));
+    assert!(rows(&s).is_empty());
+}
+
 /// A saved login couldn't reach Steam.
 #[derive(Clone, Debug)]
 pub struct ConnectionError {

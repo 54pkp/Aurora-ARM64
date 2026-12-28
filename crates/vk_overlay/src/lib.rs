@@ -45,7 +45,7 @@ mod layer {
     use std::ffi::{CStr, c_char, c_void};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::Instant;
 
@@ -830,7 +830,7 @@ mod layer {
     mod lifecycle_tests {
         use super::*;
         use crate::renderer::tests::{mock_dispatch, mock_renderer, MockCounters};
-        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::{AtomicU32, AtomicU64};
 
         #[repr(C)]
         struct FakeDriver {

@@ -11,6 +11,13 @@ pub(super) mod library_search;
 mod library_search_entry;
 mod friends_voice;
 mod group_voice;
+
+/// The physical B host and touch cancellation share the same scoped pending
+/// confirmation consumer. Never manufacture a receipt or issue a voice command.
+pub(super) fn cancel_pending_voice(bp: &mut BigPicture, ctx: &egui::Context,
+    owner: model::voice::VoiceSessionScope, visit: u64) -> bool {
+    friends_voice::cancel_pending(bp, ctx, owner, visit)
+}
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) mod controller_layout;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]

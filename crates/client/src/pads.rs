@@ -4501,8 +4501,9 @@ mod platform {
                 let (conn,batt) = if ui_on || (sole_input && game_id != 0) {
                     sdl_dyn::connection_and_battery(sdl,o.gp)
                 } else { (super::ConnectionKind::Unknown,None) };
+                let device_id = pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned();
                 let device = sole_input.then(|| serde_json::json!({
-                    "id": pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned(),
+                    "id": &device_id,
                     "backend": "SDL3", "vendor": o.vendor, "product": o.product,
                     "slot": slot, "transport": format!("{:?}",conn),
                 }));

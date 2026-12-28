@@ -637,7 +637,7 @@ impl OverlayRenderer {
                 device, dd, mem_props, queue_family, format, can_copy_src, width, height, linear_out: is_linear_output_format(format),
                 cmd_pool, render_pass, ds_layout, ds_pool, sampler_linear, sampler_nearest,
                 pipe_layout, pipeline, slots: Vec::new(), textures: HashMap::new(),
-                submit_gen: 0, retired_tex: Vec::new(),
+                submit_gen: 0, submitted_overlay_draw: false, retired_tex: Vec::new(),
             };
             r.destroy();
             return None;
@@ -697,7 +697,7 @@ impl OverlayRenderer {
                     device, dd, mem_props, queue_family, format, can_copy_src, width, height, linear_out: is_linear_output_format(format),
                     cmd_pool, render_pass, ds_layout, ds_pool, sampler_linear, sampler_nearest,
                     pipe_layout, pipeline, slots, textures: HashMap::new(),
-                    submit_gen: 0, retired_tex: Vec::new(),
+                    submit_gen: 0, submitted_overlay_draw: false, retired_tex: Vec::new(),
                 };
                 r.destroy();
                 return None;
@@ -1910,6 +1910,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn w33_int05_only_accepted_indexed_submit_reports_overlay_draw() {
+        unsafe extern "C" fn reject_submit(
+            _: VkQueue,
+            _: u32,
+            _: *const VkSubmitInfo,
+            _: VkFence,
+        ) -> VkResult {
+            VK_ERROR_DEVICE_LOST
+        }
+
+        let counters = MockCounters::new(VK_SUCCESS);
+        let mut renderer = mock_renderer(&counters);
+        let queue = (&counters as *const MockCounters) as VkQueue;
+        let frame = Arc::new(Frame {
+            pixels_per_point: 1.0,
+            meshes: vec![crate::wire::Mesh {
+                clip: [0.0, 0.0, 8.0, 8.0],
+                texture: 0,
+                vertices: vec![0; VERTEX_SIZE * 3],
+                indices: vec![0, 1, 2],
+            }],
+        });
+        // Seed the already-uploaded synthetic mesh; no real Vulkan memory is mapped.
+        renderer.slots[0].uploaded = Some(Arc::clone(&frame));
+        renderer.slots[0].ib = Some(GpuBuf { buf: 29, mem: 30, cap: 256 });
+        assert!(!renderer.submitted_overlay_draw());
+
+        let (done, _) = unsafe { renderer.process_present(queue, 0, &[], Some(&frame), vec![], false) };
+        assert_eq!(done, Some(24));
+        assert!(renderer.submitted_overlay_draw());
+
+        renderer.dd.queue_submit = reject_submit;
+        assert_eq!(
+            unsafe { renderer.process_present(queue, 0, &[], Some(&frame), vec![], false) },
+            (None, None),
+        );
+        assert!(!renderer.submitted_overlay_draw());
+
+        renderer.dd.queue_submit = stub_queue_submit;
+        let (done, _) = unsafe { renderer.process_present(queue, 0, &[], Some(&frame), vec![], false) };
+        assert_eq!(done, Some(24));
+        assert!(renderer.submitted_overlay_draw());
+        assert_eq!(
+            unsafe { renderer.process_present(queue, 0, &[], None, vec![], false) },
+            (None, None),
+        );
+        assert!(!renderer.submitted_overlay_draw());
+    }
+
+
+    #[test]
     fn destroy_is_idempotent_zeroes_handles_and_uses_bounded_fence_wait() {
         let c = MockCounters::new(VK_SUCCESS);
         let mut r = mock_renderer(&c);
@@ -2264,6 +2315,7 @@ pub(crate) mod tests {
             let (done_sem, shot_res) =
                 unsafe { r.process_present(q, 0, wait_sems, None, vec![], true) };
             assert_eq!(done_sem, Some(24));
+            assert!(!r.submitted_overlay_draw(), "screenshot-only submit is not an overlay draw");
             let Ok((w, h, rgb)) = shot_res.expect("screenshot result") else {
                 panic!("screenshot capture should succeed");
             };

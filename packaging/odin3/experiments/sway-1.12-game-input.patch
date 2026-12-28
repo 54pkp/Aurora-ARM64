@@ -399,7 +399,7 @@ new file mode 100644
 +	if (in->game_fd >= 0) close(in->game_fd);
 +	in->owner_fd = in->game_fd = -1;
 +}
-+static void revoke(struct game_input *in, bool notify) {
++static void game_input_revoke_lease(struct game_input *in, bool notify) {
 +	if (!in || !in->epoch) return;
 +	uint32_t epoch = in->epoch;
 +	// First remove authority, before any callback/receipt or new scope.
@@ -425,19 +425,19 @@ new file mode 100644
 +	close_pins(in);
 +	if (notify) aurora_game_input_v1_send_revoked(in->resource, epoch);
 +}
-+void odin_game_input_revoke(void) { revoke(active, true); }
++void odin_game_input_revoke(void) { game_input_revoke_lease(active, true); }
 +void odin_game_input_revalidate(void) {
 +	if (active && (!fresh(active, clock_us()) || !eligible(active) ||
-+			exact_pointer(active) != active->pointer)) revoke(active, true);
++			exact_pointer(active) != active->pointer)) game_input_revoke_lease(active, true);
 +}
 +static int expired(void *data) {
-+	revoke(data, true);
++	game_input_revoke_lease(data, true);
 +	return 0;
 +}
 +#define LOST(name, member) \
 +static void name(struct wl_listener *l, void *data) { \
 +	struct game_input *in = wl_container_of(l, in, member); \
-+	revoke(in, true); (void)data; \
++	game_input_revoke_lease(in, true); (void)data; \
 +}
 +LOST(lost_kfocus, kfocus)
 +LOST(lost_pfocus, pfocus)
@@ -471,7 +471,7 @@ new file mode 100644
 +		if (report_focus(in, now)) return;
 +		goto reject;
 +	}
-+	revoke(in, true);
++	game_input_revoke_lease(in, true);
 +	if (!server.input || wl_list_length(&server.input->seats) != 1 ||
 +			epoch_counter == UINT32_MAX || serial_counter == UINT32_MAX)
 +		goto reject;
@@ -514,7 +514,7 @@ new file mode 100644
 +	now = clock_us();
 +	if (eligible(in) && exact_pointer(in) == in->pointer && report_focus(in, now)) return;
 +reject:
-+	revoke(in, true);
++	game_input_revoke_lease(in, true);
 +	close_pins(in);
 +	in->surface = NULL;
 +	in->output = NULL;
@@ -534,7 +534,7 @@ new file mode 100644
 +	// it may not later be replayed against this or a replacement target.
 +	in->seq = seq;
 +	if (!fresh(in, now) || !eligible(in) || exact_pointer(in) != in->pointer) {
-+		revoke(in, true);
++		game_input_revoke_lease(in, true);
 +		goto reply;
 +	}
 +	if (dx < -DELTA_MAX || dx > DELTA_MAX || dy < -DELTA_MAX || dy > DELTA_MAX ||
@@ -544,13 +544,13 @@ new file mode 100644
 +	// the single pre-existing resource's relative_motion event.
 +	struct wlr_relative_pointer_v1 *target = exact_pointer(in);
 +	if (!eligible(in) || !target || target != in->pointer || exact_pointer(in) != target) {
-+		revoke(in, true);
++		game_input_revoke_lease(in, true);
 +		goto reply;
 +	}
 +	now = clock_us();
 +	if (!fresh(in, now) || !live(in->owner_fd) || !live(in->game_fd) ||
 +			exact_pointer(in) != target) {
-+		revoke(in, true);
++		game_input_revoke_lease(in, true);
 +		goto reply;
 +	}
 +	zwp_relative_pointer_v1_send_relative_motion(target->resource,
@@ -563,7 +563,7 @@ new file mode 100644
 +}
 +static void release(struct wl_client *client, struct wl_resource *resource, uint32_t epoch) {
 +	struct game_input *in = wl_resource_get_user_data(resource);
-+	if (in->epoch == epoch && peer(client) == in->owner) revoke(in, true);
++	if (in->epoch == epoch && peer(client) == in->owner) game_input_revoke_lease(in, true);
 +}
 +static void destroy(struct wl_client *client, struct wl_resource *resource) {
 +	wl_resource_destroy(resource); (void)client;
@@ -573,7 +573,7 @@ new file mode 100644
 +};
 +static void unbind(struct wl_resource *resource) {
 +	struct game_input *in = wl_resource_get_user_data(resource);
-+	revoke(in, false);
++	game_input_revoke_lease(in, false);
 +	close_pins(in);
 +	free(in);
 +}

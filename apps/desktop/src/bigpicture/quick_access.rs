@@ -7945,7 +7945,13 @@ fn help_button(rows: &mut DrawerRows<'_>, style: Option<Gap12>, id: Id, label: &
 fn help_root_rows(rows: &mut DrawerRows<'_>, style: Option<Gap12>) -> Option<HelpNav> {
     let mut next = None;
     for entry in HelpEntry::ALL {
-        if help_button(rows, style, entry.id(), &entry.label()) && next.is_none() {
+        let label = entry.label();
+        let activated = if let Some(style) = style {
+            help_action(rows, entry.id(), &label, true, Some(style)).0
+        } else {
+            help_button(rows, None, entry.id(), &label)
+        };
+        if activated && next.is_none() {
             next = Some(HelpNav::Enter(entry));
         }
     }
@@ -8080,6 +8086,8 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
         let clip = layout.viewport.intersect(layout.visible_panel());
         let span = qam::panel_paint::qam_content_span(layout.content_pane, s);
         let y = clip.top() + style.px(19.0);
+        let row_height = style.px(60.0).max(paint::MIN_HIT_TARGET_PX);
+        let row_step = row_height + style.px(30.0);
         let theme = Theme::daylight();
         let mut focus = Focus::default();
         let mut paint_frame = |preferred: Option<Id>, pressed: bool, active: bool, events: Vec<egui::Event>| {
@@ -8095,7 +8103,7 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
                 nav = help_root_rows(&mut rows, Some(style));
                 for entry in HelpEntry::ALL { assert!(rows.focus.exists(entry.id())); }
                 assert!(!rows.focus.exists(qa_id("help-chord-0")));
-                assert!((rows.y - y - style.px(342.0)).abs() < 0.01);
+                assert!((rows.y - y - row_step * HelpEntry::ALL.len() as f32).abs() < 0.01);
             });
             out.textures_delta.clear();
             nav
@@ -8105,7 +8113,7 @@ fn w07_qam_help_three_real_rows_accept_pad_and_tap_at_accessible_scales() {
             let entered = Some(HelpNav::Enter(entry));
             assert_eq!(paint_frame(Some(entry.id()), true, true, vec![]), entered);
             assert_eq!(paint_frame(Some(entry.id()), true, false, vec![]), None);
-            let pos = pos2((span.min + span.max) * 0.5, y + style.px(114.0 * i as f32 + 38.0));
+            let pos = pos2((span.min + span.max) * 0.5, y + row_step * i as f32 + row_height * 0.5);
             assert!(clip.contains(pos));
             let pointer = |pressed| egui::Event::PointerButton {
                 pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,

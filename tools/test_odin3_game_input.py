@@ -227,7 +227,10 @@ class SourceContract(unittest.TestCase):
         self.assertLess(move.index("delivered = 1"), move.index("aurora_game_input_v1_send_ack"))
 
     def test_revoke_before_notify_and_loss_listener(self):
-        revoke = self.c.split("static void revoke(", 1)[1].split("void odin_game_input_revoke", 1)[0]
+        self.assertEqual(self.c.count("static void game_input_revoke_lease("), 1)
+        self.assertNotRegex(self.c, r"\brevoke\s*\(")
+        self.assertIn("void odin_game_input_revoke(void) { game_input_revoke_lease(active, true); }", self.c)
+        revoke = self.c.split("static void game_input_revoke_lease(", 1)[1].split("void odin_game_input_revoke", 1)[0]
         self.assertLess(revoke.index("in->epoch = 0"), revoke.index("send_revoked"))
         for event in ("keyboard_state.events.focus_change", "pointer_state.events.focus_change",
                       "surface->events.unmap", "surface->events.destroy", "pointer->events.destroy",
