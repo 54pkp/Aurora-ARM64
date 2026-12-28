@@ -2198,8 +2198,8 @@ pub(super) fn draw_choice(
     let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
     let disabled_night_time = steam_launcher && section == DISPLAY && at_start && at_end
         && matches!(key.as_str(), "disp-night-from" | "disp-night-to");
-    let unavailable_mode = section==DISPLAY && matches!(key.as_str(),"disp-resolution" | "disp-dock-mode" | "disp-refresh-rate")
-        && at_start && at_end && step.menu.is_none();
+    let unavailable_mode = section==DISPLAY && (matches!(key.as_str(),"disp-resolution" | "disp-dock-mode" | "disp-refresh-rate")
+        || key.starts_with("disp-rotation-")) && at_start && at_end && step.menu.is_none();
     let note = note;
     let dropdown = position_row || theme_row || listed_row || unavailable_mode;
     let launcher_theme_row = theme_row && steam_launcher;
@@ -2321,7 +2321,7 @@ pub(super) fn draw_choice(
         let activation = body_input.activate(child, id, &hit, r, Some(selector));
         let activated = activation != Activation::None;
         let was_open = settings_dropdown_open(bp);
-        if unavailable_mode && key == "disp-refresh-rate" {
+        if unavailable_mode && (key == "disp-refresh-rate" || key.starts_with("disp-rotation-")) {
             // Pending/readback-invalid can arrive on a second pass of this same
             // frame. Retire the exact old source before it can consume A/touch.
             bp.settings.listed_dropdown.retire_row(section, id);

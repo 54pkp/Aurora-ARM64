@@ -1804,7 +1804,7 @@ pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRat
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Default)]
 struct OutputCache {
     pending: bool,
@@ -1815,17 +1815,64 @@ struct OutputCache {
     notice: Option<String>,
 }
 
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct OutputObservation {
+    at: Instant,
+    began: Instant,
+    wake_epoch: u64,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl OutputCache {
+    fn observation(&self, now: Instant, wake_epoch: u64, readback_after: Option<Instant>) -> Option<OutputObservation> {
+        let (at, began) = (self.at?, self.began?);
+        (!self.pending && self.wake_epoch == wake_epoch && began <= at
+            && now.checked_duration_since(at).is_some_and(|age| age <= Duration::from_secs(6))
+            && readback_after.is_none_or(|after| began >= after))
+            .then_some(OutputObservation { at, began, wake_epoch })
+    }
+
+    fn matching_output(&self, id: &display_ergonomics::live_output::Identity)
+        -> Option<&display_ergonomics::live_output::Output>
+    {
+        // A name alone is not a persistent external target. Do not accept a
+        // duplicate connector, even if one entry matched the old receipt.
+        if id.0 != "DSI-1" && !id.stable_external() { return None; }
+        let mut matching = self.outputs.iter().filter(|output| output.id.0 == id.0);
+        let output = matching.next()?;
+        (&output.id == id && matching.next().is_none() && output.mode.is_some()).then_some(output)
+    }
+
+    fn accepts(&self, change: &OutputPropertyEdit, now: Instant, wake_epoch: u64, readback_after: Option<Instant>) -> bool {
+        use display_ergonomics::live_output::{Property, ROTATIONS};
+        if self.observation(now, wake_epoch, readback_after) != Some(change.observation) { return false; }
+        let Some(output) = self.matching_output(&change.id) else { return false; };
+        if output.mode != Some(change.mode) || change.old.read(output) != Some(change.old) { return false; }
+        match (change.old, change.new) {
+            (Property::Rotation(_), Property::Rotation(next)) => ROTATIONS.contains(&next),
+            (Property::Vrr(_), Property::Vrr(_)) => output.vrr_capable,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+struct OutputPropertyEdit {
+    observation: OutputObservation,
+    id: display_ergonomics::live_output::Identity,
+    mode: (u32, u32, u32),
+    old: display_ergonomics::live_output::Property,
+    new: display_ergonomics::live_output::Property,
+}
+
 #[cfg(target_os = "linux")]
-fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
-    display_ergonomics::live_output::Identity,
-    display_ergonomics::live_output::Property,
-    display_ergonomics::live_output::Property,
-)>) {
+fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<OutputPropertyEdit>) {
     use display_ergonomics::live_output;
     let key = Id::unique("display-live-output-snapshot");
     let began = Instant::now();
     let wake_epoch = current_wake_epoch();
-    let (_, readback_after) = panel_change_snapshot();
+    let (panel_request, readback_after) = panel_change_snapshot();
     let start = ctx.data_mut(|d| {
         // Keep output snapshots and explicit VRR/rotation changes outside the
         // image policy's apply/readback window.
@@ -1833,6 +1880,8 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
             return false;
         }
         let cache = d.get_temp_mut_or_default::<OutputCache>(key);
+        if change.as_ref().is_some_and(|edit| panel_request.is_some()
+            || !cache.accepts(edit, began, wake_epoch, readback_after)) { return false; }
         if cache.pending || (change.is_none() && cache.wake_epoch == wake_epoch
             && cache.at.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
             && readback_after.is_none_or(|after| cache.began.is_some_and(|sample| sample >= after)))
@@ -1848,7 +1897,16 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
     }
     let ctx = ctx.clone();
     f.app._rt.spawn_blocking(move || {
-        let notice = change.and_then(|(id, old, new)| live_output::apply(&id,old,new).err().map(str::to_owned));
+        let notice = change.and_then(|edit| {
+            // The worker may have been queued before a wake or panel request.
+            // Keep the original backend identity/property CAS and rollback.
+            if current_wake_epoch() != edit.observation.wake_epoch
+                || panel_change_snapshot() != (None, readback_after)
+                || !dock_profile::live_dock_session() {
+                return Some(t!("Display update in progress; try again.").to_owned());
+            }
+            live_output::apply(&edit.id,edit.old,edit.new).err().map(str::to_owned)
+        });
         let outputs = live_output::snapshot();
         ctx.data_mut(|d| d.insert_temp(key, OutputCache {
             pending:false, at:Some(Instant::now()), began:Some(began), wake_epoch, outputs, notice,
@@ -1871,35 +1929,59 @@ fn live_output_rows(rows: &mut Vec<Row>, f: &mut Frame, ctx: &egui::Context) {
         f.actions.push(Action::Toast(t!("Display update in progress; try again.").into()));
     }
     let key=Id::unique("display-live-output-snapshot");
-    let outputs=ctx.data_mut(|d| {
+    let now=Instant::now();
+    let wake_epoch=current_wake_epoch();
+    let (panel_request, readback_after)=panel_change_snapshot();
+    let cache=ctx.data_mut(|d| {
         let cache=d.get_temp_mut_or_default::<OutputCache>(key);
         if let Some(notice)=cache.notice.take() { f.actions.push(Action::Toast(notice)); }
-        cache.outputs.clone()
+        cache.clone()
     });
-    for output in outputs {
+    let policy_busy=ctx.data(|d|d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY)))==Some(true);
+    let observation=(!policy_busy && panel_request.is_none()).then(||
+        cache.observation(now,wake_epoch,readback_after)).flatten();
+    for output in cache.outputs.iter().cloned() {
         let id=output.id;
         let name=&id.0;
         let mode=output.mode.map(|(w,h,r)|format!("{w} × {h} @ {:.3} Hz",f64::from(r)/1000.0))
             .unwrap_or_else(||t!("Unknown").to_owned());
         let scale=output.scale.map(|s|format!("{s:.2}×")).unwrap_or_else(||t!("Unknown").to_owned());
-        rows.push(Row::Info{label:format!("{name} · {}",t!("Display")),value:format!("{mode} · {scale}")});
+        let receipt=observation.zip(cache.matching_output(&id).and_then(|out|out.mode));
+        let verified=receipt.is_some();
+        let note=if verified { "" } else if cache.pending || policy_busy || panel_request.is_some() {
+            t!("Display update in progress; try again.")
+        } else { t!("Not verified") };
+        let info=if verified {format!("{mode} · {scale}")} else {format!("{mode} · {scale} ({})",t!("Not verified"))};
+        rows.push(Row::Info{label:format!("{name} · {}",t!("Display")),value:info});
         if let Some(old)=output.rotation {
             let at=ROTATIONS.iter().position(|v|*v==old).unwrap_or(0);
-            let target=id.clone();
-            rows.push(choice(format!("disp-rotation-{name}"), &format!("{name} · {}",t!("Rotation")), "", old.to_owned(),
-                at==0, at+1==ROTATIONS.len(), menu_step(ROTATIONS, Some(at), move |_,f,ctx,change| {
+            let step=if let Some((observation,mode))=receipt {
+                let target=id.clone();
+                let options=ROTATIONS.map(|label|(
+                    format!("output-rotation:{target:?}:{observation:?}:{mode:?}:{label}"),
+                    label.to_owned(),
+                ));
+                keyed_menu_step(options, Some(at), move |_,f,ctx,change| {
                     let new=change.item(&ROTATIONS,old);
-                    sample_outputs(f,ctx,Some((target,Property::Rotation(old),Property::Rotation(new))));
-                })));
+                    sample_outputs(f,ctx,Some(OutputPropertyEdit{observation,id:target,mode,
+                        old:Property::Rotation(old),new:Property::Rotation(new)}));
+                })
+            } else { step_act(|_,_,_,_|{}) };
+            rows.push(choice(format!("disp-rotation-{name}"), &format!("{name} · {}",t!("Rotation")), note, old.to_owned(),
+                !verified || at==0, !verified || at+1==ROTATIONS.len(), step));
         }
         if let Some(old)=output.vrr.filter(|_|output.vrr_capable) {
-            let target=id.clone();
-            rows.push(toggle(format!("disp-vrr-{name}"), &format!("{name} · VRR"), "", old,
-                act(move |_,f,ctx| {
-                    sample_outputs(f,ctx,Some((target,Property::Vrr(old),Property::Vrr(!old))));
-                })));
+            let apply=if let Some((observation,mode))=receipt {
+                let target=id.clone();
+                act(move |_,f,ctx|sample_outputs(f,ctx,Some(OutputPropertyEdit{observation,id:target,mode,
+                    old:Property::Vrr(old),new:Property::Vrr(!old)})))
+            } else { act(|_,_,_|{}) };
+            rows.push(toggle_enabled(format!("disp-vrr-{name}"), &format!("{name} · VRR"), note, old, verified, apply));
         } else {
-            rows.push(Row::Info{label:format!("{name} · VRR"),value:match output.vrr { Some(false)=>t!("Off"), Some(true)=>t!("On"), None=>t!("Unknown") }.into()});
+            let value=match output.vrr { Some(false)=>t!("Off"), Some(true)=>t!("On"), None=>t!("Unknown") };
+            rows.push(Row::Info{label:format!("{name} · VRR"),value:if verified {value.into()} else {
+                format!("{value} ({})",t!("Not verified"))
+            }});
         }
     }
 }
@@ -2616,6 +2698,43 @@ mod refresh_subtitle_tests {
                     if label == t!("HDR Color Guard") && value == expected)));
             }
         }
+    }
+
+    #[test]
+    fn w40_wake_output_edit_requires_exact_fresh_identity_observation_and_property() {
+        use display_ergonomics::live_output::{Identity,Output,Property};
+        let start=Instant::now();
+        let id=|serial:&str| Identity("HDMI-A-1".into(),["maker".into(),"model".into(),serial.into()]);
+        let output=|serial:&str,mode| Output{id:id(serial),mode:Some(mode),scale:Some(1.0),scale_filter:None,
+            rotation:Some("normal"),vrr:Some(false),vrr_capable:true};
+        let mode=(1920,1080,60000);
+        let mut cache=OutputCache{pending:false,at:Some(start),began:Some(start),wake_epoch:1,
+            outputs:vec![output("A123",mode)],notice:None};
+        let first=cache.observation(start,1,None).unwrap();
+        let old=OutputPropertyEdit{observation:first,id:id("A123"),mode,old:Property::Vrr(false),new:Property::Vrr(true)};
+        assert!(cache.accepts(&old,start,1,None));
+        assert!(!cache.accepts(&old,start,2,None));
+        assert!(!cache.accepts(&old,start+Duration::from_secs(7),1,None));
+        cache.pending=true;
+        assert!(cache.observation(start,1,None).is_none());
+        assert!(!cache.accepts(&old,start,1,None));
+        cache.pending=false;
+        let fresh=start+Duration::from_secs(1);
+        cache.wake_epoch=2;cache.at=Some(fresh);cache.began=Some(fresh);
+        cache.outputs.clear();
+        assert!(!cache.accepts(&old,fresh,2,None));
+        cache.outputs.push(output("B456",(2560,1440,120000)));
+        assert!(!cache.accepts(&old,fresh,2,None));
+        let second=cache.observation(fresh,2,Some(fresh)).unwrap();
+        let new=OutputPropertyEdit{observation:second,id:id("B456"),mode:(2560,1440,120000),
+            old:Property::Rotation("normal"),new:Property::Rotation("90")};
+        assert!(cache.accepts(&new,fresh,2,Some(fresh)));
+        assert!(!cache.accepts(&new,fresh,2,Some(fresh+Duration::from_millis(1))));
+        cache.outputs[0].rotation=Some("180");
+        assert!(!cache.accepts(&new,fresh,2,None));
+        cache.outputs[0].rotation=Some("normal");
+        cache.outputs.push(output("A123",mode));
+        assert!(!cache.accepts(&new,fresh,2,None),"duplicate connector is not a unique target");
     }
 
     #[test]
