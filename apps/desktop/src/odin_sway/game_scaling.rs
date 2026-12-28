@@ -1,0 +1,740 @@
+//! Native game scaling owns a separate, authenticated Wayland object, not
+//! a gyro, recording, HUD, or Vulkan lease. No desktop output commands.
+use super::recording_scope::{self, Key as CandidateKey, ManagedPeer};
+use std::{
+    io,
+    os::fd::{AsFd, AsRawFd},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::{Acquire, Release}}, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::runtime::Builder;
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    protocol::{wl_callback, wl_registry}};
+
+mod protocol {
+    use wayland_client;
+    use wayland_client::protocol::*;
+    pub mod __interfaces {
+        use wayland_client::protocol::__interfaces::*;
+        wayland_scanner::generate_interfaces!("../../packaging/odin3/experiments/aurora-game-scaling-v1.xml");
+    }
+    use self::__interfaces::*;
+    wayland_scanner::generate_client_code!("../../packaging/odin3/experiments/aurora-game-scaling-v1.xml");
+}
+use protocol::aurora_game_scaling_v1::{AuroraGameScalingV1 as Scale, Event, Request as WireRequest};
+
+const ROOT_TTL: Duration = Duration::from_millis(200);
+const REQUEST_TTL: Duration = Duration::from_millis(500);
+const SETUP_TTL: Duration = Duration::from_secs(1);
+const RETRY: Duration = Duration::from_secs(1);
+
+fn invalid() -> io::Error { io::Error::other("managed game scaling lease unavailable") }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Scope {
+    owner: u64, login: u64, app: u32, launch: u64,
+}
+
+impl Scope {
+    pub(crate) fn new(owner: u64, login: u64, app: u32, launch: u64) -> Option<Self> {
+        (owner != 0 && login != 0 && app != 0 && launch != 0)
+            .then_some(Self { owner, login, app, launch })
+    }
+
+    fn instance(self, pid: u32, birth: u64) -> Option<String> {
+        (pid > 1 && birth != 0).then(|| format!("{:016x}-{:016x}-{:08x}-{:016x}", self.login, self.launch, pid, birth))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub(crate) enum Mode { Auto = 0, Integer = 1, Fit = 2, Stretch = 3, Fill = 4 }
+
+impl Mode {
+    fn from_wire(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Auto), 1 => Some(Self::Integer), 2 => Some(Self::Fit),
+            3 => Some(Self::Stretch), 4 => Some(Self::Fill), _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Rect { pub(crate) x:i32, pub(crate) y:i32, pub(crate) width:u32, pub(crate) height:u32 }
+
+impl Rect {
+    fn within(self, (w,h): (u32,u32)) -> bool {
+        self.width > 0 && self.height > 0 && self.x >= 0 && self.y >= 0
+            && (self.x as u32).checked_add(self.width).is_some_and(|x| x <= w)
+            && (self.y as u32).checked_add(self.height).is_some_and(|y| y <= h)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Ticket {
+    pub(crate) connection_generation: u64,
+    pub(crate) output_generation: u32,
+    // C05 epoch is the server-owned, immutable native surface/configure
+    // incarnation, NOT an egl frame, Wayland client-local object id, or HUD id.
+    pub(crate) resource_generation: u32,
+    pub(crate) seq: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Receipt {
+    pub(crate) ticket: Ticket,
+    pub(crate) mode: Mode,
+    pub(crate) source: Rect,
+    pub(crate) destination: Rect,
+    pub(crate) commit: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Status {
+    NoManagedForeground, ProviderUnavailable, Checking, Ready(Ticket),
+    Pending { ticket: Ticket, mode: Mode }, Applied(Receipt),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Submission { Sent(Ticket), AlreadyApplied(Receipt) }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Blocked { NotCurrent, NoCurrentProof, Busy, TransportFailed }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Target { epoch:u32, output:u32, source:(u32,u32), destination:(u32,u32) }
+
+// Opaque exact native root proof. Process identity is solely for the
+// authenticated render transport, not UI, logging or an estimated FPS.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct NativeForegroundProof {
+    scope: Scope,
+    pub(crate) connection_generation: u64,
+    pub(crate) output_generation: u32,
+    pub(crate) resource_generation: u32,
+    pub(crate) peer_pid: u32,
+    pub(crate) peer_start_ticks: u64,
+}
+
+impl NativeForegroundProof {
+    fn new(scope: Scope, generation: u64, target: Target, pid: u32, birth: u64) -> Option<Self> {
+        (generation != 0 && target.valid() && pid > 1 && birth != 0).then_some(Self {
+            scope,
+            connection_generation: generation,
+            output_generation: target.output,
+            resource_generation: target.epoch,
+            peer_pid: pid,
+            peer_start_ticks: birth,
+        })
+    }
+
+    fn matches_target(self, target: Target) -> bool {
+        target.valid()
+            && self.connection_generation != 0
+            && self.peer_pid > 1
+            && self.peer_start_ticks != 0
+            && self.output_generation == target.output
+            && self.resource_generation == target.epoch
+    }
+
+    // W19-15 is the single authority for the actual final native launch
+    // policy and its current child lineage. Query on every ROOT tick, never
+    // infer exclusion from a QAM preference, an empty plugin list or FPS.
+    fn managed_render_intent(
+        self,
+        profile: &client::perf_profile::PerformanceProfile,
+    ) -> Option<crate::overlay::ManagedRenderIntent> {
+        self.intent_with_policy(profile, client::launch::managed_render_policy)
+    }
+
+    fn intent_with_policy(
+        self,
+        profile: &client::perf_profile::PerformanceProfile,
+        policy: impl FnOnce(u64, u64, model::AppId, u64, u32, u64) -> Option<(bool, bool)>,
+    ) -> Option<crate::overlay::ManagedRenderIntent> {
+        let (no_fg, no_external) = policy(
+            self.scope.owner,
+            self.scope.login,
+            self.scope.app,
+            self.scope.launch,
+            self.peer_pid,
+            self.peer_start_ticks,
+        )?;
+        Some(crate::overlay::ManagedRenderIntent::from_profile(
+            self.render_scope(),
+            profile,
+            no_fg,
+            no_external,
+        ))
+    }
+
+    fn render_scope(self) -> crate::overlay::ManagedRenderScope {
+        crate::overlay::ManagedRenderScope {
+            owner: self.scope.owner,
+            app_id: self.scope.app,
+            playing_revision: self.scope.launch,
+            output_generation: u64::from(self.output_generation),
+            peer_pid: self.peer_pid,
+            peer_start_ticks: self.peer_start_ticks,
+        }
+    }
+}
+
+impl Target {
+    fn valid(self) -> bool {
+        self.epoch != 0 && self.output != 0 && self.source.0 != 0 && self.source.1 != 0
+            && self.destination.0 != 0 && self.destination.1 != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Command { ticket:Ticket, mode:Mode, deadline:Instant }
+
+#[derive(Default)]
+struct Gate {
+    target: Option<Target>,
+    root: Option<NativeForegroundProof>,
+    pending: Option<Command>,
+    applied: Option<Receipt>,
+    seq: u32,
+}
+
+impl Gate {
+    fn ready(&mut self, target: Target) -> bool {
+        if self.target.is_some() || !target.valid() { return false; }
+        self.target = Some(target);
+        true
+    }
+
+    // Called only after a complete authenticated compositor dispatch batch.
+    // Keep geometry, scope, birth and output in the same gate; no independent
+    // UI/HUD lookup may fill missing data.
+    fn seal_ready(&mut self, root: NativeForegroundProof, target: Target) -> bool {
+        if !root.matches_target(target) || self.root.is_some() || !self.ready(target) {
+            return false;
+        }
+        self.root = Some(root);
+        true
+    }
+
+    fn native_root(
+        &self,
+        scope: Scope,
+        generation: u64,
+        now: Instant,
+    ) -> Option<NativeForegroundProof> {
+        let root = self.root?;
+        let target = self.target?;
+        (root.scope == scope
+            && root.connection_generation == generation
+            && root.matches_target(target)
+            && self.pending.is_none_or(|p| now < p.deadline))
+        .then_some(root)
+    }
+
+    fn begin(&mut self, generation:u64, mode:Mode, now:Instant) -> Result<Command, Blocked> {
+        let target = self.target.ok_or(Blocked::NoCurrentProof)?;
+        if self.pending.is_some() { return Err(Blocked::Busy); }
+        self.seq = self.seq.checked_add(1).ok_or(Blocked::TransportFailed)?;
+        let ticket = Ticket { connection_generation:generation, output_generation:target.output,
+            resource_generation:target.epoch, seq:self.seq };
+        let command = Command { ticket, mode, deadline:now.checked_add(REQUEST_TTL).ok_or(Blocked::TransportFailed)? };
+        self.pending = Some(command);
+        Ok(command)
+    }
+
+    fn confirm(&mut self, receipt:Receipt, now:Instant) -> bool {
+        let Some(request) = self.pending.filter(|p| p.ticket == receipt.ticket) else { return false; };
+        let Some(target) = self.target else { return false; };
+        if !valid_receipt(request, target, self.applied.map_or(0, |a| a.commit), receipt, now) { return false; }
+        self.pending = None;
+        self.applied = Some(receipt);
+        true
+    }
+}
+
+fn valid_receipt(request:Command, target:Target, last_commit:u32, receipt:Receipt, now:Instant) -> bool {
+    receipt.ticket == request.ticket && receipt.mode == request.mode && now < request.deadline
+        && receipt.commit > last_commit && receipt.source.within(target.source)
+        && receipt.destination.within(target.destination)
+}
+
+struct Shared {
+    live:AtomicBool, last_root:Mutex<Instant>, gate:Mutex<Gate>,
+}
+
+impl Shared {
+    fn new(now:Instant) -> Self {
+        Self { live:AtomicBool::new(true), last_root:Mutex::new(now), gate:Mutex::default() }
+    }
+
+    fn available(&self) -> bool {
+        if !self.live.load(Acquire) { return false; }
+        let recent = self.last_root.lock().ok()
+            .is_some_and(|at| Instant::now().saturating_duration_since(*at) < ROOT_TTL);
+        recent && self.live.load(Acquire)
+    }
+
+    fn touch(&self, now:Instant) {
+        if let Ok(mut at) = self.last_root.try_lock() { *at = now.max(*at); }
+    }
+
+    fn retire(&self) { self.live.store(false, Release); }
+}
+
+struct Worker { shared:Arc<Shared>, send:mpsc::SyncSender<Command> }
+
+impl Drop for Worker {
+    fn drop(&mut self) { self.shared.retire(); }
+}
+
+impl Worker {
+    fn spawn(scope:Scope, generation:u64, now:Instant) -> io::Result<Self> {
+        let shared = Arc::new(Shared::new(now));
+        let (send, commands) = mpsc::sync_channel(1);
+        let other = shared.clone();
+        thread::Builder::new().name("odin-game-scaling".into()).spawn(move || {
+            let _ = run(scope, generation, &other, commands);
+            other.retire();
+        })?;
+        Ok(Self { shared, send })
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Controller {
+    scope:Option<Scope>, worker:Option<Worker>, generation:u64, next:Option<Instant>,
+}
+
+impl Controller {
+    pub(crate) fn sync_foreground(&mut self, scope:Option<Scope>, now:Instant) {
+        if self.scope != scope {
+            self.worker = None;
+            self.scope = scope;
+            self.next = None;
+        }
+        let Some(scope) = scope else { return; };
+        if let Some(w) = &self.worker {
+            // Do not revive a root heartbeat after a pause or suspension.
+            if w.shared.available() {
+                w.shared.touch(now);
+                return;
+            }
+            w.shared.retire();
+            self.worker = None;
+            self.next = now.checked_add(RETRY);
+        }
+        if self.next.is_some_and(|n| n > now) { return; }
+        self.next = now.checked_add(RETRY);
+        let Some(generation) = self.generation.checked_add(1) else { return; };
+        self.generation = generation;
+        self.worker = Worker::spawn(scope, generation, now).ok();
+    }
+
+    pub(crate) fn revoke(&mut self) { self.sync_foreground(None, Instant::now()); }
+
+    pub(crate) fn status(&self, scope:Scope) -> Status {
+        if self.scope != Some(scope) { return Status::NoManagedForeground; }
+        let Some(w) = self.worker.as_ref().filter(|w| w.shared.available()) else {
+            return Status::ProviderUnavailable;
+        };
+        let Ok(gate) = w.shared.gate.try_lock() else { return Status::Checking; };
+        if !w.shared.available() { return Status::ProviderUnavailable; }
+        let Some(target) = gate.target else { return Status::Checking; };
+        if let Some(p) = gate.pending {
+            return if Instant::now() < p.deadline { Status::Pending { ticket:p.ticket, mode:p.mode } }
+                else { Status::ProviderUnavailable };
+        }
+        // Zero means no request has been sent, not a fake scope. C07 permits
+        // it only for non-applied readiness, after provider proof.
+        gate.applied.map_or(Status::Ready(Ticket {
+            connection_generation: self.generation,
+            output_generation: target.output,
+            resource_generation: target.epoch,
+            seq: 0,
+        }), Status::Applied)
+    }
+
+    // Only the current live worker can export its sealed foreground. This
+    // is not a scale application receipt; even a pending scale can coexist.
+    pub(crate) fn native_foreground(&self, scope: Scope) -> Option<NativeForegroundProof> {
+        if self.scope != Some(scope) {
+            return None;
+        }
+        let worker = self.worker.as_ref().filter(|w| w.shared.available())?;
+        // This gate never holds a compositor roundtrip or I/O. A brief
+        // concurrent dispatch is not a lost foreground and must not
+        // unnecessarily kill a live render permit.
+        let gate = worker.shared.gate.lock().ok()?;
+        let proof = gate.native_root(scope, self.generation, Instant::now())?;
+        worker.shared.available().then_some(proof)
+    }
+
+    pub(crate) fn managed_render_intent(
+        &self,
+        scope: Scope,
+        profile: &client::perf_profile::PerformanceProfile,
+    ) -> Option<crate::overlay::ManagedRenderIntent> {
+        let root = self.native_foreground(scope)?;
+        let intent = root.managed_render_intent(profile)?;
+        // Authority lookup must not race a stale root's revoke or a new
+        // configure/output being observed. Recheck before publication.
+        (self.native_foreground(scope) == Some(root)).then_some(intent)
+    }
+
+    pub(crate) fn request(&mut self, scope:Scope, mode:Mode) -> Result<Submission, Blocked> {
+        if self.scope != Some(scope) { return Err(Blocked::NotCurrent); }
+        let w = self.worker.as_ref().filter(|w| w.shared.available()).ok_or(Blocked::NoCurrentProof)?;
+        let mut gate = w.shared.gate.try_lock().map_err(|_| Blocked::Busy)?;
+        if gate.pending.is_none() {
+            if let Some(a) = gate.applied.filter(|a| a.mode == mode) {
+                return if w.shared.available() { Ok(Submission::AlreadyApplied(a)) }
+                    else { Err(Blocked::NoCurrentProof) };
+            }
+        }
+        if !w.shared.available() { return Err(Blocked::NoCurrentProof); }
+        let request = gate.begin(self.generation, mode, Instant::now())?;
+        if w.send.try_send(request).is_err() {
+            w.shared.retire();
+            return Err(Blocked::TransportFailed);
+        }
+        Ok(Submission::Sent(request.ticket))
+    }
+}
+
+struct Wire {
+    shared:Arc<Shared>, scope:Scope, pid:u32, birth:u64, instance:String, generation:u64,
+    registry_done:bool, global:Option<u32>, proxy:Option<Scale>,
+    observing:bool, target:Option<Target>, pending:Option<Command>,
+    last_commit:u32, applied:Option<Receipt>,
+}
+
+impl Drop for Wire {
+    fn drop(&mut self) { self.shared.retire(); }
+}
+
+impl Dispatch<wl_registry::WlRegistry,()> for Wire {
+    fn event(s:&mut Self, registry:&wl_registry::WlRegistry, event:wl_registry::Event,
+             _: &(), _: &Connection, q:&QueueHandle<Self>) {
+        match event {
+            wl_registry::Event::Global { name, interface, version } if interface=="aurora_game_scaling_v1" => {
+                if version < 1 || s.global.is_some() { s.shared.retire(); return; }
+                s.global = Some(name);
+                s.proxy = Some(registry.bind(name,1,q,()));
+            }
+            wl_registry::Event::GlobalRemove { name } if s.global == Some(name) => s.shared.retire(),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback,()> for Wire {
+    fn event(s:&mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event,
+             _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        s.registry_done = true;
+    }
+}
+
+impl Dispatch<Scale,()> for Wire {
+    fn event(s:&mut Self, proxy:&Scale, event:Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if !s.shared.available() || s.proxy.as_ref() != Some(proxy) { s.shared.retire(); return; }
+        match event {
+            Event::Ready { epoch, output_generation, app_id, game_pid, launch_instance,
+                source_width, source_height, target_width, target_height } => {
+                let target = Target { epoch, output:output_generation,
+                    source:(source_width,source_height), destination:(target_width,target_height) };
+                if !s.observing || s.target.is_some() || !target.valid() || app_id != s.scope.app
+                    || game_pid != s.pid || launch_instance != s.instance {
+                    s.shared.retire(); return;
+                }
+                s.observing = false;
+                s.target = Some(target);
+            }
+            Event::Result { epoch, output_generation, seq, mode, status, src_x, src_y, src_width, src_height,
+                dst_x, dst_y, dst_width, dst_height, commit } => {
+                let ticket = Ticket { connection_generation:s.generation, output_generation,
+                    resource_generation:epoch, seq };
+                let Some(request) = s.pending.filter(|q| q.ticket == ticket) else { return; };
+                let (Some(target), Some(mode)) = (s.target, Mode::from_wire(mode)) else {
+                    s.shared.retire(); return;
+                };
+                let r = Receipt { ticket, mode, commit,
+                    source:Rect { x:src_x, y:src_y, width:src_width, height:src_height },
+                    destination:Rect { x:dst_x, y:dst_y, width:dst_width, height:dst_height } };
+                if status != 0 || !valid_receipt(request, target, s.last_commit, r, Instant::now()) {
+                    s.shared.retire(); return;
+                }
+                s.pending = None;
+                s.last_commit = commit;
+                s.applied = Some(r);
+            }
+            // This object never accepts a new scope. No global rollback, and
+            // no regrant/repaint from old events after revoke/error.
+            Event::Revoked { .. } | Event::Unavailable { .. } => s.shared.retire(),
+            _ => s.shared.retire(),
+        }
+    }
+}
+
+impl Wire {
+    fn settle(&mut self) -> io::Result<()> {
+        // Call after dispatching the whole batch. In particular an Applied
+        // followed by a revoke in the same batch must never reach the host.
+        let now = Instant::now();
+        if !self.shared.available() || self.pending.is_some_and(|p| now >= p.deadline) {
+            return Err(invalid());
+        }
+        if let Some(target) = self.target {
+            let mut gate = self.shared.gate.lock().map_err(|_| invalid())?;
+            if !self.shared.available() { return Err(invalid()); }
+            if gate.target.is_none() {
+                let root = NativeForegroundProof::new(
+                    self.scope,
+                    self.generation,
+                    target,
+                    self.pid,
+                    self.birth,
+                )
+                .ok_or_else(invalid)?;
+                if !gate.seal_ready(root, target) {
+                    return Err(invalid());
+                }
+            }
+            if let Some(r) = self.applied.take() {
+                if !gate.confirm(r, now) { return Err(invalid()); }
+            }
+        }
+        Ok(())
+    }
+
+    fn submit(&mut self, q:Command) -> io::Result<()> {
+        let t = self.target.ok_or_else(invalid)?;
+        if !self.shared.available() || self.pending.is_some() || Instant::now() >= q.deadline ||
+            q.ticket.connection_generation != self.generation || q.ticket.output_generation != t.output ||
+            q.ticket.resource_generation != t.epoch || q.ticket.seq == 0 {
+            return Err(invalid());
+        }
+        self.proxy.as_ref().ok_or_else(invalid)?.send_request(WireRequest::Apply {
+            epoch:t.epoch, output_generation:t.output, seq:q.ticket.seq, mode:q.mode as u32,
+        }).map_err(|_| invalid())?;
+        self.pending = Some(q);
+        Ok(())
+    }
+}
+
+fn pump(conn:&Connection, queue:&mut EventQueue<Wire>, wire:&mut Wire) -> io::Result<()> {
+    queue.dispatch_pending(wire).map_err(|_| invalid())?;
+    wire.settle()?;
+    // No flush after expiry/revoke: the socket may hold an old command.
+    queue.flush().map_err(|_| invalid())?;
+    let Some(guard) = queue.prepare_read() else { return Ok(()); };
+    let mut fd = libc::pollfd { fd:conn.as_fd().as_raw_fd(), events:libc::POLLIN, revents:0 };
+    // SAFETY: live compositor socket; one pollfd; bounded 5ms wait.
+    let n = unsafe { libc::poll(&mut fd, 1, 5) };
+    if n < 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::Interrupted { Ok(()) } else { Err(err) };
+    }
+    if n > 0 {
+        if fd.revents != libc::POLLIN { return Err(invalid()); }
+        guard.read().map_err(|_| invalid())?;
+        queue.dispatch_pending(wire).map_err(|_| invalid())?;
+    }
+    wire.settle()
+}
+
+fn run(scope:Scope, generation:u64, shared:&Arc<Shared>, commands:mpsc::Receiver<Command>) -> io::Result<()> {
+    let rt = Builder::new_current_thread().enable_io().enable_time().build()?;
+    let peer = ManagedPeer::current().ok_or_else(invalid)?;
+    // Reuse only authenticated launcher/compositor peer and passive process
+    // inspection, never recording or input permission. The private global
+    // separately pins the real foreground root, process birth and configure.
+    let key = CandidateKey { owner:scope.owner, app:scope.app, launch:scope.launch };
+    let candidate = rt.block_on(recording_scope::inspect(key, &peer)).ok_or_else(invalid)?;
+    let pid = candidate.scene.view.pid;
+    let instance = scope.instance(pid, candidate.scene.started).ok_or_else(invalid)?;
+    let socket = rt.block_on(peer.connect_display()).ok_or_else(invalid)?;
+    if !shared.available() { return Err(invalid()); }
+    let conn = Connection::from_socket(socket).map_err(|_| invalid())?;
+    let mut queue = conn.new_event_queue::<Wire>();
+    let q = queue.handle();
+    let _registry = conn.display().get_registry(&q,());
+    conn.display().sync(&q,());
+    let mut wire = Wire { shared:shared.clone(), scope, pid, birth:candidate.scene.started, instance, generation, registry_done:false,
+        global:None, proxy:None, observing:false, target:None, pending:None, last_commit:0, applied:None };
+    let setup = Instant::now() + SETUP_TTL;
+    while !wire.registry_done {
+        if Instant::now() >= setup { return Err(invalid()); }
+        pump(&conn, &mut queue, &mut wire)?;
+    }
+    let proxy = wire.proxy.clone().ok_or_else(invalid)?;
+    wire.observing = true;
+    proxy.send_request(WireRequest::Observe { app_id:scope.app, game_pid:pid,
+        launch_instance:wire.instance.clone() }).map_err(|_| invalid())?;
+    let setup = Instant::now() + SETUP_TTL;
+    loop {
+        pump(&conn, &mut queue, &mut wire)?;
+        if wire.target.is_none() && Instant::now() >= setup { return Err(invalid()); }
+        match commands.try_recv() {
+            Ok(command) => wire.submit(command)?,
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+        }
+    }
+    // Dropping this private connection retires the exclusively owned server
+    // resource/a lease. Do not flush release/destroy + any now-stale apply.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> Target { Target { epoch:23, output:7, source:(640,480), destination:(1280,720) } }
+
+    fn receipt(q:Command, commit:u32) -> Receipt {
+        Receipt { ticket:q.ticket, mode:q.mode, commit,
+            source:Rect { x:0, y:0, width:640, height:480 },
+            destination:Rect { x:160, y:0, width:960, height:720 } }
+    }
+
+    #[test]
+    fn native_root_is_sealed_only_for_same_scope_birth_output_and_live_generation() {
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let t = target();
+        let now = Instant::now();
+        let mut gate = Gate::default();
+        assert!(gate.native_root(scope, 5, now).is_none());
+        assert!(NativeForegroundProof::new(scope, 5, t, 71, 0).is_none());
+        assert!(NativeForegroundProof::new(scope, 0, t, 71, 123).is_none());
+        let root = NativeForegroundProof::new(scope, 5, t, 71, 123).unwrap();
+        assert!(!gate.seal_ready(root, Target { output: 8, ..t }));
+        assert!(gate.seal_ready(root, t));
+        assert!(gate.native_root(scope, 5, now) == Some(root));
+        assert!(
+            gate.native_root(Scope::new(1, 9, 3, 4).unwrap(), 5, now)
+                .is_none()
+        );
+        assert!(
+            gate.native_root(Scope::new(1, 2, 3, 9).unwrap(), 5, now)
+                .is_none()
+        );
+        assert!(gate.native_root(scope, 6, now).is_none());
+        let p = gate.begin(5, Mode::Fit, now).unwrap();
+        assert!(gate.native_root(scope, 5, now) == Some(root));
+        assert!(gate.native_root(scope, 5, p.deadline).is_none());
+        assert!(!gate.seal_ready(root, t));
+    }
+
+    #[test]
+    fn native_render_uses_full_profile_and_exact_policy_scope_or_withdraws() {
+        use client::perf_profile::{FpsLimit, PerformanceProfile};
+        let root =
+            NativeForegroundProof::new(Scope::new(41, 42, 43, 44).unwrap(), 9, target(), 71, 123)
+                .unwrap();
+        let profile = PerformanceProfile {
+            half_rate_shading: true,
+            fps_limit: FpsLimit::Fps40,
+            ..PerformanceProfile::default()
+        };
+        assert!(
+            root.intent_with_policy(&profile, |_, _, _, _, _, _| None)
+                .is_none()
+        );
+        let intent = root
+            .intent_with_policy(&profile, |owner, login, app, launch, pid, birth| {
+                assert_eq!(
+                    (owner, login, app, launch, pid, birth),
+                    (41, 42, 43, 44, 71, 123)
+                );
+                Some((true, false))
+            })
+            .unwrap();
+        assert_eq!(intent.scope.owner, 41);
+        assert_eq!(intent.scope.app_id, 43);
+        assert_eq!(intent.scope.playing_revision, 44);
+        assert_eq!(intent.scope.peer_start_ticks, 123);
+        assert_eq!(intent.scope.output_generation, 7);
+        assert!(intent.half_rate);
+        assert_eq!(intent.target_fps, Some(40));
+        assert!(intent.no_frame_generation);
+        assert!(!intent.no_external_limiter);
+        let off = PerformanceProfile {
+            half_rate_shading: false,
+            fps_limit: FpsLimit::Off,
+            ..profile
+        };
+        let intent = root
+            .intent_with_policy(&off, |_, _, _, _, _, _| Some((false, true)))
+            .unwrap();
+        assert!(!intent.half_rate);
+        assert_eq!(intent.target_fps, None);
+        assert!(!intent.no_frame_generation);
+        assert!(intent.no_external_limiter);
+    }
+
+    #[test]
+    fn all_five_modes_require_fresh_committed_geometry_without_vk() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        assert_eq!(gate.begin(1, Mode::Auto, now), Err(Blocked::NoCurrentProof));
+        assert!(gate.ready(target()));
+        for (i, mode) in [Mode::Auto,Mode::Integer,Mode::Fit,Mode::Stretch,Mode::Fill].into_iter().enumerate() {
+            assert_eq!(Mode::from_wire(i as u32), Some(mode));
+            let q = gate.begin(99, mode, now).unwrap();
+            assert_eq!(q.ticket.resource_generation,23);
+            assert_eq!(gate.begin(99, mode, now), Err(Blocked::Busy));
+            assert!(!gate.confirm(receipt(q,0),now));
+            let r = receipt(q,i as u32 + 1);
+            assert!(gate.confirm(r,now));
+            assert_eq!(gate.applied,Some(r));
+        }
+    }
+
+    #[test]
+    fn tune_does_not_follow_rotated_or_new_surface_on_old_object() {
+        let mut old = Gate::default();
+        let mut new = Gate::default();
+        let now = Instant::now();
+        assert!(old.ready(target()));
+        let q = old.begin(1,Mode::Fit,now).unwrap();
+        let rotated = Target { output:8, epoch:24, destination:(720,1280), ..target() };
+        assert!(!old.ready(rotated));
+        assert!(new.ready(rotated));
+        let q2 = new.begin(2,Mode::Fit,now).unwrap();
+        assert!(!new.confirm(receipt(q,1),now));
+        let wide = receipt(q2,2);
+        assert!(!new.confirm(wide,now));
+        let dst = Rect { x:0, y:370, width:720, height:540 };
+        let tuned = Receipt { destination:dst, ..wide };
+        assert!(new.confirm(tuned,now));
+        assert_eq!(new.applied,Some(tuned));
+    }
+
+    #[test]
+    fn rejects_old_commit_mode_output_and_late_result() {
+        let mut gate = Gate::default();
+        let now = Instant::now();
+        gate.ready(target());
+        let q = gate.begin(4,Mode::Auto,now).unwrap();
+        assert!(gate.confirm(receipt(q,10),now));
+        let newer = gate.begin(4,Mode::Fill,now).unwrap();
+        let good = receipt(newer,11);
+        assert!(!gate.confirm(Receipt { mode:Mode::Auto, ..good },now));
+        assert!(!gate.confirm(Receipt { commit:10, ..good },now));
+        assert!(!gate.confirm(receipt(q,9),now));
+        assert!(!gate.confirm(good,newer.deadline));
+    }
+
+    #[test]
+    fn no_root_authority_or_old_connection_negative() {
+        let c = Controller::default();
+        let s = Scope::new(1,2,3,4).unwrap();
+        assert_eq!(c.status(s),Status::NoManagedForeground);
+        assert_eq!(Scope::new(0,2,3,4),None);
+        let shared = Shared::new(Instant::now());
+        shared.retire();
+        shared.touch(Instant::now());
+        assert!(!shared.available());
+    }
+}
