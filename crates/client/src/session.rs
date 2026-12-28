@@ -1031,6 +1031,7 @@ pub(super) mod beta_access;
 pub(super) use cloud_policy::Inbox as CloudInbox;
 mod login_events;
 pub(super) mod notifications;
+mod discovery_preferences;
 mod cart_scope;
 pub use cart_scope::{Decision, TransactionKind};
 
@@ -2749,6 +2750,10 @@ impl Cmds {
                             request.reject();
                             continue;
                         }
+                        Command::DiscoveryPreferences { reply, .. } => {
+                            reply.reject(discovery_preferences::EXPIRED);
+                            continue;
+                        }
                         Command::PeerContentSettings(request) => {
                             request.reject(crate::peer_content::PeerContentReason::SessionChanged);
                             continue;
@@ -3950,6 +3955,10 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 request.reject();
                 continue;
             }
+            Command::DiscoveryPreferences { reply, .. } => {
+                reply.reject(discovery_preferences::EXPIRED);
+                continue;
+            }
             Command::PeerContentSettings(request) => {
                 request.reject(crate::peer_content::PeerContentReason::SessionChanged);
                 continue;
@@ -4995,6 +5004,9 @@ async fn guard_flow(
                     | Command::LoginSaved { .. } | Command::StartOffline { .. } | Command::LoginQr)) => {
                     *next = Some(c);
                     return Ok(None);
+                }
+                Some(Command::DiscoveryPreferences { reply, .. }) => {
+                    reply.reject(discovery_preferences::EXPIRED);
                 }
                 Some(_) => {}
             }
@@ -11404,6 +11416,21 @@ async fn online(
                 Some(Command::LoadDiscoveryQueueScoped { country, rebuild, owner, launch_epoch, request }) => {
                     st.load_discovery_queue_scoped(country, rebuild, owner, launch_epoch, request);
                 },
+                Some(Command::DiscoveryPreferences { owner, launch_epoch, kind, change, request, reply }) => {
+                    // Claim first: even a cloned command cannot replay the
+                    // operation. The same queue lane is retired by existing
+                    // link/login transitions and serializes current reads and
+                    // rebuilds from this exact authenticated connection.
+                    let Some(reply) = reply.take() else { continue; };
+                    if !crate::discovery::scoped_queue_current(owner, launch_epoch, st.me, st.launch_epoch,
+                        st.link == Link::Online, &request) || reply.is_closed()
+                    {
+                        let _ = reply.send(Err(discovery_preferences::EXPIRED.into()));
+                        continue;
+                    }
+                    discovery_preferences::submit(st.conn.clone(), st.discovery_reads.clone(), owner,
+                        kind, change, request, reply);
+                }
                 Some(Command::LoadPointsBalance) => {
                     let conn = conn.clone();
                     let refresh = st.refresh_token.clone();

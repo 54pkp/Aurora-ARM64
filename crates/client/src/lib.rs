@@ -1085,6 +1085,48 @@ impl WorkshopMutationTicket {
     }
 }
 
+/// Single-use response capability for a native Discovery preferences request.
+/// Command is cloneable for the existing host contract, but a cloned command
+/// can neither duplicate the RPC nor send a second terminal receipt.
+#[derive(Clone)]
+pub struct DiscoveryPreferencesReply(
+    std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<[Option<bool>; 6], String>>>>>,
+);
+
+impl DiscoveryPreferencesReply {
+    pub fn new(reply: tokio::sync::oneshot::Sender<Result<[Option<bool>; 6], String>>) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(reply))))
+    }
+
+    pub(crate) fn take(&self) -> Option<tokio::sync::oneshot::Sender<Result<[Option<bool>; 6], String>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    pub(crate) fn reject(&self, reason: &str) {
+        if let Some(reply) = self.take() {
+            let _ = reply.send(Err(reason.to_owned()));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w50_discovery_preferences_command_clone_has_one_reply_claim() {
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let token = std::sync::Arc::new(());
+    let cmd = Command::DiscoveryPreferences {
+        owner: 7, launch_epoch: 9, kind: 0, change: Some((0, true)),
+        request: std::sync::Arc::downgrade(&token),
+        reply: DiscoveryPreferencesReply::new(tx),
+    };
+    let duplicate = cmd.clone();
+    let Command::DiscoveryPreferences { reply, .. } = duplicate else { unreachable!() };
+    reply.reject("session changed");
+    let Command::DiscoveryPreferences { reply, .. } = cmd else { unreachable!() };
+    assert!(reply.take().is_none());
+    assert_eq!(rx.try_recv().unwrap(), Err("session changed".to_owned()));
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -1290,6 +1332,11 @@ pub enum Command {
     /// The caller retains the sole strong request handle while current.
     LoadDiscoveryQueueScoped { country: String, rebuild: bool, owner: SteamId,
         launch_epoch: u64, request: std::sync::Weak<()> },
+    /// Read or explicitly change one flag in the current authenticated Store
+    /// queue (kind 0 New or 3 EveryNewRelease). None is read-only. The caller
+    /// holds the sole strong request token for the owning presentation.
+    DiscoveryPreferences { owner: SteamId, launch_epoch: u64, kind: u8,
+        change: Option<(u8, bool)>, request: std::sync::Weak<()>, reply: DiscoveryPreferencesReply },
     /// Load your Steam Points Shop balance.
     LoadPointsBalance,
     /// Mark a game in your discovery queue as seen ("Next in queue").
@@ -1770,6 +1817,7 @@ impl std::fmt::Debug for Command {
             }
             Command::LoadDiscoveryQueue { country, rebuild } => f.debug_struct("LoadDiscoveryQueue").field("country", country).field("rebuild", rebuild).finish(),
             Command::LoadDiscoveryQueueScoped { country, rebuild, .. } => f.debug_struct("LoadDiscoveryQueueScoped").field("country", country).field("rebuild", rebuild).finish(),
+            Command::DiscoveryPreferences { kind, change, .. } => f.debug_struct("DiscoveryPreferences").field("kind", kind).field("write", &change.is_some()).finish_non_exhaustive(),
             Command::LoadPointsBalance => write!(f, "LoadPointsBalance"),
             Command::SkipDiscoveryQueueItem { app_id, .. } => f.debug_struct("SkipDiscoveryQueueItem").field("app_id", app_id).finish(),
             Command::IgnoreApp { app_id, ignore } => f.debug_struct("IgnoreApp").field("app_id", app_id).field("ignore", ignore).finish(),
