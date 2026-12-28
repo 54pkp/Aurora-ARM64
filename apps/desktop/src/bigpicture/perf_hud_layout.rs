@@ -1118,6 +1118,8 @@ fn paint_perf_hud_with_observation(
         .then(super::system::SystemStatus::latest_pack_readout).flatten();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
     let live: Option<PackReadout> = None;
+    // A display-only approximate FT never feeds the L4 range/plot. Actual
+    // successful-present data, if available, wins over this scalar estimate.
     let estimate = estimate_interval.then(|| window_interval_ms(snapshot)).flatten();
     let layout = layout_with_pack(
         level, snapshot, live.unwrap_or(snapshot.pack), ctx.content_rect(), corner, locale, estimate,
@@ -1523,6 +1525,17 @@ mod tests {
                         assert_eq!(text.contains("≈24.4 ms"), level != PerfOverlayLevel::FpsOnly, "{text}");
                         if level == PerfOverlayLevel::FullVertical {
                             assert!(text.contains("FT Range --"), "{text}");
+                            let mut measured = PerfHudSnapshot::default();
+                            measured.push_frametime(8.0);
+                            measured.push_frametime(20.0);
+                            let direct = snapshot_with_observation(&measured, observed);
+                            let layout = layout_with_pack(level, &direct, direct.pack, viewport_1080p(),
+                                HudCorner::TopLeft, HudLocale::En, window_interval_ms(&direct)).unwrap();
+                            let actual = flat_text(&layout);
+                            assert!(actual.contains("FT 20.0 ms"), "{actual}");
+                            assert!(actual.contains("FT Range 8.0/14.0/20.0 ms"), "{actual}");
+                            assert!(!actual.contains("≈"), "{actual}");
+                            assert_eq!(direct.frametime_history.len(), 2);
                         }
                     }
                 });
