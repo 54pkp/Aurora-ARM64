@@ -8236,7 +8236,7 @@ mod tests {
             };
             assert_eq!(detail_transfer_copy(&model), Some((command, phase)));
             let rect = Rect::from_min_size(pos2(20.0, 90.0), vec2(170.0, 48.0 * scale));
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 let mut focus = super::super::super::focus::Focus::default();
                 let style = DetailPaintStyle::for_frame(ui, scale, None);
                 assert!(!detail_primary_cta_button(ui, &mut focus, id, rect, view, &model, style).activated);
@@ -8260,6 +8260,7 @@ mod tests {
             assert_eq!(text[1].0, phase_text);
             assert!(text[0].1 < text[1].1, "command may not occupy phase line");
             if let Some(percent) = measured { assert_eq!(text[2].0, percent); }
+            out.textures_delta.clear();
 
         }
         model.primary_cta = PrimaryCtaKind::Status { label: "Paused".into(), icon: icons::DOWNLOAD };

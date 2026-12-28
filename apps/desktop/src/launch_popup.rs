@@ -5327,7 +5327,7 @@ mod tests {
         let label = "Return to the selected game's details and review recovery steps";
         for (size, scale) in [(vec2(1280.0, 720.0), 1.0), (vec2(460.0, 500.0), 1.5)] {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
                 let width = (screen.width() - 64.0 * scale).max(1.0).min(540.0 * scale);
                 let layout = steam_failure_layout(
                     &ctx, screen, width, scale, scale, true, true, label, "Fixture", &long, Some(&long), &pal, true,
@@ -5345,9 +5345,10 @@ mod tests {
                 }
                 if scale > 1.0 { assert!(layout.buttons[2].label.rows.len() > 1); }
             });
+            output.textures_delta.clear();
         }
         let tiny = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(340.0, 185.0));
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(tiny), ..Default::default() }, |_| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(tiny), ..Default::default() }, |_| {
             let layout = steam_failure_layout(
                 &ctx, tiny, 240.0, 1.5, 1.5, true, true, "Close", "Fixture", &long, None, &pal, true,
             );
@@ -5355,6 +5356,7 @@ mod tests {
             assert!(!layout.offers(FailureAction::Retry));
             assert!(!layout.offers(FailureAction::Verify));
         });
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -5380,7 +5382,7 @@ mod tests {
         let press = |key| egui::Event::Key {
             key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
         };
-        let _ = ctx.run_ui(egui::RawInput {
+        let mut output = ctx.run_ui(egui::RawInput {
             events: vec![press(egui::Key::PageDown), press(egui::Key::Enter)], ..Default::default()
         }, |_| {
             let covered = failure_keys(&ctx, false, true, (1, true), true);
@@ -5389,6 +5391,7 @@ mod tests {
             assert_eq!(owned.scroll, Some((1, true)));
             assert!(!owned.accept && !owned.back);
         });
+        output.textures_delta.clear();
     }
 
     #[test]
