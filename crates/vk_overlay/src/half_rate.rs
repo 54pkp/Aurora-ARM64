@@ -1370,6 +1370,23 @@ unsafe extern "C" fn draw_indexed(
     }
 }
 
+// An explicit binary type is equivalent to the default. Do not infer a local
+// payload from a timeline semaphore or an export/other unknown extension.
+unsafe fn local_binary_create(info: *const VkSemaphoreCreateInfo) -> bool {
+    let Some(ci) = (unsafe { info.as_ref() }) else { return false };
+    if ci.sType != VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO || ci.flags != 0 {
+        return false;
+    }
+    let Some(head) = (unsafe { ci.pNext.cast::<VkBaseInStructure>().as_ref() }) else {
+        return true;
+    };
+    if head.sType != VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO || !head.pNext.is_null() {
+        return false;
+    }
+    let typed = unsafe { &*ci.pNext.cast::<VkSemaphoreTypeCreateInfo>() };
+    typed.semaphoreType == VK_SEMAPHORE_TYPE_BINARY && typed.initialValue == 0
+}
+
 unsafe extern "C" fn create_binary(
     device: VkDevice,
     info: *const VkSemaphoreCreateInfo,
@@ -1384,7 +1401,7 @@ unsafe extern "C" fn create_binary(
     device_result(dev, r);
     if r == VK_SUCCESS
         && !out.is_null()
-        && unsafe { info.as_ref() }.is_some_and(|i| i.pNext.is_null() && i.flags == 0)
+        && unsafe { local_binary_create(info) }
     {
         let mut s = state();
         if s.rates.contains_key(&dev) {
@@ -1498,29 +1515,36 @@ pub(super) unsafe fn submitted2(
         return;
     }
     for i in submits {
-        let Some(w) = (unsafe { items(i.waitSemaphoreInfoCount, i.pWaitSemaphoreInfos) }) else {
-            continue;
-        };
-        let Some(g) = (unsafe { items(i.signalSemaphoreInfoCount, i.pSignalSemaphoreInfos) })
-        else {
-            continue;
-        };
-        let Some(c) = (unsafe { items(i.commandBufferInfoCount, i.pCommandBufferInfos) }) else {
-            continue;
-        };
-        let waits: Vec<_> = w.iter().map(|x| x.semaphore).collect();
-        let signals: Vec<_> = g.iter().map(|x| x.semaphore).collect();
-        let commands: Vec<_> = c.iter().map(|x| x.commandBuffer).collect();
-        let eligible = i.sType == VK_STRUCTURE_TYPE_SUBMIT_INFO_2 && i.flags == 0 && i.pNext.is_null()
-            && w.iter().chain(g).all(|p| p.sType == VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO
-                && p.pNext.is_null() && p.deviceIndex == 0 && p.value == 0)
-            // A later present dependency must have covered all graphics work,
-            // not merely a narrow, unrelated signal stage.
-            && g.iter().all(|p| p.stageMask & 0x0001_0000 != 0)
-            && c.iter().all(|p| p.sType == VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO
-                && p.pNext.is_null() && matches!(p.deviceMask, 0 | 1));
-        s.observe_submit(dev, queue as usize, &waits, &commands, &signals, eligible);
+        unsafe { observe_submit2_info(&mut s, dev, queue as usize, i) };
     }
+}
+
+unsafe fn observe_submit2_info(s: &mut State, dev: usize, queue: usize, i: &VkSubmitInfo2) {
+    let Some(w) = (unsafe { items(i.waitSemaphoreInfoCount, i.pWaitSemaphoreInfos) }) else {
+        return;
+    };
+    let Some(g) = (unsafe { items(i.signalSemaphoreInfoCount, i.pSignalSemaphoreInfos) })
+    else {
+        return;
+    };
+    let Some(c) = (unsafe { items(i.commandBufferInfoCount, i.pCommandBufferInfos) }) else {
+        return;
+    };
+    let waits: Vec<_> = w.iter().map(|x| x.semaphore).collect();
+    let signals: Vec<_> = g.iter().map(|x| x.semaphore).collect();
+    let commands: Vec<_> = c.iter().map(|x| x.commandBuffer).collect();
+    let eligible = i.sType == VK_STRUCTURE_TYPE_SUBMIT_INFO_2 && i.flags == 0 && i.pNext.is_null()
+        && w.iter().chain(g).all(|p| p.sType == VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO
+            && p.pNext.is_null() && p.deviceIndex == 0
+            // Submit2 ignores value for binary payloads. Widen this path only
+            // for a still-local binary seen on this exact logical device.
+            && (p.value == 0 || s.binaries.contains(&(dev, p.semaphore))))
+        // A later present dependency must have covered all graphics work,
+        // not merely a narrow, unrelated signal stage.
+        && g.iter().all(|p| p.stageMask & 0x0001_0000 != 0)
+        && c.iter().all(|p| p.sType == VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO
+            && p.pNext.is_null() && matches!(p.deviceMask, 0 | 1));
+    s.observe_submit(dev, queue, &waits, &commands, &signals, eligible);
 }
 
 pub(super) unsafe fn presented(
@@ -1850,6 +1874,70 @@ mod tests {
         );
         s.observe_present(1, 11, &[9], 7, 1, true, 2);
         assert!(s.evidence.is_empty());
+    }
+
+    #[test]
+    fn w43_only_default_or_explicit_local_binary_semaphore_is_evidence() {
+        let make = |p_next, flags| VkSemaphoreCreateInfo {
+            sType: VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, pNext: p_next, flags,
+        };
+        let typed = |semaphore_type, initial, next| VkSemaphoreTypeCreateInfo {
+            sType: VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, pNext: next,
+            semaphoreType: semaphore_type, initialValue: initial,
+        };
+        let foreign = VkBaseInStructure { sType: 0, pNext: ptr::null() };
+        let other = ptr::addr_of!(foreign).cast();
+        let binary = typed(VK_SEMAPHORE_TYPE_BINARY, 0, ptr::null());
+        let timeline = typed(1, 0, ptr::null());
+        let tagged = typed(VK_SEMAPHORE_TYPE_BINARY, 0, other);
+        let nonzero = typed(VK_SEMAPHORE_TYPE_BINARY, 1, ptr::null());
+        let explicit = ptr::addr_of!(binary).cast();
+        assert!(unsafe { local_binary_create(&make(ptr::null(), 0)) });
+        assert!(unsafe { local_binary_create(&make(explicit, 0)) });
+        for p in [ptr::addr_of!(timeline).cast(), other, ptr::addr_of!(tagged).cast(),
+                  ptr::addr_of!(nonzero).cast()] {
+            assert!(!unsafe { local_binary_create(&make(p, 0)) });
+        }
+        assert!(!unsafe { local_binary_create(&make(explicit, 1)) });
+        assert!(!unsafe { local_binary_create(ptr::null()) });
+    }
+
+    #[test]
+    fn w43_submit2_ignored_binary_values_preserve_exact_draw_and_present_proof() {
+        let (mut s, permit, proof) = fixture();
+        // Same numerical wait handle on the wrong device must not qualify.
+        s.binaries.insert((2, 77));
+        let submit = |s: &mut State, stage_mask, image| {
+            let sem = |id, value, mask| VkSemaphoreSubmitInfo {
+                sType: VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, pNext: ptr::null(),
+                semaphore: id, value, stageMask: mask, deviceIndex: 0,
+            };
+            let wait = sem(77, 123, 0x10000);
+            let signal = sem(9, 456, stage_mask);
+            let cmd = VkCommandBufferSubmitInfo {
+                sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, pNext: ptr::null(),
+                commandBuffer: 10 as VkCommandBuffer, deviceMask: 1,
+            };
+            let info = VkSubmitInfo2 {
+                sType: VK_STRUCTURE_TYPE_SUBMIT_INFO_2, pNext: ptr::null(), flags: 0,
+                waitSemaphoreInfoCount: 1, pWaitSemaphoreInfos: &wait,
+                commandBufferInfoCount: 1, pCommandBufferInfos: &cmd,
+                signalSemaphoreInfoCount: 1, pSignalSemaphoreInfos: &signal,
+            };
+            unsafe { observe_submit2_info(s, 1, 11, &info) };
+            s.observe_present(1, 11, &[9], 7, image, true, permit.connection_generation);
+            s.evidence.pop_front()
+        };
+        s.commands.get_mut(&(1, 10)).unwrap().stamp(proof);
+        assert!(submit(&mut s, 0x10000, 1).is_none());
+        s.binaries.insert((1, 77));
+        assert!(submit(&mut s, 0x1, 1).is_none()); // narrow signal stage
+        assert!(submit(&mut s, 0x10000, 0).is_none()); // different image
+        let receipt = submit(&mut s, 0x10000, 1).unwrap();
+        assert_eq!(receipt.permit, permit);
+        assert_eq!(receipt.covered_draws, 1);
+        s.binaries.remove(&(1, 9)); // import/destroy retired the proof source
+        assert!(submit(&mut s, 0x10000, 1).is_none());
     }
 
     #[test]
