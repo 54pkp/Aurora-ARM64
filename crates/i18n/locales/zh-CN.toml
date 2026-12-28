@@ -6890,3 +6890,7 @@
 "Read public focused controls aloud." = "朗读当前获得焦点的公开控件。"
 "Screen reader settings unavailable." = "屏幕阅读器设置不可用。"
 "Screen reader unavailable. Change a setting or disable it to retry." = "屏幕阅读器不可用。请更改设置，或关闭后重试。"
+
+"Mono Audio" = "单声道音频"
+"Combine all channels into one audio channel that plays on all speakers." = "将所有声道合并为一个声道，并通过所有扬声器播放。"
+"Reader Language" = "朗读语言"

@@ -6896,3 +6896,7 @@
 "Read public focused controls aloud." = "Lire à voix haute les commandes publiques qui ont le focus."
 "Screen reader settings unavailable." = "Paramètres du lecteur d’écran indisponibles."
 "Screen reader unavailable. Change a setting or disable it to retry." = "Lecteur d’écran indisponible. Modifiez un paramètre ou désactivez-le pour réessayer."
+
+"Mono Audio" = "Audio mono"
+"Combine all channels into one audio channel that plays on all speakers." = "Regroupe tous les canaux en un seul canal audio diffusé sur tous les haut-parleurs."
+"Reader Language" = "Langue du lecteur d’écran"
