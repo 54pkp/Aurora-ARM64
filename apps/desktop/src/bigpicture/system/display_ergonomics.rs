@@ -272,6 +272,39 @@ mod night_clock {
     }
 }
 
+#[cfg(test)]
+mod w41_manual_control_tests {
+    use super::*;
+
+    #[test]
+    fn clock_loss_and_06_00_boundary_never_turn_a_stale_gesture_into_a_write() {
+        let mut cfg = NightModeConfig::default();
+        let at = |seconds, minute| NightWallTime::from_parts(seconds, minute).unwrap();
+        let start = at(23 * 3600, 23 * 60);
+        let midnight = at(24 * 3600, 0);
+        let deadline = 30 * 3600;
+        assert_eq!(cfg.toggle_manual_at(false, None, None), Err(NightClockUnavailable));
+        assert_eq!(cfg, NightModeConfig::default());
+        assert_eq!(cfg.toggle_manual_at(false, Some(start), Some((start, deadline))), Ok(true));
+        assert!(!cfg.schedule_enabled());
+        assert_eq!(cfg.configured_state_at(Some(midnight)), Some(true));
+        let saved = cfg;
+        assert_eq!(cfg.configured_state_at(None), None);
+        assert_eq!(cfg.toggle_manual_at(true, None, None), Err(NightClockUnavailable));
+        let rolled_back = at(22 * 3600, 22 * 60);
+        assert_eq!(cfg.configured_state_at(Some(rolled_back)), Some(false));
+        let before = at(deadline - 1, 359);
+        assert_eq!(before.seconds_until_minute(), 1);
+        assert_eq!(cfg.configured_state_at(Some(before)), Some(true));
+        let daybreak = at(deadline, 360);
+        assert_eq!(cfg.configured_state_at(Some(daybreak)), Some(false));
+        assert_eq!(cfg.toggle_manual_at(true, Some(daybreak), None), Ok(false));
+        assert_eq!(cfg, saved, "wake or clock loss must not erase the confirmed interval");
+        assert_eq!(cfg.toggle_manual_at(true, Some(before), None), Ok(true));
+        assert_eq!(cfg.manual_active_at(None), Some(false));
+    }
+}
+
 // An explicit override is stored with the schedule's private representation so
 // existing NightModeConfig struct literals and old display-color.json still
 // work. None means legacy semantics, not "consent to enable a schedule".
@@ -295,10 +328,20 @@ pub(crate) struct NightWallTime {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NightClockUnavailable;
 
+#[derive(Clone, Copy)]
+pub(crate) enum NightControl {
+    ManualUntilMorning { shown_active: bool },
+    Schedule,
+}
+
 impl NightWallTime {
     pub(crate) fn from_parts(unix_seconds: i64, local_minute: u16) -> Option<Self> {
         let sample = Self { unix_seconds, minute: local_minute };
         sample.valid().then_some(sample)
+    }
+
+    pub(crate) fn seconds_until_minute(self) -> u64 {
+        60 - self.unix_seconds.rem_euclid(60) as u64
     }
 
     fn valid(self) -> bool {
@@ -468,7 +511,7 @@ pub(crate) const fn clamp_color_temp_kelvin(kelvin: u16) -> u16 {
 /// Persistent Night Mode user configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NightModeConfig {
-    /// Master toggle for Night Mode.
+    /// Legacy master flag. In explicit mode this pairs with use_schedule.
     pub enabled: bool,
     /// When `true`, Night Mode only activates inside `schedule`; when `false`,
     /// it stays active whenever `enabled` is `true` (subject to HDR guard).
@@ -531,6 +574,30 @@ impl NightModeConfig {
         }
     }
 
+    pub(crate) fn apply_control(&mut self, control: NightControl) -> Result<bool, NightClockUnavailable> {
+        match control {
+            NightControl::ManualUntilMorning { shown_active: false } => {
+                let activation = NightWallTime::activation();
+                self.toggle_manual_at(false, activation.map(|value| value.0), activation)
+            }
+            NightControl::ManualUntilMorning { shown_active: true } => {
+                self.toggle_manual_at(true, NightWallTime::now(), None)
+            }
+            NightControl::Schedule => self.set_schedule_enabled(!self.schedule_enabled()),
+        }
+    }
+
+    // Revalidate the painted state against the action-time wall sample.
+    // A frame that crossed the deadline cannot edit the expired lease.
+    fn toggle_manual_at(
+        &mut self, shown_active: bool, now: Option<NightWallTime>, activation: Option<(NightWallTime, i64)>,
+    ) -> Result<bool, NightClockUnavailable> {
+        if self.manual_active_at(now).ok_or(NightClockUnavailable)? != shown_active {
+            return Ok(false);
+        }
+        self.set_manual_until_morning_at(!shown_active, activation)
+    }
+
     /// A failed clock read must not mutate any preference or report success.
     /// Feed this into the host's existing guarded, atomic write/readback, never
     /// publish a mutated draft directly to a renderer.
@@ -578,6 +645,19 @@ impl NightModeConfig {
         self.enabled = on;
         self.use_schedule = on;
         Ok(true)
+    }
+
+    pub(crate) fn requires_wall_clock(&self) -> bool {
+        self.schedule_enabled() || matches!(self.schedule.manual, Some(ManualNight::Until(_)))
+    }
+
+    /// No clock is not evidence that a timed override or schedule is off.
+    pub(crate) fn configured_state_at(&self, sample: Option<NightWallTime>) -> Option<bool> {
+        if self.requires_wall_clock() && sample.is_none() {
+            None
+        } else {
+            Some(self.configured_active_at(sample))
+        }
     }
 
     /// Evaluating the persisted interval (rather than replaying toggle events)
