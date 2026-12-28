@@ -12,16 +12,23 @@
             let policy_id = Id::unique(("bp-game-recording-policy", id));
             let key = super::super::recording_policy_dropdown_key();
             let input_key = key.with("input");
+            let preference_stamp_key = key.with("preference-identity");
             let owner = super::super::signed_recording_owner(f.app);
             let live_scope = live_properties_dropdown_scope(bp, ui, id, owner, has_inline_confirm);
+            // The recording chooser is separate from the common dropdown. Bind
+            // its open lifetime to the same login/page-focus/viewport identity.
+            let recording_scope = property_preference_key(bp, ui, id, owner, &f.app.state, has_inline_confirm);
             let current = ui.ctx().data(|d| d.get_temp::<RecordingPolicyDropdown>(key));
-            let mut dropdown = current.filter(|sheet| live_scope.is_some_and(|scope|
+            let opened_scope = ui.ctx().data(|d| d.get_temp::<Id>(preference_stamp_key));
+            let mut dropdown = current.filter(|sheet| recording_scope.is_some() && opened_scope == recording_scope
+                && live_scope.is_some_and(|scope|
                 scope.owner == sheet.owner && scope.app == sheet.app_id && scope.visit == sheet.visit)
                 && frame <= sheet.frame.saturating_add(1) && policy == Ok(sheet.initial)
                 && global_mode != RecordingMode::Off);
             if current.is_some() && dropdown.is_none() {
                 ui.ctx().data_mut(|d| {
                     d.remove::<RecordingPolicyDropdown>(key);
+                    d.remove::<Id>(preference_stamp_key);
                     d.remove::<PropertiesDropdownInput>(input_key);
                 });
                 bp.focus.take_press();
@@ -33,7 +40,7 @@
                 let mut input = ui.ctx().data(|d| d.get_temp::<PropertiesDropdownInput>(input_key)).unwrap_or_default();
                 let selected = GameRecordingPolicy::OPTIONS.iter().position(|p| *p == sheet.initial).unwrap_or(0);
                 let outcome = show_properties_adaptive_picker(ui, &mut bp.focus, orig_view,
-                    key.with((sheet.owner, sheet.app_id, sheet.visit)), super::gap5_geometry::Menu::Gyro,
+                    key.with((sheet.owner, sheet.app_id, sheet.visit, opened_scope)), super::gap5_geometry::Menu::Gyro,
                     &options, Some(selected), s, title, &mut input);
                 if outcome == SpDropdownOutcome::Open {
                     sheet.frame = frame;
@@ -50,6 +57,7 @@
                     }
                     ui.ctx().data_mut(|d| {
                         d.remove::<RecordingPolicyDropdown>(key);
+                        d.remove::<Id>(preference_stamp_key);
                         d.remove::<PropertiesDropdownInput>(input_key);
                     });
                     bp.focus.take_press();
@@ -72,7 +80,7 @@
                 primitives::sp_section_header(ui.painter(), hdr, t!("Game Recording"), s);
                 y = hdr.bottom() + 4.0 * s;
             }
-            let policy_ready = live_scope.is_some() && policy.is_ok() && global_mode != RecordingMode::Off;
+            let policy_ready = recording_scope.is_some() && policy.is_ok() && global_mode != RecordingMode::Off;
             let settings_id = Id::unique(("bp-game-recording-settings", id));
             bp.preferred = Some(if policy_ready { policy_id } else { settings_id });
             let rec_act = if odin_body {
@@ -99,7 +107,13 @@
             };
             let row = Rect::from_min_size(pos2(left, y), vec2(width, if odin_body { card_detail_h } else { row_h }));
             y = row.bottom() + if odin_body { card_gap } else { 0.0 };
+            let policy_input_scope = recording_scope.filter(|_| policy_ready && !focus_rebased
+                && !retired_dropdown && !controller_handoff && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y)
+                .map(|scope| scope.with(policy.ok().and_then(|initial|
+                    GameRecordingPolicy::OPTIONS.iter().position(|p| *p == initial))));
             let policy_act = if !policy_ready {
+                // A disabled/removed row cannot retain an earlier press.
+                ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(policy_id.with("complete-row-input")));
                 // Preserve the actual disabled dropdown well when global Off
                 // (official reference node 55), with a noninteractive cause.
                 if odin_body && row.intersects(clip) {
@@ -130,19 +144,24 @@
                     paint_locked_property(ui, &mut bp.focus, policy_id, row, clip, title, policy_value, odin_body, s);
                 }
                 false
-            } else if odin_body {
-                paint_properties_card_dropdown(ui, &mut bp.focus, policy_id, row, clip, title,
-                    Some(t!("Capture settings")), policy_value, s)
             } else {
-                primitives::sp_row_action(ui, &mut bp.focus, policy_id, row, clip, title,
-                    Some(t!("Capture settings")), Some(policy_value), false, s).activated
+                guarded_complete_property_row(ui, &mut bp.focus, policy_id, row, clip, policy_input_scope, |ui, focus| {
+                    if odin_body {
+                        paint_properties_card_dropdown(ui, focus, policy_id, row, clip, title,
+                            Some(t!("Capture settings")), policy_value, s)
+                    } else {
+                        primitives::sp_row_action(ui, focus, policy_id, row, clip, title,
+                            Some(t!("Capture settings")), Some(policy_value), false, s).activated
+                    }
+                })
             };
-            if policy_act && let (Some(scope), Ok(initial)) = (live_scope, policy) {
+            if policy_act && let (Some(scope), Some(preference_stamp), Ok(initial)) = (live_scope, recording_scope, policy) {
                 // This activation opens a chooser only; no mode or capture write.
                 bp.focus.take_press();
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(key, RecordingPolicyDropdown { owner: scope.owner, app_id: id,
                         visit: scope.visit, initial, frame });
+                    d.insert_temp(preference_stamp_key, preference_stamp);
                     d.remove::<PropertiesDropdownInput>(input_key);
                 });
                 ui.ctx().request_repaint();
