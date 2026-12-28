@@ -372,12 +372,70 @@ fn re5_controller_alert(ctx: &egui::Context, app: &crate::app::SteamApp, active:
     }
 }
 
-fn steam_connection_label(state: &client::State) -> Option<&'static str> {
-    match state.link {
-        client::Link::Offline => Some(t!("Steam offline")),
-        client::Link::Reconnecting { .. } => Some(t!("Reconnecting…")),
-        client::Link::Online => None,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteamConnectionStatus {
+    NotSignedIn, Connecting, OfflineMode, Reconnecting, NetworkUnreachable,
+    ConnectionFailed, Online,
+}
+
+impl SteamConnectionStatus {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::NotSignedIn => t!("Not connected"),
+            Self::Connecting => t!("Connecting to Steam…"),
+            Self::OfflineMode => t!("Offline mode"),
+            Self::Reconnecting => t!("Reconnecting…"),
+            Self::NetworkUnreachable => t!("Network unreachable"),
+            Self::ConnectionFailed => t!("Connection error"),
+            Self::Online => t!("Connected to Steam"),
+        }
     }
+
+    fn notice(self) -> Option<&'static str> {
+        (self!=Self::Online).then(||self.label())
+    }
+
+    fn settings_link(self, authenticated:bool) -> bool {
+        // Navigate to the existing Internet view/review only. While a retry
+        // is pending, the existing original button remains gated by its actor.
+        authenticated && matches!(self,Self::OfflineMode|Self::Reconnecting)
+    }
+}
+
+fn steam_status_from_observations(
+    state:&client::State, error:Option<&str>,
+) -> SteamConnectionStatus {
+    use SteamConnectionStatus as Status;
+    use client::state::Phase;
+    if crate::offline_ui::session_owner(state).is_some() {
+        return match state.link {
+            client::Link::Online => Status::Online,
+            client::Link::Reconnecting { .. } => Status::Reconnecting,
+            client::Link::Offline => Status::OfflineMode,
+        };
+    }
+    if matches!(&state.phase,Phase::Connecting) { return Status::Connecting; }
+    if state.phase == Phase::LoggedOut && let Some(message)=error {
+        // A current saved-login CM failure may carry an explicit route error.
+        // Only those actual network-unreachable/down reasons can say so.
+        // DNS, TLS, timeout and refused/unknown failures prove only failure to
+        // connect to Steam; Wi-Fi/Ethernet availability and raw error strings
+        // are never promoted to proof of Steam or displayed as account data.
+        let lower=message.to_ascii_lowercase();
+        return if lower.contains("network is unreachable") || lower.contains("network is down") {
+            Status::NetworkUnreachable
+        } else { Status::ConnectionFailed };
+    }
+    // Link defaults to Online before authentication (and after a failed
+    // connection reducer reset). That default is not a live CM session.
+    Status::NotSignedIn
+}
+
+pub(crate) fn steam_connection_status(f:&Frame<'_>) -> SteamConnectionStatus {
+    let login = &f.app.login;
+    let error = (!f.app.demo && !login.cancelling && login.signing_in.is_none())
+        .then(|| login.connection_error.as_ref().map(|card|card.message.as_str())).flatten();
+    steam_status_from_observations(&f.app.state,error)
 }
 
 // Never paint a disconnected avatar as online just because a cached Persona
@@ -394,17 +452,18 @@ fn select_header_reason(transport: Option<&str>, radio: impl FnOnce() -> Option<
     transport.map(str::to_owned).or_else(radio).or_else(voice)
 }
 
-fn paint_steam_connection(p: &Painter, layout: &TopBarLayout, text: &str) {
-    let Some(cell) = layout.live.and_then(|cells| cells.reason) else { return; };
+fn steam_connection_badge(p: &Painter, layout: &TopBarLayout, text: &str)
+    -> Option<(Rect,std::sync::Arc<egui::Galley>)> {
+    let cell = layout.live.and_then(|cells| cells.reason)?;
     let cell = cell.intersect(layout.bar_rect).intersect(p.clip_rect());
-    if !cell.is_positive() || text.is_empty() { return; }
+    if !cell.is_positive() || text.is_empty() { return None; }
     let s = layout.status_unit;
     let horizontal = (5.0 * s).min(cell.width() * 0.10);
     let vertical = (2.0 * s).min(cell.height() * 0.10);
     let font = w::font((18.0 * s).max(1.0).min(cell.height() * 0.70));
     let ink = SpPalette::HIGH_EMPHASIS;
     let available = (cell.width() - 4.0 * horizontal).max(0.0);
-    if available <= 0.0 { return; }
+    if available <= 0.0 { return None; }
     // One line in the allocated positive cell, clipping/ellipsis for long
     // localized reasons rather than silently dropping the whole status.
     // Paint directly, not QA line recording: no private query or label log.
@@ -415,11 +474,25 @@ fn paint_steam_connection(p: &Painter, layout: &TopBarLayout, text: &str) {
     let galley = p.layout_job(job);
     let size = vec2((galley.size().x + 2.0 * horizontal).min(cell.width() - 2.0 * horizontal),
         (galley.size().y + 2.0 * vertical).min(cell.height() - 2.0 * vertical));
-    if size.x <= 0.0 || size.y <= 0.0 { return; }
+    if size.x <= 0.0 || size.y <= 0.0 { return None; }
     let r = Rect::from_center_size(cell.center(), size);
-    let p = p.with_clip_rect(r.intersect(cell));
-    p.rect_filled(r, primitives::corner_radius(4.0*s), Color32::from_rgb(65,54,34));
-    p.galley(r.center() - galley.size() * 0.5, galley, ink);
+    Some((r,galley))
+}
+
+fn paint_steam_connection_reason(p:&Painter,layout:&TopBarLayout,text:&str,online:bool) {
+    let Some((r,galley))=steam_connection_badge(p,layout,text) else { return; };
+    let p=p.with_clip_rect(r);
+    // Only an authenticated online label is neutral. Radio/voice/failure
+    // reasons retain the existing warning treatments.
+    let background=if online { Color32::from_rgb(32,47,59) } else { Color32::from_rgb(65,54,34) };
+    p.rect_filled(r,primitives::corner_radius(4.0*layout.status_unit),background);
+    let at=r.center()-galley.size()*0.5;
+    p.galley(at,galley,SpPalette::HIGH_EMPHASIS);
+}
+
+#[cfg(test)]
+fn paint_steam_connection(p:&Painter,layout:&TopBarLayout,text:&str) {
+    paint_steam_connection_reason(p,layout,text,false);
 }
 
 #[cfg(test)]
@@ -1454,6 +1527,94 @@ fn download_worker_hero(worker: CapsuleWorker) -> Id {
     Id::unique(("bp-re5-dl-hero", worker.owner, worker.app, Some((worker.app, worker.job))))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderStatusAction {
+    Settings, Download, Bell, Voice, Avatar, Wifi, Battery, Connection,
+}
+
+impl HeaderStatusAction {
+    const ALL: [Self; 8] = [
+        Self::Settings, Self::Download, Self::Bell, Self::Voice,
+        Self::Avatar, Self::Wifi, Self::Battery, Self::Connection,
+    ];
+}
+
+type HeaderStatusRects = [Option<Rect>; HeaderStatusAction::ALL.len()];
+
+/// Header navigation uses the last frame's focus geometry. A press must not
+/// activate a reflowed cell, or survive a clip/cover, account or visit change.
+#[derive(Clone, Default)]
+struct HeaderStatusGate {
+    frame: Option<u64>,
+    scope: Option<(u64, u64, u64)>,
+    previous: HeaderStatusRects,
+    shown: HeaderStatusRects,
+    pointer: Option<HeaderStatusAction>,
+    connection: Option<(SteamConnectionStatus,u64)>,
+}
+
+impl HeaderStatusGate {
+    #[cfg(test)]
+    fn show(&mut self, frame: u64, scope: (u64, u64, u64), cells: HeaderStatusRects, pressed_at: Option<Pos2>) {
+        self.show_with_connection(frame,scope,cells,pressed_at,None);
+    }
+
+    fn show_with_connection(&mut self, frame: u64, scope: (u64,u64,u64), cells:HeaderStatusRects,
+        pressed_at:Option<Pos2>, connection:Option<(SteamConnectionStatus,u64)>,
+    ) -> bool {
+        let scope_changed=self.scope!=Some(scope);
+        if scope_changed {
+            *self = Self { scope:Some(scope), ..Self::default() };
+        }
+        let connection_changed=scope_changed || self.connection!=connection;
+        if connection_changed {
+            let i=HeaderStatusAction::Connection as usize;
+            self.shown[i]=None;
+            self.previous[i]=None;
+            if self.pointer==Some(HeaderStatusAction::Connection) { self.pointer=None; }
+        }
+        self.connection=connection;
+        if self.frame != Some(frame) {
+            self.previous = if self.frame.is_some_and(|old| old.saturating_add(1) == frame) {
+                self.shown
+            } else {
+                [None; HeaderStatusAction::ALL.len()]
+            };
+            self.frame = Some(frame);
+        }
+        if self.pointer.is_some_and(|action| self.visible(action) != cells[action as usize]) {
+            self.pointer = None;
+        }
+        self.shown = cells;
+        if let Some(pos) = pressed_at {
+            let mut at = HeaderStatusAction::ALL.into_iter()
+                .filter(|&action| self.stable(action) && self.visible(action).is_some_and(|r| r.contains(pos)));
+            self.pointer = at.next().filter(|_| at.next().is_none());
+        }
+        connection_changed
+    }
+
+    fn visible(&self, action: HeaderStatusAction) -> Option<Rect> {
+        self.shown[action as usize]
+    }
+
+    fn stable(&self, action: HeaderStatusAction) -> bool {
+        self.visible(action).is_some() && self.previous[action as usize] == self.visible(action)
+    }
+
+    fn accepts(&self, action: HeaderStatusAction, pointer_click: bool, pointer_at: Option<Pos2>) -> bool {
+        self.stable(action)
+            && (!pointer_click || (self.pointer == Some(action)
+                && self.visible(action).is_some_and(|r| pointer_at.is_some_and(|p| r.contains(p)))))
+    }
+
+    fn activates(&self, action: HeaderStatusAction, hit: &super::super::focus::Hit,
+        pointer_at: Option<Pos2>,
+    ) -> bool {
+        hit.activated && self.accepts(action, hit.response.as_ref().is_some_and(|r| r.clicked()), pointer_at)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HomeStatusLink {
     Wifi,
@@ -1461,6 +1622,13 @@ enum HomeStatusLink {
 }
 
 impl HomeStatusLink {
+    fn action(self) -> HeaderStatusAction {
+        match self {
+            Self::Wifi => HeaderStatusAction::Wifi,
+            Self::Battery => HeaderStatusAction::Battery,
+        }
+    }
+
     fn id(self) -> Id {
         match self {
             Self::Wifi => Id::unique("bp-steam-home-wifi"),
@@ -1485,9 +1653,9 @@ impl HomeStatusLink {
 }
 
 fn visible_header_target(rect: Rect, bar: Rect, clip: Rect) -> Option<Rect> {
-    (primitives::rect_is_finite(rect) && rect.is_positive()
-        && bar.expand(0.01).contains_rect(rect) && clip.expand(0.01).contains_rect(rect))
-        .then_some(rect)
+    // A sliver may paint, but cannot leave a partly hidden action, tooltip,
+    // or D-pad row. Do not expand the clip to register unpainted geometry.
+    header_clipped_cell(rect, bar.intersect(clip)).filter(|&visible| visible == rect)
 }
 
 /// Use the painted cells for direction navigation and taps. SteamUI routes
@@ -1508,25 +1676,39 @@ fn home_status_links(
     })
 }
 
-/// Use the existing Settings and Family View gate; expose static labels only.
-fn draw_home_status_links(
-    bp: &mut BigPicture,
+fn collect_home_status_targets(
+    bp: &BigPicture,
     ui: &Ui,
     layout: &TopBarLayout,
     group: SteamHeaderGroup,
-    now: f64,
-) -> Option<Rect> {
+    clip: Rect,
+    cells: &mut HeaderStatusRects,
+) {
     let page = bp.page();
-    let enabled = ui.is_enabled()
+    let enabled = ui.is_enabled() && ui.is_visible()
         && bp.is_steam_skin()
         && !bp.in_game()
         && page == Page::Tab(Tab::Home)
         && !matches!(group, SteamHeaderGroup::Hidden | SteamHeaderGroup::OverlaySuppressed { .. })
         && active_overlay_kind(bp, ui, &page) == SteamOverlayKind::None;
-    let clip = layout.bar_rect.intersect(ui.clip_rect());
-    let mut focused = None;
     for (link, cell) in home_status_links(layout, enabled) {
-        let Some(visible) = visible_header_target(cell, layout.bar_rect, clip) else { continue; };
+        cells[link.action() as usize] = visible_header_target(cell, layout.bar_rect, clip);
+    }
+}
+
+/// Use the already published geometry and existing Settings gate; expose
+/// static labels without leaking provider values into the QA label.
+fn draw_home_status_links(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    contacts: &HeaderStatusGate,
+    clip: Rect,
+    pointer_at: Option<Pos2>,
+    now: f64,
+) -> Option<(Id, Rect)> {
+    let mut focused = None;
+    for link in [HomeStatusLink::Wifi, HomeStatusLink::Battery] {
+        let Some(visible) = contacts.visible(link.action()) else { continue; };
         let hit = bp.focus.item(ui, link.id(), visible, clip, Place::Bar);
         if let Some(resp) = &hit.response {
             let label = link.label();
@@ -1535,9 +1717,9 @@ fn draw_home_status_links(
         }
         if hit.focused {
             bp.focus.hide_ring();
-            focused = Some(visible);
+            focused = Some((link.id(), visible));
         }
-        if hit.activated {
+        if contacts.activates(link.action(), &hit, pointer_at) {
             // open/Back use the remembered origin, including this Home link.
             bp.open_settings_at(link.section(), now);
             return None;
@@ -1614,7 +1796,8 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let high_contrast = chrome_high_contrast(bp);
     let standard_chrome_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
     let chrome_s = standard_chrome_s.unwrap_or(s);
-    let interactive = !matches!(initial_group, SteamHeaderGroup::OverlaySuppressed { .. });
+    let interactive = ui.is_enabled() && ui.is_visible()
+        && !matches!(initial_group, SteamHeaderGroup::OverlaySuppressed { .. });
     let unread = f.app.state.notification_badge();
     // Scoped current-user data only: never show another scanned profile's VAC status,
     // a group-chat unread count as a DM, or somebody else's group voice presence.
@@ -1640,14 +1823,18 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         settings: settings_alert, support, bell: unread>0, chat:dm_sender.is_some(),
         recording: recording.is_visible(), party, bluetooth: bluetooth.is_visible(),
         battery:battery_percent.is_some(), avatar:signed_in};
-    let shell_label = (!f.app.demo).then(|| select_header_reason(steam_connection_label(&f.app.state),
+    let steam_status=steam_connection_status(f);
+    let shell_label = (!f.app.demo).then(|| select_header_reason(steam_status.notice(),
         || {
             #[cfg(all(target_os="linux",target_arch="aarch64"))]
             { bp.sys_status.header_radio_notice() }
             #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
             { None }
         },
-        || voice.label())).flatten();
+        || voice.label()).or_else(|| (steam_status==SteamConnectionStatus::Online)
+            .then(||steam_status.label().to_owned()))).flatten();
+    let online_reason=steam_status==SteamConnectionStatus::Online
+        && shell_label.as_deref()==Some(steam_status.label());
     let frame_ctx = ui.ctx().clone();
     let frame_time = f.now;
     let launcher_root = steam_skin && !bp.in_game()
@@ -1684,20 +1871,64 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let mut bell_focused = false;
     let mut avatar_focused = false;
     let mut voice_focused = None;
+    let mut connection_focused = None;
     let clip = layout.bar_rect.intersect(ui.clip_rect()).intersect(screen);
     let visible = |rect| visible_header_target(rect, layout.bar_rect, clip);
-    let link = if interactive && ui.is_enabled() && bp.page() == route_page {
+    let link = if interactive {
         layout.download_rect.and_then(visible).and_then(|rect| {
             dl_summary.and_then(|readout| readout.focus_target().map(|worker| (rect, worker, readout.phase)))
         })
     } else { None };
+    use HeaderStatusAction as Status;
+    let mut targets = [None; HeaderStatusAction::ALL.len()];
+    if interactive {
+        targets[Status::Settings as usize] = layout.live.and_then(|cells| cells.settings).and_then(visible);
+        targets[Status::Download as usize] = link.map(|(rect, _, _)| rect);
+        targets[Status::Bell as usize] = visible(layout.bell_rect);
+        if voice_link.is_some() && voice_bar_interactive(bp, ui, &route_page) {
+            targets[Status::Voice as usize] = layout.live.and_then(|cells| cells.party).and_then(visible);
+        }
+        if signed_in {
+            targets[Status::Avatar as usize] = layout.live.and_then(|cells| cells.avatar_hit).and_then(visible);
+        }
+        collect_home_status_targets(bp, ui, &layout, initial_group, clip, &mut targets);
+        if launcher_root && route_page!=Page::Settings
+            && active_overlay_kind(bp,ui,&route_page)==SteamOverlayKind::None
+            && steam_status.settings_link(signed_in)
+            && shell_label.as_deref()==Some(steam_status.label())
+            && layout.live.and_then(|cells|cells.reason).and_then(visible).is_some()
+            && let Some((rect,_))=steam_connection_badge(ui.painter(),&layout,steam_status.label())
+            // At extreme compression this is a passive explanation, not a
+            // tiny ellipsis hotspot; the ordinary Wi-Fi/Settings path remains.
+            && rect.width()>=32.0 && rect.height()>=24.0
+        {
+            // The actual painted pill, not the allocated text lane, owns the action.
+            targets[Status::Connection as usize]=visible(rect);
+        }
+    }
     let gate_id = top_download_id().with("same-worker");
     let mut gate = ui.ctx().data(|data| data.get_temp::<DownloadLinkGate>(gate_id)).unwrap_or_default();
-    let (primary_pressed, primary_down, pointer_at) = ui.input(|i| (
-        i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(),
+    let (primary_down, pressed_at, pointer_at) = ui.input(|i| (
+        i.pointer.primary_down(),
+        i.pointer.primary_pressed().then(|| i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+            _ => None,
+        })).flatten(),
+        i.pointer.interact_pos(),
     ));
+    let visit = bp.page_focus_epoch;
+    let contacts_id = Id::unique("bp-header-status-contacts").with(ui.ctx().viewport_id());
+    let mut contacts = ui.ctx().data(|data| data.get_temp::<HeaderStatusGate>(contacts_id)).unwrap_or_default();
+    let connection_id=Id::unique("bp-steam-connection-settings");
+    let connection_key=targets[Status::Connection as usize].map(|_|(steam_status,f.app.qam_identity_epochs().0));
+    let changed=contacts.show_with_connection(ui.ctx().cumulative_frame_nr(),
+        (visit, owner, f.app.state.launch_epoch),targets,pressed_at,connection_key);
+    if bp.focus.current==Some(connection_id) && (changed || contacts.visible(Status::Connection).is_none()) {
+        bp.focus.current=None;
+    }
+    let mut register_right = interactive;
 
-    if interactive && ui.is_enabled() {
+    if interactive {
         let search_clip = screen.intersect(ui.clip_rect());
         let search_container = if layout.bar_rect.contains_rect(layout.search_rect) { layout.bar_rect } else { screen };
         if layout.live.is_some_and(|cells| matches!(cells.left, Re5Left::Icon | Re5Left::Expanded))
@@ -1708,6 +1939,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             bp.focus.hide_ring();
         }
         if search_hit.activated {
+            register_right = false;
             if route_page == Page::Search {
                 bp.search_osk_open = true;
                 bp.osk.reset_focus();
@@ -1717,7 +1949,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         }
 
         }
-        if let Some(rect) = layout.live.and_then(|cells|cells.settings).and_then(visible) {
+        if register_right && let Some(rect) = contacts.visible(Status::Settings) {
             let hit = bp.focus.item(ui, top_settings_id(), rect, clip, Place::Bar);
             if let Some(resp) = &hit.response {
                 resp.widget_info(|| {
@@ -1727,17 +1959,39 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             if hit.focused {
                 bp.focus.hide_ring();
             }
-            if hit.activated && bp.page() == route_page {
+            if contacts.activates(Status::Settings, &hit, pointer_at) {
+                register_right = false;
                 bp.open(Page::Settings, f.now);
             }
             gear_focused = hit.focused.then_some(rect);
         }
 
-        let link = link.filter(|_| bp.page() == route_page);
+        if register_right && let Some(rect)=contacts.visible(Status::Connection) {
+            let hit=bp.focus.item(ui,connection_id,rect,clip,Place::Bar);
+            if let Some(response)=&hit.response {
+                let label=steam_status.label();
+                response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,true,label));
+                if contacts.stable(Status::Connection) {
+                    let _=response.clone().on_hover_text(format!("{} · {}",label,t!("Internet")));
+                }
+                super::super::qa_state::record_focus_label(connection_id,rect,label);
+            }
+            if hit.focused { bp.focus.hide_ring(); connection_focused=Some(rect); }
+            if contacts.activates(Status::Connection,&hit,pointer_at)
+                && steam_connection_status(f)==steam_status
+                && crate::offline_ui::session_owner(&f.app.state)==Some(owner)
+                && f.app.qam_identity_epochs().0==connection_key.map(|(_,login)|login).unwrap_or_default()
+                && super::super::handoff::focused(ui.ctx())
+            {
+                register_right=false;
+                bp.open_settings_at(super::super::settings::INTERNET,f.now);
+            }
+        }
+
+        let link = link.filter(|_| register_right);
         gate.show(ui.ctx().cumulative_frame_nr(), link.map(|(_, worker, _)| worker));
-        if primary_pressed {
-            gate.pointer = link.filter(|(rect, _, _)| pointer_at.is_some_and(|p| rect.contains(p)))
-                .map(|(_, worker, _)| worker);
+        if let Some(pos) = pressed_at {
+            gate.pointer = link.filter(|(rect, _, _)| rect.contains(pos)).map(|(_, worker, _)| worker);
         }
         if let Some((dl_rect, worker, phase)) = link {
             // A replacement app (including a new job of the same app) must
@@ -1751,12 +2005,16 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             let pointer_click = dl_hit.response.as_ref().is_some_and(|r| r.clicked());
             if let Some(response) = &dl_hit.response {
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t!("Downloads")));
-                let _ = response.clone().on_hover_text(capsule_status(phase));
+                if contacts.stable(Status::Download) && pointer_at.is_some_and(|p| dl_rect.contains(p)) {
+                    let _ = response.clone().on_hover_text(capsule_status(phase));
+                }
                 super::super::qa_state::record_focus_label(top_download_id(), dl_rect, t!("Downloads"));
             }
-            if dl_hit.activated && gate.accepts(worker, pointer_click)
+            if contacts.activates(Status::Download, &dl_hit, pointer_at)
+                && gate.accepts(worker, pointer_click)
                 && header_download(f).and_then(|r| r.focus_target()) == Some(worker)
             {
+                register_right = false;
                 bp.switch_tab(Tab::Downloads, f.now, true);
                 if bp.page() == Page::Tab(Tab::Downloads) {
                     let scroll_key = format!("{}/page", bp.page().key());
@@ -1768,20 +2026,20 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
             }
         }
 
-        if let Some(rect) = visible(layout.bell_rect) {
+        if register_right && let Some(rect) = contacts.visible(Status::Bell) {
         let bell_hit = bp.focus.item(ui, top_bell_id(), rect, clip, Place::Bar);
         bell_focused = bell_hit.focused;
         if bell_hit.focused {
             bp.focus.hide_ring();
         }
-        if bell_hit.activated {
+        if contacts.activates(Status::Bell, &bell_hit, pointer_at) {
+            register_right = false;
             bp.open_quick_access(&ui.ctx().clone(), quick_access::Section::Notifications, f.now);
         }
 
         }
-        if let Some(link) = voice_link
-            && bp.page() == route_page && voice_bar_interactive(bp, ui, &route_page)
-            && let Some(rect) = layout.live.and_then(|cells| cells.party).and_then(visible)
+        if register_right && let Some(link) = voice_link
+            && let Some(rect) = contacts.visible(Status::Voice)
         {
             let id = top_voice_id();
             let hit = bp.focus.item(ui, id, rect, clip, Place::Bar);
@@ -1790,34 +2048,39 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
                 super::super::qa_state::record_focus_label(id, rect, link.label());
             }
             if hit.focused { bp.focus.hide_ring(); voice_focused = Some(rect); }
-            if hit.activated { bp.open_voice(&f.app.state, link.route, f.now, true); }
+            if contacts.activates(Status::Voice, &hit, pointer_at) {
+                register_right = false;
+                bp.open_voice(&f.app.state, link.route, f.now, true);
+            }
         }
 
         // An anonymous avatar is a status icon, not a dead-end profile button.
-        if f.app.state.steam_id != 0
-            && let Some(rect) = visible(layout.live.and_then(|c| c.avatar_hit).unwrap_or(layout.avatar_rect))
+        if register_right && let Some(rect) = contacts.visible(Status::Avatar)
         {
             let hit = bp.focus.item(ui, top_avatar_id(), rect, clip, Place::Bar);
             if hit.focused {
                 bp.focus.hide_ring();
             }
-            if hit.activated {
-                bp.open(Page::Profile(f.app.state.steam_id), f.now);
+            if contacts.activates(Status::Avatar, &hit, pointer_at) {
+                register_right = false;
+                bp.open(Page::Profile(owner), f.now);
             }
             avatar_focused = hit.focused;
         }
     }
 
-    if !interactive || !ui.is_enabled() {
+    if !interactive {
         gate.show(ui.ctx().cumulative_frame_nr(), None);
     }
     if !primary_down { gate.pointer = None; }
     ui.ctx().data_mut(|data| data.insert_temp(gate_id, gate));
-    let status_focus = if bp.page() == route_page {
-        draw_home_status_links(bp, ui, &layout, initial_group, f.now)
+    let status_focus = if register_right {
+        draw_home_status_links(bp, ui, &contacts, clip, pointer_at, f.now)
     } else {
         None
     };
+    if !primary_down { contacts.pointer = None; }
+    ui.ctx().data_mut(|data| data.insert_temp(contacts_id, contacts));
 
     // Focus activation can open QAM or navigate in this frame. Re-resolve the live
     // `<Header>` group before painting the backdrop and left slot.
@@ -1883,9 +2146,20 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     // A route/focus change must be reflected in this same frame. Search uses its
     // active light field immediately; drawers keep the icon but register no hit.
 
-    let focus_in_bar =
-        !suppressed && (search_active || gear_focused.is_some() || dl_focused || bell_focused
-            || avatar_focused || status_focus.is_some() || voice_focused.is_some());
+    let retain_status_focus = !suppressed && page == route_page && group == initial_group
+        && bp.page_focus_epoch == visit && paint_layout == layout;
+    let current = bp.focus.current;
+    let dl_focused = retain_status_focus && dl_focused && current == Some(top_download_id());
+    let bell_focused = retain_status_focus && bell_focused && current == Some(top_bell_id());
+    let avatar_focused = retain_status_focus && avatar_focused && current == Some(top_avatar_id());
+    let focus_cell = retain_status_focus.then(|| {
+        status_focus.filter(|(id, _)| current == Some(*id)).map(|(_, rect)| rect)
+            .or(voice_focused.filter(|_| current == Some(top_voice_id())))
+            .or(connection_focused.filter(|_|current==Some(connection_id)))
+            .or(gear_focused.filter(|_| current == Some(top_settings_id())))
+    }).flatten();
+    let focus_in_bar = !suppressed
+        && (search_active || dl_focused || bell_focused || avatar_focused || focus_cell.is_some());
     let raw_bg_opacity = if focus_in_bar {
         1.0
     } else {
@@ -2026,12 +2300,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance, None);
     if !f.app.demo && !suppressed {
         if let Some(label) = shell_label.as_deref() {
-            paint_steam_connection(&p, &paint_layout, label);
+            paint_steam_connection_reason(&p,&paint_layout,label,online_reason);
         }
     }
-    if let Some(rect) = status_focus.or(voice_focused).or(gear_focused)
-        .filter(|_| !suppressed && page == route_page)
-    {
+    if let Some(rect) = focus_cell {
         let inset = (paint_layout.status_unit * 2.0).min(rect.width().min(rect.height()) * 0.15);
         p.with_clip_rect(rect).rect_stroke(
             rect.shrink(inset),
@@ -2745,11 +3017,20 @@ mod tests {
                     bp.skin.set_skin(ActiveSkin::SteamGameMode);
                     assert_eq!(bp.page(), home);
                     if !tap { bp.focus.current = Some(link.id()); }
-                    let run = |bp: &mut BigPicture, events, activate| {
+                    let mut contacts = HeaderStatusGate::default();
+                    let mut run = |bp: &mut BigPicture, events, activate| {
                         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                             bp.focus.begin(ui, None, activate);
                             let group = resolve_header_group(bp, ui, &home, false);
-                            draw_home_status_links(bp, ui, &layout, group, 1.0);
+                            let clip = layout.bar_rect.intersect(ui.clip_rect());
+                            let mut cells = [None; HeaderStatusAction::ALL.len()];
+                            collect_home_status_targets(bp, ui, &layout, group, clip, &mut cells);
+                            let (pressed, at) = ui.input(|i| (
+                                i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten(),
+                                i.pointer.interact_pos(),
+                            ));
+                            contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, pressed);
+                            draw_home_status_links(bp, ui, &contacts, clip, at, 1.0);
                         });
                         out.textures_delta.clear();
                     };
@@ -2805,7 +3086,13 @@ mod tests {
                         ], ..Default::default()
                     }, |ui| {
                         bp.focus.begin(ui, None, true);
-                        assert!(draw_home_status_links(&mut bp, ui, &layout, group, 1.0).is_none());
+                        let clip = layout.bar_rect.intersect(ui.clip_rect());
+                        let mut cells = [None; HeaderStatusAction::ALL.len()];
+                        collect_home_status_targets(&bp, ui, &layout, group, clip, &mut cells);
+                        assert!(cells.iter().all(Option::is_none));
+                        let mut contacts = HeaderStatusGate::default();
+                        contacts.show(ui.ctx().cumulative_frame_nr(), (bp.page_focus_epoch, 0, 0), cells, Some(pos));
+                        assert!(draw_home_status_links(&mut bp, ui, &contacts, clip, Some(pos), 1.0).is_none());
                     });
                     out.textures_delta.clear();
                 }
@@ -2839,6 +3126,90 @@ mod tests {
             assert!(on.bar_rect.contains_rect(bt));
             assert!(!bt.intersect(on.wifi_rect).is_positive());
             assert!(!bt.intersect(on.recording_rect.unwrap()).is_positive());
+        }
+    }
+
+    #[test]
+    fn w41_right_header_reflow_retires_the_old_contact_and_controller_edge() {
+        let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(1353.5, 761.5));
+        let title = Re5Left::Title;
+        let download = HeaderStatusAction::Download;
+        let mut flags = Re5Indicators { download: true, battery: true, avatar: true, ..Default::default() };
+        for scale in [1.42, 1.50] {
+            flags.bell = false;
+            flags.recording = false;
+            let before = re5_header_layout_with_reason(screen, scale, title, flags, true, None);
+            flags.bell = true;
+            flags.recording = true;
+            // A synthetic offline reason now shares the real allocator with title and status.
+            let after = re5_header_layout_with_reason(screen, scale, title, flags, true, Some(340.0));
+            let old = before.download_rect.unwrap();
+            let new = after.download_rect.unwrap();
+            let common = old.intersect(new);
+            assert!(common.is_positive() && old != new,
+                "a held coordinate can stay inside the same worker's moved capsule");
+            assert!(after.search_rect.right() <= after.live.unwrap().reason.unwrap().left());
+            let mut g = HeaderStatusGate::default();
+            let scope = (10, 20, 30);
+            let cells = |l: &TopBarLayout, clip: Rect| {
+                let mut row = [None; HeaderStatusAction::ALL.len()];
+                row[download as usize] = l.download_rect
+                    .and_then(|r| visible_header_target(r, l.bar_rect, clip));
+                row
+            };
+            g.show(1, scope, cells(&before, screen), None);
+            g.show(2, scope, cells(&before, screen), Some(common.center()));
+            assert!(g.accepts(download, true, Some(common.center())));
+            g.show(3, scope, cells(&after, screen), None);
+            assert!(!g.accepts(download, true, Some(common.center())));
+            assert!(!g.accepts(download, false, None));
+            g.show(4, scope, cells(&after, screen), None);
+            assert!(!g.accepts(download, true, Some(common.center())), "no resurrection of the held contact");
+            assert!(g.accepts(download, false, None), "a fresh controller press works on settled geometry");
+            g.show(5, scope, cells(&after, screen), Some(new.center()));
+            assert!(g.accepts(download, true, Some(new.center())));
+            assert!(!g.accepts(download, true, Some(new.right_center() + vec2(2.0, 0.0))));
+            let cropped = screen.with_max_x(new.right() - 1.0);
+            g.show(6, scope, cells(&after, cropped), None);
+            assert_eq!(g.visible(download), None);
+            g.show(7, scope, cells(&after, screen), None);
+            assert!(!g.accepts(download, true, Some(new.center())));
+            assert!(!g.accepts(download, false, None));
+            g.show(8, scope, cells(&before, screen), Some(common.center()));
+            assert!(!g.accepts(download, true, Some(common.center())), "press during reflow is not armed");
+            g.show(9, scope, cells(&before, screen), None);
+            assert!(!g.accepts(download, true, Some(common.center())), "settling cannot rearm the rejected touch");
+            g.show(10, (11, 20, 30), cells(&before, screen), None);
+            assert!(!g.accepts(download, false, None), "a new visit cannot inherit an old edge");
+        }
+    }
+
+    #[test]
+    fn w41_header_readings_fit_only_within_the_visible_clip_or_are_not_painted() {
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0));
+        let nominal = Rect::from_min_size(pos2(30.0, 20.0), vec2(80.0, 40.0));
+        for scale in [1.42, 1.50] {
+            for label in ["100%", "97%", "23:59"] {
+                let clip = Rect::from_min_max(pos2(78.0, 20.0), nominal.max);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    paint_complete_header_text(&ui.painter().with_clip_rect(clip), nominal, label,
+                        w::font_medium(16.0 * scale), SpPalette::HIGH_EMPHASIS, false);
+                    let tiny = Rect::from_min_size(nominal.min, vec2(0.01, 0.01));
+                    paint_complete_header_text(&ui.painter().with_clip_rect(tiny), nominal, "1% IMPOSSIBLE",
+                        w::font_medium(16.0 * scale), SpPalette::HIGH_EMPHASIS, false);
+                });
+                out.textures_delta.clear();
+                let text = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => Some(t),
+                    _ => None,
+                }).expect("complete reading at available width");
+                assert!(!text.galley.elided);
+                assert!(clip.expand(0.51).contains_rect(text.visual_bounding_rect()));
+                assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    if t.galley.job.text.contains("IMPOSSIBLE"))));
+            }
         }
     }
 
@@ -5107,14 +5478,96 @@ mod tests {
     }
 
     #[test]
+    fn w42_steam_header_status_requires_actual_auth_and_current_failure_card() {
+        use SteamConnectionStatus as S;
+        let mut state=client::State::default();
+        assert_eq!(state.link,client::Link::Online);
+        assert_eq!(steam_status_from_observations(&state,None),S::NotSignedIn);
+        assert_eq!(steam_status_from_observations(&state,Some("Network is unreachable (os error 101)")),S::NetworkUnreachable);
+        assert_eq!(steam_status_from_observations(&state,Some("network is down")),S::NetworkUnreachable);
+        for error in ["connection refused","DNS error","TLS clock skew","timeout"] {
+            assert_eq!(steam_status_from_observations(&state,Some(error)),S::ConnectionFailed);
+        }
+        state.phase=client::state::Phase::Connecting;
+        assert_eq!(steam_status_from_observations(&state,Some("network is unreachable")),S::Connecting);
+        state.phase=client::state::Phase::LoggedIn;
+        state.account="fixture".into();state.steam_id=7;
+        for (link,expected) in [(client::Link::Offline,S::OfflineMode),
+            (client::Link::Reconnecting{attempt:2,retry_in:1},S::Reconnecting),
+            (client::Link::Online,S::Online)] {
+            state.link=link;
+            // An old login error is not a current authenticated channel result.
+            assert_eq!(steam_status_from_observations(&state,Some("network is unreachable")),expected);
+        }
+        assert!(S::OfflineMode.settings_link(true));
+        assert!(S::Reconnecting.settings_link(true));
+        assert!(!S::Online.settings_link(true));
+        assert!(!S::OfflineMode.settings_link(false));
+    }
+
+    #[test]
+    fn w42_same_rectangle_connection_state_or_login_change_retires_contact() {
+        use HeaderStatusAction as A;
+        use SteamConnectionStatus as S;
+        let mut gate=HeaderStatusGate::default();
+        let r=Rect::from_min_size(pos2(20.0,4.0),vec2(70.0,35.0));
+        let mut cells=[None;A::ALL.len()]; cells[A::Connection as usize]=Some(r);
+        let scope=(1,7,9);
+        let key=Some((S::OfflineMode,4));
+        assert!(gate.show_with_connection(1,scope,cells,None,key));
+        assert!(!gate.show_with_connection(2,scope,cells,Some(r.center()),key));
+        assert!(gate.accepts(A::Connection,true,Some(r.center())));
+        assert!(gate.show_with_connection(3,scope,cells,None,Some((S::Reconnecting,4))));
+        assert!(!gate.accepts(A::Connection,true,Some(r.center())));
+        assert!(!gate.accepts(A::Connection,false,None));
+        gate.show_with_connection(4,scope,cells,Some(r.center()),Some((S::Reconnecting,4)));
+        assert!(gate.accepts(A::Connection,true,Some(r.center())));
+        gate.show_with_connection(5,scope,cells,None,Some((S::Reconnecting,5)));
+        assert!(!gate.accepts(A::Connection,true,Some(r.center())));
+        gate.show_with_connection(6,scope,[None;A::ALL.len()],None,None);
+        assert!(gate.visible(A::Connection).is_none());
+        assert!(!gate.accepts(A::Connection,false,None));
+    }
+
+    #[test]
+    fn w42_connection_reason_pill_stays_in_its_own_cell_at_native_ui_scales() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let flags=Re5Indicators {controller:true, download:true, settings:true, support:true,
+            bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true};
+        for s in [1.0,1.25,1.5] {
+            for width in [360.0,500.0,1353.5] {
+                let screen=Rect::from_min_size(Pos2::ZERO,vec2(width,761.5));
+                let _=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+                    let layout=re5_header_layout_with_reason(screen,s,Re5Left::Icon,flags,true,Some(170.0*s));
+                    let Some(reason)=layout.live.and_then(|live|live.reason) else {return;};
+                    for label in ["Offline mode","Reconnecting…","Network unreachable","Connection error","Connected to Steam"] {
+                        if let Some((rect,_))=steam_connection_badge(ui.painter(),&layout,label) {
+                            assert!(reason.contains_rect(rect));
+                            assert!(layout.bar_rect.contains_rect(rect));
+                            for slot in [layout.search_rect,layout.wifi_rect,layout.bell_rect,
+                                layout.clock_rect,layout.avatar_rect] {
+                                assert!(!slot.intersect(rect).is_positive());
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
     fn w29_transport_reason_priority_is_lazy_and_steam_offline_wins_over_wifi() {
         let mut state = client::State::default();
+        state.phase=client::state::Phase::LoggedIn;
+        state.steam_id=7;
+        state.account="fixture".into();
         state.link = client::Link::Offline;
-        let offline = steam_connection_label(&state).unwrap();
+        let offline=steam_status_from_observations(&state,None).notice().unwrap();
         assert_eq!(select_header_reason(Some(offline), || panic!("radio must not override Steam"),
             || panic!("voice must not override Steam")).as_deref(), Some(offline));
         state.link = client::Link::Online;
-        assert_eq!(select_header_reason(steam_connection_label(&state), || Some("wifi reason".into()),
+        assert_eq!(select_header_reason(steam_status_from_observations(&state,None).notice(), || Some("wifi reason".into()),
             || panic!("voice must not override radio")).as_deref(), Some("wifi reason"));
         assert_eq!(select_header_reason(None, || None, || Some("voice notice".into())).as_deref(), Some("voice notice"));
         assert!(select_header_reason(None, || None, || None).is_none());
