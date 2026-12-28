@@ -93,8 +93,11 @@ fn preview_key()->Id { Id::new("owned-startup-movie-preview") }
 pub(crate) fn request_preview(ctx:&Context,owner:u64,epoch:u64,visit:u64,id:u64,app_id:model::AppId,url:&str) {
     if owner==0 || epoch==0 || id==0 || app_id==0 || ctx.viewport_id()!=egui::ViewportId::ROOT
         || ctx.will_discard() || ctx.current_pass_index()!=0 {return;}
+    // Context::data_mut holds its exclusive lock. Snapshot the frame
+    // before taking that lock; even a read-only frame getter re-enters it.
+    let frame=ctx.cumulative_frame_nr();
     ctx.data_mut(|d|d.insert_temp(preview_key(),Preview {scope:Scope{owner,epoch},visit,
-        choice:Choice{id,app_id,url:url.to_owned()},frame:ctx.cumulative_frame_nr()}));
+        choice:Choice{id,app_id,url:url.to_owned()},frame}));
     ctx.request_repaint();
 }
 fn take_preview(ctx:&Context,scope:Scope,last:Option<Scope>,preview_visit:Option<u64>)->Option<Preview> {
@@ -335,6 +338,58 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w50_preview_context_ticket_is_next_frame_only_and_consumed_or_retired() {
+        let ctx=Context::default();
+        let scope=Scope {owner:41,epoch:7};
+        let visit=13;
+        let id=8;
+        let app_id=10;
+        let witness="synthetic comparison witness";
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx=ui.ctx();
+            for (owner,epoch,id,app_id) in [(0,7,8,10),(41,0,8,10),(41,7,0,10),(41,7,8,0)] {
+                request_preview(ctx,owner,epoch,visit,id,app_id,witness);
+                assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
+            }
+            // Invoke the actual writer on egui's live Context, not the pure
+            // preview_cause surrogate. No player, decoder or IO is constructed.
+            let frame=ctx.cumulative_frame_nr();
+            request_preview(ctx,scope.owner,scope.epoch,visit,id,app_id,witness);
+            let saved=ctx.data(|d|d.get_temp::<Preview>(preview_key())).expect("actual ticket");
+            assert_eq!((saved.scope,saved.visit,saved.frame),(scope,visit,frame));
+            assert_eq!(saved.choice,Choice{id,app_id,url:witness.into()});
+            assert!(take_preview(ctx,scope,Some(scope),Some(visit)).is_none());
+            assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_some());
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx=ui.ctx();
+            let accepted=take_preview(ctx,scope,Some(scope),Some(visit)).expect("fresh next frame");
+            assert_eq!(accepted.choice,Choice{id,app_id,url:witness.into()});
+            assert!(take_preview(ctx,scope,Some(scope),Some(visit)).is_none());
+            request_preview(ctx,scope.owner,scope.epoch,visit,id,app_id,witness);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx=ui.ctx();
+            let next=Scope{owner:scope.owner,epoch:scope.epoch+1};
+            assert!(take_preview(ctx,next,Some(scope),Some(visit)).is_none());
+            assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
+            request_preview(ctx,scope.owner,scope.epoch,visit,id,app_id,witness);
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx=ui.ctx();
+            assert!(take_preview(ctx,scope,Some(scope),Some(visit+1)).is_none());
+            assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
+            let mut runtime=Runtime::default();
+            request_preview(ctx,scope.owner,scope.epoch,visit,id,app_id,witness);
+            runtime.hide(ctx);
+            assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
+            request_preview(ctx,scope.owner,scope.epoch,visit,id,app_id,witness);
+            runtime.retire(ctx);
+            assert!(ctx.data(|d|d.get_temp::<Preview>(preview_key())).is_none());
+        }).textures_delta.clear();
+    }
+
     #[test]
     fn w49_launch_once_and_confirmed_wake_does_not_cross_login() {
         let old=Scope { owner:1,epoch:2 };
