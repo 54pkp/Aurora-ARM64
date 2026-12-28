@@ -247,7 +247,7 @@ impl LayerReport {
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Option<LayerReport> {
     let (app, revision) = launch;
-    if app == 0 || raw.len() > 128 * 1024 { return None; }
+    if app == 0 || revision == 0 || raw.len() > 128 * 1024 { return None; }
     let report: serde_json::Value = serde_json::from_slice(raw).ok()?;
     let expected = app.to_string();
     if report.get("app_id")?.as_str()? != expected.as_str() { return None; }
@@ -296,7 +296,7 @@ impl FrameGenSnapshot {
     pub(super) fn measured_for(
         &self, launch: Option<(model::AppId, u64)>, now: std::time::SystemTime,
     ) -> Option<LayerReport> {
-        let required = launch.filter(|(app, _)| *app != 0)?;
+        let required = launch.filter(|(app, revision)| *app != 0 && *revision != 0)?;
         let (recorded, report) = self.report?;
         (self.launch == Some(required) && report.launch == required
             && now.duration_since(recorded).ok()? <= HUD_MAX_AGE)
@@ -595,24 +595,48 @@ struct Observed {
 }
 
 impl Observed {
-    fn current(self, launch: Launch, now: std::time::Instant) -> bool {
-        self.launch == launch && now.checked_duration_since(self.at).is_some_and(|age| age <= HUD_MAX_AGE)
+    fn expires(self, launch: Launch, now: std::time::Instant) -> Option<std::time::Instant> {
+        let expires = self.at.checked_add(HUD_MAX_AGE)?;
+        (self.launch == launch && self.at <= now && now < expires).then_some(expires)
+    }
+}
+
+#[derive(Default)]
+struct ReportLifetime {
+    // Keep a tombstone for the last rejected/expired mtime. A repaint or an
+    // identical file at the next poll is not a new sample, even after a
+    // SystemTime correction. Files with a new mtime still go through the
+    // producer, launch, scope-start and ownership checks in read_layer_report.
+    last: Option<(Launch, std::time::SystemTime, Option<std::time::Instant>)>,
+}
+
+impl ReportLifetime {
+    fn retire(&mut self) {
+        if let Some((_, _, expiry)) = self.last.as_mut() { *expiry = None; }
     }
 
-    fn layer_for(self, launch: Launch, now: std::time::Instant, wall: std::time::SystemTime) -> Option<LayerReport> {
-        self.current(launch, now).then_some(())?;
-        self.layer.filter(|(ts, r)| r.launch == launch
-            && wall.duration_since(*ts).is_ok_and(|age| age <= HUD_MAX_AGE)).map(|(_, r)| r)
-    }
-
-    fn for_launch(self, launch: Launch, now: std::time::Instant, wall: std::time::SystemTime) -> StandaloneMetrics {
-        if !self.current(launch, now) { return StandaloneMetrics::default(); }
-        let layer = self.layer_for(launch, now, wall);
-        StandaloneMetrics {
-            output_fps: layer.and_then(|r| r.output_mfps).map(|n| n as f32 / 1000.0),
-            generated: layer.and_then(|r| r.generated_count),
-            direct: self.direct,
-        }
+    fn read(
+        &mut self, layer: Option<(std::time::SystemTime, LayerReport)>,
+        launch: Launch, now: std::time::Instant, wall: std::time::SystemTime,
+        observed_until: Option<std::time::Instant>,
+    ) -> Option<(LayerReport, std::time::Instant)> {
+        let Some((timestamp, report)) = layer.filter(|(_, report)| report.launch == launch) else {
+            self.retire();
+            return None;
+        };
+        let observed_expiry = observed_until.and_then(|until| {
+            let age = wall.duration_since(timestamp).ok()?;
+            let remaining = HUD_MAX_AGE.checked_sub(age)?;
+            now.checked_add(remaining).map(|deadline| deadline.min(until))
+        });
+        let expires = match self.last {
+            Some((owner, previous, expiry)) if owner == launch && previous == timestamp => {
+                expiry.zip(observed_expiry).map(|(old, new)| old.min(new))
+            }
+            _ => observed_expiry,
+        }.filter(|&until| now < until);
+        self.last = Some((launch, timestamp, expires));
+        expires.map(|until| (report, until))
     }
 }
 
@@ -640,6 +664,7 @@ pub(crate) struct StandaloneHudSampler {
     scope_started: Option<std::time::SystemTime>,
     last_poll: Option<std::time::Instant>,
     observed: Option<Observed>,
+    report_lifetime: ReportLifetime,
     pending: Option<(tokio::sync::oneshot::Receiver<Observed>, tokio::task::JoinHandle<()>)>,
 }
 
@@ -649,6 +674,7 @@ impl StandaloneHudSampler {
         self.output_generation = None;
         self.scope_started = None;
         self.observed = None;
+        self.report_lifetime.retire();
         if let Some((_, task)) = self.pending.take() { task.abort(); }
     }
 
@@ -684,13 +710,41 @@ impl StandaloneHudSampler {
         }
     }
 
+    fn readout_at(&mut self, launch: Launch, now: std::time::Instant, wall: std::time::SystemTime)
+        -> (StandaloneMetrics, Option<LayerReport>, Option<std::time::Instant>)
+    {
+        let observed_until = self.observed.and_then(|value| value.expires(launch, now));
+        let layer = self.report_lifetime.read(self.observed.and_then(|value| value.layer),
+            launch, now, wall, observed_until);
+        let direct = observed_until.and(self.observed.and_then(|value| value.direct));
+        let expires = layer.map(|(_, until)| until).into_iter()
+            .chain(observed_until.filter(|_| direct.is_some())).min();
+        let report = layer.map(|(report, _)| report);
+        if observed_until.is_none() { self.observed = None; }
+        (StandaloneMetrics {
+            output_fps: report.and_then(|r| r.output_mfps).map(|n| n as f32 / 1000.0),
+            generated: report.and_then(|r| r.generated_count),
+            direct,
+        }, report, expires)
+    }
+
+    fn next_repaint_at(&self, expires: Option<std::time::Instant>) -> Option<std::time::Instant> {
+        let next_poll = if self.pending.is_none() {
+            self.last_poll.and_then(|at| at.checked_add(HUD_INTERVAL))
+        } else {
+            None
+        };
+        next_poll.into_iter().chain(expires).min()
+    }
+
     fn sample_scoped(&mut self, launch: Option<Launch>, output_generation: Option<u64>,
         read: StandaloneRead, rt: &tokio::runtime::Runtime, ctx: &egui::Context) -> StandaloneMetrics {
         use tokio::sync::oneshot::error::TryRecvError;
         use crate::bigpicture::perf_hud_layout::{HudObservation, stage_standalone_observation};
         stage_standalone_observation(ctx, None);
+        let launch = launch.filter(|(app, revision)| *app != 0 && *revision != 0);
         self.select_scope(launch, output_generation, read, std::time::SystemTime::now());
-        let Some(key) = launch.filter(|(id, _)| *id != 0) else { return StandaloneMetrics::default() };
+        let Some(key) = launch else { return StandaloneMetrics::default() };
         if !cfg!(target_os = "linux") { return StandaloneMetrics::default(); }
         let now = std::time::Instant::now();
         if let Some((rx, _)) = &mut self.pending {
@@ -712,9 +766,14 @@ impl StandaloneHudSampler {
             });
             self.pending = Some((rx, task));
         }
-        let wall = std::time::SystemTime::now();
-        let metrics = self.observed.map(|v| v.for_launch(key, now, wall)).unwrap_or_default();
-        if let Some(r) = self.observed.and_then(|v| v.layer_for(key, now, wall)) {
+        let (metrics, report, expires) = self.readout_at(key, now, std::time::SystemTime::now());
+        // Passive HUDs need not get another input or present. Schedule the
+        // next bounded poll and clearing presentation without depending on the
+        // numeric value changing. An in-flight worker already wakes on return.
+        if let Some(next) = self.next_repaint_at(expires) {
+            ctx.request_repaint_after_for(next.saturating_duration_since(now), ctx.viewport_id());
+        }
+        if let Some(r) = report {
             stage_standalone_observation(ctx, Some(HudObservation { launch: key,
                 native_mfps: r.native_mfps, output_mfps: r.output_mfps, generated: r.generated_count,
                 upscale: r.upscale(), direct: metrics.direct }));
@@ -789,18 +848,17 @@ fn panel_scanout(raw: &[u8]) -> Option<bool> {
 /// Mask only that frame-local optional input during the standalone paint.
 /// Do not mutate the QAM collector or publish a standalone result into it.
 pub(crate) fn with_standalone_snapshot<R>(ctx: &egui::Context, paint: impl FnOnce() -> R) -> R {
-    use crate::bigpicture::perf_hud_layout::HudObservation;
-    type Saved = ((egui::ViewportId, u64), Option<HudObservation>);
+    use crate::bigpicture::perf_hud_layout::{StampedHud, hud_paint_stamp};
     let key = egui::Id::unique("w22-scoped-hud");
-    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let stamp = hud_paint_stamp(ctx);
     let saved = ctx.data_mut(|d| {
-        let v = d.get_temp::<Saved>(key).filter(|(s, _)| *s == stamp)?;
-        d.remove::<Saved>(key);
+        let v = d.get_temp::<StampedHud>(key).filter(|(s, _)| *s == stamp)?;
+        d.remove::<StampedHud>(key);
         Some(v)
     });
     let result = crate::bigpicture::perf_hud_layout::paint_with_staged_observation(ctx, paint);
     if let Some(v) = saved {
-        ctx.data_mut(|d| if d.get_temp::<Saved>(key).is_none() { d.insert_temp(key, v); });
+        ctx.data_mut(|d| if d.get_temp::<StampedHud>(key).is_none() { d.insert_temp(key, v); });
     }
     result
 }
@@ -827,13 +885,50 @@ mod standalone_tests {
         let layer = LayerReport { launch: (7, 2), native_mfps: Some(41000), output_mfps: Some(82500),
             generated_count: Some(9), ..Default::default() };
         let sample = Observed { launch: (7, 2), at: now, layer: Some((wall, layer)), direct: Some(false) };
-        assert_eq!(sample.for_launch((7,2),now,wall), StandaloneMetrics {
+        let read = |launch, now, wall| {
+            let mut sampler = StandaloneHudSampler::default();
+            sampler.observed = Some(sample);
+            sampler.readout_at(launch, now, wall).0
+        };
+        assert_eq!(read((7,2),now,wall), StandaloneMetrics {
             output_fps: Some(82.5), generated: Some(9), direct: Some(false) });
-        for next in [(7, 3), (8, 2)] { assert_eq!(sample.for_launch(next, now, wall), StandaloneMetrics::default()); }
-        assert_eq!(sample.for_launch((7,2),now + Duration::from_secs(6),wall), StandaloneMetrics::default());
-        let stale = sample.for_launch((7,2),now,wall + Duration::from_secs(6));
+        for next in [(7, 3), (8, 2)] { assert_eq!(read(next, now, wall), StandaloneMetrics::default()); }
+        assert_eq!(read((7,2),now + Duration::from_secs(6),wall), StandaloneMetrics::default());
+        let stale = read((7,2),now,wall + Duration::from_secs(6));
         assert_eq!((stale.output_fps, stale.generated, stale.direct), (None,None,Some(false)));
     }
+    #[test]
+    fn repeated_file_cannot_extend_expiry_through_wall_clock_correction() {
+        use std::time::{Duration, Instant, SystemTime};
+        let now = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(30);
+        let three = Duration::from_secs(3);
+        let four = Duration::from_secs(4);
+        let launch = (7, 2);
+        let report = LayerReport { launch, native_mfps: Some(60_000), output_mfps: Some(60_000), ..Default::default() };
+        let original = Observed { launch, at: now, layer: Some((wall - three, report)), direct: None };
+        let mut hud = StandaloneHudSampler::default();
+        hud.select_scope(Some(launch), Some(4), StandaloneRead::ReportOnly, wall - four);
+        hud.last_poll = Some(now);
+        hud.observed = Some(original);
+        let (first, _, deadline) = hud.readout_at(launch, now, wall);
+        assert_eq!(first.output_fps, Some(60.0));
+        assert_eq!(deadline, Some(now + Duration::from_secs(2)));
+        assert_eq!(hud.next_repaint_at(deadline), deadline);
+        // Same file but a new worker tick, and the wall clock moved back.
+        hud.observed = Some(Observed { at: now + three, ..original });
+        assert_eq!(hud.readout_at(launch, now + three, wall - three).0, StandaloneMetrics::default());
+        // A truly newer file with the exact same rate is a new observation.
+        hud.observed = Some(Observed { at: now + four, layer: Some((wall, report)), ..original });
+        assert_eq!(hud.readout_at(launch, now + four, wall).0.output_fps, Some(60.0));
+        let retired = hud.observed.unwrap();
+        hud.hide();
+        assert_eq!(hud.readout_at(launch, now + four, wall).0, StandaloneMetrics::default());
+        hud.select_scope(Some(launch), Some(5), StandaloneRead::ReportOnly, wall);
+        hud.observed = Some(retired);
+        assert_eq!(hud.readout_at(launch, now + four, wall).0, StandaloneMetrics::default());
+    }
+
     #[test]
     fn w35_report_only_retires_probe_and_scope_without_refunding_poll_budget() {
         use std::time::{Instant, SystemTime};
@@ -865,14 +960,13 @@ mod standalone_tests {
 
     #[test]
     fn standalone_paint_cannot_read_even_same_frame_qam_evidence() {
-        use crate::bigpicture::perf_hud_layout::{HudObservation, publish_hud_observation};
-        type Saved = ((egui::ViewportId, u64), Option<HudObservation>);
+        use crate::bigpicture::perf_hud_layout::{HudObservation, StampedHud, publish_hud_observation};
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
             publish_hud_observation(ctx, Some(HudObservation { launch: (7, 1), native_mfps: None,
                 output_mfps: Some(99999), generated: Some(77), direct: Some(true), upscale: Default::default() }));
-            let read = || ctx.data(|d| d.get_temp::<Saved>(egui::Id::unique("w22-scoped-hud")))
+            let read = || ctx.data(|d| d.get_temp::<StampedHud>(egui::Id::unique("w22-scoped-hud")))
                 .and_then(|(_, v)| v).and_then(|v| v.generated);
             assert_eq!(with_standalone_snapshot(ctx, read), None);
             // The standalone draw did not erase the other panel's own reading.
