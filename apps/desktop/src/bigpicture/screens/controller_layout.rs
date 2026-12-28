@@ -21,7 +21,7 @@ use crate::bigpicture::{
     },
 };
 use client::pads::action_layers::{
-    ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind, R5Button, R5Press, R5Program,
+    ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind, R5Button, R5Press, R5Program, RearPrograms,
 };
 use client::pads::emulation::FaceButtonLayout;
 use client::pads::{NativeBindingGroup,NativeMenuPage,NativeMenuBinding,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,ScopedGyroMode};
@@ -267,9 +267,13 @@ struct GameControllerConfig {
     trigger_curve: TriggerCurvePreset,
     back_paddles: BackPaddleBindings,
     r5_program: Option<R5Program>,
+    #[serde(default, skip_serializing_if="rear_programs_empty")]
+    rear_programs: RearPrograms,
     radial_menu: VirtualMenuConfig,
     touch_menu: VirtualMenuConfig,
 }
+
+fn rear_programs_empty(p: &RearPrograms) -> bool { *p == RearPrograms::default() }
 
 impl Default for GameControllerConfig {
     fn default() -> Self {
@@ -286,6 +290,7 @@ impl Default for GameControllerConfig {
             trigger_curve: TriggerCurvePreset::Linear,
             back_paddles: BackPaddleBindings::default(),
             r5_program: None,
+            rear_programs: RearPrograms::default(),
             radial_menu: VirtualMenuConfig::default(),
             touch_menu: VirtualMenuConfig::default(),
         }
@@ -293,6 +298,14 @@ impl Default for GameControllerConfig {
 }
 
 impl GameControllerConfig {
+    fn active_rear_programs(&self) -> RearPrograms {
+        if self.extended_buttons_enabled {
+            self.rear_programs.with_legacy_r5(self.r5_program)
+        } else {
+            RearPrograms::default()
+        }
+    }
+
     fn cycle_deadzone(&mut self) {
         let idx = STICK_DEADZONES
             .iter()
@@ -767,7 +780,7 @@ fn save_controller_config_to_path(
             if cfg.action_set_only
                 && let Some(entry) = games.get_mut(&id.to_string()).and_then(serde_json::Value::as_object_mut) {
                 for key in ["extended_buttons_enabled", "gyro_behavior", "stick_deadzone_pct",
-                    "trigger_curve", "back_paddles", "r5_program", "radial_menu", "touch_menu"] {
+                    "trigger_curve", "back_paddles", "r5_program", "rear_programs", "radial_menu", "touch_menu"] {
                     entry.remove(key);
                 }
             }
@@ -1029,10 +1042,10 @@ fn build_steam_controller_spec(
 
     // Back Paddles (L4 / R4 / L5 / R5)
     for (idx, (glyph, label, mapped)) in [
-        ("L4", t!("Left Rear Upper"), cfg.back_paddles.l4.as_str()),
-        ("R4", t!("Right Rear Upper"), cfg.back_paddles.r4.as_str()),
-        ("L5", t!("Left Rear Lower"), cfg.back_paddles.l5.as_str()),
-        ("R5", t!("Right Rear Lower"), cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str())),
+        ("L4", t!("Left Rear Upper"), RearKey::L4.mapping(cfg)),
+        ("R4", t!("Right Rear Upper"), RearKey::R4.mapping(cfg)),
+        ("L5", t!("Left Rear Lower"), RearKey::L5.mapping(cfg)),
+        ("R5", t!("Right Rear Lower"), RearKey::R5.mapping(cfg)),
     ]
     .into_iter()
     .enumerate()
@@ -1042,7 +1055,7 @@ fn build_steam_controller_spec(
             glyph,
             label,
             preset_action_label(mapped),
-            Some(if idx == 3 { t!("Edit commands") } else { t!("Cycle") }.to_owned()),
+            Some(t!("Edit commands").to_owned()),
         );
         row.is_modified = mapped != "Unbound";
         rows.push(row);
@@ -1408,16 +1421,57 @@ fn r5_press_label(v: R5Press) -> &'static str {
     }
 }
 
-fn r5_effective(cfg: &GameControllerConfig) -> R5Program {
-    cfg.r5_program
-        .unwrap_or_else(|| R5Program {
-            main: R5Button::from_legacy(&cfg.back_paddles.r5),
-            ..Default::default()
-        })
-        .bounded()
+// UI/overview order differs from SDL's [R4,L4,R5,L5]. Never index the runtime array by UI slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RearKey { L4, R4, L5, R5 }
+impl RearKey {
+    const UI: [Self; 4] = [Self::L4, Self::R4, Self::L5, Self::R5];
+    fn at(slot: usize) -> Option<Self> { Self::UI.get(slot).copied() }
+    fn card(self) -> usize { match self { Self::L4 => 10, Self::R4 => 11, Self::L5 => 12, Self::R5 => 13 } }
+    fn label(self) -> &'static str { match self { Self::L4 => "L4", Self::R4 => "R4", Self::L5 => "L5", Self::R5 => "R5" } }
+    fn legacy(self, cfg: &GameControllerConfig) -> &str { match self {
+        Self::L4 => &cfg.back_paddles.l4, Self::R4 => &cfg.back_paddles.r4,
+        Self::L5 => &cfg.back_paddles.l5, Self::R5 => &cfg.back_paddles.r5,
+    } }
+    fn program(self, cfg: &GameControllerConfig) -> Option<R5Program> {
+        let programs = cfg.active_rear_programs();
+        match self { Self::L4 => programs.l4, Self::R4 => programs.r4, Self::L5 => programs.l5, Self::R5 => programs.r5 }
+    }
+    fn program_supported(self, cfg: &GameControllerConfig) -> bool {
+        match self.program(cfg) {
+            Some(p) => p.bounded() == p,
+            None => self.legacy(cfg).trim().eq_ignore_ascii_case("Unbound")
+                || R5Button::from_legacy(self.legacy(cfg)) != R5Button::Unbound,
+        }
+    }
+    fn mapping(self, cfg: &GameControllerConfig) -> &str {
+        self.program(cfg).map(|p| p.main.label()).unwrap_or_else(|| self.legacy(cfg))
+    }
+    fn effective(self, cfg: &GameControllerConfig) -> R5Program {
+        self.program(cfg).unwrap_or_else(|| R5Program {
+            main: R5Button::from_legacy(self.legacy(cfg)), ..Default::default()
+        }).bounded()
+    }
+    fn set(self, cfg: &mut GameControllerConfig, v: Option<R5Program>) {
+        match self {
+            Self::L4 => cfg.rear_programs.l4 = v, Self::R4 => cfg.rear_programs.r4 = v,
+            Self::L5 => cfg.rear_programs.l5 = v,
+            Self::R5 => { cfg.r5_program = v; cfg.rear_programs.r5 = None; }
+        }
+    }
+    // Reuse the catalog's wording and replace only the physical source-key token.
+    fn localized(self, label: &'static str) -> std::borrow::Cow<'static,str> {
+        if self == Self::R5 || !label.contains("R5") { std::borrow::Cow::Borrowed(label) }
+        else { std::borrow::Cow::Owned(label.replace("R5", self.label())) }
+    }
 }
+fn r5_effective(cfg: &GameControllerConfig) -> R5Program { RearKey::R5.effective(cfg) }
 
+#[cfg(test)]
 fn r5_rows(page: R5Page, p: R5Program) -> Vec<(&'static str, String, R5Edit)> {
+    rear_rows(RearKey::R5, page, p)
+}
+fn rear_rows(rear: RearKey, page: R5Page, p: R5Program) -> Vec<(&'static str, String, R5Edit)> {
     let empty = String::new;
     match page {
         R5Page::Menu => vec![
@@ -1428,7 +1482,7 @@ fn r5_rows(page: R5Page, p: R5Program) -> Vec<(&'static str, String, R5Edit)> {
             ),
             (
                 t!("Press type"),
-                r5_press_label(p.press).into(),
+                rear.localized(r5_press_label(p.press)).into_owned(),
                 R5Edit::Open(R5Page::Trigger),
             ),
             (
@@ -1544,10 +1598,24 @@ fn save_r5_to(
     program: Option<R5Program>,
     write: impl FnOnce(&GameControllerConfigStore) -> std::io::Result<()>,
 ) -> bool {
+    save_rear_to(store, app_id, RearKey::R5, program, write)
+}
+
+fn save_rear_to(
+    store: &mut GameControllerConfigStore, app_id: AppId, key: RearKey, program: Option<R5Program>,
+    write: impl FnOnce(&GameControllerConfigStore) -> std::io::Result<()>,
+) -> bool {
     let mut next = store.clone();
     let mut cfg = next.get(app_id);
-    if cfg.r5_program != program { cfg.action_set_only = false; }
-    cfg.r5_program = program.map(R5Program::bounded);
+    if app_id == 0 || !cfg.extended_buttons_enabled { return false; }
+    let program = program.map(R5Program::bounded);
+    // A shell-only simple mapping cannot be converted into an empty virtual main by
+    // a subcommand/press/timing edit. An explicit new gamepad primary is still allowed.
+    if !key.program_supported(&cfg) && program.is_some_and(|p| p.main == R5Button::Unbound) {
+        return false;
+    }
+    if key.program(&cfg) != program { cfg.action_set_only = false; }
+    key.set(&mut cfg, program);
     if !next.set(app_id, cfg) || write(&next).is_err() {
         return false;
     }
@@ -1569,7 +1637,8 @@ fn save_gyro_to(store: &mut GameControllerConfigStore, app_id: AppId, mode: Gyro
     true
 }
 
-/// Reject a stale review rather than overwriting a different program or emitting input.
+/// Pure legacy-timeline regression seam; production uses the physical-key ticket below.
+#[cfg(test)]
 fn gap11_edit_to(
     store: &mut GameControllerConfigStore, app_id: AppId, reviewed: R5Program, edit: R5Edit,
     write: impl FnOnce(&GameControllerConfigStore) -> std::io::Result<()>,
@@ -1584,34 +1653,51 @@ fn gap11_edit_to(
     next == reviewed || save_r5_to(store, app_id, Some(next), write)
 }
 
-fn save_r5(app_id: AppId, program: Option<R5Program>) -> bool {
-    save_r5_expected(app_id, program, None)
+#[derive(Clone,Copy)]
+enum RearSave { Program(Option<R5Program>), Simple(&'static str) }
+
+// The old non-R5 simple picker also offered two shell choices. Keep them available
+// only while the key has no program; a simple choice must never discard a subcommand.
+const REAR_SHELL_CHOICES: [&str;2] = ["Screenshot", "Quick Access"];
+fn save_rear_simple_to(store: &mut GameControllerConfigStore, app_id: AppId, key: RearKey, raw: &str,
+    write: impl FnOnce(&GameControllerConfigStore) -> std::io::Result<()>) -> bool {
+    let mut cfg = store.get(app_id);
+    if app_id==0 || key==RearKey::R5 || !cfg.extended_buttons_enabled || key.program(&cfg).is_some()
+        || !REAR_SHELL_CHOICES.contains(&raw) { return false; }
+    if key.legacy(&cfg)==raw { return true; }
+    let field=match key { RearKey::L4=>&mut cfg.back_paddles.l4, RearKey::R4=>&mut cfg.back_paddles.r4,
+        RearKey::L5=>&mut cfg.back_paddles.l5, RearKey::R5=>return false };
+    *field=raw.to_owned(); cfg.action_set_only=false;
+    let mut next=store.clone();
+    if !next.set(app_id,cfg) || write(&next).is_err() { return false; }
+    *store=next; true
 }
 
-fn save_r5_expected(
-    app_id: AppId, program: Option<R5Program>, reviewed: Option<&GameControllerConfig>,
-) -> bool {
-    let mut guard = controller_config_store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if reviewed.is_some_and(|cfg| cfg != &guard.get(app_id)) {
-        return false;
-    }
+fn save_rear_expected(app_id: AppId, key: RearKey, update: RearSave,
+    reviewed: &GameControllerConfig) -> bool {
+    let mut guard = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
+    if reviewed != &guard.get(app_id) { return false; }
     let expected=guard.clone();
-    save_r5_to(&mut guard,app_id,program,|next|commit_controller_config_at(&controller_config_path(),&expected,next))
+    let write = |next:&GameControllerConfigStore| commit_controller_config_at(&controller_config_path(),&expected,next);
+    match update {
+        RearSave::Program(p) => save_rear_to(&mut guard,app_id,key,p,write),
+        RearSave::Simple(raw) => save_rear_simple_to(&mut guard,app_id,key,raw,write),
+    }
 }
 
-fn save_r5_selection(
-    app_id: AppId, program: Option<R5Program>, reviewed: &GameControllerConfig,
+fn save_rear_selection(
+    app_id: AppId, key: RearKey, update: RearSave, reviewed: &GameControllerConfig,
     editor: Option<&R5EditorScope>, input: Option<&Input>, wake: Option<InputStamp>,
 ) -> bool {
-    let Some(editor) = editor else { return save_r5(app_id, program) };
-    if editor.visit.game != app_id || editor.wake != wake
+    if !reviewed.extended_buttons_enabled { return false; }
+    let Some(editor) = editor else { return false };
+    if editor.visit.game != app_id || editor.wake != wake || client::app_binding(app_id) != editor.choice
+        || editor.action.0 != reviewed.active_action_set || editor.action.1 != reviewed.action_set_scope
         || r5_editor_devices(&client::poll_controllers()).as_ref() != Some(&editor.devices)
     {
         return false;
     }
-    let save = || save_r5_expected(app_id, program, Some(reviewed));
+    let save = || save_rear_expected(app_id, key, update, reviewed);
     match (input, wake) {
         (Some(source), Some(stamp)) => source.if_current(stamp, save).unwrap_or(false),
         (None, None) => save(),
@@ -2264,6 +2350,7 @@ const LONG_PREVIEW_ROWS: usize = 8;
 /// with a real overview opening. No layout edits are performed by this anchor.
 #[derive(Clone)]
 struct RearOverviewAnchor {
+    editor: R5EditorScope,
     visit: Visit,
     wake: Option<InputStamp>,
     devices: Vec<CalDevice>,
@@ -2285,6 +2372,7 @@ impl RearOverviewAnchor {
 
 
 // This opener belongs only to the Buttons editor, not overview or legacy sheets.
+#[cfg(test)]
 const R5_BUTTONS_ROW: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2321,18 +2409,21 @@ fn editor_card_id(visit: Visit, epoch: u64, tab: usize, tag: &'static str, row: 
     Id::unique(("bp-steam-cfg-card", visit.owner, visit.game, visit.opened, epoch, tab, tag, row))
 }
 
-type R5EditorDevices = Vec<(CalDevice, Option<u32>)>;
+type R5EditorDevices = Vec<(CalDevice, Option<u32>, Option<client::pads::GyroActivationCapability>)>;
 
 fn r5_editor_devices(snapshot: &client::DetectionSnapshot) -> Option<R5EditorDevices> {
     snapshot.controllers.iter().map(|pad| {
         let device = CalDevice::from_pad(pad)?;
         let generation = client::ActionSetSummary::input_action_device_generation(&device.id);
-        Some((device, generation))
+        let rear_cap = client::pads::native_gyro_activation_receipt(pad).map(|r| r.capabilities().back_paddle);
+        Some((device, generation, rear_cap))
     }).collect()
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct R5EditorScope {
+    choice: BindingChoice,
+    action: (usize, Option<serde_json::Value>),
     visit: Visit,
     login: (u64, u64),
     wake: Option<InputStamp>,
@@ -2345,13 +2436,18 @@ impl R5EditorScope {
         visit: Visit, login: (u64, u64), wake: Option<InputStamp>,
         snapshot: &client::DetectionSnapshot, endpoint: Option<&NativeEndpoint>,
     ) -> Option<Self> {
+        let cfg = controller_config(visit.game);
+        if !cfg.extended_buttons_enabled { return None; }
         Some(Self {
+            choice: client::app_binding(visit.game), action: (cfg.active_action_set, cfg.action_set_scope),
             visit, login, wake, devices: r5_editor_devices(snapshot)?, endpoint: endpoint.cloned(),
         })
     }
 }
 
 struct R5EditorAnchor {
+    origin: Option<ReviewOrigin>,
+    key: RearKey,
     scope: R5EditorScope,
     control: R5EditorControl,
     scroll: f32,
@@ -2479,7 +2575,6 @@ pub(in crate::bigpicture) struct Picker {
     overview_r5: bool,
     restore_gyro_focus: bool,
     // Restore the exact R5 field/gear on return from this epoch-scoped editor.
-    gap4_restore_r5_gear: Option<bool>,
     gap4_touch_source: Option<GameControllerLayout>,
     gap4_touch_return: Option<Gap4Touch>,
     gap4_touch_failed: bool,
@@ -2810,6 +2905,28 @@ impl Picker {
         true
     }
 
+    fn editing_rear(&self) -> RearKey {
+        self.r5_editor_opener.as_ref().map(|a| a.key)
+            .or_else(|| self.rear_anchor.as_ref().and_then(|a| RearKey::at(a.slot)))
+            .unwrap_or(RearKey::R5)
+    }
+    fn rear_scope(&self) -> Option<&R5EditorScope> {
+        self.r5_editor_opener.as_ref().map(|a| &a.scope)
+            .or_else(|| self.rear_anchor.as_ref().map(|a| &a.editor))
+    }
+    fn overview_rear_root(&self) -> R5Page {
+        if self.rear_anchor.as_ref().is_some_and(|a| a.source == crate::bigpicture::steam_ui::controller::PaddleSource::Binding) {
+            R5Page::Main
+        } else { R5Page::Menu }
+    }
+    fn open_rear_fallback(&mut self, slot: usize, gear: bool, origin: ReviewOrigin,
+        scope: Visit, f: &Frame) {
+        let Some(key) = RearKey::at(slot) else { return };
+        let Some(scope) = R5EditorScope::capture(scope, catalog_login(f), self.wake, &client::poll_controllers(), self.native_endpoint.as_ref())
+            else { self.record_controller_save(false); return };
+        self.open_r5_editor(R5EditorAnchor { origin: Some(origin), key, scope, scroll: 0.0,
+            control: if gear { R5EditorControl::Gear } else { R5EditorControl::Binding } });
+    }
     fn open_r5_editor(&mut self, opener: R5EditorAnchor) {
         let root = opener.control.root();
         self.r5_save_failed = false;
@@ -2822,6 +2939,13 @@ impl Picker {
             return false;
         }
         let opener = self.r5_editor_opener.take();
+        if let Some(origin) = opener.as_ref().and_then(|a| a.origin) {
+            self.r5_save_failed = false;
+            self.switch(View::Browse);
+            self.config_return = Some(origin);
+            self.r5_editor_transition = true;
+            return true;
+        }
         self.steam_nav_tab = Some(cfg_paint::ConfiguratorNavTab::Buttons);
         self.steam_section = section_for_nav_tab(cfg_paint::ConfiguratorNavTab::Buttons);
         self.r5_save_failed = false;
@@ -2839,8 +2963,8 @@ impl Picker {
     }
 
     fn claim_r5_editor_edit(&mut self, frame: u64) -> bool {
-        if self.r5_editor_opener.is_none() {
-            return true; // The existing non-Buttons R5 paths retain their own input gates.
+        if self.rear_scope().is_none() {
+            return true; // Legacy R5 paths retain their own input gates.
         }
         if !self.r5_editor_navigation_ready(frame) {
             return false;
@@ -2851,7 +2975,7 @@ impl Picker {
 
     fn switch(&mut self, view: View) {
         if matches!(view, View::R5(_)) {
-            if self.r5_editor_opener.is_some() {
+            if self.rear_scope().is_some() {
                 self.r5_editor_transition = true;
             }
         } else {
@@ -3042,10 +3166,7 @@ impl Picker {
             if self.finish_r5_editor_root(page) {
                 return true;
             }
-            let root_page = self.rear_anchor.as_ref().map_or(R5Page::Menu, |anchor|
-                if anchor.source == crate::bigpicture::steam_ui::controller::PaddleSource::Binding {
-                    R5Page::Main
-                } else { R5Page::Menu });
+            let root_page = self.overview_rear_root();
             if page == root_page && std::mem::take(&mut self.overview_r5) {
                 self.return_to_entry = true;
                 self.switch(View::Closed);
@@ -4184,7 +4305,7 @@ fn draw_steam_configurator_editor(
     let section_gap = cfg_paint::EDITOR_SECTION_TOP_GAP_CSS * cs;
     let row_key = |tag: &'static str, idx: usize| editor_card_id(scope, epoch, tab_idx, tag, idx);
     if let Some(anchor) = returned.filter(|_| active_tab == Tab::Buttons) {
-        restore_template_focus(bp, row_key(anchor.control.tag(), R5_BUTTONS_ROW));
+        restore_template_focus(bp, row_key(anchor.control.tag(), anchor.key.card()));
     }
     // Actual explicit connection choices only when needed, preserving the
     // existing single-device official editor layout and all twenty source rows.
@@ -4446,40 +4567,38 @@ fn draw_steam_configurator_editor(
             }
             y += section_gap;
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Back Grip Buttons"));
-            let paddles = [
-                ("L4", cfg.back_paddles.l4.as_str()),
-                ("R4", cfg.back_paddles.r4.as_str()),
-                ("L5", cfg.back_paddles.l5.as_str()),
-                ("R5", cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str())),
-            ];
-            for (slot, (lbl, val)) in paddles.into_iter().enumerate() {
+            for key in RearKey::UI {
+                let lbl = key.label();
+                let val = key.mapping(cfg);
+                if !cfg.extended_buttons_enabled {
+                    let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
+                    cfg_paint::paint_binding_row_card_icon(ui.painter(), card, cs, false, Some(Icon::BackPaddle(lbl)), family,
+                        lbl, t!("Unavailable"), false, State::Disabled, State::Disabled);
+                    y += card_h + card_gap;
+                    continue;
+                }
                 let (prim_act, gear_act) = paint_binding_icon(
                     bp,
                     &mut y,
-                    slot + 10,
+                    key.card(),
                     Icon::BackPaddle(lbl),
                     lbl,
                     preset_action_label(val),
                     false,
                 );
-                if slot + 10 == R5_BUTTONS_ROW {
-                    if let Some(control) = R5EditorControl::from_activation(prim_act, gear_act)
+                if !bp.focus.moved && let Some(control) = R5EditorControl::from_activation(prim_act, gear_act)
                         && let Some(opener_scope) = R5EditorScope::capture(
                             scope, catalog_login(f), picker.wake, &snapshot, picker.native_endpoint.as_ref(),
                         )
                     {
                         let scroll = bp.scroller("page").pos.max(0.0);
-                        picker.open_r5_editor(R5EditorAnchor { scope: opener_scope, control, scroll });
+                        picker.open_r5_editor(R5EditorAnchor { origin: None, key, scope: opener_scope, control, scroll });
                         bp.focus.take_press();
                         bp.focus.current = None;
                         bp.focus.moved = true;
                         ui.ctx().request_repaint();
                         return view.height();
                     }
-                } else if prim_act || gear_act {
-                    picker.open_config_review(ReviewKind::Paddle(slot),ReviewOrigin::Card(tab_idx,if gear_act{"igear"}else{"iprim"},slot+10),bp,f,scope,saved);
-                    ui.ctx().request_repaint();
-                }
             }
         }
         Tab::Dpad => {
@@ -5596,10 +5715,7 @@ fn controller_sheet_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) -
 pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller::ControllerQuickSummary {
     use super::super::steam_ui::controller::ControllerQuickSummary;
     let cfg = controller_config(id);
-    let rear_bindings = [
-        cfg.back_paddles.l4.as_str(), cfg.back_paddles.r4.as_str(), cfg.back_paddles.l5.as_str(),
-        cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str()),
-    ].map(|binding| preset_action_label(binding).to_owned());
+    let rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&cfg)).to_owned());
     ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Select controller")}else{cfg.gyro_behavior.label()},
         action_sets: Vec::new(), active_action_set: None, saved_layout: None,
         axes:client::STANDALONE_ARM.then(||ControllerQuickAxes::blocked(t!("Unavailable"))),
@@ -5971,11 +6087,14 @@ pub(super) fn overview_control(
             if bp.focus.current != Some(opener)
                 || bp.focus.focused().is_none_or(|(rect, _)| !rect.intersect(f.view).intersect(ui.clip_rect()).is_positive())
             { return; }
-            let Some(devices) = device_roster() else { return; };
+            if RearKey::at(slot).is_none() { return; }
+            let snapshot = client::poll_controllers();
+            let Some(editor) = R5EditorScope::capture(scope, catalog_login(f), wake, &snapshot,
+                bp.settings.layout.native_endpoint.as_ref()) else { return; };
+            let devices = editor.devices.iter().map(|(d,_,_)| d.clone()).collect();
             let gear = source != PaddleSource::Binding;
-            let view = if slot == 3 { View::R5(if gear { R5Page::Menu } else { R5Page::Main }) }
-                else { View::OverviewPaddle(slot, gear) };
-            (view, opener, slot == 3, Some(RearOverviewAnchor { visit: scope, wake, devices, slot, source }))
+            let view = View::R5(if gear { R5Page::Menu } else { R5Page::Main });
+            (view, opener, true, Some(RearOverviewAnchor { editor, visit: scope, wake, devices, slot, source }))
         },
         _ => return,
     };
@@ -6015,6 +6134,7 @@ pub(super) fn prepare_overview_return(bp: &mut BigPicture, ui: &Ui, id: AppId) {
             let roster = device_roster();
             opener = if anchor.visit.game == id && anchor.visit.opened == bp.page_since.to_bits()
                 && anchor.current(anchor.visit, wake, roster.as_deref())
+                && r5_editor_devices(&client::poll_controllers()).as_ref() == Some(&anchor.editor.devices)
             {
                 anchor.return_id(controller_config(id).extended_buttons_enabled).unwrap_or_else(|| choose_layout_id(id))
             } else { choose_layout_id(id) };
@@ -6145,7 +6265,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         let current = R5EditorScope::capture(
             scope, login, wake, &client::poll_controllers(), picker.native_endpoint.as_ref(),
         );
-        if devices_changed || current.as_ref() != Some(&anchor.scope) || !uses_full_steam_editor(bp, ui, f) {
+        let full = uses_full_steam_editor(bp, ui, f);
+        let surface_ok = match anchor.origin {
+            None => full,
+            Some(ReviewOrigin::Row(..)) => f.is_steam_skin() && !full,
+            Some(ReviewOrigin::Stage(_)) => !f.is_steam_skin(),
+            _ => false,
+        };
+        if devices_changed || current.as_ref() != Some(&anchor.scope) || !surface_ok {
             picker.interrupt();
             bp.focus.take_press();
             bp.focus.current = None;
@@ -6156,8 +6283,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         }
     }
     if let Some(anchor) = &picker.rear_anchor {
-        let roster = device_roster();
-        if !anchor.current(scope, wake, roster.as_deref()) {
+        let current = R5EditorScope::capture(scope, login, wake, &client::poll_controllers(), picker.native_endpoint.as_ref());
+        if current.as_ref() != Some(&anchor.editor) {
             picker.rear_anchor = None;
             picker.overview_opener = None;
             picker.interrupt();
@@ -6167,14 +6294,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             ui.ctx().request_repaint();
             return Some(0.0);
         }
-        if !controller_config(id).extended_buttons_enabled {
-            picker.interrupt();
-            bp.focus.current = None;
-            bp.focus.moved = true;
-            bp.settings.layout = picker;
-            ui.ctx().request_repaint();
-            return Some(0.0);
-        }
+        // A disabled extended mapping is rejected by R5EditorScope::capture above.
     }
     if picker.overview_r5 && overview_busy(f, id) {
         picker.interrupt();
@@ -6407,12 +6527,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         bp.settings.layout = picker;
         return Some(f.view.height());
     }
-    if picker.view == View::R5(R5Page::Trigger)
+    if picker.view == View::R5(R5Page::Trigger) && picker.editing_rear() == RearKey::R5
         && let Some(u) = controller_sheet_unit(bp, ui, f.view, s)
         && let Some(sheet) = gap10_press::Sheet::fit(ui.ctx().content_rect(), f.view.intersect(ui.clip_rect()), u)
     {
         let shown = controller_config(id);
-        if gap10_press::supported(&shown) {
+        if RearKey::R5.program_supported(&shown) {
             // Resizing or an accessibility/skin change may replace the sheet without
             // changing the editor epoch. Never accept an input inherited from that frame.
             let frame = ui.ctx().cumulative_frame_nr();
@@ -6424,17 +6544,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             match intent {
                 Some(gap10_press::Intent::Back) => { picker.back(); }
                 Some(gap10_press::Intent::Pick(press)) => {
-                    let save = || {
-                        let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
-                        let expected_store=store.clone();
-                        gap10_press::confirm(&mut store, id, &shown, press, |next|
-                            commit_controller_config_at(&controller_config_path(), &expected_store, next))
-                    };
-                    let ok = match (input.as_ref(), wake) {
-                        (Some(input), Some(stamp)) => input.if_current(stamp, save).unwrap_or(false),
-                        (None, None) => save(),
-                        _ => false,
-                    };
+                    let mut next = RearKey::R5.effective(&shown);
+                    let unchanged = next.press == press;
+                    next.press = press;
+                    let ok = picker.claim_r5_editor_edit(input_frame) && (unchanged
+                        || save_rear_selection(id, RearKey::R5, RearSave::Program(Some(next)), &shown, picker.rear_scope(), input.as_ref(), wake));
                     picker.r5_save_failed = !ok;
                     if ok { picker.back(); } // Trigger -> the existing R5 menu; no new exit route.
                 }
@@ -6483,23 +6597,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         bp.settings.layout=picker;
         return Some(screen.height());
     }
-    // The W93 single-column sheet uses the same per-game editor and save path.
+    // The W93 gear menu shares the exact per-game, per-physical-key editor and save path.
     // Trigger, binding grids, timing, and all non-reference layouts retain their own owners.
     if picker.view == View::R5(R5Page::Menu)
         && let Some(unit) = controller_sheet_unit(bp, ui, f.view, s)
         && let Some(sheet) = gap9::sheet(f.view.width(), f.view.height(), unit)
     {
         let cfg = controller_config(id);
-        let program = r5_effective(&cfg);
+        let rear = picker.editing_rear();
+        let program = rear.effective(&cfg);
         let failed = picker.r5_save_failed;
-        let outcome = gap9::show(ui, &mut bp.focus, f.view, sheet, unit, key(0), program,
-            cfg.r5_program.is_some(), picker.gap9_menu_row, ready, failed);
+        let outcome = gap9::show(ui, &mut bp.focus, f.view, sheet, unit, key(0), rear, program,
+            preset_action_label(rear.mapping(&cfg)), rear.program(&cfg).is_some(), picker.gap9_menu_row, ready, failed);
         match outcome {
             gap9::Outcome::Edit(slot, edit) if picker.claim_r5_editor_edit(input_frame) => {
                 picker.gap9_menu_row = slot;
-                let editor = picker.r5_editor_opener.as_ref().map(|anchor| anchor.scope.clone());
+                let editor = picker.rear_scope().cloned();
                 gap9::apply(&mut picker, R5Page::Menu, program, edit, |v| {
-                    save_r5_selection(id, v, &cfg, editor.as_ref(), input.as_ref(), wake)
+                    save_rear_selection(id, rear, RearSave::Program(v), &cfg, editor.as_ref(), input.as_ref(), wake)
                 });
             }
             gap9::Outcome::Back => { picker.back(); }
@@ -6570,12 +6685,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         return Some(screen.height());
     }
     if let View::R5(page) = picker.view
-        && (page == R5Page::Timing || picker.gap11.keys)
+        && picker.editing_rear() == RearKey::R5 && (page == R5Page::Timing || picker.gap11.keys)
     {
         if let Some(u) = controller_sheet_unit(bp, ui, f.view, s) {
             let area = Rect::from_min_max(pos2(f.view.left()+54.0*u,top+44.0*u),
                 pos2(f.view.right()-54.0*u, (top + f.view.height() - 16.0*u).max(top + 44.0*u)));
-            let program = r5_effective(&controller_config(id));
+            let reviewed = controller_config(id);
+            let program = RearKey::R5.effective(&reviewed);
             let sheet_id = key(730);
             let sheet = if picker.gap11.keys {
                 gap11::keyboard(ui,&mut bp.focus,sheet_id,area,u,picker.gap11,first_view_frame)
@@ -6590,15 +6706,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     gap11::Action::Hold(ms) => picker.gap11.hold = ms,
                     gap11::Action::Open(next) => picker.switch(View::R5(next)),
                     gap11::Action::Edit(edit) => {
-                        let write = || {
-                            let mut store = controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
-                            { let expected=store.clone(); gap11_edit_to(&mut store,id,program,edit,|s|commit_controller_config_at(&controller_config_path(),&expected,s)) }
-                        };
-                        picker.r5_save_failed = !match (input.as_ref(),wake) {
-                            (Some(source),Some(stamp)) => source.if_current(stamp,write).unwrap_or(false),
-                            (None,None) => write(),
-                            _ => false,
-                        };
+                        let mut next = program;
+                        edit.apply(&mut next);
+                        next = next.bounded();
+                        let ok = picker.claim_r5_editor_edit(input_frame) && (next == program
+                            || save_rear_selection(id, RearKey::R5, RearSave::Program(Some(next)), &reviewed, picker.rear_scope(), input.as_ref(), wake));
+                        picker.r5_save_failed = !ok;
                     }
                 }
                 ui.ctx().request_repaint();
@@ -6935,7 +7048,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
             }
             View::R5(page) => {
-                if ready && picker.r5_editor_opener.is_some()
+                if ready && picker.rear_scope().is_some()
                     && ui.input(|i| i.key_pressed(egui::Key::Escape))
                 {
                     picker.back();
@@ -6945,15 +7058,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     return Some(f.view.height());
                 }
                 let cfg = controller_config(id);
-                let program = r5_effective(&cfg);
+                let rear = picker.editing_rear();
+                let program = rear.effective(&cfg);
                 let title = match page {
+                    R5Page::Menu if rear != RearKey::R5 => t!("Back Grip Buttons"),
+                    R5Page::Main if rear != RearKey::R5 => t!("Change command"),
                     R5Page::Menu => t!("R5 commands"),
                     R5Page::Main => t!("Select R5 command"),
                     R5Page::Trigger => t!("Press type"),
                     R5Page::Sub => t!("Select a gamepad subcommand"),
                     R5Page::Timing => t!("Multi-binding timing"),
                 };
-                heading(ui, f, &mut y, title);
+                let scoped_title = if rear == RearKey::R5 { title.to_owned() } else { format!("{} · {}", rear.label(), title) };
+                heading(ui, f, &mut y, &scoped_title);
                 note(ui, f, &mut y, t!("Per-game virtual gamepad mapping; no keyboard output."));
                 if page == R5Page::Timing {
                     note(ui, f, &mut y, t!("Times are relative to activation. Held commands stop on release."));
@@ -6965,7 +7082,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 if picker.r5_save_failed {
                     note(ui, f, &mut y, t!("Could not save; the previous binding is unchanged."));
                 }
-                if matches!(page,R5Page::Main | R5Page::Sub)
+                if rear == RearKey::R5 && matches!(page,R5Page::Main | R5Page::Sub)
                     && controller_sheet_unit(bp,ui,f.view,s).is_some() {
                     let preview = layout_action_row(bp,ui,f,key(729),rect(y),icons::KEYBOARD,
                         t!("Keyboard preview"),t!("Not an output binding"));
@@ -6994,7 +7111,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         if first_view_frame { bp.focus.current=bp.preferred; }
                     }
                 }
-                for (i, (label, value, edit)) in r5_rows(page, program).into_iter().enumerate() {
+                for (i, (label, value, edit)) in rear_rows(rear, page, program).into_iter().enumerate() {
+                    let value = if matches!(edit,R5Edit::Open(R5Page::Main)) { preset_action_label(rear.mapping(&cfg)).to_owned() } else { value };
+                    let label = rear.localized(label);
+                    let label = label.as_ref();
                     let hit = if let Some((board, u)) = grid
                         && let (R5Edit::Main(button) | R5Edit::Sub(button)) = edit {
                         let control = gap4_r5_rect(board, u, button);
@@ -7017,12 +7137,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         hit
                     };
                     if ready && hit.activated && picker.claim_r5_editor_edit(input_frame) {
-                        let editor = picker.r5_editor_opener.as_ref().map(|anchor| anchor.scope.clone());
+                        let editor = picker.rear_scope().cloned();
                         gap9::apply(&mut picker, page, program, edit, |v| {
-                            save_r5_selection(id, v, &cfg, editor.as_ref(), input.as_ref(), wake)
+                            save_rear_selection(id, rear, RearSave::Program(v), &cfg, editor.as_ref(), input.as_ref(), wake)
                         });
                         ui.ctx().request_repaint();
                         break;
+                    }
+                }
+                if page==R5Page::Main && rear!=RearKey::R5 && rear.program(&cfg).is_none() && picker.epoch==epoch {
+                    for (i,raw) in REAR_SHELL_CHOICES.into_iter().enumerate() {
+                        let selected=if rear.legacy(&cfg)==raw { t!("Selected") } else { "" };
+                        let hit=layout_action_row(bp,ui,f,key(740+i),rect(y),icons::CONTROLLER,preset_action_label(raw),selected);
+                        y+=step;
+                        if ready && hit.activated && picker.claim_r5_editor_edit(input_frame) {
+                            let ok=save_rear_selection(id,rear,RearSave::Simple(raw),&cfg,picker.rear_scope(),input.as_ref(),wake);
+                            picker.r5_save_failed=!ok;
+                            if ok { picker.back(); }
+                            ui.ctx().request_repaint(); break;
+                        }
                     }
                 }
             }
@@ -7424,9 +7557,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             crate::bigpicture::steam_ui::gap5_geometry::gap4_paddle_span(band.width(),u,slot)
                                 .map(|(x,w,gear)| (slot,band,u,x,w,gear))
                         } else { None };
-                        if matches!(action,SteamRowAction::CycleBackPaddle(3))
-                            && let Some(gear) = picker.gap4_restore_r5_gear.take() {
-                            bp.focus.current = Some(if gear && (pair.is_some() || row_rect.width()>2.0*paint::MIN_HIT_TARGET_PX) { gear_id } else { row_id });
+                        if matches!(action,SteamRowAction::CycleBackPaddle(_)) && !cfg.extended_buttons_enabled {
+                            steam_skin_controller::paint_binding_row(ui.painter(),row_rect,row_spec,false,s);
+                            continue;
                         }
                         if let Some((slot,band,u,x,w,gear)) = pair {
                             let cell = Rect::from_min_size(pos2(band.left()+x,band.top()),vec2(w,band.height()));
@@ -7448,16 +7581,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                 let r=Rect::from_min_max(pos2(band.left()+g,cell.top()),cell.max);
                                 let h=bp.focus.item(ui,gear_id,r,clip,Place::Page);
                                 paint_control(r,h.focused,icons::GEAR);
-                                if let Some(res)=h.response { res.on_hover_text(t!("Edit R5 commands")); }
+                                if let Some(res)=h.response { res.on_hover_text(t!("Edit commands")); }
                                 (h.focused,h.activated)
                             }).unwrap_or((false,false));
                             if hit.focused || gear_hit.0 { bp.focus.hide_ring(); focused_row_action=Some(action); }
                             if ready && (hit.activated || gear_hit.1) {
-                                if slot==3 {
-                                    picker.r5_save_failed=false;
-                                    picker.gap4_restore_r5_gear=Some(gear_hit.1);
-                                    picker.switch(View::R5(if gear_hit.1 { R5Page::Menu } else { R5Page::Main }));
-                                } else { picker.open_config_review(ReviewKind::Paddle(slot),ReviewOrigin::Row(picker.steam_section.index(),idx,gear_hit.1),bp,f,scope,&saved); }
+                                picker.open_rear_fallback(slot,gear_hit.1,ReviewOrigin::Row(picker.steam_section.index(),idx,gear_hit.1),scope,f);
                                 ui.ctx().request_repaint();
                             }
                             continue;
@@ -7474,7 +7603,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             bp.focus.current = Some(row_id);
                             picker.restore_gyro_focus = false;
                         }
-                        let has_gear = matches!(action, SteamRowAction::CycleBackPaddle(3) | SteamRowAction::InspectDpad(_));
+                        let has_gear = matches!(action, SteamRowAction::CycleBackPaddle(_) | SteamRowAction::InspectDpad(_));
                         let (field,gear_rect)=if has_gear && row_rect.width()>2.0*paint::MIN_HIT_TARGET_PX {
                             let w=paint::MIN_HIT_TARGET_PX.max(40.0*s);
                             let g=Rect::from_min_max(pos2(row_rect.right()-w,row_rect.top()),row_rect.max);
@@ -7487,10 +7616,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             if ready && gear.activated && !bp.focus.moved {
                                 if let SteamRowAction::InspectDpad(i) = action {
                                     picker.open_key(DPAD_KEYS[i], true, &saved, &f.app.local.steam_root, scope);
-                                } else {
-                                    picker.gap4_restore_r5_gear=Some(true);
-                                    picker.r5_save_failed=false;
-                                    picker.switch(View::R5(R5Page::Menu));
+                                } else if let SteamRowAction::CycleBackPaddle(slot) = action {
+                                    picker.open_rear_fallback(slot,true,ReviewOrigin::Row(picker.steam_section.index(),idx,true),scope,f);
                                 }
                                 ui.ctx().request_repaint();
                             }
@@ -7522,8 +7649,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     picker.open_config_review(ReviewKind::Deadzone,origin,bp,f,scope,&saved);
                                 }
                                 SteamRowAction::CycleBackPaddle(p) => {
-                                    if p == 3 { picker.r5_save_failed = false; picker.gap4_restore_r5_gear=Some(false); picker.switch(View::R5(R5Page::Main)); }
-                                    else { picker.open_config_review(ReviewKind::Paddle(p),origin,bp,f,scope,&saved); }
+                                    picker.open_rear_fallback(p,false,origin,scope,f);
                                 }
                                 SteamRowAction::CycleGyroBehavior => {
                                     if ui.clip_rect().contains_rect(field) && f.view.contains_rect(field) && !bp.focus.moved{
@@ -7776,10 +7902,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
                     // Rear paddles L4 / R4 / L5 / R5
                     for (idx, (tag, label, val)) in [
-                        ("paddle-l4", "L4", cfg.back_paddles.l4.as_str()),
-                        ("paddle-r4", "R4", cfg.back_paddles.r4.as_str()),
-                        ("paddle-l5", "L5", cfg.back_paddles.l5.as_str()),
-                        ("paddle-r5", "R5", cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str())),
+                        ("paddle-l4", "L4", RearKey::L4.mapping(&cfg)),
+                        ("paddle-r4", "R4", RearKey::R4.mapping(&cfg)),
+                        ("paddle-l5", "L5", RearKey::L5.mapping(&cfg)),
+                        ("paddle-r5", "R5", RearKey::R5.mapping(&cfg)),
                     ]
                     .into_iter()
                     .enumerate()
@@ -7795,17 +7921,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             preset_action_label(val),
                         );
                         y += step;
-                        if ready && p_hit.activated {
-                            if idx == 3 { picker.r5_save_failed = false; picker.switch(View::R5(R5Page::Main)); }
-                            else { picker.open_config_review(ReviewKind::Paddle(idx),ReviewOrigin::Stage(tag),bp,f,scope,&saved); }
+                        if ready && p_hit.activated && cfg.extended_buttons_enabled {
+                            picker.open_rear_fallback(idx,false,ReviewOrigin::Stage(tag),scope,f);
                             ui.ctx().request_repaint();
                         }
                     }
 
                     let r5_gear=layout_action_row(bp,ui,f,stage2_key("paddle-r5-gear"),rect(y),icons::GEAR,t!("Edit R5 commands"),"");
                     y+=step;
-                    if ready && r5_gear.activated && picker.view==View::Browse {
-                        picker.r5_save_failed=false;picker.switch(View::R5(R5Page::Menu));
+                    if ready && r5_gear.activated && picker.view==View::Browse && cfg.extended_buttons_enabled {
+                        picker.open_rear_fallback(3,true,ReviewOrigin::Stage("paddle-r5-gear"),scope,f);
                     }
 
                     // Radial menu & Touch menu (4-8 configurable slots)
@@ -8596,10 +8721,108 @@ mod tests {
         assert_eq!(store.get(11), control);
     }
 
+    #[test]
+    fn w43_rear_four_named_commands_roundtrip_without_aliasing_or_legacy_loss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-rear.json");
+        let mut store = GameControllerConfigStore::default();
+        let buttons = [R5Button::B, R5Button::X, R5Button::Y, R5Button::A];
+        for (i, key) in RearKey::UI.into_iter().enumerate() {
+            let before = store.clone();
+            let previous = before.get(42);
+            let mut program = key.effective(&previous);
+            for edit in [R5Edit::Main(buttons[i]), R5Edit::Sub(buttons[(i+1)%4]),
+                R5Edit::Press(R5Press::Long), R5Edit::MainDelay(50), R5Edit::Delay(100),
+                R5Edit::MainDuration(150), R5Edit::Duration(50)] { edit.apply(&mut program); }
+            assert!(save_rear_to(&mut store, 42, key, Some(program), |next| commit_controller_config_at(&path, &before, next)));
+            let disk = read_controller_config_strict(&path).unwrap();
+            assert_eq!(disk, store);
+            assert_eq!(key.program(&disk.get(42)), Some(program));
+            assert_eq!(key.mapping(&disk.get(42)), buttons[i].label());
+            for other in RearKey::UI.into_iter().filter(|k| *k!=key) {
+                assert_eq!(other.program(&disk.get(42)), other.program(&previous));
+            }
+            assert_eq!(disk.get(42).back_paddles, previous.back_paddles);
+            assert!(!disk.games.contains_key(&43));
+        }
+        let cfg = store.get(42);
+        let ordered = cfg.active_rear_programs().in_sdl_order();
+        assert_eq!(ordered, [cfg.rear_programs.r4,cfg.rear_programs.l4,cfg.r5_program,cfg.rear_programs.l5]);
+        let expected = store.clone();
+        let mut foreign = expected.clone();
+        assert!(foreign.set(51, GameControllerConfig::default()));
+        save_controller_config_to_path(&path, &foreign).unwrap();
+        assert!(!save_rear_to(&mut store, 42, RearKey::L4, None, |next| commit_controller_config_at(&path, &expected, next)));
+        assert_eq!(store, expected); assert_eq!(read_controller_config_strict(&path).unwrap(), foreign);
+    }
+
+    #[test]
+    fn w43_rear_legacy_r5_wins_restore_is_key_local_and_disabled_never_writes() {
+        let mut cfg: GameControllerConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.rear_programs, RearPrograms::default());
+        let old = R5Program { main:R5Button::X, ..Default::default() };
+        let shadow = R5Program { main:R5Button::B, ..Default::default() };
+        cfg.r5_program = Some(old); cfg.rear_programs.r5 = Some(shadow); cfg.rear_programs.l4=Some(shadow);
+        assert_eq!(RearKey::R5.effective(&cfg),old);
+        let mut store = GameControllerConfigStore::default(); assert!(store.set(42,cfg.clone()));
+        assert!(save_rear_to(&mut store,42,RearKey::R5,None,|_|Ok(())));
+        let restored=store.get(42);
+        assert_eq!(restored.r5_program,None); assert_eq!(restored.rear_programs.r5,None);
+        assert_eq!(RearKey::R5.mapping(&restored),cfg.back_paddles.r5.as_str());
+        assert_eq!(restored.rear_programs.l4, Some(shadow));
+        cfg.extended_buttons_enabled=false; assert!(store.set(42,cfg));
+        assert_eq!(store.get(42).active_rear_programs(),RearPrograms::default());
+        assert!(!save_rear_to(&mut store,42,RearKey::L4,None,|_|panic!("retired capability wrote")));
+        assert_eq!(store.get(42).rear_programs.l4,Some(shadow));
+    }
+
+    #[test]
+    fn w43_rear_unrepresentable_shell_action_survives_timing_only_and_capability_changes_revoke() {
+        let mut cfg=GameControllerConfig::default();
+        cfg.back_paddles.l4="Screenshot".into();
+        let mut store=GameControllerConfigStore::default(); assert!(store.set(42,cfg.clone()));
+        let mut candidate=RearKey::L4.effective(&cfg); R5Edit::Delay(50).apply(&mut candidate);
+        assert!(!RearKey::L4.program_supported(&cfg));
+        assert!(!save_rear_to(&mut store,42,RearKey::L4,Some(candidate),|_|panic!("lost shell owner")));
+        assert_eq!(store.get(42),cfg);
+        assert!(save_rear_simple_to(&mut store,42,RearKey::L4,"Quick Access",|_|Ok(())));
+        assert_eq!(store.get(42).back_paddles.l4,"Quick Access");
+        assert_eq!(store.get(42).rear_programs.l4,None);
+        assert!(!save_rear_simple_to(&mut store,42,RearKey::R5,"Screenshot",|_|panic!("old R5 changed")));
+        let mut prior=w42_r5_buttons_opener(R5EditorControl::Gear).scope;
+        let dev=CalDevice::from_pad(&ui_w07_cal_fixture("mock",42,"SDL3")).unwrap();
+        prior.devices.push((dev,Some(7),Some(client::pads::GyroActivationCapability::Supported)));
+        let mut revoked=prior.clone(); revoked.devices[0].2=Some(client::pads::GyroActivationCapability::Missing);
+        assert!(prior!=revoked);
+        let mut changed=prior.clone(); changed.action.0+=1; assert!(prior!=changed);
+    }
+
+    #[test]
+    fn w43_four_gears_restore_their_exact_row_not_r5_or_binding() {
+        for (i,key) in RearKey::UI.into_iter().enumerate() {
+            let mut picker=Picker::default();
+            let mut origin=w42_r5_buttons_opener(R5EditorControl::Gear);
+            origin.key=key;
+            let visit=origin.scope.visit;
+            picker.open_r5_editor(origin); assert!(!picker.r5_editor_navigation_ready(1));
+            assert_eq!(picker.editing_rear(),key);
+            picker.switch(View::R5(R5Page::Sub)); assert!(!picker.r5_editor_navigation_ready(2));
+            assert!(picker.back() && picker.view==View::R5(R5Page::Menu));
+            assert!(!picker.r5_editor_navigation_ready(3));
+            assert!(picker.back() && picker.view==View::Browse);
+            let anchor=picker.r5_editor_return.as_ref().unwrap();
+            assert_eq!(editor_card_id(visit,picker.epoch,0,anchor.control.tag(),anchor.key.card()),
+                editor_card_id(visit,picker.epoch,0,"igear",10+i));
+            assert_ne!(anchor.control.tag(),"iprim");
+        }
+        assert!(RearKey::at(4).is_none());
+    }
+
     fn w42_r5_buttons_opener(control: R5EditorControl) -> R5EditorAnchor {
         R5EditorAnchor {
+            origin: None, key: RearKey::R5,
             scope: R5EditorScope {
-                visit: Visit { owner: 7, game: 42, opened: 11 }, login: (9, 2), wake: None,
+                choice: BindingChoice::Auto, action: (0,None), visit: Visit { owner: 7, game: 42, opened: 11 }, login: (9, 2), wake: None,
                 devices: Vec::new(), endpoint: None,
             },
             control, scroll: 240.0,
@@ -8714,9 +8937,9 @@ mod tests {
         assert!(origin.scope != replacement);
         let device = CalDevice::from_pad(&ui_w07_cal_fixture("other", 50, "SDL3")).unwrap();
         let mut prior = origin.scope.clone();
-        prior.devices.push((device.clone(), Some(3)));
+        prior.devices.push((device.clone(), Some(3), None));
         let mut replacement = prior.clone();
-        replacement.devices[0] = (device, Some(4));
+        replacement.devices[0] = (device, Some(4), None);
         assert!(prior != replacement); // even the same controller ID reconnected
         let mut interrupted = Picker::default();
         interrupted.open_r5_editor(origin);
@@ -8731,7 +8954,7 @@ mod tests {
         for (source, root) in [(PaddleSource::Binding,R5Page::Main),
             (PaddleSource::Gear,R5Page::Menu),(PaddleSource::Commands,R5Page::Menu)] {
             let opener = source.opener(42,3).unwrap();
-            let anchor = RearOverviewAnchor { visit, wake: None, devices: vec![], slot: 3, source };
+            let anchor = RearOverviewAnchor { editor: w42_r5_buttons_opener(R5EditorControl::Gear).scope, visit, wake: None, devices: vec![], slot: 3, source };
             assert_eq!(anchor.return_id(true),Some(opener));
             assert_eq!(anchor.return_id(false),Some(controller::overview_extended_buttons_id(42)));
             assert!(anchor.current(visit,None,Some(&[])));
@@ -8744,7 +8967,9 @@ mod tests {
                 overview_r5:true,..Default::default()};
             if root==R5Page::Menu {
                 picker.switch(View::R5(R5Page::Timing));
+                assert!(!picker.r5_editor_navigation_ready(1));
                 assert!(picker.back() && picker.view==View::R5(R5Page::Menu));
+                assert!(!picker.r5_editor_navigation_ready(2));
                 assert!(!picker.return_to_entry);
             }
             assert!(picker.back() && picker.return_to_entry && picker.view==View::Closed);
