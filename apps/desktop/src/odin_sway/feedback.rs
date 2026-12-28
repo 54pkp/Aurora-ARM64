@@ -158,6 +158,22 @@ fn current_output_mode(data: &Value) -> Option<CurrentOutputMode> {
     Some(CurrentOutputMode { connector: name.to_owned(), width_px, height_px, refresh_mhz: refresh_mhz? })
 }
 
+/// Displayed physical axis order for the Properties resolution readout only.
+/// Keep CurrentOutputMode in native KMS order for every other consumer.
+fn property_display_size(data: &Value) -> Option<(u32, u32)> {
+    let raw = current_output_mode(data)?;
+    // current_output_mode already verifies a single, unique powered physical
+    // connector with valid native dimensions and refresh; read its transform
+    // from the same GET_OUTPUTS reply, never the scaled logical rect.
+    let selected = data.as_array()?.iter()
+        .find(|output| output["name"].as_str() == Some(raw.connector.as_str()))?;
+    match selected.get("transform")?.as_str()? {
+        "normal" | "180" | "flipped" | "flipped-180" => Some((raw.width_px, raw.height_px)),
+        "90" | "270" | "flipped-90" | "flipped-270" => Some((raw.height_px, raw.width_px)),
+        _ => None,
+    }
+}
+
 fn parse_summary(data: &Value, virtual_output: bool) -> Option<OutputSummary> {
     let outputs = data.as_array()?;
     let view = parse(data, virtual_output);
@@ -338,13 +354,23 @@ impl Request {
     /// Read-only. Available without a recording grant; never returns scene or
     /// account identity. Ambiguous topology, fixture and missing mode yield None.
     pub(crate) async fn read_current_mode(self) -> Option<CurrentOutputMode> {
+        current_output_mode(&self.verified_mode_outputs().await?)
+    }
+
+    /// Properties can describe the orientation of the active physical display,
+    /// not the game's render buffer or an applied resolution override.
+    pub(crate) async fn read_property_display_size(self) -> Option<(u32, u32)> {
+        property_display_size(&self.verified_mode_outputs().await?)
+    }
+
+    async fn verified_mode_outputs(&self) -> Option<Value> {
         if self.demo { return None; }
         let peer = super::recording_scope::ManagedPeer::current()?;
         let outputs = self.outputs().await?;
         if super::recording_scope::ManagedPeer::current().as_ref() != Some(&peer) {
             return None;
         }
-        current_output_mode(&outputs)
+        Some(outputs)
     }
 
     pub(crate) async fn read_panel_hz(self) -> Option<String> {
@@ -395,6 +421,49 @@ mod tests {
             invalid["current_mode"][key] = json!(0);
             assert!(current_output_mode(&json!([invalid])).is_none());
         }
+    }
+
+    #[test]
+    fn property_display_size_obeys_transform_without_changing_native_mode() {
+        let mut p = json!({"name":"DSI-1","active":true,"power":true,
+            "rect":{"width":960,"height":540}, "scale":2.0,
+            "current_mode":{"width":1080,"height":1920,"refresh":59940}});
+        for (transform, expected) in [
+            ("normal", (1080, 1920)), ("180", (1080, 1920)),
+            ("flipped", (1080, 1920)), ("flipped-180", (1080, 1920)),
+            ("90", (1920, 1080)), ("270", (1920, 1080)),
+            ("flipped-90", (1920, 1080)), ("flipped-270", (1920, 1080)),
+        ] {
+            p["transform"] = json!(transform);
+            let reply = json!([p.clone()]);
+            assert_eq!(property_display_size(&reply), Some(expected), "{transform}");
+            assert_eq!(current_mode_fields(&p), Some((1080, 1920, Some(59940))));
+            assert_eq!(current_output_mode(&reply), Some(CurrentOutputMode {
+                connector:"DSI-1".into(), width_px:1080, height_px:1920, refresh_mhz:59940,
+            }));
+        }
+        for unknown in [Value::Null, json!(""), json!("45"), json!(90), json!("Normal")] {
+            p["transform"] = unknown;
+            assert!(property_display_size(&json!([p.clone()])).is_none());
+            assert!(current_output_mode(&json!([p.clone()])).is_some());
+        }
+        p.as_object_mut().unwrap().remove("transform");
+        assert!(property_display_size(&json!([p.clone()])).is_none());
+        p["transform"] = json!("90");
+        assert!(property_display_size(&json!([])).is_none());
+        assert!(property_display_size(&json!([p.clone(), {"name":"DP-1","active":true,"power":true}])).is_none());
+        let mut duplicate = p.clone();
+        duplicate["active"] = json!(false);
+        assert!(property_display_size(&json!([p.clone(),duplicate])).is_none());
+        let mut virtual_out = p.clone();
+        virtual_out["name"] = json!("HEADLESS-1");
+        assert!(property_display_size(&json!([virtual_out])).is_none());
+        let mut unpowered = p.clone();
+        unpowered["power"] = json!(false);
+        assert!(property_display_size(&json!([unpowered])).is_none());
+        let mut invalid = p.clone();
+        invalid["current_mode"]["refresh"] = json!(0);
+        assert!(property_display_size(&json!([invalid])).is_none());
     }
 
     #[test]
