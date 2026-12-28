@@ -360,6 +360,12 @@ pub struct VkDeviceQueueInfo2 {
     pub queueIndex: u32,
 }
 
+// Core VkPresentModeKHR values; observed on a real swapchain, never forced.
+pub const VK_PRESENT_MODE_IMMEDIATE_KHR: i32 = 0;
+pub const VK_PRESENT_MODE_MAILBOX_KHR: i32 = 1;
+pub const VK_PRESENT_MODE_FIFO_KHR: i32 = 2;
+pub const VK_PRESENT_MODE_FIFO_RELAXED_KHR: i32 = 3;
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct VkSwapchainCreateInfoKHR {
