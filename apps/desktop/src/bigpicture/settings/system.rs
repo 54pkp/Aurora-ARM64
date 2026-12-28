@@ -719,7 +719,7 @@ fn wifi_pressed_matches(pressed: Option<&WifiInventory>, id: Id, origin: &WifiOr
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Clone)]
 struct WifiVisitInventory {
-    epoch: u64,
+    scope: RadioSettingsVisit,
     rows: WifiInventory,
     pressed: Option<WifiInventory>,
     pressed_frame: Option<u64>,
@@ -731,10 +731,16 @@ fn wifi_inventory_key(ctx: &egui::Context) -> Id {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context) {
+fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: RadioSettingsVisit) {
     let key = wifi_inventory_key(ctx);
-    let epoch = bp.page_focus_epoch;
-    let old = ctx.data(|d| d.get_temp::<WifiVisitInventory>(key)).filter(|v| v.epoch == epoch);
+    let prior = ctx.data(|d| d.get_temp::<WifiVisitInventory>(key));
+    let scope_changed = prior.as_ref().is_some_and(|v| v.scope != scope);
+    if scope_changed {
+        // A lease from another account, login or visit cannot authorize the
+        // newly presented root, even when an AP's geometry and BSSID match.
+        bp.focus.take_press();
+    }
+    let old = prior.filter(|v| v.scope == scope);
     let live = &bp.sys_status.controls;
     let rows = wifi_inventory(&live.wifi_networks, &live.saved_wifi);
     let explicit_return = bp.settings.last_row_index.is_none() &&
@@ -774,7 +780,7 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context) {
         old.map(|v| (v.pressed, v.pressed_frame)).unwrap_or((None, None))
     } else { (None, None) };
     // Temp data is per viewport/visit and never saved or sent.
-    ctx.data_mut(|d| d.insert_temp(key, WifiVisitInventory { epoch, rows, pressed, pressed_frame }));
+    ctx.data_mut(|d| d.insert_temp(key, WifiVisitInventory { scope, rows, pressed, pressed_frame }));
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -791,6 +797,7 @@ pub(super) enum WifiModalState {
         security: net_diag::WifiSecurity,
         hidden: bool,
         psk: String,
+        scope: RadioSettingsVisit,
         /// `0` = SSID field (for hidden networks), `1` = Password field.
         active_field: u8,
         osk_open: bool,
@@ -2006,6 +2013,7 @@ fn unique_bt_active_profile<T>(profiles: &[T], active: &str, name: impl Fn(&T) -
 }
 
 const BT_SCAN_KEY: &str = "bt-scan";
+const BT_SCAN_STOP_KEY: &str = "bt-scan-stop";
 const BT_REFRESH_KEY: &str = "bt-refresh";
 
 fn bluetooth_refresh_label() -> &'static str { t!("Refresh Bluetooth devices") }
@@ -2539,38 +2547,69 @@ mod w34_bt_row_ticket_tests {
     }
 }
 
-// A refreshed publication invalidates pointer leases via the new row ID. A
-// focus transfer is safe only for an unchanged exact object and action.
-fn drain_bluetooth_root_probe(bp: &mut BigPicture, now: Instant) {
-    let focused = bp.focus.current.and_then(|id| {
-        let (at, snap) = bp.settings.bt_cache.as_ref()?;
-        snap.devices.iter().filter_map(|d| BtRowTicket::capture(snap, &d.mac, *at))
-            .find(|ticket| ticket.id() == id)
-    });
-    let focused_forget = bp.focus.current.and_then(|id| {
-        let (at, snap) = bp.settings.bt_cache.as_ref()?;
-        snap.devices.iter().filter_map(|d| bt_forget_device(snap, &d.mac, *at))
-            .find(|device| device.id() == id)
-    });
-    if drain_bluetooth_probe(&mut bp.settings, || now.max(Instant::now())).is_some() {
-        if let Some(old) = focused_forget {
-            let new = bp.settings.bt_cache.as_ref()
-                .and_then(|(at, snap)| bt_forget_device(snap, &old.row.target.mac, *at));
-            let id = new.filter(|new| old.row.same_state(&new.row) && old.name == new.name)
-                .map(|new| new.id()).unwrap_or_else(bt_forget_refresh_origin);
-            bp.focus.current = Some(id);
-            bp.settings.last_focus = Some(id);
+// UI identity belongs to a previously presented row, not a new row index.
+#[derive(Clone)]
+enum BtPresentedRow {
+    Device(BtRowTicket),
+    Forget(BtForgetDevice),
+    Scan(&'static str),
+}
+
+impl BtPresentedRow {
+    fn id(&self) -> Id {
+        match self {
+            Self::Device(row) => row.id(),
+            Self::Forget(device) => device.id(),
+            Self::Scan(key) => Id::unique(("bp-set-row", BLUETOOTH, *key)),
         }
-        if let Some(old) = focused {
-            let new = bp.settings.bt_cache.as_ref().and_then(|(at, snap)| BtRowTicket::capture(snap, &old.target.mac, *at));
-            if let Some(new) = new.filter(|new| old.same_state(new)) {
-                bp.focus.current = Some(new.id());
-                bp.settings.last_focus = Some(new.id());
-            }
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Device(old), Self::Device(new)) => old.same_state(new),
+            (Self::Forget(old), Self::Forget(new)) => old.row.same_state(&new.row),
+            (Self::Scan(_), Self::Scan(_)) => true,
+            _ => false,
         }
     }
 }
 
+#[derive(Clone)]
+struct BtPresentedVisit {
+    scope: RadioSettingsVisit,
+    rows: Vec<BtPresentedRow>,
+}
+
+fn bluetooth_focus_destination(current: Id, old: &BtPresentedVisit, new: &BtPresentedVisit) -> Option<Id> {
+    let origin = old.rows.iter().find(|r| r.id() == current)?;
+    let mut candidates = new.rows.iter().filter(|row| old.scope == new.scope && origin.same_target(row));
+    let target = candidates.next().filter(|_| candidates.next().is_none());
+    Some(target.map_or_else(bt_forget_refresh_origin, BtPresentedRow::id))
+}
+
+fn publish_bluetooth_rows(bp: &mut BigPicture, ctx: &egui::Context, visit: BtPresentedVisit) {
+    let key = Id::unique(("bp-bt-presented-root", ctx.viewport_id()));
+    if let Some(old) = ctx.data(|d| d.get_temp::<BtPresentedVisit>(key)) {
+        let remap = |id| bluetooth_focus_destination(id, &old, &visit);
+        if let Some(id) = bp.settings.last_focus.and_then(remap)
+            && bp.settings.last_focus != Some(id)
+        {
+            bp.settings.last_focus = Some(id);
+            bp.settings.last_row_index = None;
+        }
+        if let Some(id) = bp.focus.current.and_then(remap)
+            && bp.focus.current != Some(id)
+        {
+            // A/Enter for the previous presentation may not land on a new
+            // pairing action, Scan, or a recycled row. Let the host reveal first.
+            bp.focus.take_press();
+            bp.settings.last_row_index = None;
+            bp.settings.rows_paused = None;
+            restore_modal_origin(bp, id);
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(key, visit));
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BtForgetDevice {
@@ -2594,12 +2633,12 @@ fn bt_forget_device(snap: &BluetoothProbeSnapshot, mac: &str, at: Instant) -> Op
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BtForgetScope {
+pub(super) struct RadioSettingsVisit {
     page_epoch: u64, viewport: egui::ViewportId, owner: Option<model::SteamId>,
     login_epoch: u64, online: bool,
 }
 
-impl BtForgetScope {
+impl RadioSettingsVisit {
     fn current(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Self {
         Self { page_epoch: bp.page_focus_epoch, viewport: ctx.viewport_id(),
             owner: crate::bigpicture::identity::viewer(&f.app.state),
@@ -2626,12 +2665,12 @@ impl BtForgetInput {
 }
 
 pub(super) struct BtForgetConfirm {
-    device: BtForgetDevice, generation: Instant, scope: BtForgetScope, origin: Id,
+    device: BtForgetDevice, generation: Instant, scope: RadioSettingsVisit, origin: Id,
     input: BtForgetInput,
 }
 
 impl BtForgetConfirm {
-    fn same_generation(&self, cache: Option<&(Instant, BluetoothProbeSnapshot)>, scope: BtForgetScope, now: Instant) -> bool {
+    fn same_generation(&self, cache: Option<&(Instant, BluetoothProbeSnapshot)>, scope: RadioSettingsVisit, now: Instant) -> bool {
         self.scope == scope && cache.is_some_and(|(at, snap)| *at == self.generation
             && now.checked_duration_since(*at).is_some_and(|age| age < BT_FORGET_TTL)
             && bt_forget_device(snap, &self.device.row.target.mac, *at).as_ref() == Some(&self.device))
@@ -2661,7 +2700,7 @@ fn bt_forget_refresh_origin() -> Id { Id::unique(("bp-set-row", BLUETOOTH, BT_RE
 
 fn open_bt_forget(
     bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
-    device: BtForgetDevice, scope: BtForgetScope,
+    device: BtForgetDevice, scope: RadioSettingsVisit,
 ) {
     // No mutation on the first press. Refuse to retarget a stale rendered row.
     bp.settings.bt_forget_confirm = None;
@@ -2671,7 +2710,7 @@ fn open_bt_forget(
     }
     let modal = BtForgetConfirm { generation: device.row.observed_at, origin: device.id(),
         device, scope, input: BtForgetInput::default() };
-    if !modal.same_generation(bp.settings.bt_cache.as_ref(), BtForgetScope::current(bp, f, ctx), Instant::now()) {
+    if !modal.same_generation(bp.settings.bt_cache.as_ref(), RadioSettingsVisit::current(bp, f, ctx), Instant::now()) {
         f.actions.push(Action::Toast(t!("Bluetooth unavailable").into()));
         return;
     }
@@ -2686,7 +2725,7 @@ fn show_bt_forget_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool
     if drain_receipts(f, &BT_RECEIPTS) { bp.settings.bt_cache = None; bp.settings.bt_rx = None; }
     let now = Instant::now();
     let valid = bt_forget_scope_open(bp, f, ctx)
-        && modal.same_generation(bp.settings.bt_cache.as_ref(), BtForgetScope::current(bp, f, ctx), now);
+        && modal.same_generation(bp.settings.bt_cache.as_ref(), RadioSettingsVisit::current(bp, f, ctx), now);
     if !valid {
         bp.focus.take_press();
         if matches!(bp.page(), Page::Settings) && bp.settings.section == BLUETOOTH {
@@ -2741,7 +2780,7 @@ fn show_bt_forget_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool
         // Consume the ticket before scheduling anything; recheck exact current generation
         // and target a second time on the confirmed action, never choose a different row.
         if bt_forget_scope_open(bp, f, ctx) && modal.same_generation(bp.settings.bt_cache.as_ref(),
-            BtForgetScope::current(bp, f, ctx), Instant::now()) {
+            RadioSettingsVisit::current(bp, f, ctx), Instant::now()) {
             let rfkill = bp.settings.bt_cache.as_ref().map(|(_, snap)| snap.rfkill.clone()).unwrap_or_default();
             if let Ok(cmd) = bluez_manager::build_remove_forget_cmd(&modal.device.row.target.mac) {
                 bp.settings.bt_cache = None; bp.settings.bt_rx = None;
@@ -2783,12 +2822,12 @@ mod w25_bt_forget_tests {
     fn w25_forget_same_generation_exact_unique_address_and_disconnect() {
         let now = Instant::now(); let mut snap = fixture(now);
         let device = bt_forget_device(&snap, "aa:bb:cc:dd:ee:ff", now).unwrap();
-        let scope = BtForgetScope { page_epoch: 1, viewport: egui::ViewportId::ROOT,
+        let scope = RadioSettingsVisit { page_epoch: 1, viewport: egui::ViewportId::ROOT,
             owner: Some(7), login_epoch: 2, online: true };
         let modal = BtForgetConfirm { device, generation: now, scope, origin: Id::new("fixture"), input: Default::default() };
         assert!(modal.same_generation(Some(&(now, snap.clone())), scope, now));
         assert!(!modal.same_generation(Some(&(now + Duration::from_millis(1), snap.clone())), scope, now));
-        assert!(!modal.same_generation(Some(&(now, snap.clone())), BtForgetScope { login_epoch: 3, ..scope }, now));
+        assert!(!modal.same_generation(Some(&(now, snap.clone())), RadioSettingsVisit { login_epoch: 3, ..scope }, now));
         assert!(!modal.same_generation(Some(&(now, snap.clone())), scope, now + BT_FORGET_TTL));
         assert!(bt_forget_device(&snap, "AA:BB:CC:DD:EE:00", now).is_none());
         snap.devices[0].connected = false;
@@ -2806,7 +2845,7 @@ mod w25_bt_forget_tests {
         let snap = fixture(at);
         let mac = "AA:BB:CC:DD:EE:FF";
         let device = bt_forget_device(&snap, mac, at).unwrap();
-        let scope = BtForgetScope { page_epoch: 1, viewport: egui::ViewportId::ROOT,
+        let scope = RadioSettingsVisit { page_epoch: 1, viewport: egui::ViewportId::ROOT,
             owner: Some(7), login_epoch: 2, online: true };
         let origin = device.id();
         let modal = BtForgetConfirm { device, generation: at, scope, origin, input: Default::default() };
@@ -2835,6 +2874,37 @@ mod w25_bt_forget_tests {
         let new = bt_forget_device(&refreshed, mac, new_at).unwrap();
         assert_ne!(new.id(), modal.origin);
         assert!(!modal.same_generation(Some(&(new_at, refreshed)), scope, new_at));
+    }
+
+    #[test]
+    fn w45_bluetooth_reordered_same_target_and_rail_anchor_do_not_use_name_or_index() {
+        let at = Instant::now();
+        let mut snap = fixture(at);
+        let mac = "AA:BB:CC:DD:EE:FF";
+        let original = bt_forget_device(&snap, mac, at).unwrap();
+        let scope = RadioSettingsVisit { page_epoch: 1, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        let old = BtPresentedVisit { scope, rows: vec![
+            BtPresentedRow::Device(original.row.clone()), BtPresentedRow::Forget(original.clone()),
+        ] };
+        let next = at + Duration::from_millis(1);
+        snap.sampled_at = Some(next);
+        let refreshed = bt_forget_device(&snap, mac, next).unwrap();
+        let current = BtPresentedVisit { scope, rows: vec![
+            BtPresentedRow::Forget(refreshed.clone()), BtPresentedRow::Device(refreshed.row.clone()),
+        ] };
+        assert_ne!(original.row.id(), refreshed.row.id());
+        assert_eq!(bluetooth_focus_destination(original.row.id(), &old, &current), Some(refreshed.row.id()));
+        assert_eq!(bluetooth_focus_destination(original.id(), &old, &current), Some(refreshed.id()));
+        let mut other = refreshed.clone();
+        other.row.target.path.push_str("_replacement");
+        assert_eq!(refreshed.name, other.name);
+        let removed = BtPresentedVisit { scope, rows: vec![BtPresentedRow::Forget(other)] };
+        assert_eq!(bluetooth_focus_destination(original.id(), &old, &removed), Some(bt_forget_refresh_origin()));
+        let different_login = BtPresentedVisit {
+            scope: RadioSettingsVisit { login_epoch: scope.login_epoch + 1, ..scope }, rows: current.rows,
+        };
+        assert_eq!(bluetooth_focus_destination(original.id(), &old, &different_login), Some(bt_forget_refresh_origin()));
     }
 
     #[test]
@@ -2926,7 +2996,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         }
         _ => None,
     };
-    drain_bluetooth_root_probe(bp, now);
+    let _ = drain_bluetooth_probe(&mut bp.settings, || now.max(Instant::now()));
     let poll_ttl = if scan_remaining.is_some() {
         Duration::from_secs(2)
     } else {
@@ -2963,6 +3033,12 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let observed_radio = bluez_manager::find_bluetooth_rfkill(&snap.rfkill);
     let can_power = observed_radio.is_some_and(|r| !r.hard_blocked)
         && (snap.available || observed_radio.is_some_and(|r| r.soft_blocked));
+    let scope = RadioSettingsVisit::current(bp, f, ctx);
+    let scan_handle = bp.settings.bt_scan.as_ref().map(|session| session.worker());
+    let scan_key = if scan_handle.is_some() { BT_SCAN_STOP_KEY } else { BT_SCAN_KEY };
+    let can_scan = known_snapshot && snap.available && adapter.powered && !adapter.hard_blocked
+        && !observed_radio.is_some_and(|entry| entry.hard_blocked || entry.soft_blocked);
+    let mut visit = BtPresentedVisit { scope, rows: Vec::new() };
     let mut out = vec![
         toggle_enabled(
             "bt-power",
@@ -2978,8 +3054,13 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             } else {
                 t!("SSH-safe Bluetooth radio control (hci* only; Wi-Fi is never touched).")
             },
-            adapter.powered, !steam_launcher || can_power,
+            adapter.powered, can_power,
             act(move |bp, f, ctx| {
+                if !can_power || !radio_settings_action(bp, f, ctx, BLUETOOTH, scope)
+                    || !bp.settings.bt_cache.as_ref().is_some_and(|(at, _)| Some(*at) == sample_at)
+                {
+                    return;
+                }
                 bp.settings.bt_forget_confirm = None;
                 if adapter.powered {
                     bp.settings.bt_scan = None;
@@ -2991,22 +3072,32 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             }),
         ),
         Row::Button {
-            key: BT_SCAN_KEY.into(),
+            key: scan_key.into(),
             icon: icons::SEARCH,
             label: scan_label,
             danger: false,
             checked: scan_remaining.is_some(),
             act: act(move |bp, f, ctx| {
+                if !radio_settings_action(bp, f, ctx, BLUETOOTH, scope) {
+                    return;
+                }
                 bp.settings.bt_forget_confirm = None;
-                if let Some(existing) = bp.settings.bt_scan.as_ref() {
-                    // Keep the current handle until it publishes a terminal
-                    // result. Repeated input may cancel once, never reissue.
-                    existing.stop();
-                } else if !recovery_only {
-                    let session = bluez_manager::BluetoothScanSession::new_default();
-                    let worker = session.worker();
-                    bp.settings.bt_scan = Some(session);
-                    start_bluetooth_scan(f, ctx.clone(), worker);
+                match (&scan_handle, bp.settings.bt_scan.as_ref()) {
+                    (Some(rendered), Some(current))
+                        if std::sync::Arc::ptr_eq(rendered, &current.worker()) =>
+                    {
+                        // Only the presented generation can be cancelled.
+                        current.stop();
+                    }
+                    (None, None) if can_scan && !recovery_only
+                        && bp.settings.bt_cache.as_ref().is_some_and(|(at, _)| Some(*at) == sample_at) =>
+                    {
+                        let session = bluez_manager::BluetoothScanSession::new_default();
+                        let worker = session.worker();
+                        bp.settings.bt_scan = Some(session);
+                        start_bluetooth_scan(f, ctx.clone(), worker);
+                    }
+                    _ => return,
                 }
                 ctx.request_repaint();
             }),
@@ -3023,9 +3114,14 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 }
             })));
         if project_bluetooth_recovery_rows(&mut out, list_state, scan) {
+            if scan_handle_is_rendered(&out, scan_key) {
+                visit.rows.push(BtPresentedRow::Scan(scan_key));
+            }
+            publish_bluetooth_rows(bp, ctx, visit);
             return out;
         }
     }
+    visit.rows.push(BtPresentedRow::Scan(scan_key));
     if list_state != BluetoothListState::Visible {
         push_bluetooth_empty(&mut out, list_state);
     } else {
@@ -3035,9 +3131,12 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             let pair_name = dev.name.clone();
             let connected = dev.connected;
             let mode = BtRowAction::for_device(dev.paired, connected);
-            let ticket = sample_at.and_then(|at| BtRowTicket::capture(&snap, &mac, at));
-            let scope = BtForgetScope::current(bp, f, ctx);
-            let key = ticket.as_ref().map(BtRowTicket::key).unwrap_or_else(|| format!("bt-unverified-{mac}"));
+            let Some(ticket) = sample_at.and_then(|at| BtRowTicket::capture(&snap, &mac, at)) else {
+                out.push(Row::Info { label: dev.name.clone(), value: t!("Bluetooth unavailable").into() });
+                continue;
+            };
+            let key = ticket.key();
+            visit.rows.push(BtPresentedRow::Device(ticket.clone()));
             let status_suffix = mode.label(dev.battery_pct);
             out.push(Row::Button {
                 key,
@@ -3047,16 +3146,12 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 checked: connected,
                 act: act(move |bp, f, ctx| {
                     bp.settings.bt_forget_confirm = None;
-                    let Some(ticket) = ticket.filter(|ticket|
-                        ticket.matches(bp.settings.bt_cache.as_ref(), Instant::now(), poll_ttl)
-                        && scope == BtForgetScope::current(bp, f, ctx)
-                        && matches!(bp.page(), Page::Settings) && bp.settings.section == BLUETOOTH
-                        && bp.settings.bluetooth_overview_parent.is_none() && !bp.osk_open()
-                        && !f.app.demo && !f.app.exiting && crate::bigpicture::handoff::focused(ctx)
-                        && ctx.viewport_id() == egui::ViewportId::ROOT) else {
+                    if !ticket.matches(bp.settings.bt_cache.as_ref(), Instant::now(), poll_ttl)
+                        || !radio_settings_action(bp, f, ctx, BLUETOOTH, scope) || bp.osk_open()
+                    {
                         f.actions.push(Action::Toast(t!("Bluetooth unavailable").into()));
                         return;
-                    };
+                    }
                     match mode.commands(&mac) {
                         Ok(list) => {
                             if mode.needs_pair_session() {
@@ -3079,6 +3174,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             if dev.paired {
                 let label = format!("{} · {}", t!("Forget"), dev.name);
                 if let Some(device) = sample_at.and_then(|at| bt_forget_device(&snap, &dev.mac, at)) {
+                    visit.rows.push(BtPresentedRow::Forget(device.clone()));
                     out.push(Row::Button {
                         key: device.key(),
                         icon: icons::TRASH,
@@ -3093,7 +3189,24 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             }
         }
     }
+    publish_bluetooth_rows(bp, ctx, visit);
     out
+}
+
+fn scan_handle_is_rendered(rows: &[Row], scan_key: &str) -> bool {
+    rows.iter().any(|row| matches!(row, Row::Button { key, .. } if key == scan_key))
+}
+
+fn radio_settings_visit_live(bp: &BigPicture, f: &Frame, ctx: &egui::Context, section: usize, scope: RadioSettingsVisit) -> bool {
+    matches!(bp.page(), Page::Settings) && bp.settings.section == section
+        && (section != BLUETOOTH || bp.settings.bluetooth_overview_parent.is_none())
+        && ctx.viewport_id() == egui::ViewportId::ROOT && !f.app.exiting
+        && RadioSettingsVisit::current(bp, f, ctx) == scope
+}
+
+fn radio_settings_action(bp: &BigPicture, f: &Frame, ctx: &egui::Context, section: usize, scope: RadioSettingsVisit) -> bool {
+    radio_settings_visit_live(bp, f, ctx, section, scope)
+        && crate::bigpicture::handoff::focused(ctx) && !f.app.demo
 }
 
 pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
@@ -3101,12 +3214,13 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
     let mut out = Vec::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        if !bp.settings.wifi_scanned_once {
+        if !bp.settings.wifi_scanned_once && !f.app.demo && !f.app.exiting {
             bp.settings.wifi_scanned_once = true;
             bp.system.scan_wifi(ctx);
         }
         if !f.app.demo && !f.app.exiting { bp.system.refresh_network_details(ctx); }
-        reconcile_wifi_inventory(bp, ctx);
+        let scope = RadioSettingsVisit::current(bp, f, ctx);
+        reconcile_wifi_inventory(bp, ctx, scope);
         let ctrl = &bp.sys_status.controls;
         let now = Instant::now();
         if let Some(attempt) = &bp.settings.wifi_card_attempt
@@ -3138,8 +3252,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                         act(move |bp, f, ctx| {
                             // Reject a stale rendered row. The monitor independently
                             // rechecks pending/SSH and observes actual readback.
-                            if !f.app.demo && !f.app.exiting
-                                && crate::bigpicture::handoff::focused(ctx)
+                            if radio_settings_action(bp, f, ctx, INTERNET, scope)
                                 && bp.sys_status.controls.wifi_toggle_target() == Some(!on)
                             {
                                 bp.settings.wifi_card_attempt = None;
@@ -3191,8 +3304,8 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             },
             danger: false,
             checked: ctrl.wifi_busy,
-            act: act(|bp, _, ctx| {
-                if !bp.sys_status.controls.wifi_busy {
+            act: act(move |bp, f, ctx| {
+                if radio_settings_action(bp, f, ctx, INTERNET, scope) && !bp.sys_status.controls.wifi_busy {
                     bp.settings.wifi_card_attempt = None;
                     bp.system.scan_wifi(ctx);
                 }
@@ -3204,13 +3317,17 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             label: t!("Connect to hidden network").into(),
             danger: false,
             checked: false,
-            act: act(|bp, _, _| {
+            act: act(move |bp, f, ctx| {
+                if !radio_settings_action(bp, f, ctx, INTERNET, scope) {
+                    return;
+                }
                 bp.settings.wifi_card_attempt = None;
                 bp.settings.wifi_modal = Some(WifiModalState::Connect {
                     ssid: String::new(),
                     security: net_diag::WifiSecurity::Wpa2,
                     hidden: true,
                     psk: String::new(),
+                    scope,
                     active_field: 0,
                     osk_open: true,
                     open_network: false,
@@ -3274,7 +3391,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                         && origin.confirmed_active(&ctrl.wifi_networks)
                 } else { in_use },
                 act: act(move |bp, f, ctx| {
-                    if f.app.demo || f.app.exiting { return; }
+                    if !radio_settings_action(bp, f, ctx, INTERNET, scope) { return; }
                     if !wifi_pointer_target(ctx, row_id, &origin) {
                         restore_wifi_origin(bp, &WifiOrigin::Scan); return;
                     }
@@ -3309,6 +3426,7 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
                             security: sec,
                             hidden: false,
                             psk: String::new(),
+                            scope,
                             active_field: 1,
                             osk_open: true,
                             open_network: false,
@@ -4989,13 +5107,14 @@ fn restore_modal_origin(bp: &mut BigPicture, origin: Id) {
     bp.preferred = Some(origin);
 }
 
+#[cfg(test)]
 fn bt_origin(mac: &str) -> Id {
     Id::unique(("bp-set-row", BLUETOOTH, format!("bt-dev-{mac}").as_str()))
 }
 
 fn bt_current_origin(bp: &BigPicture, mac: &str) -> Id {
     bp.settings.bt_cache.as_ref().and_then(|(at, snap)| BtRowTicket::capture(snap, mac, *at))
-        .map(|ticket| ticket.id()).unwrap_or_else(|| bt_origin(mac))
+        .map(|ticket| ticket.id()).unwrap_or_else(bt_forget_refresh_origin)
 }
 
 pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
@@ -5294,6 +5413,25 @@ pub(super) fn wifi_back(bp: &mut BigPicture) -> bool {
     true
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_confirm_field_top(s: f32, heading: f32, detail: Option<f32>) -> f32 {
+    (62.0 * s).max(32.0 * s + heading + detail.map_or(0.0, |h| h + 4.0 * s))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wifi_confirm_ap_detail(origin: &WifiOrigin, rows: &[net_diag::WifiNetwork]) -> Option<String> {
+    let ap = &rows[origin.ap_index(rows)?];
+    // Project strength and band from the exact live AP, not from another
+    // same-named network or from a remembered password dialog.
+    let band = ap.band.label();
+    match (band.is_empty(), ap.signal) {
+        (true, None) => None,
+        (true, Some(signal)) => Some(format!("{signal}%")),
+        (false, None) => Some(band.to_owned()),
+        (false, Some(signal)) => Some(format!("{band} \u{00b7} {signal}%")),
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn show_wifi_modal(
     bp: &mut BigPicture,
@@ -5413,6 +5551,7 @@ pub(super) fn show_wifi_modal(
             security,
             hidden,
             psk,
+            scope,
             active_field,
             osk_open,
             open_network,
@@ -5422,6 +5561,16 @@ pub(super) fn show_wifi_modal(
             show_psk,
             error,
         } => {
+            // Retire the previous user's draft before painting or accepting
+            // either a key or a receipt on this visit.
+            if !radio_settings_visit_live(bp, f, ui.ctx(), INTERNET, *scope) {
+                bp.focus.take_press();
+                bp.osk.reset_focus();
+                restore_wifi_origin(bp, &WifiOrigin::Scan);
+                return true;
+            }
+            let can_input = radio_settings_action(bp, f, ui.ctx(), INTERNET, *scope);
+            if !can_input { *show_psk = false; }
             // Only accept a fresh receipt for this target. A previous status is not this job.
             if let Some((at, before)) = submitted_at.as_mut() {
                 let ctrl = &bp.sys_status.controls;
@@ -5458,43 +5607,48 @@ pub(super) fn show_wifi_modal(
                 *scan_epoch = Some(live.wifi_scan_epoch);
             }
             let was_open = *osk_open;
-            let (osk_space, toggle_visibility) = wifi_y_route(was_open, f.y && !waiting);
+            let (osk_space, toggle_visibility) = wifi_y_route(was_open, f.y && !waiting && can_input);
             let toggle_visibility = toggle_visibility && (!*hidden || (!*open_network && *active_field == 1));
             let osk_h = if was_open { crate::bigpicture::osk::overlay_height(screen, s, &bp.osk) } else { 0. };
-            let card_w = (620.0 * s).min(screen.width() - 48.0 * s);
-            let card_h = if *hidden && !was_open { 350.0 * s } else if *hidden { 296.0 * s } else { 236.0 * s };
-            let card_top = ((screen.height() - osk_h - card_h) * 0.5).max(screen.top() + 20.0 * s);
+            let card_w = (620.0 * s).min((screen.width() - 48.0 * s).max(1.0));
+            let field_w = (card_w - 48.0 * s).max(1.0);
+            let title = if *hidden {
+                t!("Connect to hidden network").to_string()
+            } else {
+                format!("{} \u{00b7} {}", t!("Wi-Fi"), ssid)
+            };
+            let title = super::layout_wrapped(&p, &title, w::font_bold(22.0 * s), text_col, field_w, 3);
+            let live = &bp.sys_status.controls;
+            let detail = (!*hidden && live.wifi_scan_device_ready)
+                .then(|| wifi_confirm_ap_detail(origin, &live.wifi_networks))
+                .flatten()
+                .map(|text| super::layout_wrapped(&p, &text, w::font(16.0 * s), dim_col, field_w, 1));
+            let field_top = wifi_confirm_field_top(s, title.size().y, detail.as_ref().map(|g| g.size().y));
+            let base = if *hidden && !was_open { 350.0 } else if *hidden { 296.0 } else { 236.0 };
+            let card_h = (base - 62.0) * s + field_top;
+            let panel_height = screen.height() - osk_h;
+            let card_top = screen.top() + ((panel_height - card_h) * 0.5).max(0.0);
             let card = Rect::from_min_size(
                 pos2(screen.center().x - card_w * 0.5, card_top),
                 vec2(card_w, card_h),
             );
             p.rect_filled(card, radius, bg);
             p.rect_stroke(card, radius, egui::Stroke::new(1.5, f.t.border), egui::StrokeKind::Inside);
-
-            let title = if *hidden {
-                t!("Connect to hidden network").to_string()
-            } else {
-                format!("{} · {}", t!("Wi-Fi"), ssid)
-            };
-            paint::line(
-                &p,
-                pos2(card.left() + 24.0 * s, card.top() + 18.0 * s),
-                Align2::LEFT_TOP,
-                &title,
-                w::font_bold(22.0 * s),
-                text_col,
-                card.width() - 48.0 * s,
-            );
+            let title_pos = pos2(card.left() + 24.0 * s, card.top() + 18.0 * s);
+            let detail_y = title_pos.y + title.size().y + 4.0 * s;
+            p.galley(title_pos, title, text_col);
+            if let Some(detail) = detail {
+                p.galley(pos2(title_pos.x, detail_y), detail, dim_col);
+            }
 
             let mut submit = false;
             if toggle_visibility { *show_psk = !*show_psk; }
-            let mut field_y = card.top() + 62.0 * s;
-            let field_w = card.width() - 48.0 * s;
+            let mut field_y = card.top() + field_top;
             let field_h = 46.0 * s;
             if *hidden {
                 let ssid_rect = Rect::from_min_size(pos2(card.left() + 24.0 * s, field_y), vec2(field_w, field_h));
                 p.rect_filled(ssid_rect, radius, f.t.surface_hover);
-                if !was_open && !waiting {
+                if !was_open && !waiting && can_input {
                     let hit = bp.focus.item(ui, wifi_field(0), ssid_rect, screen, Place::Bar);
                     if hit.focused { *active_field = 0; }
                     if hit.activated || (hit.focused && f.x) { *active_field = 0; *osk_open = true; }
@@ -5534,7 +5688,7 @@ pub(super) fn show_wifi_modal(
                 bp.preferred = Some(wifi_field(*active_field));
                 let toggle_rect = Rect::from_min_max(pos2(row.right() - toggle_w, row.top()), row.max);
                 let connect_rect = Rect::from_min_size(pos2(row.left(), card.bottom() - field_h - 12.0 * s), vec2(field_w, field_h));
-                if !waiting {
+                if !waiting && can_input {
                     let hit = bp.focus.item(ui, field, psk_rect, screen, Place::Bar);
                     if hit.focused { *active_field = 1; }
                     if hit.activated || (hit.focused && f.x) { *active_field = 1; *osk_open = true; }
@@ -5542,7 +5696,7 @@ pub(super) fn show_wifi_modal(
                 if *hidden {
                     let opt = Rect::from_min_size(pos2(row.left(), connect_rect.top() - field_h - 6.0 * s), vec2(field_w, field_h));
                     let hit = bp.focus.item(ui, open_id, opt, screen, Place::Bar);
-                    if hit.activated && !waiting { *open_network = !*open_network; *show_psk = false; }
+                    if hit.activated && !waiting && can_input { *open_network = !*open_network; *show_psk = false; }
                     p.rect_filled(opt, radius, if hit.focused { f.t.accent } else { f.t.surface_hover });
                     let mark = if *open_network { "[x]" } else { "[ ]" };
                     p.text(opt.center(), Align2::CENTER_CENTER, format!("{mark} {}", t!("Open network (no password)")),
@@ -5554,7 +5708,7 @@ pub(super) fn show_wifi_modal(
                     p.rect_filled(rect, radius, if hit.focused { f.t.accent } else { f.t.surface_hover });
                     p.text(rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(18. * s),
                         if hit.focused { f.t.on_accent } else { text_col });
-                    if !waiting && hit.activated {
+                    if !waiting && can_input && hit.activated {
                         if id == toggle { if !toggle_visibility && !*open_network { *show_psk = !*show_psk; } }
                         else { submit = true; }
                     }
@@ -5591,7 +5745,7 @@ pub(super) fn show_wifi_modal(
                 );
             }
 
-            if was_open && !waiting {
+            if was_open && !waiting && can_input {
                 let mut osk_input = crate::bigpicture::osk::OskInput::default();
                 osk_input.dir = bp.focus.last_dir;
                 osk_input.confirm = bp.focus.take_press();
@@ -5640,7 +5794,7 @@ pub(super) fn show_wifi_modal(
                     } else { submit = true; }
                 }
             }
-            if submit && !waiting {
+            if submit && !waiting && can_input {
                 let empty_hidden = *hidden && *open_network;
                 let needs_key = security.requires_password() && !empty_hidden;
                 if let Err(msg) = net_diag::validate_wifi_ssid(ssid) {
@@ -5655,7 +5809,7 @@ pub(super) fn show_wifi_modal(
                     bp.focus.current = Some(wifi_field(*active_field));
                 } else if bp.sys_status.controls.wifi_busy {
                     *error = Some(t!("Another Wi-Fi change is pending.").into());
-                } else if !f.app.demo && !f.app.exiting {
+                } else if radio_settings_action(bp, f, ui.ctx(), INTERNET, *scope) {
                     let before = bp.sys_status.controls.wifi_receipt_epoch;
                     let mode = if empty_hidden { net_diag::WifiSecurity::Open } else { *security };
                     let accepted = if *hidden {
@@ -6599,7 +6753,7 @@ mod wave8_settings_tests {
         assert!(edit.changed); assert_eq!(secret, "test ");
         bp.settings.wifi_modal = Some(WifiModalState::Connect { ssid: "fixture".into(),
             security: net_diag::WifiSecurity::Wpa2, psk: secret, hidden: false, active_field: 1,
-            osk_open: true, open_network: false, origin: WifiOrigin::Scan, scan_epoch: None, submitted_at: None, show_psk: false, error: None });
+            osk_open: true, open_network: false, origin: WifiOrigin::Scan, scope: wifi_synthetic_visit(), scan_epoch: None, submitted_at: None, show_psk: false, error: None });
         assert!(wifi_back(&mut bp));
         let Some(WifiModalState::Connect { psk, osk_open, show_psk, .. }) = &mut bp.settings.wifi_modal else { panic!() };
         assert!(!*osk_open && !*show_psk);
@@ -6610,6 +6764,34 @@ mod wave8_settings_tests {
         assert!(wifi_back(&mut bp));
         assert!(bp.settings.wifi_modal.is_none());
         assert_eq!(bp.focus.current, Some(origin));
+    }
+
+    fn wifi_synthetic_visit() -> RadioSettingsVisit {
+        RadioSettingsVisit { page_epoch: 0, viewport: egui::ViewportId::ROOT,
+            owner: None, login_epoch: 0, online: false }
+    }
+
+    #[test]
+    fn w45_wifi_confirm_details_do_not_borrow_same_ssid_signal_and_long_heading_clears_fields() {
+        let a = net_diag::WifiNetwork {
+            ssid: "Synthetic duplicate".into(), bssid: "02:00:00:00:00:11".into(),
+            security: net_diag::WifiSecurity::Wpa2, signal: Some(17), band: net_diag::WifiBand::Ghz5,
+            in_use: false, saved: false, saved_uuid: None,
+        };
+        let b = net_diag::WifiNetwork { bssid: "02:00:00:00:00:12".into(), signal: Some(91),
+            band: net_diag::WifiBand::Ghz24, ..a.clone() };
+        let origin = WifiOrigin::ap(&a, &[a.clone(), b.clone()]);
+        let detail = wifi_confirm_ap_detail(&origin, &[b.clone(), a.clone()]).unwrap();
+        assert!(detail.contains("17%") && detail.contains("5 GHz"));
+        assert!(!detail.contains("91%") && !detail.contains("2.4 GHz"));
+        assert_eq!(wifi_confirm_ap_detail(&origin, &[b, a.clone(), a]), None);
+        for s in [1.0, 1.25, 1.5] {
+            let title = 72.0 * s;
+            let detail = 18.0 * s;
+            let field = wifi_confirm_field_top(s, title, Some(detail));
+            assert!(field >= 18.0 * s + title + 4.0 * s + detail + 10.0 * s);
+            assert_eq!(wifi_confirm_field_top(s, 22.0 * s, None), 62.0 * s);
+        }
     }
 
     #[test]
@@ -6625,7 +6807,7 @@ mod wave8_settings_tests {
         let origin = Id::unique(("bp-set-row", INTERNET, "net-wifi-hidden"));
         bp.settings.wifi_modal = Some(WifiModalState::Connect { ssid: "fixture".into(),
             security: net_diag::WifiSecurity::Wpa2, psk: raw.into(), hidden: true, active_field: 1,
-            osk_open: false, open_network: false, origin: WifiOrigin::Hidden, scan_epoch: None, submitted_at: None, show_psk: false, error: None });
+            osk_open: false, open_network: false, origin: WifiOrigin::Hidden, scope: wifi_synthetic_visit(), scan_epoch: None, submitted_at: None, show_psk: false, error: None });
         wifi_retry_focus(&mut bp,1);
         assert_eq!(bp.focus.current,Some(wifi_field(1)));
         assert_eq!(bp.preferred,Some(wifi_field(1)));
