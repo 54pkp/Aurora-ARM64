@@ -104,6 +104,7 @@ pub(super) struct KeyboardDropdown<T> {
     opening_context: Option<egui::Context>,
     closed_in_frame: Option<u64>,
     focus: Focus,
+    geometry: super::dropdowns::SettingsPickerGeometry,
 }
 
 impl<T: PickerValue> KeyboardDropdown<T> {
@@ -119,6 +120,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
             return false;
         }
         self.focus = Focus::default();
+        self.geometry = Default::default();
         self.opening_context = Some(ctx.clone());
         self.opened = Some(OpenState { value: live, frame });
         ctx.request_repaint();
@@ -133,6 +135,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         self.closed_in_frame = Some(ctx.cumulative_frame_nr());
         self.opening_context = None;
         self.focus = Focus::default();
+        self.geometry = Default::default();
         ctx.request_repaint();
         true
     }
@@ -192,11 +195,13 @@ impl<T: PickerValue> KeyboardDropdown<T> {
             self.cancel(ctx);
             return PickerOutcome::Cancelled;
         }
-        let screen = screen.intersect(ui.clip_rect());
-        if !ui.is_enabled() || !super::settings_picker_fits(screen, scale) {
+        let clip = ui.clip_rect().intersect(ui.painter().clip_rect());
+        let Some((screen, scale)) = super::dropdowns::settings_compat_picker_surface(screen, clip, scale)
+            .filter(|_| ui.is_enabled())
+        else {
             self.cancel(ctx);
             return PickerOutcome::Cancelled;
-        }
+        };
         if opened.frame == ctx.cumulative_frame_nr() {
             ctx.request_repaint();
             return PickerOutcome::Open;
@@ -206,13 +211,17 @@ impl<T: PickerValue> KeyboardDropdown<T> {
         // without the original host batch. Neither a filtered Left/Right nor
         // pointer ownership may resurrect a suppressed confirmation.
         let moved_in_batch = raw_move || dir.is_some();
-        let pointer = ui.input(|i| {
-            i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released()
-                || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }))
-        });
-        let dir = dir.filter(|dir| !pointer && matches!(dir, Dir::Up | Dir::Down));
-        self.focus
-            .begin_drawer(ui, dir, confirm && !pointer && !moved_in_batch, |_| false, false);
+        let pointer = super::dropdowns::picker_pointer_active(ui);
+        let (reflow, retired_pointer) = self.geometry.observe(
+            ctx.cumulative_frame_nr(), screen, scale, None, pointer);
+        let dir = dir.filter(|dir| !pointer && !reflow && matches!(dir, Dir::Up | Dir::Down));
+        self.focus.begin_drawer(ui, dir, confirm && !pointer && !moved_in_batch
+            && !reflow && !retired_pointer, |_| false, false);
+        if reflow {
+            self.focus.moved = self.focus.current.is_some();
+            self.focus.by_pointer = false;
+            ctx.request_repaint();
+        }
         let prior_focus = self.focus.current;
         let options: Vec<_> = T::OPTIONS.iter().map(|mode| mode.label(lang)).collect();
         match primitives::sp_dropdown_overlay(
@@ -234,7 +243,7 @@ impl<T: PickerValue> KeyboardDropdown<T> {
                 // when the batch also contains Move. That is not consent.
                 // Its compatibility overlay retains stable option IDs, so keep
                 // the previous logical focus and await a distinct fresh input.
-                if moved_in_batch {
+                if moved_in_batch || reflow || retired_pointer {
                     self.focus.current = prior_focus;
                     self.focus.by_pointer = false;
                     ctx.request_repaint();
@@ -332,6 +341,47 @@ pub(super) mod tests {
                 self.publish(ctx);
             }
         }
+    }
+
+    #[test]
+    fn w37_osk_bottom_choice_reflow_reveals_same_option_and_retires_held_pointer() {
+        let ctx = egui::Context::default();
+        let mut picker = PositionDropdown::default();
+        let live = OskPositionMode::DockTop;
+        let long = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let short = Rect::from_min_size(Pos2::new(30.0, 420.0), vec2(300.0, 125.0));
+        let mut drive = |picker: &mut PositionDropdown, viewport: Rect, scale, events, dir, confirm, raw_move| {
+            run_picker(&ctx, events, |ui|
+                picker.draw_with_batch(ui, viewport, scale, live, i18n::language(), dir, confirm, raw_move))
+        };
+        assert_eq!(run_picker(&ctx, vec![], |ui| {
+            assert!(picker.open(&ctx, true, live));
+            picker.draw(ui, long, 1.0, live, i18n::language(), None, false)
+        }), Outcome::Open);
+        assert_eq!(drive(&mut picker, long, 1.0, vec![], None, false, false), Outcome::Open);
+        let focused = Id::unique(("sp-dropdown-opt", title(), index(live)));
+        assert_eq!(picker.focus.current, Some(focused));
+        let other = Id::unique(("sp-dropdown-opt", title(), index(OskPositionMode::DockBottom)));
+        let point = ctx.read_response(other).expect("visible existing option").interact_rect.center();
+        let button = |pressed| Event::PointerButton {
+            pos: point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        assert_eq!(drive(&mut picker, long, 1.0, vec![Event::PointerMoved(point), button(true)],
+            None, false, false), Outcome::Open);
+        let before = picker.focus.current;
+        assert_eq!(drive(&mut picker, short, 1.5, vec![button(false)],
+            None, true, false), Outcome::Open);
+        // Same clipped viewport and quiet input reveal the logical focus;
+        // the old press/release cannot select a new option after reflow.
+        assert_eq!(drive(&mut picker, short, 1.5, vec![], None, false, false), Outcome::Open);
+        assert_eq!(picker.focus.current, before);
+        let id = picker.focus.current.expect("retained logical option");
+        let visible = ctx.read_response(id).expect("new visible target").interact_rect;
+        assert!(short.contains_rect(visible) && visible.height() >= super::super::super::paint::MIN_HIT_TARGET_PX - 0.01);
+        // Genuine subsequent Back owns the picker, preserving stored value.
+        assert!(picker.cancel_from_host());
+        assert!(!picker.is_open());
+        assert_eq!(live, OskPositionMode::DockTop);
     }
 
     #[test]

@@ -663,16 +663,32 @@ fn job(t: &Theme, spans: &[Span], size: f32, color: Color32, width: f32, reveal:
             f.line_height = Some(fs * 1.6);
         }
         job.append(&s.text, 0.0, f);
-        links.push(st.link);
+        links.push(visible_link(st, reveal));
     }
     (job, links)
+}
+
+/// A concealed spoiler is not an actionable link (nor a URL tooltip).
+fn visible_link(style: Style, reveal: bool) -> Option<usize> {
+    if style.spoiler && !reveal { None } else { style.link }
+}
+
+/// Bind the widget identity to the entire document, including link targets.
+/// Content can change while a panel still occupies the same automatic id.
+fn document_identity(doc: &Doc) -> egui::Id {
+    egui::Id::unique(("hub-rich-document", format!("{doc:?}")))
 }
 
 /// Draw a document. Returns a link the user clicked (to open natively when
 /// it's a Steam page, in the browser otherwise) or a picture to enlarge.
 pub fn show(ui: &mut Ui, t: &Theme, doc: &Doc, size: f32) -> Option<Click> {
     let mut clicked = None;
-    show_blocks(ui, t, &doc.blocks, &doc.links, size, &mut clicked, 0);
+    // Isolate spoiler state and press/release identity when a different post
+    // replaces this panel, or the document is reflowed at another text scale.
+    let scope = (ui.next_auto_id(), document_identity(doc), size.to_bits(), ui.available_width().to_bits());
+    ui.push_id(scope, |ui| {
+        show_blocks(ui, t, &doc.blocks, &doc.links, size, &mut clicked, 0);
+    });
     clicked
 }
 
@@ -806,6 +822,20 @@ mod tests {
     fn code_and_entities() {
         let d = parse("[code]let x = 1;\nlet y = &amp;x;[/code]Tom&#39;s");
         assert_eq!(text(&d), "[code let x = 1;\nlet y = &x;] | Tom's");
+    }
+
+    #[test]
+    fn w37_rich_replacement_uses_full_body_and_link_target_identity() {
+        let input = "中文\u{1f469}\u{200d}\u{1f4bb}e\u{301}".repeat(400);
+        let first = parse(&format!("[spoiler][url=https://example.invalid/a]{input}[/url][/spoiler]"));
+        let second = parse(&format!("[spoiler][url=https://example.invalid/b]{input}[/url][/spoiler]"));
+        assert_eq!(text(&first), input);
+        assert_eq!(text(&second), input);
+        assert_ne!(document_identity(&first), document_identity(&second));
+        assert_eq!(document_identity(&first), document_identity(&first.clone()));
+        let Block::Para(spans) = &first.blocks[0] else { panic!() };
+        assert_eq!(visible_link(spans[0].style, false), None);
+        assert_eq!(visible_link(spans[0].style, true), Some(0));
     }
 
     #[test]
