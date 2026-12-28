@@ -599,13 +599,18 @@ impl Session {
         })
     }
 
+    // Navigation back to a still-current authenticated visit is distinct
+    // from permission to decode/play the old asset. It grants no media access.
+    fn return_visit_current(&self,g:&Gallery,app:&SteamApp,page_epoch:u64,ctx:&egui::Context)->bool{
+        ctx.viewport_id()==egui::ViewportId::ROOT && !app.exiting && !app.login.cancelling
+            && app.login.signing_in.is_none() && !g.shared && page_epoch==self.view_epoch
+            && self.uid==recording_trim_uid() && self.login.matches(&app.state)
+            && g.scope.as_ref()==Some(&self.scope) && g.same_scope(app,self.scope.1)
+    }
+
     fn selected(&self, g: &Gallery, app: &SteamApp, page_epoch: u64, ctx: &egui::Context) -> bool {
-        if ctx.viewport_id() != egui::ViewportId::ROOT || app.exiting || app.login.cancelling
-            || app.login.signing_in.is_some() || g.shared || page_epoch != self.view_epoch
-            || self.uid != recording_trim_uid() || !self.login.matches(&app.state)
-            || g.scope.as_ref() != Some(&self.scope) || !g.same_scope(app, self.scope.1)
-            || self.selection.as_ref().is_some_and(|p| !p.selected(g, app, self.scope.1, page_epoch))
-        {
+        if !self.return_visit_current(g,app,page_epoch,ctx)
+            || self.selection.as_ref().is_some_and(|p| !p.selected(g,app,self.scope.1,page_epoch)){
             return false;
         }
         let Some(a) = &g.album else { return false };
@@ -857,9 +862,10 @@ fn draw_rail(
     color: Color32,
 ) {
     if !rail.is_positive() { return; }
-    let line_y = rail.top() + rail.height() * 0.23;
-    paint::line(p, pos2(rail.left(), line_y), Align2::LEFT_CENTER, label,
-        w::font(14.0 * scale), color, rail.width());
+    let label_rect=Rect::from_min_max(rail.min,pos2(rail.right(),rail.top()+rail.height()*0.44));
+    let label_p=p.with_clip_rect(label_rect.intersect(p.clip_rect()));
+    paint::line(&label_p,pos2(rail.left(),label_rect.center().y),Align2::LEFT_CENTER,label,
+        w::font((14.0*scale).min(label_rect.height())),color,label_rect.width());
     let art = rail_art(rail);
     if let Some(range) = range {
         let target = draft.map_or(range.position, |d| d.target);
@@ -926,12 +932,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 .rect_filled(area, 0.0, Color32::BLACK);
         }
         if s.is_quiescent() {
-            if valid {
-                let target = s.origin;
-                bp.media.pending_focus = Some(target);
-                restore_focus(&mut bp.focus, target);
-                if let Some(notice) = s.notice.take() {
-                    f.app.toast(f.now, t!("This video can't be played"), notice.description());
+            if s.return_visit_current(&bp.media,f.app,bp.page_focus_epoch,ui.ctx()){
+                let source_current=s.selected(&bp.media,f.app,bp.page_focus_epoch,ui.ctx());
+                if s.selection.is_some(){
+                    if source_current {
+                        // The exact original draft/range remains; never grant
+                        // endpoint review or sound on returning from preview.
+                        bp.media.pending_focus=Some(s.origin);
+                        restore_focus(&mut bp.focus,s.origin);
+                    }else{
+                        bp.media.cancel_trim(&mut bp.focus);
+                    }
+                }else if bp.media.schedule_asset_return(){
+                    bp.focus.take_press();
+                    restore_focus(&mut bp.focus,shot_focus_id());
+                }else if source_current{
+                    bp.media.pending_focus=Some(s.origin);
+                    restore_focus(&mut bp.focus,s.origin);
+                }
+                if let Some(notice)=s.notice.take(){
+                    f.app.toast(f.now,t!("This video can't be played"),notice.description());
                 }
             }
             ui.ctx().request_repaint();
