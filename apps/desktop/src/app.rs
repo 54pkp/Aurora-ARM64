@@ -1133,6 +1133,11 @@ pub struct Prefs {
     /// older release saved `bigpicture_start: false`.
     #[serde(default)]
     pub bigpicture_start_explicit: bool,
+    /// Locally saved startup movie selection, bound to the account that chose it.
+    pub bp_startup_movie_owner: u64,
+    pub bp_startup_movie_id: u64,
+    pub bp_startup_movie_shuffle: bool,
+    pub bp_startup_movie_resume: bool,
     /// Big Picture interface scale relative to its screen size.
     pub bigpicture_scale: f32,
     pub bigpicture_library: u8,
@@ -1322,6 +1327,10 @@ impl Default for Prefs {
             small_mode: false,
             bigpicture_start: false,
             bigpicture_start_explicit: false,
+            bp_startup_movie_owner: 0,
+            bp_startup_movie_id: 0,
+            bp_startup_movie_shuffle: false,
+            bp_startup_movie_resume: false,
             bigpicture_scale: 1.0,
             bigpicture_library: 0,
             bp_home_store_recommendations: true,

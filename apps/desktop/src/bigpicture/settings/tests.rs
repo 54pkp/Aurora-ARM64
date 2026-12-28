@@ -2486,6 +2486,25 @@ fn w198_gap7_launcher_home_focus_order_and_toggle_values_survive_fallback_geomet
 }
 
 #[test]
+fn w49_startup_movie_preferences_are_local_and_backward_compatible() {
+    use crate::app::Prefs;
+    let mut local: Prefs = serde_json::from_str("{}").unwrap();
+    let movie = |p: &Prefs| (
+        p.bp_startup_movie_owner, p.bp_startup_movie_id,
+        p.bp_startup_movie_shuffle, p.bp_startup_movie_resume,
+    );
+    assert_eq!(movie(&local), (0, 0, false, false));
+    local.bp_startup_movie_owner = u64::MAX - 3;
+    local.bp_startup_movie_id = u64::MAX - 4;
+    local.bp_startup_movie_shuffle = true;
+    local.bp_startup_movie_resume = false;
+    let restored: Prefs = serde_json::from_str(&serde_json::to_string(&local).unwrap()).unwrap();
+    assert_eq!(movie(&restored), (u64::MAX - 3, u64::MAX - 4, true, false));
+    assert_eq!(restored.friends_sort_status, local.friends_sort_status);
+    assert_eq!(restored.qam_friends_compact, local.qam_friends_compact);
+}
+
+#[test]
 fn w49_friends_preferences_keep_legacy_defaults_and_roundtrip_independently() {
     use crate::app::Prefs;
     let legacy: Prefs = serde_json::from_str("{}").unwrap();
