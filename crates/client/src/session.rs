@@ -10497,6 +10497,8 @@ impl Online {
         let session = done.clone();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let final_dest = dest.clone();
+        // Both tasks retain the exact destination chosen for this worker.
+        let ticker_dest = dest.clone();
         let _ticker = tokio::spawn(async move {
             // (time, bytes from the network, bytes on disk)
             let mut samples: std::collections::VecDeque<(std::time::Instant, u64, u64)> = Default::default();
@@ -10523,7 +10525,7 @@ impl Online {
                     break;
                 }
                 let mut status = crate::download::sampled_status(app_id, &p2, speed, disk_speed);
-                status.install_dir = Some(dest.clone());
+                status.install_dir = Some(ticker_dest.clone());
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if session.is_closed() { break; }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
