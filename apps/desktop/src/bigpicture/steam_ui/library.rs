@@ -279,6 +279,12 @@ impl CollectionKey {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum CollectionCollageTile {
+    Steam(AppId),
+    Shortcut { title: String, cover: Option<String> },
+}
+
 /// Read-only 2×2 collage card in the `Collections` tab.
 #[derive(Clone, Debug)]
 pub(crate) struct LibraryCollectionCard {
@@ -288,6 +294,8 @@ pub(crate) struct LibraryCollectionCard {
     pub read_only_steam: bool,
     /// Up to 4 AppIds for the 2×2 cover collage thumbnail.
     pub collage_apps: Vec<AppId>,
+    pub typed_collage: Vec<CollectionCollageTile>,
+    pub typed_missing: usize,
 }
 
 /// Cards and their detail memberships are built from the same scoped key.
@@ -305,6 +313,8 @@ impl CollectionIndex {
                 read_only_steam: !(may_edit && key.supports_edits()),
                 key, name, count: members.len(),
                 collage_apps: members.iter().copied().take(4).collect(),
+                typed_collage: Vec::new(),
+                typed_missing:0,
             });
             entry.insert(members);
         }
@@ -434,6 +444,8 @@ pub(crate) struct LibraryModel {
     pub available_tags: Vec<String>,
     /// Active drilled-in collection name when browsing inside a specific collection.
     pub drilled_collection: Option<(CollectionKey, String)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub typed_members: std::collections::HashMap<Id, client::collections::local::Member>,
     pub games: Vec<LibraryCapsuleItem>,
     pub collections: Vec<LibraryCollectionCard>,
     pub shortcuts: Vec<LibraryShortcutItem>,
@@ -642,6 +654,8 @@ struct FilterSession {
 pub(crate) enum LibraryAction {
     SelectTab(LibraryTab),
     OpenGame(AppId),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    OpenCollectionMember { collection: CollectionKey, member: client::collections::local::Member },
     GameOptions(AppId),
     OpenCollection(CollectionKey, String),
     ExitCollection,
@@ -2002,7 +2016,8 @@ fn draw_inner(
         &mut settled_body
     } else { ui };
     let collection_reference = input.strip_unit.filter(|_| model.active_tab == LibraryTab::Collections
-        && model.drilled_collection.is_none() && !model.collections.is_empty());
+        && model.drilled_collection.is_none() && !model.collections.is_empty()
+        && !model.collections.iter().any(|c| c.typed_missing > 0 || c.typed_collage.iter().any(|tile| matches!(tile, CollectionCollageTile::Shortcut { .. }))));
     let recent_group = show_recent_gallery(model);
     let (before_recent, after_recent) = recent_gallery_padding(view, s, recent_group);
     let y = tab_bar_full.bottom() + 4.0 * s + before_recent;
@@ -2101,22 +2116,20 @@ fn draw_inner(
                     content_w,
                     clip,
                     col_name,
-                    model.games.len(),
+                    model.games.len() + if is_typed_collection(model) { model.shortcuts.len() } else { 0 },
                     s,
                 );
-                let (bottom, grid_action) = draw_capsule_grid(
-                    bp,
-                    ui,
-                    cover_left,
-                    grid_top,
-                    cover_width,
-                    clip,
-                    &input,
-                    &metrics,
-                    model,
-                    s,
-                );
-                (bottom, crumb_action.or(grid_action))
+                let (bottom, grid_action) = if is_typed_collection(model) && model.games.is_empty() && !model.shortcuts.is_empty() {
+                    (grid_top,None)
+                } else {
+                    draw_capsule_grid(bp, ui, cover_left, grid_top, cover_width, clip, &input, &metrics, model, s)
+                };
+                if is_typed_collection(model) && !model.shortcuts.is_empty() {
+                    let (end, shortcut_action) = draw_typed_collection_shortcuts(bp, ui, cover_left, bottom, cover_width,
+                        clip, &input, model, s);
+                    (end, crumb_action.or(grid_action).or(shortcut_action))
+                } else { (bottom, crumb_action.or(grid_action)) }
+
             } else {
                 let ordered = root_collection_view(ui.ctx(), model);
                 let source = if collection_reference.is_some() { "responsive-collections" } else { "collections" };
@@ -3017,7 +3030,7 @@ fn draw_capsule_grid(
         let allowed = activation.allow(bp, ui, item.focus_id.with(item.app_id), hit_rect,
             clip.intersect(input.view), &hit);
         if allowed && action.is_none() && recovering != Some(item.focus_id) {
-            action = Some(LibraryAction::OpenGame(item.app_id));
+            action = collection_member_action(model, item.focus_id, LibraryAction::OpenGame(item.app_id));
         }
         if near {
             visible_cells.push((idx, rect, hit));
@@ -3990,15 +4003,29 @@ fn paint_collection_collage_card(
             ),
             vec2(cell_w, cell_h),
         );
-        let painted = if let Some(&app_id) = card.collage_apps.get(slot)
-            && app_id != 0
-        {
+        let native = |app_id| {
             let header_u = art::header(app_id);
             let cap_u = art::capsule(app_id);
             w::paint_cover_first(ui, cell, &[header_u.as_str(), cap_u.as_str()], CornerRadius::ZERO)
-        } else {
-            false
         };
+        let painted = if !card.typed_collage.is_empty() {
+            match card.typed_collage.get(slot) {
+                Some(CollectionCollageTile::Steam(id)) => native(*id),
+                Some(CollectionCollageTile::Shortcut { title, cover }) => {
+                    if resolve_shortcut_cover_url(cover.as_deref()).is_some_and(|url|
+                        w::paint_cover_first(ui, cell, &[url.as_str()], CornerRadius::ZERO)) { true }
+                    else {
+                        ui.painter().rect_filled(cell, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_3);
+                        paint::line(ui.painter(), cell.center(), Align2::CENTER_CENTER, title,
+                            w::font(12.0*s), SpPalette::FIELD_LABEL, (cell.width()-8.0*s).max(1.0));
+                        true
+                    }
+                },
+                None => false,
+            }
+        } else if let Some(&app_id) = card.collage_apps.get(slot).filter(|id| **id != 0) {
+            native(app_id)
+        } else { false };
         if !painted {
             let p = ui.painter();
             p.rect_filled(cell, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_3);
@@ -4009,7 +4036,9 @@ fn paint_collection_collage_card(
     // Bottom collection metadata band (strictly outside any game capsule).
     let p = ui.painter();
     let pad_x = 12.0 * s;
-    let count_str = card.count.to_string();
+    let count_str = if card.typed_missing > 0 {
+        format!("{} · {} {}", card.count, card.typed_missing, t!("Unavailable"))
+    } else { card.count.to_string() };
     let count_font = w::font_bold(SpTypography::ACTIVITY_META * s);
     let count_w = paint::text_width(p, &count_str, count_font.clone());
 
@@ -4066,6 +4095,60 @@ fn paint_collection_collage_card(
 }
 
 // ---------- Non-Steam 2:3 Custom-Cover Grid ----------
+
+fn is_typed_collection(model: &LibraryModel) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { matches!(model.drilled_collection.as_ref(), Some((CollectionKey::LocalGroup { .. }, _))) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = model; false }
+}
+
+fn collection_member_action(model: &LibraryModel, id: Id, fallback: LibraryAction) -> Option<LibraryAction> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if is_typed_collection(model) {
+        let collection = model.drilled_collection.as_ref()?.0.clone();
+        return model.typed_members.get(&id).cloned().map(|member| LibraryAction::OpenCollectionMember { collection, member });
+    }
+    let _ = (model,id);
+    Some(fallback)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn draw_typed_collection_shortcuts(bp: &mut BigPicture, ui: &Ui, left:f32, mut y:f32, width:f32,
+    clip:Rect, input:&LibraryDrawInput<'_>, model:&LibraryModel, s:f32) -> (f32,Option<LibraryAction>) {
+    let mut activation=LibraryCardActivation::begin(bp,ui,input,model,"typed-collection-shortcuts",false);
+    let mut action=None;
+    let body_clip=clip.intersect(input.view);
+    let row_h=(74.0*s).max(paint::MIN_HIT_TARGET_PX);
+    for sc in &model.shortcuts {
+        let Some(member)=model.typed_members.get(&sc.focus_id) else {continue;};
+        let rect=Rect::from_min_size(pos2(left,y),vec2(width,row_h));
+        let hit=bp.focus.item(ui,sc.focus_id,rect,body_clip,Place::Page);
+        if activation.allow(bp,ui,sc.focus_id.with(member),rect,body_clip,&hit) && action.is_none() {
+            action=collection_member_action(model,sc.focus_id,LibraryAction::OpenShortcut {owner:sc.owner,key:sc.focus_id});
+        }
+        if rect.intersects(body_clip) {
+            let p=ui.painter_at(body_clip.intersect(rect));
+            p.rect_filled(rect,CornerRadius::ZERO,if hit.focused{SpPalette::FOCUS_BG}else{SpPalette::GREYNEUTRAL_6});
+            let cover=Rect::from_min_size(rect.min+vec2(10.0*s,8.0*s),vec2(43.0*s,(row_h-16.0*s).max(1.0)));
+            if !resolve_shortcut_cover_url(sc.cover_path.as_deref()).is_some_and(|url|
+                w::paint_cover_first(ui,cover,&[url.as_str()],CornerRadius::ZERO)) {
+                p.rect_filled(cover,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_3);
+            }
+            let color=if hit.focused{SpPalette::FOCUS_INK}else{SpPalette::HIGH_EMPHASIS};
+            paint::line(&p,pos2(cover.right()+12.0*s,rect.center().y),Align2::LEFT_CENTER,&sc.name,w::font(18.0*s),color,
+                (rect.right()-cover.right()-24.0*s).max(1.0));
+            if hit.focused {bp.focus.hide_ring();}
+        }
+        y+=row_h+8.0*s;
+    }
+    activation.finish(ui);
+    (y,action)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn draw_typed_collection_shortcuts(_bp: &mut BigPicture, _ui: &Ui, _left:f32, y:f32, _width:f32,
+    _clip:Rect, _input:&LibraryDrawInput<'_>, _model:&LibraryModel, _s:f32) -> (f32,Option<LibraryAction>) { (y,None) }
 
 fn resolve_shortcut_cover_url(raw: Option<&str>) -> Option<String> {
     let path = raw?.trim();
@@ -7687,6 +7770,24 @@ mod tests {
         }, true)]).remove(0).key
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w30_local_collection_member_action_never_falls_back_to_stale_numeric_route() {
+        use client::collections::local::{Member,ShortcutSource};
+        let mut model=sample_model(LibraryTab::Collections);
+        let collection=CollectionKey::LocalGroup { owner:7,id:42 };
+        model.drilled_collection=Some((collection.clone(),"fixture".into()));
+        let route=Id::unique("fixture-shortcut");
+        let fallback=LibraryAction::OpenShortcut {owner:7,key:route};
+        assert!(collection_member_action(&model,route,fallback.clone()).is_none());
+        let member=Member::Shortcut {owner:7,app_id:0x80000001,source:ShortcutSource::UserImport,entity:"fixture-one".into()};
+        model.typed_members.insert(route,member.clone());
+        assert_eq!(collection_member_action(&model,route,fallback.clone()),
+            Some(LibraryAction::OpenCollectionMember {collection:collection.clone(),member:member.clone()}));
+        model.typed_members.insert(route,Member::Shortcut {owner:7,app_id:0x80000001,source:ShortcutSource::UserImport,entity:"fixture-two".into()});
+        assert_ne!(collection_member_action(&model,route,fallback),Some(LibraryAction::OpenCollectionMember {collection,member}));
+    }
+
     fn sample_model(active_tab: LibraryTab) -> LibraryModel {
         LibraryModel {
             filter_scope:Some(FilterScope{owner:7,visit:1,epoch:1}),
@@ -7716,6 +7817,7 @@ mod tests {
             gap16_facets: Default::default(), gap16_languages: vec![],
             available_tags: vec!["Action".into(), "RPG".into(), "Indie".into()],
             drilled_collection: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] typed_members: Default::default(),
             games: sample_games(),
             collections: vec![
                 LibraryCollectionCard {
@@ -7724,6 +7826,8 @@ mod tests {
                     count: 12,
                     read_only_steam: true,
                     collage_apps: vec![1091500, 1145360, 367520, 1245620],
+                    typed_collage: Vec::new(),
+                    typed_missing:0,
                 },
                 LibraryCollectionCard {
                     key: CollectionKey::LocalGroup { owner: 7, id: 42 },
@@ -7731,6 +7835,8 @@ mod tests {
                     count: 5,
                     read_only_steam: false,
                     collage_apps: vec![1145360, 367520],
+                    typed_collage: Vec::new(),
+                    typed_missing:0,
                 },
             ],
             shortcuts: vec![LibraryShortcutItem {
@@ -10536,6 +10642,8 @@ mod tests {
             key: CollectionKey::LocalGroup { owner: 7, id: n },
             name: format!("Collection {n:02}"), count: n as usize, read_only_steam: false,
             collage_apps: Vec::new(),
+            typed_collage: Vec::new(),
+            typed_missing:0,
         }).collect();
         model.counts.collections = model.collections.len();
         let key = model.collections[0].key.clone();
@@ -10591,6 +10699,8 @@ mod tests {
             // Keep this geometry fixture in lexical as well as numeric order.
             name: format!("Collection {n:02}"), count: n, read_only_steam: true,
             collage_apps: Vec::new(),
+            typed_collage: Vec::new(),
+            typed_missing:0,
         }).collect();
         model.counts.collections = model.collections.len();
         let mut first_extent = None;

@@ -42,12 +42,47 @@ fn hdr_readout(_guard: color_pass::HdrColorGuard, sampled: Option<bool>) -> Row 
     Row::Info { label: t!("HDR Color Guard").into(), value: value.into() }
 }
 
-/// Exact compositor feedback for the current wake only. Missing feedback is
-/// not SDR and cannot clear the last known active hardware protection.
-pub(in crate::bigpicture) fn display_hdr_output_sample(ctx: &egui::Context) -> Option<bool> {
-    ctx.data(|d| d.get_temp::<(u64, Option<bool>)>(Id::unique("display-hdr-sample")))
-        .filter(|(epoch, _)| *epoch == current_wake_epoch())
-        .and_then(|(_, hdr)| hdr)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RuntimeOutputFeedback { managed: bool, hdr: Option<bool>, direct_scanout: Option<bool> }
+
+fn scoped_output_feedback() -> RuntimeOutputFeedback {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let sample = crate::odin_sway::feedback::live_display_feedback(current_wake_epoch());
+        RuntimeOutputFeedback { managed: sample.managed, hdr: sample.hdr, direct_scanout: sample.direct_scanout }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { RuntimeOutputFeedback::default() }
+}
+
+fn refresh_display_feedback(ctx: &egui::Context) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let wake = current_wake_epoch();
+        crate::odin_sway::feedback::schedule_display_feedback(ctx, wake);
+        let sample = crate::odin_sway::feedback::live_display_feedback(wake);
+        if current_wake_epoch() == wake && sample.managed {
+            // Legacy global consumers may keep the last real latch, but an
+            // unknown/pending request must never write either atom false.
+            if let Some(hdr) = sample.hdr { color_pass::set_live_output_hdr_active(hdr); }
+            if let Some(direct) = sample.direct_scanout { color_pass::set_live_direct_scanout_active(direct); }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = ctx;
+}
+
+/// Current scope/TTL only. Unknown isn't evidence of either HDR or SDR.
+pub(in crate::bigpicture) fn display_hdr_output_sample(_ctx: &egui::Context) -> Option<bool> {
+    scoped_output_feedback().hdr
+}
+
+fn direct_scanout_protected(feedback: RuntimeOutputFeedback, legacy: bool) -> bool {
+    if feedback.managed { feedback.direct_scanout.unwrap_or(true) } else { legacy }
+}
+
+fn hdr_feedback_protected(feedback: RuntimeOutputFeedback, independent: bool, legacy: bool) -> bool {
+    independent || if feedback.managed { feedback.hdr != Some(false) } else { legacy }
 }
 
 fn night_preview_active(cfg: display_ergonomics::NightModeConfig, minute: impl FnOnce() -> Option<u16>) -> bool {
@@ -158,37 +193,15 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     ensure_display_color_loaded(&mut bp.settings, ctx);
     let text_pct = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct;
     super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, text_pct);
+    let current_mode = (!bp.in_game()).then(|| if f.app.demo {
+        unavailable_display_modes()
+    } else { dock_profile::mode_snapshot() });
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        let wake_epoch = current_wake_epoch();
-        if bp.settings.last_feedback_wake_epoch != Some(wake_epoch) {
-            bp.settings.last_feedback_wake_epoch = Some(wake_epoch);
-            if let Some(request) = crate::odin_sway::feedback::Request::detect(f.app.demo) {
-                let repaint_ctx = ctx.clone();
-                let _ = f.app._rt.spawn(async move {
-                    let summary = request.read_summary().await;
-                    if current_wake_epoch() != wake_epoch { return; }
-                    let sample = summary.as_ref().and_then(|s| s.hdr);
-                    repaint_ctx.data_mut(|d| d.insert_temp(Id::unique("display-hdr-sample"), (wake_epoch, sample)));
-                    if let Some(hdr) = sample {
-                        color_pass::set_live_output_hdr_active(hdr);
-                    }
-                    color_pass::set_live_direct_scanout_active(
-                        summary.as_ref().is_some_and(|s| {
-                            matches!(
-                                s.view,
-                                Some(crate::odin_sway::feedback::View::Output {
-                                    confirmed,
-                                    ..
-                                }) if confirmed > 0
-                            )
-                        }),
-                    );
-                    repaint_ctx.request_repaint();
-                });
-            }
-        }
+    if !f.app.demo && let Some(mode) = current_mode.as_ref() {
+        crate::odin_sway::feedback::observe_display_mode_hint(current_wake_epoch(), mode.generation,
+            &mode.connector, mode.current.map(|m| (m.width,m.height,m.mhz)), managed_mode_ready(mode));
     }
+    if !f.app.demo { refresh_display_feedback(ctx); }
     if let Some(rx) = &bp.settings.panel_cal_rx {
         match rx.try_recv() {
             Ok(cal) => {
@@ -217,7 +230,8 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     let sampled_hdr = display_hdr_output_sample(ctx);
     let hdr_protected = bp.settings.display_hdr_protected();
     let hdr_notice = hdr_guard_notice(bp.settings.color_engine.hdr_guard)
-        .or_else(|| hdr_protected.then_some(t!("Display color adjustment is paused to preserve HDR color.")));
+        .or_else(|| if bp.settings.display_feedback_unknown() { Some(t!("Unavailable")) }
+            else { hdr_protected.then_some(t!("Display color adjustment is paused to preserve HDR color.")) });
     let preset_idx = color_pass::ColorPreset::ALL
         .iter()
         .position(|p| *p == color_settings.preset)
@@ -581,8 +595,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             }
         }
     }
-    if !bp.in_game() {
-        let mode = if f.app.demo { unavailable_display_modes() } else { dock_profile::mode_snapshot() };
+    if let Some(mode) = current_mode {
         let editable = steam_skin && !f.app.demo && !f.app.exiting && listed_dropdown_root(bp)
             && crate::bigpicture::handoff::focused(ctx) && !display_mode_preview_pending(bp);
         let saved_view = display_mode_saved_snapshot(bp,&mode);
@@ -2283,6 +2296,25 @@ mod refresh_subtitle_tests {
     }
 
     #[test]
+    fn w30_unknown_scoped_feedback_bypasses_without_claiming_hdr_or_direct() {
+        let unknown = RuntimeOutputFeedback { managed:true, hdr:None, direct_scanout:None };
+        assert!(hdr_feedback_protected(unknown, false, false));
+        assert!(direct_scanout_protected(unknown, false));
+        assert!(matches!(hdr_readout(color_pass::HdrColorGuard::SDR, unknown.hdr),
+            Row::Info { value,.. } if value == t!("Unknown")));
+        let sdr = RuntimeOutputFeedback { managed:true, hdr:Some(false), direct_scanout:None };
+        assert!(!hdr_feedback_protected(sdr, false, true), "current actual SDR supersedes old feedback latch");
+        assert!(hdr_feedback_protected(sdr, true, false), "independent HDR guard remains");
+        assert!(direct_scanout_protected(sdr, false), "unknown direct cannot release protection");
+        let hdr = RuntimeOutputFeedback { managed:true, hdr:Some(true), direct_scanout:None };
+        assert!(hdr_feedback_protected(hdr, false, false));
+        assert_eq!(color_pass::evaluate_color_pipeline_for_scanout(
+            &color_pass::DisplayColorParams::default(), hdr_feedback_protected(unknown, false, false),
+            false, direct_scanout_protected(unknown, false)), color_pass::ColorPassPlan::BypassedForHdr);
+        assert!(!hdr_feedback_protected(RuntimeOutputFeedback::default(), false, false));
+    }
+
+    #[test]
     fn w15_output_hdr_unknown_is_not_a_guard_assertion() {
         for (sample, expected) in [(None, t!("Unknown")), (Some(false), t!("SDR")), (Some(true), t!("HDR on"))] {
             for guard in [color_pass::HdrColorGuard::HDR_ACTIVE, color_pass::HdrColorGuard::SDR] {
@@ -2459,7 +2491,7 @@ fn display_boundary_keeps_disclosure_identity_and_returns_the_same_live_values()
 
 // Runtime display state is owned by the same module as its persisted preferences.
 impl SettingsState {
-    fn display_hdr_protected(&self) -> bool {
+    fn independent_display_hdr_protection(&self) -> bool {
         let env_hdr_on = |key: &str| {
             std::env::var(key).ok().is_some_and(|v| {
                 let s = v.trim();
@@ -2479,7 +2511,16 @@ impl SettingsState {
         self.color_engine.hdr_guard.is_hdr_protected()
             || env_hdr
             || dock_hdr
-            || color_pass::live_output_hdr_active()
+    }
+
+    fn display_hdr_protected(&self) -> bool {
+        hdr_feedback_protected(scoped_output_feedback(), self.independent_display_hdr_protection(),
+            color_pass::live_output_hdr_active())
+    }
+
+    fn display_feedback_unknown(&self) -> bool {
+        let feedback = scoped_output_feedback();
+        feedback.managed && feedback.hdr.is_none() && !self.independent_display_hdr_protection()
     }
 
     pub(in crate::bigpicture) fn color_settings(&self) -> color_pass::DisplayColorSettings {
@@ -2496,6 +2537,7 @@ impl SettingsState {
         -> display_ergonomics::NightModeConfig
     {
         ensure_display_color_loaded(self, ctx);
+        refresh_display_feedback(ctx);
         self.night_mode_config()
     }
 
@@ -2509,8 +2551,10 @@ impl SettingsState {
             return false;
         }
         ensure_display_color_loaded(self, ctx);
+        refresh_display_feedback(ctx);
         if self.display_hdr_protected() {
-            actions.push(Action::Toast(t!("Night Mode paused while HDR is active.").into()));
+            actions.push(Action::Toast(if self.display_feedback_unknown() { t!("Unavailable") }
+                else { t!("Night Mode paused while HDR is active.") }.into()));
             return false;
         }
         if self.night_mode_config() != displayed {
@@ -2534,17 +2578,25 @@ impl SettingsState {
         let cfg = self.night_mode_config();
         let minute = (supported && cfg.enabled && cfg.use_schedule)
             .then(|| self.night_mode_minute(clock_hm, current_wake_epoch())).flatten();
-        let runtime = qam_night_runtime(cfg, minute, supported, supported && cfg.enabled && self.display_hdr_protected(),
-            color_pass::live_compositor_supports_ctm(), color_pass::live_direct_scanout_active(), viewport_tint);
+        let feedback = scoped_output_feedback();
+        let independent = self.independent_display_hdr_protection();
+        let runtime = qam_night_runtime(cfg, minute, supported, supported && cfg.enabled
+            && hdr_feedback_protected(feedback, independent, color_pass::live_output_hdr_active()),
+            color_pass::live_compositor_supports_ctm(), direct_scanout_protected(feedback,
+                color_pass::live_direct_scanout_active()), viewport_tint);
         let label = t!("Night mode");
         let paused = t!("Paused");
         match runtime {
             QamNightRuntime::Unavailable => Some(format!("{label} · {}", t!("Unavailable"))),
+            QamNightRuntime::Hdr if feedback.managed && feedback.hdr.is_none() && !independent =>
+                Some(format!("{label} / {paused} / {}", t!("Unknown"))),
             QamNightRuntime::Hdr => Some(t!("Night Mode paused while HDR is active.").into()),
             QamNightRuntime::AwaitingClock => Some(format!("{} · {paused} · {}",
                 t!("Night Mode Schedule"), t!("Unknown"))),
             QamNightRuntime::OutsideSchedule => Some(format!("{} · {paused} · {}",
                 t!("Night Mode Schedule"), cfg.schedule.format_window())),
+            QamNightRuntime::DirectScanout if feedback.managed && feedback.direct_scanout.is_none() =>
+                Some(format!("{label} / {paused} / {}", t!("Unknown"))),
             QamNightRuntime::DirectScanout => Some(format!("{label} · {paused} · {}", t!("Hardware direct scanout"))),
             QamNightRuntime::NotProjected => Some(t!("Night Mode has no confirmed effect on this screen.").into()),
             QamNightRuntime::Off | QamNightRuntime::Neutral | QamNightRuntime::ViewportTint => None,
@@ -2600,6 +2652,7 @@ impl SettingsState {
         clock_hm: &str,
     ) -> color_pass::ColorPassPlan {
         ensure_display_color_loaded(self, ctx);
+        refresh_display_feedback(ctx);
         let text_pct = self.ensure_accessibility_loaded().ui_text_scale_pct;
         super::super::steam_ui::settings_paint::publish_native_text_scale(ctx, text_pct);
         if let Some(eng) = ctx.data(|d| {
@@ -2609,7 +2662,9 @@ impl SettingsState {
             self.color_engine = eng;
         }
 
-        let hdr_or_auto_hdr_active = self.display_hdr_protected();
+        let feedback = scoped_output_feedback();
+        let hdr_or_auto_hdr_active = hdr_feedback_protected(feedback, self.independent_display_hdr_protection(),
+            color_pass::live_output_hdr_active());
 
         let wake_epoch = current_wake_epoch();
         let minute = self.night_mode_minute(clock_hm, wake_epoch);
@@ -2626,7 +2681,7 @@ impl SettingsState {
             &params,
             hdr_or_auto_hdr_active,
             color_pass::live_compositor_supports_ctm(),
-            color_pass::live_direct_scanout_active(),
+            direct_scanout_protected(feedback, color_pass::live_direct_scanout_active()),
         )
     }
 }

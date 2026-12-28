@@ -13,7 +13,8 @@ use model::{AppId, SteamId};
 use net::Connection;
 use proto::*;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
+use std::time::{Duration, Instant};
 
 const COMMUNITY: &str = "https://steamcommunity.com";
 const BASE_ID: u64 = 76561197960265728;
@@ -66,8 +67,11 @@ pub enum Request {
     /// Your friends' activity feed (`start` = 0 for the newest, else the
     /// `next` time of the page before). Read-only (madonchik123 PR #101).
     Activity { start: u64, language: String },
-    /// Latest friends' activity for the authenticated Steam Home owner, in the requested language.
+    /// Legacy constructor retained for source compatibility. Live Steam
+    /// Home callers must use Cache::begin_home_activity.
     HomeActivity { owner: SteamId, language: String },
+    /// Live Home reads use a login- and request-scoped receipt.
+    ScopedHomeActivity(HomeActivityTicket),
     /// Steam's community-wide feed of popular or recent posts (madonchik123 PR #101).
     Explore(crate::feed::ExploreQuery),
     /// Post a status for your friends (public to them, under your name),
@@ -93,6 +97,7 @@ pub enum Response {
     FileMembership { ticket: MembershipTicket, result: Result<bool, String> },
     Activity { start: u64, result: Result<crate::feed::Feed, String> },
     HomeActivity { owner: SteamId, language: String, result: Result<crate::feed::Feed, String> },
+    ScopedHomeActivity { ticket: HomeActivityTicket, result: Result<crate::feed::Feed, String> },
     Explore { key: String, result: Result<crate::feed::Feed, String> },
     StatusPosted { result: Result<(), String> },
 }
@@ -647,6 +652,168 @@ pub fn thread_key(url: &str, page: u32) -> String {
     format!("{url}#{page}")
 }
 
+const HOME_ACTIVITY_TTL:Duration=Duration::from_secs(60);
+const HOME_ACTIVITY_RETRY:Duration=Duration::from_secs(45);
+const HOME_ACTIVITY_TIMEOUT:Duration=Duration::from_secs(15);
+const HOME_ACTIVITY_EXPLICIT_GAP:Duration=Duration::from_secs(5);
+
+type HomeActivityResult=Result<crate::feed::Feed,String>;
+
+#[derive(Debug,Clone)]
+struct HomeActivityAuthority {
+    owner:SteamId, login:u64, online:bool, live:Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct HomeActivityLease {
+    live:AtomicBool, started:AtomicBool,
+}
+
+/// The public Request variant carries this receipt from begin_home_activity.
+/// Private lease fields prevent manufacturing a request for another login.
+#[derive(Debug,Clone)]
+pub struct HomeActivityTicket {
+    owner:SteamId, login:u64, language:String, attempt:u64,
+    issued:Instant, session:Arc<AtomicBool>, lease:Arc<HomeActivityLease>,
+}
+impl HomeActivityTicket {
+    pub fn owner(&self)->SteamId{self.owner}
+    pub fn login(&self)->u64{self.login}
+    pub fn language(&self)->&str{&self.language}
+    pub fn attempt(&self)->u64{self.attempt}
+    fn matches(&self,other:&Self)->bool {
+        self.owner==other.owner && self.login==other.login && self.language==other.language
+            && self.attempt==other.attempt && Arc::ptr_eq(&self.session,&other.session)
+            && Arc::ptr_eq(&self.lease,&other.lease)
+    }
+    fn remaining(&self,now:Instant)->Option<Duration>{
+        (self.session.load(Ordering::Acquire) && self.lease.live.load(Ordering::Acquire))
+            .then(||HOME_ACTIVITY_TIMEOUT.checked_sub(now.saturating_duration_since(self.issued)))
+            .flatten().filter(|d|!d.is_zero())
+    }
+    fn claim(&self,me:SteamId,now:Instant)->Option<Duration>{
+        if me==0 || self.owner!=me || self.login==0{return None;}
+        let remaining=self.remaining(now)?;
+        self.lease.started.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).ok()?;
+        self.remaining(now).map(|fresh|fresh.min(remaining))
+    }
+    fn cancel(&self){self.lease.live.store(false,Ordering::Release);}
+}
+
+#[derive(Debug,Clone)]
+struct HomeActivityAnswer {
+    result:HomeActivityResult, expires:Instant, live:Arc<AtomicBool>,
+}
+impl HomeActivityAnswer {
+    fn new(result:HomeActivityResult,now:Instant)->Self{
+        let ttl=if result.is_ok(){HOME_ACTIVITY_TTL}else{HOME_ACTIVITY_RETRY};
+        Self{result,expires:now+ttl,live:Arc::new(AtomicBool::new(true))}
+    }
+    fn remaining(&self,now:Instant)->Option<Duration>{
+        self.live.load(Ordering::Acquire).then(||self.expires.checked_duration_since(now))
+            .flatten().filter(|d|!d.is_zero())
+    }
+    fn revoke(&self){self.live.store(false,Ordering::Release);}
+}
+
+/// At most one live language/read for the current Home presentation. The
+/// legacy fixture cache is separate and never a live account fallback.
+#[derive(Debug,Clone,Default)]
+struct HomeActivityBook {
+    authority:Option<HomeActivityAuthority>,
+    language:Option<String>,
+    pending:Option<HomeActivityTicket>,
+    answer:Option<HomeActivityAnswer>,
+    last_sent:Option<Instant>,
+}
+impl HomeActivityBook {
+    fn matches(&self,owner:SteamId,login:u64)->bool{
+        self.authority.as_ref().is_some_and(|a|a.owner==owner && a.login==login && a.online
+            && a.live.load(Ordering::Acquire))
+    }
+    fn replace_answer(&mut self,result:HomeActivityResult,now:Instant){
+        if let Some(old)=self.answer.take(){old.revoke();}
+        self.answer=Some(HomeActivityAnswer::new(result,now));
+    }
+    fn invalidate(&mut self){
+        if let Some(ticket)=self.pending.take(){ticket.cancel();}
+        if let Some(old)=self.answer.take(){old.revoke();}
+        self.language=None;
+        self.last_sent=None;
+    }
+    fn retire(&mut self){
+        if let Some(a)=self.authority.take(){a.live.store(false,Ordering::Release);}
+        self.invalidate();
+    }
+    fn activate(&mut self,owner:SteamId,login:u64,online:bool){
+        self.retire();
+        if owner!=0 && login!=0{
+            self.authority=Some(HomeActivityAuthority{owner,login,online,live:Arc::new(AtomicBool::new(true))});
+        }
+    }
+    fn online(&mut self,owner:SteamId,login:u64){
+        // Link::Online may follow a new LaunchEpoch, but cannot manufacture
+        // or revive a retired authorization by itself.
+        if let Some(a)=self.authority.as_mut().filter(|a|a.owner==owner && a.login==login
+            && a.live.load(Ordering::Acquire)){a.online=true;}
+    }
+    fn expire_pending(&mut self,now:Instant){
+        if self.pending.as_ref().is_some_and(|t|t.remaining(now).is_none()){
+            if let Some(ticket)=self.pending.take(){ticket.cancel();}
+            self.replace_answer(Err("The friends activity read timed out.".into()),now);
+        }
+    }
+    fn begin(&mut self,owner:SteamId,login:u64,language:&str,explicit:bool,now:Instant)->Option<HomeActivityTicket>{
+        if !self.matches(owner,login) || language.is_empty() || language.len()>48
+            || !language.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'_' || b==b'-'){return None;}
+        if self.language.as_deref()!=Some(language){
+            self.invalidate();
+            self.language=Some(language.into());
+        }
+        self.expire_pending(now);
+        // Explicit and background reads share the same single-flight lease.
+        if self.pending.is_some(){return None;}
+        if !explicit && self.answer.as_ref().is_some_and(|a|a.remaining(now).is_some()){return None;}
+        if explicit && self.last_sent.is_some_and(|t|now.saturating_duration_since(t)<HOME_ACTIVITY_EXPLICIT_GAP){return None;}
+        static NEXT:AtomicU64=AtomicU64::new(1);
+        let attempt=NEXT.fetch_add(1,Ordering::Relaxed);
+        if attempt==0{return None;}
+        let ticket=HomeActivityTicket{owner,login,language:language.into(),attempt,issued:now,
+            session:self.authority.as_ref()?.live.clone(),
+            lease:Arc::new(HomeActivityLease{live:AtomicBool::new(true),started:AtomicBool::new(false)})};
+        self.last_sent=Some(now);
+        self.pending=Some(ticket.clone());
+        Some(ticket)
+    }
+    fn complete(&mut self,ticket:&HomeActivityTicket,result:&HomeActivityResult,now:Instant){
+        if !self.matches(ticket.owner,ticket.login) || self.language.as_deref()!=Some(ticket.language.as_str())
+            || self.pending.as_ref().is_none_or(|sent|!sent.matches(ticket))
+            || ticket.remaining(now).is_none(){return;}
+        if let Some(sent)=self.pending.take(){sent.cancel();}
+        // A success, including an empty feed, replaces the whole prior answer;
+        // errors replace it too rather than keeping revoked or expired text.
+        self.replace_answer(result.clone(),now);
+    }
+    fn read(&self,owner:SteamId,language:&str,now:Instant)->Option<&HomeActivityResult>{
+        let a=self.authority.as_ref()?;
+        if !self.matches(owner,a.login) || self.language.as_deref()!=Some(language){return None;}
+        self.answer.as_ref().filter(|a|a.remaining(now).is_some()).map(|a|&a.result)
+    }
+    fn wake(&self,owner:SteamId,language:&str,now:Instant)->Option<Duration>{
+        let a=self.authority.as_ref()?;
+        if !self.matches(owner,a.login){return None;}
+        if self.language.as_deref()!=Some(language){return Some(Duration::ZERO);}
+        let pending=self.pending.as_ref().and_then(|t|t.remaining(now));
+        let answer=self.answer.as_ref().and_then(|a|a.remaining(now));
+        Some(match (pending,answer){
+            (Some(p),Some(a))=>p.min(a),
+            (Some(p),None)=>p,
+            (None,Some(a)) if self.pending.is_none()=>a,
+            _=>Duration::ZERO,
+        })
+    }
+}
+
 /// Everything loaded so far, kept in [`crate::State::hub`].
 #[derive(Debug, Clone, Default)]
 pub struct Cache {
@@ -670,7 +837,9 @@ pub struct Cache {
     /// Pages of your friends' activity by their start time.
     pub activity: crate::read_cache::ReadCache<u64, Result<crate::feed::Feed, String>, 64>,
     // Home reads only its exact account and language. The unscoped Community cache is not a fallback.
-    home_activity: crate::read_cache::ReadCache<(SteamId, String), Result<crate::feed::Feed, String>, 8>,
+    home_activity: HomeActivityBook,
+    // Retained only for direct synthetic/demo Response constructors.
+    fixture_home_activity: crate::read_cache::ReadCache<(SteamId,String),HomeActivityAnswer,8>,
     /// Pages of the community-wide feed by [`crate::feed::ExploreQuery::key`].
     pub explore: crate::read_cache::ReadCache<String, Result<crate::feed::Feed, String>, 64>,
 }
@@ -689,8 +858,33 @@ impl Cache {
         self.membership_receipts.get(ticket)
     }
 
-    pub fn home_activity(&self, owner: SteamId, language: &str) -> Option<&Result<crate::feed::Feed, String>> {
-        self.home_activity.get(&(owner, language.to_owned()))
+    pub fn home_activity(&self, owner: SteamId, language: &str) -> Option<&Result<crate::feed::Feed,String>> {
+        let now=Instant::now();
+        if self.home_activity.authority.is_some(){return self.home_activity.read(owner,language,now);}
+        self.fixture_home_activity.get(&(owner,language.to_owned()))
+            .filter(|a|a.remaining(now).is_some()).map(|a|&a.result)
+    }
+    pub fn begin_home_activity(&mut self,owner:u64,login:u64,language:&str,explicit:bool)->Option<Request>{
+        self.home_activity.begin(owner,login,language,explicit,Instant::now()).map(Request::ScopedHomeActivity)
+    }
+    pub fn home_activity_wake(&self,owner:u64,language:&str)->Option<Duration>{
+        self.home_activity.wake(owner,language,Instant::now())
+    }
+    pub(crate) fn activate_home_activity(&mut self,owner:SteamId,login:u64,online:bool){
+        self.retire_home_activity();
+        self.home_activity.activate(owner,login,online);
+    }
+    pub(crate) fn home_activity_online(&mut self,owner:SteamId,login:u64){
+        self.home_activity.online(owner,login);
+    }
+    pub(crate) fn invalidate_home_activity(&mut self){
+        self.home_activity.invalidate();
+        for (_,answer) in self.fixture_home_activity.iter(){answer.revoke();}
+        self.fixture_home_activity.clear();
+    }
+    pub(crate) fn retire_home_activity(&mut self){
+        self.invalidate_home_activity();
+        self.home_activity.retire();
     }
 
     pub fn news_scope(&self) -> u64 {
@@ -787,7 +981,14 @@ impl Cache {
                 self.activity.insert(*start, result.clone());
             }
             Response::HomeActivity { owner, language, result } => {
-                self.home_activity.insert((*owner, language.clone()), result.clone());
+                // Compatibility for direct synthetic/demo cache population;
+                // State does not admit an unscoped network response.
+                if self.home_activity.authority.is_none(){
+                    self.fixture_home_activity.insert((*owner,language.clone()),HomeActivityAnswer::new(result.clone(),Instant::now()));
+                }
+            }
+            Response::ScopedHomeActivity { ticket, result } => {
+                self.home_activity.complete(ticket,result,Instant::now());
             }
             Response::Explore { key, result } => {
                 self.explore.insert(key.clone(), result.clone());
@@ -796,7 +997,7 @@ impl Cache {
                 // The feed changed: read it again.
                 if result.is_ok() {
                     self.activity.clear();
-                    self.home_activity.clear();
+                    self.invalidate_home_activity();
                 }
             }
             Response::Voted { .. } | Response::Favorited { .. } => {}
@@ -1009,15 +1210,21 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
             }
             out(Response::Activity { start, result });
         }
-        Request::HomeActivity { owner, language } => {
-            // A queued UI read may cross an account transition. Never fetch for the wrong owner
-            // or label a different session's authenticated response as this owner's data.
-            if owner != 0 && owner == me {
-                let result = match web {
-                    Ok(w) => crate::feed::activity(&w, me, 0, &language).await,
-                    Err(e) => Err(e),
-                };
-                out(Response::HomeActivity { owner, language, result });
+        Request::HomeActivity { .. } => {
+            // Legacy constructors remain source-compatible, but an unscoped
+            // live request has no authenticated Home read lifetime.
+        }
+        Request::ScopedHomeActivity(ticket) => {
+            // The owner must match this authenticated web session, and a
+            // queued or retired login/language ticket cannot start a read.
+            let Some(wait)=ticket.claim(me,Instant::now()) else{return;};
+            let result=match web {
+                Ok(w)=>tokio::time::timeout(wait,crate::feed::activity(&w,me,0,&ticket.language)).await
+                    .unwrap_or_else(|_|Err("The friends activity read timed out.".into())),
+                Err(e)=>Err(e),
+            };
+            if ticket.remaining(Instant::now()).is_some(){
+                out(Response::ScopedHomeActivity{ticket,result});
             }
         }
         Request::Explore(q) => {
@@ -2133,6 +2340,94 @@ mod url_tests {
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn w30_home_activity_single_flight_order_empty_replaces_and_finite_body(){
+    let t=Instant::now();
+    let mut book=HomeActivityBook::default();
+    book.activate(7,11,true);
+    let old=book.begin(7,11,"english",false,t).unwrap();
+    assert!(old.claim(7,t).is_some());
+    assert!(old.claim(7,t).is_none(),"duplicate backend command");
+    assert!(book.begin(7,11,"english",false,t).is_none());
+    assert!(book.begin(7,11,"english",true,t+Duration::from_secs(6)).is_none());
+    let body=Ok(crate::feed::Feed{posts:vec![crate::feed::Post{
+        author:8,text:"fixture old".into(),..Default::default()}],next:0});
+    let got=t+Duration::from_secs(7);
+    book.complete(&old,&body,got);
+    assert_eq!(book.read(7,"english",got).unwrap().as_ref().unwrap().posts.len(),1);
+    assert_eq!(book.wake(7,"english",got),Some(HOME_ACTIVITY_TTL));
+    let fresh=book.begin(7,11,"english",true,got).unwrap();
+    assert!(fresh.attempt()>old.attempt());
+    assert!(book.begin(7,11,"english",false,got).is_none());
+    book.complete(&old,&body,got);
+    let empty_at=got+Duration::from_secs(1);
+    book.complete(&fresh,&Ok(Default::default()),empty_at);
+    assert!(book.read(7,"english",empty_at).unwrap().as_ref().unwrap().posts.is_empty());
+    book.complete(&old,&body,empty_at+Duration::from_secs(1));
+    assert!(book.read(7,"english",empty_at).unwrap().as_ref().unwrap().posts.is_empty());
+    let end=empty_at+HOME_ACTIVITY_TTL;
+    assert!(book.read(7,"english",end).is_none());
+    assert_eq!(book.wake(7,"english",end),Some(Duration::ZERO));
+    let new=book.begin(7,11,"english",false,end).unwrap();
+    book.complete(&new,&body,end);
+    assert_eq!(book.read(7,"english",end).unwrap().as_ref().unwrap().posts.len(),1);
+}
+
+#[cfg(test)]
+#[test]
+fn w30_home_activity_expiry_timeout_and_language_revoke_old_tickets(){
+    let t=Instant::now();
+    let mut book=HomeActivityBook::default();
+    book.activate(7,11,true);
+    let old=book.begin(7,11,"english",false,t).unwrap();
+    assert_eq!(book.wake(7,"english",t),Some(HOME_ACTIVITY_TIMEOUT));
+    let later=t+HOME_ACTIVITY_TIMEOUT;
+    assert!(old.claim(7,later).is_none());
+    assert!(book.begin(7,11,"english",false,later).is_none());
+    assert!(book.read(7,"english",later).unwrap().is_err());
+    assert_eq!(book.wake(7,"english",later),Some(HOME_ACTIVITY_RETRY));
+    let fresh=book.begin(7,11,"english",true,later).unwrap();
+    book.complete(&old,&Ok(Default::default()),later);
+    assert!(book.read(7,"english",later).unwrap().is_err());
+    let chinese=book.begin(7,11,"schinese",false,later).unwrap();
+    assert!(fresh.remaining(later).is_none());
+    book.complete(&fresh,&Ok(Default::default()),later);
+    assert!(book.read(7,"english",later).is_none());
+    assert!(book.read(7,"schinese",later).is_none());
+    book.complete(&chinese,&Ok(Default::default()),later);
+    assert!(book.read(7,"schinese",later).unwrap().is_ok());
+    assert!(book.read(8,"schinese",later).is_none());
+    book.invalidate();
+    assert!(book.read(7,"schinese",later).is_none());
+    assert!(book.begin(7,12,"schinese",false,later).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn w30_home_activity_same_owner_relogin_retires_shared_publication_and_old_request(){
+    let t=Instant::now();
+    let mut book=HomeActivityBook::default();
+    book.activate(7,11,true);
+    assert!(book.begin(8,11,"english",false,t).is_none());
+    let old=book.begin(7,11,"english",false,t).unwrap();
+    assert!(old.claim(8,t).is_none());
+    book.complete(&old,&Ok(Default::default()),t);
+    let stale_view=book.clone();
+    let pending=book.begin(7,11,"english",true,t+HOME_ACTIVITY_EXPLICIT_GAP).unwrap();
+    book.retire();
+    assert!(pending.claim(7,t+HOME_ACTIVITY_EXPLICIT_GAP).is_none());
+    assert!(stale_view.read(7,"english",t).is_none());
+    assert!(book.begin(7,11,"english",false,t).is_none());
+    book.activate(7,12,true);
+    let now=t+HOME_ACTIVITY_EXPLICIT_GAP;
+    let current=book.begin(7,12,"english",false,now).unwrap();
+    book.complete(&pending,&Ok(Default::default()),now);
+    assert!(book.read(7,"english",now).is_none());
+    book.complete(&current,&Ok(Default::default()),now);
+    assert!(book.read(7,"english",now).unwrap().is_ok());
+}
 
 #[cfg(test)]
 #[test]

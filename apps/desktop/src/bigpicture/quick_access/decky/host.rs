@@ -21,10 +21,10 @@ use runtime::Fault;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, Ordering}},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use ui::{Theme, icons, widgets as w};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,8 +149,352 @@ pub(super) enum Notice {
     Back,
     Failure(Fault),
 }
+// A per-host queue for launch options only: hide can retire every outstanding
+// request without changing the ordering or permission of unrelated host actions.
+const LAUNCH_OPTIONS_QUEUE: usize = 16;
+const LAUNCH_OPTIONS_WAIT: Duration = Duration::from_secs(3);
+const OPTIONS_PENDING: u8 = 0;
+const OPTIONS_COMMITTING: u8 = 1;
+const OPTIONS_RETIRED: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaunchOptionsOwner {
+    owner: u64,
+    launch_epoch: u64,
+    login: u64,
+}
+
+impl LaunchOptionsOwner {
+    fn live(f: &Frame<'_>) -> Option<Self> {
+        let owner = f.app.state.steam_id;
+        let launch_epoch = f.app.state.launch_epoch;
+        let login = f.app.qam_identity_epochs().0;
+        (f.app.state.phase == client::state::Phase::LoggedIn && owner != 0 && launch_epoch != 0
+            && login != 0 && !f.app.demo).then_some(Self { owner, launch_epoch, login })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LaunchOptionsScope {
+    owner: LaunchOptionsOwner,
+    visit: u64,
+}
+
+// This guard is owned by the runtime future. Dropping the future, including
+// runtime cancellation or timeout, revokes an unstarted write. COMMITTING is
+// the synchronous UI transaction's linearization point; we must not report a
+// timeout for that transaction while its real result is still outstanding.
+struct CancelLaunchOptions(Arc<AtomicU8>);
+impl Drop for CancelLaunchOptions {
+    fn drop(&mut self) {
+        let _ = self.0.compare_exchange(OPTIONS_PENDING, OPTIONS_RETIRED,
+            Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+struct LaunchOptionsRequest {
+    scope: LaunchOptionsScope,
+    appid: u32,
+    options: String,
+    until: Instant,
+    state: Arc<AtomicU8>,
+    reply: oneshot::Sender<Result<(), &'static str>>,
+}
+
+impl LaunchOptionsRequest {
+    fn pending(&self, scope: LaunchOptionsScope, now: Instant) -> bool {
+        self.scope == scope && self.appid != 0 && now < self.until
+            && !self.reply.is_closed() && self.state.load(Ordering::Acquire) == OPTIONS_PENDING
+    }
+
+    // Called immediately before the synchronous authoritative save, after all
+    // owner, view, target and visibility gates. Timeout/drop and commit contend
+    // on the same state; no cancelled queued request can later win this claim.
+    fn claim(&self, scope: LaunchOptionsScope, now: Instant) -> bool {
+        self.pending(scope, now) && self.state.compare_exchange(
+            OPTIONS_PENDING, OPTIONS_COMMITTING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn commit_with(&self, scope: LaunchOptionsScope, now: Instant, visible: bool,
+        persist: impl FnOnce() -> Result<(), &'static str>) -> Result<(), &'static str>
+    {
+        if !visible || !self.claim(scope, now) { return Err(t!("Permission denied")); }
+        persist()
+    }
+
+    fn finish(self, result: Result<(), &'static str>) {
+        let old = self.state.swap(OPTIONS_RETIRED, Ordering::AcqRel);
+        let result = if result.is_ok() && old != OPTIONS_COMMITTING {
+            Err(t!("Aurora service unavailable"))
+        } else { result };
+        let _ = self.reply.send(result);
+    }
+}
+
+struct PreparedLaunchOptions {
+    request: LaunchOptionsRequest,
+    expected: crate::builtin::library::LaunchOptionsSnapshot,
+    frame: u64,
+}
+
+type LaunchOptionsGate = Arc<Mutex<Option<LaunchOptionsScope>>>;
+
+struct LaunchOptionsInbox {
+    gate: LaunchOptionsGate,
+    rx: mpsc::Receiver<LaunchOptionsRequest>,
+    owner: Option<LaunchOptionsOwner>,
+    visit: u64,
+    active_pass: Option<u64>,
+    shown_frame: Option<u64>,
+    prepared: Option<PreparedLaunchOptions>,
+}
+
+impl LaunchOptionsInbox {
+    fn new(owner: Option<LaunchOptionsOwner>) -> (mpsc::Sender<LaunchOptionsRequest>, Self) {
+        let (tx, rx) = mpsc::channel(LAUNCH_OPTIONS_QUEUE);
+        (tx, Self { gate: Arc::default(), rx, owner, visit: 1,
+            active_pass: None, shown_frame: None, prepared: None })
+    }
+
+    fn scope(&self) -> Option<LaunchOptionsScope> {
+        Some(LaunchOptionsScope { owner: self.owner?, visit: self.visit })
+    }
+
+    fn show(&mut self, frame: u64) {
+        self.shown_frame = Some(frame);
+        if let Ok(mut gate) = self.gate.lock() { *gate = self.scope(); }
+    }
+
+    fn current(&self, owner: Option<LaunchOptionsOwner>, pass: u64, frame: u64) -> Option<LaunchOptionsScope> {
+        let scope = self.scope()?;
+        (owner == Some(scope.owner) && self.active_pass == Some(pass)
+            && self.shown_frame.is_some_and(|shown| shown == frame || shown.checked_add(1) == Some(frame))
+            && self.gate.lock().ok().is_some_and(|g| *g == Some(scope))).then_some(scope)
+    }
+
+    fn retire(&mut self) {
+        // Serialize retirement with enqueue so the old visit has no late send
+        // after this drain, even if a same-owner host becomes visible again.
+        if let Ok(mut gate) = self.gate.lock() { *gate = None; }
+        self.visit = self.visit.wrapping_add(1).max(1);
+        self.active_pass = None;
+        self.shown_frame = None;
+        if let Some(p) = self.prepared.take() { p.request.finish(Err(t!("Permission denied"))); }
+        while let Ok(r) = self.rx.try_recv() { r.finish(Err(t!("Permission denied"))); }
+    }
+}
+
+fn dispatch_launch_options(
+    tx: mpsc::Sender<LaunchOptionsRequest>, gate: LaunchOptionsGate, ctx: egui::Context,
+    appid: u32, options: String,
+) -> runtime::ServiceDispatchFuture {
+    // Freeze the native view identity when the already-authorized typed RPC is
+    // dispatched, not when a delayed future is polled or the host is reopened.
+    let scope = gate.lock().ok().and_then(|g| *g);
+    let until = Instant::now() + LAUNCH_OPTIONS_WAIT;
+    Box::pin(async move {
+        let scope = scope.ok_or(t!("Permission denied"))?;
+        let state = Arc::new(AtomicU8::new(OPTIONS_PENDING));
+        let _cancel = CancelLaunchOptions(state.clone());
+        let (reply, mut result) = oneshot::channel();
+        {
+            let guard = gate.lock().map_err(|_| t!("Aurora service unavailable"))?;
+            if *guard != Some(scope) || appid == 0 || Instant::now() >= until {
+                return Err(t!("Permission denied"));
+            }
+            tx.try_send(LaunchOptionsRequest { scope, appid, options, until, state: state.clone(), reply })
+                .map_err(|_| t!("Aurora service unavailable"))?;
+        }
+        ctx.request_repaint();
+        let receipt = tokio::select! {
+            biased;
+            received = &mut result => received,
+            _ = tokio::time::sleep_until(until.into()) => {
+                if state.compare_exchange(OPTIONS_PENDING, OPTIONS_RETIRED,
+                    Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    return Err(t!("Aurora service unavailable"));
+                }
+                // A save already won the claim, or a rejection is on its
+                // way. Await the single real receipt; do not invent a result.
+                result.await
+            }
+        };
+        receipt.map_err(|_| t!("Aurora service unavailable"))??;
+        Ok(json!({"ok": true, "appid": appid}))
+    })
+}
+
+#[cfg(test)]
+mod launch_options_receipt_tests {
+    use super::*;
+    use crate::builtin::library::LaunchOptionsSnapshot;
+
+    fn owner() -> LaunchOptionsOwner {
+        LaunchOptionsOwner { owner: 7, launch_epoch: 9, login: 11 }
+    }
+
+    fn show(inbox: &mut LaunchOptionsInbox, frame: u64, pass: u64) -> LaunchOptionsScope {
+        inbox.active_pass = Some(pass);
+        inbox.show(frame);
+        inbox.scope().unwrap()
+    }
+
+    fn request(scope: LaunchOptionsScope, until: Instant) -> (
+        LaunchOptionsRequest, oneshot::Receiver<Result<(), &'static str>>
+    ) {
+        let (reply, receipt) = oneshot::channel();
+        (LaunchOptionsRequest {
+            scope, appid: 12, options: "--fixture".into(), until,
+            state: Arc::new(AtomicU8::new(OPTIONS_PENDING)), reply,
+        }, receipt)
+    }
+
+    #[test]
+    fn launch_options_receipt_requires_claim_and_provider_result() {
+        let (_, mut inbox) = LaunchOptionsInbox::new(Some(owner()));
+        let scope = show(&mut inbox, 2, 9);
+        let now = Instant::now();
+        let (r, mut reply) = request(scope, now + LAUNCH_OPTIONS_WAIT);
+        assert!(reply.try_recv().is_err()); // queue acceptance is not success
+        let result = r.commit_with(scope, now, true, || Ok(()));
+        assert!(result.is_ok());
+        assert!(!r.claim(scope, now)); // duplicate native consumption cannot rewrite
+        assert!(reply.try_recv().is_err());
+        r.finish(result);
+        assert_eq!(reply.try_recv().unwrap(), Ok(()));
+
+        let (r, mut reply) = request(scope, now + LAUNCH_OPTIONS_WAIT);
+        r.finish(Ok(())); // a missing library/claim can never synthesize success
+        assert!(reply.try_recv().unwrap().is_err());
+        let (r, mut reply) = request(scope, now + LAUNCH_OPTIONS_WAIT);
+        let result = r.commit_with(scope, now, true, || Err("fake readback failure"));
+        r.finish(result);
+        assert_eq!(reply.try_recv().unwrap(), Err("fake readback failure"));
+    }
+
+    #[test]
+    fn launch_options_same_owner_relogin_hidden_target_and_expiry_fail_closed() {
+        let (_, mut inbox) = LaunchOptionsInbox::new(Some(owner()));
+        let scope = show(&mut inbox, 3, 25);
+        let now = Instant::now();
+        let (r, mut reply) = request(scope, now + LAUNCH_OPTIONS_WAIT);
+        let other = LaunchOptionsOwner { login: 12, ..owner() };
+        assert_eq!(inbox.current(Some(owner()), 25, 4), Some(scope));
+        assert_eq!(inbox.current(Some(other), 25, 4), None);
+        assert_eq!(inbox.current(Some(owner()), 26, 4), None);
+        assert_eq!(inbox.current(Some(owner()), 25, 5), None);
+        let wrong = LaunchOptionsScope { owner: other, ..scope };
+        assert!(r.commit_with(wrong, now, true, || panic!("stale login committed")).is_err());
+        assert!(r.commit_with(scope, now, false, || panic!("hidden app committed")).is_err());
+        assert!(r.commit_with(scope, now + LAUNCH_OPTIONS_WAIT, true,
+            || panic!("expired request committed")).is_err());
+        r.finish(Err("stale"));
+        assert_eq!(reply.try_recv().unwrap(), Err("stale"));
+    }
+
+    #[test]
+    fn launch_options_hidden_visit_retires_prepared_and_queued_without_touching_next_visit() {
+        let (tx, mut inbox) = LaunchOptionsInbox::new(Some(owner()));
+        let scope = show(&mut inbox, 3, 25);
+        let (r, mut prepared_receipt) = request(scope, Instant::now() + LAUNCH_OPTIONS_WAIT);
+        inbox.prepared = Some(PreparedLaunchOptions { request: r, frame: 3,
+            expected: LaunchOptionsSnapshot { text: "old".into(), revision: 1 } });
+        let (r, mut queued_receipt) = request(scope, Instant::now() + LAUNCH_OPTIONS_WAIT);
+        assert!(tx.try_send(r).is_ok());
+        inbox.retire();
+        assert!(inbox.prepared.is_none());
+        assert!(inbox.rx.try_recv().is_err());
+        assert!(prepared_receipt.try_recv().unwrap().is_err());
+        assert!(queued_receipt.try_recv().unwrap().is_err());
+        let fresh = show(&mut inbox, 5, 40);
+        assert_ne!(fresh, scope);
+        let (stale, _) = request(scope, Instant::now() + LAUNCH_OPTIONS_WAIT);
+        assert!(!stale.claim(fresh, Instant::now()));
+    }
+
+    #[test]
+    fn launch_options_future_drop_and_deadline_contend_with_the_single_commit_claim() {
+        let (_, mut inbox) = LaunchOptionsInbox::new(Some(owner()));
+        let scope = show(&mut inbox, 3, 25);
+        let now = Instant::now();
+        let (r, mut reply) = request(scope, now + LAUNCH_OPTIONS_WAIT);
+        drop(CancelLaunchOptions(r.state.clone()));
+        assert!(r.commit_with(scope, now, true, || panic!("dropped future committed")).is_err());
+        r.finish(Err("cancelled"));
+        assert!(reply.try_recv().unwrap().is_err());
+
+        let (r, mut reply) = request(scope, now + LAUNCH_OPTIONS_WAIT);
+        let guard = CancelLaunchOptions(r.state.clone());
+        assert!(r.claim(scope, now));
+        drop(guard); // already synchronously claimed, no fictitious timeout
+        assert_eq!(r.state.load(Ordering::Acquire), OPTIONS_COMMITTING);
+        r.finish(Ok(()));
+        assert_eq!(reply.try_recv().unwrap(), Ok(()));
+
+        let (r, _receipt) = request(scope, now);
+        assert!(!r.claim(scope, now));
+        let (r, receipt) = request(scope, now + LAUNCH_OPTIONS_WAIT);
+        drop(receipt);
+        assert!(!r.claim(scope, now));
+    }
+
+    #[test]
+    fn launch_options_snapshot_is_not_recaptured_after_a_competing_edit() {
+        let (_, mut inbox) = LaunchOptionsInbox::new(Some(owner()));
+        let scope = show(&mut inbox, 3, 25);
+        let now = Instant::now();
+        let (r, mut reply) = request(scope, now + LAUNCH_OPTIONS_WAIT);
+        let expected = LaunchOptionsSnapshot { text: "old".into(), revision: 4 };
+        let prepared = PreparedLaunchOptions { request: r, expected, frame: 3 };
+        let current = LaunchOptionsSnapshot { text: "old".into(), revision: 6 }; // ABA edit
+        let writes = std::cell::Cell::new(0);
+        let result = prepared.request.commit_with(scope, now, true, || {
+            if prepared.expected.revision != current.revision || prepared.expected.text != current.text {
+                return Err("fake provider conflict");
+            }
+            writes.set(writes.get()+1);
+            Ok(())
+        });
+        prepared.request.finish(result);
+        assert_eq!(writes.get(), 0);
+        assert_eq!(reply.try_recv().unwrap(), Err("fake provider conflict"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn launch_options_rpc_waits_for_receipt_and_delayed_dispatch_cannot_rebind() {
+        let (tx, mut inbox) = LaunchOptionsInbox::new(Some(owner()));
+        let scope = show(&mut inbox, 3, 25);
+        let ctx = egui::Context::default();
+        let future = dispatch_launch_options(tx.clone(), inbox.gate.clone(), ctx.clone(), 12, "--fixture".into());
+        let task = tokio::spawn(future);
+        let r = inbox.rx.recv().await.unwrap();
+        assert_eq!(r.scope, scope);
+        assert!(!task.is_finished());
+        let receipt = r.commit_with(scope, Instant::now(), true, || Ok(()));
+        r.finish(receipt);
+        assert_eq!(task.await.unwrap().unwrap(), json!({"ok":true,"appid":12}));
+
+        let delayed = dispatch_launch_options(tx.clone(), inbox.gate.clone(), ctx.clone(), 12, "new".into());
+        inbox.retire();
+        show(&mut inbox, 4, 26);
+        assert!(delayed.await.is_err());
+        assert!(inbox.rx.try_recv().is_err());
+
+        // Backpressure never reports a successful queue admission.
+        let scope = inbox.scope().unwrap();
+        let mut replies = Vec::new();
+        for _ in 0..LAUNCH_OPTIONS_QUEUE {
+            let (r, reply) = request(scope, Instant::now() + LAUNCH_OPTIONS_WAIT);
+            assert!(tx.try_send(r).is_ok());
+            replies.push(reply);
+        }
+        assert!(dispatch_launch_options(tx, inbox.gate.clone(), ctx, 12, "extra".into()).await.is_err());
+        inbox.retire();
+        assert!(replies.iter_mut().all(|reply| reply.try_recv().unwrap().is_err()));
+    }
+}
+
 enum HostUiAction {
-    SetLaunchOptions { appid: u32, options: String },
     RunGame { appid: u32 },
     NavigateApp { appid: u32 },
     NavigateExternalUrl { url: String },
@@ -160,6 +504,7 @@ pub(super) struct Host {
     events: mpsc::Receiver<Notice>,
     pending_notices: VecDeque<Notice>,
     ui_actions: mpsc::Receiver<HostUiAction>,
+    launch_options: LaunchOptionsInbox,
     frames: Arc<Mutex<Option<ColorImage>>>,
     image: Option<TextureHandle>,
     reviews: VecDeque<Review>,
@@ -512,6 +857,10 @@ impl Host {
         let (actions, recv) = mpsc::channel(40);
         let (send, events) = mpsc::channel(32);
         let (ui_tx, ui_actions) = mpsc::channel(16);
+        let (launch_tx, launch_options) = LaunchOptionsInbox::new(
+            if !read_only && !isolated && allow_runtime { LaunchOptionsOwner::live(f) } else { None });
+        let launch_gate = launch_options.gate.clone();
+        let launch_ctx = rows.ui.ctx().clone();
         let view_read_only = Arc::new(AtomicBool::new(read_only));
         let client = runtime::Client {
             view_read_only: Arc::clone(&view_read_only),
@@ -563,12 +912,8 @@ impl Host {
                         if read_only || isolated {
                             return Some(Box::pin(async { Err(t!("Permission denied")) }));
                         }
-                        let tx = ui_tx.clone();
-                        Some(Box::pin(async move {
-                            tx.try_send(HostUiAction::SetLaunchOptions { appid, options })
-                                .map_err(|_| t!("Aurora service unavailable"))?;
-                            Ok(json!({"ok": true, "appid": appid}))
-                        }))
+                        Some(dispatch_launch_options(launch_tx.clone(), launch_gate.clone(), launch_ctx.clone(),
+                            appid, options))
                     }
                     Ok(super::services::HostServiceAction::SetResolutionOverride { appid, resolution }) => {
                         if read_only || isolated {
@@ -664,6 +1009,7 @@ impl Host {
             events,
             pending_notices: VecDeque::new(),
             ui_actions,
+            launch_options,
             frames,
             image: None,
             reviews: VecDeque::default(),
@@ -747,6 +1093,8 @@ impl Host {
         self.events.close();
         while self.events.try_recv().is_ok() {}
         self.pending_notices.clear();
+        self.launch_options.retire();
+        self.launch_options.rx.close();
         self.ui_actions.close();
         while self.ui_actions.try_recv().is_ok() {}
         if let Ok(mut frame) = self.frames.try_lock() {
@@ -776,6 +1124,7 @@ impl Host {
         self.always_render && self.failure.is_none() && !self.fixture && self.loopback_view.is_none()
     }
     pub(super) fn pause(&mut self) {
+        self.launch_options.retire();
         self.loopback_view = None;
         self.cancel_touch();
         self.editor.cancel();
@@ -791,6 +1140,12 @@ impl Host {
         if self.loopback_view.is_some() {
             return;
         }
+        // Panel calls resume only for active rows, before drain_ui_actions.
+        self.launch_options.active_pass = Some(self.ctx.cumulative_pass_nr());
+        self.resume_renderer();
+    }
+
+    fn resume_renderer(&mut self) {
         if self.paused && self.failure.is_none() {
             self.paused = false;
             self.page_best_effort("visible", Value::Bool(true));
@@ -804,7 +1159,8 @@ impl Host {
     }
     fn close_loopback_webview(&mut self) {
         if self.loopback_view.take().is_some() {
-            self.resume();
+            // Only Panel::resume can attest a visible active pass.
+            self.resume_renderer();
             self.ctx.request_repaint();
         }
     }
@@ -1426,16 +1782,99 @@ impl Host {
         None
     }
 
+    fn launch_options_view_live(&self) -> bool {
+        !self.fixture && !self.read_only && !self.paused && self.failure.is_none()
+            && self.actions.is_some() && !self.events.is_closed() && self.loopback_view.is_none()
+            && crate::bigpicture::handoff::focused(&self.ctx)
+            && super::loader::standard::HostSafetyPolicy::local_surface()
+            && !self.ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(super::native_modal::LIVE_LOCK_CTX_KEY)))
+                .unwrap_or(false)
+    }
+
+    fn drain_launch_options(&mut self, f: &mut Frame<'_>) {
+        // Observe already queued native retirement notices before any save.
+        // Leave ordinary notices on their existing path on request-free frames.
+        if self.launch_options.prepared.is_some() || !self.launch_options.rx.is_empty() {
+            while let Ok(notice) = self.events.try_recv() { self.pending_notices.push_back(notice); }
+        }
+        let retiring = self.pending_notices.iter().any(|n| matches!(n, Notice::Back | Notice::Failure(_)));
+        let frame = self.ctx.cumulative_frame_nr();
+        let pass = self.ctx.cumulative_pass_nr();
+        let owner = LaunchOptionsOwner::live(f);
+        let active = !retiring && self.launch_options_view_live()
+            && owner.is_some() && owner == self.launch_options.owner
+            && self.launch_options.active_pass == Some(pass);
+        let scope = active.then(|| self.launch_options.current(owner, pass, frame)).flatten();
+        let Some(scope) = scope else {
+            self.launch_options.retire();
+            // A genuinely active first presentation is not a write authority
+            // until show_prepared attests it. Preserve that same-pass evidence
+            // only; no queued request or previous visit is restored.
+            if active { self.launch_options.active_pass = Some(pass); }
+            return;
+        };
+        if self.ctx.current_pass_index() != 0 || self.ctx.will_discard() {
+            self.ctx.request_repaint();
+            return;
+        }
+
+        if let Some(prepared) = self.launch_options.prepared.take() {
+            if prepared.frame == frame {
+                self.launch_options.prepared = Some(prepared);
+                self.ctx.request_repaint();
+                return;
+            }
+            let PreparedLaunchOptions { request, expected, .. } = prepared;
+            // Revalidate the actual target immediately prior to entering the
+            // provider's compare-and-save transaction. No fallback setter.
+            let receipt = if request.pending(scope, Instant::now()) && LaunchOptionsOwner::live(f) == Some(scope.owner) {
+                crate::bigpicture::screens::with_library(f.app, &mut Vec::new(), |lib, _| {
+                    request.commit_with(scope, Instant::now(), lib.visible_to_plugins(request.appid), || {
+                        // The provider owns the atomic private disk transaction
+                        // and its readback. Never emulate it with a local setter.
+                        lib.try_save_launch_options(scope.owner.owner, request.appid, &expected, &request.options)
+                            .map_err(|_| t!("Aurora service unavailable"))?;
+                        let observed = lib.launch_options_snapshot(scope.owner.owner, request.appid)
+                            .ok_or(t!("Aurora service unavailable"))?;
+                        if observed.text != request.options {
+                            return Err(t!("Aurora service unavailable"));
+                        }
+                        Ok(())
+                    })
+                }).unwrap_or(Err(t!("Aurora service unavailable")))
+            } else { Err(t!("Permission denied")) };
+            if receipt.is_ok() {
+                // Refresh the same sanitized telemetry publication after a
+                // real acknowledged save, instead of waiting its catalog TTL.
+                self.catalog_key = None;
+                self.last_telemetry_at = Instant::now().checked_sub(TELEMETRY_REFRESH_INTERVAL)
+                    .unwrap_or(self.last_telemetry_at);
+            }
+            request.finish(receipt);
+        }
+        // At most one additional request prepared per frame. Its authoritative
+        // owner-specific snapshot is frozen here, never recreated at commit.
+        if let Ok(request) = self.launch_options.rx.try_recv() {
+            if !request.pending(scope, Instant::now()) {
+                request.finish(Err(t!("Permission denied")));
+            } else {
+                let expected = crate::bigpicture::screens::with_library(f.app, &mut Vec::new(), |lib, _| {
+                    if !lib.visible_to_plugins(request.appid) { return None; }
+                    lib.launch_options_snapshot(scope.owner.owner, request.appid)
+                }).flatten();
+                if let Some(expected) = expected {
+                    self.launch_options.prepared = Some(PreparedLaunchOptions { request, expected, frame });
+                } else {
+                    request.finish(Err(t!("Aurora service unavailable")));
+                }
+            }
+            self.ctx.request_repaint();
+        }
+    }
+
     pub(super) fn drain_ui_actions(&mut self, f: &mut Frame<'_>) {
         while let Ok(action) = self.ui_actions.try_recv() {
             match action {
-                HostUiAction::SetLaunchOptions { appid, options } => {
-                    crate::bigpicture::screens::with_library(f.app, &mut Vec::new(), |lib, _| {
-                        if lib.visible_to_plugins(appid) {
-                            lib.set_game_launch_options(appid, options);
-                        }
-                    });
-                }
                 HostUiAction::RunGame { appid } => {
                     crate::bigpicture::screens::with_library(f.app, f.actions, |lib, cx| {
                         if lib.visible_to_plugins(appid) {
@@ -1444,6 +1883,7 @@ impl Host {
                     });
                 }
                 HostUiAction::NavigateApp { appid } => {
+                    self.launch_options.retire();
                     f.actions.push(extensions::Action::Navigate {
                         page: "library".into(),
                         arg: Some(appid.to_string()),
@@ -1461,9 +1901,11 @@ impl Host {
                             ));
                         }
                         ExternalNavigationPlan::NativeRoute { page, arg } => {
+                            self.launch_options.retire();
                             f.actions.push(extensions::Action::Navigate { page, arg });
                         }
                         ExternalNavigationPlan::ExternalBrowser(target) => {
+                            self.launch_options.retire();
                             if !crate::links::open_http(&target) {
                                 f.actions.push(extensions::Action::Toast(
                                     t!("Not available in Aurora").into(),
@@ -1474,6 +1916,7 @@ impl Host {
                 }
             }
         }
+        self.drain_launch_options(f);
         let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&self.ctx);
         let toast_key = egui::Id::unique(STEAM_LAST_TOAST_CTX_KEY);
         if steam_skin {
@@ -1623,6 +2066,13 @@ impl Host {
     }
 
     pub(super) fn show_prepared(&mut self, rows: &mut DrawerRows<'_>, plugin: &Plugin) -> Option<Navigation> {
+        if rows.active && self.launch_options_view_live()
+            && self.launch_options.active_pass == Some(self.ctx.cumulative_pass_nr())
+        {
+            self.launch_options.show(self.ctx.cumulative_frame_nr());
+        } else {
+            self.launch_options.retire();
+        }
         if !self.reviews.is_empty() && !self.editing() {
             if let Some(wait) = self.session_sweep_wait(Instant::now()) {
                 rows.ui.ctx().request_repaint_after(wait);
@@ -1956,6 +2406,7 @@ mod tests {
             events,
             pending_notices: VecDeque::new(),
             ui_actions,
+            launch_options: LaunchOptionsInbox::new(None).1,
             frames: Arc::default(),
             image: None,
             reviews: VecDeque::new(),

@@ -2936,12 +2936,17 @@ struct CalFeed {
     at: Option<std::time::Instant>,
     pads: Vec<CalPad>,
     all_keys: Vec<String>,
+    generations: BTreeMap<String, u32>,
     bound: Option<CalDevice>,
+    bound_generation: Option<u32>,
     lost: bool,
 }
 
 impl CalFeed {
-    fn ingest(&mut self, next: &client::DetectionSnapshot, now: std::time::Instant) {
+    fn ingest(
+        &mut self, next: &client::DetectionSnapshot, now: std::time::Instant,
+        mut generation: impl FnMut(&str) -> Option<u32>,
+    ) {
         self.at = Some(now);
         self.all_keys = next.controllers.iter().map(|p|
             client::pads::device_calibration_key(p.vendor_id,p.product_id,&p.name)).collect();
@@ -2950,8 +2955,11 @@ impl CalFeed {
             axes: [p.live.raw_lx,p.live.raw_ly,p.live.raw_rx,p.live.raw_ry],
         })).collect();
         self.pads.sort_by(|a,b| a.device.id.cmp(&b.device.id));
+        self.generations = self.pads.iter().filter_map(|p| generation(&p.device.id)
+            .filter(|&g| g != 0).map(|g| (p.device.id.clone(), g))).collect();
         if let Some(bound) = &self.bound
-            && self.pads.iter().filter(|p| &p.device == bound).count() != 1
+            && (self.pads.iter().filter(|p| &p.device == bound).count() != 1
+                || self.generations.get(&bound.id).copied() != self.bound_generation)
         { self.lost = true; }
     }
     fn fresh(&self, now: std::time::Instant) -> bool {
@@ -2966,19 +2974,38 @@ impl CalFeed {
     fn unique_key(&self, d: &CalDevice) -> bool {
         self.all_keys.iter().filter(|k| *k == &d.key).count() == 1
     }
-    fn retire(&mut self) { self.bound = None; self.lost = true; }
+    fn bind(&mut self, d: &CalDevice) {
+        self.bound = Some(d.clone());
+        self.bound_generation = self.generations.get(&d.id).copied();
+        self.lost = false;
+    }
+
+    fn writeable(&self, d: &CalDevice, side: cal_paint::StickCalibrationSide,
+        now: std::time::Instant, generation: impl FnOnce(&str) -> Option<u32>) -> bool {
+        self.unique_key(d)
+            && self.bound_generation.is_some()
+            && generation(&d.id) == self.bound_generation
+            && self.resolve(d, now).and_then(|p| p.stick(side)).is_some()
+    }
+
+    fn retire(&mut self) {
+        self.bound = None;
+        self.bound_generation = None;
+        self.lost = true;
+    }
 }
 
 #[derive(Clone)]
 struct CalDraft {
     device: CalDevice,
     base: client::PadCalibration,
+    base_override: Option<client::PadCalibration>,
     raw: [u16; 2],
 }
 
 impl CalDraft {
-    fn new(device: CalDevice, base: client::PadCalibration) -> Self {
-        Self { device, base, raw: [cal_paint::calibration_deadzone_raw_from_fraction(base.left_deadzone),
+    fn new(device: CalDevice, base: client::PadCalibration, base_override: Option<client::PadCalibration>) -> Self {
+        Self { device, base, base_override, raw: [cal_paint::calibration_deadzone_raw_from_fraction(base.left_deadzone),
             cal_paint::calibration_deadzone_raw_from_fraction(base.right_deadzone)] }
     }
     fn baseline(&self) -> [u16;2] {
@@ -2986,8 +3013,12 @@ impl CalDraft {
          cal_paint::calibration_deadzone_raw_from_fraction(self.base.right_deadzone)]
     }
     fn dirty(&self) -> bool { self.raw != self.baseline() }
+    fn current_base(&self, current: &client::ControllerSettings) -> bool {
+        current.calibration_for(&self.device.key) == self.base
+            && current.device_calibrations.get(&self.device.key).copied() == self.base_override
+    }
     fn next_settings(&self, current: &client::ControllerSettings) -> Option<client::ControllerSettings> {
-        if current.calibration_for(&self.device.key) != self.base || !self.dirty()
+        if !self.current_base(current) || !self.dirty()
             || self.raw.iter().any(|&x| x > CAL_BACKEND_MAX)
         { return None; }
         let mut next = current.clone();
@@ -3009,6 +3040,7 @@ struct CalibrationVisit {
     auto_bind: bool,
     draft: Option<CalDraft>,
     failed: bool,
+    saved: bool,
 }
 
 impl CalibrationVisit {
@@ -3017,29 +3049,37 @@ impl CalibrationVisit {
         let data = feed.clone();
         let ctx = ctx.clone();
         let guard = Box::new(client::DetectionSnapshot::observe_inputs(move |next| {
-            data.lock().unwrap_or_else(|e| e.into_inner()).ingest(next, std::time::Instant::now());
+            data.lock().unwrap_or_else(|e| e.into_inner()).ingest(next, std::time::Instant::now(),
+                client::ActionSetSummary::input_action_device_generation);
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }));
         Self { scope, epoch, side: cal_paint::StickCalibrationSide::Left, feed,
-            _subscription: guard, auto_bind: true, draft: None, failed: false }
+            _subscription: guard, auto_bind: true, draft: None, failed: false, saved: false }
     }
     fn invalidate(&mut self) {
         self.feed.lock().unwrap_or_else(|e| e.into_inner()).retire();
         self.draft = None;
         self.auto_bind = false;
         self.failed = false;
+        self.saved = false;
     }
     fn select(&mut self, d: &CalDevice) {
         let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
         if !feed.fresh(std::time::Instant::now()) || feed.pads.iter().filter(|p| &p.device == d).count() != 1 {
             return;
         }
-        feed.bound = Some(d.clone());
-        feed.lost = false;
-        if self.draft.as_ref().is_some_and(|old| old.device == *d) { return; }
-        self.draft = Some(CalDraft::new(d.clone(), client::controller_settings().calibration_for(&d.key)));
+        // An explicit reselection of an invalidated/reconnected endpoint
+        // must start a new draft instead of recycling the old visit's base.
+        let already_bound = !feed.lost && feed.bound.as_ref() == Some(d)
+            && feed.bound_generation == feed.generations.get(&d.id).copied();
+        feed.bind(d);
+        if already_bound && self.draft.as_ref().is_some_and(|old| old.device == *d) { return; }
+        let current = client::controller_settings();
+        self.draft = Some(CalDraft::new(d.clone(), current.calibration_for(&d.key),
+            current.device_calibrations.get(&d.key).copied()));
         self.auto_bind = false;
         self.failed = false;
+        self.saved = false;
     }
     fn sync(&mut self) -> (Vec<CalPad>, Option<(f32,f32)>, bool) {
         let (pads, live, writeable, invalidate) = {
@@ -3049,8 +3089,9 @@ impl CalibrationVisit {
             let d = self.draft.as_ref();
             let pad = d.and_then(|d| feed.resolve(&d.device, now));
             let live = pad.and_then(|p| p.stick(self.side));
-            let writeable = d.is_some_and(|d| live.is_some() && feed.unique_key(&d.device)
-                && client::controller_settings().calibration_for(&d.device.key) == d.base);
+            let writeable = d.is_some_and(|d| feed.writeable(&d.device, self.side, now,
+                client::ActionSetSummary::input_action_device_generation)
+                && d.current_base(&client::controller_settings()));
             (pads, live, writeable, d.is_some() && pad.is_none())
         };
         if invalidate { self.invalidate(); }
@@ -3060,20 +3101,47 @@ impl CalibrationVisit {
         }
         (pads,live,writeable)
     }
-    fn commit(&mut self, scope: Visit, epoch: u64) -> bool {
+    fn commit(&mut self, scope: Visit, epoch: u64, input: Option<&Input>, wake: Option<InputStamp>) -> bool {
         if self.scope != scope || self.epoch != epoch { return false; }
-        let Some(d) = self.draft.as_mut() else { return false; };
-        // Hold the observer's snapshot lock through the short settings transaction,
-        // so a disconnected/ambiguous instance cannot apply a staged value.
-        let feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
-        if !feed.unique_key(&d.device)
-            || feed.resolve(&d.device, std::time::Instant::now()).and_then(|p| p.stick(self.side)).is_none()
-        { return false; }
-        let Some(next) = d.next_settings(&client::controller_settings()) else { return false; };
+        let Some(d) = self.draft.clone() else { return false; };
+        let side = self.side;
+        let feed = &self.feed;
+        let wake_current = || match (input,wake) {
+            (Some(source),Some(stamp)) => source.accepts(stamp),
+            (None,None) => true,
+            _ => false,
+        };
+        let valid = |feed: &CalFeed| {
+            feed.writeable(&d.device, side, std::time::Instant::now(),
+                client::ActionSetSummary::input_action_device_generation)
+        };
+        let gate = || {
+            if !wake_current() { return false; }
+            let observed = feed.lock().unwrap_or_else(|e| e.into_inner());
+            valid(&observed)
+        };
+        if !gate() { return false; }
+        let before = client::controller_settings();
+        let Some(next) = d.next_settings(&before) else { return false; };
         let expected = next.calibration_for(&d.device.key);
-        client::set_controller_settings(next);
-        if client::controller_settings().calibration_for(&d.device.key) != expected { return false; }
-        *d = CalDraft::new(d.device.clone(), expected);
+        // Gate checks are short. Neither the observer Mutex nor the wake
+        // watch guard spans file read/stage/fsync/replace/readback/rollback.
+        // Only the final memory publication is serialized with both leases.
+        let result = crate::app::commit_controller_preferences_guarded(&before, next, gate, |apply| {
+            let mut publish = || {
+                let observed = feed.lock().unwrap_or_else(|e| e.into_inner());
+                valid(&observed) && apply()
+            };
+            match (input,wake) {
+                (Some(source),Some(stamp)) => source.if_current(stamp,publish).unwrap_or(false),
+                (None,None) => publish(),
+                _ => false,
+            }
+        });
+        if result.is_err() || self.scope != scope || self.epoch != epoch
+            || client::controller_settings().calibration_for(&d.device.key) != expected
+        { return false; }
+        self.draft = Some(CalDraft::new(d.device, expected, Some(expected)));
         true
     }
 }
@@ -3220,16 +3288,15 @@ fn draw_steam_calibration_page(
         w::font_semibold(16.0*cs),ink,(save_rect.width()-20.0*cs).max(1.0));
     let esc_back = ui.input(|i| i.key_pressed(egui::Key::Escape));
     if ready && !esc_back && save_hit.is_some_and(|h|h.activated) && let Some(s) = session.as_mut() {
-        let mut apply = || s.commit(scope,epoch);
-        let ok = match (input,wake) {
-            (Some(source),Some(stamp)) => source.if_current(stamp,apply).unwrap_or(false),
-            (None,None) => apply(), _ => false,
-        };
+        let ok = s.commit(scope,epoch,input,wake);
         s.failed = !ok;
+        s.saved = ok;
         ui.ctx().request_repaint();
     }
     if session.as_ref().is_some_and(|s|s.failed) {
-        cal_status(ui,action(save_rect.bottom()+4.0*cs),t!("Settings or controller changed. Reopen the calibration."),cs);
+        cal_status(ui,action(save_rect.bottom()+4.0*cs),t!("Could not confirm saved calibration. Check the controller and try again."),cs);
+    } else if can_write && !dirty && session.as_ref().is_some_and(|s|s.saved) {
+        cal_status(ui,action(save_rect.bottom()+4.0*cs),t!("Calibration saved and read back."),cs);
     } else {
         cal_status(ui,action(save_rect.bottom()+4.0*cs),t!("Supported deadzone: 0–16384. Back discards unsaved changes."),cs);
     }
@@ -7956,21 +8023,43 @@ mod tests {
         let a=ui_w07_cal_fixture("a",50,"SDL3");
         let d=CalDevice::from_pad(&a).unwrap();
         let snapshot=client::DetectionSnapshot {backend:"SDL3",controllers:vec![a.clone()],note:None};
-        feed.ingest(&snapshot,now);
-        feed.bound=Some(d.clone());
+        feed.ingest(&snapshot,now, |_| Some(1));
+        feed.bind(&d);
         let p=feed.resolve(&d,now).unwrap();
         assert_eq!(p.stick(Side::Left),Some((0.3,-0.4)));
         assert_eq!(p.stick(Side::Right),Some((-0.6,0.7)));
         assert!(feed.resolve(&d,now+CAL_SAMPLE_MAX_AGE+std::time::Duration::from_millis(1)).is_none());
-        feed.ingest(&client::DetectionSnapshot {backend:"SDL3",controllers:vec![ui_w07_cal_fixture("b",50,"SDL3")],note:None},now);
+        feed.ingest(&client::DetectionSnapshot {backend:"SDL3",controllers:vec![ui_w07_cal_fixture("b",50,"SDL3")],note:None},now, |_| Some(2));
         assert!(feed.lost && feed.resolve(&d,now).is_none());
-        feed.ingest(&snapshot,now);
+        feed.ingest(&snapshot,now, |_| Some(1));
         assert!(feed.resolve(&d,now).is_none()); // no silent rebind
         assert!(CalDevice::from_pad(&ui_w07_cal_fixture("metadata",51,"sysfs")).is_none());
-        feed.bound=Some(d.clone());
-        feed.lost=false;
-        feed.ingest(&client::DetectionSnapshot {backend:"SDL3",controllers:vec![a,ui_w07_cal_fixture("other",50,"SDL3")],note:None},now);
+        feed.bind(&d);
+        feed.ingest(&client::DetectionSnapshot {backend:"SDL3",controllers:vec![a,ui_w07_cal_fixture("other",50,"SDL3")],note:None},now,
+            |_| Some(1));
         assert!(!feed.unique_key(&d));
+        assert!(!feed.writeable(&d, Side::Left, now, |_| Some(1)));
+    }
+
+    #[test]
+    fn w30_calibration_same_name_same_id_new_generation_is_not_the_old_visit() {
+        use cal_paint::StickCalibrationSide as Side;
+        let pad=ui_w07_cal_fixture("same",50,"SDL3");
+        let d=CalDevice::from_pad(&pad).unwrap();
+        let snapshot=client::DetectionSnapshot {backend:"SDL3",controllers:vec![pad],note:None};
+        let mut feed=CalFeed::default();
+        let now=std::time::Instant::now();
+        feed.ingest(&snapshot,now, |_| Some(1));
+        feed.bind(&d);
+        assert!(feed.writeable(&d, Side::Left, now, |_| Some(1)));
+        assert!(!feed.writeable(&d, Side::Left, now, |_| Some(2))); // producer already changed
+        feed.ingest(&snapshot,now, |_| Some(2)); // same printed endpoint, actual replacement
+        assert!(feed.lost);
+        assert!(!feed.writeable(&d, Side::Left, now, |_| Some(2)));
+        feed.bind(&d); // only explicit reselection
+        assert!(feed.writeable(&d, Side::Left, now, |_| Some(2)));
+        feed.ingest(&snapshot,now, |_| None);
+        assert!(!feed.writeable(&d, Side::Left, now, |_| None));
     }
 
     #[test]
@@ -7980,7 +8069,7 @@ mod tests {
         let mut cfg=client::ControllerSettings::default();
         let base=cfg.calibration_for(&d.key);
         cfg.set_device_calibration(other.key.clone(),client::PadCalibration{left_deadzone:0.25,..base});
-        let mut draft=CalDraft::new(d.clone(),base);
+        let mut draft=CalDraft::new(d.clone(),base,None);
         assert!(draft.next_settings(&cfg).is_none()); // no edit, no persistence
         draft.raw[0]=9000;
         let next=draft.next_settings(&cfg).unwrap();
@@ -7989,6 +8078,9 @@ mod tests {
         assert_eq!(next.calibration_for(&d.key).left_deadzone,9000.0/32768.0);
         assert_eq!(next.calibration_for(&d.key).right_deadzone,base.right_deadzone);
         assert!(draft.next_settings(&next).is_none()); // stale edit cannot overwrite
+        let mut same_effective_new_override=cfg.clone();
+        same_effective_new_override.set_device_calibration(d.key.clone(),base);
+        assert!(draft.next_settings(&same_effective_new_override).is_none()); // inherited vs explicit base changed
         draft.raw[1]=CAL_BACKEND_MAX+1;
         assert!(draft.next_settings(&cfg).is_none());
         assert_eq!(cfg.calibration_for(&d.key),base); // cancel discards local draft
