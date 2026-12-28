@@ -56,6 +56,11 @@ struct Aggregate<'a> {
 /// One copy identity per root/AppId. Repeated identical rows contribute only
 /// once; conflicting directories or byte observations withhold that AppId.
 fn distinct_copies(entry: &StorageEntry) -> Vec<&CachedCopy> {
+    // A cached app list is not a measurement from an unavailable volume.
+    // Do not reattach those sizes to a current library or global ranking.
+    if !super::storage_details::entry_is_observed(entry) {
+        return Vec::new();
+    }
     let mut by_library_app: BTreeMap<AppId, Option<&CachedCopy>> = BTreeMap::new();
     for copy in &entry.cached_copies {
         if copy.app_id == 0 {
@@ -83,6 +88,9 @@ fn distinct_copies(entry: &StorageEntry) -> Vec<&CachedCopy> {
 }
 
 pub(super) fn unambiguous_copy(entry: &StorageEntry, app_id: AppId) -> Option<&CachedCopy> {
+    if !super::storage_details::entry_is_observed(entry) {
+        return None;
+    }
     let mut rows = entry.cached_copies.iter().filter(|copy| copy.app_id == app_id);
     let first = rows.next()?;
     if app_id == 0 || first.install_dir.as_os_str().is_empty() { return None; }
@@ -234,15 +242,46 @@ mod tests {
     ) -> StorageEntry {
         StorageEntry {
             path: PathBuf::from(path),
-            free_bytes: None,
+            free_bytes: Some(0),
             summary: Default::default(),
-            breakdown: Default::default(),
+            breakdown: local::storage_breakdown::LibraryStorageBreakdown {
+                library: PathBuf::from(path),
+                free_space_bytes: Some(0),
+                ..Default::default()
+            },
             per_game: measurements.into_iter().collect(),
             cached_copies,
             orphaned: Default::default(),
             mount_summary: Default::default(),
             verified_removable_mount: None,
         }
+    }
+
+    #[test]
+    fn w41_unobserved_or_replaced_volume_does_not_contribute_stale_apps() {
+        let mut stale = entry("/fixture/same-name", vec![copy(42, 900, "Old")], []);
+        let current = entry("/fixture/other", vec![copy(42, 100, "Current")], []);
+        stale.breakdown.free_space_bytes = None;
+        assert!(detail_games(&stale).0.is_empty());
+        assert!(unambiguous_copy(&stale, 42).is_none());
+        let rows = [stale.clone(), current.clone()];
+        let apps = project(&rows);
+        assert_eq!((apps[0].copy_count, apps[0].base_bytes), (1, 100));
+
+        // Same display root, but the received observation names another
+        // library. Even a reported zero free bytes is not valid for this root.
+        stale.breakdown.free_space_bytes = Some(0);
+        stale.breakdown.library = PathBuf::from("/fixture/prior-address");
+        let rows = [stale.clone(), current.clone()];
+        assert_eq!(project(&rows)[0].base_bytes, 100);
+        assert!(unambiguous_copy(&stale, 42).is_none());
+
+        // A fresh, same-root scan with measured zero free bytes is usable.
+        stale.breakdown.library = stale.path.clone();
+        stale.cached_copies = vec![copy(42, 25, "Replacement")];
+        let rows = [stale, current];
+        let apps = project(&rows);
+        assert_eq!((apps[0].copy_count, apps[0].base_bytes), (2, 125));
     }
 
     #[test]

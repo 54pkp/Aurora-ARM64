@@ -38,15 +38,35 @@ fn receipt_matches(
 
 fn admitted(provider: bool, consumer: bool, owned: bool) -> bool {provider && consumer && owned}
 
-pub(super) fn can_offer(album: Option<&Album>, shared: bool) -> bool {
+fn managed_selection(container: RecordingAssetContainer, range: Option<ClipTrimRangeMs>) -> bool {
+    container == RecordingAssetContainer::Matroska
+        && range.is_some_and(|range| range.start_ms < range.end_ms)
+}
+
+fn preview_size_allowed(container: RecordingAssetContainer, len: u64, range: Option<ClipTrimRangeMs>) -> bool {
+    if range.is_some_and(|range| range.start_ms >= range.end_ms) { return false; }
+    let max = if managed_selection(container, range) { video::LOCAL_MANAGED_MAX_FILE_BYTES }
+        else { video::LOCAL_MAX_BYTES };
+    len > 0 && len <= max && usize::try_from(len).is_ok()
+}
+
+fn can_offer_mode(album: Option<&Album>, shared: bool, range: Option<ClipTrimRangeMs>) -> bool {
     let owned=!shared && album.is_some_and(|a|a.current_kind()==Some(MediaKind::Clip)
         && a.sources.get(a.at)==Some(&EntrySource::Recordings)
         && a.selected_id.is_some() && a.inspected.is_some()
         // A production Recordings entry already comes from the owner's index.
         // Session::open still verifies the unique current receipt and held FD.
-        && a.names.get(a.at).is_some_and(|name| preview_container(Path::new(name)).is_some())
-        && a.current_size_bytes().is_some_and(|n| n>0 && n<=video::LOCAL_MAX_BYTES));
+        && a.names.get(a.at).and_then(|name| preview_container(Path::new(name)))
+            .zip(a.current_size_bytes()).is_some_and(|(container,len)| preview_size_allowed(container,len,range)));
     admitted(video::local_decode_available(),true,owned)
+}
+
+pub(super) fn can_offer(album: Option<&Album>, shared: bool) -> bool {
+    can_offer_mode(album, shared, None)
+}
+
+pub(super) fn can_offer_selection(album: Option<&Album>, shared: bool, range: ClipTrimRangeMs) -> bool {
+    can_offer_mode(album, shared, Some(range))
 }
 
 pub(super) fn disabled_reason()->&'static str {t!("Unavailable")}
@@ -114,7 +134,8 @@ struct Publication {
 }
 
 impl Publication {
-    fn pin(root: &Path, root_fd: &File, source_file: File, asset: recording::RecordingAssetReceipt) -> Option<Self> {
+    fn pin(root: &Path, root_fd: &File, source_file: File, asset: recording::RecordingAssetReceipt,
+        range: Option<ClipTrimRangeMs>) -> Option<Self> {
         if !root.is_absolute() || root.components().any(|c| c == Component::ParentDir)
             || asset.scope.account == 0 || asset.job_id == 0 || asset.path.parent() != Some(root)
         {
@@ -137,8 +158,8 @@ impl Publication {
         let manifest_seal = FileSeal::read(&manifest)?;
         let source_seal = FileSeal::of(&source_file.metadata().ok()?)?;
         if !index_id.owned(0o077) || !manifest_seal.0.owned(0o077)
-            || !source_seal.0.owned(0o022) || source_seal.1.0 == 0
-            || source_seal.1.0 > video::LOCAL_MAX_BYTES
+            || !source_seal.0.owned(0o022)
+            || !preview_size_allowed(asset.container, source_seal.1.0, range)
         {
             return None;
         }
@@ -192,6 +213,27 @@ impl Publication {
         }
         None
     }
+}
+
+/// Hash the exact forward-only view supplied by the managed decoder. An
+/// early EOF, extra bytes (including after a full expected length), error,
+/// expired lease, or changed actor must never produce an initial receipt.
+fn verify_stream_digest(reader: &mut dyn std::io::Read, expected_len: u64, expected_digest: &str,
+    mut live: impl FnMut() -> bool) -> bool {
+    use sha2::{Digest, Sha256};
+    let mut scratch = [0u8; 64 * 1024];
+    let mut digest = Sha256::new();
+    let mut length = 0u64;
+    loop {
+        if !live() { return false; }
+        let Ok(n) = reader.read(&mut scratch) else { return false; };
+        if !live() || n > scratch.len() { return false; }
+        if n == 0 { break; }
+        let Some(next) = length.checked_add(n as u64).filter(|len| *len <= expected_len) else { return false; };
+        length = next;
+        digest.update(&scratch[..n]);
+    }
+    length == expected_len && format!("{:x}", digest.finalize()) == expected_digest && live()
 }
 
 struct RecheckPermit;
@@ -329,14 +371,16 @@ impl RailRange {
     }
 }
 
-// Whole-second official transport text is retained for ordinary clips.
-// A real sub-second published replay, however, must not look like a zero-length movie.
-fn playback_clock(seconds: f64, duration: f64) -> String {
-    if duration > 0.0 && duration < 1.0 {
-        format!("{} ms", (seconds.clamp(0.0, duration) * 1000.0).floor() as u64)
-    } else {
-        playback_time(seconds)
+fn playback_readback_ms(seconds: f64, duration: f64) -> String {
+    if !seconds.is_finite() || seconds<0.0 || !duration.is_finite() || duration<=0.0 {
+        return "–:–".into();
     }
+    // Frame PTS retain their original precision for the half-open gate;
+    // display truncates only after correcting binary float roundoff at
+    // actual microsecond boundaries.
+    let ms=((seconds.min(duration)*1_000_000.0).round() as u64)/1000;
+    if duration<1.0 || ms%1000!=0 { format_trim_ms(ms) }
+    else { playback_time(seconds.min(duration)) }
 }
 
 fn playback_time(seconds: f64) -> String {
@@ -445,17 +489,17 @@ struct SelectionPreview {
     launch_epoch: u64,
 }
 
-fn selection_contains(range: ClipTrimRange, seconds: f64) -> bool {
-    seconds.is_finite() && seconds >= f64::from(range.start_secs)
-        && seconds < f64::from(range.end_secs)
+fn selection_contains(range: ClipTrimRangeMs, seconds: f64) -> bool {
+    seconds.is_finite() && range.start_ms<range.end_ms
+        && seconds>=range.start_ms as f64/1000.0 && seconds<range.end_ms as f64/1000.0
 }
 
-fn selection_frame_allowed(range: ClipTrimRange, ticket: u64, frame_ticket: u64,
+fn selection_frame_allowed(range: ClipTrimRangeMs, ticket: u64, frame_ticket: u64,
     authorized: bool, pts: f64) -> bool {
     authorized && ticket != 0 && frame_ticket == ticket && selection_contains(range, pts)
 }
 
-fn selection_must_stop(range: ClipTrimRange, ticket: u64, clock: f64, ended: bool,
+fn selection_must_stop(range: ClipTrimRangeMs, ticket: u64, clock: f64, ended: bool,
     frame: Option<(u64, f64)>, authorized: bool) -> bool
 {
     ended || !selection_contains(range, clock)
@@ -550,6 +594,7 @@ impl Session {
         selection: Option<SelectionPreview>,
     ) -> Option<Self> {
         let scope = g.scope.clone()?;
+        let range = selection.as_ref().map(|p| p.key.range);
         let ready = match &selection {
             None => g.selection_ready(true),
             Some(preview) => g.pending.is_none() && g.pending_playback.is_none()
@@ -559,7 +604,7 @@ impl Session {
         };
         if ctx.viewport_id() != egui::ViewportId::ROOT || app.exiting || app.login.cancelling
             || app.login.signing_in.is_some() || !g.same_scope(app, scope.1)
-            || !ready || !can_offer(g.album.as_ref(), g.shared)
+            || !ready || !can_offer_mode(g.album.as_ref(), g.shared, range)
         {
             return None;
         }
@@ -574,7 +619,10 @@ impl Session {
         }
         let asset = recording::owned_recording_assets(root, scope.0).remove(&source)?;
         if !receipt_matches(&asset, scope.0, scope.1, &source)
-            || selection.as_ref().is_some_and(|p| u64::from(p.key.range.end_secs) * 1000 > asset.duration_ms)
+            || selection.as_ref().is_some_and(|p|
+                checked_trim_range_ms(p.key.range.start_ms, p.key.range.end_ms, p.key.total) != Some(p.key.range)
+                || p.key.range.end_ms > asset.duration_ms
+                || asset.publication_stamp() != p.key.stamp)
         {
             return None;
         }
@@ -582,33 +630,53 @@ impl Session {
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(fd(root_fd).join(name)).ok()?;
         let m = file.metadata().ok()?;
-        if entry_stamp(name, &m) != Some(stamp) || identity(&m) != Some(identity_expected) {
+        if entry_stamp(name, &m) != Some(stamp) || identity(&m) != Some(identity_expected)
+            || !preview_size_allowed(asset.container, m.len(), range) {
             return None;
         }
 
         let source_reader = file.try_clone().ok()?;
-        let publication = Arc::new(Publication::pin(root, root_fd, file, asset)?);
+        let managed = managed_selection(asset.container, range);
+        let publication = Arc::new(Publication::pin(root, root_fd, file, asset, range)?);
         let cancelled = Arc::new(AtomicBool::new(false));
         let observed = Arc::clone(&publication);
         let abort = Arc::clone(&cancelled);
         let (tx, receipt) = std::sync::mpsc::sync_channel(1);
         let deadline = Instant::now() + INITIAL_CHECK_LIMIT;
         let ticket = next_media_d01_instance();
-        let token = video::LocalFile::new(source_reader, m.len(), ticket, move |bytes| {
-            use sha2::{Digest, Sha256};
-            if abort.load(Ordering::Acquire) || Instant::now() >= deadline
-                || format!("{:x}", Sha256::digest(bytes)) != observed.asset.sha256
-            {
-                return false;
-            }
-            // The codec verifies its own bytes; the shared proof additionally
-            // checks the authoritative unique manifest and exact open source.
-            observed.verify(deadline, &abort).is_some_and(|version| tx.send(version).is_ok())
-        }).ok()?;
+        let uid = recording_trim_uid();
+        let owner = scope.0;
+        let len = m.len();
+        let token = if managed {
+            video::LocalFile::new_managed_recording(source_reader, len, ticket, move |reader| {
+                let live = || !abort.load(Ordering::Acquire) && Instant::now() < deadline
+                    && recording_trim_uid() == uid && observed.asset.scope.account == owner;
+                if !live() || observed.current_version().is_none()
+                    || !verify_stream_digest(reader, len, &observed.asset.sha256, &live) {
+                    return false;
+                }
+                // Same original authoritative publication proof, no relaxed
+                // index, actor, file, timeout or cancellation policy.
+                observed.verify(deadline, &abort).is_some_and(|version| live()
+                    && observed.current_version() == Some(version) && tx.send(version).is_ok())
+            }).ok()?
+        } else {
+            // Ordinary full playback and small MP4 selected playback retain
+            // the original bounded byte-image decoder and digest contract.
+            video::LocalFile::new(source_reader, len, ticket, move |bytes| {
+                use sha2::{Digest, Sha256};
+                if abort.load(Ordering::Acquire) || Instant::now() >= deadline
+                    || format!("{:x}", Sha256::digest(bytes)) != observed.asset.sha256
+                {
+                    return false;
+                }
+                observed.verify(deadline, &abort).is_some_and(|version| tx.send(version).is_ok())
+            }).ok()?
+        };
         // The same verified pinned token now also carries the immutable
         // half-open PCM boundary. This binds bounds, not sound permission.
         let token = if let Some(preview) = &selection {
-            token.with_selection_bounds(preview.key.range.start_secs, preview.key.range.end_secs).ok()?
+            token.with_selection_bounds_ms(preview.key.range.start_ms, preview.key.range.end_ms).ok()?
         } else { token };
         // Set silence before workers exist. The selected first frame remains
         // paused so even a one-second range offers a fresh explicit sound
@@ -618,10 +686,10 @@ impl Session {
         } else { video::Options::default() };
         let (mut player, lease) = video::Player::new_local(ctx, token, opts).ok()?;
         if let Some(preview) = &selection {
-            player.seek(f64::from(preview.key.range.start_secs));
+            player.seek(preview.key.range.start_ms as f64/1000.0);
         }
         Some(Self {
-            player, lease, origin, scope, view_epoch, uid: recording_trim_uid(),
+            player, lease, origin, scope, view_epoch, uid,
             login: Login::capture(&app.state), stamp, identity: identity_expected,
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
             recheck: None, play_on_frame: selection.is_none(), closing: None, notice: None,
@@ -1021,7 +1089,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         let mode = if s.player.local_selection_audio_active() { t!("Preview selection (with sound)") }
             else { t!("Preview selection (muted)") };
         let text = format!("{} · {} – {}", mode,
-            playback_time(f64::from(range.start_secs)), playback_time(f64::from(range.end_secs)));
+            format_trim_ms(range.start_ms), format_trim_ms(range.end_ms));
         paint::line(&painter, pos2(area.center().x, area.top() + header * 0.5),
             Align2::CENTER_CENTER, &text, w::font_bold(16.0 * scale), f.t.text, area.width());
     }
@@ -1183,12 +1251,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         &mut s.volume_draft, &mut s.volume_pointer, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, scale, proof, volume,
     );
     if volume_pointer { s.seek_draft = None; }
+    let clock = playback_readback_ms;
     let timestamp = if let Some(timeline) = timeline {
-        let shown = format!("{} / {}", playback_clock(timeline.position,timeline.duration),
-            playback_clock(timeline.duration,timeline.duration));
+        let shown = format!("{} / {}", clock(timeline.position,timeline.duration), clock(timeline.duration,timeline.duration));
         if let Some(draft) = s.seek_draft {
             let keys = if draft.input == RailInput::Keys { "  ← → · A" } else { "" };
-            format!("{shown}  →  {}{keys}", playback_clock(draft.target,timeline.duration))
+            format!("{shown}  →  {}{keys}", playback_readback_ms(draft.target,timeline.duration))
         } else {
             shown
         }
@@ -1420,7 +1488,7 @@ mod tests{
 
     #[test]
     fn w27_selection_preview_is_half_open_and_requires_the_real_authorized_frame_ticket() {
-        let range = ClipTrimRange { start_secs: 3, end_secs: 8 };
+        let range = ClipTrimRangeMs { start_ms: 3_000, end_ms: 8_000 };
         for pts in [3.0, 5.5, 7.999] {
             assert!(selection_frame_allowed(range, 9, 9, true, pts));
         }
@@ -1440,17 +1508,37 @@ mod tests{
     }
 
     #[test]
+    fn w41_selection_preview_ms_has_exact_half_open_fractional_bounds() {
+        for (start,end,first,inside,exclusive) in [(100,400,0.1,0.399999,0.4),
+            (9000,9400,9.0,9.399999,9.4)]
+        {
+            let range=ClipTrimRangeMs{start_ms:start,end_ms:end};
+            assert!(selection_frame_allowed(range,9,9,true,first));
+            assert!(selection_frame_allowed(range,9,9,true,inside));
+            assert!(!selection_frame_allowed(range,9,9,true,exclusive));
+            assert!(!selection_frame_allowed(range,9,9,true,first-0.000001));
+            assert!(!selection_frame_allowed(range,9,8,true,inside));
+            assert!(!selection_frame_allowed(range,9,9,false,inside));
+            assert!(!selection_must_stop(range,9,inside,false,Some((9,inside)),true));
+            assert!(selection_must_stop(range,9,exclusive,false,Some((9,inside)),true));
+        }
+        assert_eq!(playback_readback_ms(0.1,0.5),"00:00.100");
+        assert_eq!(playback_readback_ms(0.5,0.5),"00:00.500");
+        assert_eq!(playback_readback_ms(1.001,9.4),"00:01.001");
+    }
+
+    #[test]
     fn w27_selection_preview_ticket_dies_on_range_login_source_or_draft_replacement() {
         let fixture = Fixture::new();
         let key = TrimReviewKey { source: fixture.a.clone(),
             stamp: recording::TrimSourceStamp::read(&fixture.a).unwrap(),
-            range: ClipTrimRange { start_secs: 1, end_secs: 3 }, total: 8 };
+            range: ClipTrimRangeMs { start_ms: 1_000, end_ms: 3_000 }, total: 8_000 };
         let preview = SelectionPreview { key: key.clone(), launch_epoch: 5 };
         assert!(preview.matches(Some(&key), 5, true));
         assert!(!preview.matches(Some(&key), 5, false));
         assert!(!preview.matches(Some(&key), 6, true));
         assert!(!preview.matches(None, 5, true));
-        let other = TrimReviewKey { range: ClipTrimRange { start_secs: 1, end_secs: 4 }, ..key.clone() };
+        let other = TrimReviewKey { range: ClipTrimRangeMs { start_ms: 1_000, end_ms: 4_000 }, ..key.clone() };
         assert!(!preview.matches(Some(&other), 5, true));
         let other = TrimReviewKey { source: fixture.root.join("other.mp4"), ..key.clone() };
         assert!(!preview.matches(Some(&other), 5, true));
@@ -1489,9 +1577,11 @@ mod tests{
         assert!(RailRange::from_readback(1.0, f64::INFINITY).is_none());
         assert!(RailRange::from_readback(f64::NAN, 30.0).is_none());
         assert_eq!(playback_time(3661.9), "01:01:01");
-        assert_eq!(playback_clock(0.125,0.5), "125 ms");
-        assert_eq!(playback_clock(0.5,0.5), "500 ms");
-        assert_eq!(playback_clock(2.8,10.0), "00:02");
+        // C38 signed the real fractional-ms display for ordinary and
+        // selection readback. Keep the old short/long coverage at that precision.
+        assert_eq!(playback_readback_ms(0.125,0.5), "00:00.125");
+        assert_eq!(playback_readback_ms(0.5,0.5), "00:00.500");
+        assert_eq!(playback_readback_ms(2.8,10.0), "00:02.800");
     }
 
     #[test]
@@ -1562,6 +1652,69 @@ mod tests{
     }
 
     #[test]
+    fn w42_managed_selection_size_is_not_a_full_or_mp4_override() {
+        let small=video::LOCAL_MAX_BYTES;
+        let cap=video::LOCAL_MANAGED_MAX_FILE_BYTES;
+        let selection=Some(ClipTrimRangeMs{start_ms:17,end_ms:421});
+        let empty=Some(ClipTrimRangeMs{start_ms:17,end_ms:17});
+        for container in [RecordingAssetContainer::Mp4,RecordingAssetContainer::Matroska] {
+            assert!(preview_size_allowed(container,small,None));
+            assert!(!preview_size_allowed(container,small+1,None));
+            assert!(!preview_size_allowed(container,0,selection));
+            assert!(!preview_size_allowed(container,small,empty));
+        }
+        assert!(preview_size_allowed(RecordingAssetContainer::Mp4,small,selection));
+        assert!(!preview_size_allowed(RecordingAssetContainer::Mp4,small+1,selection));
+        assert!(preview_size_allowed(RecordingAssetContainer::Matroska,small+1,selection));
+        assert!(preview_size_allowed(RecordingAssetContainer::Matroska,cap,selection));
+        assert!(!preview_size_allowed(RecordingAssetContainer::Matroska,cap+1,selection));
+        assert!(!managed_selection(RecordingAssetContainer::Mp4,selection));
+        assert!(!managed_selection(RecordingAssetContainer::Matroska,None));
+        assert!(managed_selection(RecordingAssetContainer::Matroska,selection));
+    }
+
+    #[test]
+    fn w42_managed_stream_digest_requires_complete_eof_length_and_current_actor() {
+        use sha2::{Digest,Sha256};
+        use std::io::{Cursor,Read};
+        struct BoundedRead<'a> { input:Cursor<&'a [u8]>, calls:usize, eof:bool }
+        impl Read for BoundedRead<'_> {
+            fn read(&mut self,buf:&mut [u8])->std::io::Result<usize>{
+                assert!(buf.len()<=64*1024);
+                self.calls+=1;
+                // Force short reads so the full stream and explicit EOF are
+                // essential; never create a large test file.
+                let cap=buf.len().min(3);
+                let n=self.input.read(&mut buf[..cap])?;
+                self.eof |= n==0;
+                Ok(n)
+            }
+        }
+        let bytes=b"synthetic source bytes";
+        let expected=format!("{:x}",Sha256::digest(bytes));
+        let source=|bytes:&'static [u8]| BoundedRead{input:Cursor::new(bytes),calls:0,eof:false};
+        let mut exact=source(bytes);
+        assert!(verify_stream_digest(&mut exact,bytes.len() as u64,&expected,||true));
+        assert!(exact.eof && exact.calls>2);
+        let mut short=source(b"synthetic");
+        assert!(!verify_stream_digest(&mut short,bytes.len() as u64,&expected,||true));
+        assert!(short.eof);
+        let mut extra=source(b"synthetic source bytes plus");
+        assert!(!verify_stream_digest(&mut extra,bytes.len() as u64,&expected,||true));
+        let mut huge_logical=source(bytes);
+        assert!(!verify_stream_digest(&mut huge_logical,video::LOCAL_MAX_BYTES+1,&expected,||true));
+        let mut wrong=source(bytes);
+        assert!(!verify_stream_digest(&mut wrong,bytes.len() as u64,&"0".repeat(64),||true));
+        let mut revoked=source(bytes);
+        let mut checks=0;
+        assert!(!verify_stream_digest(&mut revoked,bytes.len() as u64,&expected,||{checks+=1;checks<4}));
+        assert!(!revoked.eof);
+        let mut expired=source(bytes);
+        assert!(!verify_stream_digest(&mut expired,bytes.len() as u64,&expected,||false));
+        assert_eq!(expired.calls,0);
+    }
+
+    #[test]
     fn w25_coder10_mkv_admission_requires_same_owner_app_path_and_manifest_container() {
         let fixture = Fixture::new();
         let mut asset = fixture.publication.asset.clone();
@@ -1616,7 +1769,7 @@ mod tests{
             private_bytes(&a, b"synthetic A");
             private_bytes(&root.join(".assets-v1/7-1.json"), &asset_json(&a, 1, 11, b"synthetic A"));
             let asset = recording::owned_recording_asset(&root, 7, &a).unwrap();
-            let publication = Publication::pin(&root, &File::open(&root).unwrap(), File::open(&a).unwrap(), asset).unwrap();
+            let publication = Publication::pin(&root, &File::open(&root).unwrap(), File::open(&a).unwrap(), asset, None).unwrap();
             Self { _tmp: tmp, root, a, publication }
         }
 
