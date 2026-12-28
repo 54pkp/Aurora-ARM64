@@ -19,6 +19,7 @@ const SAME_MOUNT_MARGIN: u64 = 16 * 1024 * 1024;
 #[derive(Clone, Copy, PartialEq)]
 struct Visit {
     account: model::SteamId,
+    login_epoch: u64,
     page: f64,
     epoch: u64,
     frame: u64,
@@ -26,10 +27,16 @@ struct Visit {
 }
 
 impl Visit {
-    fn follows(self, old: Self) -> bool {
+    fn same_context(self, old: Self) -> bool {
         self.account == old.account
+            && self.login_epoch != 0
+            && self.login_epoch == old.login_epoch
             && self.page == old.page
             && self.epoch == old.epoch
+    }
+
+    fn follows(self, old: Self) -> bool {
+        self.same_context(old)
             && self.wake == old.wake
             && (old.frame..=old.frame.saturating_add(1)).contains(&self.frame)
     }
@@ -545,6 +552,7 @@ fn send_stop_once(ctx: &egui::Context, ticket: &MoveTicket, phase: MovePhase, se
 fn stop_visit(bp: &BigPicture, f: &Frame, ctx: &egui::Context, input: Option<&Input>) -> Visit {
     Visit {
         account: f.app.state.steam_id,
+        login_epoch: f.app.state.launch_epoch,
         page: bp.page_since,
         epoch: bp.page_focus_epoch,
         frame: ctx.cumulative_frame_nr(),
@@ -1082,6 +1090,7 @@ fn rescan_requested(activated: bool, fresh: bool, allowed: bool) -> Option<exten
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TargetScope {
     owner: model::SteamId,
+    login_epoch: u64,
     game: AppId,
     page: u64,
     source: PathBuf,
@@ -1089,7 +1098,13 @@ struct TargetScope {
 
 impl TargetScope {
     fn new(bp: &BigPicture, f: &Frame, game: AppId, source: &Path) -> Self {
-        Self { owner: f.app.state.steam_id, game, page: bp.page_focus_epoch, source: source.to_owned() }
+        Self {
+            owner: f.app.state.steam_id,
+            login_epoch: f.app.state.launch_epoch,
+            game,
+            page: bp.page_focus_epoch,
+            source: source.to_owned(),
+        }
     }
 }
 
@@ -1171,6 +1186,7 @@ fn rescan_fresh(old: Option<&RescanVisit>, scope: &TargetScope, frame: u64, now:
 
 fn authenticated_move(f: &Frame) -> bool {
     !f.app.demo && !f.app.exiting && f.app.state.steam_id != 0
+        && f.app.state.launch_epoch != 0
         && f.app.state.phase == client::state::Phase::LoggedIn
 }
 
@@ -1671,6 +1687,7 @@ pub(super) fn show_modal(
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let visit = Visit {
         account: f.app.state.steam_id,
+        login_epoch: f.app.state.launch_epoch,
         page: bp.page_since,
         epoch: bp.page_focus_epoch,
         frame: ui.ctx().cumulative_frame_nr(),
@@ -1688,7 +1705,10 @@ pub(super) fn show_modal(
         .and_then(Review::as_start)
         .is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     let next = bp.manage.next_focus.take();
-    let previous_target = bp.manage.review.as_ref().and_then(Review::as_start).map(|r| r.destination.clone());
+    let had_start = matches!(bp.manage.review.as_ref(), Some(Review::Start(_)));
+    let previous_target = bp.manage.review.as_ref().and_then(Review::as_start)
+        .filter(|r| visit.same_context(r.visit))
+        .map(|r| r.destination.clone());
     let review = bp.manage.review.take().and_then(Review::into_start).filter(|r| {
         enabled
             && !scan_failed
@@ -1711,6 +1731,8 @@ pub(super) fn show_modal(
     }
     if let Some(dest) = previous_target {
         bp.manage.next_focus = Some(Id::unique(("bp-manage-move", id, &dest)));
+    }
+    if had_start {
         bp.focus.current = None;
         bp.focus.pause_frame();
     }
@@ -1752,6 +1774,7 @@ pub(super) fn show(
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let visit = Visit {
         account: f.app.state.steam_id,
+        login_epoch: f.app.state.launch_epoch,
         page: bp.page_since,
         epoch: bp.page_focus_epoch,
         frame: ui.ctx().cumulative_frame_nr(),
@@ -1783,11 +1806,15 @@ pub(super) fn show(
     let scan_failed = bp.manage.review.as_ref().and_then(Review::as_start).is_some_and(|r| !complete(&r.destination, r.selection.destination()));
     // Preserve only a path hint, not a review or permission to move.
     // Scope it to this owner, game and page visit.
-    let remembered = Id::unique(("move-picked-destination", visit.account, id, bp.page_focus_epoch));
+    let remembered = Id::unique((
+        "move-picked-destination", visit.account, visit.login_epoch, id, bp.page_focus_epoch,
+    ));
     let picked = ui.ctx().data(|d| d.get_temp::<PathBuf>(remembered));
     let had_review = bp.manage.review.is_some();
     let mut next = bp.manage.next_focus.take();
-    let previous_target = bp.manage.review.as_ref().and_then(Review::as_start).map(|r| r.destination.clone());
+    let previous_target = bp.manage.review.as_ref().and_then(Review::as_start)
+        .filter(|r| visit.same_context(r.visit))
+        .map(|r| r.destination.clone());
     let mut review = bp.manage.review.take().and_then(Review::into_start).filter(|r| {
         enabled
             && !scan_failed
@@ -1990,8 +2017,8 @@ pub(super) fn show(
     if had_review {
         if let Some(dest) = previous_target {
             next = Some(Id::unique(("bp-manage-move", id, &dest)));
-            bp.focus.pause_frame();
         }
+        bp.focus.pause_frame();
         if title_active {
             f.actions.push(extensions::Action::Toast(t!("Close the game first.").into()));
         } else if enabled {
@@ -2066,12 +2093,13 @@ pub(super) fn show(
             bp.preferred = next;
             bp.focus.current = None;
         }
+        let row_rect = Rect::from_min_size(pos2(left, *y), vec2(width, move_h));
         let hit = super::steam_or_aurora_row(
             bp,
             ui,
             f,
             Id::unique(("bp-manage-move", id, &dest)),
-            Rect::from_min_size(pos2(left, *y), vec2(width, move_h)),
+            row_rect,
             icons::DRIVES,
             &t!("Move to {path}", path = caption),
             &status,
@@ -2082,7 +2110,10 @@ pub(super) fn show(
         if hit.focused {
             focused_note = library_content_note(&f.app.state, &f.app.local.installations, &dest, root);
         }
-        if target_interaction(hit.activated, hit.response.is_some(), bp.focus.moved,
+        // A clipped row can hold controller focus for scroll reveal, but cannot
+        // open a move review until the whole target row has been shown.
+        let visible = hit.response.is_some() && ui.clip_rect().intersect(f.view).contains_rect(row_rect);
+        if target_interaction(hit.activated, visible, bp.focus.moved,
             ui.ctx().current_pass_index(), !had_review && interactable && authenticated_move(f)) {
             if state != MoveTargetState::Ready {
                 if let Some(message) = move_refusal_toast(state) {
@@ -2195,7 +2226,7 @@ fn missing_move_source_is_visible_without_a_game_row_and_cannot_replay_confirm()
 
 #[cfg(test)]
 fn fixture_target_scope() -> TargetScope {
-    TargetScope { owner: 17, game: 91, page: 11, source: PathBuf::from("internal") }
+    TargetScope { owner: 17, login_epoch: 4, game: 91, page: 11, source: PathBuf::from("internal") }
 }
 
 #[cfg(test)]
@@ -2222,6 +2253,7 @@ fn ui_w09_move_reconnected_target_requires_current_readiness_and_new_press() {
     assert!(!ready_previously(Some(&old), &scope, 11, card));
     assert!(!ready_previously(None, &scope, 10, card));
     assert!(!ready_previously(Some(&old), &TargetScope { owner: 18, ..scope.clone() }, 10, card));
+    assert!(!ready_previously(Some(&old), &TargetScope { login_epoch: 5, ..scope.clone() }, 10, card));
     assert!(!ready_previously(Some(&old), &TargetScope { page: 12, ..scope.clone() }, 10, card));
     assert!(target_interaction(true, true, false, 0, true));
     for bad in [(false, true, false, 0, true), (true, false, false, 0, true),
@@ -2265,6 +2297,7 @@ fn review_expires_across_gaps_navigation_and_wake() {
     let (input, change) = Input::test_pair();
     let old = Visit {
         account: 17,
+        login_epoch: 4,
         page: 1.0,
         epoch: 7,
         frame: 5,
@@ -2273,6 +2306,9 @@ fn review_expires_across_gaps_navigation_and_wake() {
     assert!(Visit { frame: 6, ..old }.follows(old));
     assert!(!Visit { frame: 7, ..old }.follows(old));
     assert!(!Visit { account: 19, ..old }.follows(old));
+    assert!(!Visit { login_epoch: 5, ..old }.follows(old));
+    let no_login = Visit { login_epoch: 0, ..old };
+    assert!(!no_login.follows(no_login));
     assert!(!Visit { page: 2.0, ..old }.follows(old));
     assert!(!Visit { epoch: 8, ..old }.follows(old));
     change(crate::odin_resume::Action::PrepareForSleep);
