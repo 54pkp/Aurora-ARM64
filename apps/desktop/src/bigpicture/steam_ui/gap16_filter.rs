@@ -1834,7 +1834,7 @@ mod w40_library_filter_tests {
 
     #[test]
     fn w49_scroll_tail_is_not_visible_until_revealed_and_uses_same_input_gate() {
-        for scale in [1.0,1.42,1.5] {
+        for scale in [1.0_f32,1.42,1.5] {
             let viewport=Rect::from_min_size(pos2(20.0,70.0),vec2(300.0,420.0));
             let h=(40.0*scale).max(paint::MIN_HIT_TARGET_PX);
             let y=viewport.bottom()+124.0;
