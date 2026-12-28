@@ -7431,8 +7431,9 @@ impl BigPicture {
         // decoration over an interactive page. Login/PIN/exit/launch and
         // in-game surfaces have already taken their ordinary safety paths.
         let movie_safe=self.startup_movie_surface_safe(app,ui,screen);
-        let preview_surface=self.page()==Page::Settings && self.settings.section==settings::APPEARANCE;
-        if self.startup_movie.prepare(app,&ctx,movie_safe,preview_surface) {
+        let preview_visit=(self.page()==Page::Settings && self.settings.section==settings::APPEARANCE)
+            .then_some(self.page_focus_epoch);
+        if self.startup_movie.prepare(app,&ctx,movie_safe,preview_visit) {
             let mut cancel=false;
             if ctx.current_pass_index()==0 && !ctx.will_discard() {
                 let presses=self.drain_pad_and_keys(&ctx,false);

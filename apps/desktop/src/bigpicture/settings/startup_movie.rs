@@ -523,7 +523,8 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>) -> Vec<Row> {
                 }
                 // Selecting/previewing are separate. Preview does not change
                 // preferences; the shared owner intercepts and restores focus.
-                crate::bigpicture::startup_movie::request_preview(ctx, scope.owner, item.id);
+                crate::bigpicture::startup_movie::request_preview(ctx, scope.owner, scope.epoch, scope.visit,
+                    item.id, item.app, &item.url);
                 ctx.request_repaint();
             }),
         ));

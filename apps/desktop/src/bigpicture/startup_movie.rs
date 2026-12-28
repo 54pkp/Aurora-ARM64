@@ -83,31 +83,33 @@ fn random_seed()->u64 {
     hash.finish()
 }
 
-#[derive(Clone,Copy)]
-struct Preview { owner:u64,id:u64,frame:u64 }
+#[derive(Clone)]
+struct Preview { scope:Scope,visit:u64,choice:Choice,frame:u64 }
 fn preview_key()->Id { Id::new("owned-startup-movie-preview") }
 
-/// The existing appearance action queues an ID, never a URL. The root's
-/// next visible frame resolves it against current owner/login and list.
-pub(crate) fn request_preview(ctx:&Context,owner:u64,id:u64) {
-    if owner==0 || id==0 || ctx.viewport_id()!=egui::ViewportId::ROOT || ctx.will_discard()
-        || ctx.current_pass_index()!=0 {return;}
-    ctx.data_mut(|d|d.insert_temp(preview_key(),Preview {owner,id,frame:ctx.cumulative_frame_nr()}));
+/// Bind the originating authenticated settings view and its exact admitted
+/// catalog row. The captured URL is only a comparison witness; the player
+/// always selects a fresh validated resource from the current owned list.
+pub(crate) fn request_preview(ctx:&Context,owner:u64,epoch:u64,visit:u64,id:u64,app_id:model::AppId,url:&str) {
+    if owner==0 || epoch==0 || id==0 || app_id==0 || ctx.viewport_id()!=egui::ViewportId::ROOT
+        || ctx.will_discard() || ctx.current_pass_index()!=0 {return;}
+    ctx.data_mut(|d|d.insert_temp(preview_key(),Preview {scope:Scope{owner,epoch},visit,
+        choice:Choice{id,app_id,url:url.to_owned()},frame:ctx.cumulative_frame_nr()}));
     ctx.request_repaint();
 }
-fn take_preview(ctx:&Context,scope:Scope,last:Option<Scope>,preview_surface:bool)->Option<Cause> {
+fn take_preview(ctx:&Context,scope:Scope,last:Option<Scope>,preview_visit:Option<u64>)->Option<Preview> {
     let preview=ctx.data(|d|d.get_temp::<Preview>(preview_key()))?;
     // Same-frame (e.g. Egui repeated pass) requests wait for the next root
     // frame. A hidden/revisited or relogged surface cannot inherit one.
     let frame=ctx.cumulative_frame_nr();
     if frame==preview.frame { return None; }
     ctx.data_mut(|d|d.remove::<Preview>(preview_key()));
-    preview_cause(preview,scope,last,preview_surface,frame)
+    preview_cause(&preview,scope,last,preview_visit,frame).map(|_|preview)
 }
 
-fn preview_cause(preview:Preview,scope:Scope,last:Option<Scope>,preview_surface:bool,frame:u64)->Option<Cause> {
-    (preview_surface && last==Some(scope) && preview.owner==scope.owner && preview.id!=0
-        && frame.checked_sub(preview.frame)==Some(1)).then_some(Cause::Preview(preview.id))
+fn preview_cause(preview:&Preview,scope:Scope,last:Option<Scope>,preview_visit:Option<u64>,frame:u64)->Option<Cause> {
+    (preview_visit==Some(preview.visit) && last==Some(scope) && preview.scope==scope && preview.choice.id!=0
+        && frame.checked_sub(preview.frame)==Some(1)).then_some(Cause::Preview(preview.choice.id))
 }
 
 #[derive(Default)]
@@ -137,6 +139,7 @@ struct Attempt {
     prefs:Prefs,
     at:Instant,
     requested:bool,
+    preview:Option<Preview>,
     selected:Option<Choice>,
     player:Option<playback::Movie>,
 }
@@ -192,11 +195,14 @@ impl Runtime {
 
     /// Own the entire frame only after checking the actual launcher surface.
     /// This never starts a player while a PIN, exit or game is in foreground.
-    pub(super) fn prepare(&mut self,app:&SteamApp,ctx:&Context,safe:bool,preview_surface:bool)->bool {
+    pub(super) fn prepare(&mut self,app:&SteamApp,ctx:&Context,safe:bool,preview_visit:Option<u64>)->bool {
         let scope=Scope::live(app);
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
             let current=safe && scope.is_some() && self.active.as_ref().is_some_and(|a|
-                Some(a.scope)==scope && a.selected.as_ref().is_none_or(|choice|
+                Some(a.scope)==scope && a.preview.as_ref().is_none_or(|preview|
+                    Some(preview.visit)==preview_visit && app.state.owned_startup_movies()
+                        .is_some_and(|items|choice_still_owned(items,&preview.choice)))
+                    && a.selected.as_ref().is_none_or(|choice|
                     app.state.owned_startup_movies().is_some_and(|items|choice_still_owned(items,choice))));
             if !current && self.active.is_some(){self.retire(ctx);}
             return current;
@@ -214,10 +220,12 @@ impl Runtime {
         let scope=scope.unwrap();
         let prefs=Prefs::from_app(app);
         self.gate.last_safe=Some(scope);
-        let preview=take_preview(ctx,scope,last,preview_surface);
+        let preview=take_preview(ctx,scope,last,preview_visit);
         let wake=self.gate.take_wake(scope);
         if let Some(a)=&self.active {
-            let valid=a.scope==scope && if a.cause.preview() {preview_surface} else {a.prefs==prefs};
+            let valid=a.scope==scope && if a.cause.preview() {
+                a.preview.as_ref().is_some_and(|preview|Some(preview.visit)==preview_visit)
+            } else {a.prefs==prefs};
             if !valid {
                 self.active=None;
                 self.suppress_legacy=true;
@@ -226,7 +234,7 @@ impl Runtime {
             // No replacement or replay of a current movie on another request.
             return true;
         }
-        let cause=if let Some(preview)=preview {preview}
+        let cause=if let Some(preview)=&preview {Cause::Preview(preview.choice.id)}
             else if launch {Cause::Launch}
             else if wake && prefs.resume {Cause::Wake}
             else {return false;};
@@ -236,14 +244,14 @@ impl Runtime {
             // same fallback even when no paid/owned movie was selected.
             if cause==Cause::Wake && prefs.owner==scope.owner {
                 self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
-                    requested:false,selected:None,player:None});
+                    requested:false,preview:None,selected:None,player:None});
                 self.suppress_legacy=true;
                 return true;
             }
             return false;
         }
         self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
-            requested:false,selected:None,player:None});
+            requested:false,preview,selected:None,player:None});
         if !cause.preview(){self.suppress_legacy=true;}
         true
     }
@@ -282,10 +290,18 @@ impl Runtime {
         // changed owned-item response. Never retain or read a user movie URI
         // from preference text; only the actor's current checked collection.
         let items=app.state.owned_startup_movies();
+        // A same-ID catalog replacement between the card click and this
+        // frame is not permission to preview the new movie. In particular,
+        // do not probe/start a decoder for a changed path/AppID.
+        if a.cause.preview() && !a.preview.as_ref().is_some_and(|preview|
+            items.is_some_and(|items|choice_still_owned(items,&preview.choice))) {
+            return self.finish(true);
+        }
         if items.is_none() && a.selected.is_some() { return self.finish(true); }
         if a.selected.is_none() {
             if let Some(items)=items {
                 let Some(choice)=choose(items,a.prefs,a.cause,random_seed()) else{return self.finish(true);};
+                if a.preview.as_ref().is_some_and(|preview|preview.choice!=choice) {return self.finish(true);}
                 a.selected=Some(choice);
                 // Existing FFmpeg capability check may spawn a process on
                 // first use. Probe once on a worker before constructing Player.
@@ -336,11 +352,14 @@ mod tests {
     #[test]
     fn w49_preview_default_or_other_owner_cannot_start_and_url_format_is_real() {
         let owner=Scope {owner:1,epoch:2};let next=Scope {owner:1,epoch:3};
-        let preview=Preview{owner:owner.owner,id:8,frame:20};
-        assert_eq!(preview_cause(preview,owner,Some(owner),true,21),Some(Cause::Preview(8)));
-        assert!(preview_cause(preview,next,Some(owner),true,21).is_none());
-        assert!(preview_cause(preview,owner,Some(owner),false,21).is_none());
-        assert!(preview_cause(preview,owner,Some(owner),true,22).is_none());
+        let preview=Preview{scope:owner,visit:41,choice:Choice{id:8,app_id:10,
+            url:"synthetic witness".into()},frame:20};
+        assert_eq!(preview_cause(&preview,owner,Some(owner),Some(41),21),Some(Cause::Preview(8)));
+        assert!(preview_cause(&preview,next,Some(owner),Some(41),21).is_none());
+        assert!(preview_cause(&preview,next,Some(next),Some(41),21).is_none());
+        assert!(preview_cause(&preview,owner,Some(owner),None,21).is_none());
+        assert!(preview_cause(&preview,owner,Some(owner),Some(42),21).is_none());
+        assert!(preview_cause(&preview,owner,Some(owner),Some(41),22).is_none());
         let p=Prefs{owner:1,id:0,shuffle:false,resume:true};
         assert!(choose(&[],p,Cause::Preview(0),1).is_none());
         assert!(choose(&[],p,Cause::Launch,1).is_none());
@@ -366,5 +385,15 @@ mod tests {
         let mut revoked=item.clone();revoked.movie="items/10/changed.mp4".into();
         assert!(!choice_still_owned(&[revoked],&first));
         assert!(choose(&[item.clone(),item.clone()],p,Cause::Preview(item.id),0).is_none());
+        // Same ID and convenient valid URL are not the exact selected movie.
+        let ticket=Preview { scope:owner,visit:41,choice:first.clone(),frame:21 };
+        assert!(choice_still_owned(&rows,&ticket.choice));
+        let changed_url=ProfileItemChoice {movie:"items/10/replacement.webm".into(),..item.clone()};
+        assert!(choose(std::slice::from_ref(&changed_url),p,Cause::Preview(item.id),0).is_some());
+        assert!(!choice_still_owned(&[changed_url],&ticket.choice));
+        let changed_app=ProfileItemChoice {app_id:11,movie:"items/11/replacement.webm".into(),..item.clone()};
+        assert!(choose(std::slice::from_ref(&changed_app),p,Cause::Preview(item.id),0).is_some());
+        assert!(!choice_still_owned(&[changed_app],&ticket.choice));
+        assert!(!choice_still_owned(&[item.clone(),item],&ticket.choice));
     }
 }
