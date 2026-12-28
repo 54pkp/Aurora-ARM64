@@ -1055,17 +1055,30 @@ impl ReplayLedger{
         if s.error.is_some()||s.ended||s.source_stopped||s.origin.is_none()||s.latest_ms==0||s.last_frame.is_none_or(|last|now.saturating_duration_since(last).as_millis()>MAX_CAPTURE_GAP_MS as u128){return Err("Replay has no live frame timeline yet");}
         if s.readers>=4{return Err("Replay save is busy");}
         if seconds==0{return Err("Empty replay interval");}
-        let end = s.latest_ms;
         let requested = u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS)) * 1000;
-        let wanted = end.saturating_sub(requested);
-        // Keep the exact compositor cut and pin the retained prefix at admission.
-        // Only a genuinely cold ring can still await its first closing receipt;
-        // a fully pruned or overdue empty ring does not have a provable source.
-        let begin = match s.closed.front() {
-            Some(first) => wanted.max(first.start_ms),
-            None if s.next_seq == 0 && end < u64::from(LIVE_SEGMENT_SECS) * 1000 => wanted,
+        // Quota can discard the prefix before thirty seconds fit on disk.
+        // Freeze the shorter retained interval under the reader pin. A
+        // genuinely cold ring can wait for its first seal within the first
+        // fragment's source-time window, but an overdue or wholly evicted
+        // ring cannot reconstruct coverage from an old/missing close.
+        let (oldest, end) = match s.closed.front() {
+            Some(first) => {
+                let oldest = first.start_ms;
+                // A short retained tail uses the already proved closure.
+                // A full requested interval keeps its exact input-time cut.
+                let end = if s.latest_ms.saturating_sub(oldest) < requested {
+                    proved_closed_replay_end(&s).ok_or("Replay has not closed a segment")?
+                } else {
+                    s.latest_ms
+                };
+                (oldest, end)
+            }
+            None if s.next_seq == 0 && s.last_end.is_none()
+                && s.latest_ms <= u64::from(LIVE_SEGMENT_SECS) * 1000 =>
+                (0, s.latest_ms),
             None => return Err("Replay has not closed a segment"),
         };
+        let begin = oldest.max(end.saturating_sub(requested));
         if begin >= end { return Err("Empty replay interval"); }
         // Keep the previously sealed/deduplicated tail ownership. If the exact
         // cut still awaits a close, the worker claims its proved segment later.
@@ -7404,12 +7417,16 @@ mod ui_w10_rolling_replay_tests{
             state.next_seq = 6;
             state.last_end = Some(2999);
         }
-        let a = l.admit_at(30, now).unwrap();
-        assert_eq!((a.begin, a.end), (1000, 3100));
+        let short = l.admit_at(30, now).unwrap();
+        assert_eq!((short.begin, short.end), (1000, 3000));
+        let exact = l.admit_at(1, now).unwrap();
+        assert_eq!((exact.begin, exact.end), (2100, 3100));
         {
             let state = l.state.lock().unwrap();
             let spans = proved_replay_spans(&state);
-            assert!(select_replay_span(&spans, a.begin, a.end).unwrap().is_none());
+            assert_eq!(spans[0].end_ms, 3000);
+            assert!(select_replay_span(&spans, short.begin, short.end).unwrap().is_some());
+            assert!(select_replay_span(&spans, exact.begin, exact.end).unwrap().is_none());
             assert_eq!(state.closed[0].end_ms, 2999);
         }
         source_range(&l, at, 32, 40);
@@ -7419,10 +7436,38 @@ mod ui_w10_rolling_replay_tests{
             state.next_seq = 7;
             state.last_end = Some(4000);
         }
-        let frozen = a.wait_closed().unwrap();
-        assert_eq!(frozen.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
-        assert_eq!(frozen[0].end_ms, 3000);
-        assert_eq!((a.begin, a.end), (1000, 3100));
+        let frozen_short = short.wait_closed().unwrap();
+        assert_eq!(frozen_short.iter().map(|s| s.seq).collect::<Vec<_>>(), [5]);
+        assert_eq!(frozen_short[0].end_ms, 3000);
+        assert_eq!((short.begin, short.end), (1000, 3000));
+        let frozen_exact = exact.wait_closed().unwrap();
+        assert_eq!(frozen_exact.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(frozen_exact[0].end_ms, 3000);
+        assert_eq!((exact.begin, exact.end), (2100, 3100));
+    }
+
+    #[test]
+    fn w41_replay_cold_first_fragment_wait_is_bounded_and_never_reopens_evicted_prefix() {
+        let l = ledger(Path::new("memory-only"));
+        let at = Instant::now();
+        let first_cut = u64::from(LIVE_SEGMENT_SECS) * 1000;
+        let samples = first_cut / 100;
+        source_range(&l, at, 0, samples);
+        let cold = l.admit_at(30, at + Duration::from_millis(first_cut)).unwrap();
+        assert_eq!((cold.begin, cold.end), (0, first_cut));
+        assert!(l.state.lock().unwrap().closed.is_empty());
+        drop(cold);
+        source_range(&l, at, samples + 1, samples + 1);
+        assert_eq!(l.admit_at(30, at + Duration::from_millis(first_cut + 100)).err(),
+            Some("Replay has not closed a segment"));
+        let mut s = l.state.lock().unwrap();
+        s.closed.push_back(memory_segment(0, 0, first_cut, at));
+        s.next_seq = 1;
+        s.last_end = Some(first_cut);
+        s.closed.clear();
+        drop(s);
+        assert_eq!(l.admit_at(1, at + Duration::from_millis(first_cut + 100)).err(),
+            Some("Replay has not closed a segment"));
     }
 
     fn memory_segment(seq: u64, start_ms: u64, end_ms: u64, closed_at: Instant) -> ClosedReplaySegment {

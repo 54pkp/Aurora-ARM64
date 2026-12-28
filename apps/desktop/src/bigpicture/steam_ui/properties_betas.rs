@@ -355,10 +355,60 @@
         activated
     }
 
+    // The standalone selector intentionally hides a redundant single version
+    // in the legacy Manage surface. The Steam Betas table instead shows the
+    // exact default row, even when it is the only version. Never invent one
+    // from an install or infer one from an ambiguous/private branch name.
+    fn beta_table_rows<'a>(
+        branches: &'a [model::Branch], installed: &str, chosen: &str, steam_table: bool,
+    ) -> Vec<&'a model::Branch> {
+        let mut names = std::collections::HashMap::new();
+        for branch in branches {
+            *names.entry(branch.name.as_str()).or_insert(0usize) += 1;
+        }
+        let mut rows = manage::version_rows(branches, installed, chosen);
+        rows.retain(|branch| !branch.name.is_empty() && branch.name.trim() == branch.name
+            && names.get(branch.name.as_str()) == Some(&1));
+        if steam_table && rows.is_empty() && installed == "public" && chosen == "public"
+            && names.get("public") == Some(&1)
+            && let Some(default) = branches.iter().find(|branch| branch.name == "public"
+                && !branch.password && (!client::STANDALONE_ARM || branch.build_id != 0))
+        {
+            rows.push(default);
+        }
+        rows
+    }
+
+    fn beta_branch_input_scope(view: Id, branch: &model::Branch) -> Id {
+        view.with((&branch.name, branch.build_id, branch.updated))
+    }
+
+    fn beta_wrapped_text(
+        painter: &egui::Painter, text: &str, font: egui::FontId, color: Color32, width: f32,
+    ) -> Arc<egui::Galley> {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
+        // No single-line ellipsis or max_rows. Long branch identifiers can
+        // be unbroken; visual wrapping must not change the actual branch key.
+        job.wrap.break_anywhere = true;
+        painter.layout_job(job)
+    }
+
     #[derive(Clone, Copy)]
     struct PublicBetaReview {
         signature: Id,
         opened_frame: u64,
+        opener: Id,
+    }
+
+    fn beta_focus_return(receipt: Option<PublicBetaReview>, live_switch: Option<(Id, Id)>,
+        selected: Option<Id>, rail: Id) -> Id
+    {
+        receipt.zip(live_switch)
+            .filter(|(old, (current, scope))| old.opener == *current && old.signature == *scope)
+            .map(|(old, _)| old.opener)
+            .or_else(|| live_switch.map(|(current, _)| current).filter(|_| receipt.is_none()))
+            .or(selected)
+            .unwrap_or(rail)
     }
 
     // A receipt is for this exact frozen preview and this exact copy/visit, not
@@ -453,7 +503,23 @@
                 target_path: "fixture/original-copy/game".into(), current_bytes: 9, estimated_target_bytes: 45,
             };
             let scope = Id::new("fixture-original-library");
-            let ticket = Some(PublicBetaReview { signature: scope, opened_frame: 1 });
+            let opener = Id::new("fixture-beta-opener");
+            let tab = Id::new("fixture-beta-rail");
+            let selected = Id::new("fixture-beta-selected");
+            let ticket = Some(PublicBetaReview { signature: scope, opened_frame: 1, opener });
+            assert_eq!(beta_focus_return(ticket, Some((opener, scope)), Some(selected), tab), opener);
+            assert_eq!(beta_focus_return(ticket, Some((opener, scope.with("new-login"))), Some(selected), tab), selected);
+            assert_eq!(beta_focus_return(ticket, None, None, tab), tab);
+            assert_eq!(beta_focus_return(None, Some((opener, scope)), Some(selected), tab), opener);
+            let default = model::Branch { name: "public".into(), build_id: 99, ..Default::default() };
+            assert_eq!(beta_table_rows(std::slice::from_ref(&default), "public", "public", true)[0].name, "public");
+            let same_name_private = model::Branch { password: true, ..default.clone() };
+            assert!(beta_table_rows(&[default.clone(), same_name_private], "public", "public", true).is_empty());
+            let another = model::Branch { name: "release-long".repeat(48), build_id: 100, ..Default::default() };
+            assert_eq!(beta_table_rows(&[default.clone(), another.clone()], "public", "public", true).len(), 2);
+            assert_ne!(beta_branch_input_scope(scope, &default), beta_branch_input_scope(scope, &another));
+            let replaced = model::Branch { build_id: 101, ..another.clone() };
+            assert_ne!(beta_branch_input_scope(scope, &another), beta_branch_input_scope(scope, &replaced));
             assert!(!public_beta_still_current(&first, None, Some((&first, scope))));
             assert!(public_beta_still_current(&first, ticket, Some((&first, scope))));
             owned.branches[0].build_id = 101;
@@ -657,8 +723,11 @@
     let editor_open = private.as_ref().is_some_and(|visit| visit.keyboard.is_some());
     let private_blocks_mutation = editor_open || private.as_ref().is_some_and(|visit|
         visit.pending.is_some() || visit.changed_frame == frame);
-    let public_switch_allowed = !private_blocks_mutation && !snap.dlc_pending
-        && bp.manage.dlc_plan.is_none();
+    let public_review_available = !editor_open && !snap.dlc_pending
+        && bp.manage.dlc_plan.is_none() && private.as_ref().is_none_or(|visit| visit.pending.is_none());
+    // A newly repainted private pane still fences mutations this frame,
+    // but must not hide a valid public opener while handing focus back from B.
+    let public_switch_allowed = public_review_available && !private_blocks_mutation;
     let (editor_dir, editor_confirm) = take_private_beta_edges(ui.ctx(), private_scope);
     if editor_open { bp.focus.take_press(); }
 
@@ -673,13 +742,15 @@
         crate::builtin::library::display_branch("", &bp.manage.installed_build.1).to_owned();
     let chosen = crate::builtin::library::display_branch(&snap.branch, &installed_branch).to_owned();
     let mut public_branches = owned.as_ref()
-        .map(|o| manage::version_rows(&o.branches, &installed_branch, &chosen))
+        .map(|o| beta_table_rows(&o.branches, &installed_branch, &chosen, steam_launcher))
         .unwrap_or_default();
     sort_public_versions(&mut public_branches);
 
     let review_key = Id::new(("w18-public-beta-review", viewport_id, id));
     let visit = (bp.page_since.to_bits(), bp.page_focus_epoch);
+    let note_scope = (properties_owner, state.launch_epoch, visit);
     let note_key = review_key.with("changed");
+    let branch_failure_key = review_key.with("preference-unavailable");
     let fence_key = review_key.with("fence");
     let receipt = ui.ctx().data(|d| d.get_temp::<PublicBetaReview>(review_key));
     let touch_cancel = ui.input(|input| input.events.iter().any(|event| {
@@ -699,7 +770,7 @@
     let exiting = f.app.exiting;
     let current_review = |bp: &BigPicture| {
         if offline_apply || !online { return Err(PublicBetaHold::Offline); }
-        if defer_copy || blocked_by_game || !public_switch_allowed || !visibility_ok
+        if defer_copy || blocked_by_game || !public_review_available || !visibility_ok
             || bp.in_game() || exiting
         {
             return Err(PublicBetaHold::Busy);
@@ -733,7 +804,9 @@
     let same_branch = public_branches.iter().find(|branch| branch.name == chosen && pick_signature(branch).is_some())
         .map(|branch| Id::unique(("bp-manage-beta", id, &branch.name)));
     let cancel_id = Id::unique(("bp-manage-beta-cancel", id));
-    let focus_return = ready_switch.or(same_branch).unwrap_or(GamePropertiesTab::Betas.id());
+    let focus_return = beta_focus_return(receipt,
+        ready_switch.zip(live.map(|(_, signature)| *signature)),
+        same_branch, GamePropertiesTab::Betas.id());
     let frozen = bp.manage.beta_preview.clone();
     let review_current = frozen.as_ref().is_some_and(|preview| {
         public_beta_still_current(preview, receipt, live.map(|(preview, scope)| (preview, *scope)))
@@ -753,7 +826,7 @@
         ui.ctx().data_mut(|d| {
             d.remove::<PublicBetaReview>(review_key);
             d.insert_temp(fence_key, frame);
-            if invalid { d.insert_temp(note_key, visit); }
+            if invalid { d.insert_temp(note_key, note_scope); }
         });
         ui.ctx().request_repaint();
     }
@@ -824,17 +897,25 @@
         y = fields.versions_start();
     }
     let mut picked = false;
+    let branch_view = (visibility_ok && !blocked_by_game && !exiting && !bp.in_game()
+        && !private_beta_input_fenced(ui.ctx()) && !no_reuse
+        && !private_blocks_mutation && frozen.is_none()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && !(f.lb || f.rb || f.lt || f.rt)
+        && (!steam_launcher || properties_owner.is_some()))
+        .then(|| Id::new(("beta-branch-input", viewport_id, id, note_scope)));
     for (index, &branch) in public_branches.iter().enumerate() {
-        let label = if branch.name == "public" {
-            t!("None (default version)").to_string()
-        } else if !branch.description.is_empty() {
-            format!("{} · {}", branch.name, branch.description)
-        } else {
-            branch.name.clone()
-        };
-        let selected=chosen==branch.name;
-        let is_installed=installed.is_some() && bp.manage.installed_build.0!=0 && branch.name==installed_branch;
-        let status=if is_installed{Some(t!("Installed"))}else if selected{Some(t!("Selected"))}else{None};
+        let public_default = branch.name == "public";
+        let title = if public_default {
+            if wide_fields.is_some() { t!("Default public version") } else { t!("None (default version)") }
+        } else { branch.name.as_str() };
+        let selected = chosen == branch.name;
+        let status = if installed.is_some() && bp.manage.installed_build.0 != 0
+            && branch.name == installed_branch
+        {
+            Some(t!("Installed"))
+        } else if selected { Some(t!("Selected")) }
+        else { None };
         let signature=pick_signature(branch);
         let enabled=signature.is_some();
         let reason=(!enabled).then(||{
@@ -851,42 +932,118 @@
         };
         let branch_id=Id::unique(("bp-manage-beta",id,&branch.name));
         if enabled{manage::apply_uninstall_focus(&mut pending_focus,branch_id,&mut bp.preferred,&mut bp.focus.current);}
-        let minimum=wide_fields.map_or(if odin_body{card_detail_h}else{row_h},
-            |fields|fields.version_height(index,hit_floor));
-        let wide=wide_fields.is_some();
-        let unit=wide_fields.map_or(s,|fields|fields.unit);
-        let p=ui.painter();
-        let name=if branch.name=="public"{t!("Default public version")}else{&branch.name};
-        let sub=match (branch.description.is_empty(),status){
-            (true,Some(status))=>status.to_owned(),(true,None)=>String::new(),
-            (false,Some(status))=>format!("{} · {status}",branch.description),
-            (false,None)=>branch.description.clone(),
+        let minimum = wide_fields.map_or(if odin_body { card_detail_h } else { row_h },
+            |fields| fields.version_height(index, hit_floor)).max(hit_floor);
+        let unit = wide_fields.map_or(s, |fields| fields.unit);
+        let desc = match (branch.description.is_empty(), expanded_status.as_deref()) {
+            (true, label) => label.unwrap_or_default().to_owned(),
+            (false, None) => branch.description.clone(),
+            (false, Some(label)) => format!("{} · {}", branch.description, label),
         };
-        let old_text_width=if wide{(width*0.71-40.0*unit).max(1.0)}else{(width*0.44).max(1.0)};
-        let overflow=!enabled || (!wide && selected && is_installed)
-            || paint::text_width(p,if wide{name}else{&label},w::font_semibold(SpTypography::ACTIVITY_META*unit))>old_text_width
-            || paint::text_width(p,&sub,w::font(SpTypography::FIELD_DESC*unit))>old_text_width;
-        let text=overflow.then(||beta_row_text(p,branch,expanded_status.as_deref(),width,minimum,wide,unit));
-        let height=text.as_ref().map_or(minimum,|t|t.height);
-        let rect=Rect::from_min_size(pos2(left,y),vec2(width,height));
-        // For extremely long descriptions, retain a fully reachable radio
-        // target in the leading row; the rest of the actual text scrolls.
-        let target=if overflow && height>clip.height()*0.8{
-            Rect::from_min_size(rect.min,vec2(rect.width(),minimum.min(rect.height())))
-        }else{rect};
-        let draw=|ui:&mut Ui,focus:&mut Focus|{
-            if let Some(text)=text.as_ref(){
-                paint_expanded_beta_row(ui,focus,branch_id,rect,target,clip,branch,text,selected,index,enabled,wide,unit)
-            }else if let Some(fields)=wide_fields{
-                wide_version_row(ui,focus,branch_id,rect,clip,branch,status,selected,index,fields.unit)
-            }else if odin_body{
-                paint_properties_card_action(ui,focus,branch_id,rect,clip,&label,None,status,false,s)
-            }else{
-                primitives::sp_row_action(ui,focus,branch_id,rect,clip,&label,None,status,false,s).activated
+        let simple_label = if public_default || branch.description.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{} · {}", branch.name, branch.description)
+        };
+        let title_font = w::font_semibold(SpTypography::ACTIVITY_META * unit);
+        let desc_font = w::font(SpTypography::FIELD_DESC * unit);
+        let right_pad = (9.0 * unit).min(width * 0.08);
+        let left_pad = (40.0 * unit).min(width * 0.22);
+        let date = (wide_fields.is_some() && branch.updated != 0).then(|| ui::date(branch.updated));
+        let date_w = (width * 0.26).max(1.0);
+        let split_date = date.as_ref().is_some_and(|date| {
+            width >= 260.0 * unit && paint::text_width(ui.painter(), date, desc_font.clone()) <= date_w
+        });
+        let text_w = WideBody { top: y, unit }.beta_text_width(width, left_pad, right_pad, split_date);
+        let old_w = if wide_fields.is_some() {
+            (width * 0.71 - 40.0 * unit).max(1.0)
+        } else {
+            (width * if status.is_some() { 0.55 } else { 1.0 } - 32.0 * unit).max(1.0)
+        };
+        let overflow = !enabled || (!wide_fields.is_some() && selected && installed.is_some() && bp.manage.installed_build.0!=0 && branch.name==installed_branch) || paint::text_width(ui.painter(),
+            if wide_fields.is_some() { title } else { &simple_label }, title_font.clone()) > old_w
+            || paint::text_width(ui.painter(), &desc, desc_font.clone()) > old_w
+            || (date.is_some() && !split_date);
+        let scope = signature.filter(|_| branch_view.is_some() && !no_reuse && !picked && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard());
+        let (activated, height) = if overflow {
+            let p = ui.painter().with_clip_rect(clip);
+            let name_galley = beta_wrapped_text(&p, title, title_font, SpPalette::HIGH_EMPHASIS, text_w);
+            let sub_galley = (!desc.is_empty()).then(|| beta_wrapped_text(
+                &p, &desc, desc_font.clone(), SpPalette::FIELD_LABEL, text_w));
+            let stacked_date = date.as_ref().filter(|_| !split_date).map(|text| beta_wrapped_text(
+                &p, text, desc_font.clone(), SpPalette::GREYNEUTRAL_11, text_w));
+            let height = WideBody { top: y, unit }.beta_wrapped_height(minimum,
+                name_galley.size().y, sub_galley.as_ref().map(|g| g.size().y),
+                stacked_date.as_ref().map(|g| g.size().y));
+            let row = Rect::from_min_size(pos2(left, y), vec2(width, height));
+            // Unbounded names can exceed the viewport. The visible top
+            // action band remains reachable; wrapped text below is readable
+            // but never an expanded or invisible click target.
+            let target = Rect::from_min_size(row.min, vec2(width, minimum));
+            let mut focused = false;
+            let activated = guarded_complete_property_row(ui, &mut bp.focus, branch_id, target, clip, scope,
+                |ui, focus| {
+                    if !enabled { return false; }
+                    let hit = focus.item(ui, branch_id, target, clip, Place::Page);
+                    focused = hit.focused;
+                    record_qa_focus_label(branch_id, target, clip, focused, title);
+                    if let Some(response) = hit.response {
+                        response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    }
+                    if focused { focus.hide_ring(); }
+                    hit.activated
+                });
+            let p = p.with_clip_rect(row.intersect(clip));
+            let bg = if focused { SpPalette::SETTINGS_FOCUS_END }
+                else if index % 2 == 0 { Color32::from_rgb(44, 48, 58) }
+                else { SpPalette::GREYNEUTRAL_6 };
+            p.rect_filled(row, CornerRadius::ZERO, bg);
+            let dot = pos2(row.left() + left_pad * 0.47, target.center().y);
+            if selected {
+                p.rect_filled(Rect::from_min_size(row.min, vec2(2.0 * unit, height)), CornerRadius::ZERO, SpPalette::BLUE_8);
+                p.circle_filled(dot, 6.5 * unit, SpPalette::BLUE_8);
+                p.circle_filled(dot, 5.0 * unit, SpPalette::HIGH_EMPHASIS);
+                p.circle_filled(dot, 3.4 * unit, SpPalette::BLUE_8);
+            } else {
+                p.circle_stroke(dot, 5.5 * unit, Stroke::new((1.5 * unit).max(1.0), SpPalette::FIELD_LABEL));
             }
+            if focused {
+                p.rect_stroke(target, CornerRadius::ZERO, Stroke::new(1.5 * unit, SpPalette::FOCUS_BG), StrokeKind::Inside);
+            }
+            let mut text_y = row.top() + 9.0 * unit;
+            let text_x = row.left() + left_pad;
+            text_y = paint::line_galley(&p, pos2(text_x, text_y), Align2::LEFT_TOP, title,
+                name_galley, SpPalette::HIGH_EMPHASIS).bottom() + 2.0 * unit;
+            if let Some(galley) = sub_galley {
+                text_y = paint::line_galley(&p, pos2(text_x, text_y), Align2::LEFT_TOP, &desc,
+                    galley, SpPalette::FIELD_LABEL).bottom() + 2.0 * unit;
+            }
+            if let Some(date) = date.as_deref() {
+                if let Some(galley) = stacked_date {
+                    paint::line_galley(&p, pos2(text_x, text_y), Align2::LEFT_TOP, date,
+                        galley, SpPalette::GREYNEUTRAL_11);
+                } else {
+                    paint::line(&p, pos2(row.right() - right_pad, target.center().y), Align2::RIGHT_CENTER,
+                        date, desc_font, SpPalette::GREYNEUTRAL_11, date_w);
+                }
+            }
+            (activated, height)
+        } else {
+            let rect = Rect::from_min_size(pos2(left, y), vec2(width, minimum));
+            let activated = guarded_complete_property_row(ui, &mut bp.focus, branch_id, rect, clip, scope,
+                |ui, focus| {
+                    if let Some(fields) = wide_fields {
+                        wide_version_row(ui, focus, branch_id, rect, clip, branch, status, selected, index, fields.unit)
+                    } else if odin_body {
+                        paint_properties_card_action(ui, focus, branch_id, rect,
+                            clip, &simple_label, None, status, false, s)
+                    } else {
+                        primitives::sp_row_action(ui, focus, branch_id, rect,
+                            clip, &simple_label, None, status, false, s).activated
+                    }
+                });
+            (activated, minimum)
         };
-        let permit=signature.filter(|_|!no_reuse&&!picked&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard());
-        let activated=guarded_complete_property_row(ui,&mut bp.focus,branch_id,target,clip,permit,draw);
         if activated && enabled && !picked && !selected{
             picked=true;
             let target_name=branch.name.clone();
@@ -902,7 +1059,10 @@
                 lib.set_game_branch(id,target_name);
                 true
             }).unwrap_or(false);
-            if !committed{ui.ctx().data_mut(|d|d.insert_temp(note_key,visit));}
+            ui.ctx().data_mut(|d| {
+                if committed { d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(branch_failure_key); }
+                else { d.insert_temp(note_key,note_scope); d.insert_temp(branch_failure_key,note_scope); }
+            });
             bp.focus.take_press();bp.focus.moved=true;
             ui.ctx().data_mut(|d|d.insert_temp(fence_key,frame));
             ui.ctx().request_repaint();
@@ -920,23 +1080,38 @@
                 t!("Confirm branch switch (preview)"), preview.from_branch, preview.from_build,
                 preview.to_branch, preview.to_build, t!("Target path"), preview.target_path.display(),
                 t!("Cancel touches zero files. Switching branches never touches saves, shared runtimes, or other games."));
-            let callout = Rect::from_min_size(pos2(left, y), vec2(width, 76.0 * s));
-            primitives::sp_warning_callout(ui.painter(), callout, &detail, false, s);
+            // Keep the real review target and warning readable even when
+            // a branch/path has no spaces and the original 3-line box cannot fit.
+            let p = ui.painter().with_clip_rect(clip);
+            let icon_w = paint::text_width(&p, icons::WARNING, w::font(16.0 * s));
+            let text_x = left + 24.0 * s + icon_w;
+            let text_width = (width - 36.0 * s - icon_w).max(1.0);
+            let content = beta_wrapped_text(&p, &detail, w::font(SpTypography::ACTIVITY_META * s),
+                SpPalette::HIGH_EMPHASIS, text_width);
+            let callout = Rect::from_min_size(pos2(left, y), vec2(width, (76.0 * s).max(content.size().y + 20.0 * s)));
+            primitives::sp_warning_callout(&p, callout, "", false, s);
+            let p = p.with_clip_rect(callout.intersect(clip));
+            paint::line_galley(&p, pos2(text_x, callout.center().y), Align2::LEFT_CENTER,
+                &detail, content, SpPalette::HIGH_EMPHASIS);
             y = callout.bottom() + 10.0 * s;
 
             bp.preferred = Some(cancel_id);
             manage::apply_uninstall_focus(&mut pending_focus, cancel_id, &mut bp.preferred, &mut bp.focus.current);
-            let btn_w = ((width - 12.0 * s) * 0.5).min(240.0 * s);
+            let gap = 12.0 * s;
+            let stacked = width < 320.0 * s;
+            let btn_w = if stacked { width } else { ((width - gap) * 0.5).min(240.0 * s) };
             let btn_h = paint::row_height(48.0, s);
             let cancel_rect = Rect::from_min_size(pos2(left, y), vec2(btn_w, btn_h));
-            let confirm_rect = Rect::from_min_size(pos2(cancel_rect.right() + 12.0 * s, y), vec2(btn_w, btn_h));
-            let cancel = primitives::sp_button(
-                ui, &mut bp.focus, cancel_id, cancel_rect, clip, Some(icons::X),
-                t!("Cancel"), SpButtonKind::Neutral, None, s,
-            ).activated;
-            let confirm_id = switch.with("confirm");
+            let confirm_rect = Rect::from_min_size(
+                if stacked { pos2(left, cancel_rect.bottom() + gap) }
+                else { pos2(cancel_rect.right() + gap, y) }, vec2(btn_w, btn_h));
             let fresh = frame > receipt.opened_frame && ui.ctx().current_pass_index() == 0
-                && !ui.ctx().will_discard() && !no_reuse;
+                && !ui.ctx().will_discard() && !no_reuse && public_switch_allowed;
+            let cancel = guarded_complete_property_row(ui, &mut bp.focus, cancel_id, cancel_rect, clip,
+                fresh.then_some(scope.with(receipt.opened_frame)),
+                |ui, focus| primitives::sp_button(ui, focus, cancel_id, cancel_rect, clip, Some(icons::X),
+                    t!("Cancel"), SpButtonKind::Neutral, None, s).activated);
+            let confirm_id = switch.with("confirm");
             let confirmed = guarded_complete_property_row(
                 ui, &mut bp.focus, confirm_id, confirm_rect, clip,
                 (fresh && !cancel && !picked).then_some(scope.with(receipt.opened_frame)),
@@ -975,7 +1150,7 @@
                 ui.ctx().data_mut(|d| {
                     d.remove::<PublicBetaReview>(review_key);
                     d.insert_temp(fence_key, frame);
-                    if picked || (confirmed && !dispatched) { d.insert_temp(note_key, visit); }
+                    if picked || (confirmed && !dispatched) { d.insert_temp(note_key, note_scope); }
                 });
                 ui.ctx().request_repaint();
             }
@@ -985,8 +1160,8 @@
                 vec2(width.min(280.0 * s), paint::row_height(48.0, s)));
             if let Some((_, scope)) = live {
                 manage::apply_uninstall_focus(&mut pending_focus, switch, &mut bp.preferred, &mut bp.focus.current);
-                let can_open = !no_reuse && !picked && ui.ctx().current_pass_index() == 0
-                    && !ui.ctx().will_discard();
+                let can_open = !no_reuse && !picked && public_switch_allowed
+                    && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
                 let activated = guarded_complete_property_row(
                     ui, &mut bp.focus, switch, rect, clip, can_open.then_some(*scope),
                     |ui, focus| primitives::sp_button(ui, focus, switch, rect, clip,
@@ -996,8 +1171,8 @@
                     bp.manage.beta_preview = Some(preview);
                     pending_focus = Some(cancel_id);
                     ui.ctx().data_mut(|d| {
-                        d.remove::<(u64, u64)>(note_key);
-                        d.insert_temp(review_key, PublicBetaReview { signature, opened_frame: frame });
+                        d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(note_key);
+                        d.insert_temp(review_key, PublicBetaReview { signature, opened_frame: frame, opener: switch });
                         d.insert_temp(fence_key, frame);
                     });
                     ui.ctx().request_repaint();
@@ -1022,7 +1197,12 @@
             y = rect.bottom() + if live.is_some() { 14.0 * s } else { 28.0 * s };
         }
     }
-    if ui.ctx().data(|d| d.get_temp::<(u64, u64)>(note_key)) == Some(visit) {
+    if ui.ctx().data(|d| d.get_temp::<(Option<model::SteamId>, u64, (u64, u64))>(branch_failure_key)) == Some(note_scope) {
+        let p = ui.painter().with_clip_rect(clip);
+        y = paint::wrapped(&p, pos2(left, y), t!("Unavailable"),
+            w::font(14.0 * s), SpPalette::FIELD_LABEL, width, usize::MAX).bottom() + 8.0 * s;
+    }
+    if ui.ctx().data(|d| d.get_temp::<(Option<model::SteamId>, u64, (u64, u64))>(note_key)) == Some(note_scope) {
         let p = ui.painter().with_clip_rect(clip);
         paint::line(&p, pos2(left, y), Align2::LEFT_TOP,
             local("Branch details changed. Review the switch again.", "分支信息已变更，请重新审核切换。"),
@@ -1045,10 +1225,11 @@
         paint::line(&painter, pos2(left, y), Align2::LEFT_TOP, &title,
             w::font(14.0 * unit), SpPalette::HIGH_EMPHASIS, width);
         y += 21.0 * unit;
-        paint::line(&painter, pos2(left, y), Align2::LEFT_TOP,
-            &help,
-            w::font(14.0 * unit), Color32::from_rgb(139, 146, 154), width);
-        y += if width < 370.0 * unit { 42.0 * unit } else { 26.0 * unit };
+        let help_ink = Color32::from_rgb(139, 146, 154);
+        let help_galley = beta_wrapped_text(&painter, &help, w::font(14.0 * unit), help_ink, width);
+        let help_rect = paint::line_galley(&painter, pos2(left, y), Align2::LEFT_TOP,
+            &help, help_galley, help_ink);
+        y += (26.0 * unit).max(help_rect.height() + 6.0 * unit);
         let h = (40.0 * unit).max(hit_floor);
         let gap = 10.0 * unit;
         let stacked = width < 310.0 * unit;
@@ -1067,6 +1248,7 @@
             && !ui.ctx().will_discard() && !(f.lb || f.rb || f.lt || f.rt);
         let fully_visible = |r: Rect| primitives::rect_is_finite(r) && r.is_positive()
             && clip.contains(r.min) && clip.contains(r.max);
+        let private_input = scope_focus.filter(|_| inputs_allowed && !picked && !no_reuse);
         if was_pending && private.as_ref().is_some_and(|v| v.pending.is_none())
             && bp.focus.current == Some(check_id)
         {
@@ -1075,8 +1257,8 @@
         }
         let field_enabled = inputs_allowed && private.as_ref().is_some_and(|v| v.pending.is_none());
         let field_opened = if field_enabled {
-            let hit = bp.focus.item(ui, field_id, field, clip, super::super::focus::Place::Page);
-            hit.activated && fully_visible(field) && !bp.focus.moved
+            guarded_complete_property_row(ui, &mut bp.focus, field_id, field, clip, private_input,
+                |ui, focus| focus.item(ui, field_id, field, clip, Place::Page).activated)
         } else {
             false
         };
@@ -1197,9 +1379,10 @@
         let send_ready = inputs_allowed && !editing
             && private.as_ref().is_some_and(|visit| visit.can_send(frame));
         let requested = if check_focusable {
-            let hit = primitives::sp_button(ui, &mut bp.focus, check_id, check, clip, None,
-                &check_label, SpButtonKind::Neutral, None, unit);
-            send_ready && hit.activated && fully_visible(check) && !bp.focus.moved
+            guarded_complete_property_row(ui, &mut bp.focus, check_id, check, clip,
+                private_input.filter(|_| send_ready && !field_opened),
+                |ui, focus| primitives::sp_button(ui, focus, check_id, check, clip, None,
+                    &check_label, SpButtonKind::Neutral, None, unit).activated)
         } else {
             painter.rect_filled(check, CornerRadius::same(2), Color32::from_rgb(59, 62, 67));
             painter.text(check.center(), Align2::CENTER_CENTER, &check_label,
@@ -1220,9 +1403,11 @@
             } else { None }
         });
         if let Some(note) = note {
-            paint::line(&painter, pos2(left, y), Align2::LEFT_TOP, &note,
-                w::font(14.0 * unit), SpPalette::HIGH_EMPHASIS, width);
-            y += 24.0 * unit;
+            let status_galley = beta_wrapped_text(&painter, &note, w::font(14.0 * unit),
+                SpPalette::HIGH_EMPHASIS, width);
+            let status_rect = paint::line_galley(&painter, pos2(left, y), Align2::LEFT_TOP, &note,
+                status_galley, SpPalette::HIGH_EMPHASIS);
+            y += (24.0 * unit).max(status_rect.height() + 4.0 * unit);
         }
         if let Some(visit) = private.as_ref() {
             let granted = visit.granted_names();
@@ -1240,11 +1425,15 @@
                     w::font(14.0 * unit), SpPalette::FIELD_LABEL, width);
                 y += 24.0 * unit;
                 for name in granted {
-                    let row = Rect::from_min_size(pos2(left, y), vec2(width, 36.0 * unit));
+                    let inset = (12.0 * unit).min(width * 0.1);
+                    let galley = beta_wrapped_text(&painter, name, w::font(16.0 * unit),
+                        SpPalette::HIGH_EMPHASIS, width - 2.0 * inset);
+                    let row_h = (36.0 * unit).max(galley.size().y + 12.0 * unit);
+                    let row = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
                     painter.rect_filled(row, CornerRadius::same(2), SpPalette::GREYNEUTRAL_6);
-                    paint::line(&painter, pos2(left + 12.0 * unit, row.center().y),
-                        Align2::LEFT_CENTER, name, w::font(16.0 * unit),
-                        SpPalette::HIGH_EMPHASIS, (width - 24.0 * unit).max(1.0));
+                    paint::line_galley(&painter.with_clip_rect(row.intersect(clip)),
+                        pos2(left + inset, row.center().y), Align2::LEFT_CENTER, name,
+                        galley, SpPalette::HIGH_EMPHASIS);
                     y = row.bottom() + 4.0 * unit;
                 }
             }
