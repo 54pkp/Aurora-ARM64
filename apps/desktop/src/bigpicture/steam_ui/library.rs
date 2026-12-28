@@ -13115,9 +13115,13 @@ mod tests {
         let scope = model.filter_scope.unwrap();
         let mut drawer = LibraryFilterDrawerState::new(0.0);
         let clock = std::cell::Cell::new(1.0_f64);
+        // Observe the real production control witness on the actual pass
+        // that painted it, not the egui widget response after run_ui.
+        let current_paint=std::cell::Cell::<Option<(u64,Id,Rect,Rect)>>::new(None);
         let frame = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel, advance: f64| {
             let time = clock.get() + advance;
             clock.set(time);
+            current_paint.set(None);
             let mut out = (None, false, vec![]);
             ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(time), ..Default::default()
@@ -13125,6 +13129,20 @@ mod tests {
                 out = draw_library_overlay_with_filter_batch(
                     drawer, ui, screen, 1.0, time, model, false,
                 );
+                let ctx=ui.ctx();
+                if ctx.current_pass_index()==0 && !ctx.will_discard() {
+                    let frame=ctx.cumulative_frame_nr();
+                    current_paint.set(drawer.focus.current.and_then(|id| {
+                        let (focused,_) = drawer.focus.focused()?;
+                        let (rect,clip)=drawer.gap16.test_current_control_paint(id,frame)?;
+                        // The production witness uses the actual full control.
+                        // Match its logical focus geometry to the native
+                        // half-point stability tolerance; require FULL clip.
+                        let matches=focused.min.distance_sq(rect.min)<=0.25
+                            && focused.max.distance_sq(rect.max)<=0.25;
+                        (matches && clip.contains_rect(rect)).then_some((frame,id,rect,clip))
+                    }));
+                }
             }).textures_delta.clear();
             out
         };
@@ -13146,18 +13164,36 @@ mod tests {
         // complete control and its current draft before a fresh A.
         let settle = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
             let mut stable_paints = 0;
+            let mut previous:Option<(u64,Id,Rect,Rect)>=None;
+            let near=|a:Rect,b:Rect|a.min.distance_sq(b.min)<=0.25
+                &&a.max.distance_sq(b.max)<=0.25;
             for _ in 0..96 {
                 let was_stable = (drawer.scroll.target - drawer.scroll.pos).abs() <= 0.5;
                 assert_eq!(frame(drawer, model, 0.05), (None, false, vec![]));
                 let stable = (drawer.scroll.target - drawer.scroll.pos).abs() <= 0.5;
-                stable_paints = if was_stable && stable { stable_paints + 1 } else { 0 };
+                let painted=current_paint.get().filter(|(_,id,rect,clip)|
+                    Some(*id)==drawer.focus.current && clip.contains_rect(*rect));
+                if was_stable && stable {
+                    if let Some(next)=painted {
+                        stable_paints=if previous.is_some_and(|old|old.0.checked_add(1)==Some(next.0)
+                            &&old.1==next.1&&near(old.2,next.2)&&near(old.3,next.3)) {
+                            stable_paints+1
+                        } else {1};
+                        previous=Some(next);
+                    } else {
+                        stable_paints=0;
+                        previous=None;
+                    }
+                } else {
+                    stable_paints=0;
+                    previous=None;
+                }
                 if stable_paints >= 2 { break; }
             }
-            assert!(stable_paints >= 2, "real scroll animation must settle");
-            let (rect, _) = drawer.focus.focused().expect("visible controller row");
-            let id = drawer.focus.current.unwrap();
-            assert!(ctx.read_response(id).is_some_and(|r| r.interact_rect.contains_rect(rect)),
-                "fresh confirmation requires the complete current control");
+            assert!(stable_paints >= 2, "fresh confirmation requires two settled full current control receipts");
+            let (_,id,rect,clip)=previous.expect("actual current control paint");
+            assert_eq!(drawer.focus.current,Some(id));
+            assert!(clip.contains_rect(rect),"fresh confirmation requires the complete current control");
         };
         assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
         assert_eq!(drawer.focus.current, Some(steamos_filter_id(SteamOsFilter::All)));

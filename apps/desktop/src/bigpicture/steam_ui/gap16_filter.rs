@@ -234,6 +234,15 @@ pub(super) fn paint_legend(p: &Painter, r: Rect, s: f32) {
 }
 
 impl Navigation {
+    /// Regression harness reads the exact current, production-populated
+    /// paint receipt; never synthesize eligibility from a focus rectangle
+    /// or egui's previous-pass pointer response.
+    #[cfg(test)]
+    pub(super) fn test_current_control_paint(&self,id:Id,frame:u64)->Option<(Rect,Rect)> {
+        if self.live_input.frame!=Some(frame) {return None;}
+        self.live_input.painted.get(&id).map(|(paint,_,_)|(paint.rect,paint.clip))
+    }
+
     fn choice_anchor(&self, group: Group, rows: &[Choice]) -> Option<Id> {
         let remembered = self.anchors[group as usize];
         rows.iter().find(|row| Some(row.id) == remembered && row.action.is_some())
