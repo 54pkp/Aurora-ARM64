@@ -6,6 +6,8 @@ use super::*;
 pub(super) mod notification_provider;
 #[path = "startup_movie.rs"]
 mod startup_movie_settings;
+#[path = "quick_chat.rs"]
+pub(in crate::bigpicture) mod quick_chat;
 
 pub(super) const NOTIF_RULES_FILENAME: &str = "notif_rules.json";
 
@@ -1306,6 +1308,22 @@ fn w41_global_catalog_filters_legacy_and_never_confirms_an_off_arch_removed_or_a
     assert_eq!(confirm_global_tool(&[modern.clone(), alias], &modern, true), None);
 }
 
+/// Keyboard trigger setting is a single-field transaction. A failed write
+/// must not change either the live OSK or its visible saved preference.
+fn commit_trigger_clicks(
+    prefs: &mut OskPreferences,
+    expected: bool,
+    save: impl FnOnce(&OskPreferences) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    if prefs.trigger_clicks != expected { return Ok(false); }
+    let mut next = prefs.clone();
+    next.trigger_clicks = !expected;
+    next.sanitize();
+    save(&next)?;
+    *prefs = next;
+    Ok(true)
+}
+
 pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
     if !bp.settings.osk_prefs_loaded {
         bp.settings.osk_prefs_loaded = true;
@@ -1366,24 +1384,6 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
                 publish_osk_prefs(ctx, &bp.settings.osk_prefs);
             }),
         ),
-        slider_choice(
-            "osk-trackpad-sens",
-            t!("Dual-trackpad sensitivity"),
-            t!("Pointer speed when typing with dual trackpads or thumbsticks (50%–200%)."),
-            format!("{}%", prefs.trackpad_sensitivity_pct),
-            prefs.trackpad_sensitivity_pct <= osk_prefs::TRACKPAD_SENSITIVITY_MIN,
-            prefs.trackpad_sensitivity_pct >= osk_prefs::TRACKPAD_SENSITIVITY_MAX,
-            sens_frac,
-            step_act(|bp, f, ctx, delta| {
-                let next = step_osk_trackpad_sensitivity_pct(
-                    bp.settings.osk_prefs.trackpad_sensitivity_pct,
-                    delta,
-                );
-                bp.settings.osk_prefs.set_trackpad_sensitivity_pct(next);
-                persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
-                publish_osk_prefs(ctx, &bp.settings.osk_prefs);
-            }),
-        ),
         toggle(
             "osk-hover-haptics",
             t!("Key hover haptics"),
@@ -1430,6 +1430,44 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
             }),
         ));
     }
+    // Native order: active keyboards, then trackpad input, then quick chat.
+    out.push(Row::Info { label: t!("Trackpad Input").into(), value: String::new() });
+    let expected = prefs.trigger_clicks;
+    out.push(toggle(
+        "osk-trigger-clicks",
+        t!("Enable Trigger Click"),
+        t!("Use Left and Right Triggers to select highlighted keys under left and right cursors."),
+        expected,
+        act(move |bp, f, ctx| {
+            if !quick_chat::surface_live(bp, ctx) || ctx.will_discard()
+                || ctx.current_pass_index() != 0 || f.app.demo || f.app.exiting
+            { return; }
+            match commit_trigger_clicks(&mut bp.settings.osk_prefs, expected, |next| next.save_to_disk()) {
+                Ok(true) => publish_osk_prefs(ctx, &bp.settings.osk_prefs),
+                Ok(false) => {},
+                Err(_) => f.actions.push(Action::Toast(t!("Keyboard setting could not be saved.").into())),
+            }
+        }),
+    ));
+    out.push(slider_choice(
+            "osk-trackpad-sens",
+            t!("Dual-trackpad sensitivity"),
+            t!("Pointer speed when typing with dual trackpads or thumbsticks (50%–200%)."),
+            format!("{}%", prefs.trackpad_sensitivity_pct),
+            prefs.trackpad_sensitivity_pct <= osk_prefs::TRACKPAD_SENSITIVITY_MIN,
+            prefs.trackpad_sensitivity_pct >= osk_prefs::TRACKPAD_SENSITIVITY_MAX,
+            sens_frac,
+            step_act(|bp, f, ctx, delta| {
+                let next = step_osk_trackpad_sensitivity_pct(
+                    bp.settings.osk_prefs.trackpad_sensitivity_pct,
+                    delta,
+                );
+                bp.settings.osk_prefs.set_trackpad_sensitivity_pct(next);
+                persist_osk_prefs_or_toast(&bp.settings.osk_prefs, |a| f.actions.push(a));
+                publish_osk_prefs(ctx, &bp.settings.osk_prefs);
+            }),
+        ));
+    quick_chat::append_rows(bp, ctx, &mut out);
     if let Some(message) = ctx.data(|d| d.get_temp::<String>(Id::unique(OSK_WARNING_KEY))) {
         out.insert(0, Row::Info { label: message, value: String::new() });
     }
@@ -1439,6 +1477,28 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
 #[cfg(test)]
 mod notif_persist_tests {
     use super::*;
+
+    #[test]
+    fn trigger_clicks_commit_only_after_real_save_ack_and_reject_stale_row() {
+        let mut prefs = OskPreferences::default();
+        let before = prefs.clone();
+        let original = prefs.trigger_clicks;
+        assert!(commit_trigger_clicks(&mut prefs, original, |_| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        assert_eq!(prefs, before);
+        let mut calls=0;
+        assert!(commit_trigger_clicks(&mut prefs, original, |next| {
+            calls+=1;
+            let mut want=before.clone();
+            want.trigger_clicks=!original;
+            want.sanitize();
+            assert_eq!(*next,want);
+            Ok(())
+        }).unwrap());
+        assert_eq!(calls,1);
+        assert_eq!(prefs.trigger_clicks,!original);
+        assert!(!commit_trigger_clicks(&mut prefs,original,|_|panic!("stale row must not save")).unwrap());
+    }
+
 
     #[test]
     fn w46_notification_matrix_moves_every_real_cell_once_without_rewriting_policy() {
