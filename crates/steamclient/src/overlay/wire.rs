@@ -160,6 +160,8 @@ pub enum ToGame {
 pub enum RenderLane {
     HalfRate,
     FramePacing,
+    /// Read-only observation, never a feature admission or setting.
+    PresentIntervals,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RenderTicket {
@@ -178,6 +180,9 @@ pub enum RenderAdmission {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RenderReply {
+    /// Consecutive successful present-call intervals, oldest first. This is
+    /// not a physical scanout timestamp or a frame-pacing admission.
+    PresentIntervals { last_sequence: u64, count: u8, intervals_us: [u32; PRESENT_CAP] },
     Admission(RenderLane, RenderAdmission),
     Shaded {
         submit_sequence: u64,
@@ -229,10 +234,14 @@ impl RenderLane {
 }
 pub fn supported_target(lane: RenderLane, n: u32) -> bool {
     match lane {
+        RenderLane::PresentIntervals => n == 0,
         RenderLane::HalfRate => n <= 1,
         RenderLane::FramePacing => n == 0 || (24..=120).contains(&n),
     }
 }
+pub const PRESENT_CAP: usize = 32;
+pub const PRESENT_TTL_US: u32 = 1_500_000;
+const PROBE_V1: &[u8; 4] = b"ATP\x01";
 const VK_V1: &[u8; 4] = b"AVK\x01";
 pub fn credential_socket(host_pid: u32, connection: u64) -> String {
     format!("aurora.managed.v1.{host_pid:08x}.{connection:016x}")
@@ -365,6 +374,12 @@ impl FromGame {
                 w.u8(RENDER_REPLY);
                 ticket.write(&mut w);
                 match *reply {
+                    RenderReply::PresentIntervals { last_sequence, count, intervals_us } => {
+                        w.u8(3);
+                        w.u64(last_sequence);
+                        w.u8(count);
+                        for &us in intervals_us.iter().take(usize::from(count)) { w.u32(us); }
+                    }
                     RenderReply::Admission(lane, status) => {
                         w.u8(0);
                         w.u8(lane as u8);
@@ -536,6 +551,18 @@ impl FromGame {
             RENDER_REPLY => {
                 let t = RenderTicket::read(&mut r)?;
                 let reply = match r.u8()? {
+                    3 => {
+                        let last_sequence = r.nonzero()?;
+                        let count = r.u8()?;
+                        if count == 0 || usize::from(count) > PRESENT_CAP
+                            || last_sequence <= u64::from(count) { return Err(bad()); }
+                        let mut intervals_us = [0; PRESENT_CAP];
+                        for us in &mut intervals_us[..usize::from(count)] {
+                            *us = r.u32()?;
+                            if *us == 0 || *us >= PRESENT_TTL_US { return Err(bad()); }
+                        }
+                        RenderReply::PresentIntervals { last_sequence, count, intervals_us }
+                    }
                     0 => RenderReply::Admission(
                         RenderLane::read(&mut r)?,
                         match r.u8()? {
@@ -654,6 +681,7 @@ impl ToGame {
             ToGame::TakeScreenshot => 1,
             ToGame::RenderChallenge { .. } => 13,
             ToGame::RenderWelcome(_) => 9,
+            ToGame::RenderRequest { lane: RenderLane::PresentIntervals, .. } => 55,
             ToGame::RenderRequest { .. } => 46,
         };
         let mut w = W(Vec::with_capacity(capacity));
@@ -718,6 +746,14 @@ impl ToGame {
                 w.u8(RENDER_WELCOME);
                 w.u64(*c);
             }
+            ToGame::RenderRequest { ticket, lane: RenderLane::PresentIntervals, target: 0 } => {
+                // A v1 native peer reads both zero VKs and changes nothing.
+                // No new reply can be sent without an explicit native-host probe.
+                w.u8(CONFIG);
+                w.u8(0); w.u32(0); w.u8(0); w.u32(0);
+                w.0.extend_from_slice(PROBE_V1);
+                ticket.write(&mut w);
+            }
             ToGame::RenderRequest {
                 ticket,
                 lane,
@@ -780,12 +816,17 @@ impl ToGame {
                 ToGame::Frame { pixels_per_point, cursor, set, free, meshes }
             }
             SET_OPEN => ToGame::SetOpen(r.u8()? != 0),
-            CONFIG => ToGame::Config {
-                overlay_mods: r.u8()?,
-                overlay_vk: r.u32()?,
-                shot_mods: r.u8()?,
-                shot_vk: r.u32()?,
-            },
+            CONFIG => {
+                let (overlay_mods, overlay_vk, shot_mods, shot_vk) =
+                    (r.u8()?, r.u32()?, r.u8()?, r.u32()?);
+                if (overlay_mods, overlay_vk, shot_mods, shot_vk) == (0, 0, 0, 0)
+                    && r.0.starts_with(PROBE_V1) {
+                    r.take(PROBE_V1.len())?;
+                    let ticket = RenderTicket::read(&mut r)?;
+                    r.end()?;
+                    ToGame::RenderRequest {ticket, lane: RenderLane::PresentIntervals, target: 0}
+                } else { ToGame::Config { overlay_mods, overlay_vk, shot_mods, shot_vk } }
+            }
             RENDER_CHALLENGE => {
                 let host_pid = r.u32()?;
                 let connection = r.nonzero()?;
@@ -847,6 +888,27 @@ pub fn read_message(r: &mut impl Read) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn uiw35_present_extension_is_optional_bounded_and_keeps_legacy_fps() {
+        use super::*;
+        let t = RenderTicket { connection_generation: 1, launch_generation: 2,
+            output_generation: 3, chain_generation: 4, request_id: 5 };
+        let q = ToGame::RenderRequest { ticket: t, lane: RenderLane::PresentIntervals, target: 0 };
+        let b = q.encode();
+        assert_eq!(&b[..11], &[CONFIG,0,0,0,0,0,0,0,0,0,0]); // v1 native VK 0 = unchanged.
+        assert_eq!(ToGame::decode(&b).unwrap(), q);
+        assert!(ToGame::decode(&b[..b.len()-1]).is_err());
+        assert_eq!(FromGame::Fps(60).encode(), [5,60,0,0,0]);
+        let mut d = [0; PRESENT_CAP]; d[..3].copy_from_slice(&[8_000,24_000,64_000]);
+        let reply = FromGame::RenderReply(t, RenderReply::PresentIntervals {
+            last_sequence: 10, count: 3, intervals_us: d });
+        let good = reply.encode(); assert_eq!(FromGame::decode(&good).unwrap(), reply);
+        let mut bad_count = good.clone(); bad_count[50] = (PRESENT_CAP + 1) as u8;
+        assert!(FromGame::decode(&bad_count).is_err());
+        let mut zero = good.clone(); zero[51..55].fill(0);
+        assert!(FromGame::decode(&zero).is_err());
+        assert!(FromGame::decode(&good[..good.len()-1]).is_err());
+    }
     #[test]
     fn versioned_layer_preserves_legacy_hello_and_never_upgrades_unknown_versions() {
         use super::*;
