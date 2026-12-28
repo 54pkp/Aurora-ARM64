@@ -6935,3 +6935,11 @@
 "Shortcut already in use" = "快捷键已被占用"
 "Unbind" = "解除绑定"
 "Virtual" = "虚拟"
+
+# W50: managed Steam Networking privacy choices and future-session confirmation
+"Allow games to share my IP address using Steam Networking for faster connections." = "允许游戏通过 Steam 网络共享我的 IP 地址，以加快连接速度。"
+"Applies only to future managed game launches; existing privacy protections still apply." = "仅适用于之后启动的受管游戏；现有隐私保护继续生效。"
+"Confirm broader network address sharing" = "确认扩大网络地址共享权限"
+"Confirmed friends only" = "仅限已确认好友"
+"More" = "更多"
+"Steam Networking" = "Steam 网络"
