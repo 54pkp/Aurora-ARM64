@@ -55,9 +55,17 @@ pub fn devices() -> Devices {
     })
 }
 
-/// Gets each 20 ms from the microphone. Must return promptly.
+/// Gets one complete 48 kHz mono frame (960 samples / 20 ms) from the
+/// microphone. The borrowed samples do not outlive this call. Return promptly:
+/// no waits on an actor, network, UI or a shared audio queue. Stream opens and
+/// subsequent capture authorization remain the owning Engine's responsibility.
 pub type OnFrame = Box<dyn FnMut(&[f32]) + Send>;
-/// Fills the next 20 ms for the speakers. Must return promptly.
+/// Fills the next 20 ms for the speakers. System clears the scratch frame to
+/// silence before the callback; a partial/empty fill never replays its tail.
+/// Return promptly. Startup silence and a complete pipe transfer alone are
+/// not a service-route proof or a physical audio-loopback measurement.
+/// An already-admitted callback/write can finish during irreversible stream
+/// retirement; the caller still owns the exact current call/generation.
 pub type Pull = Box<dyn FnMut(&mut [f32]) + Send>;
 
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
