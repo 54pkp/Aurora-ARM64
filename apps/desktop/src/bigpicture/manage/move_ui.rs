@@ -468,6 +468,24 @@ fn move_origin(visit: Visit, copy: &ReviewedCopy, destination: &Path) -> Id {
         .with(destination)
 }
 
+/// The row's stable navigation ID deliberately outlives mount changes.
+/// Returning from a review may use it only with the original selection.
+#[derive(Clone)]
+struct MoveReturn {
+    origin: Id,
+    selection: Selection,
+}
+
+impl MoveReturn {
+    fn matches(&self, origin: Id, selection: Option<&Selection>) -> bool {
+        self.origin == origin && selection == Some(&self.selection)
+    }
+}
+
+fn move_return_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-manage-move-return", ctx.viewport_id()))
+}
+
 pub(super) struct StartMoveReview {
     visit: Visit,
     opened_frame: u64,
@@ -1390,6 +1408,10 @@ fn authenticated_move(f: &Frame) -> bool {
         && f.app.state.phase == client::state::Phase::LoggedIn
 }
 
+fn move_rescan_id(scope: &TargetScope) -> Id {
+    Id::unique(("manage-move-rescan", scope.owner, scope.game))
+}
+
 fn draw_move_rescan(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, scope: &TargetScope,
     busy: bool, inhibit: bool, y: &mut f32, left: f32, width: f32,
@@ -1403,7 +1425,7 @@ fn draw_move_rescan(
     let cooldown = visit.requested_at.is_some_and(|at| f.now < at + 1.0);
     let visible = ui.is_enabled() && !bp.launch_dialog && bp.menu.is_none()
         && bp.quick_access.is_none() && super::super::handoff::focused(ctx);
-    let id = Id::unique(("manage-move-rescan", scope.owner, scope.game));
+    let id = move_rescan_id(scope);
     let (h, gap) = move_row_metrics(f.is_steam_skin(), f.s);
     let rect = Rect::from_min_size(pos2(left, *y), vec2(width, h));
     let status = if busy { t!("Busy") } else if cooldown { t!("Scan requested") } else { "" };
@@ -2284,6 +2306,11 @@ pub(super) fn show(
     let failure_key = move_failure_key(ui.ctx());
     let failure = ui.ctx().data(|d| d.get_temp::<MoveFailure>(failure_key))
         .filter(|notice| notice.wake == visit.wake);
+    let return_anchor = next.and_then(|_| {
+        let key = move_return_key(ui.ctx());
+        ui.ctx().data(|data| data.get_temp::<MoveReturn>(key))
+    });
+    let mut returned_to_drive = false;
     let mut ready = Vec::new();
     let mut missing_destination = false;
     if targets.is_empty() {
@@ -2351,11 +2378,14 @@ pub(super) fn show(
         // Preserve the stable navigation row used by Properties. Pointer
         // consent is independently tracked below against the copy and mount.
         let action_row = Id::unique(("bp-manage-move", id, &dest));
-        if next == Some(origin) {
+        if next == Some(origin)
+            && return_anchor.as_ref().is_some_and(|anchor| anchor.matches(origin, choice.as_ref().ok()))
+        {
             bp.preferred = Some(action_row);
             bp.focus.current = Some(action_row);
             bp.focus.by_pointer = false;
             bp.focus.pause_frame();
+            returned_to_drive = true;
         }
         let (hit, row_rect) = draw_move_target_row(bp, ui, f, action_row,
             left, *y, width, move_h, &t!("Move to {path}", path = caption), &status);
@@ -2425,6 +2455,9 @@ pub(super) fn show(
                 selection,
                 same_mount,
             };
+            let return_key = move_return_key(ui.ctx());
+            let anchor = MoveReturn { origin: review.origin(), selection: review.selection.clone() };
+            ui.ctx().data_mut(|data| data.insert_temp(return_key, anchor));
             bp.manage.next_focus = Some(review.button("cancel"));
             bp.manage.review = Some(Review::Start(review));
             bp.focus.take_press();
@@ -2450,7 +2483,17 @@ pub(super) fn show(
             t!("Reconnect missing or changed drives, then rescan libraries."),
             w::font(17.0 * s), color, width, usize::MAX).bottom() + 8.0 * s;
     }
-    let inhibit_rescan = had_review || bp.manage.review.is_some();
+    if next.is_some() && !returned_to_drive && interactable && authenticated_move(f) {
+        // Missing, reinserted or replaced media may keep the old display
+        // path. Return to the non-mutating rescan row, not that lookalike.
+        let rescan = move_rescan_id(&scope);
+        bp.preferred = Some(rescan);
+        bp.focus.current = Some(rescan);
+        bp.focus.by_pointer = false;
+        bp.focus.take_press();
+        bp.focus.pause_frame();
+    }
+    let inhibit_rescan = next.is_some() || had_review || bp.manage.review.is_some();
     draw_move_rescan(bp, ui, f, &scope, busy, inhibit_rescan, y, left, width);
     if let Some(note) = focused_note {
         let c_dim = if f.is_steam_skin() {
@@ -2529,6 +2572,32 @@ fn w39_move_return_does_not_follow_target_copy_or_visit() {
     assert_ne!(origin, move_origin(visit, &alternate, card));
     let refreshed = ReviewedCopy { updated: Some(13), ..copy.clone() };
     assert_ne!(origin, move_origin(visit, &refreshed, card));
+}
+
+#[cfg(test)]
+#[test]
+fn w47_move_return_refuses_same_path_on_a_replacement_mount() {
+    fn volume(path: &str, mount: u64) -> LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root": path, "canonical": path, "boot": "fixture-boot",
+            "mount": mount, "unique_mount": mount, "mount_point": path,
+            "device": mount, "root_inode": 1, "apps_inode": 2, "apps_device": mount
+        })).unwrap()
+    }
+
+    let select = |mount| Selection::selected(
+        volume("/fixture/source", 10), volume("/fixture/same-name", mount),
+    ).unwrap();
+    let visit = w39_example_visit();
+    let copy = w39_example_copy();
+    let path = Path::new("/fixture/same-name");
+    let origin = move_origin(visit, &copy, path);
+    let return_anchor = MoveReturn { origin, selection: select(20) };
+    assert!(return_anchor.matches(origin, Some(&select(20))));
+    assert!(!return_anchor.matches(origin, Some(&select(21))));
+    assert!(!return_anchor.matches(origin, None));
+    let other_visit = move_origin(Visit { epoch: visit.epoch + 1, ..visit }, &copy, path);
+    assert!(!return_anchor.matches(other_visit, Some(&select(20))));
 }
 
 #[cfg(test)]

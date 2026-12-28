@@ -391,9 +391,39 @@ fn confirmation(selected: Option<Id>, ready: bool, shortcut: bool, platform: &st
     }
 }
 
-// Discovery may omit the path altogether or retain it with a failed probe.
-fn withdraw_missing_approval(picker: &mut Picker, choice: &mut PathBuf, probe: Option<&Probe>) {
-    if !choice.as_os_str().is_empty() && probe.is_none_or(Result::is_err) {
+type InstallVisit = (model::SteamId, u64, u64, AppId);
+
+#[derive(Clone, Copy)]
+struct InstallConnection {
+    visit: InstallVisit,
+    needs_readback: bool,
+}
+
+impl InstallConnection {
+    fn new(visit: InstallVisit) -> Self {
+        Self { visit, needs_readback: false }
+    }
+
+    /// Wait out an already running read before requesting a fresh one. Its
+    /// result can never be used directly as the post-reconnect readback.
+    fn observe(&mut self, online: bool, settled: bool) -> bool {
+        if !online {
+            self.needs_readback = true;
+            return false;
+        }
+        if settled {
+            std::mem::take(&mut self.needs_readback)
+        } else {
+            false
+        }
+    }
+}
+
+fn withdraw_unavailable_approval(
+    picker: &mut Picker, choice: &mut PathBuf, probe: Option<&Probe>, usable: bool,
+) {
+    let continuous = usable && probe.is_some_and(|probe| picker.marks_selected(choice, choice, probe));
+    if !choice.as_os_str().is_empty() && !continuous {
         let intended = choice.clone();
         picker.select(choice, &intended, &Err(StorageError::ConfirmationRequired));
     }
@@ -493,10 +523,37 @@ pub(crate) fn locations(
     }
     let refresh = Id::unique(("bp-install-refresh", id));
     let owner = f.app.state.steam_id;
-    let active = owner != 0 && !f.app.demo && !f.app.exiting
-        && bp.page() == Page::Install(id)
-        && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.online() && accepts(bp, ui);
-    let input_active = active && ui.ctx().current_pass_index() == 0;
+    let owner_view = owner != 0 && !f.app.demo && !f.app.exiting && bp.page() == Page::Install(id);
+    let online = f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.online();
+    let first_pass = ui.ctx().current_pass_index() == 0;
+    let connection_key = Id::unique(("bp-install-connection", ui.ctx().viewport_id()));
+    let visit = (owner, f.app.state.launch_epoch, bp.page_focus_epoch, id);
+    let (recheck, connection_pending) = ui.ctx().data_mut(|data| {
+        let mut connection = data.get_temp::<InstallConnection>(connection_key)
+            .filter(|connection| connection.visit == visit)
+            .unwrap_or_else(|| InstallConnection::new(visit));
+        let recheck = owner_view && first_pass && connection.observe(online, picker.rows.get().is_some());
+        if owner_view && first_pass {
+            data.insert_temp(connection_key, connection);
+        }
+        (recheck, connection.needs_readback)
+    });
+    if owner_view && first_pass && (!online || recheck)
+        && let Some((app, path, ..)) = bp.install.as_mut()
+        && *app == id && path.as_path() == chosen
+    {
+        withdraw_unavailable_approval(picker, path, None, false);
+        if recheck {
+            picker.refresh(ui, owner, &f.app.local.steam_root, &f.app.local.libraries, path, true);
+            ui.ctx().request_repaint();
+        }
+    }
+    if owner_view && !online {
+        *y = paint::wrapped(ui.painter(), pos2(left, *y), t!("Go online to install this game."),
+            w::font(18.0 * s), c_away, width, usize::MAX).bottom() + 8.0 * s;
+    }
+    let active = owner_view && online && !connection_pending && accepts(bp, ui);
+    let input_active = active && first_pass;
     let platform = bp
         .install
         .as_ref()
@@ -547,7 +604,11 @@ pub(crate) fn locations(
         // Even the same card returning at the same path must be picked again.
         let listed = entries.iter().find(|(path, _)| path == chosen);
         if let Some((_, path, ..)) = bp.install.as_mut() && path.as_path() == chosen {
-            withdraw_missing_approval(picker, path, listed.map(|(_, probe)| probe));
+            let usable = listed.is_some_and(|(path, probe)| {
+                !f.app.local.incomplete_scans.contains(path)
+                    && probe.as_ref().is_ok_and(|(_, space)| preflight_space(*space, estimated_bytes).is_ok())
+            });
+            withdraw_unavailable_approval(picker, path, listed.map(|(_, probe)| probe), usable);
         }
         if steam_skin && active && !shown && !bp.focus.moved && !bp.focus.by_pointer
             && bp.focus.current == Some(refresh)
@@ -1562,7 +1623,7 @@ mod tests {
         let mut choice = PathBuf::new();
         let mut picker = Picker::default();
         picker.select(&mut choice, sd, &fixture("/media/test/SD", 3));
-        withdraw_missing_approval(&mut picker, &mut choice, None);
+        withdraw_unavailable_approval(&mut picker, &mut choice, None, false);
         assert!(!picker.marks_selected(&choice, sd, &fixture("/media/test/SD", 3)));
         let card = fixture("/media/test/SD", 4);
         assert_eq!(choice, sd);
@@ -1576,6 +1637,32 @@ mod tests {
         rows.add(key, true, picker.marks_selected(&choice, sd, &card));
         assert!(matches!(confirmation(rows.selected, true, false, "linux"), Location::Stable(_)));
         assert!(!picker.marks_selected(&choice, sd, &fixture("/media/test/SD", 5)));
+
+        // A different medium may take over the same path without an absent
+        // entry; when the original returns its old approval must stay dead.
+        withdraw_unavailable_approval(&mut picker, &mut choice, Some(&fixture("/media/test/SD", 5)), true);
+        assert_eq!(choice, sd);
+        assert!(!picker.marks_selected(&choice, sd, &card));
+        picker.select(&mut choice, sd, &card);
+        withdraw_unavailable_approval(&mut picker, &mut choice, Some(&card), true);
+        assert!(picker.marks_selected(&choice, sd, &card));
+        withdraw_unavailable_approval(&mut picker, &mut choice, Some(&card), false);
+        assert!(!picker.marks_selected(&choice, sd, &card));
+    }
+
+    #[test]
+    fn w47_install_reconnect_waits_for_a_new_probe_and_only_restarts_once() {
+        let visit = (7, 9, 11, 17);
+        let mut online = InstallConnection::new(visit);
+        assert!(!online.observe(true, true));
+        assert!(!online.observe(false, false));
+        assert!(online.needs_readback);
+        assert!(!online.observe(true, false));
+        assert!(online.needs_readback);
+        assert!(online.observe(true, true));
+        assert!(!online.needs_readback);
+        assert!(!online.observe(true, true));
+        assert!(!InstallConnection::new((7, 9, 12, 17)).observe(true, true));
     }
 
     #[test]
