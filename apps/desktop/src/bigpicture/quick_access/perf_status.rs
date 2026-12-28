@@ -2665,10 +2665,12 @@ fn w19_qam_steam_battery_controls_then_telemetry_and_default_keeps_its_order() {
                 };
                 render_performance_heading(&mut rows, &battery, &battery_text, None, |rows| {
                     profile_calls += 1;
-                    let _ = super::qa_notch_slider(
-                        rows, super::Step { item: None, delta: 0 }, "perf-profile-overlay", icons::EYE,
+                    let change = super::perf_profile::profile_notch_slider(
+                        rows, super::Step { item: None, delta: 0 },
+                        super::perf_profile::ProfileNotch::OverlayLevel,
                         title, "2", 5, 2, Some(&labels),
                     );
+                    assert_eq!(change, None, "layout-only fixture has no edit intent");
                     true
                 });
                 render_thermals(&mut rows, &thermal);

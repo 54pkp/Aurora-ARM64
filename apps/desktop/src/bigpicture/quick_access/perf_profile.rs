@@ -3731,7 +3731,7 @@ impl Panel {
                             let labels: Vec<String> = targets.iter().map(|v| telemetry_quantity(v, "MHz")).collect();
                             let ticks: Vec<&str> = labels.iter().map(String::as_str).collect();
                             let value = telemetry_quantity(targets[index], "MHz");
-                            if let Some(i) = qa_notch_slider(rows, step, "perf-gpu-mhz", icons::SLIDERS,
+                            if let Some(i) = profile_notch_slider(rows, step, ProfileNotch::GpuClock,
                                 t!("GPU clock target"), &value, targets.len(), index,
                                 (targets.len() <= 8).then_some(ticks.as_slice()))
                                 && toggled.is_none()
@@ -3974,7 +3974,7 @@ impl Panel {
                 let filters = ScalingFilter::PRIMARY_FILTERS;
                 let integer = profile.scaling_filter == ScalingFilter::Integer;
                 let primary = if let Some(selected) = filters.iter().position(|f| *f == profile.scaling_filter) {
-                    qa_notch_slider(rows, step, "perf-profile-scaling", icons::SPARKLE, t!("Scaling filter"),
+                    profile_notch_slider(rows, step, ProfileNotch::ScalingFilter, t!("Scaling filter"),
                         primary_filter_label(profile.scaling_filter), filters.len(), selected,
                         Some(&filters.map(primary_filter_label))).and_then(|i| filters.get(i).copied())
                 } else {
@@ -5946,6 +5946,28 @@ struct ProfileHeaderEdit {
     apply: Option<ArmadaPowerProfile>,
     refresh_sync: Option<PanelRefreshSyncPlan>,
     displayed_armada: ArmadaPowerProfile,
+}
+
+pub(super) enum ProfileNotch {
+    GpuClock,
+    ScalingFilter,
+    OverlayLevel,
+}
+
+// This closed set takes the performance-track input route, not the
+// Display/Colors receipt route. The revision there is a device-color
+// readback, not an AppID, profile ID or GPU capability generation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn profile_notch_slider(
+    rows: &mut DrawerRows<'_>, step: Step, control: ProfileNotch, label: &str,
+    value: &str, count: usize, selected: usize, labels: Option<&[&str]>,
+) -> Option<usize> {
+    let (key, icon) = match control {
+        ProfileNotch::GpuClock => ("perf-gpu-mhz", icons::SLIDERS),
+        ProfileNotch::ScalingFilter => ("perf-profile-scaling", icons::SPARKLE),
+        ProfileNotch::OverlayLevel => ("perf-profile-overlay", icons::EYE),
+    };
+    qa_notch_slider(rows, step, key, icon, label, value, count, selected, labels, None)
 }
 
 fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut ProfileStore, active_app: Option<AppId>) -> bool {
