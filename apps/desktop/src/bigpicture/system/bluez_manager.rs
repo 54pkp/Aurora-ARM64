@@ -973,68 +973,270 @@ impl PairBinding {
     }
 }
 
-/// Bounded 15-second Bluetooth discovery session handle.
-///
-/// Dropping the handle (or calling [`Self::stop`]) sets the cancellation flag so
-/// the background `bluetoothctl scan on` worker stops cleanly on panel leave or
-/// timer expiry.
-#[derive(Debug)]
-pub struct BluetoothScanSession {
-    started_at: Instant,
-    duration: Duration,
-    stop_flag: Arc<AtomicBool>,
+/// Native Bluetooth discovery starts only after the dedicated BlueZ call succeeds.
+const SCAN_START_LIMIT: Duration = Duration::from_secs(6);
+const SCAN_STOP_LIMIT: Duration = Duration::from_secs(3);
+const SCAN_TOTAL_LIMIT: Duration = Duration::from_secs(SCAN_TIMEOUT_SECS + 6 + 3);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiscoveryOutcome {
+    Ended,
+    Cancelled,
+    Blocked,
+    Unavailable,
+    StartRejected,
+    StartTimedOut,
+    AdapterChanged,
+    StopUnconfirmed,
+    TimedOut,
 }
 
-impl BluetoothScanSession {
-    /// Start a new scan session clamped to `1..=SCAN_TIMEOUT_SECS` seconds.
-    pub fn new(duration: Duration) -> Self {
-        let clamped = duration
-            .max(Duration::from_secs(1))
-            .min(Duration::from_secs(SCAN_TIMEOUT_SECS));
-        Self {
-            started_at: Instant::now(),
-            duration: clamped,
-            stop_flag: Arc::new(AtomicBool::new(false)),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiscoveryStatus {
+    Starting,
+    Started { at: Instant, deadline: Instant },
+    Stopping,
+    Terminal(DiscoveryOutcome),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiscoveryBinding {
+    generation: u64,
+    adapter: String,
+    owner: String,
+    connection: String,
+}
+
+impl DiscoveryBinding {
+    fn adapter_removed(&self, path: &str, adapter_interface: bool) -> bool {
+        path == self.adapter && adapter_interface
+    }
+
+    fn owner_replaced(&self, service: &str, current: &str) -> bool {
+        service == "org.bluez" && current != self.owner
+    }
+}
+
+#[derive(Debug)]
+struct DiscoveryState {
+    status: DiscoveryStatus,
+    binding: Option<DiscoveryBinding>,
+    owns_discovery: bool,
+    stop_sent: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct BluetoothDiscovery {
+    generation: u64,
+    requested_at: Instant,
+    duration: Duration,
+    state: std::sync::Mutex<DiscoveryState>,
+    wake_stop: tokio::sync::Notify,
+}
+
+impl BluetoothDiscovery {
+    fn locked(&self) -> std::sync::MutexGuard<'_, DiscoveryState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub(crate) fn startup_deadline(&self) -> Instant {
+        self.requested_at + SCAN_START_LIMIT
+    }
+
+    fn total_deadline(&self) -> Instant {
+        self.requested_at + SCAN_TOTAL_LIMIT
+    }
+
+    fn bind(&self, binding: DiscoveryBinding) -> bool {
+        let mut state = self.locked();
+        if binding.generation != self.generation
+            || binding.adapter != "/org/bluez/hci0"
+            || binding.owner.is_empty()
+            || binding.connection.is_empty()
+            || state.status != DiscoveryStatus::Starting
+            || state.binding.is_some()
+        {
+            return false;
+        }
+        state.binding = Some(binding);
+        true
+    }
+
+    fn can_start(&self, binding: &DiscoveryBinding) -> bool {
+        let state = self.locked();
+        state.status == DiscoveryStatus::Starting && state.binding.as_ref() == Some(binding)
+    }
+
+    // Called only after this connection's successful StartDiscovery reply.
+    // Even a success arriving during cancellation owns a session to clean up.
+    fn accept_started(&self, binding: &DiscoveryBinding, at: Instant) -> Option<Instant> {
+        let mut state = self.locked();
+        if state.binding.as_ref() != Some(binding) || state.owns_discovery
+            || matches!(state.status, DiscoveryStatus::Terminal(_))
+        {
+            return None;
+        }
+        state.owns_discovery = true;
+        if state.status != DiscoveryStatus::Starting
+            || at < self.requested_at || at >= self.startup_deadline()
+        {
+            return None;
+        }
+        let deadline = at + self.duration;
+        state.status = DiscoveryStatus::Started { at, deadline };
+        Some(deadline)
+    }
+
+    // No Stop on a foreign connection, a rejection, or a second attempt.
+    fn claim_stop(&self, binding: &DiscoveryBinding) -> bool {
+        let mut state = self.locked();
+        if state.binding.as_ref() != Some(binding) || !state.owns_discovery || state.stop_sent
+            || matches!(state.status, DiscoveryStatus::Terminal(_))
+        {
+            return false;
+        }
+        state.stop_sent = true;
+        state.status = DiscoveryStatus::Stopping;
+        true
+    }
+
+    pub(crate) fn was_stopped(&self) -> bool {
+        self.locked().status == DiscoveryStatus::Stopping
+    }
+
+    fn stop(&self) {
+        let mut state = self.locked();
+        if !matches!(state.status, DiscoveryStatus::Stopping | DiscoveryStatus::Terminal(_)) {
+            state.status = DiscoveryStatus::Stopping;
+            // Unlike notify_waiters, the permit survives a cancel arriving
+            // before the worker has started awaiting its stop signal.
+            self.wake_stop.notify_one();
         }
     }
 
-    /// Start a new scan session with the default 15-second upper bound.
+    pub(crate) fn finish(&self, outcome: DiscoveryOutcome) {
+        let mut state = self.locked();
+        if matches!(state.status, DiscoveryStatus::Terminal(_)) {
+            return;
+        }
+        let outcome = if state.status == DiscoveryStatus::Stopping && !state.owns_discovery {
+            DiscoveryOutcome::Cancelled
+        } else {
+            outcome
+        };
+        state.status = DiscoveryStatus::Terminal(outcome);
+    }
+
+    fn status_at(&self, now: Instant) -> DiscoveryStatus {
+        match self.locked().status {
+            terminal @ DiscoveryStatus::Terminal(_) => terminal,
+            _ if now >= self.total_deadline() => {
+                DiscoveryStatus::Terminal(DiscoveryOutcome::TimedOut)
+            }
+            DiscoveryStatus::Started { deadline, .. } if now >= deadline => DiscoveryStatus::Stopping,
+            state => state,
+        }
+    }
+}
+
+/// Per-page handle. The worker owns only its own request and dedicated bus
+/// connection; dropping this handle cancels it without publishing to a later page.
+#[derive(Debug)]
+pub struct BluetoothScanSession(Arc<BluetoothDiscovery>);
+
+impl BluetoothScanSession {
+    fn new(duration: Duration) -> Self {
+        Self::at(duration, Instant::now())
+    }
+
+    fn at(duration: Duration, requested_at: Instant) -> Self {
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        Self(Arc::new(BluetoothDiscovery {
+            generation: NEXT_GENERATION.fetch_add(1, AtomicOrdering::Relaxed),
+            requested_at,
+            duration: duration.clamp(Duration::from_secs(1), Duration::from_secs(SCAN_TIMEOUT_SECS)),
+            state: std::sync::Mutex::new(DiscoveryState {
+                status: DiscoveryStatus::Starting,
+                binding: None,
+                owns_discovery: false,
+                stop_sent: false,
+            }),
+            wake_stop: tokio::sync::Notify::new(),
+        }))
+    }
+
     pub fn new_default() -> Self {
         Self::new(Duration::from_secs(SCAN_TIMEOUT_SECS))
     }
 
-    /// Cloneable cancellation flag shared with the background scan worker.
-    pub fn stop_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.stop_flag)
+    pub(crate) fn worker(&self) -> Arc<BluetoothDiscovery> {
+        Arc::clone(&self.0)
     }
 
-    /// Remaining scan seconds at `now` (`0` when stopped or expired).
-    pub fn remaining_secs_at(&self, now: Instant) -> u64 {
-        if self.is_expired_at(now) { return 0; }
-        let rem = self.duration.saturating_sub(now.saturating_duration_since(self.started_at));
-        rem.as_secs().saturating_add(u64::from(rem.subsec_nanos() > 0))
+    pub(crate) fn status_at(&self, now: Instant) -> DiscoveryStatus {
+        self.0.status_at(now)
     }
 
-    /// Returns `true` if the scan window has elapsed or was explicitly stopped.
-    pub fn is_expired_at(&self, now: Instant) -> bool {
-        if now.saturating_duration_since(self.started_at) >= self.duration { self.stop(); }
-        self.stop_flag.load(AtomicOrdering::Acquire)
-    }
-
-    /// Returns `true` while the scan is still within its bounded window and not stopped.
-    pub fn is_active(&self) -> bool {
-        !self.is_expired_at(Instant::now())
-    }
-
-    /// Signal the background scan worker to stop immediately.
     pub fn stop(&self) {
-        self.stop_flag.store(true, AtomicOrdering::Release);
+        self.0.stop();
     }
 }
 
 impl Drop for BluetoothScanSession {
-    fn drop(&mut self) {
-        self.stop();
+    fn drop(&mut self) { self.stop(); }
+}
+
+/// Run the bounded worker sequence against one bound transport. The fake bus
+/// uses the same Start/Stop gating and never needs a real system connection.
+#[cfg(any(test, target_os = "linux"))]
+async fn drive_discovery(
+    request: &BluetoothDiscovery,
+    binding: &DiscoveryBinding,
+    start: impl std::future::Future<Output = bool> + Send,
+    stop: impl std::future::Future<Output = bool> + Send,
+    changed: impl Fn() + Send,
+) -> DiscoveryOutcome {
+    if !request.can_start(binding) {
+        return DiscoveryOutcome::Cancelled;
+    }
+    if Instant::now() >= request.startup_deadline() {
+        return DiscoveryOutcome::StartTimedOut;
+    }
+    // Do not cancel an in-flight Start on a user click. A real late OK still
+    // needs one Stop on this sender. On timeout, the private connection drops.
+    let expiry = tokio::time::Instant::from_std(request.startup_deadline());
+    match tokio::time::timeout_at(expiry, start).await {
+        Ok(true) => (),
+        Ok(false) => return DiscoveryOutcome::StartRejected,
+        Err(_) => return DiscoveryOutcome::StartTimedOut,
+    }
+    let acknowledged_at = Instant::now();
+    let until = request.accept_started(binding, acknowledged_at);
+    let outcome = if let Some(until) = until {
+        changed();
+        if request.was_stopped() {
+            DiscoveryOutcome::Cancelled
+        } else {
+            tokio::select! {
+                biased;
+                _ = request.wake_stop.notified() => DiscoveryOutcome::Cancelled,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(until)) => DiscoveryOutcome::Ended,
+            }
+        }
+    } else if request.was_stopped() {
+        DiscoveryOutcome::Cancelled
+    } else {
+        DiscoveryOutcome::StartTimedOut
+    };
+    if !request.claim_stop(binding) {
+        return DiscoveryOutcome::StopUnconfirmed;
+    }
+    changed();
+    let close_by = (Instant::now() + SCAN_STOP_LIMIT).min(request.total_deadline());
+    match tokio::time::timeout_at(tokio::time::Instant::from_std(close_by), stop).await {
+        Ok(true) => outcome,
+        _ => DiscoveryOutcome::StopUnconfirmed,
     }
 }
 
@@ -1369,26 +1571,98 @@ pub(crate) mod native {
         check_prop(bus, &path, DEVICE, property, want).await
     }
 
-    pub(crate) async fn scan(name: &str, stop: Arc<AtomicBool>) -> Result<(), String> {
-        // A failed/cancelled worker must not leave the panel counting down a
-        // discovery which no longer exists. This owns only this session's flag.
-        struct ScanEnded(Arc<AtomicBool>);
-        impl Drop for ScanEnded {
-            fn drop(&mut self) { self.0.store(true, AtomicOrdering::Release); }
-        }
-        let _ended = ScanEnded(Arc::clone(&stop));
-        let adapter = hci_path(name)?;
-        // Keep one unique bus sender for both discovery calls; closing the connection
-        // also releases only this application's discovery session.
-        let bus = Connection::system().await.map_err(|e| e.to_string())?;
-        if stop.load(AtomicOrdering::Acquire) { return Ok(()); }
-        bus.call_method(Some(SERVICE), adapter.as_str(), Some(ADAPTER), "StartDiscovery", &()).await.map_err(|e| e.to_string())?;
-        let deadline = Instant::now() + Duration::from_secs(SCAN_TIMEOUT_SECS);
-        while !stop.load(AtomicOrdering::Acquire) && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-        bus.call_method(Some(SERVICE), adapter.as_str(), Some(ADAPTER), "StopDiscovery", &()).await.map_err(|e| e.to_string())?;
-        Ok(())
+    async fn bluez_owner(bus: &Connection) -> Result<zbus::names::OwnedUniqueName, ()> {
+        let reply = bus.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"), "GetNameOwner", &(SERVICE,)).await.map_err(|_| ())?;
+        reply.body().deserialize().map_err(|_| ())
+    }
+
+    pub(crate) async fn scan(
+        name: &str,
+        request: &BluetoothDiscovery,
+        changed: impl Fn() + Send,
+    ) -> DiscoveryOutcome {
+        use futures_util::StreamExt;
+        use zbus::Proxy;
+
+        let Ok(adapter) = hci_path(name) else { return DiscoveryOutcome::Unavailable };
+        let expiry = tokio::time::Instant::from_std(request.startup_deadline());
+        let setup = tokio::time::timeout_at(expiry, async {
+            // A unique client connection for this request only. Scope loss or
+            // a missing Stop reply drops it to release only its own discovery.
+            let bus = Connection::system().await.map_err(|_| ())?;
+            let owner = bluez_owner(&bus).await?;
+            let object_manager = Proxy::new(&bus, owner.as_str(), "/",
+                "org.freedesktop.DBus.ObjectManager").await.map_err(|_| ())?;
+            let props = Proxy::new(&bus, owner.as_str(), adapter.as_str(), PROPS)
+                .await.map_err(|_| ())?;
+            let dbus = Proxy::new(&bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                "org.freedesktop.DBus").await.map_err(|_| ())?;
+            let removed = object_manager.receive_signal("InterfacesRemoved").await.map_err(|_| ())?;
+            let power = props.receive_signal_with_args("PropertiesChanged", &[(0, ADAPTER)])
+                .await.map_err(|_| ())?;
+            let owners = dbus.receive_signal_with_args("NameOwnerChanged", &[(0, SERVICE)])
+                .await.map_err(|_| ())?;
+            if bluez_owner(&bus).await? != owner { return Err(()); }
+            Ok((bus, owner, removed, power, owners))
+        }).await;
+        let (bus, owner, mut removed, mut power, mut owners) = match setup {
+            Ok(Ok(bound)) => bound,
+            Ok(Err(())) => return DiscoveryOutcome::Unavailable,
+            Err(_) => return DiscoveryOutcome::StartTimedOut,
+        };
+        let Some(connection) = bus.unique_name() else { return DiscoveryOutcome::Unavailable };
+        let binding = DiscoveryBinding {
+            generation: request.generation,
+            adapter: adapter.clone(),
+            owner: owner.as_str().to_owned(),
+            connection: connection.as_str().to_owned(),
+        };
+        if !request.bind(binding.clone()) { return DiscoveryOutcome::Cancelled; }
+        let scope_lost = async {
+            loop {
+                tokio::select! {
+                    msg = removed.next() => {
+                        let Some(msg) = msg else { break };
+                        let Ok((path, interfaces)) = msg.body().deserialize::<(OwnedObjectPath, Vec<String>)>() else { continue };
+                        if binding.adapter_removed(path.as_str(), interfaces.iter().any(|i| i == ADAPTER)) { break; }
+                    }
+                    msg = power.next() => {
+                        let Some(msg) = msg else { break };
+                        let Ok((interface, changed, invalidated)) = msg.body().deserialize::<(String, Properties, Vec<String>)>() else { continue };
+                        if interface == ADAPTER && (changed.get("Powered").is_some_and(|v| bool::try_from(v).ok() != Some(true))
+                            || invalidated.iter().any(|i| i == "Powered"))
+                        { break; }
+                    }
+                    msg = owners.next() => {
+                        let Some(msg) = msg else { break };
+                        let Ok((service, _, current)) = msg.body().deserialize::<(String, String, String)>() else { continue };
+                        if binding.owner_replaced(&service, &current) { break; }
+                    }
+                }
+            }
+        };
+        let start = async {
+            bus.call_method(Some(owner.as_str()), adapter.as_str(), Some(ADAPTER),
+                "StartDiscovery", &()).await.is_ok()
+        };
+        let stop = async {
+            bus.call_method(Some(owner.as_str()), adapter.as_str(), Some(ADAPTER),
+                "StopDiscovery", &()).await.is_ok()
+        };
+        // A vanished adapter/daemon is no longer our target. Drop the old
+        // private sender rather than calling Stop on a replacement adapter.
+        let overall = tokio::time::Instant::from_std(request.total_deadline());
+        let outcome = tokio::select! {
+            biased;
+            _ = scope_lost => DiscoveryOutcome::AdapterChanged,
+            _ = tokio::time::sleep_until(overall) => DiscoveryOutcome::TimedOut,
+            result = drive_discovery(request, &binding, start, stop, changed) => result,
+        };
+        // Close the dedicated connection explicitly when possible (including
+        // after an unconfirmed Stop); dropping it is the bounded fallback.
+        let _ = tokio::time::timeout_at(overall, bus.close()).await;
+        outcome
     }
 
     #[cfg(test)]
@@ -1640,10 +1914,13 @@ mod tests {
             assert!(!session.answer(prompt.id, BtPairDecision::SubmitPasskey(1)));
         }
         let scan = BluetoothScanSession::new_default();
-        let deadline = scan.started_at + Duration::from_secs(SCAN_TIMEOUT_SECS);
-        assert_eq!(scan.remaining_secs_at(deadline), 0);
-        assert!(scan.stop_flag().load(AtomicOrdering::Acquire));
-        assert_eq!(scan.remaining_secs_at(scan.started_at), 0, "expired handle cannot revive");
+        let worker = scan.worker();
+        assert_eq!(scan.status_at(Instant::now()), DiscoveryStatus::Starting);
+        scan.stop();
+        worker.finish(DiscoveryOutcome::Cancelled);
+        assert_eq!(scan.status_at(Instant::now()), DiscoveryStatus::Terminal(DiscoveryOutcome::Cancelled));
+        assert_eq!(scan.status_at(worker.requested_at), DiscoveryStatus::Terminal(DiscoveryOutcome::Cancelled),
+            "retired handle cannot revive");
         let rows = sample_rfkill();
         for action in ["block", "unblock"] {
             for target in ["1", "phy0", "all", "wifi", "bluetooth", "00"] {
@@ -1659,19 +1936,169 @@ mod tests {
 
     #[test]
     fn bounded_scan_session_clamps_to_15s_and_stops_on_drop() {
-        let session = BluetoothScanSession::new(Duration::from_secs(99));
-        let now = session.started_at;
-        assert_eq!(session.remaining_secs_at(now), SCAN_TIMEOUT_SECS);
-        assert!(!session.is_expired_at(now + Duration::from_secs(14)));
-        assert!(session.is_expired_at(now + Duration::from_secs(15)));
-
-        let flag = session.stop_flag();
-        assert!(flag.load(AtomicOrdering::Acquire), "the deadline also signals the worker");
-        let session = BluetoothScanSession::new_default();
-        let flag = session.stop_flag();
-        assert!(!flag.load(AtomicOrdering::Acquire));
+        let now = Instant::now();
+        let session = BluetoothScanSession::at(Duration::from_secs(99), now);
+        let worker = session.worker();
+        assert_eq!(worker.duration, Duration::from_secs(SCAN_TIMEOUT_SECS));
+        assert_eq!(session.status_at(now), DiscoveryStatus::Starting);
+        assert_eq!(session.status_at(now + SCAN_TOTAL_LIMIT),
+            DiscoveryStatus::Terminal(DiscoveryOutcome::TimedOut));
+        assert!(!worker.was_stopped());
         drop(session);
-        assert!(flag.load(AtomicOrdering::Acquire));
+        assert!(worker.was_stopped(), "leaving the page cancels just this worker");
+    }
+}
+
+#[cfg(test)]
+mod w22_bluetooth_discovery_tests {
+    use super::*;
+
+    fn binding(request: &BluetoothDiscovery, connection: &str) -> DiscoveryBinding {
+        DiscoveryBinding {
+            generation: request.generation,
+            adapter: "/org/bluez/hci0".into(),
+            owner: ":1.100".into(),
+            connection: connection.into(),
+        }
+    }
+
+    #[test]
+    fn worker_acknowledgement_is_the_only_origin_of_the_fifteen_second_window() {
+        let t0 = Instant::now();
+        let scan = BluetoothScanSession::at(Duration::from_secs(99), t0);
+        let request = scan.worker();
+        let binding = binding(&request, ":1.8");
+        assert!(request.bind(binding.clone()));
+        assert_eq!(scan.status_at(t0), DiscoveryStatus::Starting);
+        assert_eq!(scan.status_at(t0 + Duration::from_secs(2)), DiscoveryStatus::Starting);
+        let at = t0 + Duration::from_secs(3);
+        let deadline = t0 + Duration::from_secs(18);
+        assert_eq!(request.accept_started(&binding, at), Some(deadline));
+        assert_eq!(scan.status_at(t0 + Duration::from_secs(5)),
+            DiscoveryStatus::Started { at, deadline });
+        assert_eq!(deadline.saturating_duration_since(t0 + Duration::from_secs(5)).as_secs(), 13);
+        assert_eq!(request.accept_started(&binding, t0 + Duration::from_secs(5)), None);
+        assert_eq!(scan.status_at(deadline), DiscoveryStatus::Stopping);
+        assert!(request.claim_stop(&binding));
+        assert!(!request.claim_stop(&binding));
+        request.finish(DiscoveryOutcome::Ended);
+        assert_eq!(scan.status_at(deadline), DiscoveryStatus::Terminal(DiscoveryOutcome::Ended));
+    }
+
+    #[test]
+    fn old_generation_adapter_and_sender_events_cannot_touch_the_new_attempt() {
+        let first = BluetoothScanSession::new_default();
+        let a = first.worker();
+        let old = binding(&a, ":1.8");
+        assert!(a.bind(old.clone()));
+        let second = BluetoothScanSession::new_default();
+        let b = second.worker();
+        let current = binding(&b, ":1.9");
+        let mut foreign = current.clone();
+        foreign.adapter = "/org/bluez/hci1".into();
+        assert!(!b.bind(foreign));
+        assert!(!b.bind(old.clone()));
+        assert!(b.bind(current.clone()));
+        let mut foreign_sender = current.clone();
+        foreign_sender.connection = old.connection.clone();
+        let mut foreign_owner = current.clone();
+        foreign_owner.owner = ":1.101".into();
+        assert!(old.adapter_removed("/org/bluez/hci0", true));
+        assert!(!old.adapter_removed("/org/bluez/hci1", true));
+        assert!(!old.adapter_removed("/org/bluez/hci0", false));
+        assert!(old.owner_replaced("org.bluez", ":1.101"));
+        assert!(!old.owner_replaced("org.bluez", &old.owner));
+        a.finish(DiscoveryOutcome::AdapterChanged);
+        for foreign in [&old, &foreign_sender, &foreign_owner] {
+            assert!(!b.can_start(foreign));
+            assert_eq!(b.accept_started(foreign, Instant::now()), None);
+            assert!(!b.claim_stop(foreign));
+        }
+        let at = Instant::now();
+        let deadline = b.accept_started(&current, at).unwrap();
+        a.finish(DiscoveryOutcome::StopUnconfirmed);
+        assert_eq!(first.status_at(Instant::now()), DiscoveryStatus::Terminal(DiscoveryOutcome::AdapterChanged));
+        assert_eq!(second.status_at(Instant::now()), DiscoveryStatus::Started { at, deadline });
+        assert!(b.claim_stop(&current));
+        assert!(!a.claim_stop(&current));
+    }
+
+    #[tokio::test]
+    async fn fake_bus_aborts_before_submit_and_blocked_rejected_and_expired_are_never_checked() {
+        use std::future::{pending, ready};
+        for outcome in [DiscoveryOutcome::Blocked, DiscoveryOutcome::Unavailable] {
+            let scan = BluetoothScanSession::new_default();
+            scan.worker().finish(outcome);
+            assert_eq!(scan.status_at(Instant::now()), DiscoveryStatus::Terminal(outcome));
+        }
+        let scan = BluetoothScanSession::new_default();
+        let request = scan.worker();
+        let target = binding(&request, ":1.8");
+        assert!(request.bind(target.clone()));
+        let result = drive_discovery(&request, &target, ready(false),
+            async { panic!("a rejected Start must not send Stop") }, || {}).await;
+        assert_eq!(result, DiscoveryOutcome::StartRejected);
+        request.finish(result);
+        assert_eq!(scan.status_at(Instant::now()), DiscoveryStatus::Terminal(result));
+
+        let scan = BluetoothScanSession::new_default();
+        let request = scan.worker();
+        let target = binding(&request, ":1.8");
+        assert!(request.bind(target.clone()));
+        scan.stop();
+        assert_eq!(drive_discovery(&request, &target, async { panic!("already canceled") },
+            async { panic!("not owned") }, || {}).await, DiscoveryOutcome::Cancelled);
+
+        let request_time = Instant::now() - SCAN_START_LIMIT;
+        let scan = BluetoothScanSession::at(Duration::from_secs(15), request_time);
+        let request = scan.worker();
+        let target = binding(&request, ":1.8");
+        assert!(request.bind(target.clone()));
+        assert_eq!(drive_discovery(&request, &target, pending(),
+            async { panic!("cannot stop a timeout with no success") }, || {}).await,
+            DiscoveryOutcome::StartTimedOut);
+        assert_eq!(scan.status_at(request_time + SCAN_TOTAL_LIMIT),
+            DiscoveryStatus::Terminal(DiscoveryOutcome::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn fake_bus_late_start_on_cancel_or_leave_stops_only_its_own_connection_once() {
+        use std::sync::atomic::AtomicUsize;
+        for leave in [false, true] {
+            let scan = BluetoothScanSession::new_default();
+            let request = scan.worker();
+            let own = binding(&request, ":1.8");
+            assert!(request.bind(own.clone()));
+            let other = BluetoothScanSession::new_default();
+            let other_worker = other.worker();
+            assert!(other_worker.bind(binding(&other_worker, ":1.9")));
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let stops = AtomicUsize::new(0);
+            let discovered = drive_discovery(&request, &own, async {
+                entered_tx.send(()).unwrap();
+                ack_rx.await.unwrap()
+            }, async {
+                assert_eq!(stops.fetch_add(1, AtomicOrdering::Relaxed), 0);
+                assert_eq!(own.connection, ":1.8");
+                leave
+            }, || {});
+            let cancel = async {
+                entered_rx.await.unwrap();
+                assert_eq!(scan.status_at(Instant::now()), DiscoveryStatus::Starting);
+                if leave { drop(scan); } else {
+                    scan.stop();
+                    assert_eq!(scan.status_at(Instant::now()), DiscoveryStatus::Stopping);
+                }
+                ack_tx.send(true).unwrap();
+            };
+            let (status, ()) = tokio::join!(discovered, cancel);
+            assert_eq!(status, if leave { DiscoveryOutcome::Cancelled } else { DiscoveryOutcome::StopUnconfirmed });
+            request.finish(status);
+            assert_eq!(stops.load(AtomicOrdering::Relaxed), 1);
+            assert!(!request.claim_stop(&own));
+            assert_eq!(other.status_at(Instant::now()), DiscoveryStatus::Starting);
+        }
     }
 }
 

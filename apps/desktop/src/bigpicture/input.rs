@@ -25,11 +25,57 @@ pub(crate) fn reset_voice_ptt() {
     client::voice::ptt::reset();
 }
 
+/// Disarm only the controller projection when root authority closes without a paint.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn retire_voice_pad_projection() {
+    pad_voice::arm(None);
+}
+
+/// Retire both input generations on a real authority/surface boundary. The
+/// ROOT adapter retains its observed physical press history across this epoch,
+/// and the pad adapter must drain and obtain a new neutral sample. No consent
+/// is granted, and no historical edge is replayed.
+pub(crate) fn revoke_voice_input(_ctx: &egui::Context) {
+    #[cfg(target_os = "linux")]
+    retire_voice_input_routes(reset_voice_ptt, || {
+        #[cfg(target_arch = "aarch64")]
+        pad_voice::arm(None);
+    });
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn retire_voice_input_routes(reset_epochs: impl FnOnce(), retire_pad_projection: impl FnOnce()) {
+    reset_epochs();
+    retire_pad_projection();
+}
+
+#[cfg(test)]
+#[test]
+fn w28_revoke_voice_input_retires_both_projections_in_order() {
+    // No real key/engine/SDL call: verify the production dispatch sequence.
+    let seen = std::cell::RefCell::new(Vec::new());
+    retire_voice_input_routes(|| seen.borrow_mut().push("epochs"),
+        || seen.borrow_mut().push("pad projection"));
+    assert_eq!(seen.into_inner(), vec!["epochs", "pad projection"]);
+}
+
 pub(super) fn voice_focus_guard(raw: &egui::RawInput) {
-    if raw.viewport_id != egui::ViewportId::ROOT { return; }
-    if !raw.focused || raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))) {
-        reset_voice_ptt();
+    // SteamApp owns the native root edge and its root-only revocation.
+    // Launcher focus loss retires this pad projection, not the root lease.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        if raw.viewport_id == egui::ViewportId::ROOT
+            && (!raw.focused
+                || raw.viewports.get(&egui::ViewportId::ROOT).is_some_and(|v| {
+                    v.close_requested() || v.focused == Some(false) || v.minimized == Some(true)
+                })
+                || raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+        {
+            pad_voice::arm(None);
+        }
     }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = raw;
 }
 
 /// One physical owner at a time; keyboard/mouse are never inferred here. A
@@ -149,11 +195,8 @@ fn root_key_name(key:Key)->String {
 }
 
 #[cfg(any(test,target_os="linux"))]
-fn root_navigation_key(key:Key)->bool {
-    matches!(key,Key::Tab|Key::Space|Key::F1|Key::F2|Key::Escape|Key::Home
-        |Key::ArrowUp|Key::ArrowDown|Key::ArrowLeft|Key::ArrowRight|Key::Enter
-        |Key::PageUp|Key::PageDown|Key::Q|Key::E|Key::X|Key::Y|Key::M
-        |Key::OpenBracket|Key::CloseBracket|Key::W|Key::A|Key::S|Key::D)
+fn root_navigation_key(key: Key) -> bool {
+    client::voice::ptt::root_reserved_key(&root_key_name(key))
 }
 
 /// egui 0.37 carries modifier updates as input events rather than a
@@ -173,118 +216,41 @@ fn voice_modifiers_in_batch(held: Modifiers, events: &[egui::Event]) -> bool {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn voice_raw_batch_has_modifiers(ctx: &egui::Context, raw: &egui::RawInput) -> bool {
-    // Do not borrow input state from a different viewport.
-    if ctx.viewport_id() != raw.viewport_id { return true; }
-    voice_modifiers_in_batch(ctx.input(|input| input.modifiers), &raw.events)
-}
-
-#[cfg(target_os="linux")]
-#[derive(Clone,Default)]
-struct RootVoiceRoute {
-    binding:Option<(model::voice::VoiceCallScope,String,u64)>,
-    held:bool,
-}
-#[cfg(target_os="linux")]
-fn root_voice_id()->egui::Id {egui::Id::new("aurora.root-voice-ptt-route")}
-#[cfg(target_os="linux")]
-fn retire_root_voice(ctx:&egui::Context) {
-    let had=ctx.data_mut(|d|d.remove_temp::<RootVoiceRoute>(root_voice_id())).is_some_and(|v|v.binding.is_some());
-    if had {reset_voice_ptt();}
-}
-
-/// Bound to the native root UI, never generated footer keys or other viewports.
-pub(crate) fn revoke_voice_input(ctx:&egui::Context) {
-    #[cfg(target_os="linux")]
-    {
-        retire_root_voice(ctx);
-        reset_voice_ptt();
-        #[cfg(target_arch="aarch64")]
-        pad_voice::arm(None);
-    }
-    #[cfg(not(target_os="linux"))]
-    let _=ctx;
+pub(crate) fn root_voice_held_modifiers(
+    ctx: &egui::Context,
+    raw: &egui::RawInput,
+) -> Option<Modifiers> {
+    // The native hook runs before egui applies this batch; do not borrow
+    // previous held input from another viewport.
+    (ctx.viewport_id() == raw.viewport_id).then(|| ctx.input(|input| input.modifiers))
 }
 
 impl super::BigPicture {
-    #[cfg(target_os="linux")]
-    fn voice_context_open(&self,ctx:&egui::Context,visible:bool)->bool {
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn root_voice_batch_blocked(
+        raw: &egui::RawInput,
+        held_modifiers: Option<Modifiers>,
+    ) -> bool {
+        // Fail closed if the matching viewport's prior modifiers are unknown.
+        // A modifier edge anywhere in the native batch also fences the batch.
+        held_modifiers.is_none_or(|held| voice_modifiers_in_batch(held, &raw.events))
+            || raw.events.iter().any(|event| matches!(
+                event,
+                egui::Event::Key { key, physical_key, pressed: true, .. }
+                    if root_navigation_key(*key)
+                        || physical_key.is_some_and(root_navigation_key)
+            ))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn voice_context_open(&self, ctx: &egui::Context, visible: bool) -> bool {
         visible && self.active && !self.in_game() && !self.osk_open()
             && self.menu.is_none() && self.quick_access.is_none() && !self.pin_modal_open()
             && !self.cloud_conflict.is_open() && !self.launch_dialog && !self.activate_product.is_open()
             && self.shortcut_picker.is_none() && self.game_gear_menu.is_none()
             && self.library_filter_drawer.is_none() && !self.guide_chord_sheet
-            && ctx.viewport_id()==egui::ViewportId::ROOT && !ctx.egui_wants_keyboard_input()
+            && ctx.viewport_id() == egui::ViewportId::ROOT && !ctx.egui_wants_keyboard_input()
             && !ctx.input(|i| i.modifiers != Modifiers::NONE)
-    }
-
-    #[cfg(target_os="linux")]
-    pub(crate) fn voice_root_tick(&self,ctx:&egui::Context,state:&client::State,visible:bool) {
-        let open=self.voice_context_open(ctx,visible) && ctx.input(|i|i.raw.focused
-            && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
-            && !i.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))));
-        let binding=ctx.data(|d|d.get_temp::<RootVoiceRoute>(root_voice_id())).and_then(|r|r.binding);
-        if !open || binding.as_ref().is_some_and(|(c,k,g)|Some(*c)!=live_ptt_call(state)
-            || k!=&state.voice_settings.push_to_talk_key || *g!=client::voice::ptt::pad_generation()) {
-            retire_root_voice(ctx);
-        }
-        #[cfg(target_arch="aarch64")]
-        if !open {pad_voice::arm(None);}
-    }
-
-    #[cfg(target_os="linux")]
-    pub(crate) fn voice_root_raw_input(&self,ctx:&egui::Context,state:&client::State,raw:&mut egui::RawInput,visible:bool) {
-        use client::voice::ptt;
-        if raw.viewport_id!=egui::ViewportId::ROOT {return;}
-        // Evaluate before feed_input adds synthetic controller keys. A batch
-        // containing a reserved navigation/chord or focus loss cannot open PTT,
-        // regardless of event order. Modal/editing owns the entire batch.
-        let blocked=!raw.focused || voice_raw_batch_has_modifiers(ctx, raw)
-            || raw.viewports.get(&egui::ViewportId::ROOT).is_some_and(|v|v.focused==Some(false)||v.minimized==Some(true))
-            || raw.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))
-                || matches!(e,egui::Event::Key{key,pressed:true,modifiers,..} if root_navigation_key(*key)||*modifiers!=Modifiers::NONE));
-        if blocked || !self.voice_context_open(ctx,visible) {
-            revoke_voice_input(ctx); return;
-        }
-        let key=&state.voice_settings.push_to_talk_key;
-        let Some(call)=live_ptt_call(state).filter(|_|ptt::root_keys().any(|k|k==key)) else {
-            retire_root_voice(ctx); return;
-        };
-        let generation=ptt::pad_generation();
-        let binding=(call,key.clone(),generation);
-        let mut route=ctx.data(|d|d.get_temp::<RootVoiceRoute>(root_voice_id())).unwrap_or_default();
-        if route.binding.as_ref()!=Some(&binding) {
-            if route.binding.is_some() {reset_voice_ptt();}
-            route=RootVoiceRoute {binding:Some((call,key.clone(),ptt::pad_generation())),held:false};
-            // Never reinterpret a batch observed across a retired call/key.
-            ctx.data_mut(|d|d.insert_temp(root_voice_id(),route));
-            return;
-        }
-        for event in &raw.events {
-            let level=match event {
-                egui::Event::Key{key:logical,physical_key:Some(physical),pressed,repeat,modifiers}
-                    if root_key_name(*physical)==*key && !root_navigation_key(*logical)
-                        && !root_navigation_key(*physical) && *modifiers==Modifiers::NONE
-                        && (!*pressed || !*repeat)=>Some(*pressed),
-                egui::Event::PointerButton{button,pressed,modifiers,..} if *modifiers==Modifiers::NONE => {
-                    let name=match button {egui::PointerButton::Middle=>"MouseMiddle",
-                        egui::PointerButton::Extra1=>"Mouse4",egui::PointerButton::Extra2=>"Mouse5",_=>""};
-                    (name==key.as_str()).then_some(*pressed)
-                }
-                _=>None,
-            };
-            if let Some(down)=level {
-                if ptt::pad_generation()!=generation {retire_root_voice(ctx);return;}
-                if route.held!=down {
-                    ptt::set_key(key,down);
-                    route.held=down;
-                }
-                // Legacy keyboard setter isn't atomic with actor consent epoch;
-                // recheck immediately and retire on any intervening reset.
-                if ptt::pad_generation()!=generation {revoke_voice_input(ctx);return;}
-            }
-        }
-        ctx.data_mut(|d|d.insert_temp(root_voice_id(),route));
     }
 }
 
@@ -396,7 +362,6 @@ impl super::BigPicture {
     // The launcher and the in-game layer have independent focus owners.
     // Never drain the SDL queue here: Guide must still wake a hidden launcher.
     pub(super) fn guard_launcher(&mut self, ctx: &egui::Context, visible: bool, state: &client::State) {
-        self.voice_root_tick(ctx,state,visible);
         let voice_open = self.voice_context_open(ctx,visible) && ctx.input(|i|i.raw.focused
             && i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true)
             && !i.events.iter().any(|e|matches!(e,egui::Event::WindowFocused(false))
@@ -3290,14 +3255,14 @@ fn m4_root_voice_batch_uses_held_and_actual_modifier_events() {
         let mut raw = egui::RawInput::default();
         raw.events.push(key(Modifiers::NONE));
         ctx.input_mut(|input| input.modifiers = Modifiers::CTRL);
-        assert!(voice_raw_batch_has_modifiers(ctx, &raw));
+        assert!(super::BigPicture::root_voice_batch_blocked(&raw, root_voice_held_modifiers(ctx, &raw)));
         ctx.input_mut(|input| input.modifiers = Modifiers::NONE);
-        assert!(!voice_raw_batch_has_modifiers(ctx, &raw));
+        assert!(!super::BigPicture::root_voice_batch_blocked(&raw, root_voice_held_modifiers(ctx, &raw)));
         raw.events.push(Event::ModifiersChanged(Modifiers::SHIFT));
-        assert!(voice_raw_batch_has_modifiers(ctx, &raw));
+        assert!(super::BigPicture::root_voice_batch_blocked(&raw, root_voice_held_modifiers(ctx, &raw)));
         raw.events.clear();
         raw.viewport_id = egui::ViewportId::from_hash_of("other-modifier-window");
-        assert!(voice_raw_batch_has_modifiers(ctx, &raw));
+        assert!(super::BigPicture::root_voice_batch_blocked(&raw, root_voice_held_modifiers(ctx, &raw)));
     });
     // Input-only headless fixture: there is no painter. Explicitly consume
     // the frame's texture deltas, as the other synthetic input frame does.
