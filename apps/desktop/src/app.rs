@@ -3922,6 +3922,41 @@ impl SteamApp {
         self.compatibility_preferences.show_all()
     }
 
+    // Real provider receipt in the already isolated Properties test profile.
+    // This is navigation evidence only; the production write gate still
+    // rejects preview even after the visual fixture switches off demo paint.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn seed_properties_compatibility_fixture(&mut self, profile: &std::path::Path) {
+        use std::os::unix::fs::DirBuilderExt as _;
+        assert!(self.demo);
+        let preview = client::store::preview_root().expect("isolated Properties profile");
+        assert_eq!(preview, profile);
+        let root = profile.join("fixture-compatibility-receipt");
+        std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let mut provider = CompatibilityPreferences::load(root.clone(), false);
+        assert_eq!(CompatibilityPreferences::read(&root).unwrap(), None);
+        provider.commit(None, Some(false), || true).unwrap();
+        let reopened = CompatibilityPreferences::load(root, false);
+        assert_eq!(reopened.show_all(), Some(false));
+        assert!(reopened.confirmed.as_ref().is_some_and(|receipt| receipt.valid()));
+        self.compatibility_preferences = reopened;
+        assert!(!self.compatibility_controls_writable());
+        assert_eq!(self.compatibility_show_all(), None);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn properties_compatibility_fixture_show_all(&self) -> Option<bool> {
+        let preview = client::store::preview_root()?;
+        let fixture_root = preview.join("fixture-compatibility-receipt");
+        let provider = &self.compatibility_preferences;
+        if provider.root != fixture_root || provider.confirmed.is_none()
+            || self.compatibility_controls_writable()
+        {
+            return None;
+        }
+        provider.show_all()
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn commit_compatibility_show_all(&mut self, expected: bool) -> std::io::Result<()> {
         if self.compatibility_show_all() != Some(expected) { return Err(CompatibilityPreferences::failure()); }

@@ -30,12 +30,8 @@ mod bigpicture {
 }
 mod inventory {
     include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
-    #[derive(Default)]
-    pub(crate) struct Inventory {
-        pub(crate) loader_installed: bool,
-        pub(crate) version: Option<String>,
-        pub(crate) unavailable: bool,
-    }
+    // One shared fixture-only Inventory, not a real filesystem scan.
+    pub(crate) use crate::loader::FixtureInventory as Inventory;
 }
 // No filesystem surface for the memory-only loader fixture.
 mod bundle {
@@ -117,6 +113,7 @@ use loader::standard::{self, Access, Approval};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    loader::verify_fixture_inventory_contract().unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let plugin = inventory::Plugin {
             name: NAME.into(),

@@ -348,12 +348,8 @@ mod context {
 mod inventory {
     include!(concat!(env!("OUT_DIR"), "/metadata.rs"));
 
-    #[derive(Default)]
-    pub(crate) struct Inventory {
-        pub(crate) loader_installed: bool,
-        pub(crate) version: Option<String>,
-        pub(crate) unavailable: bool,
-    }
+    // One shared fixture-only Inventory, not a real filesystem scan.
+    pub(crate) use crate::loader::FixtureInventory as Inventory;
 }
 
 // The standalone host check never writes the product's grant store. Persistent
@@ -837,6 +833,7 @@ async fn bounded<T>(
 }
 
 async fn tests(png: bool) -> Result<Value> {
+    loader::verify_fixture_inventory_contract()?;
     observer::verify()?;
     let mut stale = None;
     let mut cases = Vec::new();

@@ -46,6 +46,121 @@ static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 static SERVER: std::sync::Mutex<Option<JoinHandle<crate::Result<Report>>>> =
     std::sync::Mutex::new(None);
 
+// The only installation authority in either test process is this explicit
+// synthetic fixture. Do not read a real inventory or mint proof from the
+// selected request, a Loader status, process environment, or peer response.
+static FIXTURE_INSTALLATION: std::sync::Mutex<Option<crate::inventory::Plugin>> =
+    std::sync::Mutex::new(None);
+static FIXTURE_SCANS: AtomicU64 = AtomicU64::new(0);
+
+fn fixture_manifest() -> crate::inventory::Plugin {
+    crate::inventory::Plugin {
+        name: NAME.into(),
+        version: Some(VERSION.into()),
+        api_version: Some(1),
+        root: false,
+        // This is the disk half of the synthetic receipt, not a live status,
+        // permission or matching Loader acknowledgment.
+        status: crate::inventory::Status::Unknown,
+        loaded_version: None,
+    }
+}
+
+/// Shared fixture-only implementation for the main and wire-only binaries.
+/// No native home, path, metadata, manifest loading or external connector.
+pub(crate) struct FixtureInventory {
+    pub(crate) loader_installed: bool,
+    pub(crate) version: Option<String>,
+    pub(crate) unavailable: bool,
+    manifest: Option<crate::inventory::Plugin>,
+}
+
+impl Default for FixtureInventory {
+    fn default() -> Self {
+        Self { loader_installed: false, version: None, unavailable: true, manifest: None }
+    }
+}
+
+impl FixtureInventory {
+    fn from_manifest(manifest: Option<crate::inventory::Plugin>) -> Self {
+        Self { unavailable: manifest.is_none(), manifest, ..Self::default() }
+    }
+
+    pub(crate) fn scan() -> Self {
+        // A reset arms one explicit manifest for one current in-memory
+        // connector. Missing/finished connector and repeated scans fail closed.
+        let server = SERVER.lock().unwrap();
+        if CONNECTIONS.load(Ordering::SeqCst) != 1
+            || server.as_ref().is_none_or(|peer| peer.is_finished())
+        {
+            return Self::default();
+        }
+        let manifest = FIXTURE_INSTALLATION.lock().unwrap().take();
+        if manifest.is_some() {
+            FIXTURE_SCANS.fetch_add(1, Ordering::SeqCst);
+        }
+        Self::from_manifest(manifest)
+    }
+
+    pub(crate) fn selection_is_current(&self, selected: &crate::inventory::Plugin) -> bool {
+        // Exactly one independent synthetic manifest; no fabricated loaded
+        // state and no unconditional success. The production verifier still
+        // checks the live in-memory peer, disabled state and review/revocation.
+        !self.unavailable && selected.version.is_some()
+            && self.manifest.as_ref().is_some_and(|entry| {
+                entry.name == selected.name
+                    && entry.version == selected.version
+                    && entry.api_version == selected.api_version
+                    && entry.root == selected.root
+            })
+    }
+}
+
+pub(super) fn verify_fixture_inventory_contract() -> crate::Result<()> {
+    let mut selected = fixture_manifest();
+    // A synthetic caller claiming Loaded is never enough to create local proof.
+    selected.status = crate::inventory::Status::Loaded;
+    selected.loaded_version = selected.version.clone();
+    let absent = FixtureInventory::scan();
+    if !absent.unavailable || absent.loader_installed || absent.version.is_some()
+        || absent.selection_is_current(&selected)
+    {
+        return Err("unarmed fixture inventory accepted");
+    }
+    {
+        let mut slot = FIXTURE_INSTALLATION.lock().unwrap();
+        if slot.is_some() {
+            return Err("fixture inventory not initially retired");
+        }
+        *slot = Some(fixture_manifest());
+    }
+    let no_peer = FixtureInventory::scan();
+    let still_armed = FIXTURE_INSTALLATION.lock().unwrap().take().is_some();
+    if !no_peer.unavailable || no_peer.selection_is_current(&selected) || !still_armed {
+        return Err("fixture inventory accepted or consumed without memory connector");
+    }
+    let exact = FixtureInventory::from_manifest(Some(fixture_manifest()));
+    if exact.unavailable || !exact.selection_is_current(&selected) {
+        return Err("exact independent synthetic manifest rejected");
+    }
+    let mut wrong_name = selected.clone();
+    wrong_name.name = "wrong fixture".into();
+    let mut wrong_version = selected.clone();
+    wrong_version.version = Some("other-version".into());
+    let mut missing_version = selected.clone();
+    missing_version.version = None;
+    let mut wrong_api = selected.clone();
+    wrong_api.api_version = Some(2);
+    let mut wrong_root = selected.clone();
+    wrong_root.root = true;
+    if [wrong_name, wrong_version, missing_version, wrong_api, wrong_root]
+        .iter().any(|candidate| exact.selection_is_current(candidate))
+    {
+        return Err("mismatched fixture inventory accepted");
+    }
+    Ok(())
+}
+
 async fn check_session() -> Result<(), Failure> {
     GATES.fetch_add(1, Ordering::SeqCst);
     Ok(())
@@ -177,10 +292,16 @@ pub(super) fn reset() {
     if let Some(prev) = SERVER.lock().unwrap().take() {
         prev.abort();
     }
+    FIXTURE_SCANS.store(0, Ordering::SeqCst);
+    // Only the existing trusted test driver calls reset() for each case.
+    // The requested plugin and real user/plugin environment are not inputs.
+    *FIXTURE_INSTALLATION.lock().unwrap() = Some(fixture_manifest());
 }
 
 pub(super) async fn finish(case: &str, approved: bool) -> crate::Result<Value> {
     let connections = CONNECTIONS.load(Ordering::SeqCst);
+    let scans = FIXTURE_SCANS.swap(0, Ordering::SeqCst);
+    let unconsumed = FIXTURE_INSTALLATION.lock().unwrap().take().is_some();
     let Some(server) = SERVER.lock().unwrap().take() else {
         eprintln!(
             "loader-finish-missing-server: case={case}, approved={approved}, connections={connections}, gates={}",
@@ -201,6 +322,8 @@ pub(super) async fn finish(case: &str, approved: bool) -> crate::Result<Value> {
             && r.closed
             && gates == 0);
     if connections != 1
+        || scans != 1
+        || unconsumed
         || !service_ok
         || r.inventories != 1 + n
         || r.disabled_checks != 1 + n
@@ -211,7 +334,7 @@ pub(super) async fn finish(case: &str, approved: bool) -> crate::Result<Value> {
         || gates != n
     {
         eprintln!(
-            "loader-finish-accounting-mismatch: case={case}, connections={connections}, inventories={}, disabled_checks={}, calls={}, acks={}, emitted={}, closed={}, gates={gates}",
+            "loader-finish-accounting-mismatch: case={case}, connections={connections}, scans={scans}, unconsumed={unconsumed}, inventories={}, disabled_checks={}, calls={}, acks={}, emitted={}, closed={}, gates={gates}",
             r.inventories, r.disabled_checks, r.calls, r.acknowledgements, r.emitted, r.closed
         );
         return Err("failed wire accounting");

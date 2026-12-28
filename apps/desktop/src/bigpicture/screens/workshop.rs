@@ -3732,15 +3732,66 @@ mod tests {
     #[test]
     fn w40_catalog_shrinking_last_page_requeries_surviving_page() {
         let (mut h, _) = tracked_fixture();
+        // Production binds the language before navigating pages. The first
+        // locale bind clears page numbers, so setting page 3 before it never
+        // actually sent an out-of-range request.
+        h.set_language("english");
+        let tab = WorkshopTab::Subscribed;
+        let total = CATALOG_PAGE_SIZE * 3;
+        let result = |request_id, total, id| {
+            let Event::WorkshopResults { items, .. } = search_test_result(request_id, id)
+                else { unreachable!() };
+            Event::WorkshopResults { request_id, total, items }
+        };
+        let first = h.list_query_command(11, tab, "english", true, false).unwrap();
+        let Command::QueryNativeWorkshop { request_id: first_id, page: 1, .. } = first
+            else { panic!("initial page") };
+        h.event(&result(first_id, total, 71));
+        assert_eq!(h.sub_receipt.shown_page(), Some(1));
+        assert_eq!(catalog_page_count(h.sub_total), 3);
+
         h.sub_page = 3;
-        let request = h.build_query_command(11, WorkshopTab::Subscribed, "english").unwrap();
-        let Command::QueryNativeWorkshop { request_id, .. } = request else { panic!() };
+        let request = h.build_query_command(11, tab, "english").unwrap();
+        let Command::QueryNativeWorkshop { request_id: last_id, page: 3, .. } = request
+            else { panic!("must query the real last page") };
+        h.event(&result(last_id, total, 91));
+        assert_eq!(h.sub_receipt.shown_page(), Some(3));
+        assert_eq!(h.sub_items[0].id, 91);
+        let anchor = ListAnchor { owner: 41, app: 11, item: 91, neighbor: None };
+        h.catalog_return = Some((tab, 3, anchor));
+
+        let request = h.list_query_command(11, tab, "english", true, true).unwrap();
+        let Command::QueryNativeWorkshop { request_id, page: 3, .. } = request
+            else { panic!("refresh must keep the last page") };
+        assert!(request_id > last_id);
         h.event(&Event::WorkshopResults { request_id, total: 1, items: vec![] });
         assert_eq!(h.sub_page, 1);
         assert!(h.sub_receipt.needs_initial_load());
         assert!(h.sub_receipt.shown_page().is_none());
-        let next = h.list_query_command(11, WorkshopTab::Subscribed, "english", true, false).unwrap();
+        assert!(h.sub_items.is_empty());
+        assert_eq!(h.catalog_return, Some((tab, 1, anchor)));
+        assert!(h.list_query_command(11, tab, "english", false, false).is_none());
+        let next = h.list_query_command(11, tab, "english", true, false).unwrap();
         assert!(matches!(next, Command::QueryNativeWorkshop { page: 1, .. }));
+        let Command::QueryNativeWorkshop { request_id: next_id, app_id: 11, language, query_type, .. } = next
+            else { panic!("same game surviving page") };
+        assert_eq!(language, "english");
+        assert_eq!(query_type, client::workshop::WORKSHOP_QUERY_SUBSCRIBED);
+        assert!(next_id > request_id);
+        assert!(h.list_query_command(11, tab, "english", true, false).is_none());
+        // Old last-page outcomes must neither populate rows nor retire the
+        // current surviving-page request, even under the same owner/language.
+        h.event(&result(last_id, total, 999));
+        h.event(&Event::WorkshopQueryFailed { request_id, error: "late".into() });
+        assert!(h.sub_receipt.loading());
+        assert!(h.sub_receipt.shown_page().is_none());
+        assert!(h.sub_items.is_empty());
+        h.event(&result(next_id, 1, 71));
+        assert_eq!(h.sub_receipt.shown_page(), Some(1));
+        assert_eq!(h.sub_total, 1);
+        assert_eq!(h.sub_items[0].id, 71);
+        assert!(!h.sub_receipt.loading());
+        assert!(!h.sub_receipt.needs_initial_load());
     }
 
     #[test]

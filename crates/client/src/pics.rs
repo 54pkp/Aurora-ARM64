@@ -5071,7 +5071,12 @@ mod cache_tests {
             assert!(stale_packages(&mut cache, &licenses, &HashSet::new()).is_empty());
             // Meta-only responses have the same change numbers and hashes
             // that would have suppressed rereading the old projection.
-            let same_meta = AppMetadataSweep { observed: old.app_meta.clone(), ..Default::default() };
+            let same_meta = AppMetadataSweep {
+                observed: old.app_meta.iter().map(|(&id, &meta)| (id, meta)).collect(),
+                ..Default::default()
+            };
+            assert_eq!(same_meta.observed.len(), old.app_meta.len());
+            assert!(old.app_meta.iter().all(|(id, meta)| same_meta.observed.get(id) == Some(meta)));
             let dirty = if incremental {
                 prepare_incremental_app_fetch(&mut cache, &HashSet::new(), &previous)
             } else {

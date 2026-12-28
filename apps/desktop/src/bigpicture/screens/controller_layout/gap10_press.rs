@@ -136,6 +136,71 @@ pub(super) enum Intent {
     Pick(R5Press),
 }
 
+// Egui's nearest-click hit slop can assign a contact a pixel inside a
+// noninteractive panel to a neighbouring backdrop strip. A dismissal must
+// also own an exact outside press in this same continuously visible sheet.
+#[derive(Clone, Copy, Default)]
+struct BackdropGesture {
+    frame: Option<u64>,
+    geometry: Option<[Rect; 3]>,
+    origin: Option<usize>,
+}
+
+impl BackdropGesture {
+    fn observe(
+        &mut self, frame: u64, geometry: [Rect; 3], strips: &[Rect; 6],
+        active: bool, events: &[egui::Event], primary_down: bool,
+    ) -> Option<usize> {
+        if !active {
+            self.origin = None;
+            self.frame = Some(frame);
+            self.geometry = Some(geometry);
+            return None;
+        }
+        if self.frame == Some(frame) { return None; }
+        let continuous = self.frame.and_then(|f| f.checked_add(1)) == Some(frame)
+            && self.geometry == Some(geometry);
+        self.frame = Some(frame);
+        self.geometry = Some(geometry);
+        if !continuous {
+            // A new/refitted/reopened sheet must present its fresh bounds
+            // before a contact can own any backdrop strip.
+            self.origin = None;
+            return None;
+        }
+        let [parent, choices, _] = geometry;
+        let strip_at = |pos: egui::Pos2| {
+            if parent.contains(pos) || choices.contains(pos) { return None; }
+            strips.iter().position(|r| r.is_positive() && r.contains(pos))
+        };
+        let mut release = None;
+        let mut release_count = 0;
+        for event in events {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                    if *pressed {
+                        self.origin = strip_at(*pos);
+                    } else {
+                        release_count += 1;
+                        release = self.origin.take().filter(|i| strip_at(*pos) == Some(*i));
+                    }
+                }
+                egui::Event::PointerMoved(pos) if self.origin.is_some() && strip_at(*pos) != self.origin => {
+                    self.origin = None;
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) |
+                egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
+                    self.origin = None;
+                    release = None;
+                }
+                _ => {}
+            }
+        }
+        if !primary_down { self.origin = None; }
+        if release_count == 1 { release } else { None }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     ui: &Ui,
@@ -155,6 +220,15 @@ pub(super) fn draw(
         unit: u,
     } = sheet;
     let clip = viewport.intersect(ui.clip_rect());
+    let active = ui.is_enabled() && ui.is_visible()
+        && clip.is_finite() && clip.contains_rect(parent.union(choices))
+        && crate::bigpicture::handoff::focused(ui.ctx());
+    let mut passive_focus = Focus::default();
+    let focus = if active { focus } else { &mut passive_focus };
+    if !ready {
+        let _ = focus.take_press();
+        focus.suppress_drawer_pointer();
+    }
     let canvas = ui.painter().with_clip_rect(clip);
     let fill = Color32::from_rgb(35, 38, 46);
     let ink = Color32::from_rgb(223, 226, 230);
@@ -279,15 +353,32 @@ pub(super) fn draw(
         Rect::from_min_max(parent.right_top(), choices.right_top()),
         Rect::from_min_max(choices.left_bottom(), pos2(choices.right(), parent.bottom())),
     ];
+    let strips = outside.map(|r| r.intersect(clip));
+    let first_pass = ui.ctx().current_pass_index() == 0;
+    let frame = ui.ctx().cumulative_frame_nr();
+    let witness_key = base.with(("press-backdrop-gesture", ui.layer_id(), ui.ctx().viewport_id()));
+    let (events, primary_down) = ui.input(|i| (i.events.clone(), i.pointer.primary_down()));
+    // Keep geometry/generation and the press origin independent from egui
+    // response slop. A discarded or later pass cannot spend a gesture.
+    let discard = ui.ctx().will_discard();
+    let release = if first_pass {
+        ui.ctx().data_mut(|d| {
+            let witness = d.get_temp_mut_or_default::<BackdropGesture>(witness_key);
+            witness.observe(frame, [parent, choices, clip], &strips,
+                ready && active && !discard, &events, primary_down)
+        })
+    } else { None };
     let mut dismissed = false;
-    for (i, r) in outside.into_iter().enumerate() {
-        let visible = r.intersect(clip);
-        dismissed |= visible.is_positive()
-            && ui.interact(visible, base.with(("press-backdrop", i)), Sense::click()).clicked();
+    for (i, visible) in strips.into_iter().enumerate() {
+        if visible.is_positive() {
+            let clicked = ui.interact(visible, base.with(("press-backdrop", i)), Sense::click()).clicked();
+            dismissed |= clicked && release == Some(i);
+        }
     }
-    if !ready || !ui.is_enabled() || ui.ctx().current_pass_index() != 0
-        || ui.ctx().will_discard()
-    {
+    // active includes the W49 enabled gate as well as full visibility,
+    // finite complete geometry and current input focus. Neither the later
+    // pass nor a discarded frame can return Back or pick a mode.
+    if !ready || !active || !first_pass || ui.ctx().will_discard() {
         None
     } else if back_hit.activated || dismissed || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         Some(Intent::Back)
@@ -403,6 +494,37 @@ mod tests {
         assert_eq!(store.get(78), other);
     }
 
+
+    #[test]
+    fn w50_gap10_backdrop_witness_retires_refit_loss_and_duplicate_release() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let sheet = Sheet::fit(screen, screen, 1.0).unwrap();
+        let geometry = [sheet.parent, sheet.choices, screen];
+        let mut strips = [Rect::NOTHING; 6];
+        strips[0] = Rect::from_min_max(pos2(screen.left(), sheet.parent.top()), sheet.parent.left_bottom());
+        let inside = pos2(sheet.parent.left() + 1.0, sheet.parent.top() + 20.0);
+        let outside = pos2(sheet.parent.left() - 1.0, inside.y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let mut w = BackdropGesture::default();
+        assert_eq!(w.observe(1, geometry, &strips, true, &[], false), None);
+        assert_eq!(w.observe(2, geometry, &strips, true, &[button(inside, true)], true), None);
+        assert_eq!(w.observe(3, geometry, &strips, true, &[button(outside, false)], false), None);
+        assert_eq!(w.observe(4, geometry, &strips, true, &[button(outside, true)], true), None);
+        assert_eq!(w.observe(5, geometry, &strips, false, &[], true), None);
+        assert_eq!(w.observe(6, geometry, &strips, true, &[button(outside, false)], false), None);
+        assert_eq!(w.observe(7, geometry, &strips, true, &[button(outside, true)], true), None);
+        let refit = [geometry[0].translate(vec2(3.0, 0.0)), geometry[1], geometry[2]];
+        assert_eq!(w.observe(8, refit, &strips, true, &[button(outside, false)], false), None);
+        assert_eq!(w.observe(9, geometry, &strips, true, &[], false), None);
+        assert_eq!(w.observe(10, geometry, &strips, true, &[button(outside, true)], true), None);
+        assert_eq!(w.observe(11, geometry, &strips, true, &[egui::Event::PointerMoved(inside)], true), None);
+        assert_eq!(w.observe(12, geometry, &strips, true, &[button(outside, false)], false), None);
+        assert_eq!(w.observe(13, geometry, &strips, true, &[button(outside, true)], true), None);
+        assert_eq!(w.observe(14, geometry, &strips, true, &[button(outside, false)], false), Some(0));
+        assert_eq!(w.observe(14, geometry, &strips, true, &[button(outside, false)], false), None);
+    }
 
     #[test]
     fn w38_gap10_backdrop_release_only_cancels_its_own_gesture() {
