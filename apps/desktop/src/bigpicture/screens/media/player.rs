@@ -329,6 +329,18 @@ impl RailRange {
     }
 }
 
+fn playback_readback_ms(seconds: f64, duration: f64) -> String {
+    if !seconds.is_finite() || seconds<0.0 || !duration.is_finite() || duration<=0.0 {
+        return "–:–".into();
+    }
+    // Frame PTS retain their original precision for the half-open gate;
+    // display truncates only after correcting binary float roundoff at
+    // actual microsecond boundaries.
+    let ms=((seconds.min(duration)*1_000_000.0).round() as u64)/1000;
+    if duration<1.0 || ms%1000!=0 { format_trim_ms(ms) }
+    else { playback_time(seconds.min(duration)) }
+}
+
 fn playback_time(seconds: f64) -> String {
     let seconds = seconds.floor() as u64;
     if seconds >= 3600 {
@@ -426,17 +438,17 @@ struct SelectionPreview {
     launch_epoch: u64,
 }
 
-fn selection_contains(range: ClipTrimRange, seconds: f64) -> bool {
-    seconds.is_finite() && seconds >= f64::from(range.start_secs)
-        && seconds < f64::from(range.end_secs)
+fn selection_contains(range: ClipTrimRangeMs, seconds: f64) -> bool {
+    seconds.is_finite() && range.start_ms<range.end_ms
+        && seconds>=range.start_ms as f64/1000.0 && seconds<range.end_ms as f64/1000.0
 }
 
-fn selection_frame_allowed(range: ClipTrimRange, ticket: u64, frame_ticket: u64,
+fn selection_frame_allowed(range: ClipTrimRangeMs, ticket: u64, frame_ticket: u64,
     authorized: bool, pts: f64) -> bool {
     authorized && ticket != 0 && frame_ticket == ticket && selection_contains(range, pts)
 }
 
-fn selection_must_stop(range: ClipTrimRange, ticket: u64, clock: f64, ended: bool,
+fn selection_must_stop(range: ClipTrimRangeMs, ticket: u64, clock: f64, ended: bool,
     frame: Option<(u64, f64)>, authorized: bool) -> bool
 {
     ended || !selection_contains(range, clock)
@@ -555,7 +567,7 @@ impl Session {
         }
         let asset = recording::owned_recording_assets(root, scope.0).remove(&source)?;
         if !receipt_matches(&asset, scope.0, scope.1, &source)
-            || selection.as_ref().is_some_and(|p| u64::from(p.key.range.end_secs) * 1000 > asset.duration_ms)
+            || selection.as_ref().is_some_and(|p| p.key.range.end_ms > asset.duration_ms)
         {
             return None;
         }
@@ -589,7 +601,7 @@ impl Session {
         // The same verified pinned token now also carries the immutable
         // half-open PCM boundary. This binds bounds, not sound permission.
         let token = if let Some(preview) = &selection {
-            token.with_selection_bounds(preview.key.range.start_secs, preview.key.range.end_secs).ok()?
+            token.with_selection_bounds_ms(preview.key.range.start_ms, preview.key.range.end_ms).ok()?
         } else { token };
         // Set silence before workers exist. The selected first frame remains
         // paused so even a one-second range offers a fresh explicit sound
@@ -599,7 +611,7 @@ impl Session {
         } else { video::Options::default() };
         let (mut player, lease) = video::Player::new_local(ctx, token, opts).ok()?;
         if let Some(preview) = &selection {
-            player.seek(f64::from(preview.key.range.start_secs));
+            player.seek(preview.key.range.start_ms as f64/1000.0);
         }
         Some(Self {
             player, lease, origin, scope, view_epoch, uid: recording_trim_uid(),
@@ -994,7 +1006,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         let mode = if s.player.local_selection_audio_active() { t!("Preview selection (with sound)") }
             else { t!("Preview selection (muted)") };
         let text = format!("{} · {} – {}", mode,
-            playback_time(f64::from(range.start_secs)), playback_time(f64::from(range.end_secs)));
+            format_trim_ms(range.start_ms), format_trim_ms(range.end_ms));
         paint::line(&painter, pos2(area.center().x, area.top() + header * 0.5),
             Align2::CENTER_CENTER, &text, w::font_bold(16.0 * scale), f.t.text, area.width());
     }
@@ -1133,10 +1145,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     );
     if volume_pointer { s.seek_draft = None; }
     let timestamp = if let Some(timeline) = timeline {
-        let shown = format!("{} / {}", playback_time(timeline.position), playback_time(timeline.duration));
+        let shown = format!("{} / {}", playback_readback_ms(timeline.position,timeline.duration), playback_readback_ms(timeline.duration,timeline.duration));
         if let Some(draft) = s.seek_draft {
             let keys = if draft.input == RailInput::Keys { "  ← → · A" } else { "" };
-            format!("{shown}  →  {}{keys}", playback_time(draft.target))
+            format!("{shown}  →  {}{keys}", playback_readback_ms(draft.target,timeline.duration))
         } else {
             shown
         }
@@ -1343,7 +1355,7 @@ mod tests{
 
     #[test]
     fn w27_selection_preview_is_half_open_and_requires_the_real_authorized_frame_ticket() {
-        let range = ClipTrimRange { start_secs: 3, end_secs: 8 };
+        let range = ClipTrimRangeMs { start_ms: 3_000, end_ms: 8_000 };
         for pts in [3.0, 5.5, 7.999] {
             assert!(selection_frame_allowed(range, 9, 9, true, pts));
         }
@@ -1363,17 +1375,37 @@ mod tests{
     }
 
     #[test]
+    fn w41_selection_preview_ms_has_exact_half_open_fractional_bounds() {
+        for (start,end,first,inside,exclusive) in [(100,400,0.1,0.399999,0.4),
+            (9000,9400,9.0,9.399999,9.4)]
+        {
+            let range=ClipTrimRangeMs{start_ms:start,end_ms:end};
+            assert!(selection_frame_allowed(range,9,9,true,first));
+            assert!(selection_frame_allowed(range,9,9,true,inside));
+            assert!(!selection_frame_allowed(range,9,9,true,exclusive));
+            assert!(!selection_frame_allowed(range,9,9,true,first-0.000001));
+            assert!(!selection_frame_allowed(range,9,8,true,inside));
+            assert!(!selection_frame_allowed(range,9,9,false,inside));
+            assert!(!selection_must_stop(range,9,inside,false,Some((9,inside)),true));
+            assert!(selection_must_stop(range,9,exclusive,false,Some((9,inside)),true));
+        }
+        assert_eq!(playback_readback_ms(0.1,0.5),"00:00.100");
+        assert_eq!(playback_readback_ms(0.5,0.5),"00:00.500");
+        assert_eq!(playback_readback_ms(1.001,9.4),"00:01.001");
+    }
+
+    #[test]
     fn w27_selection_preview_ticket_dies_on_range_login_source_or_draft_replacement() {
         let fixture = Fixture::new();
         let key = TrimReviewKey { source: fixture.a.clone(),
             stamp: recording::TrimSourceStamp::read(&fixture.a).unwrap(),
-            range: ClipTrimRange { start_secs: 1, end_secs: 3 }, total: 8 };
+            range: ClipTrimRangeMs { start_ms: 1_000, end_ms: 3_000 }, total: 8_000 };
         let preview = SelectionPreview { key: key.clone(), launch_epoch: 5 };
         assert!(preview.matches(Some(&key), 5, true));
         assert!(!preview.matches(Some(&key), 5, false));
         assert!(!preview.matches(Some(&key), 6, true));
         assert!(!preview.matches(None, 5, true));
-        let other = TrimReviewKey { range: ClipTrimRange { start_secs: 1, end_secs: 4 }, ..key.clone() };
+        let other = TrimReviewKey { range: ClipTrimRangeMs { start_ms: 1_000, end_ms: 4_000 }, ..key.clone() };
         assert!(!preview.matches(Some(&other), 5, true));
         let other = TrimReviewKey { source: fixture.root.join("other.mp4"), ..key.clone() };
         assert!(!preview.matches(Some(&other), 5, true));
