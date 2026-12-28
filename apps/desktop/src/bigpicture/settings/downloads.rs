@@ -2,12 +2,14 @@
 use super::*;
 use super::super::Tab;
 use super::system::{report_settings_save, save_settings_json};
+use crate::builtin::downloads::RegionProbeStatus;
 
 mod queue_readout;
 
 pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
     let read_queue = steam_launcher && client::STANDALONE_ARM;
     let demo = f.app.demo;
+    let view = DownloadScope::observe(f);
     let mut queue_rows = None;
     let mut preference_rows = None;
     let snapshot = with_downloads(f, |d, cx| {
@@ -17,11 +19,25 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: boo
         if read_queue {
             queue_rows = Some(queue_readout::read(d, cx.state, demo));
         }
-        (d.tv_settings(), d.tv_regions(cx))
+        let (regions, status) = d.tv_regions(cx);
+        DownloadSnapshot { settings: d.tv_settings(), regions, status, view }
     });
-    let scope = steam_launcher.then(|| DownloadScope::observe(f));
+    let scope = steam_launcher.then_some(view);
     let extension_available = snapshot.is_some();
-    let mut rows = download_settings_rows(flags.auto_updates, snapshot, scope);
+    let last_known = view.last_known(snapshot.as_ref().map(|s| &s.settings));
+    let mut rows = download_settings_rows(flags.auto_updates, snapshot, scope, last_known.as_ref());
+    if extension_available && view.region_ready() {
+        rows.push(action_row("dl-refresh-regions", icons::REFRESH, t!("Refresh download regions"),
+            act(move |bp, f, ctx| {
+                if !view.owns_region_row(bp, f) { return; }
+                with_downloads(f, |d, cx| {
+                    if !d.tv_refresh_regions(cx) {
+                        cx.toast(t!("Wait 60 seconds between region measurement attempts."));
+                    }
+                });
+                ctx.request_repaint();
+            })));
+    }
     if let Some(readout) = preference_rows { rows.extend(readout); }
     if let Some(scope) = scope.filter(|s| s.online && s.owner != 0 && extension_available && !demo) {
         rows.push(action_row("dl-retry-preferences", icons::REFRESH, t!("Retry current download settings request"),
@@ -37,7 +53,12 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: boo
     rows
 }
 
-type DownloadSnapshot = (DownloadSettings, Vec<(String, String)>);
+struct DownloadSnapshot {
+    settings: DownloadSettings,
+    regions: Vec<(String, String)>,
+    status: RegionProbeStatus,
+    view: DownloadScope,
+}
 
 // UI-only state. No account identifier is included in exposed menu keys, and
 // changing account or connection clears the advanced foldout.
@@ -53,6 +74,9 @@ struct DownloadScope {
 
 thread_local! {
     static VIEW_SCOPE: std::cell::Cell<Option<DownloadScope>> = const { std::cell::Cell::new(None) };
+    // UI-only settings values, never a location catalog or proof of delivery.
+    static LAST_DOWNLOAD_SETTINGS: std::cell::RefCell<Option<(model::SteamId, u64, DownloadSettings)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl DownloadScope {
@@ -71,19 +95,48 @@ impl DownloadScope {
     fn observe(f: &Frame<'_>) -> Self {
         VIEW_SCOPE.with(|view| {
             let state = &f.app.state;
-            let generation = if client::STANDALONE_ARM { state.launch_epoch } else { 0 };
-            let scope = Self::next(view.get(), state.steam_id, state.online(), generation);
+            let online = state.online() && state.phase == client::state::Phase::LoggedIn
+                && state.account != "demo" && !f.app.demo;
+            let scope = Self::next(view.get(), state.steam_id, online, state.launch_epoch);
             view.set(Some(scope));
             scope
         })
     }
 
     fn owns_row(self, bp: &BigPicture, f: &Frame<'_>) -> bool {
+        bp.is_steam_skin() && self.owns_download_page(bp, f)
+    }
+
+    fn owns_download_page(self, bp: &BigPicture, f: &Frame<'_>) -> bool {
         let current = Self::observe(f);
-        bp.is_steam_skin() && !bp.in_game() && bp.page() == Page::Settings
-            && bp.settings.section == DOWNLOADS
+        !bp.in_game() && bp.page() == Page::Settings && bp.settings.section == DOWNLOADS
             && (self.owner, self.online, self.login_epoch, self.epoch)
                 == (current.owner, current.online, current.login_epoch, current.epoch)
+    }
+
+    fn owns_region_row(self, bp: &BigPicture, f: &Frame<'_>) -> bool {
+        self.region_ready() && self.owns_download_page(bp, f)
+    }
+
+    fn region_ready(self) -> bool {
+        self.owner != 0 && self.login_epoch != 0 && self.online
+    }
+
+    fn last_known(self, current: Option<&DownloadSettings>) -> Option<DownloadSettings> {
+        LAST_DOWNLOAD_SETTINGS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if self.owner == 0 || self.login_epoch == 0 {
+                *cache = None;
+                return None;
+            }
+            if cache.as_ref().is_some_and(|(owner, epoch, _)| (*owner, *epoch) != (self.owner, self.login_epoch)) {
+                *cache = None;
+            }
+            if let Some(settings) = current {
+                *cache = Some((self.owner, self.login_epoch, settings.clone()));
+            }
+            cache.as_ref().map(|(_, _, settings)| settings.clone())
+        })
     }
 
     fn key(self, id: &str) -> String {
@@ -129,13 +182,14 @@ fn update_policy_row(auto_updates: bool, scope: DownloadScope) -> Row {
 
 fn download_settings_rows(
     auto_updates: bool, snapshot: Option<DownloadSnapshot>, scope: Option<DownloadScope>,
+    last_known: Option<&DownloadSettings>,
 ) -> Vec<Row> {
-    assemble_download_rows(auto_updates, snapshot, scope, append_platform_download_rows)
+    assemble_download_rows(auto_updates, snapshot, scope, last_known, append_platform_download_rows)
 }
 
 fn assemble_download_rows(
     auto_updates: bool, snapshot: Option<DownloadSnapshot>, scope: Option<DownloadScope>,
-    independent: impl FnOnce(&mut Vec<Row>, bool),
+    last_known: Option<&DownloadSettings>, independent: impl FnOnce(&mut Vec<Row>, bool),
 ) -> Vec<Row> {
     let mut out = vec![scope.map_or_else(|| toggle(
         "dl-auto-updates",
@@ -157,20 +211,10 @@ fn assemble_download_rows(
             }),
         ));
     }
-    if let Some((s, regions)) = snapshot {
-        append_extension_download_rows(&mut out, s, regions, scope);
+    if let Some(snapshot) = snapshot {
+        append_extension_download_rows(&mut out, snapshot, scope);
     } else {
-        out.push(Row::Info {
-            label: t!("Download settings").into(),
-            value: t!("The downloads extension is unavailable. Its settings cannot be changed.").into(),
-        });
-        // Never invent values or build actions for an unavailable backend.
-        let schedule = if client::STANDALONE_ARM { t!("Queue automatic updates only between") }
-            else { t!("Only auto-update games between") };
-        for label in [t!("Allow downloads while playing"), t!("Download region"), t!("Limit bandwidth"),
-            schedule, t!("Parallel connections"), t!("Show speeds in bits per second")] {
-            out.push(Row::Info { label: label.into(), value: t!("Unavailable").into() });
-        }
+        append_missing_download_rows(&mut out, last_known, scope);
     }
     if let Some(scope) = scope {
         // Keep the foldout focusable when opening/closing. This is not a
@@ -205,55 +249,82 @@ fn native_region_catalog(regions: Vec<(String, String)>) -> Vec<(String, String)
         .chain(catalog).collect()
 }
 
-fn native_region_row(saved: String, regions: Vec<(String, String)>, scope: DownloadScope) -> Row {
+// The shared choice renderer needs a listed model to keep the selector
+// shape. An empty entry list cannot commit, including stale modal callbacks.
+fn unavailable_download_choice(key: &str, label: &str, note: &str, value: String) -> Row {
+    choice(key, label, note, value, true, true, StepAct {
+        menu: Some(ChoiceOptions { entries: Vec::new(), selected: None }),
+        run: Box::new(|_, _, _, _| {}),
+    })
+}
+
+fn native_region_row(saved: String, regions: Vec<(String, String)>, scope: DownloadScope, status: RegionProbeStatus) -> Row {
     let catalog = native_region_catalog(regions);
     let selected = catalog.iter().position(|(id, _)| *id == saved);
     let label = t!("Download region");
     let value = selected.map_or_else(|| saved.clone(), |index| catalog[index].1.clone());
-    if scope.owner == 0 || !scope.online || catalog.len() == 1 {
-        return Row::Info { label: label.into(),
-            value: format!("{value} · {}", t!("Region list unavailable.")) };
+    if !scope.region_ready() || (catalog.len() == 1 && selected == Some(0)) {
+        return unavailable_download_choice("dl-region", label, status.label(), value);
     }
 
     let entries = catalog.iter().map(|(id, name)| (scope.key(id), name.clone())).collect::<Vec<_>>();
     choice(
-        "dl-region", label, t!("Measured from this PC: the closest servers usually download fastest."),
+        "dl-region", label, status.label(),
         value, selected == Some(0), selected == Some(catalog.len() - 1),
         keyed_menu_step(entries, selected, move |bp, f, ctx, change| {
             let Some(index) = new_pick(change, catalog.len(), selected) else { return };
-            if !scope.owns_row(bp, f) { return; }
+            if !scope.owns_region_row(bp, f) { return; }
             let chosen = &catalog[index].0;
             with_downloads(f, |d, cx| {
-                let mut current = d.tv_settings();
-                // If the saved setting changed or the provider withdrew an
-                // item while the picker was open, do not write a stale value.
-                if current.region != saved { return; }
-                let live = native_region_catalog(d.tv_regions(cx));
-                if live.len() <= 1 || !live.iter().any(|(id, _)| id == chosen) { return; }
-                current.region.clone_from(chosen);
-                d.tv_apply(cx, current);
-                ctx.request_repaint();
+                if d.tv_select_region(cx, scope.owner, scope.login_epoch, &saved, chosen) {
+                    ctx.request_repaint();
+                }
             });
         }),
     )
 }
 
-fn append_extension_download_rows(
-    out: &mut Vec<Row>, s: DownloadSettings, regions: Vec<(String, String)>, scope: Option<DownloadScope>,
-) {
-    use crate::builtin::downloads::download_step;
-    let region = if s.region == "auto" {
-        t!("Automatic (recommended)").to_string()
-    } else {
-        regions.iter().find(|(id, _)| *id == s.region).map(|(_, n)| n.clone()).unwrap_or_else(|| s.region.clone())
-    };
-    let mut ids: Vec<String> = std::iter::once("auto".to_string()).chain(regions.iter().map(|(id, _)| id.clone())).collect();
-    // Keep a saved region reachable while the result list is empty or has changed.
-    if !ids.contains(&s.region) {
-        ids.insert(1, s.region.clone());
+fn append_missing_download_rows(out: &mut Vec<Row>, known: Option<&DownloadSettings>, scope: Option<DownloadScope>) {
+    let why = if known.is_some() { t!("Downloads unavailable; last known value") }
+        else { t!("Downloads unavailable; current value unknown") };
+    let display = |value: Option<String>| value.unwrap_or_else(|| t!("Unavailable").into());
+    let ignored = || act(|_, _, _| {});
+    let region = known.map(|s| {
+        if s.region == "auto" { t!("Automatic (recommended)").to_owned() } else { s.region.clone() }
+    });
+    out.push(toggle_enabled("dl-while-playing", t!("Allow downloads while playing"), why,
+        known.is_some_and(|s| s.while_playing), false, ignored()));
+    out.push(unavailable_download_choice("dl-region", t!("Download region"), why, display(region)));
+    out.push(toggle_enabled("dl-limit-bw", t!("Limit bandwidth"), why,
+        known.is_some_and(|s| s.limit_bandwidth), false, ignored()));
+    if let Some(s) = known.filter(|s| s.limit_bandwidth) {
+        out.push(unavailable_download_choice("dl-speed", t!("Speed limit"), why, shown_download_speed(s.limit_kbps)));
     }
-    let at = ids.iter().position(|i| *i == s.region).unwrap_or(0);
-    let count = ids.len();
+    let schedule = if client::STANDALONE_ARM { t!("Queue automatic updates only between") }
+        else { t!("Only auto-update games between") };
+    out.push(toggle_enabled("dl-schedule", schedule, why,
+        known.is_some_and(|s| s.schedule), false, ignored()));
+    if let Some(s) = known.filter(|s| s.schedule) {
+        out.push(unavailable_download_choice("dl-from", t!("From"), why, hour(s.schedule_from)));
+        out.push(unavailable_download_choice("dl-to", t!("To"), why, hour(s.schedule_to)));
+    }
+    if scope.is_none_or(|view| view.expanded) {
+        let key = if scope.is_some() { "dl-advanced-connections" } else { "dl-connections" };
+        out.push(unavailable_download_choice(key, t!("Parallel connections"), why,
+            display(known.map(|s| s.connections.to_string()))));
+    }
+    out.push(toggle_enabled("dl-bits", t!("Show speeds in bits per second"), why,
+        known.is_some_and(|s| s.show_bits), false, ignored()));
+}
+
+fn shown_download_speed(kbps: u32) -> String {
+    if client::STANDALONE_ARM { format!("{kbps} KiB/s") }
+    else { format!("{:.1} MB/s", kbps as f32 / 1000.0) }
+}
+
+fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot, scope: Option<DownloadScope>) {
+    use crate::builtin::downloads::download_step;
+    let DownloadSnapshot { settings: s, regions, status, view } = snapshot;
     out.extend([
         toggle(
             "dl-while-playing",
@@ -262,34 +333,7 @@ fn append_extension_download_rows(
             s.while_playing,
             dl(|d| d.while_playing = !d.while_playing),
         ),
-        if let Some(scope) = scope {
-            native_region_row(s.region.clone(), regions, scope)
-        } else if regions.is_empty() {
-            // A saved id is still useful, but an empty measurement is not a
-            // current menu of servers. Other extension settings remain active.
-            Row::Info { label: t!("Download region").into(),
-                value: format!("{region} · {}", t!("Region list unavailable.")) }
-        } else { choice(
-            "dl-region",
-            t!("Download region"),
-            t!("Measured from this PC: the closest servers usually download fastest."),
-            region,
-            at == 0,
-            at + 1 >= count,
-            keyed_menu_step(ids.iter().map(|id| {
-                    let label = if id == "auto" { t!("Automatic (recommended)").to_owned() }
-                        else { regions.iter().find(|(key, _)| key == id).map(|(_, name)| name.clone()).unwrap_or_else(|| id.clone()) };
-                    (id.clone(), label)
-                }).collect::<Vec<_>>(), ids.iter().position(|id| id == &s.region), move |_, f, _, change| {
-                let next_idx = change.index(count, at);
-                let chosen = ids[next_idx].clone();
-                with_downloads(f, |d, cx| {
-                    let mut st = d.tv_settings();
-                    st.region = chosen;
-                    d.tv_apply(cx, st);
-                });
-            }),
-        ) },
+        native_region_row(s.region.clone(), regions, view, status),
         toggle("dl-limit-bw", t!("Limit bandwidth"), "", s.limit_bandwidth, dl(|d| d.limit_bandwidth = !d.limit_bandwidth)),
     ]);
     if s.limit_bandwidth {
@@ -297,9 +341,7 @@ fn append_extension_download_rows(
             &[256, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000]
         } else { &SPEEDS_KBPS };
         let speed_idx = speeds.iter().position(|x| *x == s.limit_kbps).unwrap_or(0);
-        let shown = if client::STANDALONE_ARM {
-            format!("{} KiB/s", s.limit_kbps)
-        } else { format!("{:.1} MB/s", s.limit_kbps as f32 / 1000.0) };
+        let shown = shown_download_speed(s.limit_kbps);
         out.push(choice(
             "dl-speed",
             t!("Speed limit"),
@@ -490,7 +532,7 @@ mod extension_availability_tests {
     fn ui_w07_downloads_policy_uses_two_choices_and_keeps_exception_navigation() {
         let scope = DownloadScope::next(None, 17, true, 1);
         for auto in [false, true] {
-            let rows = assemble_download_rows(auto, None, Some(scope), |_, show_advanced| assert!(!show_advanced));
+            let rows = assemble_download_rows(auto, None, Some(scope), None, |_, show_advanced| assert!(!show_advanced));
             assert!(matches!(&rows[0], Row::Choice { key, step, .. } if key == "dl-auto-updates"
                 && step.menu.as_ref().is_some_and(|menu| menu.entries.len() == 2 && menu.selected == Some(usize::from(auto)))));
             assert!(matches!(&rows[1], Row::Button { key, .. } if key == "dl-update-exceptions"));
@@ -510,7 +552,7 @@ mod extension_availability_tests {
             assert_eq!(new_pick(action, catalog.len(), Some(1)), None);
         }
         let scope = DownloadScope::next(None, 17, true, 1);
-        let row = native_region_row("old".into(), catalog, scope);
+        let row = native_region_row("old".into(), catalog, scope, RegionProbeStatus::Measured);
         assert!(matches!(row, Row::Choice { step, .. } if step.menu.as_ref().is_some_and(|menu|
             menu.selected.is_none() && menu.entries.len() == 3)));
     }
@@ -530,28 +572,46 @@ mod extension_availability_tests {
     }
 
     #[test]
-    fn missing_downloads_keeps_independent_actions_without_inventing_extension_settings() {
+    fn missing_downloads_keeps_independent_actions_and_inert_control_shapes() {
         for auto in [false, true] {
-            let rows = assemble_download_rows(auto, None, None, |out, _| {
+            let saved = DownloadSettings { region: "41".into(), while_playing: true, ..Default::default() };
+            let rows = assemble_download_rows(auto, None, None, Some(&saved), |out, _| {
                 out.push(toggle("independent-platform-pref", "fixture", "", true, act(|_, _, _| {})));
             });
             assert!(matches!(&rows[0], Row::Toggle { key, enabled: true, on, .. } if key == "dl-auto-updates" && *on == auto));
-            assert!(matches!(&rows[1], Row::Info { value, .. } if value == t!("The downloads extension is unavailable. Its settings cannot be changed.")));
-            assert!(rows[2..rows.len()-1].iter().all(|row| matches!(row, Row::Info { value, .. } if value == t!("Unavailable"))));
+            assert!(matches!(&rows[1], Row::Toggle { key, enabled: false, on: true, .. } if key == "dl-while-playing"));
+            assert!(matches!(&rows[2], Row::Choice { key, value, step, .. } if key == "dl-region"
+                && value == "41" && step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
             assert!(matches!(rows.last(), Some(Row::Toggle { key, enabled: true, .. }) if key == "independent-platform-pref"));
+
+            let first = assemble_download_rows(auto, None, None, None, |_, _| {});
+            assert!(matches!(&first[2], Row::Choice { value, step, .. } if value == t!("Unavailable")
+                && step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
         }
     }
 
     #[test]
-    fn missing_region_status_disables_only_region_selection_and_preserves_saved_id() {
-        let settings = DownloadSettings { region: "fixture-7".into(), ..Default::default() };
-        let no_regions = assemble_download_rows(true, Some((settings.clone(), vec![])), None, |_, _| {});
-        assert!(no_regions.iter().any(|r| matches!(r, Row::Info { label, value } if label == t!("Download region")
-            && value.contains("fixture-7") && value.contains(t!("Region list unavailable.")))));
-        assert!(!no_regions.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "dl-region")));
-        assert!(no_regions.iter().any(|r| matches!(r, Row::Toggle { key, enabled: true, .. } if key == "dl-limit-bw")));
-        let ready = assemble_download_rows(true, Some((settings, vec![("fixture-7".into(), "Fixture".into())])), None, |_, _| {});
-        assert!(ready.iter().any(|r| matches!(r, Row::Choice { key, .. } if key == "dl-region")));
+    fn missing_region_catalog_keeps_real_auto_only_recovery_and_offline_observation() {
+        let current = DownloadScope::next(None, 17, true, 1);
+        for saved in ["41", "host:cdn.example", "auto"] {
+            let settings = DownloadSettings { region: saved.into(), ..Default::default() };
+            let snapshot = DownloadSnapshot { settings, regions: vec![], status: RegionProbeStatus::Empty, view: current };
+            let rows = assemble_download_rows(true, Some(snapshot), None, None, |_, _| {});
+            assert!(rows.iter().any(|r| matches!(r, Row::Choice { key, value, step, .. }
+                if key == "dl-region" && step.menu.as_ref().is_some_and(|menu| {
+                    if saved == "auto" {
+                        value == t!("Automatic (recommended)") && menu.entries.is_empty()
+                    } else {
+                        value == saved && menu.entries.len() == 1 && menu.selected.is_none()
+                            && menu.entries[0].0 == current.key("auto")
+                    }
+                }))));
+            assert!(rows.iter().any(|r| matches!(r, Row::Toggle { key, enabled: true, .. } if key == "dl-limit-bw")));
+        }
+        let offline = DownloadScope::next(Some(current), 17, false, 1);
+        let row = native_region_row("41".into(), vec![("41".into(), "Known".into())], offline, RegionProbeStatus::Offline);
+        assert!(matches!(row, Row::Choice { value, note, step, .. } if value == "Known" && note == t!("Offline")
+            && step.menu.as_ref().is_some_and(|menu| menu.entries.is_empty())));
     }
 }
 

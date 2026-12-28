@@ -2616,6 +2616,10 @@ impl PropertiesDropdownKind {
         !matches!(self, Self::Language)
     }
 
+    fn requires_preference_key(self) -> bool {
+        matches!(self, Self::Resolution | Self::SteamInput)
+    }
+
     fn origin(self, app: AppId) -> Id {
         match self {
             Self::Language => Id::unique(("bp-manage-language", app)),
@@ -2642,6 +2646,7 @@ struct PropertiesDropdownSession {
     last_frame: u64,
     opened_frame: u64,
     input: PropertiesDropdownInput,
+    preference_key: Option<Id>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2657,8 +2662,14 @@ impl PropertiesDropdownSession {
         (scope.owner != 0 && scope.app != 0 && scope.tab == kind.tab()
             && (kind != PropertiesDropdownKind::Resolution || cfg!(target_os = "linux")))
             .then_some(Self {
-                scope, kind, last_frame: frame, opened_frame: frame, input: PropertiesDropdownInput::default(),
+                scope, kind, last_frame: frame, opened_frame: frame,
+                input: PropertiesDropdownInput::default(), preference_key: None,
             })
+    }
+
+    fn preference_current(&self, live_key: Option<Id>) -> bool {
+        !self.kind.requires_preference_key()
+            || self.preference_key.is_some() && self.preference_key == live_key
     }
 
     fn current(&self, live: Option<PropertiesDropdownScope>, frame: u64) -> bool {
@@ -3495,6 +3506,27 @@ fn live_properties_dropdown_scope(
     (owner != 0 && id != 0 && property_view_clear(bp, ui, id, inline_confirm))
         .then_some(PropertiesDropdownScope { owner, app: id, visit: bp.page_since.to_bits(),
             tab: bp.manage.property_tab })
+}
+
+// Bind preference inputs to the exact account, login, page visit, tab and
+// viewport. A reopened UI cannot inherit a previous scope's press or picker.
+fn property_preference_epoch(owner: Option<model::SteamId>, live_owner: model::SteamId, epoch: u64)
+    -> Option<u64>
+{
+    (live_owner != 0 && owner == Some(live_owner) && epoch != 0).then_some(epoch)
+}
+
+fn property_preference_key(
+    bp: &BigPicture, ui: &Ui, app: AppId, owner: Option<model::SteamId>,
+    state: &client::State, inline_confirm: bool,
+) -> Option<Id> {
+    let epoch = property_preference_epoch(owner, state.steam_id, state.launch_epoch)?;
+    let scope = live_properties_dropdown_scope(bp, ui, app, owner, inline_confirm)?;
+    Some(Id::new((scope, epoch, bp.page_focus_epoch, ui.ctx().viewport_id())))
+}
+
+fn verified_steam_input_mode(configured: u8, observed: u8) -> Option<u8> {
+    (configured == observed && steam_input_choice_index(observed).is_some()).then_some(observed)
 }
 
 fn compat_picker_block(eligible: bool, busy: bool) -> Option<&'static str> {
@@ -4526,6 +4558,54 @@ fn paint_properties_action_face(
 // A locked Move/Verify remains a Button with the same face and caption,
 // but has no focus item, press path, or selectable menu action.
 #[allow(clippy::too_many_arguments)]
+// Render the real control on an egui-disabled surface. Only the cap's
+// read-only Y/F4 explanation may retain navigation focus; its A edge is
+// consumed and cannot operate the picker or transfer to another row.
+fn paint_readonly_property_preference(
+    ui: &mut Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, help_focus: bool,
+    draw: impl FnOnce(&Ui, &mut Focus),
+) {
+    if focus.current == Some(id) {
+        focus.take_press();
+        if !help_focus {
+            focus.current = None;
+        }
+    }
+    let mut disabled = ui.new_child(egui::UiBuilder::new()
+        .id_salt(("readonly-properties-preference", id)).max_rect(rect).disabled());
+    disabled.set_clip_rect(clip.intersect(ui.clip_rect()));
+    if help_focus {
+        draw(&disabled, focus);
+    } else {
+        draw(&disabled, &mut Focus::default());
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn paint_unknown_internal_display(ui: &Ui, rect: Rect, clip: Rect, reason: &str, s: f32) {
+    let visible = rect.intersect(clip);
+    if !visible.is_positive() { return; }
+    let p = ui.painter().with_clip_rect(visible);
+    p.rect_filled(rect, primitives::corner_radius(2.0 * s), SpPalette::GREYNEUTRAL_6);
+    let pad = (12.0 * s).min(rect.width() * 0.08);
+    let track_w = (SpMetrics::TOGGLE_WIDTH * s).min(rect.width() * 0.25);
+    let track_h = (SpMetrics::TOGGLE_HEIGHT * s).min(rect.height());
+    let track = Rect::from_center_size(
+        pos2(rect.right() - pad - track_w * 0.5, rect.center().y), vec2(track_w, track_h),
+    );
+    // Neither end of the switch is selected when no value is verified.
+    p.rect_stroke(track, primitives::corner_radius(track_h * 0.5),
+        Stroke::new(s, SpPalette::GREYNEUTRAL_11), StrokeKind::Inside);
+    p.line_segment([track.center() - vec2(4.0 * s, 0.0), track.center() + vec2(4.0 * s, 0.0)],
+        Stroke::new(s, SpPalette::GREYNEUTRAL_12));
+    let x = rect.left() + pad;
+    let w = (track.left() - x - pad).max(1.0);
+    paint::line(&p, pos2(x, rect.center().y - 8.0 * s), Align2::LEFT_CENTER,
+        t!("Apply to internal display"), w::font(SpTypography::FIELD_LABEL * s), SpPalette::FIELD_LABEL, w);
+    paint::line(&p, pos2(x, rect.center().y + 9.0 * s), Align2::LEFT_CENTER,
+        reason, w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_12, w);
+}
+
 fn paint_locked_property_button(
     ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
     title: &str, caption: &str, reason: &str, card: bool, s: f32,
@@ -6099,7 +6179,11 @@ fn draw_properties_inner(
 
     // A Properties chooser survives only its exact visible owner/app/visit/tab.
     let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm);
+    let preference_key = property_preference_key(
+        bp, ui, id, dropdown_owner, &f.app.state, has_inline_confirm,
+    );
     if dropdown_session.is_some_and(|sheet| !sheet.current(live_scope, frame)
+        || !sheet.preference_current(preference_key)
         || (sheet.kind.requires_idle() && (!language_write_ready || !has_manage_snapshot)))
     {
         retire_properties_dropdown(ui.ctx());
@@ -6178,15 +6262,17 @@ fn draw_properties_inner(
                 ],
                 usize::from(normalize_update_policy(snap.background)),
             ),
-            PropertiesDropdownKind::SteamInput => (
-                t!("Steam Input"),
-                vec![
+            PropertiesDropdownKind::SteamInput => {
+                let config = client::controller_settings();
+                let configured = config.app_overrides.get(&id).copied().unwrap_or(0);
+                let selected = verified_steam_input_mode(configured, client::app_controller(id))
+                    .and_then(steam_input_choice_index).unwrap_or(usize::MAX);
+                (t!("Steam Input"), vec![
                     t!("Disable Steam Input"),
                     t!("Use the default settings"),
                     t!("Enable Steam Input"),
-                ],
-                steam_input_choice_index(client::app_controller(id)).unwrap_or(usize::MAX),
-            ),
+                ], selected)
+            }
         };
         // Option IDs in the shared painter derive from title/index; bind
         // activation to the exact live choices instead, including selection.
@@ -6257,7 +6343,11 @@ fn draw_properties_inner(
             SpDropdownOutcome::Selected(idx) if idx < options.len()
                 && sheet.current(live_properties_dropdown_scope(bp, ui, id,
                     identity::viewer(&f.app.state).filter(|owner| Some(*owner) == dropdown_owner),
-                    has_inline_confirm), frame) =>
+                    has_inline_confirm), frame)
+                && sheet.preference_current(property_preference_key(
+                    bp, ui, id, identity::viewer(&f.app.state).filter(|owner| Some(*owner) == dropdown_owner),
+                    &f.app.state, has_inline_confirm))
+                && (!dd_kind.requires_preference_key() || language_write_ready) =>
             {
                 let mode = idx as u8;
                 match dd_kind {
@@ -6294,10 +6384,13 @@ fn draw_properties_inner(
                         }
                     }
                     PropertiesDropdownKind::SteamInput => {
-                        if let (Some(expected), Some(choice)) =
-                            (steam_input_choice_value(selected), steam_input_choice_value(idx))
+                        let config = client::controller_settings();
+                        let live = verified_steam_input_mode(config.app_overrides.get(&id).copied().unwrap_or(0),
+                            client::app_controller(id));
+                        if let (Some(expected), Some(choice), Some(live)) =
+                            (steam_input_choice_value(selected), steam_input_choice_value(idx), live)
                             && !super::super::settings::property_input::commit_property_steam_input(
-                                expected, client::app_controller(id), choice, |value| {
+                                expected, live, choice, |value| {
                                     with_library(f.app, f.actions, |lib, _| {
                                         lib.set_game_controller(id, value);
                                         (client::app_controller(id),
@@ -6626,23 +6719,29 @@ fn draw_properties_inner(
 
             #[cfg(target_os = "linux")]
             if !f.app.demo && id != 0 {
-                let cfg = client::runtime_config::get(id);
-                let mode = cfg.resolution_override.as_deref().unwrap_or("Default");
+                let read_epoch = property_preference_epoch(
+                    properties_owner, f.app.state.steam_id, f.app.state.launch_epoch,
+                ).filter(|_| has_manage_snapshot);
+                let cfg = read_epoch.map(|_| client::runtime_config::get(id));
+                let mode = cfg.as_ref().and_then(|cfg| cfg.resolution_override.as_deref()).unwrap_or("Default");
                 let direct = client::odin_sway_direct_resolution();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let physical_mode = (direct && steam_launcher && !f.app.demo && mode == "Default")
+                let physical_mode = (direct && read_epoch.is_some() && mode == "Default")
                     .then(|| property_current_output_mode(
-                        ui.ctx(), f, Id::new((id, bp.page_focus_epoch, bp.page_since.to_bits())),
+                        ui.ctx(), f, Id::new((id, properties_owner, read_epoch,
+                            bp.page_focus_epoch, bp.page_since.to_bits())),
                     ))
                     .flatten();
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 let physical_mode = None;
-                let value = property_resolution_readout(mode, physical_mode);
-                let saved = property_resolution_saved_limit(mode, f.app.prefs.display_resolution.game_max,
-                    cfg.apply_resolution_to_internal);
+                let value = cfg.as_ref().map_or_else(|| t!("Not verified").to_owned(),
+                    |_| property_resolution_readout(mode, physical_mode));
+                let saved = cfg.as_ref().map_or(Ok(None), |cfg|
+                    property_resolution_saved_limit(mode, f.app.prefs.display_resolution.game_max,
+                        cfg.apply_resolution_to_internal));
                 let playing = f.app.state.playing;
-                let scope = property_resolution_scope(f.app.state.steam_id, f.app.state.launch_epoch,
-                    id, playing, f.app.state.playing_revision);
+                let scope = read_epoch.and_then(|epoch| property_resolution_scope(
+                    f.app.state.steam_id, epoch, id, playing, f.app.state.playing_revision));
                 // Both root getters query the currently identified foreground
                 // publication. Compare current saved policy with the same launch's
                 // frozen request before displaying any pending/terminal receipt.
@@ -6655,11 +6754,13 @@ fn draw_properties_inner(
                     scope.and_then(|(owner, login, app, revision)|
                         client::managed_resolution_status(owner, login, app, revision))
                 } else { None };
-                let managed_hint = direct.then(|| property_managed_resolution_hint(saved, playing == Some(id), frozen, managed));
+                let managed_hint = (direct && read_epoch.is_some())
+                    .then(|| property_managed_resolution_hint(saved, playing == Some(id), frozen, managed));
+                let read_help = managed_hint.is_some() && property_view_clear(bp, ui, id, has_inline_confirm);
                 let hint_text = managed_hint.as_ref().map(|status| {
-                    if steam_launcher { format!("{status} | {}", t!("Press Y or F4 to learn more")) }
+                    if read_help { format!("{status} | {}", t!("Press Y or F4 to learn more")) }
                     else { status.clone() }
-                }).or_else(|| resolution_hint(mode, direct).map(str::to_owned));
+                }).or_else(|| read_epoch.and_then(|_| resolution_hint(mode, direct)).map(str::to_owned));
                 let hint = hint_text.as_deref();
                 let resolution_id = Id::unique(("bp-manage-resolution", id));
                 if !compact && odin_body {
@@ -6670,16 +6771,18 @@ fn draw_properties_inner(
                 let resolution_rect = if compact { form.rect(Band::Resolution) } else {
                     Rect::from_min_size(pos2(left, y), vec2(width, res_h))
                 };
-                let resolution_block = if dropdown_owner.is_none() { Some(t!("Unavailable")) }
-                    else if !language_write_ready { Some(t!("Busy")) } else { None };
+                let resolution_block = if cfg.is_none() { Some(t!("Not verified")) }
+                    else if !language_write_ready { Some(t!("Busy")) }
+                    else if preference_key.is_none() { Some(t!("Unavailable")) } else { None };
+                let clean_input = !focus_rebased && !retired_dropdown && !controller_handoff
+                    && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y;
                 if compact {
                     form.text(ui, clip, Band::ResolutionTitle, t!("Maximum game resolution"), false, false);
                 }
-                let resolution_help = direct && steam_launcher
-                    && property_view_clear(bp, ui, id, has_inline_confirm)
-                    && resolution_block.is_none() && clip.intersects(resolution_rect)
+                let resolution_help = read_help && complete_row_clip(resolution_rect, clip)
                     && bp.focus.current == Some(resolution_id) && !bp.focus.moved
-                    && bp.focus.last_dir.is_none() && !f.lb && !f.lt && !f.rb && !f.rt
+                    && bp.focus.last_dir.is_none() && !focus_rebased && !retired_dropdown && !controller_handoff
+                    && !f.lb && !f.lt && !f.rb && !f.rt
                     && (f.y || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F4)));
                 if resolution_help {
                     bp.focus.take_press();
@@ -6693,19 +6796,32 @@ fn draw_properties_inner(
                     let status = managed_hint.as_deref().unwrap_or("");
                     f.actions.push(extensions::Action::Toast(format!("{explanation} {saved_description} {status}")));
                 }
-                let resolution_hit = if let Some(reason) = resolution_block {
-                    let readback = format!("{value} · {reason}");
-                    paint_locked_property(ui, &mut bp.focus, resolution_id, resolution_rect, clip,
-                        t!("Maximum game resolution"), &readback, odin_body && !compact, s);
-                    false
-                } else if compact {
-                    general_fold::resolution(ui, &mut bp.focus, resolution_id, resolution_rect, clip, (&value, hint), unit)
-                } else if odin_body {
-                    paint_properties_card_dropdown(ui, &mut bp.focus, resolution_id,
-                        resolution_rect, clip, t!("Maximum game resolution"), hint, &value, s)
-                } else { primitives::sp_row_action(ui, &mut bp.focus, resolution_id,
-                    resolution_rect, clip, t!("Maximum game resolution"), hint, Some(&value), false, s).activated };
-                if resolution_block.is_none() {
+                let resolution_input = preference_key.filter(|_| resolution_block.is_none() && clean_input && !resolution_help)
+                    .map(|key| key.with((mode, cfg.as_ref().map(|value| value.apply_resolution_to_internal))));
+                let resolution_hit = guarded_complete_property_row(ui, &mut bp.focus, resolution_id,
+                    resolution_rect, clip, resolution_input, |ui, focus| {
+                    if let Some(reason) = resolution_block {
+                        let read_only_hint = hint.map_or_else(|| reason.to_owned(), |hint| format!("{hint} · {reason}"));
+                        paint_readonly_property_preference(ui, focus, resolution_id, resolution_rect, clip,
+                            read_help, |ui, focus| {
+                                if compact {
+                                    general_fold::resolution(ui, focus, resolution_id, resolution_rect, clip,
+                                        (&value, Some(&read_only_hint)), unit);
+                                } else {
+                                    paint_properties_card_dropdown(ui, focus, resolution_id, resolution_rect, clip,
+                                        t!("Maximum game resolution"), Some(&read_only_hint), &value, s);
+                                }
+                            });
+                        false
+                    } else if compact {
+                        general_fold::resolution(ui, focus, resolution_id, resolution_rect, clip, (&value, hint), unit)
+                    } else if odin_body {
+                        paint_properties_card_dropdown(ui, focus, resolution_id,
+                            resolution_rect, clip, t!("Maximum game resolution"), hint, &value, s)
+                    } else { primitives::sp_row_action(ui, focus, resolution_id,
+                        resolution_rect, clip, t!("Maximum game resolution"), hint, Some(&value), false, s).activated }
+                });
+                if resolution_block.is_none() || read_help {
                     record_qa_focus_label(resolution_id, resolution_rect, clip, bp.focus.current == Some(resolution_id),
                         t!("Maximum game resolution"));
                 }
@@ -6715,19 +6831,47 @@ fn draw_properties_inner(
                 }
                 y += res_h + if !compact && odin_body { card_gap } else { 0.0 };
                 let internal_id = Id::unique(("bp-manage-resolution-internal", id));
-                let int_h = if !compact && odin_body { card_single_h } else { row_h };
+                let int_h = if !compact && resolution_block.is_some() {
+                    // Room for the disabled pill AND its short reason.
+                    card_detail_h
+                } else if !compact && odin_body { card_single_h } else { row_h };
                 let internal_rect = if compact { form.rect(Band::Internal) } else {
                     Rect::from_min_size(pos2(left, y), vec2(width, int_h))
                 };
-                let internal_act = if let Some(reason) = resolution_block {
-                    paint_locked_property(ui, &mut bp.focus, internal_id, internal_rect, clip,
-                        t!("Apply to internal display"), reason, odin_body && !compact, s);
-                    false
-                } else {
-                    paint_internal_display_toggle(ui, &mut bp.focus, internal_id,
-                        internal_rect, clip, cfg.apply_resolution_to_internal, s, compact, odin_body)
-                };
-                if internal_act {
+                let internal_value = cfg.as_ref().map(|cfg| cfg.apply_resolution_to_internal);
+                let internal_input = preference_key.filter(|_| resolution_block.is_none() && clean_input)
+                    .map(|key| key.with(internal_value));
+                let internal_act = guarded_complete_property_row(ui, &mut bp.focus, internal_id,
+                    internal_rect, clip, internal_input, |ui, focus| {
+                    if let Some(reason) = resolution_block {
+                        paint_readonly_property_preference(ui, focus, internal_id, internal_rect, clip,
+                            false, |ui, focus| {
+                                if let Some(value) = internal_value {
+                                    if compact {
+                                        // A compact layout can lose authority without expanding its bands.
+                                        let label = format!("{} · {reason}", t!("Apply to internal display"));
+                                        general_fold::toggle(ui, focus, internal_id, internal_rect, clip, &label, value, s);
+                                    } else {
+                                        paint_properties_card_toggle(ui, focus, internal_id, internal_rect, clip,
+                                            t!("Apply to internal display"), Some(reason), value, s);
+                                    }
+                                } else {
+                                    paint_unknown_internal_display(ui, internal_rect, clip, reason, s);
+                                }
+                            });
+                        false
+                    } else {
+                        internal_value.is_some_and(|value| paint_internal_display_toggle(
+                            ui, focus, internal_id, internal_rect, clip, value, s, compact, odin_body))
+                    }
+                });
+                if internal_act && language_write_ready
+                    && let (Some(key), Some(cfg)) = (preference_key, cfg.as_ref())
+                    && property_preference_key(bp, ui, id,
+                        identity::viewer(&f.app.state).filter(|owner| Some(*owner) == dropdown_owner),
+                        &f.app.state, has_inline_confirm) == Some(key)
+                    && client::runtime_config::get(id).apply_resolution_to_internal == cfg.apply_resolution_to_internal
+                {
                     // The setter only updates saved per-game output permission.
                     // Do not materialize a cap or claim the active physical output changed.
                     let wanted = !cfg.apply_resolution_to_internal;
@@ -8172,7 +8316,13 @@ fn draw_properties_inner(
         if kind.requires_idle() && (!language_write_ready || !has_manage_snapshot) {
             return None;
         }
-        PropertiesDropdownSession::new(live_scope?, kind, frame)
+        let mut sheet = PropertiesDropdownSession::new(live_scope?, kind, frame)?;
+        if kind.requires_preference_key() {
+            sheet.preference_key = Some(property_preference_key(
+                bp, ui, id, dropdown_owner, &f.app.state, has_inline_confirm,
+            )?);
+        }
+        Some(sheet)
     });
     #[cfg(target_os = "linux")]
     let compat_open = bp.manage.gap5_tools.is_some();
@@ -11707,6 +11857,123 @@ mod tests {
                 assert_eq!(cfg.resolution_override, resolution);
             }
         }
+    }
+
+    #[test]
+    fn ui_w25_preference_pickers_require_the_same_verified_login_and_live_view() {
+        let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: 9, tab: GamePropertiesTab::Controller };
+        let mut picker = PropertiesDropdownSession::new(scope, PropertiesDropdownKind::SteamInput, 10).unwrap();
+        let live = Id::new((scope, 3_u64));
+        assert!(picker.current(Some(scope), 11));
+        assert!(!picker.preference_current(Some(live)), "a session without a rendered preference key is not live");
+        picker.preference_key = Some(live);
+        assert!(picker.preference_current(Some(live)));
+        assert!(!picker.preference_current(None));
+        assert!(!picker.preference_current(Some(Id::new((scope, 4_u64)))), "same-account relogin");
+        for stale in [PropertiesDropdownScope { owner: 8, ..scope }, PropertiesDropdownScope { app: 43, ..scope },
+            PropertiesDropdownScope { visit: 10, ..scope }, PropertiesDropdownScope { tab: GamePropertiesTab::General, ..scope }]
+        {
+            assert!(!picker.current(Some(stale), 11));
+            assert!(!picker.preference_current(Some(Id::new((stale, 3_u64)))));
+        }
+        for (owner, actual, generation) in [(None, 7, 3), (Some(8), 7, 3), (Some(7), 7, 0), (Some(0), 0, 3)] {
+            assert_eq!(property_preference_epoch(owner, actual, generation), None);
+        }
+        assert_eq!(property_preference_epoch(Some(7), 7, 3), Some(3));
+        for mode in 0..=2 {
+            assert_eq!(verified_steam_input_mode(mode, mode), Some(mode));
+        }
+        assert_eq!(verified_steam_input_mode(0, 1), None);
+        assert_eq!(verified_steam_input_mode(255, 255), None);
+    }
+
+    #[test]
+    fn ui_w25_busy_preference_never_opens_and_requires_fresh_controller_or_pointer_input() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 480.0));
+        let rect = Rect::from_min_size(pos2(30.0, 40.0), vec2(700.0, 64.0));
+        let id = Id::new("ui-w25-test-preference");
+        let visit = Id::new(("owner-7", "login-3", "app-42"));
+        let next_visit = Id::new(("owner-7", "login-4", "app-42"));
+        let mut focus = Focus::default();
+        focus.current = Some(id);
+        let applied = property_managed_resolution_hint(
+            Ok(Some((1280, 720, false))), true, Some((1280, 720, false)),
+            Some(client::ManagedResolutionStatus::Applied { width: 960, height: 540 }),
+        );
+        let buffer_hint = format!("{applied} | {}", t!("Press Y or F4 to learn more"));
+        let pointer = |pressed| vec![
+            egui::Event::PointerMoved(rect.center()),
+            egui::Event::PointerButton { pos: rect.center(), button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE },
+        ];
+        // Exercise the actual painter + input gate; no setters, fixture accounts
+        // or hardware. Keyboard confirm and gamepad A use Focus's same edge.
+        let mut frame = |scope: Option<Id>, help_focus: bool, press: bool, events: Vec<egui::Event>| {
+            let mut applied = false;
+            let mut drawn = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), events,
+                ..Default::default() }, |ui| {
+                focus.begin(ui, None, press);
+                applied = guarded_complete_property_row(ui, &mut focus, id, rect, clip, scope, |ui, focus| {
+                    if scope.is_none() {
+                        paint_readonly_property_preference(ui, focus, id, rect, clip, help_focus, |ui, focus| {
+                            assert!(!ui.is_enabled());
+                            assert!(!paint_properties_card_dropdown(ui, focus, id, rect, clip,
+                                "Resolution", Some(&buffer_hint), "1280x720", 1.0));
+                        });
+                        false
+                    } else {
+                        paint_properties_card_dropdown(ui, focus, id, rect, clip,
+                            "Resolution", None, "1280x720", 1.0)
+                    }
+                });
+                assert!(focus.exists(id), "only the help row or an enabled control is navigable");
+            });
+            drawn.textures_delta.clear();
+            let labels = drawn.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                _ => None,
+            });
+            if scope.is_none() {
+                let labels = labels.collect::<Vec<_>>();
+                assert!(labels.iter().any(|label| label.contains("960x540")));
+                assert!(labels.iter().any(|label| label.contains("1280x720")));
+            }
+            applied
+        };
+        assert!(!frame(None, true, true, vec![]), "confirm on busy help is absorbed");
+        assert!(!frame(None, true, false, pointer(true)));
+        assert!(!frame(Some(visit), false, false, pointer(false)), "blocked press cannot release on resume");
+        assert!(!frame(Some(visit), false, false, vec![]));
+        assert!(frame(Some(visit), false, true, vec![]), "new controller/keyboard edge works");
+        assert!(!frame(Some(visit), false, false, pointer(true)));
+        assert!(!frame(Some(next_visit), false, false, pointer(false)), "stale login release cannot write");
+        assert!(!frame(Some(next_visit), false, false, vec![]));
+        assert!(!frame(Some(next_visit), false, false, pointer(true)));
+        assert!(frame(Some(next_visit), false, false, pointer(false)), "fresh primary click works");
+    }
+
+    #[test]
+    fn ui_w25_unverified_internal_display_has_no_selected_switch_or_input_target() {
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 480.0));
+        let rect = Rect::from_min_size(pos2(30.0, 40.0), vec2(700.0, 46.0));
+        let id = Id::new("ui-w25-test-readonly-switch");
+        let mut focus = Focus::default();
+        focus.current = Some(id);
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            focus.begin(ui, None, true);
+            paint_readonly_property_preference(ui, &mut focus, id, rect, clip, false, |ui, _| {
+                paint_unknown_internal_display(ui, rect, clip, "Not verified", 1.0);
+            });
+            assert!(!focus.exists(id));
+            assert_eq!(focus.current, None);
+            assert!(!focus.take_press());
+        });
+        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.job.text == "Not verified")));
+        assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(_))),
+            "unknown draws a neutral outline/dash rather than an invented on/off thumb");
     }
 
     #[test]

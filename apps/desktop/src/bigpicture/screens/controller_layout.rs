@@ -23,6 +23,7 @@ use client::pads::action_layers::{
     ActionBinding, ActionLayer, ActionLayerEngine, ActionSet, ActivatorKind, R5Button, R5Press, R5Program,
 };
 use client::pads::emulation::FaceButtonLayout;
+use client::pads::{NativeBindingGroup,NativeSource,NativeTarget};
 use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout};
 use client::{BindingChoice, LayoutDocument};
 use egui::{CornerRadius, Id, Rect, Ui, pos2, vec2};
@@ -245,6 +246,8 @@ struct GameControllerConfig {
     active_action_set: usize,
     action_set_scope: Option<serde_json::Value>,
     action_set_history: Vec<serde_json::Value>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    native_bindings:Vec<NativeBindingGroup>,
     action_set_only: bool,
     extended_buttons_enabled: bool,
     gyro_behavior: GyroBehaviorMode,
@@ -262,6 +265,7 @@ impl Default for GameControllerConfig {
             active_action_set: 0,
             action_set_scope: None,
             action_set_history: Vec::new(),
+            native_bindings:Vec::new(),
             action_set_only: false,
             extended_buttons_enabled: true,
             gyro_behavior: GyroBehaviorMode::Inherit,
@@ -491,6 +495,7 @@ fn read_controller_config_strict(path:&Path)->std::io::Result<GameControllerConf
     let raw=std::fs::read_to_string(path)?;
     let mut store:GameControllerConfigStore=serde_json::from_str(&raw).map_err(|_|bad())?;
     if store.schema_version!=CONTROLLER_CONFIG_SCHEMA_VERSION || store.games.contains_key(&0) {return Err(bad());}
+    if store.games.iter().any(|(app,cfg)|!NativeBindingGroup::validate(*app,&cfg.native_bindings)){return Err(bad());}
     for cfg in store.games.values_mut() { cfg.radial_menu.normalized(); cfg.touch_menu.normalized(); }
     Ok(store)
 }
@@ -1451,7 +1456,7 @@ fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum ReviewKind { Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),ActionSet }
+enum ReviewKind { Native(NativeSource,bool),Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),ActionSet }
 #[derive(Clone,Copy)]
 enum ReviewOrigin { Card(usize,&'static str,usize), Row(usize,usize,bool), Stage(&'static str) }
 impl ReviewOrigin {
@@ -1466,7 +1471,72 @@ impl ReviewOrigin {
         }
     }
 }
+/// Capture a layout/roster snapshot once on opening, and verify it again on apply.
+fn native_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig,
+    roster:&[CalDevice])->Option<serde_json::Value>{
+    if !editable_key_source(saved) || roster.len()>1 || visit.game==0 || model::account_id(visit.owner)==0 ||
+        f.app.state.steam_id!=visit.owner || f.app.state.phase!=client::state::Phase::LoggedIn ||
+        client::app_binding(visit.game)!=*saved {return None;}
+    if let Some(ctx)=ActionSetContext::read(bp,f,visit,saved) {
+        if ctx.device.as_ref()!=roster.first(){return None;}
+        if let Some(i)=ctx.selected(cfg){return ctx.identity(i);}
+        return Some(ctx.scope);
+    }
+    // No proven selected document: allow only a disconnected Auto draft.
+    // This key has no device and can never match a live SDL input.
+    if roster.is_empty() && *saved==BindingChoice::Auto {
+        use sha2::{Digest,Sha256};
+        let digest=format!("{:x}",Sha256::digest(LayoutDocument::automatic().write().as_bytes()));
+        return Some(serde_json::json!({"account":model::account_id(visit.owner),"game":visit.game,
+            "choice":saved,"layout_sha256":digest}));
+    }
+    None
+}
+fn native_card(tab:cfg_paint::ConfiguratorNavTab,idx:usize,gear:bool)->Option<(NativeSource,ReviewOrigin)> {
+    use cfg_paint::ConfiguratorNavTab as Tab;
+    let source=match (tab,idx) {
+        (Tab::Triggers,0..=3)=>idx,(Tab::Joysticks,0..=3)=>4+idx,
+        (Tab::Trackpads,0..=5)=>8+idx,(Tab::Trackpads,30..=35)=>14+(idx-30),_=>return None,
+    };
+    let nav=Tab::ALL.iter().position(|&t|t==tab)?;
+    Some((NativeSource::ROWS[source],ReviewOrigin::Card(nav,if gear {"igear"}else{"iprim"},idx)))
+}
+fn native_saved_target(cfg:&GameControllerConfig,identity:Option<&serde_json::Value>,source:NativeSource)->Option<NativeTarget>{
+    let scope=identity?;
+    cfg.native_bindings.iter().find(|g|&g.scope==scope)?.entries.get(&source).copied()
+}
+fn save_native_target(app:AppId,expected:&GameControllerConfig,identity:&serde_json::Value,source:NativeSource,
+    target:Option<NativeTarget>)->bool{
+    let mut store=controller_config_store().lock().unwrap_or_else(|e|e.into_inner());
+    if store.get(app)!=*expected {return false;}
+    let mut cfg=expected.clone();
+    if !NativeBindingGroup::set(app,&mut cfg.native_bindings,identity,source,target){return false;}
+    if !store.games.contains_key(&app) {
+        // The first row records no calibration, R5, gyro or action-set override.
+        if cfg.native_bindings.is_empty(){return true;}
+        cfg.action_set_only=true;
+    }
+    let mut next=store.clone();
+    if !next.set(app,cfg){return false;}
+    let path=controller_config_path();
+    if commit_controller_config_at(&path,&store,&next).is_err(){return false;}
+    if !NativeBindingGroup::readback(&path,app,&next.games[&app].native_bindings) {
+        // Restore only our exact write; never clobber another editor's change.
+        let _rollback=commit_controller_config_at(&path,&next,&store);
+        return false;
+    }
+    *store=next;true
+}
+
+/// Bounded display cache only: do not stat/parse the game's layout at render
+/// frequency. The chooser and its write always take a fresh independent snapshot.
+struct NativeViewCache {
+    visit:Visit,choice:BindingChoice,roster:Vec<CalDevice>,stamp:(u64,u64,u64,u64),
+    at:std::time::Instant,identity:Option<serde_json::Value>,
+}
 struct ConfigReview {
+    native_scope:Option<serde_json::Value>,
+    native_epochs:(u64,u64,u64),
     kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:BindingChoice,
     revision:u64, expected:GameControllerConfig, devices:Vec<CalDevice>,
     document:Option<LayoutDocument>, sets:Option<ActionSetContext>,
@@ -1484,7 +1554,10 @@ impl ConfigReview {
         let document=if matches!(kind,ReviewKind::ActionSet) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
         let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read(bp, f, scope,saved)).flatten();
         if client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=revision {return None;}
-        Some(Self{kind,origin,scope,saved:saved.clone(),revision,expected:controller_config(scope.game),devices,document,sets,
+        let expected=controller_config(scope.game);
+        let native_scope=if matches!(kind,ReviewKind::Native(..)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices)?)}else{None};
+        Some(Self{kind,origin,scope,saved:saved.clone(),revision,expected,devices,document,sets,native_scope,
+            native_epochs:(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()),
             target:game_input::per_game_virtual_target_override(scope.game),face:game_input::virtual_face_layout(scope.game)})
     }
     fn options(&self)->(&'static str,Vec<String>,usize) {
@@ -1492,6 +1565,15 @@ impl ConfigReview {
         let pick=|values:&[String],old:&str|values.iter().position(|v|v==old).unwrap_or(usize::MAX);
         let labels_owned=|labels:&[&str]|labels.iter().map(|v|(*v).to_owned()).collect::<Vec<_>>();
         match self.kind {
+            ReviewKind::Native(source,gear)=>{
+                let picked=native_saved_target(c,self.native_scope.as_ref(),source);
+                let mut labels=vec![format!("{}: {}",t!("Use layout default"),source.inherited_label())];
+                labels.extend(NativeTarget::CHOICES.iter().map(|t|if *t==NativeTarget::Unbound {
+                    t!("Clear this source binding").into()
+                }else{t.label().to_owned()}));
+                (if gear{t!("Edit or clear binding")}else{t!("Select binding")},labels,
+                    picked.and_then(|v|NativeTarget::CHOICES.iter().position(|t|*t==v)).map_or(0,|i|i+1))
+            }
             ReviewKind::Trigger=>{
                 let vals=[TriggerCurvePreset::Linear,TriggerCurvePreset::Relaxed,TriggerCurvePreset::Aggressive,TriggerCurvePreset::HairTrigger];
                 (t!("Trigger response curve"),vals.iter().map(|v|v.label().into()).collect(),vals.iter().position(|v|*v==c.trigger_curve).unwrap_or(usize::MAX))
@@ -1537,6 +1619,12 @@ impl ConfigReview {
             || (if matches!(self.kind,ReviewKind::ActionSet) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
             || controller_config(scope.game)!=self.expected { return false; }
         let (_,options,_)=self.options(); if index>=options.len(){return false;}
+        if let ReviewKind::Native(source,_) = self.kind {
+            let Some(identity)=self.native_scope.as_ref() else{return false;};
+            if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) ||
+                native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices).as_ref()!=Some(identity){return false;}
+            return save_native_target(scope.game,&self.expected,identity,source,index.checked_sub(1).and_then(|i|NativeTarget::CHOICES.get(i)).copied());
+        }
         if self.kind==ReviewKind::ActionSet {
             return self.action_indices().get(index).is_some_and(|&i|self.sets.as_ref().is_some_and(|ctx|save_real_action_set(bp, f, scope,saved,ctx,i)));
         }
@@ -1725,6 +1813,7 @@ pub(in crate::bigpicture) struct Picker {
     calibration_restore: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     summary_set: usize,
     config_review:Option<ConfigReview>,
+    native_view_cache:Option<NativeViewCache>,
     config_return:Option<ReviewOrigin>,
 }
 
@@ -1817,6 +1906,18 @@ fn key_source(root: &Path, scope: Visit, saved: &BindingChoice) -> Option<Layout
 }
 
 impl Picker {
+    fn native_paint_scope(&mut self,bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig)->Option<serde_json::Value>{
+        let roster=device_roster()?;
+        let stamp=(client::ActionSetSummary::selection_revision(visit.game),client::preferences_revision(),
+            f.app.state.launch_epoch,f.app.qam_identity_epochs().0);
+        if let Some(c)=self.native_view_cache.as_ref() && c.visit==visit && c.choice==*saved &&
+            c.roster==roster && c.stamp==stamp && c.at.elapsed()<std::time::Duration::from_secs(1) {
+            return c.identity.clone();
+        }
+        let identity=native_ui_scope(bp,f,visit,saved,cfg,&roster);
+        self.native_view_cache=Some(NativeViewCache{visit,choice:saved.clone(),roster,stamp,at:std::time::Instant::now(),identity:identity.clone()});
+        identity
+    }
     fn open_config_review(&mut self,kind:ReviewKind,origin:ReviewOrigin,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice) {
         if self.view!=View::Browse{return;}
         let Some(review)=ConfigReview::capture(kind,origin,scope,saved,bp,f) else {self.record_controller_save(false);return;};
@@ -1905,6 +2006,7 @@ impl Picker {
     }
 
     fn switch(&mut self, view: View) {
+        self.native_view_cache=None;
         if view != View::Calibration { self.calibration_visit = None; }
         if view != View::GyroCalibration {
             self.gyro_calibration = None;
@@ -3129,6 +3231,22 @@ fn draw_steam_configurator_editor(
         ready && hit.activated
     };
 
+    let native_identity=if !cfg.native_bindings.is_empty() && matches!(active_tab,Tab::Triggers|Tab::Joysticks|Tab::Trackpads) {
+        picker.native_paint_scope(bp,f,scope,saved,cfg)
+    }else{None};
+    let native_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,ic:Icon,label:&str| {
+        let Some((source,_))=native_card(active_tab,index,false) else{return false;};
+        let value=native_saved_target(cfg,native_identity.as_ref(),source).map_or_else(
+            ||source.inherited_label(),NativeTarget::label);
+        let (primary,gear)=paint_binding_icon(bp,y,index,ic,label,value,false);
+        if (primary || gear) && !bp.focus.moved {
+            let Some((_,origin))=native_card(active_tab,index,gear) else{return false;};
+            picker.open_config_review(ReviewKind::Native(source,gear),origin,bp,f,scope,saved);
+            ui.ctx().request_repaint();
+            return true;
+        }
+        false
+    };
     match active_tab {
         Tab::Buttons => {
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Face Buttons"));
@@ -3226,16 +3344,16 @@ fn draw_steam_configurator_editor(
                 picker.open_config_review(ReviewKind::Trigger,ReviewOrigin::Card(tab_idx,"drop",0),bp,f,scope,saved);
                 ui.ctx().request_repaint();
             }
-            for (idx, (ic, lbl, val)) in [
-                (Icon::Glyph(SteamGlyph::Lt), t!("Left Trigger Full Pull"), "LT"),
-                (Icon::TriggerSoftLeft, t!("Left Trigger Soft Pull"), "Unbound"),
-                (Icon::Glyph(SteamGlyph::Rt), t!("Right Trigger Full Pull"), "RT"),
-                (Icon::TriggerSoftRight, t!("Right Trigger Soft Pull"), "Unbound"),
+            for (idx, (ic, lbl)) in [
+                (Icon::Glyph(SteamGlyph::Lt), t!("Left Trigger Full Pull")),
+                (Icon::TriggerSoftLeft, t!("Left Trigger Soft Pull")),
+                (Icon::Glyph(SteamGlyph::Rt), t!("Right Trigger Full Pull")),
+                (Icon::TriggerSoftRight, t!("Right Trigger Soft Pull")),
             ]
             .into_iter()
             .enumerate()
             {
-                let _ = paint_binding_icon(bp, &mut y, idx, ic, lbl, val, false);
+                if native_row(bp,picker,&mut y,idx,ic,lbl) {return view.height();}
             }
         }
         Tab::Joysticks => {
@@ -3245,16 +3363,16 @@ fn draw_steam_configurator_editor(
                 picker.open_config_review(ReviewKind::Deadzone,ReviewOrigin::Card(tab_idx,"drop",0),bp,f,scope,saved);
                 ui.ctx().request_repaint();
             }
-            for (idx, (ic, lbl, val)) in [
-                (Icon::Glyph(SteamGlyph::L3), t!("Left Stick Click"), "L3"),
-                (Icon::StickTouchLeft, t!("Left Stick Touch"), "Unbound"),
-                (Icon::Glyph(SteamGlyph::R3), t!("Right Stick Click"), "R3"),
-                (Icon::StickTouchRight, t!("Right Stick Touch"), "Unbound"),
+            for (idx, (ic, lbl)) in [
+                (Icon::Glyph(SteamGlyph::L3), t!("Left Stick Click")),
+                (Icon::StickTouchLeft, t!("Left Stick Touch")),
+                (Icon::Glyph(SteamGlyph::R3), t!("Right Stick Click")),
+                (Icon::StickTouchRight, t!("Right Stick Touch")),
             ]
             .into_iter()
             .enumerate()
             {
-                let _ = paint_binding_icon(bp, &mut y, idx, ic, lbl, val, false);
+                if native_row(bp,picker,&mut y,idx,ic,lbl) {return view.height();}
             }
             if paint_inline_btn(bp, &mut y, 10, t!("Calibration & Advanced Settings"), t!("Calibrate")) {
                 picker.calibration_opener = Some((Tab::Joysticks,10));
@@ -3275,7 +3393,7 @@ fn draw_steam_configurator_editor(
             .into_iter()
             .enumerate()
             {
-                let _ = paint_binding_icon(bp, &mut y, idx, ic, lbl, "Unbound", false);
+                if native_row(bp,picker,&mut y,idx,ic,lbl) {return view.height();}
             }
             y += section_gap;
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Right Trackpad"));
@@ -3309,7 +3427,7 @@ fn draw_steam_configurator_editor(
             .into_iter()
             .enumerate()
             {
-                let _ = paint_binding_icon(bp, &mut y, idx + 30, ic, lbl, "Unbound", false);
+                if native_row(bp,picker,&mut y,idx + 30,ic,lbl) {return view.height();}
             }
         }
         Tab::Gyro => {
@@ -4369,6 +4487,23 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         use crate::bigpicture::steam_ui::primitives::{self,SpDropdownOutcome};
         if let Some(review)=picker.config_review.as_ref() {
             let (title,mut labels,selected)=review.options();
+            if let ReviewKind::Native(source,_) = review.kind {
+                let live=review.native_scope.as_ref().is_some_and(|scope|client::pads::native_binding_written(id,scope,source));
+                let reason=if live { t!("Virtual pad write observed; game consumption unverified.") }
+                    else if matches!(source,NativeSource::LeftStickTouch|NativeSource::RightStickTouch) {
+                        t!("Layout only: this input backend has no independent stick-touch signal.")
+                    } else if matches!(source,NativeSource::LeftPadClick|NativeSource::LeftPadTouch|NativeSource::LeftPadUp|
+                        NativeSource::LeftPadDown|NativeSource::LeftPadLeft|NativeSource::LeftPadRight|
+                        NativeSource::RightPadClick|NativeSource::RightPadTouch|NativeSource::RightPadUp|
+                        NativeSource::RightPadDown|NativeSource::RightPadLeft|NativeSource::RightPadRight) &&
+                        review.devices.first().is_some_and(|p|p.vendor!=0x28de || !matches!(p.product,0x1205|0x12f0)) {
+                        t!("Layout only: this controller does not expose a verified left/right trackpad pair.")
+                    } else if review.devices.is_empty() { t!("Layout only: no controller connected.") }
+                    else if review.devices.first().is_some_and(|p|p.backend!="SDL3") {t!("Layout only: this device has no SDL output route.")}
+                    else {t!("Saved layout does not confirm output. No current virtual pad write observed.")};
+                paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),reason,
+                    w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
+            }
             if matches!(review.kind,ReviewKind::Target|ReviewKind::Face) {
                 // Missing checked preference writer is a real OPEN. Keep the
                 // chooser available, expose current value and clear reason.
@@ -7259,6 +7394,53 @@ mod w11_checked_controller_tests {
         let origin=ReviewOrigin::Card(2,"drop",0);
         assert_ne!(origin.id(scope,1),origin.id(scope,2));
         assert_ne!(ReviewOrigin::Row(1,3,false).id(scope,2),ReviewOrigin::Row(1,3,true).id(scope,2));
+    }
+}
+
+
+#[cfg(test)]
+mod w25_native_card_tests {
+    use super::*;
+    use cfg_paint::ConfiguratorNavTab as Tab;
+    #[test]
+    fn both_openers_return_to_the_same_twenty_cards_without_aliases() {
+        let visit=Visit{owner:7,game:42,opened:1};
+        let mut focus=std::collections::HashSet::new();
+        let mut sources=std::collections::BTreeSet::new();
+        for (tab,lo,hi) in [(Tab::Triggers,0,4),(Tab::Joysticks,0,4),(Tab::Trackpads,0,6),(Tab::Trackpads,30,36)] {
+            for idx in lo..hi {
+                for gear in [false,true] {
+                    let (s,origin)=native_card(tab,idx,gear).unwrap();
+                    if !gear {assert!(sources.insert(s));}
+                    assert!(focus.insert(origin.id(visit,4)));
+                    let mut p=Picker{view:View::ConfigChoice, config_review:Some(ConfigReview{
+                        kind:ReviewKind::Native(s,gear),origin,scope:visit,saved:BindingChoice::Auto,revision:0,
+                        expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,native_epochs:(0,0,0),
+                        target:None,face:FaceButtonLayout::NintendoABXY}),..Default::default()};
+                    assert!(p.back() && p.view==View::Browse);
+                    assert_eq!(p.config_return.unwrap().id(visit,9),origin.id(visit,9));
+                }
+            }
+        }
+        assert_eq!((sources.len(),focus.len()),(20,40));
+        assert!(native_card(Tab::Trackpads,20,false).is_none());
+    }
+    #[test]
+    fn sparse_native_entry_preserves_inherit_and_rejects_stale_disk() {
+        let tmp=tempfile::tempdir().unwrap();
+        let path=tmp.path().join("bindings.json");
+        let scope=serde_json::json!({"game":42,"account":7,"choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64)});
+        let before=GameControllerConfigStore::default();let mut next=before.clone();
+        let mut cfg=next.get(42);cfg.action_set_only=true;
+        assert!(NativeBindingGroup::set(42,&mut cfg.native_bindings,&scope,NativeSource::LeftStickTouch,Some(NativeTarget::B)));
+        assert!(next.set(42,cfg));commit_controller_config_at(&path,&before,&next).unwrap();
+        let actual=read_controller_config_strict(&path).unwrap();
+        assert_eq!(native_saved_target(&actual.get(42),Some(&scope),NativeSource::LeftStickTouch),Some(NativeTarget::B));
+        assert!(NativeBindingGroup::readback(&path,42,&next.get(42).native_bindings));
+        let doc:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(doc["games"]["42"].get("gyro_behavior").is_none());
+        assert!(doc["games"]["42"].get("back_paddles").is_none());
+        assert!(commit_controller_config_at(&path,&before,&before).is_err());
     }
 }
 
