@@ -4983,6 +4983,14 @@ impl SteamApp {
                     ctx.request_repaint();
                 }
                 Event::GameStarted { app_id } => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if private_odin_launch_ui && crate::launch_popup::retire_superseded_native_failure(
+                        &mut self.launch_popup, &self.state, *app_id,
+                    ) {
+                        // Only retire the old Failed object, not a pending
+                        // launch, Cloud/PIN or any higher modal's authority.
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    }
                     let progress_retired = if private_odin_launch_ui {
                         crate::launch_popup::retire_verified_start(
                             &mut self.launch_popup, &mut self.launch_progress, *app_id, window_start,
