@@ -1621,8 +1621,10 @@ mod tests {
         continuity.transferred(last);
         assert_eq!(continuity.deadline(late), late);
 
-        let old = Signal::default();
-        assert!(old.verify());
+        let old_output = Signal::default();
+        let old_input = Signal::default();
+        assert!(old_output.verify());
+        assert!(old_input.verify());
         let mut sink = Vec::new();
         let mut pending = Cursor::new([17; FRAME_BYTES]);
         let mut output: Pull = Box::new(|_| panic!("stale pipe must not consume the mixer"));
@@ -1631,33 +1633,66 @@ mod tests {
         let mut frame = [0.75; FRAME];
         let expired = || late >= continuity.deadline(late);
         let output_error = playback_one_frame(
-            &mut sink, &mut output, &old, &mut bytes, &mut frame, expired,
+            &mut sink, &mut output, &old_output, &mut bytes, &mut frame, expired,
         ).unwrap_err();
         assert_eq!(output_error.kind(), io::ErrorKind::TimedOut);
         assert!(sink.is_empty());
         let input_error = capture_one_frame(
-            &mut pending, &mut input, &old, &mut bytes, &mut frame, expired,
+            &mut pending, &mut input, &old_input, &mut bytes, &mut frame, expired,
         ).unwrap_err();
         assert_eq!(input_error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(pending.position(), 0);
-        assert_eq!(old.pulse.load(Ordering::Relaxed), 0);
+        assert_eq!(old_output.pulse.load(Ordering::Relaxed), 0);
+        assert_eq!(old_input.pulse.load(Ordering::Relaxed), 0);
 
-        seal_pump_error(&old, Direction::Output, &Err(output_error));
-        assert!(old.stopping());
-        assert!(old.admit_write().is_none());
-        // Fresh pipe, independent clock and a real short/underflow callback.
+        // Production workers finish each pipe independently before waking the supervisor.
+        finish_io(&old_output, Direction::Output, Err(output_error));
+        finish_io(&old_input, Direction::Input, Err(input_error));
+        assert!(old_output.stopping() && old_input.stopping());
+        assert!(old_output.failure().is_some() && old_input.failure().is_some());
+        assert!(old_output.admit_media().is_none());
+        assert!(old_output.admit_callback().is_none());
+        assert!(old_input.admit_callback().is_none());
+        assert!(!playback_one_frame(
+            &mut sink, &mut output, &old_output, &mut bytes, &mut frame, || false,
+        ).unwrap());
+        assert!(!capture_one_frame(
+            &mut pending, &mut input, &old_input, &mut bytes, &mut frame, || false,
+        ).unwrap());
+        assert!(sink.is_empty());
+        assert_eq!(pending.position(), 0);
+
+        // Fresh pipes use independent signals/clocks, not the failed pipes' PCM.
         let replacement = Signal::default();
-        assert!(replacement.verify());
         let fresh = PcmContinuity::default();
+        assert!(replacement.verify());
         let mut output: Pull = Box::new(|pcm| pcm[0] = 0.25);
         frame.fill(0.75);
         assert!(playback_one_frame(
             &mut sink, &mut output, &replacement, &mut bytes, &mut frame,
             || late >= fresh.deadline(late),
         ).unwrap());
+        assert_eq!(sink.len(), FRAME_BYTES);
         assert_eq!(&sink[..2], &8192i16.to_ne_bytes());
         assert!(sink[2..].iter().all(|&byte| byte == 0));
         assert_eq!(replacement.pulse.load(Ordering::Relaxed), 1);
+
+        let replacement_input = Signal::default();
+        let fresh_input = PcmContinuity::default();
+        assert!(replacement_input.verify());
+        let mut new_pcm = [0; FRAME_BYTES];
+        new_pcm[..2].copy_from_slice(&16384i16.to_ne_bytes());
+        let mut source = Cursor::new(new_pcm);
+        let mut input: OnFrame = Box::new(|pcm| {
+            assert_eq!(pcm[0], 0.5);
+            assert!(pcm[1..].iter().all(|&sample| sample == 0.0));
+        });
+        assert!(capture_one_frame(
+            &mut source, &mut input, &replacement_input, &mut bytes, &mut frame,
+            || late >= fresh_input.deadline(late),
+        ).unwrap());
+        assert_eq!(source.position(), FRAME_BYTES as u64);
+        assert_eq!(replacement_input.pulse.load(Ordering::Relaxed), 1);
     }
 
     #[test]
