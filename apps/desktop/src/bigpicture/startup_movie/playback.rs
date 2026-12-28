@@ -11,6 +11,16 @@ pub(super) struct Movie {
     shown:bool,
 }
 
+/// Called after the original owned item, login epoch and AppID checks, both
+/// while selecting a candidate and immediately before opening its decoder.
+pub(super) fn source(url:&str)->Option<video::Source> {
+    if url.split(['?','#']).next()?.to_ascii_lowercase().ends_with(".mp4") {
+        Some(video::Source::Mp4(url.to_owned()))
+    } else {
+        video::Source::steam_webm(url).ok()
+    }
+}
+
 impl Movie {
     pub(super) fn probe(rt:&Handle,ctx:&Context)->Self {
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
@@ -28,7 +38,8 @@ impl Movie {
             match rx.try_recv() {
                 Ok(true)=>{
                     self.probe=None;
-                    self.player=Some(video::Player::new(rt,ctx,video::Source::Mp4(url.to_owned()),
+                    let Some(source)=source(url) else {return Progress::Failed;};
+                    self.player=Some(video::Player::new(rt,ctx,source,
                         video::Options {autoplay:true,muted,looping:false,..Default::default()}));
                 }
                 Ok(false)|Err(TryRecvError::Disconnected)=>return Progress::Failed,

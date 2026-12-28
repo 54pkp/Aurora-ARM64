@@ -47,10 +47,7 @@ struct Choice { id:u64, app_id:model::AppId, url:String }
 pub(crate) fn playable_url(item:&ProfileItemChoice)->Option<String> {
     if item.id==0 || item.app_id==0 { return None; }
     let url=model::art::startup_movie_url(item.app_id,&item.movie)?;
-    // The current remote Player demuxes MP4, not WebM. The video team must
-    // wire a genuine Source::Webm here after that decoder is signed.
-    let path=url.split(['?','#']).next()?;
-    path.to_ascii_lowercase().ends_with(".mp4").then_some(url)
+    playback::source(&url).map(|_|url)
 }
 
 fn choose(items:&[ProfileItemChoice], prefs:Prefs, cause:Cause, seed:u64)->Option<Choice> {
@@ -350,6 +347,10 @@ mod tests {
         let item=ProfileItemChoice {id:8,app_id:10,movie:"file:///tmp/test.mp4".into(),..Default::default()};
         assert!(playable_url(&item).is_none());
         let mut item=item;item.movie="https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/10/fixture.webm".into();
+        let url=playable_url(&item).expect("owned canonical WebM");
+        assert!(matches!(playback::source(&url),Some(video::Source::Webm(_))));
+        assert!(choose(std::slice::from_ref(&item),p,Cause::Preview(8),0).is_some());
+        item.movie="items/11/fixture.webm".into();
         assert!(playable_url(&item).is_none());
         item.movie="items/10/synthetic.mp4".into();
         let mut second=item.clone();second.id=9;second.movie="items/10/synthetic2.mp4".into();
