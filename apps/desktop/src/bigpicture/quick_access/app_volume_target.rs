@@ -37,9 +37,95 @@ pub(in crate::bigpicture) struct Publication<'a> {
     pub(in crate::bigpicture) streams: &'a [AppAudioStream],
 }
 
+/// Dedicated audio uses an actual local process lease, never a profile AppId.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ShortcutIdentity {
+    owner: u64,
+    launch_epoch: u64,
+    key: Id,
+    serial: u64,
+    pid: u32,
+    start_ticks: u64,
+}
+
+#[derive(Clone)]
+enum ShortcutProof {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Live(crate::builtin::library::ShortcutRunLease),
+    #[cfg(test)]
+    Fixture(Arc<AtomicBool>),
+}
+
+#[derive(Clone)]
+pub(super) struct ShortcutAuthority {
+    identity: ShortcutIdentity,
+    proof: ShortcutProof,
+}
+
+impl std::fmt::Debug for ShortcutAuthority {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_tuple("ShortcutAuthority").field(&self.identity).finish()
+    }
+}
+
+impl PartialEq for ShortcutAuthority {
+    fn eq(&self, other: &Self) -> bool { self.identity == other.identity }
+}
+
+impl ShortcutAuthority {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn from_lease(lease: crate::builtin::library::ShortcutRunLease) -> Self {
+        let identity = ShortcutIdentity {
+            owner: lease.owner, launch_epoch: lease.launch_epoch, key: lease.key,
+            serial: lease.serial, pid: lease.pid, start_ticks: lease.start_ticks,
+        };
+        Self { identity, proof: ShortcutProof::Live(lease) }
+    }
+
+    pub(super) fn identity(&self) -> ShortcutIdentity { self.identity }
+
+    fn is_live(&self) -> bool {
+        match &self.proof {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            ShortcutProof::Live(lease) => lease.is_live(),
+            #[cfg(test)]
+            ShortcutProof::Fixture(live) => live.load(Ordering::Acquire),
+            // No live shortcut proof variant exists outside the native
+            // target and synthetic tests. A reference cannot grant authority.
+            #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+            _ => false,
+        }
+    }
+
+    fn matches_scope(&self, owner: Option<AudioScope>) -> bool {
+        let key = self.identity;
+        key.owner != 0 && key.launch_epoch != 0 && key.serial != 0
+            && key.pid > 1 && key.start_ticks != 0
+            && owner.is_some_and(|scope| scope.account == key.owner
+                && scope.login == key.launch_epoch && scope.playing.is_none())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum BindingKind {
+    Mixer,
+    Steam(AppId),
+    Shortcut(ShortcutAuthority),
+}
+
+impl BindingKind {
+    fn steam_game(&self) -> Option<AppId> {
+        match self { Self::Steam(id) => Some(*id), _ => None }
+    }
+
+    fn is_live(&self) -> bool {
+        match self { Self::Shortcut(authority) => authority.is_live(), _ => true }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Binding {
-    scope: Option<AppId>,
+    kind: BindingKind,
     owner: Option<AudioScope>,
     numeric_id: u32,
     receipt: PulseStreamReceipt,
@@ -51,7 +137,7 @@ struct Binding {
 impl PartialEq for Binding {
     fn eq(&self, rhs: &Self) -> bool {
         self.owner == rhs.owner
-            && self.scope == rhs.scope
+            && self.kind == rhs.kind
             && self.numeric_id == rhs.numeric_id
             && self.receipt.same_track(rhs.receipt)
             && self.app_id == rhs.app_id
@@ -104,13 +190,14 @@ pub(in crate::bigpicture) fn parse_observed_pulse_streams(raw: &str) -> Vec<AppA
 impl Binding {
     fn row_key(&self) -> String {
         format!(
-            "app-volume:{:?}:{:?}:{}:{}:{}:{:?}:{:?}:{:?}:{}:{}:{}:{}",
+            "app-volume:{:?}:{:?}:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{}:{}:{}:{}",
             self.owner,
-            self.scope,
+            self.kind,
             self.numeric_id,
             self.receipt.serial,
             self.receipt.sink,
             self.receipt.process_pid,
+            self.receipt.secure_pid,
             self.receipt.track_owner,
             self.app_id,
             self.app_name.len(),
@@ -133,7 +220,7 @@ impl Binding {
                 owner.account == 0
                     || self.receipt.track_owner.is_none()
                     || self.receipt.process_pid.is_none()
-                    || self.scope.is_some_and(|game| owner.playing != Some(game))
+                    || self.kind.steam_game().is_some_and(|game| owner.playing != Some(game))
             })
         {
             return None;
@@ -149,7 +236,7 @@ impl Binding {
             || stream.binary_name != self.binary_name
             || !has_label(stream)
             || transient_source(stream)
-            || self.scope.is_some_and(|game| {
+            || self.kind.steam_game().is_some_and(|game| {
                 self.receipt.game != Some(game)
                     || !display(Some(game), latest).is_some_and(|selected| std::ptr::eq(selected, stream))
             })
@@ -159,8 +246,51 @@ impl Binding {
         {
             return None;
         }
+        if let BindingKind::Shortcut(authority) = &self.kind {
+            if !authority.is_live() || !authority.matches_scope(latest.owner)
+                || !shortcut_stream(authority.identity, latest)
+                    .is_some_and(|selected| std::ptr::eq(selected, stream))
+            {
+                return None;
+            }
+        }
         Some(stream)
     }
+}
+
+/// Count competitors before checking label, gain, serial or birth. Even a
+/// malformed same-process second stream cannot disappear from the selection.
+/// A self-reported PID cannot grant authority, only make us conservative.
+fn shortcut_stream(identity: ShortcutIdentity, latest: Publication<'_>) -> Option<&AppAudioStream> {
+    if latest.backend != StreamBackend::ObservedPulseSinkInput
+        || latest.streams.iter().any(|stream| stream.secure_pid == Some(0))
+    {
+        return None;
+    }
+    let mut matches = latest.streams.iter().filter(|stream| {
+        stream.secure_pid == Some(identity.pid)
+            || (stream.secure_pid.is_none()
+                && stream.pulse_receipt.is_some_and(|receipt| receipt.process_pid == Some(identity.pid)))
+    });
+    let stream = matches.next()?;
+    if matches.next().is_some() || stream.secure_pid != Some(identity.pid)
+        || !has_label(stream) || transient_source(stream)
+    {
+        return None;
+    }
+    let receipt = stream.pulse_receipt?;
+    let proof = receipt.track_owner?;
+    (receipt.secure_pid == Some(identity.pid) && receipt.process_pid == Some(identity.pid)
+        && proof.process_start == identity.start_ticks
+        && proof.daemon_cookie != 0 && proof.sink_serial != 0 && receipt.serial != 0
+        && stream.observed_pulse_volume().is_some())
+        .then_some(stream)
+}
+
+fn select_shortcut(authority: &ShortcutAuthority, latest: Publication<'_>) -> Option<Binding> {
+    if !authority.matches_scope(latest.owner) { return None; }
+    let stream = shortcut_stream(authority.identity, latest)?;
+    select_bound(BindingKind::Shortcut(authority.clone()), latest, stream)
 }
 
 fn select(playing: Option<AppId>, latest: Publication<'_>) -> Option<Binding> {
@@ -172,12 +302,20 @@ fn select_stream(
     latest: Publication<'_>,
     stream: &AppAudioStream,
 ) -> Option<Binding> {
+    select_bound(playing.map_or(BindingKind::Mixer, BindingKind::Steam), latest, stream)
+}
+
+fn select_bound(
+    kind: BindingKind,
+    latest: Publication<'_>,
+    stream: &AppAudioStream,
+) -> Option<Binding> {
     let receipt = stream.pulse_receipt?;
-    if !has_label(stream) || playing.is_some_and(|id| receipt.game != Some(id)) {
+    if !has_label(stream) || kind.steam_game().is_some_and(|id| receipt.game != Some(id)) {
         return None;
     }
     let binding = Binding {
-        scope: playing,
+        kind,
         owner: latest.owner,
         numeric_id: numeric_id(&stream.stream_id)?,
         receipt,
@@ -193,7 +331,9 @@ fn select_stream(
     let observed = binding.verified_stream(latest)?;
     let gain = observed.observed_pulse_volume().is_some();
     let mute = observed.observed_pulse_mute().is_some();
-    if !gain && (playing.is_some() || !mute) {
+    // W33 moved selection into select_bound: neither dedicated Steam nor
+    // native local shortcut can derive gain authority from a mute-only row.
+    if !gain && (!matches!(&binding.kind, BindingKind::Mixer) || !mute) {
         return None;
     }
     Some(binding)
@@ -239,10 +379,14 @@ impl Intent {
         let stream = self.binding.verified_stream(latest)?;
         match self.change {
             TrackChange::Volume(_) if stream.observed_pulse_volume().is_none() => None,
-            TrackChange::Mute { was, .. } if stream.observed_pulse_mute() != Some(was) => None,
+            TrackChange::Mute { was, .. }
+                if !matches!(&self.binding.kind, BindingKind::Mixer)
+                    || stream.observed_pulse_mute() != Some(was) => None,
             _ => Some((stream.stream_id.as_str(), self.change)),
         }
     }
+
+    pub(super) fn track_id(&self) -> Id { self.binding.row_id() }
 
     pub(in crate::bigpicture) fn owner(&self) -> Option<AudioScope> {
         self.binding.owner
@@ -256,6 +400,7 @@ impl Intent {
         self.visit.load(Ordering::Acquire)
             && self.owner_lease.as_ref().is_none_or(|lease| lease.load(Ordering::Acquire))
             && self.visible_lease.as_ref().is_none_or(|lease| lease.load(Ordering::Acquire))
+            && self.binding.kind.is_live()
     }
 }
 
@@ -421,7 +566,7 @@ impl GameProcesses {
             return false;
         }
         let current = latest.streams.iter().filter_map(|s| s.pulse_receipt.and_then(key));
-        self.live.extend(current.filter(|p| Some(p.0) == binding.scope
+        self.live.extend(current.filter(|p| Some(p.0) == binding.kind.steam_game()
             && !self.retired.contains(p)));
         key(binding.receipt).is_some_and(|process| !self.retired.contains(&process))
             || (cfg!(test) && latest.owner.is_none())
@@ -458,6 +603,10 @@ impl Gate {
         revoke(&mut self.mute_visible);
     }
 
+    pub(super) fn current_track(&self) -> Option<Id> {
+        self.displayed.as_ref().map(Binding::row_id)
+    }
+
     fn reduce(
         &mut self,
         frame: u64,
@@ -473,7 +622,8 @@ impl Gate {
             return None;
         }
         let consecutive = self.last_frame.and_then(|p| p.checked_add(1)) == Some(frame)
-            && self.displayed.as_ref() == shown;
+            && self.displayed.as_ref() == shown
+            && self.displayed.as_ref().is_some_and(|binding| binding.kind.is_live());
         self.last_frame = Some(frame);
         if !consecutive || shown.is_none() {
             self.reset();
@@ -544,6 +694,37 @@ impl Gate {
             rows.note(super::t!("Unavailable"));
         }
         result
+    }
+
+    /// Same dedicated row for a uniquely owned local shortcut, including
+    /// profile=None. No default-sink fallback.
+    pub(super) fn draw_live_shortcut(
+        &mut self,
+        rows: &mut DrawerRows<'_>,
+        step: Step,
+        authority: Option<&ShortcutAuthority>,
+        latest: Option<Publication<'_>>,
+        usable: bool,
+        pending: bool,
+    ) -> Option<Intent> {
+        let selected = authority.zip(latest)
+            .and_then(|(authority, latest)| select_shortcut(authority, latest).map(|binding| (binding, latest)));
+        let Some((binding, latest)) = selected else {
+            self.reset();
+            level(rows, step, "shortcut-volume-unknown", super::icons::SPEAKER_HIGH,
+                super::t!("Per-app volume"), None, 0, false);
+            rows.note(super::t!("Unavailable"));
+            return None;
+        };
+        let stream = shortcut_stream(match &binding.kind {
+            BindingKind::Shortcut(lease) => lease.identity,
+            _ => unreachable!(),
+        }, latest)?;
+        let name = format!("{} · {}", super::t!("Per-app volume"), stream.app_name);
+        // Only a receipt for this exact row may be described as applying by
+        // the host. An unrelated pending operation merely blocks input.
+        let binding = (usable && rows.active).then_some(binding);
+        self.draw_stream(rows, step, stream, latest.backend, &name, binding, pending, false)
     }
 
     /// Reuse exactly the existing `level` widget (not a second focus/slider
@@ -619,7 +800,19 @@ impl Gate {
         } else {
             step
         };
-        let gain_enabled = current.is_some() && binding.is_some();
+        let dedicated_shortcut = binding.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Shortcut(_)));
+        // Focus::item returns the already clipped Response.rect. Check the
+        // original inner row (without decorative horizontal bleed) instead.
+        let shortcut_rect = egui::Rect::from_min_size(
+            egui::pos2(rows.span.min, rows.y),
+            egui::vec2(rows.span.span(), (if super::is_steam_skin(&ctx) { 64.0 } else { 80.0 }) * rows.s),
+        );
+        let shortcut_visible = !dedicated_shortcut || (shortcut_rect.is_positive()
+            && shortcut_rect.is_finite()
+            && rows.clip.intersect(rows.ui.clip_rect()).contains_rect(shortcut_rect));
+        // Both independent facts are necessary: an observed current gain
+        // and the complete dedicated shortcut control in this frame.
+        let gain_enabled = current.is_some() && binding.is_some() && shortcut_visible;
         let proposed = level(
             rows,
             level_step,
@@ -643,7 +836,7 @@ impl Gate {
             Some(false) => super::t!("Off"),
             None => super::t!("Unavailable"),
         };
-        let mute_enabled = mute.is_some() && binding.is_some();
+        let mute_enabled = mute.is_some() && binding.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Mixer));
         let mute_activated = if show_mute && mute_enabled {
             super::qa_button(rows, mute_id, super::icons::SPEAKER_HIGH, mute_label, mute_value, false)
         } else {
@@ -655,7 +848,8 @@ impl Gate {
         let mute_response = (show_mute && mute_enabled).then(|| ctx.read_response(mute_id)).flatten();
         let mute_visible = mute_response.as_ref().is_some_and(|response| fully_visible(rows, response.rect));
         let consecutive = self.last_frame.and_then(|old| old.checked_add(1)) == Some(frame)
-            && self.displayed.as_ref() == binding.as_ref();
+            && self.displayed.as_ref() == binding.as_ref()
+            && self.displayed.as_ref().is_some_and(|b| b.kind.is_live());
         let had_mute_pointer = self.mute_pointer_owner;
         let gesture = if pressed || down || released {
             let captured = binding
@@ -826,8 +1020,9 @@ mod tests {
             app_name: name.to_owned(),
             binary_name: format!("{name}-bin"),
             app_id,
+            secure_pid: None,
             pulse_receipt: Some(PulseStreamReceipt {
-                track_owner: None, process_pid: None, observed_gain: true, observed_mute: None,
+                track_owner: None, process_pid: None, secure_pid: None, observed_gain: true, observed_mute: None,
                 sink: 7,
                 serial: 300 + id.parse::<u64>().unwrap(),
                 game: app_id,
@@ -1718,4 +1913,199 @@ mod tests {
         assert!(gate.permits(&select(Some(42), fresh).unwrap(), fresh));
     }
 
+
+    fn w33_owner() -> AudioScope {
+        AudioScope { account: 17, login: 5, playing: None, playing_revision: 8 }
+    }
+
+    fn w33_lease(serial: u64, live: &Arc<AtomicBool>) -> ShortcutAuthority {
+        ShortcutAuthority {
+            identity: ShortcutIdentity {
+                owner: 17, launch_epoch: 5, key: Id::new("synthetic-shortcut"),
+                serial, pid: 19, start_ticks: 732,
+            },
+            proof: ShortcutProof::Fixture(Arc::clone(live)),
+        }
+    }
+
+    fn w33_track(id: u32, serial: Option<u64>, reported: u32, secure: Option<u32>, gain: u8) -> String {
+        let mut row = format!("Sink Input #{id}\nSink: 9\nMute: no\nVolume: mono: 0 / {gain}% / -1 dB\nProperties:\n\t\tapplication.name = \"Twin\"\n\t\tapplication.process.binary = \"fixture\"\n\t\tapplication.process.id = \"{reported}\"\n");
+        if let Some(secure) = secure {
+            row.push_str(&format!("\t\tpipewire.sec.pid = \"{secure}\"\n"));
+        }
+        if let Some(serial) = serial {
+            row.push_str(&format!("\t\tobject.serial = \"{serial}\"\n"));
+        }
+        row
+    }
+
+    fn w33_observed(raw: &str) -> Vec<AppAudioStream> {
+        observe_pulse_tracks(&mut |tool,args| match (tool,args) {
+            ("pactl", ["info"]) => Some(W15_INFO.into()),
+            ("pactl", ["list", "sink-inputs"]) => Some(raw.into()),
+            ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+            ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+            ("/usr/bin/cat", ["/proc/20/stat"]) => Some(w15_start(20, 733)),
+            _ => None,
+        }, None).unwrap()
+    }
+
+    fn w33_publication(streams: &[AppAudioStream]) -> Publication<'_> {
+        Publication { owner: Some(w33_owner()), backend: StreamBackend::ObservedPulseSinkInput, streams }
+    }
+
+    #[test]
+    fn w33_shortcut_only_unique_secure_birth_owns_the_track_not_the_name_or_self_report() {
+        let live = Arc::new(AtomicBool::new(true));
+        let lease = w33_lease(7, &live);
+        let own = w33_track(41, Some(74), 20, Some(19), 38);
+        let other = w33_track(42, Some(75), 19, Some(20), 21);
+        let streams = w33_observed(&format!("{own}{other}"));
+        let selected = select_shortcut(&lease, w33_publication(&streams)).unwrap();
+        assert_eq!(selected.numeric_id, 41);
+        assert!(matches!(&selected.kind, BindingKind::Shortcut(_)));
+        assert!(select(None, w33_publication(&streams)).is_none());
+        assert!(select_stream(None, w33_publication(&streams), &streams[1]).is_some());
+
+        for competitor in [
+            w33_track(42, Some(75), 19, Some(19), 22),
+            w33_track(42, None, 19, Some(19), 22),
+            w33_track(42, Some(74), 20, Some(20), 22), // recycled/duplicate serial
+            w33_track(42, Some(75), 19, None, 22), // untrusted claim can only veto
+        ] {
+            let raw = format!("{own}{competitor}");
+            assert!(select_shortcut(&lease, w33_publication(&w33_observed(&raw))).is_none());
+        }
+        let self_only = w33_observed(&w33_track(41, Some(74), 19, None, 38));
+        assert!(select_shortcut(&lease, w33_publication(&self_only)).is_none());
+        assert!(select_stream(None, w33_publication(&self_only), &self_only[0]).is_some());
+        let mut recycled = streams.clone();
+        recycled[0].pulse_receipt.as_mut().unwrap().track_owner.as_mut().unwrap().process_start = 900;
+        assert!(select_shortcut(&lease, w33_publication(&recycled)).is_none());
+        for changed in [AudioScope { account: 18, ..w33_owner() },
+            AudioScope { login: 6, ..w33_owner() }, AudioScope { playing: Some(42), ..w33_owner() }] {
+            assert!(select_shortcut(&lease, Publication { owner: Some(changed), ..w33_publication(&streams) }).is_none());
+        }
+        live.store(false, Ordering::Release);
+        assert!(selected.verified_stream(w33_publication(&streams)).is_none());
+    }
+
+    #[test]
+    fn m7_w33_shortcut_gain_only_and_complete_row_gate() {
+        let live = Arc::new(AtomicBool::new(true));
+        let lease = w33_lease(7, &live);
+        let raw = w33_track(41, Some(74), 20, Some(19), 38);
+        // A real secure process proof still cannot manufacture gain. The
+        // same exact track with only observed mute remains usable in Mixer.
+        let mute_only = w33_observed(&raw.replace("38%", "unknown"));
+        assert_eq!(mute_only[0].observed_pulse_volume(), None);
+        assert_eq!(mute_only[0].observed_pulse_mute(), Some(false));
+        assert!(select_shortcut(&lease, w33_publication(&mute_only)).is_none());
+        let mixer = select_stream(None, w33_publication(&mute_only), &mute_only[0]).unwrap();
+        let mute = Intent { binding: mixer, visit: Arc::new(AtomicBool::new(true)),
+            owner_lease: None, visible_lease: None, change: TrackChange::Mute { was: false, set: true } };
+        assert!(mute.authorize(w33_publication(&mute_only)).is_some());
+        let neither = w33_observed(&raw.replace("38%", "unknown").replace("Mute: no", "Mute: unknown"));
+        assert!(select_shortcut(&lease, w33_publication(&neither)).is_none());
+        assert!(select_stream(None, w33_publication(&neither), &neither[0]).is_none());
+        let gain_only = w33_observed(&raw.replace("Mute: no", "Mute: unknown"));
+        let gain = select_shortcut(&lease, w33_publication(&gain_only)).unwrap();
+        assert_eq!(gain_only[0].observed_pulse_volume(), Some(38));
+        assert_eq!(gain_only[0].observed_pulse_mute(), None);
+        let known = w33_observed(&raw);
+        let binding = select_shortcut(&lease, w33_publication(&known)).unwrap();
+        let dedicated_mute = Intent { binding: binding.clone(), visit: Arc::new(AtomicBool::new(true)),
+            owner_lease: None, visible_lease: None, change: TrackChange::Mute { was: false, set: true } };
+        assert!(dedicated_mute.authorize(w33_publication(&known)).is_none());
+        // Real native row geometry: before the horizontal crop a fresh
+        // directed pad gesture may issue exactly one visible lease; after
+        // the crop the old response cannot retain the dedicated gain lease.
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let cropped = Rect::from_min_max(Pos2::new(180.0, 0.0), screen.max);
+        let mut focus = Focus::default();
+        let mut gate = Gate::default();
+        let id = gain.row_id();
+        focus.current = Some(id);
+        let mut prior = None;
+        for (i, clip) in [screen, screen, cropped].into_iter().enumerate() {
+            let mut issued = None;
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.0 + i as f64 * 0.016), ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip,
+                    span: Rangef::new(160.0, 620.0), y: 90.0, s: 1.0,
+                    active: true, place: Place::Page, open_style: true };
+                issued = gate.draw_stream(&mut rows, Step { item: Some(id), delta: 1 },
+                    &gain_only[0], StreamBackend::ObservedPulseSinkInput, "Fixture", Some(gain.clone()), false, false);
+                rows.focus.end(&[id], id);
+            });
+            match i {
+                0 => assert!(issued.is_none()),
+                1 => {
+                    let intent = issued.expect("visible dedicated gain row");
+                    assert!(intent.active());
+                    prior = Some(intent);
+                }
+                _ => {
+                    assert!(issued.is_none());
+                    assert!(!prior.as_ref().expect("previous exact lease").active());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w33_shortcut_worker_writes_only_exact_track_checks_replacement_and_never_replays_old_release() {
+        let live = Arc::new(AtomicBool::new(true));
+        let next_live = Arc::new(AtomicBool::new(true));
+        let lease = w33_lease(7, &live);
+        let next = w33_lease(8, &next_live);
+        let raw = w33_track(41, Some(74), 20, Some(19), 38);
+        let streams = w33_observed(&raw);
+        let binding = select_shortcut(&lease, w33_publication(&streams)).unwrap();
+        let newer = select_shortcut(&next, w33_publication(&streams)).unwrap();
+        assert_ne!(binding.row_id(), newer.row_id());
+
+        let mut gate = Gate::default();
+        let pad = Gesture::Pad { previous: Some(binding.row_id()), current: Some(binding.row_id()) };
+        assert!(gate.reduce(1, Some(&binding), pad, false, Some(45)).is_none());
+        let intent = gate.reduce(2, Some(&binding), pad, false, Some(45)).unwrap();
+        let mut writes = 0;
+        let mut current = raw.clone();
+        assert!(execute_pulse(&intent, 80, || true, |tool,args| match (tool,args) {
+            ("pactl", ["info"]) => Some(W15_INFO.into()),
+            ("pactl", ["list", "sink-inputs"]) => Some(current.clone()),
+            ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+            ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+            ("pactl", ["set-sink-input-volume", "41", "45%"]) => {
+                writes += 1; current = w33_track(41, Some(74), 20, Some(19), 45);
+                Some(String::new())
+            }
+            _ => panic!("unexpected synthetic worker command"),
+        }));
+        assert_eq!(writes, 1);
+
+        assert!(gate.reduce(3, Some(&binding), Gesture::Pointer {
+            pressed: true, down: true, released: false, captured: true,
+        }, false, None).is_none());
+        live.store(false, Ordering::Release);
+        assert!(gate.reduce(4, Some(&newer), Gesture::Pointer {
+            pressed: false, down: false, released: true, captured: true,
+        }, false, Some(5)).is_none());
+        assert!(!execute_pulse(&intent, 80, || true, |_,_| panic!("revoked shortcut touched worker")));
+
+        let pad = Gesture::Pad { previous: Some(newer.row_id()), current: Some(newer.row_id()) };
+        let new_intent = gate.reduce(5, Some(&newer), pad, false, Some(50)).unwrap();
+        let mut stale_writes = 0;
+        assert!(!execute_pulse(&new_intent, 80, || true, |tool,args| match (tool,args) {
+            ("pactl", ["info"]) => Some(W15_INFO.into()),
+            ("pactl", ["list", "sink-inputs"]) => Some(raw.clone()),
+            ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+            ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 900)),
+            ("pactl", ["set-sink-input-volume", ..]) => { stale_writes += 1; Some(String::new()) }
+            _ => panic!("unexpected synthetic worker command"),
+        }));
+        assert_eq!(stale_writes, 0);
+    }
 }

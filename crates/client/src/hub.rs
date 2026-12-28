@@ -23,6 +23,37 @@ const BASE_ID: u64 = 76561197960265728;
 /// (sexual content; violence alone is shown, like Steam's default).
 pub const MATURE: [i32; 3] = [1, 3, 4];
 
+/// Identity of a single native Workshop detail read, not a mutation grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkshopItemTicket {
+    pub owner: u64,
+    pub launch_epoch: u64,
+    pub app_id: AppId,
+    pub file_id: u64,
+    pub language: String,
+    pub attempt: u64,
+}
+
+impl WorkshopItemTicket {
+    fn valid_for(&self, owner: SteamId) -> bool {
+        owner != 0 && self.owner == owner && self.launch_epoch != 0 && self.app_id != 0
+            && self.file_id != 0 && self.attempt != 0 && !self.language.is_empty()
+    }
+}
+
+/// Bounded, non-sensitive terminal reasons for the native detail view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkshopItemFailure {
+    Rejected,
+    TimedOut,
+    Missing,
+    Private,
+    Hidden,
+    Unavailable,
+}
+
+pub const WORKSHOP_ITEM_READ_TIMEOUT: Duration = Duration::from_secs(12);
+
 /// What to ask Steam for. Send it as [`crate::Command::Hub`]; the answer
 /// comes back as [`crate::Event::Hub`] and lands in [`Cache`].
 #[derive(Debug, Clone)]
@@ -30,6 +61,8 @@ pub enum Request {
     /// One Workshop item or guide: previews, required items, change notes,
     /// your vote.
     Item { file_id: u64, language: String },
+    /// Native Workshop detail, with an exact read attempt and session identity.
+    WorkshopItem { ticket: WorkshopItemTicket },
     /// A page of a game's Workshop items, guides, screenshots, artwork or videos.
     Files(FileQuery),
     /// A page of what someone shared (their screenshots, Workshop items…)
@@ -82,6 +115,7 @@ pub enum Request {
 #[derive(Debug, Clone)]
 pub enum Response {
     Item { file_id: u64, language: String, result: Result<Item, String> },
+    WorkshopItem { ticket: WorkshopItemTicket, result: Result<Item, WorkshopItemFailure> },
     Files { key: String, result: Result<FilePage, String> },
     UserFileGames { steam_id: SteamId, kind: FileKind, language: String, result: Result<Vec<(AppId, String)>, String> },
     Guide { file_id: u64, language: String, result: Result<Guide, String> },
@@ -916,6 +950,9 @@ impl Cache {
 
     pub fn apply(&mut self, r: &Response) {
         match r {
+            // Scoped results are consumed by the exact native page visit, never
+            // by the legacy shared item cache (which is keyed only by file ID).
+            Response::WorkshopItem { .. } => {}
             Response::Item { file_id, result, .. } => {
                 self.items.insert(*file_id, result.clone());
             }
@@ -1082,6 +1119,25 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
     let web_or_anon = web.clone().unwrap_or(anon);
     let out = |r: Response| sink(Event::Hub(r));
     match req {
+        Request::WorkshopItem { ticket } => {
+            let result = if ticket.valid_for(me) {
+                tokio::time::timeout(
+                    WORKSHOP_ITEM_READ_TIMEOUT,
+                    item_with_scope(&conn, me, ticket.file_id, &ticket.language, Some(ticket.app_id)),
+                )
+                .await
+                .map_or(Err(WorkshopItemFailure::TimedOut), |r| r.map_err(|(reason, _)| reason))
+            } else {
+                Err(WorkshopItemFailure::Rejected)
+            };
+            if let Ok(i) = &result {
+                let mut ids = vec![i.entry.creator];
+                ids.extend(i.required.iter().filter(|r| r.app_id == ticket.app_id && !r.mature && !r.spoiler)
+                    .map(|r| r.creator));
+                want_personas(&conn, ids);
+            }
+            out(Response::WorkshopItem { ticket, result });
+        }
         Request::Item { file_id, language } => {
             let result = item(&conn, me, file_id, &language).await;
             if let Ok(i) = &result {
@@ -1459,13 +1515,29 @@ async fn details(conn: &Connection, ids: Vec<u64>, language: &str, full: bool) -
 }
 
 async fn item(conn: &Connection, me: SteamId, file_id: u64, language: &str) -> Result<Item, String> {
-    let d = details(conn, vec![file_id], language, true).await?.into_iter().next().ok_or("Steam didn't find this item")?;
+    item_with_scope(conn, me, file_id, language, None).await.map_err(|(_, error)| error)
+}
+
+async fn item_with_scope(
+    conn: &Connection, me: SteamId, file_id: u64, language: &str, workshop_app: Option<AppId>,
+) -> Result<Item, (WorkshopItemFailure, String)> {
+    let d = details(conn, vec![file_id], language, true)
+        .await
+        .map_err(|e| (WorkshopItemFailure::Unavailable, e))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| (WorkshopItemFailure::Missing, "Steam didn't find this item".into()))?;
     if d.result() != 1 {
         return Err(match d.result() {
-            9 => "This item doesn't exist or was removed.".to_string(),
-            15 => "This item is private or friends-only.".to_string(),
-            r => format!("Steam couldn't show this item (error {r})"),
+            9 => (WorkshopItemFailure::Missing, "This item doesn't exist or was removed.".into()),
+            15 => (WorkshopItemFailure::Private, "This item is private or friends-only.".into()),
+            r => (WorkshopItemFailure::Unavailable, format!("Steam couldn't show this item (error {r})")),
         });
+    }
+    if let Some(app) = workshop_app
+        && (d.publishedfileid() != file_id || d.consumer_appid() != app || d.file_type() != 0)
+    {
+        return Err((WorkshopItemFailure::Rejected, "Unexpected Workshop item.".into()));
     }
     let mut it = Item {
         entry: entry(&d),
@@ -1477,6 +1549,9 @@ async fn item(conn: &Connection, me: SteamId, file_id: u64, language: &str) -> R
         banned: d.banned(),
         ..Default::default()
     };
+    if workshop_app.is_some() && (it.banned || it.entry.mature || it.entry.spoiler) {
+        return Err((WorkshopItemFailure::Hidden, "Workshop item is not visible.".into()));
+    }
     // The main preview first, then the extra pictures and videos.
     let mut previews: Vec<_> = d.previews.clone();
     previews.sort_by_key(|p| p.sortorder());
@@ -2086,6 +2161,24 @@ pub fn parse_thread(body: &str) -> Result<Thread, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w33_workshop_item_ticket_owner_and_legacy_cache_isolation() {
+        let ticket = WorkshopItemTicket {
+            owner: 41, launch_epoch: 2, app_id: 11, file_id: 7,
+            language: "english".into(), attempt: 1,
+        };
+        assert!(ticket.valid_for(41));
+        assert!(!ticket.valid_for(42));
+        assert!(!WorkshopItemTicket { launch_epoch: 0, ..ticket.clone() }.valid_for(41));
+        assert!(!WorkshopItemTicket { attempt: 0, ..ticket.clone() }.valid_for(41));
+        let mut cache = Cache::default();
+        cache.apply(&Response::WorkshopItem { ticket, result: Err(WorkshopItemFailure::TimedOut) });
+        assert!(cache.items.get(&7).is_none());
+        cache.apply(&Response::Item { file_id: 7, language: "english".into(), result: Err("legacy".into()) });
+        assert_eq!(cache.items.get(&7).and_then(|r| r.as_ref().err()).map(String::as_str), Some("legacy"));
+    }
+
 
     #[test]
     fn reads_the_game_menu_of_someones_files() {

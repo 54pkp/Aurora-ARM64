@@ -432,6 +432,15 @@ fn w21_take_settings_body_confirm(ctx: &egui::Context) -> bool {
     received == Some((ctx.viewport_id(), ctx.cumulative_pass_nr()))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn ordinary_launcher_caret_field(page: &Page, search_open: bool, library_open: bool) -> Option<osk::LauncherCaretField> {
+    match page {
+        Page::Search if search_open => Some(osk::LauncherCaretField::Search),
+        Page::Tab(Tab::Library) if library_open => Some(osk::LauncherCaretField::Library),
+        _ => None,
+    }
+}
+
 impl Page {
     fn library_field(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2635,6 +2644,30 @@ impl BigPicture {
             || self.profile.active_text_open(&page)
     }
 
+    /// The ordinary launcher search fields may accept caret-only touch while
+    /// Root keeps all underlying content/chrome widgets disabled for the OSK.
+    /// This is not an input grant for a game, protected editor or any other row.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn ordinary_launcher_caret_scope(
+        &self, state: &client::State, page: &Page, visit: u64, owner_login: (u64, u64),
+    ) -> Option<osk::LauncherCaretScope> {
+        if !self.active || !self.is_steam_skin() || self.in_game() || self.page() != *page
+            || self.page_focus_epoch != visit || state.phase != client::state::Phase::LoggedIn
+            || owner_login.0 == 0 || owner_login.1 == 0
+            || owner_login != (state.steam_id, state.launch_epoch)
+            || self.menu.is_some() || self.quick_access.is_some() || self.game_gear_menu.is_some()
+            || self.library_filter_drawer.is_some() || self.cloud_conflict.is_open()
+            || self.activate_product.is_open() || self.pin_modal.is_some()
+            || self.launch_dialog || self.launch_modal_owns_input() || self.is_lock_screen_active()
+            || self.guide_chord_sheet || self.shortcut_picker.is_some()
+            || self.manage.launch.is_some() || settings::settings_dropdown_visible(self)
+        {
+            return None;
+        }
+        let field = ordinary_launcher_caret_field(page, self.search_osk_open, self.library_search_open)?;
+        Some(osk::LauncherCaretScope { field, owner: owner_login.0, login_epoch: owner_login.1, visit })
+    }
+
     pub(crate) fn keyboard_inset(&self, ctx: &egui::Context, screen: Rect, scale: f32) -> f32 {
         let user_scale = self.settings.cached_view_scale_preference(scale)
             .map_or(scale, |p| p.effective_multiplier());
@@ -3441,15 +3474,21 @@ impl BigPicture {
     /// Show another tab. `take_focus`: move focus into it (LB/RB, B), or
     /// leave it on the tab bar (moving along the tabs).
     pub(crate) fn switch_tab(&mut self, tab: Tab, now: f64, take_focus: bool) {
+        let _ = self.try_switch_tab(tab, now, take_focus);
+    }
+
+    fn try_switch_tab(&mut self, tab: Tab, now: f64, take_focus: bool) -> bool {
         if tab == Tab::Store && self.gate_pin_surface(system::family_pin::RestrictedSurface::Store) {
-            return;
+            return false;
         }
         if tab == self.tab && self.stack.is_empty() {
             self.select_page();
-            return;
+            return true;
         }
+        // A caller that follows navigation with another mutation must know
+        // whether the active draft was actually parked.
         if !self.try_chat_navigation(None) {
-            return;
+            return false;
         }
         self.select_page();
         let keep = self.focus.current;
@@ -3467,6 +3506,27 @@ impl BigPicture {
         if !take_focus {
             self.focus.current = keep;
         }
+        true
+    }
+
+    pub(super) fn browse_soundtracks_from_qam(&mut self, now: f64) -> bool {
+        // Even a same-tab browse changes the filter, focus and scroll. The
+        // ordinary same-tab navigation itself need not park a chat draft.
+        if self.tab == Tab::Library && self.stack.is_empty() && !self.try_chat_navigation(None) {
+            return false;
+        }
+        if !self.try_switch_tab(Tab::Library, now, true) {
+            return false;
+        }
+        self.steam_library_tab = steam_ui::library::LibraryTab::Soundtracks;
+        self.steam_library_collection = None;
+        self.library_search_open = false;
+        self.library_query.clear();
+        let scroll = self.scroller("page");
+        scroll.pos = 0.0;
+        scroll.target = 0.0;
+        self.focus.current = Some(self.steam_library_tab.id());
+        true
     }
 
     pub(crate) fn sync_input_tuning(&mut self, swap_ab: bool, repeat: u8, stick: u8) -> bool {
@@ -3986,6 +4046,42 @@ fn qam_visible_configure_generation(ctx: &egui::Context, native: bool) -> Option
     native.then(|| ctx.data(|data| data.get_temp::<u64>(qam_configure_id(ctx)))).flatten()
 }
 
+/// A read-only copy of the producer's exact same-launch native HUD evidence.
+/// The optional key is not inferred from an AppId or stored profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ShortcutHudObservation {
+    pub(super) key: Option<crate::overlay::ManagedShortcutHudKey>,
+    pub(super) receipt: Option<(crate::overlay::ManagedShortcutHudKey, crate::overlay::ManagedGameHudReceipt)>,
+}
+
+impl BigPicture {
+    pub(super) fn managed_shortcut_hud_observation(&self, app: &SteamApp, covered: bool)
+        -> Option<ShortcutHudObservation>
+    {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let Playback::Shortcut { serial, .. } = self.playback else { return None; };
+            let owner = app.state.steam_id;
+            let epoch = app.state.launch_epoch;
+            let admitted = !covered && self.active && !app.demo && !app.exiting
+                && app.state.phase == client::state::Phase::LoggedIn && app.state.online()
+                && owner != 0 && epoch != 0 && serial != 0 && self.shortcut_snapshot_owner == Some(owner)
+                && app.state.playing.is_none() && app.state.launching.is_none()
+                && !self.recording_drawer_blocked() && !app.recording_private_surface()
+                && !app.overlay.recording_covers_game() && app.overlay.ingame.is_none()
+                && !app.resume.as_ref().is_some_and(|m| m.has_pending());
+            let key = admitted.then(|| self.odin.managed_shortcut_hud_context()).flatten()
+                .filter(|key| key.valid() && key.owner == owner && key.launch_epoch == epoch
+                    && key.serial == serial);
+            let receipt = key.and_then(|key| app.overlay.managed_shortcut_hud_receipt(key)
+                .map(|receipt| (key, receipt)));
+            Some(ShortcutHudObservation { key, receipt })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = (app, covered); None }
+    }
+}
+
 /// 06 calls this on trusted native foreground/output observations and on loss,
 /// including ordinary frames when the QAM is closed. A profile is only level
 /// intent; only the present provider may write its first presentation receipt.
@@ -4015,6 +4111,12 @@ pub(crate) fn sync_managed_game_hud(
         }
     });
     app.overlay.sync_managed_game_hud(ctx, key, level, permitted);
+    // The native provider separately synchronizes the shortcut layer. ROOT
+    // only consumes its exact acknowledged lease, never grants that layer
+    // based on the Steam key or a profile value. Retire on every loss.
+    let observation = app.bigpicture.managed_shortcut_hud_observation(app,
+        app.bigpicture.quick_access.is_some() || app.bigpicture.menu.is_some());
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora-current-shortcut-hud-observation"), observation));
 }
 
 pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
@@ -5208,6 +5310,72 @@ pub(crate) fn try_recording_controls(app: &SteamApp, surface: RecordingSurface) 
     project_recording_controls(app, surface, &manager, true)
 }
 
+/// One passive QAM read of the real same-session target. Never initialize or
+/// wait for the recording manager, a backend probe or the save worker.
+pub(crate) fn try_qam_recording_controls(app: &SteamApp)
+    -> Option<(RecordingControlSnapshot, Result<(), &'static str>)>
+{
+    let manager = RecordingManager::try_global()?.try_lock().ok()?;
+    let observed = recording_identity(app);
+    let launch = observed.filter(|&(owner, _, _)| app.recording_ui.matches_session(
+        owner, app.state.launch_epoch, observed));
+    let target = app.recording_ui.target(launch)?;
+    let mode = try_effective_recording_mode(launch, manager.config().mode)?;
+    let (state, readiness) = manager.try_qam_readback(target)?;
+    let (active, elapsed) = match &state {
+        RecordingState::Recording { started_unix_secs, app_id } if *app_id == Some(target.app_id) =>
+            (true, system::recording::now_unix_secs().saturating_sub(*started_unix_secs)),
+        _ => (false, 0),
+    };
+    let review_ready = readiness.is_ok() && matches!(&state, RecordingState::Idle)
+        && manager.recording_review_ready();
+    let snapshot = recording_controls_snapshot(app, RecordingSurface::QuickAccess, &manager,
+        launch, mode, Some(state), active, review_ready, elapsed);
+    Some((snapshot, readiness))
+}
+
+/// The ROOT-owned review/sealed/recent metadata is independently scoped. It
+/// remains useful while a passive manager observation is unknown. It grants
+/// no new capture or confirmation, and the actual stop/save/discard actions
+/// still revalidate through request_recording_control.
+fn qam_recording_unknown_from_ui(
+    ui: &crate::app::client_lifecycle::RecordingUiLifecycle,
+    launch: Option<RecordingIdentity>, now: Instant,
+) -> RecordingControlSnapshot {
+    let target = ui.target(launch);
+    let reviewing = launch.is_some() && ui.is_reviewing(RecordingSurface::QuickAccess);
+    let awaiting_return = launch.is_some() && ui.awaiting_return();
+    let review_elsewhere = launch.is_some() && !reviewing && !awaiting_return && ui.has_review();
+    let manual_ticket = (!ui.recent_busy(launch)).then(|| ui.sealed_manual(launch, now)).flatten()
+        .map(|(_, ticket)| ticket);
+    RecordingControlSnapshot {
+        // Only a real manual ticket identifies a mode. Off here is solely an
+        // internal no-new-capture sentinel; the QAM must render the unknown
+        // short reason instead of calling this an Off/Idle observation.
+        mode: if manual_ticket.is_some() { RecordingMode::Manual } else { RecordingMode::Off },
+        state: None,
+        reviewing, awaiting_return, review_elsewhere,
+        can_review: false, can_save: false, sealed_ticket: None, manual_ticket,
+        savable_ms: None, recent: ui.recent_state(launch),
+        // This negative action does not assert that capture is active. ROOT
+        // checks the same target and actual manager again before revoking.
+        can_revoke: target.is_some() && manual_ticket.is_none(),
+        elapsed: 0, app_id: target.map(|scope| scope.app_id),
+    }
+}
+
+pub(super) fn qam_recording_controls_or_unknown(
+    app: &SteamApp,
+) -> (RecordingControlSnapshot, Option<Result<(), &'static str>>) {
+    if let Some((control, readiness)) = try_qam_recording_controls(app) {
+        return (control, Some(readiness));
+    }
+    let observed = recording_identity(app);
+    let launch = observed.filter(|&(owner, _, _)| app.recording_ui.matches_session(
+        owner, app.state.launch_epoch, observed));
+    (qam_recording_unknown_from_ui(&app.recording_ui, launch, Instant::now()), None)
+}
+
 fn project_recording_controls(
     app: &SteamApp, surface: RecordingSurface, manager: &RecordingManager, nonblocking: bool,
 ) -> Option<RecordingControlSnapshot> {
@@ -5233,6 +5401,16 @@ fn project_recording_controls(
         let elapsed = if active { manager.elapsed_secs(system::recording::now_unix_secs()) } else { 0 };
         (mode, target.map(|scope| manager.state_for_scope(scope)), active, true, elapsed)
     };
+    Some(recording_controls_snapshot(app, surface, manager, launch, mode, state,
+        active, review_ready, elapsed))
+}
+
+fn recording_controls_snapshot(
+    app: &SteamApp, surface: RecordingSurface, manager: &RecordingManager,
+    launch: Option<RecordingIdentity>, mode: RecordingMode, state: Option<RecordingState>,
+    active: bool, review_ready: bool, elapsed: u64,
+) -> RecordingControlSnapshot {
+    let target = app.recording_ui.target(launch);
     let now = Instant::now();
     let sealed = app.recording_ui.sealed(launch, now);
     let pending_replay = mode == RecordingMode::Background && app.recording_ui.recent_busy(launch)
@@ -5244,7 +5422,7 @@ fn project_recording_controls(
     let reviewing = launch.is_some() && app.recording_ui.is_reviewing(surface);
     let awaiting_return = launch.is_some() && app.recording_ui.awaiting_return();
     let review_elsewhere = launch.is_some() && !reviewing && !awaiting_return && app.recording_ui.has_review();
-    Some(RecordingControlSnapshot {
+    RecordingControlSnapshot {
         mode,
         state,
         reviewing,
@@ -5260,7 +5438,7 @@ fn project_recording_controls(
         can_revoke: active || pending_replay,
         elapsed,
         app_id: target.map(|scope| scope.app_id),
-    })
+    }
 }
 
 pub(crate) fn recording_game_status(app: &SteamApp) -> (bool, u64) {
@@ -6580,6 +6758,8 @@ impl BigPicture {
         let view_multiplier = self.settings.loaded_view_scale_multiplier(app.prefs.bigpicture_scale);
         let picture_scale = self.compute_scale(&ctx, screen, view_multiplier);
         let s = self.launcher_page_scale(picture_scale);
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        osk::set_launcher_caret_scope(&ctx, None, screen, s);
         self.sys_status = self.system.snapshot(self.quick_access.is_some() || self.level_hud.needs_audio_refresh(now), Some(&ctx));
         self.level_hud.observe(&self.sys_status, now, self.quick_access.is_some());
         let signed_private_owner = (app.state.phase == client::state::Phase::LoggedIn
@@ -6620,6 +6800,8 @@ impl BigPicture {
             || self.library_filter_drawer.is_some();
         let page = self.page();
         let input_page_epoch = self.page_focus_epoch;
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        let caret_owner_login = (app.state.steam_id, app.state.launch_epoch);
         self.poll_status_post(app, &ctx, actions);
         self.poll_status_home_refresh(app, &ctx, actions);
         if let Some((owner,login)) = self.status_retired_notice.take() {
@@ -7611,6 +7793,21 @@ impl BigPicture {
         // page/scroll/input coordinates and applies its CSS pose to paint.
         let e=if steam_skin {top_enter.alpha} else {motion_since(ui,self.page_since,0.32,reduced_motion)};
         let dx=if steam_skin {0.0} else {(1.0-e)*80.0*s*self.slide};
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        let root_caret_scope = {
+            let clear = osk_active && !app.demo && !app.exiting
+                && !private_beta_owned && !private_beta_fenced && !reader_frame_covered
+                && !status_typing && !owns_launch_edit && !view_layout_frame
+                && !top_block_body && !restoring_controller_parent && !top_input.pointer
+                && !osk_input.back && !osk_input.toggle && !osk_input.rt && !osk_input.confirm
+                && !ctx.will_discard() && ctx.viewport_id() == egui::ViewportId::ROOT
+                && ui.is_enabled() && ui.is_visible() && ui.is_rect_visible(screen)
+                && handoff::focused(&ctx);
+            let scope = clear.then(|| self.ordinary_launcher_caret_scope(
+                &app.state, &page, input_page_epoch, caret_owner_login)).flatten();
+            osk::set_launcher_caret_scope(&ctx, scope, screen, s);
+            scope
+        };
         let mut content=paint::faded(ui,screen,if steam_skin {1.0} else {e.max(0.0)});
         if overlay_blocks_bg {
             content.disable();
@@ -7894,6 +8091,18 @@ impl BigPicture {
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_live = false;
         let draw_header = self.bar_hide < 0.99 && !view_layout_frame && !view_layout_live;
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            // Body rendering can navigate, change login or open another modal.
+            // Retire the old one-pass permission before chrome can consume it.
+            let scope = root_caret_scope.filter(|scope| draw_header
+                && !view_layout_transition && !view_layout_live && !f.app.demo && !f.app.exiting
+                && !steam_ui::game_menus::private_beta_input_fenced(&ctx)
+                && !ctx.will_discard() && handoff::focused(&ctx)
+                && self.ordinary_launcher_caret_scope(&f.app.state, &page,
+                    input_page_epoch, caret_owner_login) == Some(*scope));
+            osk::set_launcher_caret_scope(&ctx, scope, screen, s);
+        }
         if draw_header {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
             if overlay_blocks_bg {
@@ -7905,6 +8114,8 @@ impl BigPicture {
             }
             self.top_bar(&mut bar_ui, &mut f, screen, top_h, -top_h * self.bar_hide);
         }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        osk::set_launcher_caret_scope(&ctx, None, screen, s);
         if self.clock_recovery_banner_visible() && !overlay_blocks_bg && !view_layout_live && !view_layout_frame {
             self.paint_clock_recovery_banner(ui, &f, screen, top_h);
         }
@@ -10846,6 +11057,86 @@ mod layout_tests {
         assert!(!bp.drafts.has(current));
         assert!(!bp.chat_exit_blocked());
         assert!(bp.chat_navigation_notice.is_none());
+    }
+
+    #[test]
+    fn w33_qam_unknown_keeps_only_exact_root_tickets_and_negative_actions() {
+        use crate::app::client_lifecycle::{RecordingUiLifecycle, RecentRecordingState};
+        let mut ui = RecordingUiLifecycle::default();
+        let now = Instant::now();
+        let launch = Some((17, 42, 5));
+        let scope = RecordingScope { account: 17, app_id: 42, session: 5, output: "synthetic".into() };
+        ui.bind_session(Some(17), 11, launch);
+        ui.observe(&scope);
+        let unknown = qam_recording_unknown_from_ui(&ui, launch, now);
+        assert!(unknown.state.is_none() && !unknown.can_review && !unknown.can_save);
+        assert!(unknown.can_revoke); // negative, ROOT revalidates; not an active receipt
+        assert!(unknown.manual_ticket.is_none());
+
+        ui.remember_manual_seal(scope.clone(), 9, now);
+        let sealed = qam_recording_unknown_from_ui(&ui, launch, now);
+        assert_eq!(sealed.manual_ticket, Some(9));
+        assert!(sealed.state.is_none() && !sealed.can_revoke && !sealed.can_review);
+        ui.record_recent_admission(scope.clone(), 13, true);
+        let saving = qam_recording_unknown_from_ui(&ui, launch, now);
+        assert_eq!(saving.recent, Some(RecentRecordingState::Saving));
+        assert!(saving.manual_ticket.is_none() && saving.state.is_none() && !saving.can_review);
+
+        let stale = qam_recording_unknown_from_ui(&ui, Some((17, 42, 6)), now);
+        assert!(stale.manual_ticket.is_none() && stale.recent.is_none() && !stale.can_revoke);
+        assert!(stale.state.is_none() && !stale.can_review && !stale.can_save);
+    }
+
+    #[test]
+    fn w33_launcher_caret_root_only_admits_open_ordinary_search_fields() {
+        use osk::LauncherCaretField::*;
+        assert_eq!(ordinary_launcher_caret_field(&Page::Search, true, false), Some(Search));
+        assert_eq!(ordinary_launcher_caret_field(&Page::Search, false, true), None);
+        assert_eq!(ordinary_launcher_caret_field(&Page::Tab(Tab::Library), false, true), Some(Library));
+        assert_eq!(ordinary_launcher_caret_field(&Page::Tab(Tab::Library), true, false), None);
+        for page in [Page::GameManage(1), Page::Chat(ChatTarget::Friend(2)), Page::Settings,
+            Page::Game(1), Page::Tab(Tab::Home)] {
+            assert_eq!(ordinary_launcher_caret_field(&page, true, true), None);
+        }
+    }
+
+    #[test]
+    fn w33_browse_soundtracks_requires_draft_admission_before_mutating_library() {
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.bind_chat_account(7);
+        for i in 0..17_u64 {
+            bp.open(Page::Chat(ChatTarget::Friend(100 + i)), i as f64);
+            bp.drafts.text = format!("synthetic-{i}");
+        }
+        let page = bp.page();
+        let focus = Id::unique("w33-soundtrack-refusal");
+        bp.focus.current = Some(focus);
+        let tab = bp.steam_library_tab;
+        bp.library_search_open = true;
+        bp.library_query = "synthetic filter".into();
+        let scroll = bp.scroller("page");
+        scroll.pos = 11.0;
+        scroll.target = 22.0;
+        assert!(!bp.browse_soundtracks_from_qam(40.0));
+        assert_eq!(bp.page(), page);
+        assert_eq!(bp.focus.current, Some(focus));
+        assert_eq!(bp.steam_library_tab, tab);
+        assert!(bp.library_search_open);
+        assert_eq!(bp.library_query, "synthetic filter");
+        let scroll = bp.scroller("page");
+        assert_eq!((scroll.pos, scroll.target), (11.0, 22.0));
+        assert_eq!(bp.drafts.text, "synthetic-16");
+        assert!(bp.chat_navigation_notice.is_some());
+
+        bp.drafts.text.clear();
+        assert!(bp.browse_soundtracks_from_qam(41.0));
+        assert_eq!(bp.page(), Page::Tab(Tab::Library));
+        assert_eq!(bp.steam_library_tab, steam_ui::library::LibraryTab::Soundtracks);
+        assert!(!bp.library_search_open);
+        assert!(bp.library_query.is_empty());
+        let scroll = bp.scroller("page");
+        assert_eq!((scroll.pos, scroll.target), (0.0, 0.0));
+        assert_eq!(bp.focus.current, Some(bp.steam_library_tab.id()));
     }
 
     #[test]

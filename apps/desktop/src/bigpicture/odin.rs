@@ -20,6 +20,9 @@ mod gate;
 mod game_keyboard;
 pub(crate) use game_keyboard::SteamworksTextInputRequest;
 use crate::odin_sway::text_target::Owner;
+use crate::builtin::library::ShortcutRunLease;
+use crate::overlay::{ManagedGameHudKey, ManagedShortcutHudKey, ManagedHudTarget, PerfOverlayLevel};
+
 pub(crate) mod language_probe;
 mod pinyin_probe;
 mod plumber;
@@ -175,6 +178,86 @@ fn current_shortcut_battery_scope(app: &mut SteamApp) -> Option<odin_layer::Shor
     scope.valid().then_some(scope)
 }
 
+// Scope is a real Library lease, never the Shortcut performance profile's
+// optional storage key. This owns no input, mic, recording or stop authority.
+fn current_shortcut_hud_lease(app: &mut SteamApp, main: &Context) -> Option<ShortcutRunLease> {
+    let Playback::Shortcut { serial, .. } = app.bigpicture.playback else { return None; };
+    let owner = app.state.steam_id;
+    let epoch = app.state.launch_epoch;
+    if app.demo || app.exiting || !odin_session_active() || !app.bigpicture.active || !app.state.online()
+        || app.state.phase != client::state::Phase::LoggedIn || app.login.cancelling || app.login.signing_in.is_some()
+        || owner == 0 || epoch == 0 || serial == 0 || app.bigpicture.shortcut_snapshot_owner != Some(owner)
+        || app.state.playing.is_some() || app.state.launching.is_some()
+        || app.bigpicture.odin.paused || app.bigpicture.odin.drawer.is_some()
+        || app.bigpicture.menu.is_some() || app.bigpicture.quick_access.is_some()
+        || app.bigpicture.osk_open() || app.bigpicture.pin_modal_open() || app.bigpicture.is_lock_screen_active()
+        || app.recording_private_surface() || app.overlay.recording_covers_game()
+        || app.overlay.ingame.is_some() || !app.prefs.overlay_enabled
+        || main.input(|i| i.raw.focused)
+        || app.resume.as_ref().is_some_and(|m| m.has_pending()) { return None; }
+    super::screens::with_library(app, &mut vec![], |library, _|
+        library.shortcut_run_lease(owner, epoch, serial))?
+        .filter(|lease| lease.is_live() && lease.owner == owner && lease.launch_epoch == epoch && lease.serial == serial)
+}
+
+fn same_shortcut_lease(a: &ShortcutRunLease, b: &ShortcutRunLease) -> bool {
+    a.owner == b.owner && a.launch_epoch == b.launch_epoch && a.key == b.key
+        && a.serial == b.serial && a.pid == b.pid && a.start_ticks == b.start_ticks
+        && a.is_live() && b.is_live()
+}
+
+#[derive(Default)]
+struct ShortcutHudProfileRead {
+    scope: Option<(u64, u64, u64, Option<u32>)>,
+    pending: Option<mpsc::Receiver<(client::perf_profile::ProfileStore, client::perf_profile::LoadStatus)>>,
+    cached: Option<(Instant, client::perf_profile::ProfileStore)>,
+    last: Option<Instant>,
+}
+impl ShortcutHudProfileRead {
+    fn level(&mut self, rt: &tokio::runtime::Runtime, main: &Context, lease: &ShortcutRunLease,
+        profile: Option<u32>) -> Option<PerfOverlayLevel> {
+        use client::perf_profile::LoadStatus;
+        let scope = (lease.owner, lease.launch_epoch, lease.serial, profile);
+        if self.scope != Some(scope) {
+            *self = Self { scope: Some(scope), ..Default::default() };
+        }
+        let now = Instant::now();
+        if let Some(pending) = &self.pending {
+            match pending.try_recv() {
+                Ok((store, status)) => {
+                    self.pending = None;
+                    self.cached = (status != LoadStatus::CorruptFallback).then_some((now, store));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => { self.pending = None; self.cached = None; }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.pending.is_none() && self.last.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(2)) {
+            let (tx, rx) = mpsc::channel();
+            self.pending = Some(rx);
+            self.last = Some(now);
+            let ctx = main.clone();
+            rt.spawn_blocking(move || {
+                if tx.send(client::perf_profile::read_local_profiles()).is_ok() {
+                    crate::ingame::wake(&ctx, Duration::ZERO);
+                }
+            });
+        }
+        self.cached.as_ref().filter(|(at, _)| now.saturating_duration_since(*at) <= Duration::from_secs(4))
+            // None means the real global profile, not a synthetic Steam ID.
+            .map(|(_, store)| PerfOverlayLevel::from_profile_level(store.active_profile(profile).overlay_level))
+    }
+}
+
+#[test]
+fn w33_shortcut_hud_profile_none_is_real_global_not_a_steam_target() {
+    let mut store = client::perf_profile::ProfileStore::default();
+    store.global.overlay_level = client::perf_profile::OverlayLevel::Detailed;
+    assert_eq!(PerfOverlayLevel::from_profile_level(store.active_profile(None).overlay_level),
+        PerfOverlayLevel::DetailVertical);
+    assert_eq!(Playback::Shortcut { serial: 7, profile: None }.profile(), None);
+}
+
 fn shortcut_battery_binding_matches(scope: Option<odin_layer::ShortcutBatteryScope>,
     expected: odin_layer::ShortcutBatteryScope, input: u64, expected_input: u64,
     original_capture: bool, current_capture: bool) -> bool {
@@ -292,6 +375,8 @@ pub(super) struct GameMenu {
     notice_clock: Option<NoticeClock>,
     managed_hud_context: Option<(u64, crate::odin_sway::game_input::ForegroundProof)>,
     managed_hud_owner: Option<(u64, u64, u32, u64)>,
+    managed_shortcut_context: Option<(ManagedShortcutHudKey, ShortcutRunLease, Instant)>,
+    shortcut_hud_profile: ShortcutHudProfileRead,
     managed_probe_failed: bool,
     gyro_observer: bool,
     game_scaling: game_scaling::Controller,
@@ -441,6 +526,12 @@ impl GameMenu {
     pub(super) fn managed_game_hud_context(&self) -> Option<(u64, bool)> {
         let (generation, proof) = self.managed_hud_context.as_ref()?;
         Some((*generation, self.managed_hud_owner.is_some_and(|scope| proof.matches(scope))))
+    }
+    /// The only public shortcut HUD context: exact same live launch and
+    /// current passive-output readback. Never manufacture one from a profile.
+    pub(super) fn managed_shortcut_hud_context(&self) -> Option<ManagedShortcutHudKey> {
+        let (key, lease, at) = self.managed_shortcut_context.as_ref()?;
+        (at.elapsed() <= Duration::from_millis(600) && key.matches_lease(lease)).then_some(*key)
     }
     /// Validated compositor geometry for the current native scaling scope.
     pub(super) fn managed_game_scaling_status(&self, scope: game_scaling::Scope) -> game_scaling::Status {
@@ -1792,7 +1883,7 @@ impl Drawer {
                     }
                 }
                 Ok(Message::Input(_) | Message::InputStamped(..) | Message::ManagedHudPresented(_)
-                    | Message::ManagedOutput{..})=>{}
+                    | Message::ManagedOutput{..} | Message::ShortcutHudObserved{..})=>{}
             }
         }
     }
@@ -2743,11 +2834,92 @@ struct ToastOverlay {
     managed_output: Option<u64>,
     birth_owner: (u64, u64, Option<u32>, u64),
     managed_ack: Option<odin_layer::ManagedHudDraw>,
-    managed_last: Option<(crate::overlay::ManagedGameHudKey, super::perf_hud_layout::PerfOverlayLevel)>,
+    managed_last: Option<(ManagedHudTarget, super::perf_hud_layout::PerfOverlayLevel)>,
+    shortcut_visit: Option<ShortcutHudVisit>,
     managed_pending_sequence: Option<u64>,
     last_corner: Option<super::system::notif_rules::ToastCorner>,
     hud_timer: super::level_hud::LayerHudTimer,
     damage: damage::Damage,
+}
+
+// The proof is issued by the same actual passive layer worker. The atomic
+// token is cancel-only: coverage and scope loss revoke it synchronously,
+// including before any worker request, rendering, or delayed feedback.
+struct ShortcutHudVisit {
+    lease: ShortcutRunLease,
+    live: Arc<AtomicBool>,
+    pending: Option<(u64, Instant)>,
+    last_probe: Option<Instant>,
+    last_completed: Option<u64>,
+    proof: Option<(ManagedShortcutHudKey, Instant)>,
+}
+impl ShortcutHudVisit {
+    fn new(lease: ShortcutRunLease) -> Self {
+        Self { lease, live: Arc::new(AtomicBool::new(true)), pending: None, last_probe: None, last_completed: None, proof: None }
+    }
+    fn key(&self, output: Option<u64>) -> Option<(ManagedShortcutHudKey, Instant)> {
+        let (key, at) = self.proof?;
+        (self.live.load(Ordering::Acquire) && at.elapsed() <= Duration::from_millis(600)
+            && output == Some(key.output_generation) && key.matches_lease(&self.lease)).then_some((key, at))
+    }
+    fn tick(&mut self, host: &mut Host, output: Option<u64>) -> bool {
+        if !self.live.load(Ordering::Acquire) || !self.lease.is_live() { return false; }
+        let now = Instant::now();
+        if let Some((_, at)) = self.pending {
+            if now.saturating_duration_since(at) <= Duration::from_millis(450) { return true; }
+            self.pending = None;
+            self.proof = None;
+        }
+        if output.is_none() || self.last_probe.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(200)) {
+            return true;
+        }
+        let request = next_managed_draw_sequence();
+        if !host.probe_shortcut_hud(request, self.lease.clone(), self.live.clone()) { return false; }
+        self.last_probe = Some(now);
+        self.pending = Some((request, now));
+        true
+    }
+    fn observe(&mut self, request: u64, key: Option<ManagedShortcutHudKey>, output: Option<u64>) {
+        // A compositor output/lease revocation may arrive after the
+        // original successful observation. Match its exact request too.
+        if key.is_none() && self.last_completed == Some(request) { self.proof = None; }
+        let Some((expected, since)) = self.pending else { return; };
+        if expected != request { return; }
+        self.pending = None;
+        self.last_completed = Some(request);
+        if since.elapsed() > Duration::from_millis(450) || !self.live.load(Ordering::Acquire) {
+            self.proof = None;
+            return;
+        }
+        self.proof = key.filter(|k| output == Some(k.output_generation) && k.matches_lease(&self.lease))
+            .map(|k| (k, since));
+    }
+    fn revoke(&mut self) {
+        self.live.store(false, Ordering::Release);
+        self.pending = None;
+        self.proof = None;
+    }
+}
+impl Drop for ShortcutHudVisit { fn drop(&mut self) { self.revoke(); } }
+
+fn managed_target_level(overlay: &crate::overlay::Overlay, key: ManagedHudTarget) -> Option<PerfOverlayLevel> {
+    match key {
+        ManagedHudTarget::Steam(key) => overlay.managed_game_hud_layer(key),
+        ManagedHudTarget::Shortcut(key) => overlay.managed_shortcut_hud_layer(key),
+    }
+}
+
+fn managed_shortcut_output_for_publication(
+    output: Option<u64>,
+    running: (u64, u64, Option<u32>, u64),
+    live: (u64, u64, Option<u32>, u64),
+    birth: (u64, u64, Option<u32>, u64),
+    shortcut_live: bool,
+) -> Option<u64> {
+    // W33's separate Shortcut route never owns a Steam game. Share W22's
+    // complete same-pass owner/worker-birth check before pairing output.
+    if running.2.is_some() { return None; }
+    managed_hud_output_for_publication(output, running, live, birth, shortcut_live)
 }
 
 impl Drop for ToastOverlay {
@@ -2804,6 +2976,27 @@ fn w33_w22_managed_hud_publication_pairs_current_output_with_live_foreground() {
     assert_eq!(publish(Some(8), running, changed, true), None);
 }
 
+#[cfg(test)]
+#[test]
+fn m7_w33_shortcut_publication_requires_current_owner_birth_and_live_output() {
+    let running = (7, 9, None, 11);
+    let publish = |output, live, birth, shortcut_live| {
+        managed_shortcut_output_for_publication(output, running, live, birth, shortcut_live)
+    };
+    assert_eq!(publish(Some(8), running, running, true), Some(8));
+    assert_eq!(publish(Some(9), running, running, true), Some(9));
+    assert_eq!(publish(None, running, running, true), None);
+    assert_eq!(publish(Some(8), running, running, false), None);
+    for changed in [(8,9,None,11),(7,10,None,11),(7,9,None,12),(7,9,Some(42),11)] {
+        assert_eq!(publish(Some(8), changed, running, true), None);
+        assert_eq!(publish(Some(8), running, changed, true), None);
+        assert_eq!(publish(Some(8), changed, changed, true), None);
+    }
+    let steam = (7, 9, Some(42), 11);
+    assert_eq!(managed_shortcut_output_for_publication(Some(8), steam, steam, steam, true), None);
+    assert_eq!(managed_hud_output_for_publication(Some(8), steam, steam, steam, true), Some(8));
+}
+
 fn next_managed_draw_sequence()->u64 {
     static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_update(Ordering::AcqRel,Ordering::Acquire,|v|v.checked_add(1)).unwrap_or(0)
@@ -2840,6 +3033,7 @@ impl ToastOverlay {
         allow_scanout_bypass: bool,
         has_passive_feedback: bool,
         notice_now: f64,
+        shortcut: Option<ShortcutRunLease>,
     ) -> std::io::Result<Self> {
         if playing == Playback::Idle || (!has_passive_feedback && !can_open_toast_overlay(playing, &app.toasts, notice_now)) {
             return Err(std::io::Error::new(
@@ -2874,6 +3068,7 @@ impl ToastOverlay {
             birth_owner: (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision),
             managed_ack: None,
             managed_last: None,
+            shortcut_visit: shortcut.map(ShortcutHudVisit::new),
             managed_pending_sequence: None,
             hud_timer: Default::default(),
             last_corner: None,
@@ -2885,6 +3080,7 @@ impl ToastOverlay {
         if !self.closing {
             self.closing = true;
             self.dirty = false;
+            if let Some(visit) = self.shortcut_visit.as_mut() { visit.revoke(); }
             self.managed_ack = None;
             self.managed_pending_sequence = None;
             self.damage.reset();
@@ -2898,6 +3094,7 @@ impl ToastOverlay {
     fn retire_managed_hud(&mut self, main: &Context, app: &mut SteamApp, revoke_binding: bool) {
         if self.managed_last.take().is_some() || revoke_binding {
             app.overlay.sync_managed_game_hud(main, None, None, false);
+            app.overlay.sync_managed_shortcut_hud(main, None, None, false);
         }
         self.managed_ack = None;
         self.managed_pending_sequence = None;
@@ -2916,6 +3113,7 @@ impl ToastOverlay {
                     self.managed_ack = None;
                     self.managed_pending_sequence = None;
                     self.managed_output = None;
+                    if let Some(visit) = self.shortcut_visit.as_mut() { visit.proof = None; }
                     self.size = Some(size);
                     self.damage.reset();
                     self.dirty = true;
@@ -2937,10 +3135,20 @@ impl ToastOverlay {
                         self.damage.reset();
                     }
                     self.managed_output = next;
+                    if let Some(visit) = self.shortcut_visit.as_mut() {
+                        if visit.proof.is_some_and(|(key, _)| Some(key.output_generation) != next) {
+                            visit.proof = None;
+                        }
+                    }
+                }
+                Ok(Message::ShortcutHudObserved { request, key }) => {
+                    if let Some(visit) = self.shortcut_visit.as_mut() {
+                        visit.observe(request, key, self.managed_output);
+                    }
                 }
                 Ok(Message::ManagedHudPresented(draw)) => {
                     if !self.closing
-                        && self.managed_output == Some(draw.key.output_generation)
+                        && self.managed_output == Some(draw.key.output_generation())
                         && self.managed_last == Some((draw.key, draw.level))
                         && take_active_managed_hud_sequence(&mut self.managed_pending_sequence, draw.sequence)
                     {
@@ -2955,7 +3163,7 @@ impl ToastOverlay {
 
     fn draw(&mut self, main: &Context, app: &mut SteamApp, hud: &super::level_hud::LevelHud,
         steam: bool, reduced: bool, show_hud: bool, show_battery: bool, notice_now: f64,
-        managed_key: Option<crate::overlay::ManagedGameHudKey>, battery: Option<f32>, managed_probe: bool) -> bool {
+        managed_key: Option<ManagedHudTarget>, battery: Option<f32>, managed_probe: bool) -> bool {
         let mut binding_reset = false;
         if !self.receive(&mut binding_reset) {
             self.retire_managed_hud(main, app, managed_key.is_some());
@@ -2965,17 +3173,26 @@ impl ToastOverlay {
             self.retire_managed_hud(main, app, managed_key.is_some());
             return true;
         }
+        if let Some(visit) = self.shortcut_visit.as_mut() {
+            if !visit.tick(&mut self.host, self.managed_output) {
+                self.retire_managed_hud(main, app, true);
+                self.close();
+                return false;
+            }
+        }
         let live_owner = (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision);
-        let managed_key = managed_key.filter(|key| {
-            self.birth_owner == live_owner && live_owner.2 == Some(key.app_id)
+        let managed_key = managed_key.filter(|key| self.birth_owner == live_owner && match *key {
+            ManagedHudTarget::Steam(key) => live_owner.2 == Some(key.app_id) && self.shortcut_visit.is_none(),
+            ManagedHudTarget::Shortcut(key) => live_owner.2.is_none() && live_owner.0 == key.owner && live_owner.1 == key.launch_epoch
+                && self.shortcut_visit.as_ref().and_then(|v| v.key(self.managed_output)).is_some_and(|(k, _)| k == key),
         });
         let lost_binding = binding_reset
-            || managed_key.is_some_and(|key| self.managed_output != Some(key.output_generation));
+            || managed_key.is_some_and(|key| self.managed_output != Some(key.output_generation()));
         if lost_binding || (self.managed_last.is_some() && managed_key.is_none()) {
             self.retire_managed_hud(main, app, lost_binding);
         }
-        let managed = managed_key.filter(|key| self.managed_output == Some(key.output_generation))
-            .and_then(|key| app.overlay.managed_game_hud_layer(key).map(|level| (key, level)));
+        let managed = managed_key.filter(|key| self.managed_output == Some(key.output_generation()))
+            .and_then(|key| managed_target_level(&app.overlay, key).map(|level| (key, level)));
         if self.managed_last != managed || binding_reset {
             self.managed_last = managed;
             self.managed_ack = None;
@@ -2986,7 +3203,10 @@ impl ToastOverlay {
         if let Some(draw) = self.managed_ack.take()
             && managed == Some((draw.key, draw.level))
         {
-            app.overlay.note_managed_game_hud_layer_presented(draw.key, draw.level, draw.sequence);
+            match draw.key {
+                ManagedHudTarget::Steam(key) => app.overlay.note_managed_game_hud_layer_presented(key, draw.level, draw.sequence),
+                ManagedHudTarget::Shortcut(key) => app.overlay.note_managed_shortcut_hud_layer_presented(key, draw.level, draw.sequence),
+            }
         }
         let now_instant = Instant::now();
         let root_now = main.input(|i| i.time);
@@ -3070,8 +3290,11 @@ impl ToastOverlay {
             if let Some((key, level)) = managed {
                 // Mesh creation only proposes a draw. Only a matching actual
                 // Presented event can reach note_managed_game_hud_layer_presented.
-                managed_draw = app.overlay.paint_managed_game_hud_layer(key, ui.ctx(), &app._rt, battery)
-                    .then(|| odin_layer::ManagedHudDraw { key, level, sequence: next_managed_draw_sequence() })
+                let painted = match key {
+                    ManagedHudTarget::Steam(key) => app.overlay.paint_managed_game_hud_layer(key, ui.ctx(), &app._rt, battery),
+                    ManagedHudTarget::Shortcut(key) => app.overlay.paint_managed_shortcut_hud_layer(key, ui.ctx(), battery),
+                };
+                managed_draw = painted.then(|| odin_layer::ManagedHudDraw { key, level, sequence: next_managed_draw_sequence() })
                     .filter(|draw| draw.sequence != 0);
             }
             let occupied = hud.publish_exclusion(ui.ctx(), hud_now, !hud_active, steam);
@@ -3241,6 +3464,21 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     {
         super::fence_recording_inactive(app);
     }
+    // Resolve the real non-Steam launch independently from the Steam state.
+    // No default AppId, input, recording, audio or stop target is inferred.
+    let shortcut_lease = current_shortcut_hud_lease(app, main);
+    let shortcut_profile = match app.bigpicture.playback {
+        Playback::Shortcut { profile, .. } => profile,
+        _ => None,
+    };
+    let shortcut_level = if let Some(lease) = shortcut_lease.as_ref() {
+        app.bigpicture.odin.shortcut_hud_profile.level(&app._rt, main, lease, shortcut_profile)
+    } else {
+        app.bigpicture.odin.shortcut_hud_profile = Default::default();
+        None
+    };
+    let shortcut_probe = shortcut_lease.is_some() && shortcut_level.is_some_and(|level| level.is_visible());
+    let shortcut_live = || shortcut_probe && shortcut_lease.as_ref().is_some_and(ShortcutRunLease::is_live);
     let owner=app.state.steam_id;
     let login_epoch=app.state.launch_epoch;
     let playing_revision=app.state.playing_revision;
@@ -3284,8 +3522,23 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // Only an output that was observed in THIS launch's passive worker can
     // be used. No output at first map means OPEN; root cannot invent one.
     if let Some(layer)=bp.odin.toast_layer.as_mut() {
-        if layer.birth_owner!=running_owner {layer.close();}
+        let same_shortcut = match (&layer.shortcut_visit, shortcut_lease.as_ref().filter(|_| shortcut_probe)) {
+            (None, None) => true,
+            (Some(visit), Some(lease)) => same_shortcut_lease(&visit.lease, lease),
+            _ => false,
+        };
+        if layer.birth_owner!=running_owner || !same_shortcut {layer.close();}
     }
+    let live_owner = (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision);
+    bp.odin.managed_shortcut_context = bp.odin.toast_layer.as_ref().filter(|tl| !tl.closing)
+        .and_then(|tl| {
+            let output = managed_shortcut_output_for_publication(
+                tl.managed_output, running_owner, live_owner, tl.birth_owner, shortcut_live(),
+            )?;
+            let visit = tl.shortcut_visit.as_ref()?;
+            let (key, at) = visit.key(Some(output))?;
+            shortcut_lease.as_ref().is_some_and(|lease| key.matches_lease(lease)).then(|| (key, visit.lease.clone(), at))
+        });
     if let Some(layer)=bp.odin.toast_layer.as_ref().filter(|layer|owned.is_some()
         && !layer.closing && layer.birth_owner==running_owner) {
         bp.odin.managed_hud_context=layer.managed_output.zip(hud_foreground.clone());
@@ -3294,6 +3547,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let observed=app.bigpicture.odin.managed_game_hud_context();
     let foreground=owned.zip(observed).map(|((_,_,id,revision),(output,_))|(id,revision,output));
     super::sync_managed_game_hud(app,main,foreground,observed.is_some_and(|(_,permit)|permit));
+    app.overlay.sync_managed_shortcut_hud(main, app.bigpicture.odin.managed_shortcut_hud_context(),
+        shortcut_level, shortcut_live());
     // This only proposes an owner/launch. The private scaler must prove live
     // native foreground/target independently of gyro and passive HUD output.
     // A visible QAM is not itself an input grant or a bare-game requirement.
@@ -3322,8 +3577,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     if !foreground_for_probe || requested.is_some_and(|level|!level.is_visible()) {
         app.bigpicture.odin.managed_probe_failed=false;
     }
-    let managed_probe=requested.is_some_and(|level|level.is_visible())
-        && !app.bigpicture.odin.managed_probe_failed;
+    let managed_probe=(requested.is_some_and(|level|level.is_visible())
+        && !app.bigpicture.odin.managed_probe_failed) || shortcut_probe;
     let bp = &mut app.bigpicture;
     if bp.odin.handoff_login.observe(&app.state) {
         // Drop input collected while the old login still owned the view.
@@ -3382,10 +3637,11 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
     let managed_key = owned.and_then(|(_, _, app_id, launch_revision)| app.bigpicture.odin
         .managed_game_hud_context().filter(|(_, permitted)| *permitted)
-        .map(|(output_generation, _)| crate::overlay::ManagedGameHudKey { app_id, launch_revision, output_generation }));
+        .map(|(output_generation, _)| ManagedHudTarget::Steam(ManagedGameHudKey { app_id, launch_revision, output_generation })))
+        .or_else(|| app.bigpicture.odin.managed_shortcut_hud_context().filter(|_| shortcut_live()).map(ManagedHudTarget::Shortcut));
     let managed_key = managed_key.filter(|_| game_levels && app.overlay.ingame.is_none());
     let managed_probe = managed_probe && game_levels;
-    let has_managed_hud = managed_key.is_some_and(|key| app.overlay.managed_game_hud_layer(key).is_some());
+    let has_managed_hud = managed_key.is_some_and(|key| managed_target_level(&app.overlay, key).is_some());
     let has_ingame_hud = managed_probe || has_managed_hud
         || (game_levels && app.bigpicture.level_hud.alive(app.bigpicture.level_hud.presentation_time(main_now)));
     let has_ingame_battery = game_levels && app.native_critical_battery_remaining().is_some();
@@ -3665,7 +3921,10 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         crate::odin_sway::game_input::revoke();
         layer.gyro_observer=false;
         layer.managed_hud_context=None;
+        layer.managed_shortcut_context=None;
         app.overlay.sync_managed_game_hud(main,None,None,false);
+        app.overlay.sync_managed_shortcut_hud(main,None,None,false);
+        if let Some(tl) = layer.toast_layer.as_mut().filter(|tl| tl.shortcut_visit.is_some()) { tl.close(); }
     }
     if buttons.iter().any(|(key, _, _)| *key == Press::B) {
         if let Some(drawer) = layer.drawer.as_mut() { drawer.cancel_native_pad(); }
@@ -3980,13 +4239,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let show_hud = game_levels && layer.drawer.is_none() && bp.level_hud.alive(bp.level_hud.presentation_time(main_now));
     let show_battery = game_levels && layer.drawer.is_none() && app.native_critical_battery_remaining().is_some();
     let managed_foreground = game_levels && !opening && !layer.paused && layer.drawer.is_none()
-        && app.overlay.ingame.is_none() && foreground_live();
+        && app.overlay.ingame.is_none() && (foreground_live() || shortcut_live());
     if (managed_key.is_some() || managed_probe) && !managed_foreground {
         app.overlay.sync_managed_game_hud(main, None, None, false);
+        app.overlay.sync_managed_shortcut_hud(main, None, None, false);
+        if let Some(tl) = layer.toast_layer.as_mut().filter(|tl| tl.shortcut_visit.is_some()) { tl.close(); }
     }
     let managed_key=managed_key.filter(|_|managed_foreground);
     let managed_probe=managed_probe && managed_foreground;
-    let has_managed_hud=managed_key.is_some_and(|key|app.overlay.managed_game_hud_layer(key).is_some());
+    let has_managed_hud=managed_key.is_some_and(|key|managed_target_level(&app.overlay,key).is_some());
     let want_toast_layer = managed_probe || has_managed_hud || show_hud || show_battery || (layer.drawer.is_none()
         && should_show_ingame_toast_layer(
             active,
@@ -4008,7 +4269,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         if layer.toast_retry.should_retry(now) || layer.toast_retry.remaining(now).is_none() {
             let has_passive_feedback = show_hud || show_battery || has_managed_hud || managed_probe;
             let allow_scanout_bypass = toast_suppressed_for_scanout && (has_feedback_toasts || has_passive_feedback);
-            match ToastOverlay::open(main, app, playing, allow_scanout_bypass, has_passive_feedback, notice_now) {
+            let shortcut = shortcut_lease.as_ref().filter(|_| shortcut_live() && managed_foreground).cloned();
+            match ToastOverlay::open(main, app, playing, allow_scanout_bypass, has_passive_feedback, notice_now, shortcut) {
                 Ok(tl) => {
                     layer.toast_layer = Some(tl);
                     layer.toast_retry.on_started();
@@ -4029,11 +4291,13 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         let reduced = super::merged_decky_live_accessibility(&app.prefs, bp.settings.ensure_accessibility_loaded()).0;
         // Mapping may have taken time; a retired or expired worker may not
         // paint the managed HUD or acknowledge its first presentation.
-        let paint_foreground = managed_foreground && foreground_live()
+        let paint_foreground = managed_foreground && (foreground_live() || shortcut_live())
             && (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision)
                 == running_owner && !layer.paused && app.overlay.ingame.is_none();
         if (managed_key.is_some() || managed_probe) && !paint_foreground {
             app.overlay.sync_managed_game_hud(main, None, None, false);
+            app.overlay.sync_managed_shortcut_hud(main, None, None, false);
+            if tl.shortcut_visit.is_some() { tl.close(); }
         }
         let paint_key=managed_key.filter(|_|paint_foreground);
         let paint_probe=managed_probe && paint_foreground;
@@ -4048,17 +4312,31 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     }
     // Receive() may have changed the real output during this very logic
     // pass; the next root caller must see the new generation, not a stale one.
+    let live_owner = (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision);
     layer.managed_hud_context = layer.toast_layer.as_ref()
         .filter(|tl| owned.is_some() && managed_foreground && !layer.paused
             && layer.drawer.is_none() && app.overlay.ingame.is_none() && !tl.closing)
         .and_then(|tl| managed_hud_output_for_publication(
-            tl.managed_output,
-            running_owner,
-            (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision),
-            tl.birth_owner,
-            foreground_live(),
+            tl.managed_output, running_owner, live_owner, tl.birth_owner, foreground_live(),
         ))
         .zip(hud_foreground);
+    // The two contexts cannot substitute for one another. A new output
+    // requires this visit's matching Shortcut proof after Receive(), just
+    // as Steam requires the live authenticated foreground and worker birth.
+    layer.managed_shortcut_context = layer.toast_layer.as_ref()
+        .filter(|tl| managed_foreground && !layer.paused && layer.drawer.is_none()
+            && app.overlay.ingame.is_none() && !tl.closing)
+        .and_then(|tl| {
+            let output = managed_shortcut_output_for_publication(
+                tl.managed_output, running_owner, live_owner, tl.birth_owner, shortcut_live(),
+            )?;
+            let visit = tl.shortcut_visit.as_ref()?;
+            let (key, at) = visit.key(Some(output))?;
+            shortcut_lease.as_ref().is_some_and(|lease| key.matches_lease(lease)).then(|| (key, visit.lease.clone(), at))
+        });
+    if layer.managed_shortcut_context.is_none() {
+        app.overlay.sync_managed_shortcut_hud(main, None, None, false);
+    }
     release_idle_controller(target, &mut layer.controller, layer.drawer.as_mut());
     if target == Playback::Idle && layer.drawer.is_none() {
         layer.warm = None;

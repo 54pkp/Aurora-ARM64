@@ -223,6 +223,8 @@ mod tests {
             b
         };
         builder.create(&root).unwrap();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let root = root.canonicalize().unwrap();
 
         fn fixture(root: &Path, id: AppId, folder: &str, marker: &[u8]) -> (std::path::PathBuf, Vec<u8>) {
             let apps = root.join("steamapps");
@@ -253,8 +255,9 @@ mod tests {
         let before = scan();
         let targets: Vec<_> = manual_targets(91001, &before).collect();
         assert_eq!(targets.len(), 2);
-        let selected = targets.iter().find(|row| row.library == a).unwrap();
-        crate::manage::uninstall(selected).unwrap();
+        let selected = targets.iter().copied().find(|row| row.library == a).unwrap();
+        let other_copy = targets.iter().copied().find(|row| row.library == b).unwrap();
+        crate::manage::uninstall_fixture_copy(&root, selected, Some(other_copy)).unwrap();
         assert!(!selected.install_dir.exists() && !selected_acf.exists());
         assert_eq!(fs::read(sibling_acf).unwrap(), sibling_contents);
         assert_eq!(fs::read(second_acf).unwrap(), second_contents);

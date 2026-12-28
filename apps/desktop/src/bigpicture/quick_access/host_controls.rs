@@ -5,7 +5,8 @@ use super::{
     BigPicture, DrawerRows, Frame, Step, icons, level, play_sound, qa_button, qa_caption, qa_id,
     qa_tile, qa_toggle, t,
 };
-use super::{app_volume_target::AudioScope, paint, w};
+use super::{app_volume_target::{AudioScope, ShortcutAuthority, ShortcutIdentity}, paint, w};
+use super::super::Playback;
 use egui::{Align2, pos2};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
@@ -594,6 +595,13 @@ fn mic_mute_intent(
     next.filter(|_| gate.accepts(ctx.cumulative_frame_nr(), eligible, pointer_action || pad_action))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GameVolumeView {
+    Steam(model::AppId),
+    Shortcut { serial: u64, proof: Option<ShortcutIdentity> },
+    Ambiguous,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
@@ -607,6 +615,8 @@ pub(super) struct Panel {
     last_mute: Option<(bool, Option<u16>, bool)>,
     audio_visit: Option<Arc<AtomicBool>>,
     mic_mute: MicMuteGate,
+    game_volume_view: Option<GameVolumeView>,
+    game_mixer_track: Option<egui::Id>,
     game_mixer_request: Option<u64>,
     per_app_mixer_request: Option<u64>,
     mic_mute_request: Option<u64>,
@@ -666,6 +676,8 @@ impl Panel {
             self.app_volume.reset();
             self.mixer.reset();
             self.mic_mute = MicMuteGate::default();
+            self.game_volume_view = None;
+            self.game_mixer_track = None;
             self.game_mixer_request = None;
             self.per_app_mixer_request = None;
             self.mic_mute_request = None;
@@ -703,7 +715,7 @@ impl Panel {
         &mut self,
         rows: &mut DrawerRows<'_>,
         bp: &mut BigPicture,
-        f: &Frame<'_>,
+        f: &mut Frame<'_>,
         step: Step,
         action_free: bool,
     ) -> bool {
@@ -711,7 +723,40 @@ impl Panel {
         let eligible = rows.active && super::super::handoff::focused(rows.ui.ctx())
             && !rows.ui.ctx().will_discard();
         let owner = self.sync_audio_scope(bp, f, eligible);
-        let Some(game) = game else {
+        // A local shortcut's profile may be absent or synthetic. Only the
+        // library's unique current direct-child lease may authorize its track.
+        let lease = if game.is_none() {
+            match (bp.playback, owner) {
+                (Playback::Shortcut { serial, .. }, Some(scope))
+                    if serial != 0 && bp.active && bp.shortcut_snapshot_owner == Some(scope.account)
+                    && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+                    && f.app.state.launching.is_none() =>
+                {
+                    super::super::screens::with_library(f.app, f.actions, |library, _| {
+                        library.shortcut_run_lease(scope.account, scope.login, serial)
+                    }).flatten().map(ShortcutAuthority::from_lease)
+                }
+                _ => None,
+            }
+        } else { None };
+        let view = if let Some(game) = game {
+            Some(GameVolumeView::Steam(game))
+        } else {
+            match bp.playback {
+                Playback::Shortcut { serial, .. } => Some(GameVolumeView::Shortcut {
+                    serial, proof: lease.as_ref().map(ShortcutAuthority::identity),
+                }),
+                Playback::Multiple => Some(GameVolumeView::Ambiguous),
+                _ => None,
+            }
+        };
+        if self.game_volume_view != view {
+            self.app_volume.reset();
+            self.game_mixer_request = None;
+            self.game_mixer_track = None;
+            self.game_volume_view = view;
+        }
+        let Some(view) = view else {
             self.app_volume.reset();
             return false;
         };
@@ -723,10 +768,24 @@ impl Panel {
             .flatten();
         let pending = control.pending_mixer;
         let ctx = rows.ui.ctx().clone();
-        let intent = self.app_volume.draw_live_game(rows, step, game, publication, owner.is_some() && action_free, pending);
+        let intent = match view {
+            GameVolumeView::Steam(game) =>
+                self.app_volume.draw_live_game(rows, step, game, publication, owner.is_some() && action_free, pending),
+            GameVolumeView::Shortcut { .. } | GameVolumeView::Ambiguous =>
+                self.app_volume.draw_live_shortcut(rows, step, lease.as_ref(), publication,
+                    owner.is_some() && action_free, pending),
+        };
+        // Retire the presentation receipt if the same running instance's
+        // stream was replaced, unproven, obscured or changed its identity.
+        if self.game_mixer_track != self.app_volume.current_track() {
+            self.game_mixer_track = None;
+            self.game_mixer_request = None;
+        }
         if let Some(intent) = intent {
+            let track = intent.track_id();
             let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
             if let Some(request_id) = result.accepted_request_id() {
+                self.game_mixer_track = Some(track);
                 self.game_mixer_request = Some(request_id);
                 play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 ctx.request_repaint();
@@ -831,6 +890,8 @@ impl Panel {
         self.dismiss_mixer();
         self.audio_owner = None;
         self.mic_mute = MicMuteGate::default();
+        self.game_volume_view = None;
+        self.game_mixer_track = None;
         self.game_mixer_request = None;
         self.mic_mute_request = None;
     }

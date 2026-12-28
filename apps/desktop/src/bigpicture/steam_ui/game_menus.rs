@@ -6353,7 +6353,10 @@ fn draw_properties_inner(
     let primary_copy = installed.as_ref().filter(|_| !secondary);
     // The normal page refresh above clears stale state. Only now may a
     // matching, one-shot request from Gear open the unchanged review shell.
-    arm_gear_uninstall_for_properties(ui.ctx(), &mut bp.manage, f.app.state.steam_id, id, primary_copy);
+    if arm_gear_uninstall_for_properties(ui.ctx(), &mut bp.manage, f.app.state.steam_id, id, primary_copy) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(game) = primary_copy { bp.manage.bind_disclosed_uninstall(f,game); }
+    }
     let mut pending_focus = ui.ctx().data(|d| d.get_temp::<Id>(pending_focus_key));
     let earlier_inline_confirm = bp.manage.confirm_uninstall || bp.manage.cleanup_plan.is_some()
         || bp.manage.beta_preview.is_some() || bp.manage.dlc_plan.is_some();
@@ -6459,6 +6462,11 @@ fn draw_properties_inner(
                     manage::notify_locked(bp, f, message);
                 }
                 UninstallDialogIntent::Submit => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let started = bp.manage.take_disclosed_uninstall(f,game).is_some_and(|review|
+                        with_library(f.app,f.actions,|lib,cx|
+                            lib.start_uninstall_bg(cx,ctx.clone(),game.clone(),name.clone(),review)).unwrap_or(false));
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                     let started = with_library(f.app, f.actions, |lib, cx| {
                         lib.start_uninstall_bg(cx, ctx.clone(), game.clone(), name.clone())
                     }).unwrap_or(false);
