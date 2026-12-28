@@ -324,18 +324,20 @@ enum VolumeIssue {
     Duplicate,
 }
 
-fn observed_detail(
+/// The received row, capacity observation and cached copy list are one unit.
+/// A ready scan can contain an unavailable library; Ready is not per-volume
+/// proof. Keep the same gate for root, details, copy review and media actions.
+fn resolve_observed<'a>(
     selected: &ReadOnlyLibrarySelection,
-    snapshot: VolumeSnapshot<'_>,
-    summarize: impl FnOnce(&StorageEntry) -> String,
-) -> Result<(DetailView, VolumeUsage), VolumeIssue> {
+    snapshot: &VolumeSnapshot<'a>,
+) -> Result<&'a StorageEntry, VolumeIssue> {
     let (receipt, entries) = match snapshot {
         VolumeSnapshot::Scanning => return Err(VolumeIssue::Scanning),
         VolumeSnapshot::Expired => return Err(VolumeIssue::Expired),
         VolumeSnapshot::Unavailable => return Err(VolumeIssue::Unavailable),
         VolumeSnapshot::RootMissing => return Err(VolumeIssue::RootMissing),
         VolumeSnapshot::Duplicate => return Err(VolumeIssue::Duplicate),
-        VolumeSnapshot::Ready { receipt, entries } => (receipt, entries),
+        VolumeSnapshot::Ready { receipt, entries } => (*receipt, *entries),
     };
     let entry = selected.resolve(Some(receipt), entries, |e| e.path.as_path()).map_err(|e| match e {
         Unavailable::NoUsableSnapshot => VolumeIssue::Unavailable,
@@ -343,6 +345,18 @@ fn observed_detail(
         Unavailable::RootMissing => VolumeIssue::RootMissing,
         Unavailable::DuplicateRoot => VolumeIssue::Duplicate,
     })?;
+    if !entry_is_observed(entry) {
+        return Err(VolumeIssue::Unavailable);
+    }
+    Ok(entry)
+}
+
+fn observed_detail(
+    selected: &ReadOnlyLibrarySelection,
+    snapshot: VolumeSnapshot<'_>,
+    summarize: impl FnOnce(&StorageEntry) -> String,
+) -> Result<(DetailView, VolumeUsage), VolumeIssue> {
+    let entry = resolve_observed(selected, &snapshot)?;
     let (games, omitted) = storage_top_apps::detail_games(entry);
     Ok((DetailView {
         library: entry.path.display().to_string(),
@@ -352,7 +366,10 @@ fn observed_detail(
 }
 
 pub(super) fn entry_is_observed(entry: &StorageEntry) -> bool {
-    entry.breakdown.library == entry.path && entry.breakdown.free_space_bytes.is_some()
+    !entry.path.as_os_str().is_empty()
+        && !entry.path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+        && entry.breakdown.library == entry.path
+        && entry.breakdown.free_space_bytes.is_some()
 }
 
 pub(super) fn volume_caption(label: &str, entry: &StorageEntry) -> String {
@@ -401,12 +418,12 @@ pub(super) fn append_observed_rows(
     use storage_top_apps::RootOrder;
 
     let path = selected.root();
-    let Some(entry) = (match &snapshot {
-        VolumeSnapshot::Ready { receipt, entries } => selected.resolve(Some(*receipt), entries, |e| e.path.as_path()).ok(),
-        _ => None,
-    }).filter(|entry| entry_is_observed(entry)) else {
-        out.push(Row::Info { label: path.display().to_string(), value: t!("Drive unavailable").into() });
-        return false;
+    let entry = match resolve_observed(selected, &snapshot) {
+        Ok(entry) => entry,
+        Err(issue) => {
+            out.push(Row::Info { label: path.display().to_string(), value: storage_issue_label(issue).into() });
+            return false;
+        }
     };
     let Ok((view, usage)) = observed_detail(selected, snapshot, |_| String::new()) else {
         return false;
@@ -475,23 +492,32 @@ pub(super) fn observed_view_for_test(
     Some(view)
 }
 
+/// A copy ticket reviewed on another mount must not become valid just
+/// because that mount exposes the same app and installation spelling.
+fn copy_matches_volume(copy: &StorageCopyRow, selected: &ReadOnlyLibrarySelection) -> bool {
+    match (copy.volume.volume(), selected.volume()) {
+        (Some(previous), Some(current)) => previous.same_instance(current)
+            && previous.receipt <= current.receipt,
+        (None, None) => copy.volume == *selected, // legacy exact-receipt inspection only
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_observed(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, text: f32, active: bool,
     selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>,
     copy: Option<&StorageCopyRow>, can_manage: bool, media: &[StorageMediaRow], summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> BodyResult {
-    let copy_valid = copy.is_none_or(|copy| match &snapshot {
-        VolumeSnapshot::Ready { receipt, entries } => selected.resolve(Some(*receipt), entries, |row| row.path.as_path()).ok()
+    let copy_valid = copy.is_none_or(|copy| copy_matches_volume(copy, selected)
+        && resolve_observed(selected, &snapshot).ok()
             .and_then(|entry| storage_top_apps::unambiguous_copy(entry, copy.app_id))
-            .is_some_and(|observed| observed.install_dir == copy.install_dir),
-        _ => false,
-    });
+            .is_some_and(|observed| observed.install_dir == copy.install_dir));
     match observed_detail(selected, snapshot, summarize) {
         Ok((mut view, use_)) if copy_valid => {
             if let Some(copy) = copy { view.games.retain(|game| game.app_id == copy.app_id); }
             draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), Some(&view),
-                Some(use_), None, copy.filter(|_| can_manage),
+                Some(use_), None, copy.filter(|_| can_manage && selected.volume().is_some()),
                 if copy.is_none() { Some((selected, media)) } else { None })
         }
         Err(issue) => draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), None, None, Some(issue), None, None),
@@ -1312,6 +1338,51 @@ mod tests {
         assert_eq!(VolumeUsage::from_entry(&fallback, 0).observed[4], None);
         fallback.breakdown.free_space_bytes = None; // host free fallback must not act as evidence
         assert_eq!(VolumeUsage::from_entry(&fallback, 0).observed, [None; 6]);
+        fallback.cached_copies.push(CachedCopy {
+            app_id: 42, name: "Former copy".into(), base_bytes: 900,
+            install_dir: root.join("steamapps/common/fixture"),
+        });
+        assert_eq!(render(VolumeSnapshot::Ready { receipt, entries: std::slice::from_ref(&fallback) }),
+            Err(VolumeIssue::Unavailable));
+        fallback.breakdown.free_space_bytes = Some(0);
+        fallback.breakdown.library = PathBuf::from("/fixture/former-address");
+        assert_eq!(render(VolumeSnapshot::Ready { receipt, entries: std::slice::from_ref(&fallback) }),
+            Err(VolumeIssue::Unavailable));
+        fallback.breakdown.library = root.clone();
+        let recovered = observed_detail(&selection, VolumeSnapshot::Ready {
+            receipt, entries: std::slice::from_ref(&fallback),
+        }, |_| "fixture".into()).unwrap();
+        assert_eq!(recovered.1.observed[5], Some(0));
+        assert_eq!(recovered.0.games.len(), 1);
+    }
+
+    #[test]
+    fn w41_copy_review_never_matches_another_volume_with_same_root_or_app() {
+        let receipt = Instant::now();
+        let root = PathBuf::from("/fixture/shared-name");
+        let key = VolumeKey {
+            root: root.clone(),
+            mount: MountInstance { canonical: root.clone(), dev: 1, inode: 2, mount: "first".into() },
+            receipt,
+        };
+        let selection = ReadOnlyLibrarySelection::from_volume(&key);
+        let copy = StorageCopyRow { volume: selection.clone(), app_id: 42,
+            install_dir: root.join("steamapps/common/fixture") };
+        assert!(copy_matches_volume(&copy, &selection));
+        let mut next = key.clone();
+        next.receipt += Duration::from_secs(1);
+        assert!(copy_matches_volume(&copy, &ReadOnlyLibrarySelection::from_volume(&next)));
+        // Same path and app, but a new mount or inode must not inherit the ticket.
+        next.mount.inode = 3;
+        assert!(!copy_matches_volume(&copy, &ReadOnlyLibrarySelection::from_volume(&next)));
+        next.mount = key.mount.clone();
+        next.mount.mount = "replacement".into();
+        assert!(!copy_matches_volume(&copy, &ReadOnlyLibrarySelection::from_volume(&next)));
+        assert!(!copy_matches_volume(&copy, &ReadOnlyLibrarySelection::from_visible_row(receipt, &root)));
+        // A late older receipt cannot adopt a newer review even on the same mount.
+        next.mount = key.mount.clone();
+        let newer = StorageCopyRow { volume: ReadOnlyLibrarySelection::from_volume(&next), ..copy };
+        assert!(!copy_matches_volume(&newer, &selection));
     }
 
     #[test]
