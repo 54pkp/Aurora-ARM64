@@ -53,6 +53,10 @@ pub(super) struct Navigation {
     pub(super) edit: Option<Group>,
     pub(super) advanced: bool,
     pub(super) started: bool,
+    pub(super) suppress_input: bool,
+    pub(super) reveal: Option<Id>,
+    anchors: [Option<Id>; 6],
+    layout_anchor: Option<(Id, f32)>,
 }
 
 pub(super) fn apply_id() -> Id {
@@ -76,6 +80,29 @@ pub(super) fn paint_legend(p: &Painter, r: Rect, s: f32) {
     line(p, r.left_center(), r.width(), &rating_legend(), 14.0 * s, MUTED, false);
 }
 
+impl Navigation {
+    fn choice_anchor(&self, group: Group, rows: &[Choice]) -> Option<Id> {
+        let remembered = self.anchors[group as usize];
+        rows.iter().find(|row| Some(row.id) == remembered && row.action.is_some())
+            .or_else(|| rows.iter().find(|row| row.checked && row.action.is_some()))
+            .or_else(|| rows.iter().find(|row| row.action.is_some()))
+            .map(|row| row.id)
+    }
+
+    /// Compare content coordinates, not screen coordinates: scroll animation
+    /// must not be mistaken for a catalog reflow. Stable keys survive reorder.
+    fn anchor_shift(&mut self, next: Option<(Id, f32)>) -> f32 {
+        let prior = std::mem::replace(&mut self.layout_anchor, next);
+        match (prior, next) {
+            (Some((a, y)), Some((b, z))) if a == b && y.is_finite() && z.is_finite() => z - y,
+            _ => 0.0,
+        }
+    }
+}
+
+pub(super) fn deck_options_id() -> Id { Id::unique("bp-filter-deck-options") }
+fn centered_apply_id() -> Id { Id::unique("bp-filter-apply") }
+fn cancel_id() -> Id { Id::unique("bp-filter-cancel") }
 #[derive(Clone, Copy)]
 pub(super) struct Profile {
     bounds: Rect,
@@ -264,16 +291,20 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
                 selection.language.is_none(),
                 LibraryAction::SetFacetLanguage(None),
             );
-            for lang in &m.gap16_languages {
+            let mut languages = m.gap16_languages.clone();
+            super::retain_selected_facet(&mut languages, selection.language.as_deref());
+            for lang in &languages {
+                let chosen = selection.language.as_deref()
+                    .is_some_and(|active| active.eq_ignore_ascii_case(lang));
                 let label = i18n::Lang::ALL
                     .into_iter()
                     .find(|l| l.steam_name().eq_ignore_ascii_case(lang))
                     .map_or(lang.as_str(), |l| l.native_name());
                 add(
-                    Id::unique(("gap16-language", lang)),
+                    Id::unique(("gap16-language", lang.to_ascii_lowercase())),
                     label,
-                    selection.language.as_deref() == Some(lang.as_str()),
-                    LibraryAction::SetFacetLanguage(Some(lang.clone())),
+                    chosen,
+                    LibraryAction::SetFacetLanguage((!chosen).then(|| lang.clone())),
                 );
             }
         }
@@ -284,7 +315,7 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
                 selection.tag.is_none(),
                 LibraryAction::ToggleTag(None),
             );
-            for tag in &m.available_tags {
+            for tag in super::drawer_tags(&m.available_tags, selection.tag.as_deref()) {
                 let on = selection
                     .tag
                     .as_deref()
@@ -293,7 +324,7 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
                     drawer_tag_id(tag),
                     tag,
                     on,
-                    LibraryAction::ToggleTag((!on).then(|| tag.clone())),
+                    LibraryAction::ToggleTag((!on).then(|| tag.to_owned())),
                 );
             }
         }
@@ -342,6 +373,22 @@ fn button(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, text: &str
     }
     hit
 }
+fn facet_hit(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
+             label: &str, role: egui::Role, checked: bool, enabled: bool) -> Option<Hit> {
+    let visible = rect.intersect(clip);
+    let info = || egui::WidgetInfo::selected(role, enabled && ui.is_enabled(), checked, label);
+    if !enabled {
+        if visible.is_positive() { ui.interact(visible, id, egui::Sense::hover()).widget_info(info); }
+        return None;
+    }
+    let hit = focus.item(ui, id, rect, clip, Place::Page);
+    if let Some(response) = hit.response.as_ref() {
+        response.widget_info(info);
+        let _ = response.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    Some(hit)
+}
+
 fn check(p: &Painter, r: Rect, on: bool, u: f32, focused: bool, enabled: bool) {
     p.rect_filled(
         r,
@@ -454,10 +501,11 @@ pub(super) fn draw(
         state.w08_touch.read(ui, profile.panel_rect(state.scroll.pos.max(0.)))
     } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
+    state.gap16.suppress_input = false; // legacy reference fixture consumes the Back edge.
     let p0 = state.scroll.pos.max(0.);
     let panel = profile.panel_rect(p0);
     if draw_reference_sort_picker_shell(ui, bounds, panel) && !touch.blocks_tap {
-        state.filter_draft = None;
+        state.batch_filter_draft = None;
         return (None, true);
     }
     let body = menu::clipped_child(ui, panel, panel);
@@ -499,7 +547,7 @@ pub(super) fn draw(
     let mut stage_ready = None;
     let mut apply = false;
     let live = state.w08_controls.then(|| w08_live_view(ui, m)).flatten();
-    let fresh = FilterDraft::fresh(m, live);
+    let fresh = BatchFilterDraft::fresh(m, live);
     let selection = if state.w08_controls { state.filter_selection(&fresh) } else { fresh.selected.clone() };
     let shown_steamos = selection.steamos;
     line(
@@ -624,7 +672,7 @@ pub(super) fn draw(
     }
     let mut y = detail_y + if hint.is_some() { 55. } else { 0. };
     let apply_slot = state.w08_controls.then(|| rect(390., y, 1531., y + 76.));
-    if editing.is_none() && let Some(draft) = state.filter_draft.as_ref()
+    if editing.is_none() && let Some(draft) = state.batch_filter_draft.as_ref()
         && let Some(r) = apply_slot
     {
         let available = state.filter_apply_available(draft);
@@ -749,8 +797,10 @@ pub(super) fn draw(
                 let cy = top + pitch / 2.;
                 let r = rect(421., top, 1500., top + pitch);
                 let enabled = choice.action.is_some();
-                let hit = (open && enabled)
-                    .then(|| button(&body, &mut state.focus, choice.id, r, panel, &choice.label));
+                let hit = if open {
+                    facet_hit(&body, &mut state.focus, choice.id, r, panel, &choice.label,
+                              egui::Role::CheckBox, choice.checked, enabled)
+                } else { None };
                 let selected = hit.as_ref().is_some_and(|h| h.focused);
                 if selected {
                     p.rect_filled(r, CornerRadius::ZERO, Color32::WHITE);
@@ -848,10 +898,10 @@ pub(super) fn draw(
         if action.is_none() && stage_ready.is_none() {
             return (None, false);
         }
-        state.stage_filter(fresh, action.take(), stage_ready, m.active_filter_count > 0);
+        state.stage_batch_filter(fresh, action.take(), stage_ready, m.active_filter_count > 0);
         // Keep an expanded group available for multi-check; B returns to the
         // shared draft, while B on the main sheet leaves everything untouched.
-        if editing.is_none() && state.filter_draft.is_some() {
+        if editing.is_none() && state.batch_filter_draft.is_some() {
             state.focus.current = Some(apply_id());
             if let Some(r) = apply_slot {
                 state.scroll.reveal(r.top() - view.top() + p0, r.bottom() - view.top() + p0,
@@ -865,13 +915,59 @@ pub(super) fn draw(
     (action, false)
 }
 
-/// Same actual modal/facet controls at 100–150%, compact and high contrast.
-/// Native row activation is immediate *in-memory*; B/outside never applies
-/// a staged draft. Reference proportions are visually derived from the local
-/// official filter-open capture; no screenshot asset or private title used.
+/// Preserve the centered W09 sheet, with the existing flat group/facet forms.
+/// Changes stay in a small draft; one explicit Apply yields one scoped action.
+fn row_text_height(p: &Painter, width: f32, text: &str, size: f32, margin: f32) -> f32 {
+    p.layout(text.to_owned(), w::font(size), Color32::WHITE, width.max(1.0)).size().y + margin
+}
+
+fn wrapped_row_text(p: &Painter, rect: Rect, label: &str, size: f32, ink: Color32) {
+    let galley = p.layout(label.to_owned(), w::font(size), ink, rect.width().max(1.0));
+    p.galley(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, ink);
+}
+
+fn actionable(rect: Rect, clip: Rect) -> bool {
+    // Offscreen focus rows are registered for the controller, but a press
+    // while scrolling must not activate an invisible/too-clipped option.
+    let visible = rect.intersect(clip);
+    visible.is_positive() && visible.height() + 0.01 >= rect.height().min(clip.height()).min(paint::MIN_HIT_TARGET_PX)
+}
+
+fn checkbox_height(p: &Painter, viewport: Rect, row_h: f32, scale: f32, row: &Choice) -> f32 {
+    row_h.max(row_text_height(p, viewport.width() - 60.0 * scale, &row.label, 15.0 * scale, 8.0 * scale))
+}
+
+fn draw_checkbox(state: &mut LibraryFilterDrawerState, body: &Ui, p: &Painter,
+    viewport: Rect, y: f32, h: f32, s: f32, normal: Color32, row: &Choice, blocked: bool) -> bool {
+    let r = Rect::from_min_size(pos2(viewport.left()+10.0*s,y),vec2((viewport.width()-20.0*s).max(1.0),h));
+    let role = if matches!(&row.action,
+        Some(LibraryAction::SetInstallScope(_) | LibraryAction::SetPlayed(_)
+            | LibraryAction::SetFacetLanguage(_) | LibraryAction::ToggleTag(_) | LibraryAction::ToggleDeckFilter(_))) {
+        egui::Role::RadioButton
+    } else { egui::Role::CheckBox };
+    let hit=facet_hit(body,&mut state.focus,row.id,r,viewport,&row.label,role,row.checked,row.action.is_some());
+    let focused=hit.as_ref().is_some_and(|h|h.focused);
+    if focused { p.rect_filled(r,CornerRadius::ZERO,Color32::WHITE); }
+    let u=(s*0.72).min(r.height()/32.0);
+    check(p,Rect::from_center_size(pos2(r.left()+15.0*s,r.center().y),vec2(30.0*u,30.0*u)),
+        row.checked,u,focused,row.action.is_some());
+    wrapped_row_text(p, Rect::from_min_max(pos2(r.left()+34.0*s,r.top()),pos2((r.right()-6.0*s).max(r.left()+35.0*s),r.bottom())),
+        &row.label,15.0*s,if focused{FOCUS}else{normal});
+    !blocked && actionable(r, viewport) && hit.is_some_and(|h| h.activated)
+}
+
 pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,screen:Rect,
     scale:f32,m:&LibraryModel)->(Option<LibraryAction>,bool) {
     if !primitives::rect_is_finite(screen){return (None,false);}
+    let live=state.w08_controls.then(|| w08_live_view(ui,m)).flatten();
+    let Some(draft) = state.draft_for_live(m, live) else { return state.finish_filter_live(ui,live,false); };
+    let selection=FilterValues {
+        deck: draft.deck_filter, steamos: draft.steamos_filter,
+        controller_full: draft.controller_full_only, install: draft.install_scope,
+        categories: draft.gap16_facets.categories.iter().copied().collect(),
+        played: draft.gap16_facets.played, language: draft.gap16_facets.language.clone(),
+        tag: draft.selected_tag.clone(), ready: state.draft_ready(),
+    };
     let s=primitives::sanitize_scale(scale);
     let bounds=Rect::from_min_max(pos2(screen.left(),(screen.top()+chrome::header_height(screen,s)).min(screen.bottom())),screen.max).intersect(ui.clip_rect());
     if !bounds.is_positive(){return (None,false);}
@@ -879,32 +975,65 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     let top=(screen.top()+screen.height()*0.084).max(bounds.top());
     let panel=Rect::from_min_max(pos2(bounds.center().x-width*0.5,top),pos2(bounds.center().x+width*0.5,bounds.bottom()));
     if !panel.is_positive(){return (None,false);}
-    let first=steamos_filter_id(m.steamos_filter);
+    let first=steamos_filter_id(selection.steamos);
     let opening=!state.gap16.started;
     if opening{state.gap16.started=true;state.focus.current=Some(first);state.scroll=Scroller::default();}
     let touch=if state.w08_controls { state.w08_touch.read(ui,panel) } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
     let shell=primitives::sp_modal_shell(ui,bounds,panel,1.0,None,s);
-    if shell.dismissed_outside && !touch.blocks_tap{return (None,true);}
+    if shell.dismissed_outside && !touch.blocks_tap { return state.finish_filter_live(ui,live,false); }
     let p=ui.painter().with_clip_rect(panel.intersect(bounds));
     p.rect_filled(panel,CornerRadius::ZERO,Color32::from_rgb(16,22,29));
     let inset=(width*0.059).max(12.0*s).min(width*0.13);
-    let viewport=Rect::from_min_max(panel.min+vec2(inset,12.0*s),panel.max-vec2(inset,0.0)).intersect(bounds);
+    let row_h=(36.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let footer_h=(row_h+12.0*s).min(panel.height()*0.32);
+    let viewport=Rect::from_min_max(panel.min+vec2(inset,12.0*s),
+        pos2(panel.right()-inset,panel.bottom()-footer_h)).intersect(bounds);
     if !viewport.is_positive(){return (None,false);}
     let body=menu::clipped_child(ui,viewport,viewport);
     let paintp=body.painter().with_clip_rect(viewport);
-    let raw_dir=state.dir.take();
-    let dir=raw_dir.filter(|d|matches!(d,Dir::Up|Dir::Down));
+    let suppress_input=std::mem::take(&mut state.gap16.suppress_input);
+    let mut blocked=opening || suppress_input || touch.blocks_tap;
+
+    let groups: Vec<_> = Group::ALL.into_iter().map(|group| {
+        let rows = choices(group,m,&selection).into_iter().filter(|row|
+            row.id != drawer_scope_id(InstallScope::InstalledLocal)
+            && (!matches!(&row.action,Some(LibraryAction::ToggleCategory(44))) || row.checked)
+        ).collect::<Vec<_>>();
+        (group,rows)
+    }).filter(|(_, rows)| !rows.is_empty()).collect();
+
+    // An unselected dynamic option can disappear on refresh. Never use a
+    // stale ordinal or let Focus::end fall through to the Apply button.
+    if let Some(group)=state.gap16.edit {
+        let current=state.focus.current;
+        if !groups.iter().any(|(g, rows)| *g==group && rows.iter()
+            .any(|row| row.action.is_some() && Some(row.id)==current)) {
+            state.gap16.edit=None;
+            state.focus.current=Some(group.id());
+            state.focus.by_pointer=false;
+            state.gap16.reveal=Some(group.id());
+            blocked=true;
+        }
+    }
+    let current = state.focus.current;
+    let in_footer = current == Some(cancel_id()) || current == Some(centered_apply_id());
+    // Give the two horizontal footer buttons a real controller path. Do
+    // not redirect left/right from content rows or select a disabled Apply.
+    let raw_dir = state.dir.take();
+    let dir = raw_dir.filter(|d| {
+        matches!(d, Dir::Up | Dir::Down) || in_footer && matches!(d, Dir::Left | Dir::Right)
+    });
     let press=std::mem::take(&mut state.press);
-    state.focus.begin_drawer(&body,dir,!opening&&raw_dir.is_none()&&press&&!touch.blocks_tap,|_|false,false);
+    state.focus.begin_drawer(&body,dir.filter(|_|!blocked),!blocked&&raw_dir.is_none()&&press,|_|false,false);
     let scroll=state.scroll.pos.max(0.0);
     let start=viewport.top()-scroll;
     let mut y=start+8.0*s;
-    let row_h=(36.0*s).max(paint::MIN_HIT_TARGET_PX);
     let gap=6.0*s;
     let high=is_high_contrast_ctx(ui.ctx());
     let normal=if high{Color32::WHITE}else{INK};
     let mut action=None;
+    let mut enter_group=None;
     let title=w::font_bold(25.0*s);
     paint::line(&paintp,pos2(viewport.left(),y),Align2::LEFT_TOP,t!("Library filters|library-filter"),title,Color32::WHITE,viewport.width());
     y+=34.0*s;
@@ -912,103 +1041,211 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         t!("Choose which games to show in your library and collections."),w::font(15.0*s),MUTED,viewport.width(),4);
     y=info.bottom()+18.0*s;
     let [heading,compatible,untested,all]=steamos_filter_labels(i18n::language());
-    line(&paintp,pos2(viewport.left(),y+12.0*s),viewport.width(),heading,17.0*s,normal,false);
-    y+=26.0*s;
+    let heading_h=row_text_height(&paintp,viewport.width(),heading,17.0*s,8.0*s).max(26.0*s);
+    wrapped_row_text(&paintp,Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),heading_h)),heading,17.0*s,normal);
+    y+=heading_h;
     for (mode,label) in SteamOsFilter::MODES.into_iter().zip([compatible,untested,all]){
-        let chosen=m.steamos_filter==mode;
+        let chosen=selection.steamos==mode;
         let desc=match mode{
             SteamOsFilter::Compatible=>t!("Show only games compatible with SteamOS."),
             SteamOsFilter::CompatibleOrUntested=>t!("Show compatible and untested games."),
             SteamOsFilter::All=>t!("Show all games, including those that may not run well on SteamOS."),
         };
-        let h=if chosen{row_h+24.0*s}else{row_h};
-        let r=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),h));
-        let hit=button(&body,&mut state.focus,steamos_filter_id(mode),r,viewport,label);
-        let focused=hit.focused;
+        let label_h=row_h.max(row_text_height(&paintp,viewport.width()-47.0*s,label,17.0*s,8.0*s));
+        let desc_h=if chosen{(24.0*s).max(row_text_height(&paintp,viewport.width()-44.0*s,desc,13.0*s,6.0*s))}else{0.0};
+        let r=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),label_h+desc_h));
+        let hit=facet_hit(&body,&mut state.focus,steamos_filter_id(mode),r,viewport,label,
+                          egui::Role::RadioButton,chosen,true);
+        let focused=hit.as_ref().is_some_and(|h|h.focused);
         paintp.rect_filled(r,CornerRadius::ZERO,if focused{Color32::WHITE}else{SpPalette::GREYNEUTRAL_6});
         let ink=if focused{SpPalette::FOCUS_INK}else{normal};
         let c=pos2(r.left()+16.0*s,r.center().y);
         paintp.circle_filled(c,8.0*s,if chosen{CHECK}else{SpPalette::GREYNEUTRAL_2});
         if chosen{paintp.circle_filled(c,4.0*s,if focused{Color32::WHITE}else{SpPalette::GREYNEUTRAL_6});}
-        line(&paintp,pos2(r.left()+34.0*s,r.top()+row_h*0.5),r.width()-47.0*s,label,17.0*s,ink,false);
-        if chosen{line(&paintp,pos2(r.left()+34.0*s,r.bottom()-12.0*s),r.width()-44.0*s,desc,13.0*s,if focused{FOCUS}else{MUTED},false);}
-        if !opening&&hit.activated&&!chosen&&action.is_none(){action=Some(LibraryAction::SetSteamOsFilter(mode));}
+        wrapped_row_text(&paintp,Rect::from_min_max(pos2(r.left()+34.0*s,r.top()),pos2((r.right()-13.0*s).max(r.left()+35.0*s),r.top()+label_h)),label,17.0*s,ink);
+        if chosen {
+            wrapped_row_text(&paintp,Rect::from_min_max(pos2(r.left()+34.0*s,r.top()+label_h),pos2((r.right()-10.0*s).max(r.left()+35.0*s),r.bottom())),desc,13.0*s,if focused{FOCUS}else{MUTED});
+        }
+        if !blocked&&actionable(r,viewport)&&hit.is_some_and(|h|h.activated)&&!chosen&&action.is_none(){
+            action=Some(LibraryAction::SetSteamOsFilter(mode));
+        }
         y=r.bottom()+2.0*s;
     }
-    let deck=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h+22.0*s));
     let deck_label=t!("Use Steam Deck filters|library-filter");
-    let hit=button(&body,&mut state.focus,Id::unique("bp-filter-deck-options"),deck,viewport,deck_label);
+    let deck_desc=t!("Steam Deck ratings may not apply to your device.");
+    let dh1=(32.0*s).max(row_text_height(&paintp,viewport.width()-20.0*s,deck_label,16.0*s,8.0*s));
+    let dh2=(row_h+22.0*s-dh1).max(row_text_height(&paintp,viewport.width()-20.0*s,deck_desc,13.0*s,6.0*s));
+    let deck=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),dh1+dh2));
+    let hit=button(&body,&mut state.focus,deck_options_id(),deck,viewport,deck_label);
     paintp.rect_filled(deck,CornerRadius::ZERO,if hit.focused{Color32::WHITE}else{SpPalette::GREYNEUTRAL_6});
-    line(&paintp,deck.left_top()+vec2(12.0*s,16.0*s),deck.width()-20.0*s,deck_label,16.0*s,if hit.focused{FOCUS}else{normal},false);
-    line(&paintp,deck.left_top()+vec2(12.0*s,40.0*s),deck.width()-20.0*s,t!("Steam Deck ratings may not apply to your device."),
-        13.0*s,if hit.focused{FOCUS}else{MUTED},false);
-    if !opening&&!touch.blocks_tap&&hit.activated&&action.is_none(){state.gap16.advanced=!state.gap16.advanced;}
+    wrapped_row_text(&paintp,Rect::from_min_max(deck.min+vec2(12.0*s,0.0),pos2((deck.right()-8.0*s).max(deck.left()+13.0*s),deck.top()+dh1)),deck_label,16.0*s,if hit.focused{FOCUS}else{normal});
+    wrapped_row_text(&paintp,Rect::from_min_max(pos2(deck.left()+12.0*s,deck.top()+dh1),pos2((deck.right()-8.0*s).max(deck.left()+13.0*s),deck.bottom())),deck_desc,13.0*s,if hit.focused{FOCUS}else{MUTED});
+    let toggle_advanced=!blocked&&actionable(deck,viewport)&&hit.activated;
     y=deck.bottom()+gap;
     let mut ready_change=None;
     if state.w08_controls {
-        if let Some(view)=w08_live_view(ui,m) {
+        if let Some(checked)=selection.ready {
             let ready=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h));
-            if ready_choice(&body,&mut state.focus,ready,viewport,view.ready,s)
-                && !opening && !touch.blocks_tap && action.is_none() {
-                ready_change=Some(W08View{ready:!view.ready,..view});
+            if ready_choice(&body,&mut state.focus,ready,viewport,checked,s)
+                && !blocked && actionable(ready,viewport) && action.is_none() && !toggle_advanced {
+                ready_change=Some(!checked);
             }
             y=ready.bottom()+gap;
         }
         line(&paintp,pos2(viewport.left(),y+10.0*s),viewport.width(),&rating_legend(),13.0*s,MUTED,false);
         y+=24.0*s;
     }
-    let mut checkbox=|state:&mut LibraryFilterDrawerState,y:&mut f32,row:Choice| {
-        let r=Rect::from_min_size(pos2(viewport.left()+10.0*s,*y),vec2((viewport.width()-20.0*s).max(1.0),row_h));
-        let hit=row.action.as_ref().map(|_|button(&body,&mut state.focus,row.id,r,viewport,&row.label));
-        let focused=hit.as_ref().is_some_and(|h|h.focused);
-        if focused{paintp.rect_filled(r,CornerRadius::ZERO,Color32::WHITE);}
-        let u=(s*0.72).min(r.height()/32.0);
-        check(&paintp,Rect::from_center_size(pos2(r.left()+15.0*s,r.center().y),vec2(30.0*u,30.0*u)),row.checked,u,focused,row.action.is_some());
-        line(&paintp,pos2(r.left()+34.0*s,r.center().y),r.width()-40.0*s,&row.label,15.0*s,
-            if focused{FOCUS}else{normal},false);
-        if !opening&&hit.is_some_and(|h|h.activated)&&action.is_none(){action=row.action;}
-        *y=r.bottom()+2.0*s;
-    };
-    // The centered sheet is a live memory-only view, not a staged draft.
-    let selection=FilterValues::from_model(m,None);
     let installed=scope_hint_for(m.active_tab,selection.install)==Some(InstallScope::InstalledLocal);
-    checkbox(state,&mut y,Choice{id:drawer_scope_id(InstallScope::InstalledLocal),label:InstallScope::InstalledLocal.localized_label().into(),
+    let installed_row=Choice{id:drawer_scope_id(InstallScope::InstalledLocal),label:InstallScope::InstalledLocal.localized_label().into(),
         checked:installed,action:if m.active_tab==LibraryTab::Installed&&selection.install==InstallScope::All{None}
-        else{Some(LibraryAction::SetInstallScope(if installed{InstallScope::All}else{InstallScope::InstalledLocal}))}});
+        else{Some(LibraryAction::SetInstallScope(if installed{InstallScope::All}else{InstallScope::InstalledLocal}))}};
+    let h=checkbox_height(&paintp,viewport,row_h,s,&installed_row);
+    if draw_checkbox(state,&body,&paintp,viewport,y,h,s,normal,&installed_row,blocked)&&action.is_none(){action=installed_row.action;}
+    y+=h+2.0*s;
     if state.gap16.advanced {
         for (mode,id,label) in [(DeckFilter::Verified,drawer_deck_verified_id(),t!("Deck Verified")),
             (DeckFilter::PlayableOrVerified,drawer_deck_playable_id(),t!("Deck Playable"))] {
-            checkbox(state,&mut y,Choice{id,label:label.into(),checked:m.deck_filter==mode,action:Some(LibraryAction::ToggleDeckFilter(mode))});
+            let row=Choice{id,label:label.into(),checked:selection.deck==mode,action:Some(LibraryAction::ToggleDeckFilter(mode))};
+            let h=checkbox_height(&paintp,viewport,row_h,s,&row);
+            if draw_checkbox(state,&body,&paintp,viewport,y,h,s,normal,&row,blocked)&&action.is_none(){action=row.action;}
+            y+=h+2.0*s;
         }
     }
-    for group in Group::ALL {
-        let rows=choices(group,m,&selection);
-        let rows:Vec<_>=rows.into_iter().filter(|row|row.id!=drawer_scope_id(InstallScope::InstalledLocal)
-            && !matches!(&row.action,Some(LibraryAction::ToggleCategory(44)))).collect();
-        if rows.is_empty(){continue;}
-        let h=(30.0*s)+rows.len() as f32*(row_h+2.0*s)+12.0*s;
+    for (group,rows) in &groups {
+        let header_h=(32.0*s).max(row_text_height(&paintp,viewport.width()-24.0*s,group.title(),17.0*s,8.0*s));
+        let heights: Vec<_>=rows.iter().map(|row|checkbox_height(&paintp,viewport,row_h,s,row)).collect();
+        let h=header_h+heights.iter().map(|h|*h+2.0*s).sum::<f32>()+10.0*s;
         let panel_group=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),h));
         paintp.rect_filled(panel_group,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_6);
-        line(&paintp,pos2(viewport.left()+12.0*s,y+15.0*s),viewport.width()-24.0*s,group.title(),17.0*s,normal,false);
-        y+=32.0*s;
-        for row in rows{checkbox(state,&mut y,row);}
+        let heading=Rect::from_min_size(panel_group.min,vec2(panel_group.width(),header_h));
+        let hit=button(&body,&mut state.focus,group.id(),heading,viewport,group.title());
+        if hit.focused {paintp.rect_filled(heading,CornerRadius::ZERO,Color32::WHITE);}
+        wrapped_row_text(&paintp,Rect::from_min_max(heading.min+vec2(12.0*s,0.0),pos2((heading.right()-12.0*s).max(heading.left()+13.0*s),heading.bottom())),
+            group.title(),17.0*s,if hit.focused{FOCUS}else{normal});
+        if !blocked&&actionable(heading,viewport)&&hit.activated&&enter_group.is_none() {
+            enter_group=state.gap16.choice_anchor(*group,rows).map(|id|(*group,id));
+        }
+        y+=header_h;
+        for (row,h) in rows.iter().zip(heights) {
+            if draw_checkbox(state,&body,&paintp,viewport,y,h,s,normal,row,blocked)&&action.is_none(){
+                action=row.action.clone();
+            }
+            y+=h+2.0*s;
+        }
         y=panel_group.bottom()+gap;
     }
-    drop(checkbox);
     let clear=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),row_h));
     let hit=primitives::sp_row_action(&body,&mut state.focus,drawer_clear_filters_id(),clear,viewport,t!("Clear filters"),None,None,false,s);
-    if !opening&&hit.activated&&action.is_none(){action=Some(LibraryAction::ClearFilters);}
+    if !blocked&&actionable(clear,viewport)&&hit.activated&&action.is_none(){action=Some(LibraryAction::ClearFilters);}
     y=clear.bottom()+12.0*s;
-    state.focus.end(&[first],drawer_clear_filters_id());
-    menu::scroll_body_with_follow(&body,&state.focus,&mut state.scroll,viewport,(y-start).max(0.0),0.0,true,!touch.blocks_tap);
-    if touch.blocks_tap || opening { return (None,false); }
-    // Scope was validated by the owning overlay before any live control.
-    // Ready remains a single explicit memory-only change for the same W08 view.
-    if action.is_none() {
-        if let Some(view)=ready_change {
-            w08_store_view(ui,view);
+
+    // Fixed affirmative/Cancel row; a group edit never redirects to it.
+    let footer=Rect::from_min_max(pos2(viewport.left(),viewport.bottom()+6.0*s),pos2(viewport.right(),panel.bottom()-6.0*s));
+    let bw=((footer.width()-gap)*0.5).max(1.0);
+    let cancel=Rect::from_min_size(footer.min,vec2(bw,footer.height()));
+    let apply=Rect::from_min_size(pos2(cancel.right()+gap,footer.top()),vec2(bw,footer.height()));
+    let hit_cancel=primitives::sp_button(ui,&mut state.focus,cancel_id(),cancel,footer,None,t!("Cancel"),SpButtonKind::Neutral,None,s);
+    let dirty=state.draft_dirty();
+    let hit_apply=if dirty {
+        Some(primitives::sp_button(ui,&mut state.focus,centered_apply_id(),apply,footer,None,t!("Apply"),SpButtonKind::Neutral,None,s))
+    } else {
+        p.rect_filled(apply,CornerRadius::ZERO,SpPalette::GREYNEUTRAL_6);
+        wrapped_row_text(&p,apply.shrink(8.0*s),t!("Apply"),16.0*s,MUTED);
+        if apply.is_positive(){ui.interact(apply,centered_apply_id(),egui::Sense::hover()).widget_info(||
+            egui::WidgetInfo::labeled(egui::Role::Button,false,t!("Apply")));}
+        None
+    };
+
+    if !blocked && actionable(cancel,footer) && hit_cancel.activated {return state.finish_filter_live(ui,live,false);}
+    if !blocked && actionable(apply,footer) && hit_apply.is_some_and(|h|h.activated) && action.is_none() && ready_change.is_none() && enter_group.is_none() && !toggle_advanced {
+        return state.finish_filter_live(ui,live,true);
+    }
+    if toggle_advanced {
+        state.gap16.advanced=!state.gap16.advanced;
+        state.focus.current=Some(deck_options_id());
+        state.focus.by_pointer=false;
+        state.gap16.reveal=Some(deck_options_id());
+        action=None;
+        ui.ctx().request_repaint();
+    } else if let Some((group,id))=enter_group {
+        state.gap16.edit=Some(group);
+        state.focus.current=Some(id);
+        state.focus.by_pointer=false;
+        state.gap16.reveal=Some(id);
+        action=None;
+        ui.ctx().request_repaint();
+    }
+
+    // A focused Apply which became clean through a simultaneous refresh/
+    // toggle must not become a latent confirmation or hop to another action.
+    if state.focus.current==Some(centered_apply_id()) && !dirty {
+        state.focus.current=Some(cancel_id());
+        state.focus.by_pointer=false;
+    }
+    state.focus.end(&[first,cancel_id()],cancel_id());
+    let current=state.focus.current;
+    state.gap16.edit=groups.iter().find_map(|(group,rows)| {
+        let id=current?;
+        rows.iter().any(|row| row.id==id && row.action.is_some()).then_some((*group,id))
+    }).map(|(group,id)| {
+        state.gap16.anchors[group as usize]=Some(id);
+        group
+    });
+    let footer_focused=matches!(current,Some(id) if id==cancel_id()||id==centered_apply_id());
+    let focused_content=if footer_focused{None}else{state.focus.focused().and_then(|(r,_)|
+        current.map(|id|(id,r.top()-viewport.top()+scroll)))};
+    let shift=state.gap16.anchor_shift(focused_content);
+    let content=(y-start).max(0.0);
+    let reveal=state.gap16.reveal.take().filter(|id|Some(*id)==current);
+    menu::scroll_body_with_follow(&body,&state.focus,&mut state.scroll,viewport,content,0.0,true,!footer_focused&&!touch.blocks_tap);
+    if !touch.blocks_tap && shift.abs()>0.5 {
+        state.scroll.pos+=shift;
+        state.scroll.target+=shift;
+        state.scroll.clamp(content,viewport.height());
+        ui.ctx().request_repaint();
+    }
+    if !touch.blocks_tap && reveal.is_some() {
+        if let Some((r,_))=state.focus.focused() {
+            let top=r.top()-viewport.top()+scroll;
+            state.scroll.reveal(top,top+r.height(),viewport.height(),10.0);
+            state.scroll.clamp(content,viewport.height());
             ui.ctx().request_repaint();
         }
     }
-    (action,false)
+    if !blocked && !toggle_advanced && enter_group.is_none() {
+        if let Some(action)=action {
+            state.stage_filter(action);
+            ui.ctx().request_repaint();
+        } else if let Some(ready)=ready_change {
+            state.stage_ready(ready);
+            ui.ctx().request_repaint();
+        }
+    }
+    (None,false)
+}
+
+
+#[cfg(test)]
+mod w16_anchor_tests {
+    use super::*;
+
+    #[test]
+    fn w16_filter_anchor_is_keyed_not_ordinal_and_reflow_retains_baseline() {
+        let mut navigation = Navigation::default();
+        let stable = Id::unique("w16-facet-stable");
+        let first = Id::unique("w16-facet-first");
+        let row = |id, selected| Choice {
+            id,
+            label: "synthetic".into(),
+            checked: selected,
+            action: Some(LibraryAction::SetPlayed(Some(selected))),
+        };
+        navigation.anchors[Group::Language as usize] = Some(stable);
+        assert_eq!(navigation.choice_anchor(Group::Language, &[row(first, true), row(stable, false)]), Some(stable));
+        assert_eq!(navigation.choice_anchor(Group::Language, &[row(first, true)]), Some(first));
+        assert_eq!(navigation.anchor_shift(Some((stable, 130.0))), 0.0);
+        assert_eq!(navigation.anchor_shift(Some((stable, 171.0))), 41.0);
+        assert_eq!(navigation.anchor_shift(Some((first, 450.0))), 0.0);
+        assert_eq!(navigation.anchor_shift(None), 0.0);
+    }
 }

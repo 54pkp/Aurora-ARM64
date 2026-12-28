@@ -368,6 +368,10 @@ pub struct SettingsState {
     listed_dropdown: ListedDropdown,
     network_details: network_details::Navigation,
     network_transition_focus: Option<(Id, Option<usize>)>,
+    // Transient view identity; never the preferred installation drive.
+    storage_volume_view: Option<storage_details::VolumeKey>,
+    storage_volume_tab_ids: Vec<Id>,
+    storage_copy_return: Option<(model::SteamId, storage_details::StorageCopyRow)>,
     storage_detail_parent: Option<StorageDetailParent>,
     storage_transition_focus: Option<(Id, Option<usize>)>,
     storage_return_expected: Option<Id>,
@@ -585,6 +589,11 @@ enum Act {
     TestController(pad_test::TestRequest),
     EnterStorageDetails(storage_details::ReadOnlyLibrarySelection),
     ManageStorageApp(model::AppId),
+    InspectStorageCopy(storage_details::StorageCopyRow),
+    SelectStorageVolume {
+        before: storage_details::VolumeKey,
+        after: storage_details::VolumeKey,
+    },
 }
 
 fn act(f: impl FnOnce(&mut BigPicture, &mut Frame, &egui::Context) + 'static) -> Act {
@@ -625,6 +634,10 @@ enum Row {
     },
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     SystemGroupHeading { group: SystemGroup },
+    StorageTabs {
+        tabs: Vec<storage_details::VolumeTab>,
+        selected: storage_details::VolumeKey,
+    },
     StorageBar {
         label: String,
         detail: String,

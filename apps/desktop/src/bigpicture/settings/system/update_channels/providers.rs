@@ -1,0 +1,593 @@
+//! Read-only adapters for administrator-provisioned, independently signed sources.
+use super::managed::{Contact, Lookup, Peer, ReadPort, Readback, Ticket, READER_CONTRACT};
+use super::{Channel, ManagedStatus, Observation, Target, CACHE_MAX_AGE, TIMEOUT};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
+const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+const UNAVAILABLE_INTERVAL: Duration = Duration::from_secs(5);
+
+struct Verified {
+    peer: Peer,
+    revision: u64,
+    expires: Instant,
+    current: Channel,
+    allowed: Vec<Channel>,
+    candidate: Option<String>,
+    deployment: String,
+    source: String,
+}
+
+#[derive(Default)]
+struct Source {
+    verified: Option<Verified>,
+    absent: Option<Lookup>,
+    scan: Option<(Instant, Receiver<Result<Verified, Lookup>>)>,
+    retired_scan: bool,
+    due: Option<Instant>,
+    request: Option<Ticket>,
+    reply: Option<Readback>,
+}
+
+impl Source {
+    fn finish_scan(&mut self, result: Result<Verified, Lookup>, now: Instant) {
+        self.due = now.checked_add(if result.is_ok() { PROBE_INTERVAL } else { UNAVAILABLE_INTERVAL });
+        match result {
+            Ok(verified) if now < verified.expires => {
+                self.absent = None;
+                self.verified = Some(verified);
+            }
+            Ok(_) => {
+                self.absent = Some(Lookup::Expired);
+                self.verified = None;
+            }
+            Err(reason) => {
+                self.absent = Some(reason);
+                self.verified = None;
+            }
+        }
+        if let Some(ticket) = self.request.take() {
+            self.reply = match &self.verified {
+                Some(v) if ticket.peer == v.peer && now < v.expires => {
+                    let expires = v.expires.min(ticket.issued + CACHE_MAX_AGE);
+                    Some(Readback::Snapshot {
+                        status: ManagedStatus {
+                            origin: ticket.target.origin(),
+                            peer: v.peer.clone(),
+                            revision: v.revision,
+                            expires,
+                            current: Observation { seen: now, value: Some(v.current) },
+                            allowed: Observation { seen: now, value: v.allowed.clone() },
+                            candidate: Observation { seen: now, value: v.candidate.clone() },
+                            deployment: Some(v.deployment.clone()),
+                            source: Some(v.source.clone()),
+                        },
+                        ticket,
+                    })
+                }
+                _ => Some(Readback::Denied { ticket }),
+            };
+        }
+    }
+
+    fn refresh(&mut self, target: Target, now: Instant) {
+        if self.verified.as_ref().is_some_and(|v| v.expires <= now) {
+            self.verified = None;
+            self.absent = Some(Lookup::Expired);
+        }
+        if let Some((start, rx)) = &self.scan {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let predated = self.request.as_ref().is_some_and(|ticket| *start < ticket.issued);
+                    let expired = now.saturating_duration_since(*start) >= TIMEOUT;
+                    self.scan = None;
+                    if std::mem::take(&mut self.retired_scan) {
+                        self.due = Some(now);
+                    } else {
+                        // Discovery that predates issuance cannot answer a new ticket.
+                        let delayed = if predated { self.request.take() } else { None };
+                        self.finish_scan(if expired { Err(Lookup::TimedOut) } else { result }, now);
+                        if let Some(ticket) = delayed
+                            && self.verified.as_ref().is_some_and(|v| v.peer == ticket.peer)
+                        {
+                            self.request = Some(ticket);
+                            self.due = Some(now);
+                        }
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.scan = None;
+                    self.retired_scan = false;
+                    self.finish_scan(Err(Lookup::Refused), now);
+                }
+                Err(TryRecvError::Empty) => {
+                    if now.saturating_duration_since(*start) >= TIMEOUT
+                        && self.absent != Some(Lookup::TimedOut)
+                    {
+                        // Leave the receiver attached until the one worker exits;
+                        // repeated retries cannot fan out blocked workers.
+                        self.finish_scan(Err(Lookup::TimedOut), now);
+                    }
+                }
+            }
+        }
+        if self.scan.is_none() && self.due.is_none_or(|due| due <= now) {
+            self.start_scan(target, now);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(test)))]
+    fn start_scan(&mut self, target: Target, now: Instant) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new().name(format!("aurora-read-provider-{}", target.index()))
+            .spawn(move || { let _ = tx.send(linux::inspect(target)); }).is_ok()
+        {
+            self.scan = Some((now, rx));
+        } else {
+            self.finish_scan(Err(Lookup::Refused), now);
+        }
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
+    fn start_scan(&mut self, _target: Target, _now: Instant) {}
+
+    fn next_wake(&self, now: Instant) -> Option<Duration> {
+        if self.scan.is_some() {
+            Some(Duration::from_millis(150))
+        } else {
+            self.due.map(|due| due.saturating_duration_since(now))
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct NativePort {
+    sources: [Source; 2],
+}
+
+impl NativePort {
+    pub(super) fn refresh(&mut self, now: Instant) {
+        for target in [Target::Os, Target::Client] {
+            self.sources[target.index()].refresh(target, now);
+        }
+    }
+
+    pub(super) fn suspend(&mut self) {
+        for source in &mut self.sources {
+            source.verified = None;
+            source.request = None;
+            source.reply = None;
+            source.due = None;
+            // Keep the existing receiver to bound work, but discard its
+            // eventual result before re-adopting the source on re-entry.
+            if source.scan.is_some() {
+                source.retired_scan = true;
+                source.absent = Some(Lookup::Paused);
+            }
+        }
+    }
+
+    pub(super) fn still_observed(&self, target: Target, status: &ManagedStatus) -> bool {
+        self.sources[target.index()].verified.as_ref().is_some_and(|v| {
+            v.peer == status.peer && v.revision == status.revision
+                && Some(v.current) == status.current.value && v.allowed == status.allowed.value
+                && v.candidate == status.candidate.value
+                && Some(&v.deployment) == status.deployment.as_ref()
+                && Some(&v.source) == status.source.as_ref()
+        })
+    }
+
+    pub(super) fn reprobe(&mut self, target: Target, now: Instant) {
+        let source = &mut self.sources[target.index()];
+        source.due = Some(now);
+        source.refresh(target, now);
+    }
+
+    pub(super) fn next_wake(&self, now: Instant) -> Option<Duration> {
+        self.sources.iter().filter_map(|source| source.next_wake(now)).min()
+    }
+}
+
+impl ReadPort for NativePort {
+    fn contact(&self, target: Target) -> Contact {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let source = &self.sources[target.index()];
+            if let Some(v) = &source.verified { return Contact::Bound(v.peer.clone()); }
+            return Contact::Unavailable(source.absent.unwrap_or(match target {
+                Target::Os => Lookup::NoOsAdapter,
+                Target::Client => Lookup::ManualArchive,
+            }));
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = target; Contact::Unavailable(Lookup::Platform) }
+    }
+
+    fn begin_read(&mut self, ticket: Ticket) -> Result<(), Lookup> {
+        let target = ticket.target;
+        match self.contact(target) {
+            Contact::Bound(peer) if peer == ticket.peer => {
+                let now = ticket.issued;
+                let source = &mut self.sources[target.index()];
+                source.reply = None;
+                source.request = Some(ticket);
+                source.due = Some(now);
+                source.refresh(target, now);
+                Ok(())
+            }
+            Contact::Bound(_) => Err(Lookup::Invalid),
+            Contact::Unavailable(reason) => Err(reason),
+        }
+    }
+
+    fn take_readback(&mut self, target: Target) -> Option<Readback> {
+        self.sources[target.index()].reply.take()
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod linux {
+    use super::*;
+    use crate::updater::{ManagedChannelOwner, managed_reader_config};
+    use serde::Deserialize;
+    use sha2::{Digest, Sha256};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packaging/odin3/aurora-release-reader"));
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        payload: String,
+        signature: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Catalog {
+        contract: u32,
+        domain: String,
+        source: String,
+        provider_version: String,
+        revision: u64,
+        issued_unix: u64,
+        expires_unix: u64,
+        arch: String,
+        current: Deployment,
+        allowed: Vec<String>,
+        candidate: Option<Candidate>,
+        os_service: Option<OsService>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Deployment {
+        version: String,
+        channel: String,
+        identity: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Candidate {
+        version: String,
+        channel: String,
+        arch: String,
+        artifact: String,
+        sha256: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OsService {
+        boot_id: String,
+        pid: u32,
+        start_ticks: u64,
+    }
+
+    fn fixed_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+        if text.len() != N * 2 || !text.is_ascii() { return None; }
+        let mut bytes = [0; N];
+        for (i, out) in bytes.iter_mut().enumerate() {
+            *out = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(bytes)
+    }
+
+    fn trusted_file(path: &Path, limit: u64) -> io::Result<String> {
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        // Every ancestor is root owned, immutable to unprivileged writers,
+        // and not a symlink. The final checked descriptor is the one read.
+        for parent in path.ancestors().skip(1) {
+            let meta = std::fs::symlink_metadata(parent)?;
+            if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                return Err(denied());
+            }
+        }
+        let file = OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 || meta.len() > limit {
+            return Err(denied());
+        }
+        let mut content = String::new();
+        file.take(limit + 1).read_to_string(&mut content)?;
+        if content.len() as u64 > limit { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(content)
+    }
+
+    fn proc_text(path: &str) -> io::Result<String> {
+        let mut content = String::new();
+        File::open(path)?.take(16_385).read_to_string(&mut content)?;
+        if content.len() > 16_384 { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(content)
+    }
+
+    fn os_generation(service: &OsService) -> Option<u64> {
+        if service.pid <= 1 || service.start_ticks == 0 { return None; }
+        let boot = proc_text("/proc/sys/kernel/random/boot_id").ok()?;
+        if service.boot_id != boot.trim() { return None; }
+        let check_start = || {
+            let s = proc_text(&format!("/proc/{}/stat", service.pid)).ok()?;
+            let (_, rest) = s.rsplit_once(')')?;
+            rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+        };
+        if check_start()? != service.start_ticks { return None; }
+        let status = proc_text(&format!("/proc/{}/status", service.pid)).ok()?;
+        let uid = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+        if uid.split_whitespace().take(4).collect::<Vec<_>>() != ["0", "0", "0", "0"] {
+            return None;
+        }
+        if check_start()? != service.start_ticks { return None; }
+        let mut hash = Sha256::new();
+        hash.update(boot.trim().as_bytes());
+        hash.update(service.pid.to_le_bytes());
+        hash.update(service.start_ticks.to_le_bytes());
+        let digest = hash.finalize();
+        let generation = u64::from_le_bytes(digest[..8].try_into().ok()?);
+        (generation != 0).then_some(generation)
+    }
+
+    fn channel(value: &str) -> Option<Channel> {
+        match value {
+            "stable" => Some(Channel::Stable),
+            "beta" => Some(Channel::Beta),
+            "preview" => Some(Channel::Preview),
+            _ => None,
+        }
+    }
+
+    fn identifier(text: &str) -> bool {
+        super::super::valid_version(text)
+    }
+
+    fn release_order(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+        use std::cmp::Ordering::*;
+        fn split(s: &str) -> Option<([u64; 3], Vec<&str>)> {
+            let valid = |s: &str| !s.is_empty() && s.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            });
+            let (body, build) = s.split_once('+').map_or((s, None), |(a,b)| (a,Some(b)));
+            if build.is_some_and(|s| !valid(s)) { return None; }
+            let (core, pre) = body.split_once('-').map_or((body, None), |(a,b)| (a,Some(b)));
+            if pre.is_some_and(|s| !valid(s)) { return None; }
+            let pre = pre.map_or_else(Vec::new, |s| s.split('.').collect::<Vec<_>>());
+            if pre.iter().any(|s| s.len() > 1 && s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())) {
+                return None;
+            }
+            let mut terms = core.split('.');
+            let mut out = [0; 3];
+            for v in &mut out {
+                let raw = terms.next()?;
+                *v = raw.parse().ok()?;
+                if raw != v.to_string() { return None; }
+            }
+            terms.next().is_none().then_some((out, pre))
+        }
+        let (a, aa) = split(a)?;
+        let (b, bb) = split(b)?;
+        if a != b { return Some(a.cmp(&b)); }
+        match (aa.is_empty(), bb.is_empty()) {
+            (true, false) => return Some(Greater),
+            (false, true) => return Some(Less),
+            _ => {}
+        }
+        for (lhs,rhs) in aa.iter().zip(&bb) {
+            let cmp = match (lhs.bytes().all(|b| b.is_ascii_digit()), rhs.bytes().all(|b| b.is_ascii_digit())) {
+                (true, true) => lhs.len().cmp(&rhs.len()).then_with(|| lhs.cmp(rhs)),
+                (true, false) => Less,
+                (false, true) => Greater,
+                (false, false) => lhs.cmp(rhs),
+            };
+            if cmp != Equal { return Some(cmp); }
+        }
+        Some(aa.len().cmp(&bb.len()))
+    }
+
+    fn authenticated(key: &[u8; 32], raw: &str) -> Result<Catalog, Lookup> {
+        let envelope: Envelope = serde_json::from_str(raw).map_err(|_| Lookup::Invalid)?;
+        let signature = fixed_hex::<64>(&envelope.signature).ok_or(Lookup::Invalid)?;
+        if !release_signature::verify(key, envelope.payload.as_bytes(), &signature) {
+            return Err(Lookup::Invalid);
+        }
+        serde_json::from_str(&envelope.payload).map_err(|_| Lookup::Invalid)
+    }
+
+    fn validate_catalog(
+        doc: Catalog, target: Target, expected_domain: &str, key: [u8; 32],
+        now_unix: u64, now: Instant, running_version: &str,
+        prove_os: impl FnOnce(&OsService) -> Option<u64>,
+    ) -> Result<Verified, Lookup> {
+        if doc.contract != READER_CONTRACT || doc.domain != expected_domain
+            || doc.revision == 0 || doc.arch != "aarch64"
+            || !identifier(&doc.source) || !identifier(&doc.provider_version)
+            || !identifier(&doc.current.identity) || !identifier(&doc.current.version)
+            || doc.issued_unix > now_unix || doc.expires_unix.saturating_sub(doc.issued_unix) > 3600
+            || doc.expires_unix <= doc.issued_unix
+        { return Err(Lookup::Invalid); }
+        if doc.expires_unix <= now_unix { return Err(Lookup::Expired); }
+        let current = channel(&doc.current.channel).ok_or(Lookup::Invalid)?;
+        if doc.allowed.is_empty() || doc.allowed.len() > 3 { return Err(Lookup::Invalid); }
+        let mut allowed = Vec::new();
+        for name in &doc.allowed {
+            let value = channel(name).ok_or(Lookup::Invalid)?;
+            if allowed.contains(&value) { return Err(Lookup::Invalid); }
+            allowed.push(value);
+        }
+        if !allowed.contains(&current) { return Err(Lookup::Invalid); }
+        let instance = match (target, doc.os_service.as_ref()) {
+            (Target::Os, Some(service)) => prove_os(service).ok_or(Lookup::ProviderGone)?,
+            (Target::Client, None) if doc.current.version == running_version => 1,
+            _ => return Err(Lookup::Invalid),
+        };
+        let candidate = if let Some(item) = doc.candidate {
+            if !identifier(&item.version) || item.channel != doc.current.channel
+                || item.arch != "aarch64"
+                || fixed_hex::<32>(&item.sha256).is_none_or(|sum| sum == [0; 32])
+                || match target {
+                    Target::Client => item.artifact != "Aurora-Linux-aarch64.tar.gz"
+                        || release_order(&item.version, &doc.current.version) != Some(std::cmp::Ordering::Greater),
+                    Target::Os => !identifier(&item.artifact) || item.version == doc.current.version,
+                }
+            { return Err(Lookup::Invalid); }
+            Some(item.version)
+        } else { None };
+        // Bind source identity independently of a payload's purported peer.
+        // For a publisher, changing a metadata revision cannot reset its peer.
+        let mut authority = Sha256::new();
+        authority.update(expected_domain.as_bytes());
+        authority.update([0]);
+        authority.update(key);
+        let peer = Peer {
+            origin: target.origin(),
+            authority: authority.finalize().into(),
+            instance,
+            contract_version: READER_CONTRACT,
+            provider_version: match target {
+                Target::Os => doc.provider_version,
+                // Signed catalog label changes must not reset the revision watermark.
+                Target::Client => "1.0.0".into(),
+            },
+        };
+        let ttl = Duration::from_secs(doc.expires_unix - now_unix).min(CACHE_MAX_AGE);
+        Ok(Verified {
+            peer, revision: doc.revision, expires: now + ttl, current, allowed, candidate,
+            deployment: format!("{} · {}", doc.current.version, doc.current.identity),
+            source: doc.source,
+        })
+    }
+
+    pub(super) fn inspect(target: Target) -> Result<Verified, Lookup> {
+        let (owner, missing) = match target {
+            Target::Os => (ManagedChannelOwner::Os, Lookup::NoOsAdapter),
+            Target::Client => (ManagedChannelOwner::Aurora, Lookup::ManualArchive),
+        };
+        let config = managed_reader_config(owner);
+        let raw = trusted_file(Path::new(config.snapshot), 65_536).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound { missing } else { Lookup::Invalid }
+        })?;
+        let key_text = trusted_file(Path::new(config.public_key), 128).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound { Lookup::MissingTrust } else { Lookup::Invalid }
+        })?;
+        let key = fixed_hex::<32>(key_text.trim()).filter(|value| *value != [0; 32])
+            .ok_or(Lookup::Invalid)?;
+        let other = managed_reader_config(match target {
+            Target::Os => ManagedChannelOwner::Aurora, Target::Client => ManagedChannelOwner::Os,
+        });
+        if trusted_file(Path::new(other.public_key), 128).ok()
+            .and_then(|text| fixed_hex::<32>(text.trim())) == Some(key)
+        {
+            return Err(Lookup::Invalid);
+        }
+        let doc = authenticated(&key, &raw)?;
+        let now = Instant::now();
+        let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Lookup::Invalid)?;
+        let signed_deadline = Duration::from_secs(doc.expires_unix).checked_sub(unix)
+            .filter(|left| !left.is_zero()).ok_or(Lookup::Expired)?;
+        let mut verified = validate_catalog(doc, target, config.domain, key, unix.as_secs(),
+            now, env!("CARGO_PKG_VERSION"), os_generation)?;
+        verified.expires = verified.expires.min(now + signed_deadline);
+        Ok(verified)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        // Public synthetic release fixture independently cross-checked with
+        // the standard Node/OpenSSL Ed25519 signer; its key is never trusted
+        // in production. Only public key, exact payload and signature remain.
+        const TEST_KEY: &str = "9b5e50559f26d7643abca7e384db6d916920f8233f74d6112482840ce1b23803";
+        const TEST_SIGNATURE: &str = "56f5f4c4f451802f18f0c2d552a513798ece5e50d3ddf1e9e8c77ad59990a2734658f03a02b9ca89a74cf4a00160e23a4c7360748798dbe019f3607f57c3b001";
+        const TEST_PAYLOAD: &str = r#"{"contract":1,"domain":"aurora-publisher-release-v1","source":"fixture-publisher","provider_version":"1.0.0","revision":92,"issued_unix":1000,"expires_unix":1120,"arch":"aarch64","current":{"version":"1.2.3","channel":"beta","identity":"fixture-build"},"allowed":["stable","beta"],"candidate":{"version":"1.3.0-rc.2","channel":"beta","arch":"aarch64","artifact":"Aurora-Linux-aarch64.tar.gz","sha256":"1212121212121212121212121212121212121212121212121212121212121212"},"os_service":null}"#;
+
+        fn fixture() -> Catalog {
+            let raw = serde_json::json!({"payload": TEST_PAYLOAD, "signature": TEST_SIGNATURE}).to_string();
+            authenticated(&fixed_hex(TEST_KEY).unwrap(), &raw).ok().unwrap()
+        }
+
+        #[test]
+        fn w15_provider_signed_metadata_must_match_arch_channel_clock_and_install() {
+            let key = fixed_hex(TEST_KEY).unwrap();
+            let now = Instant::now();
+            let domain = "aurora-publisher-release-v1";
+            let validated = |doc, unix, installed| validate_catalog(
+                doc, Target::Client, domain, key, unix, now, installed, |_| None,
+            );
+            let actual = validated(fixture(), 1010, "1.2.3").ok().unwrap();
+            assert_eq!(actual.candidate.as_deref(), Some("1.3.0-rc.2"));
+            assert_eq!(validated(fixture(), 1120, "1.2.3").err(), Some(Lookup::Expired));
+            assert_eq!(validated(fixture(), 1010, "2.0.0").err(), Some(Lookup::Invalid));
+            let mut doc = fixture();
+            doc.arch = "x86_64".into();
+            assert_eq!(validated(doc, 1010, "1.2.3").err(), Some(Lookup::Invalid));
+            let mut doc = fixture();
+            doc.candidate.as_mut().unwrap().channel = "stable".into();
+            assert_eq!(validated(doc, 1010, "1.2.3").err(), Some(Lookup::Invalid));
+            let tampered = serde_json::json!({"payload": TEST_PAYLOAD.replace("1.3.0-rc.2", "9.9.9"), "signature": TEST_SIGNATURE}).to_string();
+            assert!(matches!(authenticated(&key, &tampered), Err(Lookup::Invalid)));
+        }
+
+
+        #[test]
+        fn w15_provider_os_policy_rechecks_the_current_boot_and_service_generation() {
+            let key = fixed_hex(TEST_KEY).unwrap();
+            let now = Instant::now();
+            // Pure policy fixture; no real /proc, deployment or service read.
+            let os_fixture = || {
+                let mut doc = fixture();
+                doc.domain = "aurora-managed-os-v1".into();
+                doc.candidate.as_mut().unwrap().artifact = "fixture-image".into();
+                doc.os_service = Some(OsService { boot_id: "fixture-boot".into(), pid: 12, start_ticks: 34 });
+                doc
+            };
+            let run = |proof| validate_catalog(os_fixture(), Target::Os,
+                "aurora-managed-os-v1", key, 1010, now, "", |_| proof);
+            assert_eq!(run(None).err(), Some(Lookup::ProviderGone));
+            let first = run(Some(34)).ok().unwrap();
+            let replacement = run(Some(35)).ok().unwrap();
+            assert_eq!(first.peer.origin, Target::Os.origin());
+            assert_ne!(first.peer, replacement.peer);
+        }
+
+        #[test]
+        fn w15_provider_uses_real_ed25519_and_rejects_wrong_content_or_key() {
+            // RFC 8032 §7.1 TEST 1, public vector only; no private key.
+            let key = fixed_hex::<32>("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a").unwrap();
+            let mut sig = fixed_hex::<64>(concat!(
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155",
+                "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            )).unwrap();
+            assert!(release_signature::verify(&key, b"", &sig));
+            assert!(!release_signature::verify(&key, b"changed", &sig));
+            assert!(!release_signature::verify(&[1; 32], b"", &sig));
+            sig[0] ^= 1;
+            assert!(!release_signature::verify(&key, b"", &sig));
+        }
+    }
+}

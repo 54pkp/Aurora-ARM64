@@ -3,7 +3,7 @@ use super::screens::library_search::{copy_titles, usable_title};
 use super::steam_skin::SpPalette;
 use super::steam_ui::modals::zoo;
 use super::{BigPicture, Frame, Page, screens::{compact_row, heading}};
-use client::collections::local::{self, Edit, Error, Shelf, TitleRule};
+use client::collections::local::{self, Edit, Error, RenameError, RenameReceipt, RenameTarget, Shelf, TitleRule};
 use egui::{Align2, Color32, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
@@ -73,6 +73,31 @@ fn preview_input_ready(input: &mut PreviewInput, focus: &mut super::focus::Focus
     ready
 }
 
+/// The original owner, key and shelf generation are independent of the
+/// editable display name. Keep this ticket until confirmation or Cancel.
+struct RenameEditor {
+    target: RenameTarget,
+    visit: u64,
+    receipt: Option<RenameReceipt>,
+    needs_review: bool,
+    feedback: Option<&'static str>,
+}
+
+impl RenameEditor {
+    fn bound(&self, owner: SteamId, key: u64, visit: u64) -> bool {
+        self.target.owner == owner && self.target.key == key && self.visit == visit
+    }
+
+    fn read_only_step(&self) -> bool { self.receipt.is_some() || self.needs_review }
+}
+
+enum RenameStep {
+    Confirmed,
+    Review,
+    Rejected(Error),
+    Pending,
+}
+
 #[derive(Default)]
 pub(super) struct Local {
     mode: Mode,
@@ -85,6 +110,7 @@ pub(super) struct Local {
     preview_return: Option<PreviewReturn>,
     create_editor: Option<AccountCreateEditor>,
     rule_editor: Option<RuleEditor>,
+    rename_editor: Option<RenameEditor>,
     pub(super) draft: String,
 }
 
@@ -93,6 +119,7 @@ impl Local {
         self.draft.clear();
         self.create_editor = None;
         self.rule_editor = None;
+        self.rename_editor = None;
         self.preview_input = PreviewInput::default();
         // Only the page transition retiring a real visit gets a one-shot
         // return marker. Any later navigation discards an unconsumed marker.
@@ -120,6 +147,93 @@ impl Local {
             self.reveal_group = Some(id);
         }
         true
+    }
+
+    fn begin_rename(&mut self, owner: SteamId, visit: u64, key: u64, name: &str) -> bool {
+        if self.owner != owner { return false; }
+        let Some(target) = self.shelf.as_ref().and_then(|shelf| shelf.rename_target(owner, key).ok())
+            else { return false; };
+        self.rename_editor = Some(RenameEditor {
+            target, visit, receipt: None, needs_review: false, feedback: None,
+        });
+        self.mode = Mode::Rename(key);
+        self.draft = name.to_owned();
+        true
+    }
+
+    fn rename_pending(&self) -> bool {
+        self.rename_editor.as_ref().is_some_and(|editor| editor.receipt.is_some())
+    }
+
+    fn rename_label(&self) -> &'static str {
+        if self.rename_editor.as_ref().is_some_and(RenameEditor::read_only_step) {
+            t!("Refresh")
+        } else { t!("Save collection name") }
+    }
+
+    fn submit_rename(&mut self, owner: SteamId, visit: u64, key: u64, draft: &str) -> RenameStep {
+        if self.owner != owner { return RenameStep::Rejected(Error::Account); }
+        if self.mode != Mode::Rename(key) || self.draft != draft {
+            return RenameStep::Rejected(Error::Stale);
+        }
+        let (Some(editor), Some(shelf)) = (&mut self.rename_editor, &mut self.shelf) else {
+            return RenameStep::Rejected(Error::Stale);
+        };
+        if !editor.bound(owner, key, visit) { return RenameStep::Rejected(Error::Stale); }
+        let result = if let Some(receipt) = &editor.receipt {
+            // Only reads on this button until we prove the original ticket.
+            match shelf.recheck_rename(owner, receipt) {
+                Ok(()) => RenameStep::Confirmed,
+                Err(_) => RenameStep::Pending,
+            }
+        } else if editor.needs_review {
+            // A stale pre-write ticket can be re-reviewed only by an explicit
+            // read-only refresh of the *same* key. Never find by title. Save
+            // remains a separate gesture on the newly shown generation.
+            match Shelf::load(owner).and_then(|fresh| {
+                let target = fresh.rename_target(owner, key)?;
+                // An unexplained equal or regressed persistent generation
+                // cannot establish a newer reviewed snapshot.
+                if target.generation <= editor.target.generation { return Err(Error::Stale); }
+                Ok((fresh, target))
+            }) {
+                Ok((fresh, target)) => {
+                    *shelf = fresh;
+                    editor.target = target;
+                    editor.needs_review = false;
+                    self.revision = local::revision();
+                    RenameStep::Review
+                }
+                Err(error) => RenameStep::Rejected(error),
+            }
+        } else {
+            match shelf.rename_checked(owner, editor.target, draft) {
+                Ok(()) => RenameStep::Confirmed,
+                Err(RenameError::BeforeWrite(error)) => {
+                    if error == Error::Stale { editor.needs_review = true; }
+                    RenameStep::Rejected(error)
+                }
+                Err(RenameError::WrittenUnconfirmed(receipt)) => {
+                    editor.receipt = Some(receipt);
+                    RenameStep::Pending
+                }
+            }
+        };
+        editor.feedback = match &result {
+            RenameStep::Confirmed => None,
+            RenameStep::Review => Some(message(Error::Stale)),
+            RenameStep::Rejected(error) => Some(message(match error {
+                Error::Account => Error::Account,
+                Error::Name => Error::Name,
+                Error::Duplicate => Error::Duplicate,
+                Error::Limit => Error::Limit,
+                Error::Stale => Error::Stale,
+                Error::Busy => Error::Busy,
+                Error::Storage => Error::Storage,
+            })),
+            RenameStep::Pending => Some(t!("Not confirmed")),
+        };
+        result
     }
 
     fn rebind_shelf_owner(&mut self, owner: SteamId) {
@@ -729,6 +843,41 @@ fn collection_d01_positive(ui: &Ui, ready: bool, activated: bool, card: Rect, ta
         && ui.is_rect_visible(target) && super::handoff::focused(ui.ctx())
 }
 
+// Both skin paths use the same ticket and only retire the draft on a
+// confirmed exact readback, explicit Cancel or account/page retirement.
+fn apply_rename(bp: &mut BigPicture, f: &mut Frame, owner: SteamId, key: u64, draft: &str,
+    field: Id) {
+    if super::identity::viewer(&f.app.state) != Some(owner) || f.app.demo {
+        reset(bp);
+        return;
+    }
+    match bp.local_groups.submit_rename(owner, bp.page_focus_epoch, key, draft) {
+        RenameStep::Confirmed => {
+            bp.local_groups.discard_editor();
+            bp.local_groups.reveal_group = Some(key);
+            bp.library_search_open = false;
+            bp.focus.current = Some(field);
+            bp.focus.by_pointer = false;
+            bp.library_cache = None;
+        }
+        RenameStep::Review => {
+            bp.focus.pause_frame();
+            bp.library_cache = None;
+            f.actions.push(Action::Toast(message(Error::Stale).into()));
+        }
+        RenameStep::Rejected(error) => {
+            // Keep draft, mode and focused control on the same visit.
+            f.actions.push(Action::Toast(message(error).into()));
+        }
+        RenameStep::Pending => {
+            // There was an atomic write, not a verified rename. Preserve the
+            // same editor and draft; the affirmative control now reads only.
+            bp.library_cache = None;
+            f.actions.push(Action::Toast(t!("Not confirmed").into()));
+        }
+    }
+}
+
 fn drain_blocked_d01(focus: &mut super::focus::Focus, ready: bool) {
     if !ready {
         focus.take_press();
@@ -1033,9 +1182,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             bp.osk.reset_focus();
                             ui.ctx().request_repaint();
                         }
-                        Some(5) => {
-                            bp.local_groups.mode = Mode::Rename(key);
-                            bp.local_groups.draft = name.clone();
+                        Some(5) if bp.local_groups.begin_rename(owner, bp.page_focus_epoch, key, name) => {
                             bp.osk.caret = name.chars().count();
                             bp.focus.current = Some(item(1, 0));
                             bp.focus.by_pointer = false;
@@ -1134,7 +1281,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let card_w = super::steam_ui::modals::confirm_card_width(avail, vs);
             let btn_h = (zoo::BUTTON_HEIGHT_CSS * vs).max(super::paint::MIN_HIT_TARGET_PX);
             let field_h = (52.0 * vs).max(super::paint::MIN_HIT_TARGET_PX);
-            let feedback_h = if rule_mode && !bp.library_search_open { 31.0 * vs } else { 0.0 };
+            let rename_feedback = bp.local_groups.rename_editor.as_ref().and_then(|e| e.feedback);
+            let rename_pending = bp.local_groups.rename_pending();
+            let rename_read_only = bp.local_groups.rename_editor.as_ref().is_some_and(RenameEditor::read_only_step);
+            let feedback_h = if (rule_mode || rename_feedback.is_some()) && !bp.library_search_open { 31.0 * vs } else { 0.0 };
             let card_h = (26.0 * vs * 2.0 + 42.0 * vs + field_h + 18.0 * vs + btn_h + feedback_h)
                 .min((avail.height() - 16.0 * vs).max(190.0 * vs));
             let card = Rect::from_center_size(avail.center(), vec2(card_w, card_h));
@@ -1146,7 +1296,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 .or_else(|| (!valid_target).then(|| message(Error::Stale)));
             let rule_preview = ready_review.map(|r| (r.members.len(), r.added, r.removed));
             let shelf_generation = bp.local_groups.shelf.as_ref().map(Shelf::generation);
-            let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,edit_target,valid_target,shelf_generation,draft.trim().is_empty(),rule_mode,rule_preview,"collection-editor")), card, screen, ui.clip_rect(), vs);
+            let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,edit_target,valid_target,shelf_generation,draft.trim().is_empty(),rule_mode,rule_preview,rename_read_only,rename_pending,"collection-editor")), card, screen, ui.clip_rect(), vs);
             let active = ui.is_enabled() && !bp.library_search_open && (!rule_mode || preview_ui_active(ui));
             let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,!bp.library_search_open,1.0);
             let ready = entrance.confirmation_allowed();
@@ -1186,7 +1336,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 bp.osk.caret,
                 bp.osk.selected_all,
             );
-            let field_requested = !bp.library_search_open && (!rule_mode || active)
+            let field_requested = !rename_pending && !bp.library_search_open && (!rule_mode || active)
                 && collection_d01_positive(ui, ready, field_hit.activated, card, field_rect, clip.intersect(screen));
 
             let by = card.bottom() - 24.0 * vs - btn_h;
@@ -1222,14 +1372,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     rule_action = Some(key);
                 }
             } else if let Mode::Rename(key) = mode {
+                if let Some(status) = rename_feedback.filter(|_| feedback_h > 0.0 && field_rect.bottom() + 20.0 * vs <= by) {
+                    let p = ui.painter().with_clip_rect(clip);
+                    super::paint::line(&p, pos2(field_rect.left(), field_rect.bottom() + 12.0 * vs),
+                        Align2::LEFT_CENTER, status, ui::widgets::font(14.0 * vs), SpPalette::FIELD_LABEL, field_rect.width());
+                }
                 canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip, Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs).activated
                     || chrome.dismissed_outside) && !bp.library_search_open;
-                let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip, Some(icons::CHECK), t!("Save collection name"), zoo::ZooButtonState::PrimaryBlue, false, valid_target, vs);
+                let available = valid_target && bp.local_groups.rename_editor.as_ref()
+                    .is_some_and(|editor| editor.bound(owner, key, bp.page_focus_epoch));
+                let save_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(7, key), save_r, clip, Some(icons::CHECK), bp.local_groups.rename_label(), zoo::ZooButtonState::PrimaryBlue, false, available, vs);
                 if canceled {
                     bp.local_groups.cancel();
                     bp.library_search_open = false;
                     ui.ctx().request_repaint();
-                } else if valid_target && !bp.library_search_open && !field_requested
+                } else if available && !bp.library_search_open && !field_requested
                     && collection_d01_positive(ui, ready, save_hit.activated, card, save_r, clip.intersect(screen))
                 {
                     edit = Some(Edit::Rename(key, &draft));
@@ -1270,6 +1427,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             }
         }
 
+        if let Some(Edit::Rename(key, draft)) = &edit {
+            apply_rename(bp, f, owner, *key, draft, item(1, 0));
+            ui.ctx().request_repaint();
+            return (y - top + 32.0 * vs).max(f.view.height());
+        }
         if let Some(edit) = edit {
             let toggle = matches!(edit, Edit::Set(..));
             let deleted_key = match &edit {
@@ -1303,17 +1465,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         bp.library_cache = None;
                     }
                     Err(e) => {
-                        // On a simultaneous rename/recompute, show the actual
-                        // disk readback but retain the draft for a new explicit
-                        // Save. Do not retry on a new revision automatically.
-                        let refreshed = if e == Error::Stale && matches!(mode, Mode::Rename(_))
-                            && super::identity::viewer(&f.app.state) == Some(owner)
-                        { Shelf::load(owner).ok() } else { None };
-                        if let Some(fresh) = refreshed {
-                            bp.local_groups.shelf = Some(fresh);
-                            bp.local_groups.revision = local::revision();
-                            bp.library_cache = None;
-                        } else if matches!(e, Error::Stale | Error::Account | Error::Storage) || bp.local_groups.deleting() {
+                        if matches!(e, Error::Stale | Error::Account | Error::Storage) || bp.local_groups.deleting() {
                             bp.local_groups.discard_editor();
                             bp.library_search_open = false;
                             bp.focus.current = Some(item(1, 0));
@@ -1382,19 +1534,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             }
         }
     } else {
-        if row(bp, 1, 0, icons::TAG, if draft.is_empty() { t!("Collection name") } else { &draft }, t!("Keyboard")) {
+        let rename_pending = bp.local_groups.rename_pending();
+        if row(bp, 1, 0, icons::TAG, if draft.is_empty() { t!("Collection name") } else { &draft },
+            if rename_pending { t!("Not confirmed") } else { t!("Keyboard") }) && !rename_pending {
             bp.osk.caret = draft.chars().count();
             bp.library_search_open = true;
             bp.osk.reset_focus();
             ui.ctx().request_repaint();
         }
         if let Mode::Rename(key) = mode {
-            if groups.iter().any(|g| g.0 == key) {
-                if row(bp, 7, key, icons::CHECK, t!("Save collection name"), "") {
+            if groups.iter().any(|g| g.0 == key)
+                && bp.local_groups.rename_editor.as_ref().is_some_and(|e| e.bound(owner, key, bp.page_focus_epoch)) {
+                let label = bp.local_groups.rename_label();
+                let feedback = bp.local_groups.rename_editor.as_ref().and_then(|e| e.feedback).unwrap_or("");
+                if row(bp, 7, key, icons::CHECK, label, feedback) {
                     edit = Some(Edit::Rename(key, &draft));
                 }
             }
             if row(bp, 8, key, icons::X, t!("Cancel"), "") {
+                edit = None; // Cancel wins over Save in the fallback path too.
                 bp.local_groups.cancel();
                 bp.library_search_open = false;
                 ui.ctx().request_repaint();
@@ -1417,9 +1575,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 if row(bp, 4, key, if member { icons::CHECK } else { icons::TAG }, &label, hint) {
                     edit = Some(Edit::Set(key, app, !member));
                 }
-                if row(bp, 5, key, icons::TAG, t!("Rename local collection"), &name) {
-                    bp.local_groups.mode = Mode::Rename(key);
-                    bp.local_groups.draft = name.clone();
+                if row(bp, 5, key, icons::TAG, t!("Rename local collection"), &name)
+                    && bp.local_groups.begin_rename(owner, bp.page_focus_epoch, key, &name) {
                     bp.osk.caret = name.chars().count();
                     bp.focus.current = Some(item(1, 0));
                     bp.focus.by_pointer = false;
@@ -1435,6 +1592,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 }
             }
         }
+    }
+    if let Some(Edit::Rename(key, draft)) = &edit {
+        if preview_ui_active(ui) && !bp.library_search_open {
+            apply_rename(bp, f, owner, *key, draft, item(1, 0));
+        }
+        ui.ctx().request_repaint();
+        return y - top + 32.0 * s;
     }
     if let Some(edit) = edit {
         let toggle = matches!(edit, Edit::Set(..));
@@ -3637,6 +3801,28 @@ mod tests {
         assert!(local.shelf.as_ref().unwrap().groups()[0].games.contains(&99));
         local.refresh(0);
         assert!(local.draft.is_empty() && local.label(&key).is_none() && local.shelf.is_none());
+    }
+
+    #[test]
+    fn w16_rename_editor_keeps_draft_and_exact_scope_on_rejected_or_cancelled_gesture() {
+        let shelf: Shelf = serde_json::from_str(r#"{"owner":41,"ids":[0],"groups":[{"name":"A","games":[7]}]}"#).unwrap();
+        let mut local = Local { owner: 41, shelf: Some(shelf), ..Default::default() };
+        assert!(local.begin_rename(41, 9, 0, "A"));
+        local.draft = "New draft".into();
+        let original = local.rename_editor.as_ref().unwrap().target;
+        assert!(matches!(local.submit_rename(42, 9, 0, "New draft"), RenameStep::Rejected(Error::Account)));
+        assert!(matches!(local.submit_rename(41, 8, 0, "New draft"), RenameStep::Rejected(Error::Stale)));
+        assert!(matches!(local.submit_rename(41, 9, 1, "New draft"), RenameStep::Rejected(Error::Stale)));
+        assert!(matches!(local.submit_rename(41, 9, 0, "prior draft"), RenameStep::Rejected(Error::Stale)));
+        assert_eq!(local.draft, "New draft");
+        assert_eq!(local.mode, Mode::Rename(0));
+        assert_eq!(local.rename_editor.as_ref().unwrap().target, original);
+        assert!(local.cancel());
+        assert!(local.rename_editor.is_none());
+        assert!(matches!(local.submit_rename(41, 9, 0, "New draft"), RenameStep::Rejected(Error::Stale)));
+        assert!(local.begin_rename(41, 10, 0, "A"));
+        local.rebind_shelf_owner(42);
+        assert!(local.rename_editor.is_none() && local.draft.is_empty() && local.shelf.is_none());
     }
 
     #[test]

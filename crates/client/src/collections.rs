@@ -1249,6 +1249,33 @@ pub mod local {
         pub generation: u64,
     }
 
+    /// Stable account-local collection identity captured before the editor opens.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct RenameTarget {
+        pub owner: u64,
+        pub key: u64,
+        pub generation: u64,
+    }
+
+    /// Atomic write returned success but exact readback did not.
+    #[derive(Debug)]
+    pub struct RenameReceipt {
+        target: RenameTarget,
+        expected: Shelf,
+    }
+
+    #[derive(Debug)]
+    pub enum RenameError {
+        BeforeWrite(Error),
+        WrittenUnconfirmed(RenameReceipt),
+    }
+
+    #[derive(Debug)]
+    enum CommitError {
+        BeforeWrite(Error),
+        WrittenUnconfirmed,
+    }
+
     pub enum Edit<'a> {
         Create(&'a str, AppId),
         CreateMany(&'a str, Vec<AppId>),
@@ -1544,6 +1571,56 @@ pub mod local {
             Ok(file)
         }
 
+        pub fn rename_target(&self, owner: u64, key: u64) -> Result<RenameTarget, Error> {
+            if owner == 0 || owner != self.owner { return Err(Error::Account); }
+            self.index(key)?;
+            Ok(RenameTarget { owner, key, generation: self.generation })
+        }
+
+        /// One explicit rename, or a receipt which can ONLY be read back.
+        pub fn rename_checked(&mut self, owner: u64, target: RenameTarget, name: &str)
+            -> Result<(), RenameError> {
+            self.rename_at(owner, target, name, &Self::path(owner), crate::store::write_private,
+                |path| std::fs::read(path))
+        }
+
+        fn rename_at(&mut self, owner: u64, target: RenameTarget, name: &str, path: &std::path::Path,
+            write: impl FnOnce(&std::path::Path, &[u8]) -> io::Result<()>,
+            readback: impl FnOnce(&std::path::Path) -> io::Result<Vec<u8>>,
+        ) -> Result<(), RenameError> {
+            if owner != target.owner { return Err(RenameError::BeforeWrite(Error::Account)); }
+            if self.rename_target(owner, target.key).map_err(RenameError::BeforeWrite)? != target {
+                return Err(RenameError::BeforeWrite(Error::Stale));
+            }
+            let next = self.edited(owner, Edit::Rename(target.key, name))
+                .map_err(RenameError::BeforeWrite)?;
+            match self.commit_checked_at(owner, next.clone(), path, write, readback) {
+                Ok(()) => Ok(()),
+                Err(CommitError::BeforeWrite(error)) => Err(RenameError::BeforeWrite(error)),
+                Err(CommitError::WrittenUnconfirmed) => Err(RenameError::WrittenUnconfirmed(
+                    RenameReceipt { target, expected: next })),
+            }
+        }
+
+        /// Reconcile only by reading the original owner's exact stable key
+        /// and full predicted generation. No write, name lookup, or replay.
+        pub fn recheck_rename(&mut self, owner: u64, receipt: &RenameReceipt) -> Result<(), Error> {
+            self.recheck_rename_at(owner, receipt, &Self::path(owner))
+        }
+
+        fn recheck_rename_at(&mut self, owner: u64, receipt: &RenameReceipt,
+            path: &std::path::Path) -> Result<(), Error> {
+            let target = receipt.target;
+            if owner != target.owner { return Err(Error::Account); }
+            if self.rename_target(owner, target.key)? != target { return Err(Error::Stale); }
+            let fresh = Self::decode(owner, std::fs::read(path))?;
+            fresh.index(target.key)?;
+            if fresh != receipt.expected { return Err(Error::Stale); }
+            *self = fresh;
+            REVISION.fetch_add(1, Ordering::Release);
+            Ok(())
+        }
+
         pub fn apply(&mut self, owner: u64, edit: Edit<'_>) -> Result<(), Error> {
             self.apply_at(owner, edit, &Self::path(owner), crate::store::write_private)
         }
@@ -1562,31 +1639,46 @@ pub mod local {
             &mut self, owner: u64, next: Self, path: &std::path::Path,
             write: impl FnOnce(&std::path::Path, &[u8]) -> io::Result<()>,
         ) -> Result<(), Error> {
+            self.commit_checked_at(owner, next, path, write, |path| std::fs::read(path))
+                .map_err(|error| match error {
+                    CommitError::BeforeWrite(error) => error,
+                    CommitError::WrittenUnconfirmed => Error::Storage,
+                })
+        }
+
+        fn commit_checked_at(
+            &mut self, owner: u64, next: Self, path: &std::path::Path,
+            write: impl FnOnce(&std::path::Path, &[u8]) -> io::Result<()>,
+            readback: impl FnOnce(&std::path::Path) -> io::Result<Vec<u8>>,
+        ) -> Result<(), CommitError> {
             let _lock = Self::lock(path).inspect_err(|err| {
                 tracing::warn!(error = ?err, "collections::local: failed to acquire shelf lock");
-            })?;
-            if Self::decode(owner, std::fs::read(path))? != *self {
+            }).map_err(CommitError::BeforeWrite)?;
+            if Self::decode(owner, std::fs::read(path)).map_err(CommitError::BeforeWrite)? != *self {
                 tracing::warn!(
                     expected_generation = self.generation,
                     "collections::local: disk snapshot diverged; refusing stale write"
                 );
-                return Err(Error::Stale);
+                return Err(CommitError::BeforeWrite(Error::Stale));
             }
             if next == *self { return Ok(()); }
-            let bytes = serde_json::to_vec(&next).map_err(|_| Error::Storage)?;
+            let bytes = serde_json::to_vec(&next)
+                .map_err(|_| CommitError::BeforeWrite(Error::Storage))?;
+            // write_private returns Err only before a completed atomic rename.
             write(path, &bytes).map_err(|e| {
                 tracing::warn!(kind = ?e.kind(), "collections::local: atomic snapshot write failed");
-                Error::Storage
+                CommitError::BeforeWrite(Error::Storage)
             })?;
             // A successful writer return is not sufficient. Verify the full
             // account, generation, IDs, names and members under this lock.
             // On a mismatched/unreadable receipt, invalidate other projections,
             // but never publish an unverified in-memory success.
             REVISION.fetch_add(1, Ordering::Release);
-            let verified = Self::decode(owner, std::fs::read(path)).map_err(|_| Error::Storage)?;
+            let verified = Self::decode(owner, readback(path))
+                .map_err(|_| CommitError::WrittenUnconfirmed)?;
             if verified != next {
                 tracing::warn!(reason = "readback_mismatch", "collections::local: snapshot not confirmed");
-                return Err(Error::Storage);
+                return Err(CommitError::WrittenUnconfirmed);
             }
             *self = verified;
             tracing::debug!(
@@ -1603,6 +1695,106 @@ pub mod local {
         use super::*;
         fn empty(owner: u64) -> Shelf {
             Shelf::decode(owner, Err(io::Error::from(io::ErrorKind::NotFound))).unwrap()
+        }
+
+        #[test]
+        fn w16_rename_before_write_failure_never_dispatches_or_mutates() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("shelf.json");
+            let mut shelf = empty(41);
+            shelf.apply_at(41, Edit::Create("A", 7), &path, crate::store::write_private).unwrap();
+            shelf.apply_at(41, Edit::Create("B", 8), &path, crate::store::write_private).unwrap();
+            let target = shelf.rename_target(41, shelf.id(0)).unwrap();
+            let before = shelf.clone();
+            let bytes = std::fs::read(&path).unwrap();
+            let no_write = |_: &std::path::Path, _: &[u8]| -> io::Result<()> {
+                panic!("unexpected rename write")
+            };
+            let no_read = |_: &std::path::Path| -> io::Result<Vec<u8>> { panic!("unexpected readback") };
+            assert!(matches!(shelf.rename_at(42, target, "Changed", &path, no_write, no_read),
+                Err(RenameError::BeforeWrite(Error::Account))));
+            assert!(matches!(shelf.rename_at(41, target, " b ", &path, no_write, no_read),
+                Err(RenameError::BeforeWrite(Error::Duplicate))));
+            let stale = RenameTarget { generation: target.generation - 1, ..target };
+            assert!(matches!(shelf.rename_at(41, stale, "Changed", &path, no_write, no_read),
+                Err(RenameError::BeforeWrite(Error::Stale))));
+            let lock = Shelf::lock(&path).unwrap();
+            assert!(matches!(shelf.rename_at(41, target, "Changed", &path, no_write, no_read),
+                Err(RenameError::BeforeWrite(Error::Busy))));
+            drop(lock);
+            assert!(matches!(shelf.rename_at(41, target, "Changed", &path,
+                |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)), no_read),
+                Err(RenameError::BeforeWrite(Error::Storage))));
+            assert_eq!(shelf, before);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+
+        #[test]
+        fn w16_rename_success_and_concurrent_generation_are_exact() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("shelf.json");
+            let mut shelf = empty(41);
+            shelf.apply_at(41, Edit::Create("A", 7), &path, crate::store::write_private).unwrap();
+            let ticket = shelf.rename_target(41, shelf.id(0)).unwrap();
+            let mut stale = shelf.clone();
+            shelf.rename_at(41, ticket, "Changed", &path, crate::store::write_private,
+                |path| std::fs::read(path)).unwrap();
+            assert_eq!(shelf.id(0), ticket.key);
+            assert_eq!(shelf.generation(), ticket.generation + 1);
+            assert_eq!(shelf.groups()[0].name, "Changed");
+            assert!(matches!(stale.rename_at(41, ticket, "Other", &path,
+                |_, _| panic!("stale write"), |_| panic!("stale readback")),
+                Err(RenameError::BeforeWrite(Error::Stale))));
+            assert_eq!(stale.groups()[0].name, "A");
+            assert_eq!(Shelf::decode(41, std::fs::read(&path)).unwrap(), shelf);
+        }
+
+        #[test]
+        fn w16_rename_write_then_failed_readback_rechecks_original_ticket_without_write() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("shelf.json");
+            let mut shelf = empty(41);
+            shelf.apply_at(41, Edit::CreateMany("A", vec![7, 9]), &path, crate::store::write_private).unwrap();
+            let target = shelf.rename_target(41, shelf.id(0)).unwrap();
+            let before = shelf.clone();
+            let receipt = match shelf.rename_at(41, target, "Changed", &path,
+                crate::store::write_private, |_| Err(io::Error::from(io::ErrorKind::PermissionDenied))) {
+                Err(RenameError::WrittenUnconfirmed(receipt)) => receipt,
+                other => panic!("expected unconfirmed receipt: {other:?}"),
+            };
+            assert_eq!(shelf, before);
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(shelf.recheck_rename_at(42, &receipt, &path), Err(Error::Account));
+            assert_eq!(shelf, before);
+            shelf.recheck_rename_at(41, &receipt, &path).unwrap();
+            assert_eq!(shelf.id(0), target.key);
+            assert_eq!(shelf.generation(), target.generation + 1);
+            assert_eq!(shelf.groups()[0].name, "Changed");
+            assert_eq!(shelf.groups()[0].games, before.groups()[0].games);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(shelf.recheck_rename_at(41, &receipt, &path), Err(Error::Stale));
+        }
+
+        #[test]
+        fn w16_rename_receipt_rejects_deleted_then_same_name_recreated() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("shelf.json");
+            let mut shelf = empty(41);
+            shelf.apply_at(41, Edit::Create("A", 7), &path, crate::store::write_private).unwrap();
+            let target = shelf.rename_target(41, shelf.id(0)).unwrap();
+            let receipt = match shelf.rename_at(41, target, "Changed", &path,
+                crate::store::write_private, |_| Err(io::Error::from(io::ErrorKind::PermissionDenied))) {
+                Err(RenameError::WrittenUnconfirmed(receipt)) => receipt,
+                other => panic!("expected unconfirmed receipt: {other:?}"),
+            };
+            let mut fresh = Shelf::decode(41, std::fs::read(&path)).unwrap();
+            fresh.apply_at(41, Edit::Delete(target.key), &path, crate::store::write_private).unwrap();
+            fresh.apply_at(41, Edit::Create("Changed", 7), &path, crate::store::write_private).unwrap();
+            assert_ne!(fresh.id(0), target.key);
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(shelf.recheck_rename_at(41, &receipt, &path), Err(Error::Stale));
+            assert_eq!(shelf.groups()[0].name, "A");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
 
         #[test]

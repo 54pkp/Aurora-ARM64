@@ -65,51 +65,45 @@ fn details_for(
     ]
 }
 
-/// The actual Odin updater boundary, shared by diagnostic labels and the
-/// native System settings reader. This is an access description, NOT proof
-/// that the external OS has no updater. No source is authenticated here:
-/// OS policy is owned externally and Aurora distributes manual archives.
+// Independently provisioned trust anchors; this is a source contract, not
+// evidence that the provider exists or that an update is available.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ManagedChannelOwner { Os, Aurora }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ManagedReadAccess {
-    ExternalOsNoAdapter,
-    ManualArchiveNoVerifier,
+pub(crate) struct ManagedReaderConfig {
+    pub(crate) public_key: &'static str,
+    pub(crate) snapshot: &'static str,
+    pub(crate) domain: &'static str,
 }
 
-impl ManagedReadAccess {
-    fn manual_label(self) -> &'static str {
-        match self {
-            Self::ExternalOsNoAdapter => t!("Managed separately by the OS; Aurora never installs or reboots"),
-            Self::ManualArchiveNoVerifier => t!("None (manual replacement only)"),
-        }
-    }
-}
-
-/// Typed inspection of the existing updater implementation. Read-only,
-/// no execution, no cache, no service activation and no network. Build
-/// identities and hashes validated by the local comparison are not a
-/// publisher verifier; never promote a cache to this channel read port.
-pub(crate) const fn managed_channel_read_access(owner: ManagedChannelOwner) -> ManagedReadAccess {
+pub(crate) const fn managed_reader_config(owner: ManagedChannelOwner) -> ManagedReaderConfig {
     match owner {
-        ManagedChannelOwner::Os => ManagedReadAccess::ExternalOsNoAdapter,
-        ManagedChannelOwner::Aurora => ManagedReadAccess::ManualArchiveNoVerifier,
+        ManagedChannelOwner::Os => ManagedReaderConfig {
+            public_key: "/etc/aurora/update-readers/os.pub",
+            snapshot: "/run/aurora-managed-updates/readback.json",
+            domain: "aurora-managed-os-v1",
+        },
+        ManagedChannelOwner::Aurora => ManagedReaderConfig {
+            public_key: "/etc/aurora/update-readers/publisher.pub",
+            snapshot: "/var/lib/aurora-release-catalog/verified-release.json",
+            domain: "aurora-publisher-release-v1",
+        },
     }
 }
+
 fn client_manual_rows() -> [(&'static str, &'static str); 4] {
     [
         ("GitHub Actions", REPOSITORY),
         ("Linux ARM64", BRANCH),
         (t!("Base client archive"), ARCHIVE),
-        (t!("Pending client update"), managed_channel_read_access(ManagedChannelOwner::Aurora).manual_label()),
+        (t!("Pending client update"), t!("Manual updates only")),
     ]
 }
 
 fn system_driver_row() -> (&'static str, &'static str) {
     (
         t!("System and driver updates"),
-        managed_channel_read_access(ManagedChannelOwner::Os).manual_label(),
+        t!("Managed separately by the OS; Aurora never installs or reboots"),
     )
 }
 

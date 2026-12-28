@@ -58,6 +58,9 @@ pub enum Request {
     Vote { file_id: u64, up: bool },
     /// Add an item or guide to your favorites, or take it out.
     Favorite { app_id: AppId, file_id: u64, add: bool },
+    /// Read one list, or perform an explicit favorites update and confirm it
+    /// with a read of the same owner/App/author/file/request afterward.
+    FileMembership { ticket: MembershipTicket, set_favorite: Option<bool> },
     /// Your friends' activity feed (`start` = 0 for the newest, else the
     /// `next` time of the page before). Read-only (madonchik123 PR #101).
     Activity { start: u64, language: String },
@@ -84,10 +87,50 @@ pub enum Response {
     Achievements { steam_id: SteamId, app_id: AppId, language: String, result: Result<Vec<model::Achievement>, String> },
     Voted { file_id: u64, up: bool, result: Result<(), String> },
     Favorited { file_id: u64, add: bool, result: Result<(), String> },
+    FileMembership { ticket: MembershipTicket, result: Result<bool, String> },
     Activity { start: u64, result: Result<crate::feed::Feed, String> },
     HomeActivity { owner: SteamId, language: String, result: Result<crate::feed::Feed, String> },
     Explore { key: String, result: Result<crate::feed::Feed, String> },
     StatusPosted { result: Result<(), String> },
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub enum MembershipList { Favorites, Subscriptions }
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub struct MembershipTarget {
+    pub owner: SteamId,
+    pub app: AppId,
+    pub creator: SteamId,
+    pub file: u64,
+    pub kind: FileKind,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+pub struct MembershipTicket {
+    target: MembershipTarget,
+    list: MembershipList,
+    scope: MembershipScope,
+    request: u64,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+struct MembershipScope(u64);
+
+fn membership_serial() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SERIAL: AtomicU64 = AtomicU64::new(1);
+    SERIAL.fetch_add(1, Relaxed)
+}
+
+impl Default for MembershipScope {
+    fn default() -> Self { Self(membership_serial()) }
+}
+
+impl MembershipTarget {
+    pub fn is_valid(self) -> bool {
+        self.owner != 0 && self.app != 0 && self.creator != 0 && self.file != 0
+    }
 }
 
 /// Kinds of shared files a game can have.
@@ -429,6 +472,8 @@ pub struct Cache {
     pub achievements: crate::read_cache::ReadCache<(SteamId, AppId), Result<Vec<model::Achievement>, String>, 32>,
     /// Favorites you changed this session.
     pub favorites: HashMap<u64, bool>,
+    membership_scope: MembershipScope,
+    membership_receipts: crate::read_cache::ReadCache<MembershipTicket, Result<bool, String>, 32>,
     /// Pages of your friends' activity by their start time.
     pub activity: crate::read_cache::ReadCache<u64, Result<crate::feed::Feed, String>, 64>,
     // Home reads only its exact account and language. The unscoped Community cache is not a fallback.
@@ -438,6 +483,19 @@ pub struct Cache {
 }
 
 impl Cache {
+    pub fn membership_epoch(&self) -> u64 { self.membership_scope.0 }
+
+    pub fn membership_ticket(&self, target: MembershipTarget, list: MembershipList) -> Option<MembershipTicket> {
+        target.is_valid().then(|| MembershipTicket {
+            target, list, scope: self.membership_scope, request: membership_serial(),
+        })
+    }
+
+    pub fn membership_receipt(&self, ticket: &MembershipTicket) -> Option<&Result<bool, String>> {
+        if ticket.scope != self.membership_scope { return None; }
+        self.membership_receipts.get(ticket)
+    }
+
     pub fn home_activity(&self, owner: SteamId, language: &str) -> Option<&Result<crate::feed::Feed, String>> {
         self.home_activity.get(&(owner, language.to_owned()))
     }
@@ -499,6 +557,11 @@ impl Cache {
             }
             Response::Favorited { file_id, add, result: Ok(()) } => {
                 self.favorites.insert(*file_id, *add);
+            }
+            Response::FileMembership { ticket, result } => {
+                if ticket.scope == self.membership_scope && !self.membership_receipts.contains_key(ticket) {
+                    self.membership_receipts.insert(*ticket, result.clone());
+                }
             }
             Response::Activity { start, result } => {
                 self.activity.insert(*start, result.clone());
@@ -696,6 +759,13 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
                 Err(e) => Err(e),
             };
             out(Response::Favorited { file_id, add, result });
+        }
+        Request::FileMembership { ticket, set_favorite } => {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                scoped_membership(&conn, me, web.as_ref().ok().map(Arc::as_ref), ticket, set_favorite),
+            ).await.unwrap_or_else(|_| Err("The membership check timed out.".into()));
+            out(Response::FileMembership { ticket, result });
         }
         Request::Activity { start, language } => {
             let result = match web {
@@ -940,6 +1010,79 @@ async fn achievements(conn: &Connection, steam_id: SteamId, app_id: AppId, langu
             global_percent: a.player_percent_unlocked().parse().unwrap_or(0.0),
         })
         .collect())
+}
+
+async fn scoped_membership(
+    conn: &Connection, owner: SteamId, web: Option<&Web>, ticket: MembershipTicket,
+    set_favorite: Option<bool>,
+) -> Result<bool, String> {
+    let key = ticket.target;
+    let live = || key.is_valid() && owner == key.owner && conn.steam_id() == owner && !conn.is_closed();
+    if !live() || ticket.request == 0 || ticket.scope.0 == 0 { return Err("The Workshop session changed.".into()); }
+    if set_favorite.is_some() && ticket.list != MembershipList::Favorites { return Err("Invalid membership action.".into()); }
+
+    // Do not trust a row's App or creator from a different request. This
+    // authenticates the exact target on the same connection before writing.
+    let d = details(conn, vec![key.file], "english", false).await
+        .map_err(|_| "Could not verify the Workshop item.")?;
+    if !live() || !matches!(d.as_slice(), [item] if item.result() == 1 && !item.banned()
+        && item.publishedfileid() == key.file && item.consumer_appid() == key.app
+        && item.creator() == key.creator)
+    { return Err("The Workshop item or session changed.".into()); }
+
+    if let Some(desired) = set_favorite {
+        let web = web.ok_or("Favorites are unavailable for this session.")?;
+        favorite(web, key.app, key.file, desired).await
+            .map_err(|_| "Steam did not accept the favorites action.")?;
+    }
+    let verified = membership_read(conn, ticket).await?;
+    if !live() { return Err("The Workshop session changed.".into()); }
+    if set_favorite.is_some_and(|desired| verified != desired) {
+        return Err("Steam has not confirmed the requested favorite state.".into());
+    }
+    Ok(verified)
+}
+
+const MEMBERSHIP_PAGE: u32 = 100;
+
+/// One complete, bounded page can prove absence. Across several pages the
+/// service supplies no stable snapshot token; a positive exact ID is usable,
+/// but changing, incomplete or filtered pagination cannot prove a negative.
+fn single_page_absence(total: Option<u32>, rows: &[PublishedFileDetails]) -> bool {
+    let Some(total) = total else { return false; };
+    if total > MEMBERSHIP_PAGE || rows.len() != total as usize { return false; }
+    let mut ids = std::collections::HashSet::with_capacity(rows.len());
+    rows.iter().all(|row| row.result.is_none_or(|r| r == 1)
+        && row.publishedfileid() != 0 && ids.insert(row.publishedfileid()))
+}
+
+async fn membership_read(conn: &Connection, ticket: MembershipTicket) -> Result<bool, String> {
+    let key = ticket.target;
+    for page in 1..=4 {
+        if conn.is_closed() || conn.steam_id() != key.owner { return Err("The Workshop session changed.".into()); }
+        let request = CPublishedFileGetUserFilesRequest {
+            steamid: Some(key.owner), appid: Some(key.app), page: Some(page), numperpage: Some(MEMBERSHIP_PAGE),
+            r#type: Some(match ticket.list {
+                MembershipList::Favorites => "myfavorites",
+                MembershipList::Subscriptions => "mysubscriptions",
+            }.into()),
+            ids_only: Some(true),
+            // Subscription membership must not exclude dependencies or item subtypes.
+            filetype: (ticket.list == MembershipList::Favorites).then(|| key.kind.matching()),
+            return_vote_data: Some(false),
+            ..Default::default()
+        };
+        let result: CPublishedFileGetUserFilesResponse =
+            conn.call("PublishedFile.GetUserFiles#1", &request).await
+                .map_err(|_| "Could not read the Workshop membership list.")?;
+        let rows = result.publishedfiledetails.as_slice();
+        if rows.iter().any(|row| row.publishedfileid() == key.file && row.result.is_none_or(|r| r == 1)) {
+            return Ok(true);
+        }
+        if page == 1 && single_page_absence(result.total, rows) { return Ok(false); }
+        if rows.len() < MEMBERSHIP_PAGE as usize { break; }
+    }
+    Err("Steam did not provide a complete membership result.".into())
 }
 
 async fn favorite(web: &Web, app_id: AppId, file_id: u64, add: bool) -> Result<(), String> {
@@ -1715,4 +1858,37 @@ mod w14_reader_tests {
         assert!(!reader_thread(42, "https://steamcommunity.com/app/42/workshop/7/"));
         assert!(!reader_forum("discussions/../edit"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w15_membership_cache_rejects_previous_scope_app_creator_list_request_and_duplicate() {
+    let mut c = Cache::default();
+    let k = MembershipTarget { owner: 11, app: 12, creator: 13, file: 14, kind: FileKind::Items };
+    let current = c.membership_ticket(k, MembershipList::Favorites).unwrap();
+    for other in [
+        Cache::default().membership_ticket(k, MembershipList::Favorites).unwrap(),
+        c.membership_ticket(MembershipTarget { app: 20, ..k }, MembershipList::Favorites).unwrap(),
+        c.membership_ticket(MembershipTarget { creator: 20, ..k }, MembershipList::Favorites).unwrap(),
+        c.membership_ticket(k, MembershipList::Subscriptions).unwrap(),
+        c.membership_ticket(k, MembershipList::Favorites).unwrap(),
+    ] {
+        c.apply(&Response::FileMembership { ticket: other, result: Ok(true) });
+        assert!(c.membership_receipt(&current).is_none());
+    }
+    c.apply(&Response::FileMembership { ticket: current, result: Err("denied".into()) });
+    c.apply(&Response::FileMembership { ticket: current, result: Ok(false) });
+    assert_eq!(c.membership_receipt(&current), Some(&Err("denied".into())));
+    assert!(Cache::default().membership_receipt(&current).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w15_membership_negative_requires_complete_scope_page() {
+    assert!(single_page_absence(Some(0), &[]));
+    assert!(!single_page_absence(None, &[]));
+    let row = PublishedFileDetails { publishedfileid: Some(7), ..Default::default() };
+    assert!(single_page_absence(Some(1), &[row.clone()]));
+    assert!(!single_page_absence(Some(3), &[row.clone()]));
+    assert!(!single_page_absence(Some(2), &[row.clone(), row]));
 }

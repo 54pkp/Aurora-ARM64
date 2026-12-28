@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use super::{FILM, HubTab, HubView, IMAGES, Io, ListState, NEWSPAPER, THUMBS_DOWN, View, author, columns, error, file_query, pager, rich, stars};
+use super::{GuideAction, ReaderAction, ReaderHit, guide_entry_matches};
 use client::Command;
 use client::hub::{self, FileEntry, FileKind, Request};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Stroke, Ui, vec2};
@@ -428,57 +429,41 @@ pub(super) fn guides(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app:
     };
     // Search beside the sorts when there's room, under them otherwise.
     if io.native() {
-        ui.horizontal_wrapped(|ui| {
-            for (sort, label) in &sorts {
-                let response = w::nav_tab(ui, t, label, *sort == l.sort, 34.0);
-                if *sort != l.sort && io.activate(ui, response) {
-                    l.sort = *sort;
-                    changed = true;
-                }
-            }
-        });
-        if search(ui, &mut l, 300.0) {
-            l.submitted = l.search.trim().to_string();
-            changed = true;
-        }
-    } else if ui.available_width() >= 1150.0 {
-        ui.horizontal(|ui| {
-            changed |= sort_bar(ui, t, &mut l, &sorts);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if search(ui, &mut l, 260.0) {
-                    l.submitted = l.search.trim().to_string();
-                    changed = true;
-                }
-            });
-        });
+        native_guide_controls(hv, ui, t, io, &mut l, &sorts);
     } else {
-        changed |= sort_bar(ui, t, &mut l, &sorts);
-        ui.add_space(4.0);
-        if search(ui, &mut l, 300.0) {
-            l.submitted = l.search.trim().to_string();
-            changed = true;
-        }
-    }
-    ui.add_space(6.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        ui.label(w::caption_text(&t, t!("CATEGORY")));
-        for tag in GUIDE_CATEGORIES {
-            let on = l.tags.contains(tag);
-            if w::chip(ui, t, &category_label(tag), on).clicked() {
-                if on {
-                    l.tags.remove(tag);
-                } else {
-                    l.tags.insert(tag.to_string());
-                }
+        if ui.available_width() >= 1150.0 {
+            ui.horizontal(|ui| {
+                changed |= sort_bar(ui, t, &mut l, &sorts);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if search(ui, &mut l, 260.0) {
+                        l.submitted = l.search.trim().to_string();
+                        changed = true;
+                    }
+                });
+            });
+        } else {
+            changed |= sort_bar(ui, t, &mut l, &sorts);
+            ui.add_space(4.0);
+            if search(ui, &mut l, 300.0) {
+                l.submitted = l.search.trim().to_string();
                 changed = true;
             }
         }
-        ui.add_space(8.0);
-        if w::toggle_chip(ui, t, &t!("Only in my language"), &mut l.my_language).clicked() {
-            changed = true;
-        }
-    });
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.label(w::caption_text(t, t!("CATEGORY")));
+            for tag in GUIDE_CATEGORIES {
+                let on = l.tags.contains(tag);
+                if w::chip(ui, t, &category_label(tag), on).clicked() {
+                    if on { l.tags.remove(tag); } else { l.tags.insert(tag.to_owned()); }
+                    changed = true;
+                }
+            }
+            ui.add_space(8.0);
+            changed |= w::toggle_chip(ui, t, &t!("Only in my language"), &mut l.my_language).clicked();
+        });
+    }
     if changed {
         l.page = 1;
     }
@@ -493,48 +478,135 @@ pub(super) fn guides(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app:
             return w::loading(ui, t, &t!("Loading…"));
         }
         Some(Err(e)) => {
-            if super::reader_error(io, ui, t, &e) { hv.reader_page(io, app, target, true); }
+            if super::reader_error(io, ui, t, &e) {
+                if io.native() {
+                    if let Some(hit) = io.reader_hit.take() {
+                        io.offer_reader(hit, ReaderAction::Filter(GuideAction::Retry));
+                    }
+                } else {
+                    hv.reader_page(io, app, target, true);
+                }
+            }
             return;
         }
         Some(Ok(hub::ReaderPage::Guides(page))) => page,
         Some(Ok(_)) => return,
     };
-    if page.items.is_empty() {
+    let pages = page.total.div_ceil(per as u64).clamp(1, 1000) as u32;
+    let items: Vec<_> = page.items.iter().filter(|entry| !io.native() || guide_entry_matches(app, entry)).collect();
+    if items.is_empty() {
         w::empty(ui, t, icons::BOOKS, t!("No guides found"), t!("Try another category or search."));
-        let pages = page.total.div_ceil(per as u64).clamp(1, 1000) as u32;
-        if let Some(p) = super::reader_pager(io, ui, t, l.page, pages) {
-            if let Some(l) = hv.lists.get_mut(&(app, HubTab::Guides)) { l.page = p; }
-        }
-        return;
-    }
-    let gap = 14.0;
-    let card_w = 240.0;
-    let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
-    let cw = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
-    for row in page.items.chunks(cols) {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for g in row {
-                if io.native() && (g.app_id != app || g.creator == 0 || g.id == 0 || g.mature) { continue; }
-                if ui.push_id(("reader_guide", g.id, g.creator), |ui| {
-                    ui.vertical(|ui| guide_tile(ui, t, io, g, cw)).inner
-                }).inner {
-                    hv.open_guide(io, g);
+    } else {
+        let gap = 14.0;
+        let card_w = 240.0;
+        let cols = (((ui.available_width() + gap) / (card_w + gap)).floor() as usize).max(1);
+        let cw = (ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32;
+        for row in items.chunks(cols) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &g in row {
+                    let picked = ui.push_id(("reader_guide", g.id, g.creator), |ui| {
+                        ui.vertical(|ui| guide_tile(ui, t, io, g, cw)).inner
+                    }).inner;
+                    if let Some(picked) = picked { hv.open_guide(io, g, picked); }
                 }
-            }
-        });
-        ui.add_space(gap);
-    }
-    let pages = (page.total.div_ceil(per as u64) as u32).clamp(1, 1000);
-    if let Some(p) = super::reader_pager(io, ui, t, l.page, pages) {
-        if let Some(l) = hv.lists.get_mut(&(app, HubTab::Guides)) {
-            l.page = p;
+            });
+            ui.add_space(gap);
         }
+    }
+    if io.native() {
+        native_guide_pager(ui, t, io, l.page, pages);
+    } else if let Some(next) = super::reader_pager(io, ui, t, l.page, pages)
+        && let Some(saved) = hv.lists.get_mut(&(app, HubTab::Guides))
+    {
+        saved.page = next;
     }
 }
 
-fn guide_tile(ui: &mut Ui, t: &Theme, io: &mut Io, g: &FileEntry, width: f32) -> bool {
-    let mut open = false;
+fn native_guide_controls(
+    hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, l: &mut ListState, sorts: &[(u32, String)],
+) {
+    let editing = hv.guide_edit.is_some();
+    ui.add_enabled_ui(!editing, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (sort, label) in sorts {
+                let response = w::nav_tab(ui, t, label, *sort == l.sort, 34.0);
+                io.guide_control(ui, response, GuideAction::Sort(*sort));
+            }
+        });
+        if l.sort == 3 && l.submitted.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (days, label) in [(1, t!("Today")), (7, t!("Week")), (30, t!("Month")),
+                    (90, t!("3 months")), (365, t!("Year"))]
+                {
+                    let response = w::chip(ui, t, &label, l.days == days);
+                    io.guide_control(ui, response, GuideAction::Days(days));
+                }
+            });
+        }
+    });
+    if let Some(edit) = &mut hv.guide_edit {
+        ui.horizontal(|ui| {
+            let response = w::search(ui, t, &mut l.search, &t!("Search guides"), 300.0);
+            if ui.is_enabled() && std::mem::take(&mut edit.focus_field) {
+                response.request_focus();
+            }
+            let armed = response.has_focus() || response.lost_focus();
+            let key = |want| armed && ui.input(|i| i.events.iter().any(|event| {
+                matches!(event, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                    if *key == want && modifiers.is_none())
+            }));
+            if ui.is_enabled() {
+                if key(egui::Key::Escape) { io.guide_key(GuideAction::CancelSearch); }
+                else if key(egui::Key::Enter) { io.guide_key(GuideAction::SubmitSearch); }
+            }
+            let submit = w::button(ui, t, None, t!("Search"), w::Kind::Secondary, w::Size::Sm);
+            io.guide_control(ui, submit, GuideAction::SubmitSearch);
+            let cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm);
+            io.guide_control(ui, cancel, GuideAction::CancelSearch);
+        });
+    } else {
+        let label = if l.submitted.is_empty() { t!("Search guides") } else { l.submitted.as_str() };
+        let search = w::button(ui, t, Some(icons::SEARCH), label, w::Kind::Secondary, w::Size::Sm);
+        io.guide_control(ui, search, GuideAction::EditSearch);
+    }
+
+    ui.add_space(6.0);
+    ui.add_enabled_ui(!editing, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            ui.label(w::caption_text(t, t!("CATEGORY")));
+            for tag in GUIDE_CATEGORIES {
+                let response = w::chip(ui, t, &category_label(tag), l.tags.contains(tag));
+                io.guide_control(ui, response, GuideAction::Category(tag));
+            }
+            ui.add_space(8.0);
+            // This widget mutates its argument on a click. Stage the value so
+            // pointer and controller both use the same winning action.
+            let mut painted = l.my_language;
+            let language = w::toggle_chip(ui, t, &t!("Only in my language"), &mut painted);
+            io.guide_control(ui, language, GuideAction::Language);
+        });
+    });
+}
+
+fn native_guide_pager(ui: &mut Ui, t: &Theme, io: &mut Io, page: u32, pages: u32) {
+    if pages <= 1 && page <= 1 { return; }
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(page > 1, |ui| {
+            let previous = w::button(ui, t, Some(icons::CARET_LEFT), t!("Previous"), w::Kind::Secondary, w::Size::Sm);
+            io.guide_control(ui, previous, GuideAction::Page(page.saturating_sub(1).min(pages)));
+        });
+        ui.label(w::text(t!("Page {page} of {pages}", page = page, pages = pages), 13.0, t.text_dim));
+        ui.add_enabled_ui(page < pages, |ui| {
+            let next = w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm);
+            io.guide_control(ui, next, GuideAction::Page(page + 1));
+        });
+    });
+}
+
+fn guide_tile(ui: &mut Ui, t: &Theme, io: &mut Io, g: &FileEntry, width: f32) -> Option<ReaderHit> {
+    let mut open = None;
     let r = egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).show(ui, |ui| {
         ui.set_width(width);
         ui.set_min_height(width * 0.56 + 128.0);
@@ -546,12 +618,13 @@ fn guide_tile(ui: &mut Ui, t: &Theme, io: &mut Io, g: &FileEntry, width: f32) ->
                 _ => w::placeholder(ui, t, img, &g.title, radius),
             }
         }
-        open |= io.activate(ui, resp.on_hover_cursor(egui::CursorIcon::PointingHand));
+        open = io.hit(ui, &resp.on_hover_cursor(egui::CursorIcon::PointingHand));
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width((width - 20.0).max(0.0));
             ui.spacing_mut().item_spacing.y = 3.0;
-            if ui.add(egui::Label::new(w::text_semibold(&g.title, 14.0, t.text)).truncate().sense(Sense::click())).clicked() {
-                open = true;
+            let title = ui.add(egui::Label::new(w::text_semibold(&g.title, 14.0, t.text)).truncate().sense(Sense::click()));
+            if open.is_none() && title.clicked() {
+                open = Some(ReaderHit { source: super::ReaderSource::Pointer, anchor: Some(resp.id) });
             }
             author(ui, t, io, g.creator, "", 18.0);
             stars(ui, t, g.votes_up, g.votes_down, 12.0);
@@ -815,40 +888,186 @@ fn dependency_art_fallbacks(parent_app: AppId, dep: &FileEntry) -> Vec<String> {
     urls
 }
 
+#[derive(Clone, Copy)]
+struct SubscriptionFollow {
+    wanted: bool,
+    remaining: u8,
+    next_at: f64,
+}
+
+#[derive(Clone, Default)]
+struct MembershipWatch {
+    confirmed: Option<bool>,
+    requested: bool,
+    failed: bool,
+    waiting: Option<(hub::MembershipTicket, f64)>,
+    follow: Option<SubscriptionFollow>,
+}
+
+impl MembershipWatch {
+    fn dispatch(&mut self, io: &mut Io, target: hub::MembershipTarget, list: hub::MembershipList,
+                now: f64, favorite: Option<bool>) {
+        let Some(ticket) = io.state.hub.membership_ticket(target, list) else { return; };
+        self.requested = true;
+        self.failed = false;
+        self.waiting = Some((ticket, now + 9.0));
+        io.send(Command::Hub(Request::FileMembership { ticket, set_favorite: favorite }));
+    }
+
+    fn resolve(&mut self, verified: Option<bool>, now: f64) {
+        self.waiting = None;
+        if let Some(mut follow) = self.follow.take() {
+            // An admitted legacy subscription command isn't an acknowledgement.
+            // Re-read its exact membership without ever retrying the write.
+            if verified != Some(follow.wanted) && follow.remaining > 0 {
+                follow.next_at = now + 0.5;
+                self.follow = Some(follow);
+                return;
+            }
+            self.failed = verified != Some(follow.wanted);
+        } else {
+            self.failed = verified.is_none();
+        }
+        self.confirmed = verified;
+    }
+
+    fn busy(&self) -> bool { self.waiting.is_some() || self.follow.is_some() }
+
+    fn poll(&mut self, io: &mut Io, target: hub::MembershipTarget, list: hub::MembershipList, now: f64) {
+        if !self.requested {
+            self.dispatch(io, target, list, now, None);
+            return;
+        }
+        if let Some((ticket, until)) = self.waiting {
+            if let Some(receipt) = io.state.hub.membership_receipt(&ticket) {
+                self.resolve(receipt.as_ref().ok().copied(), now);
+            } else if now >= until {
+                self.resolve(None, now);
+            }
+        }
+        if self.waiting.is_none()
+            && let Some(follow) = self.follow.as_mut()
+            && now >= follow.next_at
+        {
+            follow.remaining = follow.remaining.saturating_sub(1);
+            self.dispatch(io, target, list, now, None);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct PaintedMembership {
+    key: Option<(hub::MembershipTarget, u64, egui::Id)>,
+    // Session identity witness only; never substitutes for membership authority.
+    connection_generation: Option<std::sync::Weak<()>>,
+    subscription: MembershipWatch,
+    favorite: MembershipWatch,
+}
+
+fn membership_controls(ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item, kind: FileKind,
+                       subscriptions: bool) {
+    use hub::MembershipList::{Favorites, Subscriptions};
+    let cls = egui::Id::new(("aurora-scoped-file-membership-v1", io.overlay));
+    let entry = &it.entry;
+    let key = hub::MembershipTarget {
+        owner: io.state.steam_id, app: entry.app_id, file: entry.id, creator: entry.creator, kind,
+    };
+    if !key.is_valid() || !super::workshop_ready(io.state, key.app)
+        || io.state.phase != client::state::Phase::LoggedIn || it.banned
+    {
+        ui.ctx().data_mut(|d| { d.remove::<PaintedMembership>(cls); });
+        if subscriptions {
+            ui.label(w::text(t!("Subscription status unavailable"), 13.0, t.text_dim));
+        }
+        ui.label(w::text(t!("Favorites status unavailable"), 13.0, t.text_dim));
+        return;
+    }
+    let scope = (key, io.state.hub.membership_epoch(), ui.id());
+    let now = ui.input(|i| i.time);
+    let generation = io.state.inventory_access.as_ref().map(std::sync::Arc::downgrade);
+    let mut view = ui.ctx().data(|d| d.get_temp::<PaintedMembership>(cls))
+        .filter(|v| v.key == Some(scope) && match (&v.connection_generation, &generation) {
+            (Some(previous), Some(current)) => previous.ptr_eq(current),
+            (None, None) => true,
+            _ => false,
+        })
+        .unwrap_or_else(|| PaintedMembership {
+            key: Some(scope), connection_generation: generation, ..Default::default()
+        });
+
+    if subscriptions {
+        let watch = &mut view.subscription;
+        watch.poll(io, key, Subscriptions, now);
+        if watch.busy() {
+            ui.label(w::text(t!("Checking subscription…"), 13.0, t.text_dim));
+        } else {
+            if watch.failed {
+                ui.label(w::text(t!("Subscription change not confirmed"), 13.0, t.text_dim));
+            }
+            match watch.confirmed {
+                Some(on) => {
+                    let label = if on { t!("Unsubscribe") } else { t!("Subscribe") };
+                    if on { ui.label(w::text(t!("Subscribed"), 13.0, t.text_dim)); }
+                    let style = if on { w::Kind::Danger } else { w::Kind::Primary };
+                    let mut button = w::button(ui, t, Some(if on { icons::TRASH } else { icons::PLUS }), label, style, w::Size::Sm);
+                    if on { button = button.on_hover_text(t!("Unsubscribe and keep local files")); }
+                    if button.clicked() {
+                        // Keep the original actor path: it preserves the local
+                        // files on unsubscribe and normal job scheduling on subscribe.
+                        io.send(if on {
+                            Command::UnsubscribeWorkshop { app_id: key.app, file_id: key.file }
+                        } else { Command::WorkshopSubscribe { app_id: key.app, file_id: key.file } });
+                        watch.confirmed = None;
+                        watch.failed = false;
+                        watch.follow = Some(SubscriptionFollow { wanted: !on, remaining: 3, next_at: now + 0.5 });
+                    }
+                }
+                None => {
+                    ui.label(w::text(t!("Subscription status unconfirmed"), 13.0, t.text_dim));
+                    if w::button(ui, t, Some(icons::REFRESH), t!("Check subscription"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                        watch.dispatch(io, key, Subscriptions, now, None);
+                    }
+                }
+            }
+        }
+        ui.add_space(8.0);
+    }
+    let watch = &mut view.favorite;
+    watch.poll(io, key, Favorites, now);
+    if watch.busy() {
+        ui.label(w::text(t!("Checking favorites…"), 13.0, t.text_dim));
+    } else {
+        if watch.failed {
+            ui.label(w::text(t!("Favorites status unconfirmed"), 13.0, t.text_dim));
+        }
+        let label = if watch.confirmed == Some(true) { t!("Remove from favorites") } else { t!("Add to favorites") };
+        // Even if unknown, Add is an explicit action, not a toggle based on a
+        // fabricated negative. Removal always needs a positive current proof.
+        if w::button(ui, t, Some(icons::HEART), label, w::Kind::Ghost, w::Size::Sm).clicked() {
+            let desired = watch.confirmed != Some(true);
+            watch.confirmed = None;
+            watch.dispatch(io, key, Favorites, now, Some(desired));
+        }
+        if watch.failed && w::button(ui, t, Some(icons::REFRESH), t!("Check favorites"), w::Kind::Ghost, w::Size::Sm).clicked()
+            && !watch.busy()
+        {
+            watch.dispatch(io, key, Favorites, now, None);
+        }
+    }
+    if view.subscription.busy() || view.favorite.busy() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(cls, view));
+}
+
 /// Subscribe, rate, favorite, stats, tags and required items.
 fn item_side(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item) {
     let e = &it.entry;
     let workshop = it.file_type == 0;
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        if workshop {
-            // A shared installation is not evidence about this account.
-            let on = super::subscribed_for(io.state.steam_id, e.id).unwrap_or(it.subscribed);
-            let ready = e.id != 0 && super::workshop_ready(io.state, e.app_id);
-            if on {
-                ui.horizontal(|ui| {
-                    w::pill(ui, &t!("Subscribed"), t.play, t.play.gamma_multiply(0.15));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ready && w::button(ui, t, Some(icons::TRASH), t!("Unsubscribe"), w::Kind::Danger, w::Size::Sm).on_hover_text(t!("Unsubscribe and keep local files")).clicked() {
-                            io.send(Command::UnsubscribeWorkshop { app_id: e.app_id, file_id: e.id });
-                        }
-                    });
-                });
-            } else if ready {
-                let r = ui.add_sized(vec2(ui.available_width(), 40.0), egui::Button::new(w::text_semibold(format!("{}  {}", icons::PLUS, t!("Subscribe")), 15.0, t.on_accent)).fill(t.play));
-                if r.on_hover_text(t!("Steam downloads it with the game")).clicked() {
-                    io.send(Command::WorkshopSubscribe { app_id: e.app_id, file_id: e.id });
-                }
-            }
-            ui.add_space(10.0);
-        }
+        membership_controls(ui, t, io, it, FileKind::Items, workshop);
         rating(ui, t, io, it);
-        ui.add_space(8.0);
-        let fav = io.state.hub.favorites.get(&e.id).copied().unwrap_or(false);
-        let label = if fav { t!("Remove from favorites") } else { t!("Favorite") };
-        if w::button(ui, t, Some(icons::HEART), label, if fav { w::Kind::Secondary } else { w::Kind::Ghost }, w::Size::Sm).clicked() {
-            io.send(Command::Hub(Request::Favorite { app_id: e.app_id, file_id: e.id, add: !fav }));
-        }
     });
     ui.add_space(12.0);
     w::card(t).show(ui, |ui| {
@@ -1120,18 +1339,15 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
             comments(hv, ui, t, io, &it.entry);
         },
         |ui, _hv, io| {
-            if !io.native() {
-                w::card(t).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+            w::card(t).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if !io.native() {
                     rating(ui, t, io, it);
                     ui.add_space(8.0);
-                    let fav = io.state.hub.favorites.get(&id).copied().unwrap_or(false);
-                    if w::button(ui, t, Some(icons::HEART), if fav { t!("Remove from favorites") } else { t!("Favorite") }, w::Kind::Ghost, w::Size::Sm).clicked() {
-                        io.send(Command::Hub(Request::Favorite { app_id: it.entry.app_id, file_id: id, add: !fav }));
-                    }
-                });
-                ui.add_space(12.0);
-            }
+                }
+                membership_controls(ui, t, io, it, FileKind::Guides, false);
+            });
+            ui.add_space(12.0);
             if let Some(g) = &guide {
                 if !g.sections.is_empty() {
                     w::card(t).show(ui, |ui| {
@@ -1411,4 +1627,22 @@ mod tests {
         assert_eq!(urls[1], model::art::capsule(440));
         assert_eq!(urls[2], model::art::header(440));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w15_subscription_confirmation_never_retries_the_mutation_or_defaults_to_false() {
+    let mut watch = MembershipWatch {
+        confirmed: None, requested: true, follow: Some(SubscriptionFollow {
+            wanted: true, remaining: 1, next_at: 2.0,
+        }), ..Default::default()
+    };
+    watch.resolve(Some(false), 3.0);
+    assert!(watch.busy());
+    assert_eq!(watch.confirmed, None);
+    watch.follow.as_mut().unwrap().remaining = 0;
+    watch.resolve(None, 4.0);
+    assert!(!watch.busy());
+    assert!(watch.failed);
+    assert_eq!(watch.confirmed, None);
 }
