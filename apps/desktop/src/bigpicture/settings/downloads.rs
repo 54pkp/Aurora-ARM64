@@ -317,13 +317,91 @@ fn append_missing_download_rows(out: &mut Vec<Row>, known: Option<&DownloadSetti
         known.is_some_and(|s| s.show_bits), false, ignored()));
 }
 
-fn shown_download_speed(kbps: u32) -> String {
-    if client::STANDALONE_ARM { format!("{kbps} KiB/s") }
-    else { format!("{:.1} MB/s", kbps as f32 / 1000.0) }
+// The engine's historical limit_kbps field is KiB/s, not decimal KB/s
+// or kilobits/s. The bits toggle formats transfer rates, not the stored cap.
+fn download_limit_text(kib: u32, native: bool) -> String {
+    if native { format!("{kib} KiB/s") }
+    else { format!("{:.3} MB/s", (u64::from(kib) * client::download::BYTES_PER_KIB) as f64 / 1_000_000.0) }
+}
+
+fn shown_download_speed(kib: u32) -> String {
+    download_limit_text(kib, client::STANDALONE_ARM)
+}
+
+// The listed native picker refreshes its origin each frame, but its callback
+// must still authorize the reviewed value at the actual extension write. Keep
+// each edit narrow: a simultaneous region/queue/other preference is not lost.
+#[derive(Clone, Copy)]
+enum DownloadEdit {
+    WhilePlaying(bool),
+    LimitEnabled { enabled: bool, kib: u32 },
+    Limit { before: u32, after: u32 },
+    ScheduleEnabled { enabled: bool, from: u8, to: u8 },
+    ScheduleHours { from: u8, to: u8, next_from: u8, next_to: u8 },
+    Connections { before: u32, after: u32 },
+    ShowBits(bool),
+}
+
+impl DownloadEdit {
+    fn apply(self, current: &mut DownloadSettings) -> bool {
+        match self {
+            Self::WhilePlaying(old) if current.while_playing == old => current.while_playing = !old,
+            Self::LimitEnabled { enabled, kib }
+                if (current.limit_bandwidth, current.limit_kbps) == (enabled, kib) && (256..=100_000).contains(&kib) => current.limit_bandwidth = !enabled,
+            Self::Limit { before, after }
+                if current.limit_bandwidth && current.limit_kbps == before && before != after
+                    && (256..=100_000).contains(&after) => current.limit_kbps = after,
+            Self::ScheduleEnabled { enabled, from, to }
+                if (current.schedule, current.schedule_from, current.schedule_to) == (enabled, from, to)
+                    && from < 24 && to < 24 => current.schedule = !enabled,
+            Self::ScheduleHours { from, to, next_from, next_to }
+                if current.schedule && (current.schedule_from, current.schedule_to) == (from, to)
+                    && ((from != next_from) ^ (to != next_to)) && next_from < 24 && next_to < 24 => {
+                current.schedule_from = next_from;
+                current.schedule_to = next_to;
+            }
+            Self::Connections { before, after }
+                if current.connections == before && before != after && (4..=48).contains(&after) => current.connections = after,
+            Self::ShowBits(old) if current.show_bits == old => current.show_bits = !old,
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn bounded_download_pick<T: Copy + Ord>(presets: &[T], current: T, change: ChoiceChange) -> Option<T> {
+    let target = match change {
+        ChoiceChange::Pick(index) => presets.get(index).copied(),
+        ChoiceChange::Step(delta) if delta < 0 => presets.iter().rev().copied().find(|value| *value < current),
+        ChoiceChange::Step(delta) if delta > 0 => presets.iter().copied().find(|value| *value > current),
+        ChoiceChange::Step(_) => None,
+    }?;
+    (target != current).then_some(target)
+}
+
+fn download_hour_pick(current: u8, change: ChoiceChange) -> Option<u8> {
+    const HOURS: [u8; 24] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23];
+    (current < 24).then_some(())?;
+    bounded_download_pick(&HOURS, current, change)
+}
+
+fn commit_download_edit(scope: Option<DownloadScope>, bp: &mut BigPicture, f: &mut Frame,
+    ctx: &egui::Context, edit: DownloadEdit) {
+    if scope.is_some_and(|scope| !scope.owns_row(bp, f) || f.app.exiting || ctx.will_discard()) { return; }
+    with_downloads(f, |d, cx| {
+        let mut latest = d.tv_settings();
+        if edit.apply(&mut latest) {
+            d.tv_apply(cx, latest); // persists the actual window and publishes/reschedules the policy
+            ctx.request_repaint();
+        }
+    });
+}
+
+fn scoped_download_edit(scope: Option<DownloadScope>, edit: DownloadEdit) -> Act {
+    act(move |bp, f, ctx| commit_download_edit(scope, bp, f, ctx, edit))
 }
 
 fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot, scope: Option<DownloadScope>) {
-    use crate::builtin::downloads::download_step;
     let DownloadSnapshot { settings: s, regions, status, view } = snapshot;
     out.extend([
         toggle(
@@ -331,37 +409,29 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             t!("Allow downloads while playing"),
             t!("When disabled, Aurora pauses its own downloads while a game is running."),
             s.while_playing,
-            dl(|d| d.while_playing = !d.while_playing),
+            scoped_download_edit(scope, DownloadEdit::WhilePlaying(s.while_playing)),
         ),
         native_region_row(s.region.clone(), regions, view, status),
-        toggle("dl-limit-bw", t!("Limit bandwidth"), "", s.limit_bandwidth, dl(|d| d.limit_bandwidth = !d.limit_bandwidth)),
+        toggle("dl-limit-bw", t!("Limit bandwidth"), "", s.limit_bandwidth, scoped_download_edit(scope, DownloadEdit::LimitEnabled { enabled: s.limit_bandwidth, kib: s.limit_kbps })),
     ]);
     if s.limit_bandwidth {
         let speeds: &'static [u32] = if client::STANDALONE_ARM {
             &[256, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000]
         } else { &SPEEDS_KBPS };
-        let speed_idx = speeds.iter().position(|x| *x == s.limit_kbps).unwrap_or(0);
-        let shown = shown_download_speed(s.limit_kbps);
+        let before = s.limit_kbps;
         out.push(choice(
             "dl-speed",
             t!("Speed limit"),
             "",
-            shown,
-            if client::STANDALONE_ARM { s.limit_kbps <= speeds[0] } else { speed_idx == 0 },
-            if client::STANDALONE_ARM { s.limit_kbps >= speeds[speeds.len() - 1] } else { speed_idx + 1 >= speeds.len() },
-            menu_step(speeds.iter().map(|&speed| if client::STANDALONE_ARM {
-                format!("{speed} KiB/s")
-            } else { format!("{:.1} MB/s", speed as f32 / 1000.0) }),
-            speeds.iter().position(|speed| *speed == s.limit_kbps), move |_, f, _, change| {
-                with_downloads(f, |d, cx| {
-                    let mut st = d.tv_settings();
-                    st.limit_kbps = match change {
-                        ChoiceChange::Pick(i) => speeds[i],
-                        ChoiceChange::Step(delta) if client::STANDALONE_ARM => download_step(speeds, st.limit_kbps, delta),
-                        ChoiceChange::Step(delta) => step_in(speeds, st.limit_kbps, delta),
-                    };
-                    d.tv_apply(cx, st);
-                });
+            shown_download_speed(before),
+            before <= speeds[0],
+            before >= speeds[speeds.len() - 1],
+            keyed_menu_step(speeds.iter().map(|&speed| (
+                view.key(&format!("limit:{before}:{speed}")), shown_download_speed(speed))),
+            speeds.iter().position(|speed| *speed == before), move |bp, f, ctx, change| {
+                if let Some(after) = bounded_download_pick(speeds, before, change) {
+                    commit_download_edit(scope, bp, f, ctx, DownloadEdit::Limit { before, after });
+                }
             }),
         ));
     }
@@ -373,7 +443,7 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
         };
         (t!("Queue automatic updates only between"), note)
     } else { (t!("Only auto-update games between"), "") };
-    out.push(toggle("dl-schedule", label, note, s.schedule, dl(|d| d.schedule = !d.schedule)));
+    out.push(toggle("dl-schedule", label, note, s.schedule, scoped_download_edit(scope, DownloadEdit::ScheduleEnabled { enabled: s.schedule, from: s.schedule_from, to: s.schedule_to })));
     if s.schedule {
         out.push(choice(
             "dl-from",
@@ -382,13 +452,14 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             hour(s.schedule_from),
             s.schedule_from == 0,
             s.schedule_from == 23,
-            menu_step((0u8..24).map(hour), Some(s.schedule_from as usize), |_, f, _, change| {
-                with_downloads(f, |d, cx| {
-                    let mut st = d.tv_settings();
-                    st.schedule_from = change.index(24, st.schedule_from as usize) as u8;
-                    d.tv_apply(cx, st);
-                });
-            }),
+            keyed_menu_step((0u8..24).map(|h| (view.key(&format!("from:{}:{}:{h}", s.schedule_from, s.schedule_to)), hour(h))),
+                Some(s.schedule_from as usize), move |bp, f, ctx, change| {
+                    if let Some(next_from) = download_hour_pick(s.schedule_from, change) {
+                        commit_download_edit(scope, bp, f, ctx, DownloadEdit::ScheduleHours {
+                            from: s.schedule_from, to: s.schedule_to, next_from, next_to: s.schedule_to,
+                        });
+                    }
+                }),
         ));
         out.push(choice(
             "dl-to",
@@ -397,35 +468,31 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             hour(s.schedule_to),
             s.schedule_to == 0,
             s.schedule_to == 23,
-            menu_step((0u8..24).map(hour), Some(s.schedule_to as usize), |_, f, _, change| {
-                with_downloads(f, |d, cx| {
-                    let mut st = d.tv_settings();
-                    st.schedule_to = change.index(24, st.schedule_to as usize) as u8;
-                    d.tv_apply(cx, st);
-                });
-            }),
+            keyed_menu_step((0u8..24).map(|h| (view.key(&format!("to:{}:{}:{h}", s.schedule_from, s.schedule_to)), hour(h))),
+                Some(s.schedule_to as usize), move |bp, f, ctx, change| {
+                    if let Some(next_to) = download_hour_pick(s.schedule_to, change) {
+                        commit_download_edit(scope, bp, f, ctx, DownloadEdit::ScheduleHours {
+                            from: s.schedule_from, to: s.schedule_to, next_from: s.schedule_from, next_to,
+                        });
+                    }
+                }),
         ));
     }
     if scope.is_none_or(|view| view.expanded) {
-        let conn_idx = CONNECTIONS.iter().position(|x| *x == s.connections).unwrap_or(0);
+        let before = s.connections;
         out.push(choice(
             if scope.is_some() { "dl-advanced-connections" } else { "dl-connections" },
             t!("Parallel connections"),
             "",
-            s.connections.to_string(),
-            if client::STANDALONE_ARM { s.connections <= CONNECTIONS[0] } else { conn_idx == 0 },
-            if client::STANDALONE_ARM { s.connections >= CONNECTIONS[CONNECTIONS.len() - 1] } else { conn_idx + 1 >= CONNECTIONS.len() },
-            menu_step(CONNECTIONS.map(|count| count.to_string()), CONNECTIONS.iter().position(|count| *count == s.connections), |_, f, _, change| {
-                with_downloads(f, |d, cx| {
-                    let mut st = d.tv_settings();
-                    st.connections = match change {
-                        ChoiceChange::Pick(i) => CONNECTIONS[i],
-                        ChoiceChange::Step(delta) if client::STANDALONE_ARM => download_step(&CONNECTIONS, st.connections, delta),
-                        ChoiceChange::Step(delta) => step_in(&CONNECTIONS, st.connections, delta),
-                    };
-                    d.tv_apply(cx, st);
-                });
-            }),
+            before.to_string(),
+            before <= CONNECTIONS[0],
+            before >= CONNECTIONS[CONNECTIONS.len() - 1],
+            keyed_menu_step(CONNECTIONS.map(|count| (view.key(&format!("connections:{before}:{count}")), count.to_string())),
+                CONNECTIONS.iter().position(|count| *count == before), move |bp, f, ctx, change| {
+                    if let Some(after) = bounded_download_pick(&CONNECTIONS, before, change) {
+                        commit_download_edit(scope, bp, f, ctx, DownloadEdit::Connections { before, after });
+                    }
+                }),
         ));
     }
     out.push(toggle(
@@ -433,7 +500,7 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
         t!("Show speeds in bits per second"),
         "",
         s.show_bits,
-        dl(|d| d.show_bits = !d.show_bits),
+        scoped_download_edit(scope, DownloadEdit::ShowBits(s.show_bits)),
     ));
 }
 
@@ -527,6 +594,90 @@ fn append_platform_download_rows(out: &mut Vec<Row>, show_advanced: bool) {
 #[cfg(test)]
 mod extension_availability_tests {
     use super::*;
+
+    #[test]
+    fn w36_download_limit_and_hour_picks_are_bounded_and_reviewed() {
+        let presets = [256, 500, 1_000, 100_000];
+        use ChoiceChange::{Pick, Step};
+        assert_eq!(bounded_download_pick(&presets, 712, Step(-1)), Some(500));
+        assert_eq!(bounded_download_pick(&presets, 712, Step(1)), Some(1_000));
+        assert_eq!(bounded_download_pick(&presets, 256, Step(-1)), None);
+        assert_eq!(bounded_download_pick(&presets, 100_000, Step(2)), None);
+        assert_eq!(bounded_download_pick(&presets, 712, Step(0)), None);
+        assert_eq!(bounded_download_pick(&presets, 712, Pick(99)), None);
+        assert_eq!(bounded_download_pick(&presets, 500, Pick(1)), None);
+        assert_eq!(bounded_download_pick(&presets, 712, Pick(0)), Some(256));
+        assert_eq!(download_hour_pick(23, Step(2)), None);
+        assert_eq!(download_hour_pick(0, Step(-1)), None);
+        assert_eq!(download_hour_pick(23, Pick(0)), Some(0));
+        assert_eq!(download_hour_pick(0, Pick(23)), Some(23));
+        for bad in [Step(0), Pick(24), Pick(usize::MAX), Pick(0)] {
+            assert_eq!(download_hour_pick(0, bad), None);
+        }
+        assert_eq!(download_hour_pick(24, Pick(0)), None);
+        assert_eq!(download_limit_text(256, true), "256 KiB/s");
+        assert_eq!(download_limit_text(100_000, true), "100000 KiB/s");
+        assert_eq!(download_limit_text(256, false), "0.262 MB/s");
+        assert_eq!(download_limit_text(100_000, false), "102.400 MB/s");
+    }
+
+    #[test]
+    fn w36_download_edits_compare_live_field_and_window_without_overwriting_region() {
+        let mut settings = DownloadSettings { region: "42".into(), limit_bandwidth: true,
+            limit_kbps: 712, schedule: true, schedule_from: 23, schedule_to: 7,
+            show_bits: false, connections: 8, ..Default::default() };
+        let speed = DownloadEdit::Limit { before: 712, after: 1_000 };
+        let window = DownloadEdit::ScheduleHours { from: 23, to: 7, next_from: 0, next_to: 7 };
+        settings.region = "43".into(); // a distinct current region change is preserved
+        settings.connections = 16;
+        assert!(speed.apply(&mut settings));
+        assert_eq!((settings.limit_kbps, settings.connections, settings.region.as_str()), (1_000, 16, "43"));
+        assert!(!speed.apply(&mut settings)); // old repeat cannot replay
+        assert!(DownloadEdit::ShowBits(false).apply(&mut settings));
+        assert_eq!(settings.limit_kbps, 1_000); // bit display is not a cap conversion
+        settings.limit_bandwidth = false;
+        assert!(!DownloadEdit::Limit { before: 1_000, after: 256 }.apply(&mut settings));
+        assert!(!DownloadEdit::LimitEnabled { enabled: true, kib: 1_000 }.apply(&mut settings));
+        settings.schedule_to = 6;
+        assert!(!window.apply(&mut settings)); // other boundary changed after opening
+        assert_eq!((settings.schedule_from, settings.schedule_to), (23, 6));
+        assert!(DownloadEdit::ScheduleHours { from: 23, to: 6, next_from: 23, next_to: 23 }.apply(&mut settings));
+        assert_eq!((settings.schedule_from, settings.schedule_to), (23, 23)); // explicit closed window, not wrapped to zero
+        assert!(!DownloadEdit::ScheduleHours { from: 23, to: 23, next_from: 0, next_to: 6 }.apply(&mut settings));
+        settings.schedule = false;
+        assert!(!DownloadEdit::ScheduleHours { from: 23, to: 23, next_from: 0, next_to: 23 }.apply(&mut settings));
+        assert_eq!((settings.region.as_str(), settings.limit_kbps, settings.connections), ("43", 1_000, 16));
+    }
+
+    #[test]
+    fn w36_download_menu_origin_retires_old_enum_and_window_pair() {
+        let first = DownloadScope::next(None, 17, true, 9);
+        let original = DownloadSettings { schedule: true, schedule_from: 23, schedule_to: 7,
+            limit_bandwidth: true, limit_kbps: 712, ..Default::default() };
+        let rows = |settings: DownloadSettings, view: DownloadScope| {
+            assemble_download_rows(true, Some(DownloadSnapshot { settings, regions: vec![], status: RegionProbeStatus::Empty, view }),
+                Some(view), None, |_, _| {})
+        };
+        let menu = |rows: &[Row], name: &str| rows.iter().find_map(|r| match r {
+            Row::Choice { key, step, .. } if key == name => step.menu.clone(),
+            _ => None,
+        }).expect("real listed choice");
+        let a = rows(original.clone(), first);
+        let from = menu(&a, "dl-from");
+        assert_eq!(from.entries.len(), 24);
+        assert_eq!(from.selected, Some(23));
+        assert_eq!(from.entries[0].1, "00:00");
+        assert_eq!(from.entries[23].1, "23:00");
+        assert_eq!(menu(&a, "dl-speed").selected, None); // custom rate is not silently preset zero
+        let mut changed = original.clone(); changed.schedule_to = 6;
+        assert_ne!(from, menu(&rows(changed, first), "dl-from"));
+        let relogin = DownloadScope::next(Some(first), 17, true, 10);
+        assert_ne!(menu(&a, "dl-speed"), menu(&rows(original.clone(), relogin), "dl-speed"));
+        let mut changed_rate = original.clone(); changed_rate.limit_kbps = 713;
+        assert_ne!(menu(&a, "dl-speed"), menu(&rows(changed_rate, first), "dl-speed"));
+        let mut bits = original; bits.show_bits = !bits.show_bits;
+        assert_eq!(menu(&a, "dl-speed"), menu(&rows(bits, first), "dl-speed"));
+    }
 
     #[test]
     fn ui_w07_downloads_policy_uses_two_choices_and_keeps_exception_navigation() {
@@ -1456,17 +1607,6 @@ pub(super) fn with_downloads<R>(f: &mut Frame, g: impl FnOnce(&mut Downloads, &m
         actions: &mut *f.actions,
     };
     app.registry.with_ext::<Downloads, R>("downloads", env, g)
-}
-
-/// Change the download settings (the Downloads page applies them).
-pub(super) fn dl(change: impl FnOnce(&mut DownloadSettings) + 'static) -> Act {
-    act(move |_, f, _| {
-        with_downloads(f, |d, cx| {
-            let mut s = d.tv_settings();
-            change(&mut s);
-            d.tv_apply(cx, s);
-        });
-    })
 }
 
 pub(super) fn load_storage_prefs_from_disk() -> StorageUiPrefs {
