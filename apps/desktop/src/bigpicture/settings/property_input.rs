@@ -111,6 +111,68 @@ pub(in crate::bigpicture) fn property_input_connections(
     counts
 }
 
+/// The displayed value is an expected-value fence, not optimistic state.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) enum PropertyCommit<E> {
+    Unchanged,
+    Verified,
+    Stale,
+    Failed(E),
+    Unverified,
+}
+
+pub(in crate::bigpicture) fn commit_property_value<T: PartialEq, E>(
+    displayed: &T,
+    current: Option<T>,
+    wanted: T,
+    save_and_read: impl FnOnce(&T) -> Result<Option<T>, E>,
+) -> PropertyCommit<E> {
+    if current.as_ref() != Some(displayed) {
+        return PropertyCommit::Stale;
+    }
+    if &wanted == displayed {
+        return PropertyCommit::Unchanged;
+    }
+    match save_and_read(&wanted) {
+        Ok(Some(value)) if value == wanted => PropertyCommit::Verified,
+        Ok(_) => PropertyCommit::Unverified,
+        Err(error) => PropertyCommit::Failed(error),
+    }
+}
+
+#[test]
+fn w38_property_commit_refuses_stale_and_does_not_retry_or_claim_failed_write() {
+    use std::cell::Cell;
+    let value = Cell::new((1280, true));
+    let calls = Cell::new(0);
+    let expected = value.get();
+    let wanted = (1920, true);
+    let stale = commit_property_value(&expected, Some((800, true)), wanted, |_| -> Result<Option<(i32, bool)>, &str> {
+        panic!("stale selection must not write")
+    });
+    assert_eq!(stale, PropertyCommit::Stale);
+    let failed = commit_property_value(&expected, Some(value.get()), wanted, |_| {
+        calls.set(calls.get() + 1);
+        Err("writer rejected")
+    });
+    assert_eq!(failed, PropertyCommit::Failed("writer rejected"));
+    assert_eq!(value.get(), expected);
+    let saved = commit_property_value(&expected, Some(value.get()), wanted, |next| {
+        calls.set(calls.get() + 1);
+        value.set(*next);
+        Ok::<_, &str>(Some(value.get()))
+    });
+    assert_eq!(saved, PropertyCommit::Verified);
+    assert_eq!(value.get(), wanted);
+    assert_eq!(calls.get(), 2);
+    let unverified = commit_property_value(&wanted, Some(value.get()), (800, false), |_| {
+        calls.set(calls.get() + 1);
+        Ok::<_, &str>(Some((800, true)))
+    });
+    assert_eq!(unverified, PropertyCommit::Unverified);
+    assert_eq!(calls.get(), 3, "unknown outcome must not trigger an inverse write");
+}
+
 /// Called after the game/tab/owner scope has been validated. Both runtime
 /// indexes must read back the requested mode. The outer application owns the
 /// later disk flush; this is not a disk receipt.

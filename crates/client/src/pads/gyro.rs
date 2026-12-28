@@ -963,10 +963,22 @@ impl FreshSdlRates {
             MotionClock::SdlDevice => 1,
             MotionClock::Evdev(_) => return false,
         };
-        if sample.ns <= self.high_water[lane] {
+        let prior = self.high_water[lane];
+        if sample.ns <= prior {
+            // Identical reports are ordinary replay: never refresh their age.
+            // A reversal of the currently selected clock, however, retires
+            // the held absolute reading and every relative/calibration lease.
+            // Keep its high water so the reversal cannot revive old packets.
+            if sample.ns < prior && self.live.is_some_and(|(_, current)| current.clock == sample.clock) {
+                self.discontinuity = true;
+                self.discard();
+            }
             return false;
         }
         self.high_water[lane] = sample.ns;
+        if prior != 0 && std::time::Duration::from_nanos(sample.ns - prior) >= super::GYRO_REPORT_MAX_AGE {
+            self.discontinuity = true;
+        }
         if !sample.degrees_per_second.iter().all(|v| v.is_finite()) {
             self.discontinuity = true;
             self.discard();
@@ -1011,6 +1023,16 @@ impl FreshSdlRates {
     }
 }
 
+/// A physical activation edge is sampled after device events have been drained.
+/// The batch containing that edge may therefore predate the press itself.
+#[derive(Default, Clone, Copy)]
+enum LiveActivation {
+    #[default]
+    WaitingGate,
+    WaitingFresh,
+    Active,
+}
+
 /// One processor and relative remainder per live connection, never per model
 /// or slot. No input samples are persisted here.
 #[derive(Default)]
@@ -1018,7 +1040,11 @@ pub(super) struct AimStream {
     context: Option<model::AppId>,
     processor: Option<GyroProcessor>,
     stamp: Option<(MotionClock, u64)>,
+    // The current clock's high water survives motion resets, unlike the
+    // integration anchor: a stale report cannot seed a fresh activation.
+    high_water: Option<(MotionClock, u64)>,
     remainder: [f64; 2],
+    live_activation: LiveActivation,
 }
 
 impl AimStream {
@@ -1027,6 +1053,7 @@ impl AimStream {
         let changed = self.context != Some(game) || self.processor != next;
         if changed {
             self.reset_motion();
+            self.live_activation = LiveActivation::WaitingGate;
             self.context = Some(game);
             self.processor = next;
         }
@@ -1036,6 +1063,38 @@ impl AimStream {
     pub fn reset_motion(&mut self) {
         self.stamp = None;
         self.remainder = [0.0; 2];
+    }
+
+    /// Admit both real output modes only under the current scope and a live
+    /// physical activation. Do not project a held report on a re-press or
+    /// integrate the batch that was queued before a newly observed press.
+    /// Once active, a current held absolute reading may remain live until the
+    /// reader's existing timed-report expiry; no fake motion is manufactured.
+    pub fn admit_live(&mut self, owned: bool, fresh: bool, trigger: GyroTriggerState) -> bool {
+        let config = self.processor.as_ref().map(GyroProcessor::config);
+        let Some(config) = config.filter(|cfg| owned && cfg.behavior.is_enabled() && cfg.activation_active(trigger)) else {
+            self.live_activation = LiveActivation::WaitingGate;
+            self.reset_motion();
+            return false;
+        };
+        match self.live_activation {
+            LiveActivation::WaitingGate => {
+                self.reset_motion();
+                if config.activation == GyroActivation::AlwaysOn && fresh {
+                    self.live_activation = LiveActivation::Active;
+                    true
+                } else {
+                    self.live_activation = LiveActivation::WaitingFresh;
+                    false
+                }
+            }
+            LiveActivation::WaitingFresh if fresh => {
+                self.live_activation = LiveActivation::Active;
+                true
+            }
+            LiveActivation::WaitingFresh => false,
+            LiveActivation::Active => true,
+        }
     }
 
     /// Stick/D-pad are absolute projections of the current calibrated reading.
@@ -1060,28 +1119,79 @@ impl AimStream {
         }
     }
 
-    pub fn relative(&mut self, sample: TimedRate, trigger: GyroTriggerState) -> crate::vpad::RelativeMotion {
+    pub fn relative_batch(
+        &mut self,
+        samples: impl Iterator<Item = TimedRate>,
+        trigger: GyroTriggerState,
+    ) -> crate::vpad::RelativeMotion {
+        let mut relative = crate::vpad::RelativeMotion::default();
+        for sample in samples {
+            let (output, discontinuity) = self.relative_step(sample, trigger);
+            if discontinuity {
+                // A delivery can contain both sides of a stall. Do not
+                // forward counts accumulated before the new anchor.
+                relative = Default::default();
+            }
+            relative.accumulate(output);
+        }
+        relative
+    }
+
+    #[cfg(test)]
+    fn relative(&mut self, sample: TimedRate, trigger: GyroTriggerState) -> crate::vpad::RelativeMotion {
+        self.relative_step(sample, trigger).0
+    }
+
+    fn relative_step(
+        &mut self,
+        sample: TimedRate,
+        trigger: GyroTriggerState,
+    ) -> (crate::vpad::RelativeMotion, bool) {
         let zero = crate::vpad::RelativeMotion::default();
         if !self.begin_relative(true, trigger) {
-            return zero;
+            return (zero, true);
         }
-        if sample.ns == 0 || !sample.degrees_per_second.iter().all(|v| v.is_finite()) {
+        if sample.ns == 0 {
             self.reset_motion();
-            return zero;
+            return (zero, true);
+        }
+        // Preserve ordinary duplicate tolerance, but a strict reversal is a
+        // discontinuity. Drop its fraction and require another forward anchor
+        // without ever rewinding the clock's high water.
+        let mut clock_changed = false;
+        if let Some((clock, ns)) = self.high_water {
+            if clock == sample.clock {
+                if sample.ns == ns { return (zero, false); }
+                if sample.ns < ns {
+                    self.reset_motion();
+                    return (zero, true);
+                }
+            } else {
+                self.reset_motion();
+                clock_changed = true;
+            }
+        }
+        self.high_water = Some((sample.clock, sample.ns));
+        if !sample.degrees_per_second.iter().all(|v| v.is_finite()) {
+            self.reset_motion();
+            return (zero, true);
         }
         let previous = self.stamp;
-        // Stale/replayed records cannot move or rewind this connection's clock.
-        if matches!(previous, Some((clock, ns)) if clock == sample.clock && sample.ns <= ns) {
-            return zero;
-        }
         self.stamp = Some((sample.clock, sample.ns));
-        let Some((clock, ns)) = previous else { return zero; };
-        let delta = std::time::Duration::from_nanos(
-            if clock == sample.clock { sample.ns - ns } else { 0 },
-        );
-        if delta.is_zero() || delta > std::time::Duration::from_secs_f32(MAX_DT_SECS) {
+        if clock_changed { return (zero, true); }
+        let Some((clock, ns)) = previous else { return (zero, false); };
+        if clock != sample.clock {
             self.remainder = [0.0; 2];
-            return zero;
+            return (zero, true);
+        }
+        let delta = std::time::Duration::from_nanos(sample.ns - ns);
+        // A fresh receipt is not proof that adjacent source timestamps are
+        // contiguous: SDL can drain both events in the same poll.
+        if delta.is_zero() || delta >= super::GYRO_REPORT_MAX_AGE
+            || delta > std::time::Duration::from_secs_f32(MAX_DT_SECS)
+        {
+            self.remainder = [0.0; 2];
+            return (zero, true);
         }
         match self.processor.as_ref().expect("active relative processor").step(
             sample.degrees_per_second, trigger, delta.as_secs_f32(),
@@ -1090,13 +1200,15 @@ impl AimStream {
                 let [x, y] = [dx, dy].map(f64::from);
                 self.remainder[0] += x;
                 self.remainder[1] += y;
-                let counts = self.remainder.map(|v| v.round() as i32);
+                // With ties-away, an exact half count leaves the opposite
+                // half behind, so a stationary frame emits and flips it again.
+                let counts = self.remainder.map(|v| v.round_ties_even() as i32);
                 for (remainder, count) in self.remainder.iter_mut().zip(counts) {
                     *remainder -= f64::from(count);
                 }
-                crate::vpad::RelativeMotion { dx: counts[0], dy: counts[1] }
+                (crate::vpad::RelativeMotion { dx: counts[0], dy: counts[1] }, false)
             }
-            _ => zero,
+            _ => (zero, false),
         }
     }
 }
@@ -1479,6 +1591,73 @@ mod tests {
         let mut replacement = AimStream::default();
         replacement.configure(4, Some(mouse_cfg()), GyroBias::default());
         assert!(replacement.relative(sample(820, MotionClock::Evdev(1)), input).is_empty());
+    }
+
+    #[test]
+    fn w37_mouse_half_count_is_quiet_at_calibrated_neutral_and_preserves_subcounts() {
+        let mut aim = AimStream::default();
+        let neutral = [1., -2., 0.];
+        aim.configure(42, Some(mouse_cfg()), GyroBias {
+            offset_deg_s: neutral,
+            calibrated: true,
+        });
+        let input = GyroTriggerState::default();
+        let sample = |tick, rate| motion(1 + tick * 125_000_000_u64, MotionClock::Sdl, rate);
+        assert!(aim.relative(sample(0, neutral), input).is_empty());
+        assert_eq!(aim.relative(sample(1, [13., -14., 0.]), input),
+            crate::vpad::RelativeMotion { dx: 2, dy: -2 });
+        for tick in 2..=4 {
+            assert!(aim.relative(sample(tick, neutral), input).is_empty());
+        }
+        let counts = aim.relative_batch((5..=9).map(|tick| sample(tick, [1., -4., 0.])), input);
+        assert_eq!(counts, crate::vpad::RelativeMotion { dx: 1, dy: 0 });
+    }
+
+    #[test]
+    fn w37_mode_switch_preserves_calibrated_neutral_without_replaying_mouse_fraction() {
+        let mut aim = AimStream::default();
+        let bias = GyroBias { offset_deg_s: [2., -3., 0.], calibrated: true };
+        let move_rate = [2., -11., 0.];
+        let input = GyroTriggerState::default();
+        let cfg = mouse_cfg();
+        let sample = |tick| motion(1 + tick * 50_000_000_u64, MotionClock::SdlDevice, move_rate);
+        aim.configure(42, Some(cfg), bias);
+        assert!(aim.relative(sample(0), input).is_empty());
+        assert!(aim.relative(sample(1), input).is_empty()); // 0.4 count retained
+        assert!(aim.configure(42, Some(GyroConfig { behavior: GyroBehavior::AsLeftStick, ..cfg }), bias));
+        assert_eq!(aim.gamepad(Some(bias.offset_deg_s), input),
+            Some(GyroOutput::LeftStick { x: 0., y: 0. }));
+        assert!(matches!(aim.gamepad(Some(move_rate), input), Some(GyroOutput::LeftStick { x, .. }) if x > 0.));
+        assert!(aim.relative(sample(2), input).is_empty());
+        assert!(aim.configure(42, Some(cfg), bias));
+        assert!(aim.gamepad(Some(move_rate), input).is_none());
+        assert!(aim.relative(sample(3), input).is_empty());
+        assert!(aim.relative(sample(4), input).is_empty());
+        assert_eq!(aim.relative(sample(5), input).dx, 1);
+    }
+
+    #[test]
+    fn w37_sdl_batch_drops_pre_gap_counts_and_anchors_at_freshness_limit() {
+        for clock in [MotionClock::Sdl, MotionClock::SdlDevice] {
+            for gap_ns in [150_000_000_u64, 200_000_000] {
+                let mut aim = AimStream::default();
+                aim.configure(42, Some(mouse_cfg()), GyroBias::default());
+                let input = GyroTriggerState::default();
+                let sample = |ns, speed| motion(ns, clock, [0., -speed, 0.]);
+                let restart = 51_000_000 + gap_ns;
+                // Build a fraction in a previous pass, then build a whole
+                // count before a gap in this delivery. Both must be dropped.
+                assert!(aim.relative(sample(1_000_000, 8.), input).is_empty());
+                assert!(aim.relative(sample(41_000_000, 8.), input).is_empty());
+                let delta = aim.relative_batch([
+                    sample(51_000_000, 100.),
+                    sample(restart, 100.),
+                    sample(restart + 40_000_000, 8.),
+                ].into_iter(), input);
+                assert!(delta.is_empty());
+                assert_eq!(aim.relative(sample(restart + 80_000_000, 8.), input).dx, 1);
+            }
+        }
     }
 
     #[test]
@@ -1953,6 +2132,76 @@ mod tests {
             assert_eq!(GyroConfig { activation_button_mask: mask, ..Default::default() }.clamped().activation_button_mask, 0);
             assert!(!GyroTriggerState::from_live_input(&live, false, mask).button_hold);
         }
+    }
+
+    #[test]
+    fn w39_live_activation_repress_and_profile_calibration_wait_for_fresh_motion() {
+        let cfg = GyroConfig { behavior: GyroBehavior::AsMouse, activation: GyroActivation::ButtonHold,
+            activation_button_mask: 0x1000, mouse_counts_per_deg: 1., deadzone_deg_s: 0., ..Default::default() };
+        let held=GyroTriggerState {button_hold:true,..Default::default()};
+        let release=GyroTriggerState::default();
+        let mut aim=AimStream::default();
+        let at=|ms,rate| motion(ms*1_000_000,MotionClock::SdlDevice,rate);
+        let rate=[0.,-8.,0.];
+        aim.configure(42,Some(cfg),GyroBias::default());
+        assert!(!aim.admit_live(true,true,held)); // activation batch is not contemporaneous proof
+        assert!(!aim.admit_live(true,false,held));
+        assert!(aim.admit_live(true,true,held));
+        assert!(aim.relative(at(100u64,rate),held).is_empty());
+        assert!(aim.relative(at(150,rate),held).is_empty()); // 0.4 count
+        assert!(!aim.admit_live(true,false,release));
+        assert_eq!(aim.remainder,[0.;2]);
+        assert!(!aim.admit_live(true,true,held));
+        assert!(!aim.admit_live(true,false,held));
+        assert!(aim.admit_live(true,true,held));
+        assert!(aim.relative(at(150,rate),held).is_empty()); // cached duplicate
+        assert!(aim.relative(at(200,rate),held).is_empty()); // fresh anchor
+        assert!(aim.relative(at(250,rate),held).is_empty()); // no old fraction
+        assert_eq!(aim.relative(at(300,rate),held).dx,1); // sustained rotation still maps
+        let bias=GyroBias {offset_deg_s:rate,calibrated:true};
+        assert!(aim.configure(42,Some(GyroConfig {sensitivity:2.,..cfg}),bias));
+        assert!(!aim.admit_live(true,true,held)); // config/calibration boundary
+        assert!(aim.admit_live(true,true,held));
+        assert!(aim.relative(at(350,rate),held).is_empty());
+        assert!(aim.relative(at(400,rate),held).is_empty()); // stationary corrected bias
+        assert!(!aim.admit_live(false,true,held)); // disconnect or lost focus
+        assert!(!aim.admit_live(true,true,held)); // reconnected owner must re-anchor
+        assert!(aim.admit_live(true,true,held));
+        assert!(aim.relative(motion(1,MotionClock::Evdev(9),rate),held).is_empty());
+    }
+
+    #[test]
+    fn w39_reversed_clock_neutralizes_held_absolute_and_clears_relative_fraction() {
+        use std::time::{Duration,Instant};
+        let epoch=Instant::now();
+        let at=|ms: u64| motion(ms*1_000_000,MotionClock::SdlDevice,[0.,-8.,0.]);
+        let mut cache=FreshSdlRates::default();
+        let mut aim=AimStream::default();
+        let trigger=GyroTriggerState::default();
+        aim.configure(42,Some(mouse_cfg()),GyroBias::default());
+        assert!(cache.accept(at(10),epoch));
+        assert!(aim.relative(at(10),trigger).is_empty());
+        assert!(cache.accept(at(60),epoch+Duration::from_millis(50)));
+        assert!(aim.relative(at(60),trigger).is_empty()); // +0.4
+        assert!(!cache.accept(at(60),epoch+Duration::from_millis(51)));
+        assert!(cache.current(epoch+Duration::from_millis(51)).is_some()); // exact duplicate is harmless
+        assert!(!cache.accept(at(40),epoch+Duration::from_millis(52)));
+        assert!(cache.take_discontinuity());
+        assert!(cache.current(epoch+Duration::from_millis(52)).is_none());
+        assert!(aim.relative(at(40),trigger).is_empty());
+        assert_eq!(aim.remainder,[0.;2]);
+        assert!(aim.relative(at(55),trigger).is_empty()); // cannot rewind
+        assert!(!cache.accept(at(55),epoch+Duration::from_millis(53)));
+        assert!(cache.current(epoch+Duration::from_millis(53)).is_none());
+        assert!(cache.accept(at(100),epoch+Duration::from_millis(54)));
+        assert!(aim.relative(at(100),trigger).is_empty()); // new anchor, no jump
+        assert!(aim.relative(at(150),trigger).is_empty());
+        assert_eq!(aim.relative(at(200),trigger).dx,1);
+        assert!(cache.accept(at(300),epoch+Duration::from_millis(55)));
+        assert!(cache.take_discontinuity()); // forward clock leap, even if recently received
+        assert!(aim.relative(at(400),trigger).is_empty()); // integration never bridges gap
+        assert!(aim.relative(at(450),trigger).is_empty());
+        assert_eq!(aim.relative(at(500),trigger).dx,1);
     }
 
     #[test]

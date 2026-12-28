@@ -799,13 +799,19 @@ struct ScanScope {
 }
 
 type VolumeIdentities = std::collections::BTreeMap<PathBuf, storage_details::MountInstance>;
-type ScanOutput = Result<(Vec<StorageEntry>, Option<u64>, Vec<local::LibraryCandidate>, VolumeIdentities), ()>;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+type InstallDriveIdentity = local::odin_storage::LibraryId;
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+type InstallDriveIdentity = PathBuf;
+type InstallDriveIdentities = std::collections::BTreeMap<PathBuf, InstallDriveIdentity>;
+type ScanOutput = Result<(Vec<StorageEntry>, Option<u64>, Vec<local::LibraryCandidate>,
+    VolumeIdentities, InstallDriveIdentities), ()>;
 
 enum ProbePhase {
     Idle,
     Scanning(mpsc::Receiver<ScanOutput>),
     Failed,
-    Ready { cache_size: Option<u64>, identities: VolumeIdentities },
+    Ready { cache_size: Option<u64>, identities: VolumeIdentities, installable: InstallDriveIdentities },
 }
 
 struct StorageProbe {
@@ -941,7 +947,7 @@ fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now
     };
     if let Some(result) = result {
         scan.phase = match result {
-            Ok((entries, cache_size, candidates, identities)) => {
+            Ok((entries, cache_size, candidates, identities, installable)) => {
                 // The receiver belongs to this single generation and is dropped
                 // before accepting a replacement root list or mount table.
                 let receipt = Instant::now().max(scan.ticket + Duration::from_nanos(1));
@@ -951,7 +957,7 @@ fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now
                 scan.ticket = receipt;
                 bp.settings.storage_cache = Some((receipt, entries, cache_size.unwrap_or(0)));
                 ctx.data_mut(|d| d.insert_temp(Id::unique(LIBRARY_CANDIDATES), Arc::clone(&candidates)));
-                ProbePhase::Ready { cache_size, identities }
+                ProbePhase::Ready { cache_size, identities, installable }
             }
             Err(()) => ProbePhase::Failed,
         };
@@ -1024,9 +1030,20 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     RootStorageState::Ready => unreachable!(),
                 }.into(),
             });
+            let note = if other == RootStorageState::Scanning {
+                t!("Scanning…").to_owned()
+            } else {
+                default_install_drive_unavailable_note()
+            };
+            let value = install_drive_value::<InstallDriveIdentity>(&[],
+                bp.settings.storage_prefs.default_library_path.as_deref(), &[]);
+            out.push(unavailable_install_drive(&note, value));
             None
         }
     };
+    if close_stale_install_drive_menu(bp, ctx, &out) {
+        f.actions.push(Action::Toast(default_install_drive_unavailable_note()));
+    }
 
     out.push(Row::Info {
         label: t!("Picture cache").into(),
@@ -1051,6 +1068,174 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     out
 }
 
+const DEFAULT_INSTALL_DRIVE_ROW: &str = "storage-default-drive";
+
+fn default_install_drive_unavailable_note() -> String {
+    format!("{} · {}", t!("Drive unavailable"), t!("Refresh storage info"))
+}
+
+fn unavailable_install_drive(note: &str, value: String) -> Row {
+    // The shared Steam renderer can open Some(empty). Keep the row as a
+    // disabled, focusable value, but supply no menu while editing is unsafe.
+    choice(DEFAULT_INSTALL_DRIVE_ROW, t!("Default install drive"), note, value,
+        true, true, step_act(|_, _, _, _| {}))
+}
+
+fn close_stale_install_drive_menu(bp: &mut BigPicture, ctx: &egui::Context, rows: &[Row]) -> bool {
+    let Some((origin, _)) = &bp.settings.listed_dropdown.opened else { return false };
+    if origin.section != STORAGE
+        || origin.row != Id::unique(("bp-set-row", STORAGE, DEFAULT_INSTALL_DRIVE_ROW))
+    {
+        return false;
+    }
+    let still_current = rows.iter().any(|row| matches!(row,
+        Row::Choice { key, label, value, step, .. }
+            if key == DEFAULT_INSTALL_DRIVE_ROW && label == &origin.title && value == &origin.value
+                && step.menu.as_ref().is_some_and(|menu| !menu.entries.is_empty() && menu == &origin.options)
+    ));
+    if still_current { return false; }
+    let Some((section, row)) = bp.settings.listed_dropdown.close(ctx) else { return false };
+    restore_listed_choice(bp, section, row);
+    true
+}
+
+#[derive(Clone)]
+struct InstallDriveChoice<T> {
+    root: PathBuf,
+    label: String,
+    identity: T,
+    receipt: Instant,
+}
+
+fn install_drive_catalog<T: Clone>(
+    receipt: Instant, entries: &[StorageEntry], labels: &[(String, String)],
+    admitted: &std::collections::BTreeMap<PathBuf, T>,
+) -> Vec<InstallDriveChoice<T>> {
+    entries.iter().zip(labels).filter_map(|(entry, (_, label))| {
+        if !storage_details::entry_is_observed(entry)
+            || entries.iter().filter(|other| other.path == entry.path).count() != 1 { return None; }
+        Some(InstallDriveChoice { root: entry.path.clone(), label: label.clone(),
+            identity: admitted.get(&entry.path)?.clone(), receipt })
+    }).collect()
+}
+
+fn install_drive_selected<T>(catalog: &[InstallDriveChoice<T>], saved: Option<&str>) -> Option<usize> {
+    saved.and_then(|saved| catalog.iter().position(|choice| choice.root.display().to_string() == saved))
+}
+
+fn install_drive_value<T>(catalog: &[InstallDriveChoice<T>], saved: Option<&str>,
+    labels: &[(String, String)]) -> String {
+    if let Some(selected) = install_drive_selected(catalog, saved) {
+        return catalog[selected].label.clone();
+    }
+    match saved {
+        Some(saved) => {
+            let label = labels.iter().find(|(path, _)| path == saved).map(|(_, label)| label.as_str()).unwrap_or(saved);
+            format!("{label} · {}", t!("Drive unavailable"))
+        }
+        None if catalog.is_empty() => t!("Drive unavailable").into(),
+        None => t!("Automatic").into(),
+    }
+}
+
+fn install_drive_receipt_matches<T: PartialEq>(choice: &InstallDriveChoice<T>, receipt: Instant,
+    admitted: &std::collections::BTreeMap<PathBuf, T>) -> bool {
+    choice.receipt == receipt && admitted.get(&choice.root) == Some(&choice.identity)
+}
+
+fn install_drive_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    choice: &InstallDriveChoice<InstallDriveIdentity>) -> bool {
+    if f.app.exiting || bp.in_game() || storage_job_active(ctx, EJECT_JOB)
+        || !crate::bigpicture::handoff::focused(ctx)
+        || !live_storage_receipt(bp, f, ctx, choice.receipt, &choice.root) { return false; }
+    let Some(state) = storage_probe_state(ctx) else { return false };
+    let scan = state.lock().unwrap_or_else(|err| err.into_inner());
+    matches!(&scan.phase, ProbePhase::Ready { installable, .. }
+        if install_drive_receipt_matches(choice, scan.ticket, installable))
+}
+
+enum InstallDrivePick {
+    Ignore,
+    Reject,
+    Save(StorageUiPrefs),
+}
+
+fn resolve_install_drive_pick<T>(
+    catalog: &[InstallDriveChoice<T>], selected: Option<usize>, change: ChoiceChange,
+    mut current: impl FnMut(&InstallDriveChoice<T>) -> bool,
+    recheck: impl FnOnce(&InstallDriveChoice<T>) -> bool,
+) -> InstallDrivePick {
+    // Only an exact confirmed option may write; stale ordinals and step
+    // actions cannot silently choose another disk.
+    let ChoiceChange::Pick(index) = change else { return InstallDrivePick::Ignore };
+    let Some(target) = catalog.get(index) else { return InstallDrivePick::Reject };
+    if !current(target) { return InstallDrivePick::Reject; }
+    if selected == Some(index) { return InstallDrivePick::Ignore; }
+    if !recheck(target) || !current(target) { return InstallDrivePick::Reject; }
+    InstallDrivePick::Save(StorageUiPrefs { default_library_path: Some(target.root.display().to_string()) })
+}
+
+fn default_drive_rejected(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) {
+    f.actions.push(Action::Toast(default_install_drive_unavailable_note()));
+    if bp.page() == Page::Settings && bp.settings.section == STORAGE && !f.app.demo && !f.app.exiting {
+        // Release the stale dropdown's receipt and return to a fresh probe.
+        // Refresh is read-only; neither the saved preference nor a fallback
+        // library is assigned as part of this rejection.
+        reset_storage_probe(bp, ctx);
+        f.actions.push(Action::ReloadLocal);
+    }
+}
+
+fn append_default_install_drive(
+    out: &mut Vec<Row>, bp: &BigPicture, ctx: &egui::Context, receipt: Instant,
+    entries: &[StorageEntry], labels: &[(String, String)],
+) {
+    let admitted = storage_probe_state(ctx).and_then(|state| {
+        let scan = state.lock().unwrap_or_else(|err| err.into_inner());
+        match &scan.phase {
+            ProbePhase::Ready { installable, .. } if scan.ticket == receipt => Some(installable.clone()),
+            _ => None,
+        }
+    }).unwrap_or_default();
+    let catalog = if bp.in_game() || storage_job_active(ctx, EJECT_JOB) {
+        Vec::new()
+    } else {
+        install_drive_catalog(receipt, entries, labels, &admitted)
+    };
+    let expected = bp.settings.storage_prefs.clone();
+    let saved = expected.default_library_path.as_deref();
+    let selected = install_drive_selected(&catalog, saved);
+    let value = install_drive_value(&catalog, saved, labels);
+    let title = t!("Default install drive");
+    let note = if catalog.is_empty() || saved.is_some() && selected.is_none() {
+        default_install_drive_unavailable_note()
+    } else { t!("Preferred Aurora library folder for new game installations.").to_owned() };
+    if catalog.is_empty() || (catalog.len() == 1 && selected == Some(0)) {
+        out.push(unavailable_install_drive(&note, value));
+        return;
+    }
+    let choices = catalog.iter().map(|choice| (
+        format!("{receipt:?}:{saved:?}:{}", storage_details::entry_key(&choice.root)), choice.label.clone(),
+    )).collect::<Vec<_>>();
+    out.push(choice(DEFAULT_INSTALL_DRIVE_ROW, title, &note, value,
+        selected == Some(0), selected == Some(catalog.len() - 1),
+        keyed_menu_step(choices, selected, move |bp, f, ctx, change| {
+            let prefs = match resolve_install_drive_pick(&catalog, selected, change,
+                |target| install_drive_current(bp, f, ctx, target) && bp.settings.storage_prefs == expected,
+                // Native read-only preflight only on explicit user action, never
+                // on the renderer's candidate projection.
+                |target| recheck_install_drive(&target.root, &target.identity),
+            ) {
+                InstallDrivePick::Ignore => return,
+                InstallDrivePick::Reject => { default_drive_rejected(bp, f, ctx); return; }
+                InstallDrivePick::Save(prefs) => prefs,
+            };
+            let result = save_storage_prefs_to_disk(&prefs);
+            if result.is_ok() { bp.settings.storage_prefs = prefs; }
+            report_settings_save("storage", result, |action| f.actions.push(action));
+        })));
+}
+
 fn append_storage_volume(
     out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context, receipt: Instant,
     entries: &[StorageEntry],
@@ -1068,6 +1253,7 @@ fn append_storage_volume(
         let indexed = volume_keys(ctx, receipt, entries);
         let Some(chosen) = choose_volume(&indexed, bp.settings.storage_volume_view.as_ref(), default) else {
             out.push(Row::Info { label: t!("Storage volume").into(), value: t!("Drive unavailable").into() });
+            append_default_install_drive(out, bp, ctx, receipt, entries, &options);
             return None;
         };
         let tabs = indexed.iter().map(|(i, key)| {
@@ -1128,6 +1314,7 @@ fn append_storage_volume(
     let valid = storage_details::append_observed_rows(out, ctx, &selected, snapshot,
         |copy| Act::InspectStorageCopy(copy.clone()));
     if !valid {
+        append_default_install_drive(out, bp, ctx, receipt, entries, &options);
         return None;
     }
     let drive_label = entry.mount_summary.kind.label(locale);
@@ -1135,22 +1322,7 @@ fn append_storage_volume(
         append_storage_media_rows(out, bp, f, ctx, &selected);
     }
     out.push(storage_details_entry_row_for(selected, entry, drive_label));
-    if entries.len() > 1 {
-        let path_labels = options.iter().map(|(_, label)| label.clone()).collect::<Vec<_>>();
-        let choices = options.into_iter().map(|(_, label)| label).collect::<Vec<_>>();
-        let current = default.unwrap_or(0);
-        out.push(choice("storage-default-drive", t!("Default install drive"),
-            t!("Preferred Aurora library folder for new game installations."),
-            path_labels[current].clone(), current == 0, current + 1 == paths.len(),
-            menu_step(choices, Some(current), move |bp, f, ctx, change| {
-                let next = change.index(paths.len(), current);
-                if Some(next) == default || !live_storage_receipt(bp, f, ctx, receipt, &paths[next]) { return; }
-                let prefs = StorageUiPrefs { default_library_path: Some(paths[next].display().to_string()) };
-                let result = save_storage_prefs_to_disk(&prefs);
-                if result.is_ok() { bp.settings.storage_prefs = prefs; }
-                report_settings_save("storage", result, |action| f.actions.push(action));
-            })));
-    }
+    append_default_install_drive(out, bp, ctx, receipt, entries, &options);
 
     if storage_job_active(ctx, EJECT_JOB) {
         out.push(Row::Info { label: t!("Eject removable drive").into(), value: t!("Ejecting…").into() });
@@ -1824,6 +1996,40 @@ fn measured_picture_cache() -> std::io::Result<u64> {
     })
 }
 
+// Install candidates need an existing writable library, not just a registered
+// path or a readable parent mount. This probe runs in the existing scan worker.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn observe_install_drive(root: &std::path::Path, mount: Option<&storage_details::MountInstance>)
+    -> Option<InstallDriveIdentity> {
+    let mount = mount?;
+    let (_, _, expected_mount) = mountinfo_record(&mount.mount)?;
+    let (identity, _) = local::odin_storage::preview(root, Some(&expected_mount)).ok()?;
+    if identity.canonical_root() != mount.canonical || identity.mount_point() != expected_mount
+        || identity.check(root, &identity).is_err() { return None; }
+    Some(identity)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn observe_install_drive(root: &std::path::Path, _mount: Option<&storage_details::MountInstance>)
+    -> Option<InstallDriveIdentity> {
+    // Keep the legacy non-Linux path conservative; never probe a parent when
+    // the selected directory is gone or claim a Linux mount instance here.
+    let meta = std::fs::symlink_metadata(root).ok()?;
+    if !meta.is_dir() || meta.permissions().readonly() { return None; }
+    fs4::available_space(root).ok()?;
+    root.canonicalize().ok()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn recheck_install_drive(root: &std::path::Path, expected: &InstallDriveIdentity) -> bool {
+    local::odin_storage::recheck(root, Some(expected)).is_ok()
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn recheck_install_drive(root: &std::path::Path, expected: &InstallDriveIdentity) -> bool {
+    observe_install_drive(root, None).as_ref() == Some(expected)
+}
+
 fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc::Receiver<ScanOutput> {
     let (tx, rx) = mpsc::channel();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1856,6 +2062,7 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc:
             let candidates = local::discover_writable_library_candidates(&roots);
             let mut entries = Vec::with_capacity(scope.libraries.len());
             let mut identities = VolumeIdentities::new();
+            let mut installable = InstallDriveIdentities::new();
             for (path, summary) in scope.libraries {
                 let id = (!incomplete.contains(&path)).then(|| storage_root_identity(&path, mounts)).flatten();
                 let cached_copies = installed_by_lib.remove(&path).unwrap_or_default();
@@ -1884,6 +2091,11 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc:
                 let verified_removable_mount = free_bytes.and_then(|_| proc_mounts.as_deref())
                     .and_then(|mounts| local::storage_ops::find_verified_removable_mount_in_proc_mounts(mounts, &path))
                     .filter(|mp| std::fs::symlink_metadata(mp).is_ok_and(|m| m.is_dir()));
+                if free_bytes.is_some() {
+                    if let Some(proof) = observe_install_drive(&path, identities.get(&path)) {
+                        installable.insert(path.clone(), proof);
+                    }
+                }
                 let mount_summary = hardware_info::StorageMountSummary {
                     label: path.display().to_string(), mount_point: path.display().to_string(),
                     kind, total_bytes, available_bytes: free_bytes.unwrap_or(0), filesystem,
@@ -1896,7 +2108,7 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> mpsc:
             }
             let cache = measured_picture_cache().ok();
             if read_storage_mounts().as_deref() != Some(mounts) { return Err(()); }
-            Ok((entries, cache, candidates, identities))
+            Ok((entries, cache, candidates, identities, installable))
         })();
         let _ = tx.send(result);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -3196,9 +3408,110 @@ mod volume_snapshot_tests {
 
 
     #[test]
+    fn w38_default_install_drive_catalog_excludes_removed_and_unproved_candidates() {
+        let now = Instant::now();
+        let a = PathBuf::from("/fixture/internal");
+        let b = PathBuf::from("/fixture/removed");
+        let c = PathBuf::from("/fixture/read-only");
+        let mut a_entry = entry(&a);
+        a_entry.breakdown.library = a.clone();
+        a_entry.breakdown.free_space_bytes = Some(8);
+        let mut c_entry = entry(&c);
+        c_entry.breakdown.library = c.clone();
+        c_entry.breakdown.free_space_bytes = Some(8);
+        let entries = [a_entry, entry(&b), c_entry];
+        let labels = [(a.display().to_string(), "Internal".into()),
+            (b.display().to_string(), "Removed".into()), (c.display().to_string(), "Read only".into())];
+        let admitted = std::collections::BTreeMap::from([(a.clone(), 1), (b.clone(), 2)]);
+        let catalog = install_drive_catalog(now, &entries, &labels, &admitted);
+        assert_eq!(catalog.iter().map(|choice| &choice.root).collect::<Vec<_>>(), vec![&a]);
+        let saved = b.display().to_string();
+        assert_eq!(install_drive_selected(&catalog, Some(&saved)), None);
+        let value = install_drive_value(&catalog, Some(&saved), &labels);
+        assert!(value.starts_with("Removed") && value.contains(t!("Drive unavailable")));
+    }
+
+    #[test]
+    fn w38_default_install_drive_confirmation_rechecks_receipt_and_admission() {
+        let old = Instant::now();
+        let now = old + STORAGE_DETAILS_MAX_AGE + Duration::from_secs(1);
+        let previous = PathBuf::from("/fixture/previous").display().to_string();
+        let root = PathBuf::from("/fixture/reviewed");
+        let catalog = [InstallDriveChoice {
+            root: root.clone(), label: "Reviewed".into(), identity: 8, receipt: old,
+        }];
+        let saved = StorageUiPrefs { default_library_path: Some(previous.clone()) };
+        let live = std::collections::BTreeMap::from([(root.clone(), 8)]);
+        let removed = std::collections::BTreeMap::new();
+        let replaced = std::collections::BTreeMap::from([(root.clone(), 9)]);
+        for (receipt, admitted) in [(now, &live), (old, &removed), (old, &replaced)] {
+            let outcome = resolve_install_drive_pick(&catalog, None, ChoiceChange::Pick(0),
+                |target| install_drive_receipt_matches(target, receipt, admitted),
+                |_| panic!("stale or missing device must never reach native preflight"));
+            assert!(matches!(outcome, InstallDrivePick::Reject));
+            assert_eq!(saved.default_library_path.as_deref(), Some(previous.as_str()));
+        }
+        assert!(matches!(resolve_install_drive_pick(&catalog, None, ChoiceChange::Pick(8),
+            |_| panic!("unknown ordinal must not choose a disk"),
+            |_| panic!("unknown ordinal must not preflight")), InstallDrivePick::Reject));
+        assert!(matches!(resolve_install_drive_pick(&catalog, None, ChoiceChange::Step(1),
+            |_| panic!("stepping must not choose a disk"),
+            |_| panic!("stepping must not preflight")), InstallDrivePick::Ignore));
+        assert!(matches!(resolve_install_drive_pick(&catalog, None, ChoiceChange::Pick(0),
+            |_| true, |_| false), InstallDrivePick::Reject)); // unplug during native recheck
+        let mut checked = 0;
+        let expired_after_probe = resolve_install_drive_pick(&catalog, None, ChoiceChange::Pick(0),
+            |_| { checked += 1; checked == 1 }, |_| true);
+        assert!(matches!(expired_after_probe, InstallDrivePick::Reject));
+        assert_eq!(checked, 2);
+        let outcome = resolve_install_drive_pick(&catalog, None, ChoiceChange::Pick(0),
+            |target| install_drive_receipt_matches(target, old, &live), |_| true);
+        let InstallDrivePick::Save(candidate) = outcome else { panic!("current, admitted disk may be selected") };
+        let reviewed = root.display().to_string();
+        assert_eq!(candidate.default_library_path.as_deref(), Some(reviewed.as_str()));
+        // No storage or settings writes occur in this fixture.
+        assert_eq!(saved.default_library_path.as_deref(), Some(previous.as_str()));
+    }
+
+    #[test]
+    fn w38_default_install_drive_stale_menu_disables_confirm_and_returns_to_the_origin() {
+        let ctx = egui::Context::default();
+        let row = Id::unique(("bp-set-row", STORAGE, DEFAULT_INSTALL_DRIVE_ROW));
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(STORAGE, 0.5);
+        let menu = |keys: &[&str]| choice(DEFAULT_INSTALL_DRIVE_ROW, "Default install drive", "", "Previous".into(),
+            false, false, keyed_menu_step(keys.iter().map(|&key| (key.to_owned(), "Candidate".into())),
+                None, |_, _, _, _| panic!("no persistence sink in the isolated fixture")));
+        for expired in [unavailable_install_drive("Refresh", "Previous".into()), menu(&["next:internal"])] {
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+                let Row::Choice { label, value, step, .. } = menu(&["old:internal", "old:removed"])
+                    else { return };
+                let Some(options) = step.menu.clone() else { return };
+                let origin = ListedChoiceOrigin { section: STORAGE, row, title: label, value, options };
+                bp.settings.listed_dropdown.route_row(&ctx, origin, step, true);
+                let opened = bp.settings.listed_dropdown.is_open();
+                let stayed = !close_stale_install_drive_menu(&mut bp, &ctx, &[menu(&["old:internal", "old:removed"])]);
+                let closed = close_stale_install_drive_menu(&mut bp, &ctx, std::slice::from_ref(&expired));
+                let input_block = bp.settings.listed_dropdown.closed_this_frame(&ctx);
+                let confirm = SettingsDropdownFrame { confirm: true, ..Default::default() };
+                let no_pick = bp.settings.listed_dropdown.draw(ui, ui.max_rect(), 1.0, &confirm, None).is_none();
+                result = Some((opened, stayed, closed, input_block, no_pick));
+            });
+            output.textures_delta.clear();
+            assert_eq!(result, Some((true, true, true, true, true)));
+            assert!(!bp.settings.listed_dropdown.is_open());
+            assert_eq!(bp.focus.current, Some(row));
+        }
+        let Row::Choice { at_start, at_end, step, .. } = unavailable_install_drive("Refresh", "Previous".into())
+            else { panic!("expected disabled setting row") };
+        assert!(at_start && at_end && step.menu.is_none(), "no actionable confirmation can be opened");
+    }
+
+    #[test]
     fn w13_probe_does_not_claim_no_volumes_or_cache_bytes_without_a_receipt() {
         let idle = ProbePhase::Idle;
-        let ready = ProbePhase::Ready { cache_size: None, identities: Default::default() };
+        let ready = ProbePhase::Ready { cache_size: None, identities: Default::default(), installable: Default::default() };
         assert_eq!(root_storage_state(&idle, None), RootStorageState::Scanning);
         assert_eq!(root_storage_state(&ProbePhase::Failed, Some(&[])), RootStorageState::Failed);
         assert_eq!(root_storage_state(&ready, None), RootStorageState::Scanning);
@@ -3358,11 +3671,11 @@ mod volume_snapshot_tests {
         probe.ticket = next;
         probe.scope = returned;
         assert!(stale_tx.send(Ok((vec![entry(&card)], Some(0), vec![],
-            VolumeIdentities::from([(card.clone(), old_identity.clone())])))).is_err());
+            VolumeIdentities::from([(card.clone(), old_identity.clone())]), InstallDriveIdentities::new()))).is_err());
         assert!(fresh_tx.send(Ok((vec![entry(&card)], Some(7), vec![],
-            VolumeIdentities::from([(card.clone(), new_identity.clone())])))).is_ok());
+            VolumeIdentities::from([(card.clone(), new_identity.clone())]), InstallDriveIdentities::new()))).is_ok());
         let ProbePhase::Scanning(rx) = &probe.phase else { panic!("retry mock worker"); };
-        let (entries, size, candidates, identities) = rx.try_recv().unwrap().unwrap();
+        let (entries, size, candidates, identities, installable) = rx.try_recv().unwrap().unwrap();
         assert_eq!(entries[0].path, card);
         assert_eq!(size, Some(7));
         assert!(candidates.is_empty());
@@ -3373,7 +3686,7 @@ mod volume_snapshot_tests {
         let key = storage_details::VolumeKey {
             root: card.clone(), mount: new_identity, receipt: next,
         };
-        probe.phase = ProbePhase::Ready { cache_size: size, identities };
+        probe.phase = ProbePhase::Ready { cache_size: size, identities, installable };
         let state = Arc::new(Mutex::new(probe));
         let ctx = egui::Context::default();
         ctx.data_mut(|d| d.insert_temp(Id::unique(STORAGE_SCAN), Arc::clone(&state)));
@@ -3383,13 +3696,13 @@ mod volume_snapshot_tests {
         // identity. This is a separate result, not the remount receipt above.
         let (unverified_tx, unverified_rx) = mpsc::channel::<ScanOutput>();
         assert!(unverified_tx.send(Ok((vec![entry(&card)], Some(7), vec![],
-            VolumeIdentities::new()))).is_ok());
-        let (entries, size, candidates, identities) = unverified_rx.try_recv().unwrap().unwrap();
+            VolumeIdentities::new(), InstallDriveIdentities::new()))).is_ok());
+        let (entries, size, candidates, identities, installable) = unverified_rx.try_recv().unwrap().unwrap();
         assert_eq!(entries[0].path, card);
         assert_eq!(size, Some(7));
         assert!(candidates.is_empty());
         assert!(identities.is_empty());
-        state.lock().unwrap().phase = ProbePhase::Ready { cache_size: size, identities };
+        state.lock().unwrap().phase = ProbePhase::Ready { cache_size: size, identities, installable };
         assert!(!volume_key_observed(&ctx, &key));
     }
 

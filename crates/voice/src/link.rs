@@ -71,6 +71,58 @@ pub enum LinkEvent {
 }
 
 /// Session-local reception estimate for expected SSRCs, after SRTP authentication.
+/// Keep first readiness and recovery separate. RTC may finish an earlier
+/// setup just after the path goes offline; that is not a live connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkPhase {
+    Connecting { offline: bool, ready: bool },
+    Online,
+    Lost,
+    Closed,
+}
+
+impl LinkPhase {
+    fn connecting() -> Self {
+        Self::Connecting { offline: false, ready: false }
+    }
+
+    fn ready(&mut self) -> Option<LinkEvent> {
+        match *self {
+            Self::Connecting { offline: true, .. } => {
+                *self = Self::Connecting { offline: true, ready: true };
+                None
+            }
+            Self::Connecting { offline: false, .. } => {
+                *self = Self::Online;
+                Some(LinkEvent::Connected)
+            }
+            _ => None,
+        }
+    }
+
+    fn path_changed(&mut self, online: bool) -> Option<LinkEvent> {
+        match (*self, online) {
+            (Self::Connecting { ready: true, .. }, true) => {
+                *self = Self::Online;
+                Some(LinkEvent::Connected)
+            }
+            (Self::Connecting { ready, .. }, _) => {
+                *self = Self::Connecting { offline: !online, ready };
+                None
+            }
+            (Self::Online, false) => {
+                *self = Self::Lost;
+                Some(LinkEvent::Lost)
+            }
+            (Self::Lost, true) => {
+                *self = Self::Online;
+                Some(LinkEvent::Back)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Gaps count as missing until a late packet arrives within the last 64 sequences.
 /// This is not a server/RTCP loss report and does not count silence without a sequence gap.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -284,9 +336,7 @@ pub struct Link {
     opus_pt: u8,
     socket: Option<(UdpSocket, SocketAddr)>,
     reached: Reached,
-    connected: bool,
-    lost: bool,
-    closed: bool,
+    phase: LinkPhase,
     offer_issued: bool,
     speakers: Vec<u32>,
     receive_window: HashMap<u32, ReceiveWindow>,
@@ -313,7 +363,7 @@ impl Link {
         api.declare_stream_tx(ssrc, None, mid, None);
         Self {
             rtc, mid, ssrc, opus_pt, socket: None, reached: Reached::Checking,
-            connected: false, lost: false, closed: false, offer_issued: false,
+            phase: LinkPhase::connecting(), offer_issued: false,
             speakers: Vec::new(), receive_window: HashMap::new(), loss_stats: LossStats::default(), egress: SendGate::default(),
         }
     }
@@ -321,7 +371,7 @@ impl Link {
     /// The offer to send to the authenticated `WebRTCClient.InitiateWebRTCConnection` service call.
     /// A closed or already negotiated link requires a fresh [Link::rebuild].
     pub fn offer(&mut self) -> String {
-        if self.closed || self.socket.is_some() {
+        if self.phase == LinkPhase::Closed || self.socket.is_some() {
             return String::new();
         }
         self.offer_issued = true;
@@ -339,7 +389,7 @@ impl Link {
         if answer.kind != "answer" {
             return Err("expected an answer".into());
         }
-        if self.closed || !self.offer_issued || self.socket.is_some() {
+        if self.phase == LinkPhase::Closed || !self.offer_issued || self.socket.is_some() {
             return Err("answer requires a fresh offered link".into());
         }
         if matches!(answer.setup, Setup::ActPass) {
@@ -401,7 +451,7 @@ impl Link {
         let local = self.socket.as_ref().ok_or("no answer applied yet")?.1;
         let mut events = Vec::new();
         loop {
-            if self.connected && !self.lost {
+            if self.phase == LinkPhase::Online {
                 return Ok(Connected { local, took: start.elapsed() });
             }
             let remaining = timeout.saturating_sub(start.elapsed());
@@ -418,9 +468,7 @@ impl Link {
     /// Discard this generation (including already delivered external events) on revoke.
     pub fn close(&mut self) {
         self.socket = None;
-        self.closed = true;
-        self.connected = false;
-        self.lost = false;
+        self.phase = LinkPhase::Closed;
         self.speakers.clear();
         self.receive_window.clear();
         self.egress.discard();
@@ -452,7 +500,7 @@ impl Link {
 
     /// The people we should expect audio from, replacing the last list.
     pub fn expect_speakers(&mut self, ssrcs: &[u32]) {
-        if self.closed {
+        if self.phase == LinkPhase::Closed {
             return;
         }
         let change=replace_receive_roster(*self.ssrc,&mut self.speakers,&mut self.receive_window,ssrcs);
@@ -468,7 +516,7 @@ impl Link {
 
     /// Queue one Opus packet to send.
     pub fn send_audio(&mut self, seq: u64, time: u32, payload: &[u8]) {
-        if !self.connected || self.lost || self.closed {
+        if self.phase != LinkPhase::Online {
             return;
         }
         let (ssrc, pt) = (self.ssrc, self.opus_pt.into());
@@ -497,10 +545,14 @@ impl Link {
             return Err("voice RTP identity exhausted; new transport required".into());
         }
         let (socket, local) = self.socket.take().ok_or("no answer applied yet")?;
+        let start = events.len();
         let result = self.step_on(&socket, local, max_wait, events);
         if result.is_ok() {
             self.socket = Some((socket, local));
         } else {
+            // A failed step cannot publish readiness or media from a retired
+            // transport. Leave events from the caller's previous steps alone.
+            events.truncate(start);
             self.close();
         }
         result
@@ -546,32 +598,33 @@ impl Link {
                 Output::Timeout(at) => return Ok(at),
                 Output::Transmit(t) => {
                     let allowed = self.egress.allow(&t.contents,*self.ssrc,self.opus_pt,
-                        self.connected && !self.lost && !self.closed,Instant::now());
+                        self.phase == LinkPhase::Online,Instant::now());
                     if allowed && let Err(e) = socket.send_to(&t.contents, t.destination) {
                         tracing::debug!("voice: send failed: {e}");
                     }
                 }
-                Output::Event(Event::Connected) if !self.connected => {
-                    self.connected = true;
-                    self.lost = false;
-                    events.push(LinkEvent::Connected);
+                Output::Event(Event::Connected) => {
+                    if let Some(event) = self.phase.ready() {
+                        events.push(event);
+                    }
                 }
-                Output::Event(Event::IceConnectionStateChange(state)) => match state {
-                    IceConnectionState::Connected | IceConnectionState::Completed => {
-                        self.reached = Reached::Reachable;
-                        if self.connected && self.lost {
-                            self.lost = false;
-                            events.push(LinkEvent::Back);
+                Output::Event(Event::IceConnectionStateChange(state)) => {
+                    let event = match state {
+                        IceConnectionState::Connected | IceConnectionState::Completed => {
+                            self.reached = Reached::Reachable;
+                            self.phase.path_changed(true)
                         }
+                        IceConnectionState::Disconnected => self.phase.path_changed(false),
+                        _ => None,
+                    };
+                    if let Some(event) = event {
+                        if event == LinkEvent::Lost {
+                            self.egress.discard();
+                        }
+                        events.push(event);
                     }
-                    IceConnectionState::Disconnected if self.connected && !self.lost => {
-                        self.lost = true;
-                        self.egress.discard();
-                        events.push(LinkEvent::Lost);
-                    }
-                    _ => {}
-                },
-                Output::Event(Event::RtpPacket(p)) if self.connected && !self.lost => {
+                }
+                Output::Event(Event::RtpPacket(p)) if self.phase == LinkPhase::Online => {
                     let (ssrc, seq) = (*p.header.ssrc, *p.seq_no);
                     if let Some(audio)=receive_audio_event(*self.ssrc,&self.speakers,
                         &mut self.receive_window,&mut self.loss_stats,ssrc,seq,&p.payload)
@@ -715,6 +768,36 @@ mod tests {
         answer.fingerprint.clear();
         assert!(link.apply_answer(&answer).unwrap_err().contains("fingerprint"));
         assert!(link.socket.is_none());
+    }
+
+    #[test]
+    fn w37_first_ready_while_offline_waits_for_the_same_path_to_recover() {
+        let mut phase = LinkPhase::connecting();
+        assert_eq!(phase.path_changed(true), None, "reachability alone is not readiness");
+        assert_eq!(phase.path_changed(false), None, "initial setup was never published");
+        assert_eq!(phase.ready(), None, "late readiness must not publish an offline link");
+        assert_eq!(phase.path_changed(false), None);
+        assert_eq!(phase.path_changed(true), Some(LinkEvent::Connected));
+        assert_eq!(phase.ready(), None);
+        assert_eq!(phase.path_changed(true), None);
+        assert_eq!(phase.path_changed(false), Some(LinkEvent::Lost));
+        assert_eq!(phase.ready(), None, "a readiness callback is not a recovery");
+        assert_eq!(phase.path_changed(true), Some(LinkEvent::Back));
+        assert_eq!(phase.path_changed(true), None);
+    }
+
+    #[test]
+    fn w37_close_before_readiness_is_terminal_and_redial_is_independent() {
+        let mut retired = LinkPhase::connecting();
+        assert_eq!(retired.path_changed(false), None);
+        assert_eq!(retired.ready(), None);
+        retired = LinkPhase::Closed;
+        let mut next = LinkPhase::connecting();
+        assert_eq!(retired.ready(), None);
+        assert_eq!(retired.path_changed(true), None);
+        assert_eq!(retired, LinkPhase::Closed);
+        assert_eq!(next.path_changed(true), None);
+        assert_eq!(next.ready(), Some(LinkEvent::Connected));
     }
 
     #[test]

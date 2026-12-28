@@ -1238,6 +1238,14 @@ fn paint_chord_glyph(
     rect
 }
 
+fn displayed_guide_chords(family: paint::GlyphFamily, save30_available: bool) -> [ChordEntry; 8] {
+    let mut entries = guide_chords_for_family(family);
+    if !save30_available && let Some(replay) = entries.iter_mut().find(|entry| entry.action_label == "Save 30s clip") {
+        *replay = ChordEntry { key_glyph: "", round_glyph: false, action_label: "" };
+    }
+    entries
+}
+
 /// Paint the centered semi-transparent `#0e141b` hold-Guide shortcut chord cheat-sheet overlay.
 pub(crate) fn paint_chord_sheet(
     painter: &Painter,
@@ -1245,7 +1253,9 @@ pub(crate) fn paint_chord_sheet(
     opacity: f32,
 ) -> ChordSheetLayout {
     let family = paint::GlyphFamily::from_pad_mode(true, super::input::swapped_ab());
-    paint_chord_sheet_for_family(painter, viewport, opacity, family)
+    // This caller draws in the already-open in-game overlay and supplies no
+    // live ROOT admission witness. Keep the shortcut explanatory, not enabled.
+    paint_chord_sheet_for_family(painter, viewport, opacity, family, false)
 }
 
 /// Paint the centered hold-Guide shortcut chord cheat-sheet overlay adapted to `family`.
@@ -1254,9 +1264,10 @@ pub(crate) fn paint_chord_sheet_for_family(
     viewport: Rect,
     opacity: f32,
     family: paint::GlyphFamily,
+    save30_available: bool,
 ) -> ChordSheetLayout {
     let viewport = sanitize_viewport(viewport);
-    let entries = guide_chords_for_family(family);
+    let entries = displayed_guide_chords(family, save30_available);
     let layout = compute_chord_sheet_layout_with_entries(viewport, &entries);
     let guide_label = family.guide_glyph();
     let alpha = if opacity.is_finite() {
@@ -1364,6 +1375,18 @@ pub(crate) fn paint_chord_sheet_for_family(
 
         let cell_painter = modal_painter.with_clip_rect(cell.rect.intersect(modal_painter.clip_rect()));
         let pad = (12.0_f32).min(cell.rect.width() * 0.05);
+        if cell.entry.key_glyph.is_empty() {
+            // Retain this cell's geometry, but do not paint a chord or invite
+            // input when the current replay admission cannot be confirmed.
+            paint::line(
+                &cell_painter, cell.rect.center(), Align2::CENTER_CENTER,
+                &super::save30_unavailable_caption(),
+                w::font_medium((14.0_f32).min((cell.rect.height() * 0.36).max(9.0))),
+                COLOR_TEXT_SECONDARY.gamma_multiply(alpha),
+                (cell.rect.width() - 2.0 * pad).max(1.0),
+            );
+            continue;
+        }
         let glyph_h = (28.0_f32).min(cell.rect.height() * 0.62);
         let (key_glyph, action_label) = localized_chord_copy(&cell.entry);
         let action_font = w::font_medium((14.0_f32).min((cell.rect.height() * 0.36).max(9.0)));
@@ -2008,6 +2031,20 @@ mod tests {
         assert_eq!(COLOR_DANGER, SpPalette::DANGER);
         assert_eq!(COLOR_RARE_GOLD, SpPalette::AMBER_BRIGHT);
         assert_eq!(COLOR_BORDER_SUBTLE, SpPalette::GREYNEUTRAL_8);
+    }
+
+    #[test]
+    fn w40_chord_sheet_without_live_replay_has_no_save_key() {
+        let family = paint::GlyphFamily::Xbox;
+        let unavailable = displayed_guide_chords(family, false);
+        let available = displayed_guide_chords(family, true);
+        assert!(unavailable.iter().all(|entry| entry.action_label != "Save 30s clip"));
+        assert_eq!(unavailable[3].key_glyph, "");
+        assert_eq!(available[3].key_glyph, family.select_glyph());
+        assert_eq!(available[3].action_label, "Save 30s clip");
+        for i in [0, 1, 2, 4, 5, 6, 7] {
+            assert_eq!(unavailable[i], available[i]);
+        }
     }
 
     #[test]

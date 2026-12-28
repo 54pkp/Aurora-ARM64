@@ -755,6 +755,14 @@ struct AsyncSaveStatus {
 
 #[cfg(any(target_os="linux",test))]
 impl AsyncSaveStatus {
+    fn replay_interval_pending(&self, scope: &RecordingScope, ticket: &ReplayReadTicket) -> bool {
+        self.replay_reads.iter().any(|(job, other)| {
+            self.scoped_pending.get(job) == Some(scope)
+                && other.source.ptr_eq(&ticket.source)
+                && (other.begin, other.end) == (ticket.begin, ticket.end)
+        })
+    }
+
     fn carry_precover_replays(&self, scope: &RecordingScope, ledger: &Arc<ReplayLedger>,
         frozen: &ReplayLedgerState, cutoff: Instant) -> Option<Instant>
     {
@@ -852,6 +860,8 @@ const MAX_SOURCE_SAMPLES: usize = 8192;
 const CLOSE_SOURCE_WAIT: Duration = Duration::from_millis(TIMELINE_TOL_MS);
 #[cfg(any(target_os = "linux", test))]
 const REPLAY_SOURCE_STOPPED: &str = "Replay source stopped before segment verification";
+#[cfg(any(target_os = "linux", test))]
+const REPLAY_SEGMENT_REQUESTED: &str = "This replay segment is already being saved or was saved";
 #[cfg(any(target_os="linux",test))]
 #[derive(Clone,Debug)]
 struct ClosedReplaySegment {
@@ -871,6 +881,8 @@ struct ReplayLedgerState{
     last_end:Option<u64>,
     closed:std::collections::VecDeque<ClosedReplaySegment>,
     readers:usize,
+    // Per-source close sequence; retained only while that fragment is in the ring.
+    saved_replay_segments: std::collections::BTreeSet<u64>,
     ended:bool,
     error:Option<&'static str>,
 }
@@ -1042,9 +1054,28 @@ impl ReplayLedger{
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
         if s.error.is_some()||s.ended||s.source_stopped||s.origin.is_none()||s.latest_ms==0||s.last_frame.is_none_or(|last|now.saturating_duration_since(last).as_millis()>MAX_CAPTURE_GAP_MS as u128){return Err("Replay has no live frame timeline yet");}
         if s.readers>=4{return Err("Replay save is busy");}
-        let end=s.latest_ms;
         if seconds==0{return Err("Empty replay interval");}
-        let begin=end.saturating_sub(u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS))*1000);
+        let end = s.latest_ms;
+        let requested = u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS)) * 1000;
+        let wanted = end.saturating_sub(requested);
+        // Keep the exact compositor cut and pin the retained prefix at admission.
+        // Only a genuinely cold ring can still await its first closing receipt;
+        // a fully pruned or overdue empty ring does not have a provable source.
+        let begin = match s.closed.front() {
+            Some(first) => wanted.max(first.start_ms),
+            None if s.next_seq == 0 && end < u64::from(LIVE_SEGMENT_SECS) * 1000 => wanted,
+            None => return Err("Replay has not closed a segment"),
+        };
+        if begin >= end { return Err("Empty replay interval"); }
+        // Keep the previously sealed/deduplicated tail ownership. If the exact
+        // cut still awaits a close, the worker claims its proved segment later.
+        if let Some((index, segment)) = s.closed.iter().enumerate().rev()
+            .find(|(_, segment)| segment.start_ms < end)
+            && proved_replay_segment_end(&s, index) >= end
+            && s.saved_replay_segments.contains(&segment.seq)
+        {
+            return Err(REPLAY_SEGMENT_REQUESTED);
+        }
         s.readers+=1;
         let ticket = Arc::new(ReplayReadTicket {
             source: Arc::downgrade(self), begin, end,
@@ -1189,6 +1220,44 @@ struct SealedManual {
     // This worker only closes the encoder. It never exports or publishes.
     closed:std::thread::JoinHandle<Result<TrimSourceStamp,&'static str>>,
 }
+// Identity comes from the actual last closed fragment returned by the read,
+// not a guessed segment length or a timestamp at the button press. Workers
+// with distinct cuts in the same fragment still share this one save claim.
+#[cfg(any(target_os = "linux", test))]
+struct ReplaySegmentSave {
+    source: Arc<ReplayLedger>,
+    seq: u64,
+    linked: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl ReplaySegmentSave {
+    fn claim(source: &Arc<ReplayLedger>, seq: u64) -> Result<Self, &'static str> {
+        let mut state = source.state.lock().map_err(|_| "Replay ledger unavailable")?;
+        if !state.closed.iter().any(|segment| segment.seq == seq) {
+            return Err("Requested replay interval expired");
+        }
+        if !state.saved_replay_segments.insert(seq) {
+            return Err(REPLAY_SEGMENT_REQUESTED);
+        }
+        Ok(Self { source: Arc::clone(source), seq, linked: false })
+    }
+
+    fn mark_linked(&mut self) {
+        self.linked = true;
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for ReplaySegmentSave {
+    fn drop(&mut self) {
+        if !self.linked {
+            let mut state = self.source.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.saved_replay_segments.remove(&self.seq);
+        }
+    }
+}
+
 #[cfg(any(target_os="linux",test))]
 impl Drop for ReplayReadLease{
     fn drop(&mut self){
@@ -1244,6 +1313,7 @@ struct RingCapture {
     limits: Arc<Mutex<(usize, u64)>>,
     stop_flag: Arc<AtomicBool>,
     quality: RecordingQuality,
+    expected_audio: bool,
     started_unix_secs: u64,
     worker: Option<std::thread::JoinHandle<()>>,
     directory: Arc<tempfile::TempDir>,
@@ -2853,6 +2923,16 @@ impl RecordingManager {
             return Err("Recording requires confirmation of the currently running game and exclusive output");
         };
         if self.capture_scope.is_some() || self.manual_recording() || self.background_armed { return Err("Recording is busy"); }
+        // A scoped manual stop has already retired the source but still owns
+        // the finalizer and its one-shot permit. Starting another mode here
+        // would run clear_sealed_replay() and silently revoke that explicit
+        // save. Wait for its terminal receipt without carrying any authority.
+        if matches!(self.state, RecordingState::Saving)
+            && self.async_save.lock().map_err(|_| "Recording save status unavailable")?
+                .scoped_pending.values().any(|pending| pending == scope)
+        {
+            return Err("Wait for the manual recording to finish saving");
+        }
 
         let grant=CaptureGrant::new(observed.clone(),*seen);
         grant.limit_storage_ceiling(self.config.max_storage_bytes());
@@ -3020,12 +3100,16 @@ impl RecordingManager {
                     let prefix=format!("ring_{}_",now_unix_secs());
                     let ledger=Arc::new(ReplayLedger::new(directory.path().to_owned(),prefix));
                     grant.bind_replay_source(&ledger)?;
-                    let children = Arc::new(Mutex::new(spawn_linux_ring_recorder(recorder, cfg.quality, ledger.clone(),grant.clone())?));
+                    let captures = spawn_linux_ring_recorder(recorder, cfg.quality, ledger.clone(),grant.clone())?;
+                    let [capture] = captures.as_slice() else { return Err("Approved game recording backend is unavailable"); };
+                    let expected_audio = capture.audio_expected();
+                    let children = Arc::new(Mutex::new(captures));
                     let stop_flag = Arc::new(AtomicBool::new(false));
                     grant.limit_segments(max_segments);
                     let limits=grant.ring_limits.clone();
                     let mut ring = RingCapture { directory: directory.clone(), started_unix_secs: now_unix_secs(),
-                        worker: None, stop_flag: stop_flag.clone(), quality: cfg.quality, limits: limits.clone(), children: children.clone(),ledger:ledger.clone() };
+                        worker: None, stop_flag: stop_flag.clone(), quality: cfg.quality, expected_audio,
+                        limits: limits.clone(), children: children.clone(),ledger:ledger.clone() };
                     if worker_cancel.load(Ordering::Acquire) || !grant.valid() { return Err("Replay start cancelled"); }
                     ring.worker = Some(spawn_ring_pruner(stop_flag,directory,limits,children,report,ledger)
                         .map_err(|_| "Unable to start replay buffer quota cleanup")?);
@@ -3695,7 +3779,8 @@ impl RecordingManager {
             if duration_secs==0{return Err("Empty replay interval");}
             let read=ring.ledger.admit(duration_secs.min(DEFAULT_CLIP_DURATION_SECS))?;
             let directory=ring.directory.clone();
-            self.enqueue_replay(scope,read,directory)
+            let expected_audio=ring.expected_audio;
+            self.enqueue_replay(scope,read,directory,expected_audio)
         }
     }
     /// Only the trusted, synchronous ordinary-cover edge may reach this
@@ -3843,8 +3928,8 @@ impl RecordingManager {
         { self.sealed_manual=None;self.covered=None;self.revoke_save_permits(); }
     }
     #[cfg(target_os="linux")]
-    fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>)
-        ->Result<RecordingSaveAdmission,&'static str>{
+    fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>,
+        expected_audio:bool)->Result<RecordingSaveAdmission,&'static str>{
         let ticket = read.ticket.clone().ok_or("No live replay read ticket")?;
         let (caps, probe) = match &self.backend_override {
             Some(caps) => (caps.clone(), find_executable_in_path("ffprobe")
@@ -3872,6 +3957,7 @@ impl RecordingManager {
         let permit=PublicationPermit::new();
         {
             let mut status=shared.lock().unwrap_or_else(|e|e.into_inner());
+            if status.replay_interval_pending(scope, &ticket) { return Err(REPLAY_SEGMENT_REQUESTED); }
             if status.in_flight>=2{return Err("Replay save is busy");}
             status.in_flight+=1;status.scoped_pending.insert(job_id,scope.clone());
             status.save_permits.insert(job_id,permit.clone());
@@ -3884,7 +3970,7 @@ impl RecordingManager {
             let ready = probe_media_tool(&ffmpeg).map_err(|e| e.reason(false))
                 .and_then(|_| probe_media_tool(&probe).map_err(|e| e.reason(true)));
             let (result,recovery) = match ready {
-                Ok(()) => export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id,&quota),
+                Ok(()) => export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id,&quota,expected_audio),
                 Err(reason) => (Err(reason), None),
             };
             let (path,ms,recovery)=match result{
@@ -4907,7 +4993,7 @@ fn replay_output_video_duration_ms(text:&str,requested_ms:u64)->Option<u64>{
             }
             "packet" => {
                 let flags=get("flags")?;
-                if flags.contains('C')||flags.contains('D'){return None;}
+                if flags.contains('C')||flags.contains('D')||(packets.is_empty()&&!flags.starts_with('K')){return None;}
                 let pts=replay_timestamp_us(get("pts_time")?)?;
                 let duration=match get("duration_time"){
                     None|Some("N/A")=>None,
@@ -4985,8 +5071,14 @@ fn replay_first_video_preroll_us(text:&str)->Option<i64>{
     let delta=pts.checked_sub(start)?;
     (0..=MAX_REPLAY_AAC_PREROLL_US).contains(&delta).then_some(delta)
 }
+#[cfg(any(target_os="linux",test))]
+fn replay_segment_alignment_us(text:&str,expected_audio:bool)->Option<i64>{
+    let delta=replay_first_video_preroll_us(text)?;
+    // Only a verified audio stream can explain an earlier container origin.
+    (expected_audio||delta==0).then_some(delta)
+}
 #[cfg(target_os="linux")]
-fn probe_replay_video_preroll(probe:&Path,snapshot:&Path,current:&impl Fn()->bool)->Option<i64>{
+fn probe_replay_video_preroll(probe:&Path,snapshot:&Path,expected_audio:bool,current:&impl Fn()->bool)->Option<i64>{
     if !current()||!is_ring_segment_extension(snapshot){return None;}
     let stamp=TrimSourceStamp::read(snapshot).ok()?;
     // The packet limit is counted after v:0 selection, even when AAC has
@@ -4996,7 +5088,7 @@ fn probe_replay_video_preroll(probe:&Path,snapshot:&Path,current:&impl Fn()->boo
         "-format_whitelist",TRIM_FORMATS,"-select_streams","v:0","-read_intervals","%+#1",
         "-show_entries","packet=stream_index,pts,pts_time,dts_time,flags:stream=index,time_base:format=start_time",
         "-of","json","-i"]).arg(snapshot),Duration::from_secs(8),current)?;
-    let delta=replay_first_video_preroll_us(&text)?;
+    let delta=replay_segment_alignment_us(&text,expected_audio)?;
     (current()&&TrimSourceStamp::read(snapshot).ok()==Some(stamp)).then_some(delta)
 }
 #[cfg(any(target_os="linux",test))]
@@ -5016,19 +5108,31 @@ fn replay_microseconds_text(us:u64)->String{format!("{}.{:06}",us/1_000_000,us%1
 #[cfg(target_os="linux")]
 fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayReadLease,
     directory:Arc<tempfile::TempDir>,root:&Path,target:&Path,permit:&PublicationPermit,scope:&RecordingScope,job_id:u64,
-    quota:&PublicationQuota)
+    quota:&PublicationQuota,expected_audio:bool)
 ->(Result<PublishedClip,&'static str>,Option<PathBuf>){
     use std::io::Write;
     if target.parent()!=Some(root)||!is_supported_clip_extension(target){return (Err("Invalid replay destination"),None);}
+    let current=||permit.valid();
+    if !current() || !scope.valid() || job_id==0{return (Err("Recording publication authorization revoked"),None);}
+    let selected = match read.wait_closed() {
+        Ok(segments) => segments,
+        Err(reason) => return (Err(reason), None),
+    };
+    if !current(){return (Err("Recording publication authorization revoked"),None);}
+    let Some(last) = selected.last() else { return (Err("No closed replay fragments"), None); };
+    // The read still pins the fragment; reserve before copying, probing or
+    // muxing. Distinct pending cuts that close in the same fragment race here.
+    let mut segment_save = match ReplaySegmentSave::claim(&read.ledger, last.seq) {
+        Ok(save) => save,
+        Err(reason) => return (Err(reason), None),
+    };
     if ensure_safe_directory(root).is_err(){return (Err("Invalid replay directory"),None);}
     let work=match tempfile::Builder::new().prefix(".replay-").tempdir_in(root){Ok(d)=>d,Err(_)=>return (Err("Cannot create a private export directory"),None)};
     let mut copied=false;
     let result=(||{
-        let current=||permit.valid();
-        if !current() || !scope.valid() || job_id==0{return Err("Recording publication authorization revoked");}
+        if !current(){return Err("Recording publication authorization revoked");}
         let used=saved_recording_usage(root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
         quota.check(used,1)?; // early worker hint only; final size is authoritative
-        let selected=read.wait_closed()?;
         let begin=read.begin;let length=read.end.checked_sub(begin).ok_or("Invalid replay interval")?;
         let offset=begin.checked_sub(selected.first().ok_or("No closed replay fragments")?.start_ms).ok_or("Invalid replay start")?;
         let mut snapshots=Vec::new();
@@ -5044,20 +5148,20 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         // and encode on the private copies. No ring access after this point.
         drop(read);drop(directory);
         let list=work.path().join("segments.txt");let mut file=fs::File::create_new(&list).map_err(|_|"Failed to prepare replay")?;
-        let mut audio=None;
         let mut prerolls=Vec::with_capacity(selected.len());
         for (seg,snap) in selected.iter().zip(&snapshots){
             if !current(){return Err("Recording publication authorization revoked");}
             let has_audio=encoded_game_audio(probe,snap).ok_or("Replay audio layout could not be verified")?;
-            if audio.replace(has_audio).is_some_and(|prior|prior!=has_audio){return Err("Replay changed audio layout");}
+            if has_audio!=expected_audio{return Err("Replay changed audio layout");}
             if !current(){return Err("Recording publication authorization revoked");}
             let duration=measured_container_duration(probe,snap).ok_or("Replay segment duration unavailable")?;
             let interval=seg.end_ms.checked_sub(seg.start_ms).ok_or("Invalid segment timestamp")?;
             if duration.abs_diff(interval)>250{return Err("Replay segment duration disagrees with encoder close receipt");}
             if !is_ring_segment_extension(snap.as_path()){return Err("Invalid replay segment");}
-            let delta=if has_audio{
-                probe_replay_video_preroll(probe,snap,&current).ok_or("Replay video start or AAC preroll unavailable")?
-            }else{0}; // Silent segments retain the original close-ledger timebase.
+            // The first selected video packet must attest a clean keyframe
+            // in every fragment, including fragments with no audio track.
+            let delta=probe_replay_video_preroll(probe,snap,expected_audio,&current)
+                .ok_or("Replay video start or AAC preroll unavailable")?;
             prerolls.push(delta);
         }
         for (index,(seg,snap)) in selected.iter().zip(&snapshots).enumerate(){
@@ -5109,7 +5213,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         let measured=probe_replay_video_duration(probe,&stage,length,&current)
             .ok_or("Replay video does not cover the requested captured interval")?;
         if !current(){return Err("Recording publication authorization revoked");}
-        if encoded_game_audio(probe,&stage)!=audio{return Err("Replay audio did not survive export");}
+        if encoded_game_audio(probe,&stage)!=Some(expected_audio){return Err("Replay audio did not survive export");}
         fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
         if TrimSourceStamp::read(&stage)?!=stamp{return Err("Replay staging file changed during verification");}
         quota.publish(root,&stage,stamp,target,permit,|| {
@@ -5117,6 +5221,10 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
             Ok(())
         },||publish_finished_clip(root,&stage,stamp,target,measured,scope,job_id,permit))
     })();
+    // A linked file already occupies quota even if its asset index fails.
+    // Do not let another press duplicate that visible file. Pre-link failures
+    // release the claim, preserving the existing private recovery behavior.
+    if result.is_ok() { segment_save.mark_linked(); }
     let recovery=if result.is_err()&&copied{Some(work.keep())}else{None};
     (result,recovery)
 }
@@ -5367,7 +5475,9 @@ fn spawn_ring_pruner(
                         // invitation to unlink a path we no longer own.
                         if TrimSourceStamp::read(&seg.path).ok()!=Some(seg.stamp){return Err(io::Error::other("closed segment changed"));}
                         fs::remove_file(&seg.path)?;used=used.saturating_sub(seg.stamp.len);
+                        let seq = seg.seq;
                         s.closed.pop_front();removed+=1;
+                        s.saved_replay_segments.remove(&seq);
                     }
                 }
                 if used>budget{return Err(io::Error::other("replay capacity reached with pinned or active segments"));}
@@ -6921,6 +7031,76 @@ mod ui_w10_rolling_replay_tests{
     }
 
     #[test]
+    fn w39_replay_silent_fragments_require_a_clean_zero_origin_keyframe() {
+        let mut first=serde_json::json!({
+            "packets":[{"stream_index":0,"pts":90,"pts_time":"0.001000","flags":"K__"}],
+            "streams":[{"index":0,"time_base":"1/90000"}],
+            "format":{"start_time":"0.001000"}
+        });
+        assert_eq!(replay_segment_alignment_us(&first.to_string(),false),Some(0));
+        first["format"]["start_time"]=serde_json::json!("-0.020000");
+        assert_eq!(replay_segment_alignment_us(&first.to_string(),true),Some(21_000));
+        assert_eq!(replay_segment_alignment_us(&first.to_string(),false),None);
+        first["format"]["start_time"]=serde_json::json!("0.001000");
+        for flags in ["___","KD_","K_C"] {
+            first["packets"][0]["flags"]=serde_json::json!(flags);
+            assert_eq!(replay_segment_alignment_us(&first.to_string(),false),None);
+            assert_eq!(replay_segment_alignment_us(&first.to_string(),true),None);
+        }
+
+        let non_key="packet|pts_time=0.000000|duration_time=0.033000|flags=___";
+        let key="packet|pts_time=0.033000|duration_time=0.033000|flags=K__";
+        let origin="format|start_time=0.000000";
+        assert_eq!(replay_output_video_duration_ms(&format!("{non_key}\n{key}\n{origin}"),66),None);
+        let first_key=non_key.replace("flags=___","flags=K__");
+        let next_delta=key.replace("flags=K__","flags=___");
+        assert_eq!(replay_output_video_duration_ms(&format!("{first_key}\n{next_delta}\n{origin}"),66),Some(66));
+    }
+
+    #[test]
+    fn w39_replay_admission_pins_only_the_retained_tail_without_moving_the_cutoff() {
+        let l=ledger(Path::new("memory-only"));
+        let now=Instant::now();
+        for i in 0..=400 {
+            l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();
+        }
+        {
+            let mut s=l.state.lock().unwrap();
+            s.next_seq=20;
+            s.last_end=Some(40_000);
+            for seq in 16..20 {
+                s.closed.push_back(ClosedReplaySegment {
+                    seq,start_ms:seq*2000,end_ms:(seq+1)*2000,path:PathBuf::from("fixture.ts"),
+                    stamp:TrimSourceStamp { len:1,modified:SystemTime::UNIX_EPOCH,#[cfg(unix)] unix:(0,0,0,0) },
+                    closed_at:now,
+                });
+            }
+            assert_eq!(current_closed_replay_ms(&s),8_000);
+        }
+        let tail=l.admit_at(30,now).unwrap();
+        assert_eq!((tail.begin,tail.end),(32_000,40_000));
+        let shorter=l.admit_at(3,now).unwrap();
+        assert_eq!((shorter.begin,shorter.end),(37_000,40_000));
+        for i in 401..=410 {
+            l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();
+        }
+        assert_eq!(l.state.lock().unwrap().latest_ms,41_000);
+        assert_eq!(tail.wait_closed().unwrap().iter().map(|s|s.seq).collect::<Vec<_>>(),[16,17,18,19]);
+        assert_eq!(tail.end,40_000); // later input never moves this admitted cutoff
+        drop(tail);
+        drop(shorter);
+        l.state.lock().unwrap().closed.clear(); // simulate complete quota eviction, no filesystem
+        assert_eq!(l.admit_at(30,now).err(),Some("Replay has not closed a segment"));
+
+        let next=ledger(Path::new("different-memory-only"));
+        next.note_source_frame(now,1_000_000).unwrap();
+        next.note_source_frame(now,101_000_000).unwrap();
+        let cold=next.admit_at(30,now).unwrap();
+        assert_eq!((cold.begin,cold.end),(0,100)); // wait for this generation's first close only
+        assert!(next.state.lock().unwrap().closed.is_empty());
+    }
+
+    #[test]
     fn ui_w22_replay_aac_concat_differences_preserve_half_open_video_interval() {
         // The checked #2 zero-offset AAC fixture has 15 true 2s intervals.
         // First format origin is -21ms; later first video start is zero.
@@ -7211,15 +7391,111 @@ mod ui_w10_rolling_replay_tests{
         assert!(l.healthy()); // no stop/restart/renewal required
     }
     #[test]
-    fn ui_w10_rolling_short_interval_requires_real_coverage_not_nominal_count(){
-        let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());let base=Instant::now();let wall=SystemTime::now();
-        frame_range(&l,base,wall,0,20);closed(&l,0,0,2000);frame_range(&l,base,wall,21,31);
-        let a=l.admit_at(30,base+Duration::from_millis(3100)).unwrap();
-        assert_eq!((a.begin,a.end),(0,3100));
-        frame_range(&l,base,wall,32,40);closed(&l,1,2000,4000);
-        assert_eq!(a.wait_closed().unwrap().len(),2);
-        let mut s=l.state.lock().unwrap();s.closed.pop_front();
-        assert_eq!(select_replay_span(&s.closed,0,3100).unwrap_err(),"Requested replay interval expired");
+    fn ui_w10_rolling_short_interval_requires_real_coverage_not_nominal_count() {
+        let l = ledger(Path::new(""));
+        let at = Instant::now();
+        source_range(&l, at, 0, 31);
+        let now = at + Duration::from_millis(3100);
+        assert_eq!(l.admit_at(30, now).err(), Some("Replay has not closed a segment"));
+        {
+            let mut state = l.state.lock().unwrap();
+            // Quota may have already retired the zero-origin prefix.
+            state.closed.push_back(memory_segment(5, 1000, 2999, at));
+            state.next_seq = 6;
+            state.last_end = Some(2999);
+        }
+        let a = l.admit_at(30, now).unwrap();
+        assert_eq!((a.begin, a.end), (1000, 3100));
+        {
+            let state = l.state.lock().unwrap();
+            let spans = proved_replay_spans(&state);
+            assert!(select_replay_span(&spans, a.begin, a.end).unwrap().is_none());
+            assert_eq!(state.closed[0].end_ms, 2999);
+        }
+        source_range(&l, at, 32, 40);
+        {
+            let mut state = l.state.lock().unwrap();
+            state.closed.push_back(memory_segment(6, 3000, 4000, at));
+            state.next_seq = 7;
+            state.last_end = Some(4000);
+        }
+        let frozen = a.wait_closed().unwrap();
+        assert_eq!(frozen.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(frozen[0].end_ms, 3000);
+        assert_eq!((a.begin, a.end), (1000, 3100));
+    }
+
+    fn memory_segment(seq: u64, start_ms: u64, end_ms: u64, closed_at: Instant) -> ClosedReplaySegment {
+        ClosedReplaySegment { seq, start_ms, end_ms, closed_at, path: PathBuf::new(),
+            stamp: TrimSourceStamp { len: 1, modified: UNIX_EPOCH, #[cfg(unix)] unix: (0, 0, 0, 0) } }
+    }
+
+    #[test]
+    fn ui_w37_same_source_segment_links_once_even_if_index_fails() {
+        let at = Instant::now();
+        let l = ledger(Path::new(""));
+        let separate = ledger(Path::new(""));
+        for source in [&l, &separate] {
+            source_range(source, at, 0, 40);
+            let mut state = source.state.lock().unwrap();
+            state.closed.push_back(memory_segment(0, 0, 2000, at));
+            state.closed.push_back(memory_segment(1, 2000, 4000, at));
+            state.next_seq = 2;
+            state.last_end = Some(4000);
+        }
+        let now = at + Duration::from_millis(4000);
+        let a = l.admit_at(30, now).unwrap();
+        let b = l.admit_at(1, now).unwrap();
+        // A moving cut in the same tail gets a distinct ticket, but the
+        // worker must still reserve the actual physical fragment.
+        let second_tail = b.ticket.as_ref().unwrap();
+        let first_tail = a.ticket.as_ref().unwrap();
+        let owner = scope(2, 3, 4, "synthetic");
+        let mut status = AsyncSaveStatus::default();
+        status.scoped_pending.insert(8, owner.clone());
+        status.replay_reads.insert(8, Arc::clone(first_tail));
+        assert!(status.replay_interval_pending(&owner, first_tail));
+        assert!(!status.replay_interval_pending(&owner, second_tail));
+        let mut different_owner = owner.clone();
+        different_owner.account += 1;
+        assert!(!status.replay_interval_pending(&different_owner, first_tail));
+
+        let seq = a.wait_closed().unwrap().last().unwrap().seq;
+        let second_seq = b.wait_closed().unwrap().last().unwrap().seq;
+        assert_eq!(seq, second_seq);
+        let failed = ReplaySegmentSave::claim(&l, seq).unwrap();
+        assert_eq!(ReplaySegmentSave::claim(&l, second_seq).err(), Some(REPLAY_SEGMENT_REQUESTED));
+        drop(failed); // pre-link failure permits retry
+        let mut retry = ReplaySegmentSave::claim(&l, seq).unwrap();
+        retry.mark_linked(); // link is final even when owner index verification fails
+        drop(retry);
+        assert_eq!(l.admit_at(30, now).err(), Some(REPLAY_SEGMENT_REQUESTED));
+        assert_eq!(ReplaySegmentSave::claim(&l, seq).err(), Some(REPLAY_SEGMENT_REQUESTED));
+        assert!(ReplaySegmentSave::claim(&separate, seq).is_ok());
+        assert!(ReplaySegmentSave::claim(&l, 0).is_ok());
+    }
+
+    #[test]
+    fn ui_w37_manual_switch_waits_for_the_old_terminal_receipt() {
+        let mut mgr = RecordingManager::in_memory_for_test(RecordingConfig::default(), BackendCaps::default());
+        let owner = scope(2, 3, 4, "synthetic");
+        mgr.observe_running_scope(Some(owner.clone()));
+        mgr.state = RecordingState::Saving;
+        let permit = PublicationPermit::new();
+        {
+            let mut status = mgr.async_save.lock().unwrap();
+            status.in_flight = 1;
+            status.scoped_pending.insert(8, owner.clone());
+            status.save_permits.insert(8, permit.clone());
+        }
+        assert_eq!(mgr.authorize_scope(&owner).err(), Some("Wait for the manual recording to finish saving"));
+        assert!(permit.valid());
+        assert!(mgr.capture_scope.is_none());
+        assert!(mgr.save_receipt(&owner, 8).is_none());
+        record_scoped_save_receipt(&mgr.async_save, 8, Some(owner.app_id), None,
+            Some(owner.clone()), Err("Synthetic encoder failure"), None, None);
+        assert!(mgr.save_receipt(&owner, 8).unwrap().result.is_err());
+        assert!(mgr.authorize_scope(&owner).is_ok());
     }
     #[test]
     fn ui_w10_rolling_foreign_duplicate_gap_and_clock_step_are_rejected(){
@@ -7356,7 +7632,9 @@ mod ui_w10_rolling_replay_tests{
     fn ui_w10_rolling_capture_gap_and_revoked_timeline_cannot_rearm(){
         let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());let base=Instant::now();let wall=SystemTime::now();
         frame_range(&l,base,wall,0,20);closed(&l,0,0,2000);frame_range(&l,base,wall,21,25);
-        let a=l.admit_at(30,base+Duration::from_millis(2500)).unwrap();
+        // A full two-second cut still needs the open tail; stopping cannot
+        // turn that unclosed interval into a usable replay.
+        let a=l.admit_at(2,base+Duration::from_millis(2500)).unwrap();
         l.finish();
         assert_eq!(a.wait_closed().unwrap_err(),"Capture ended before requested replay interval sealed");
         assert!(l.admit_at(30,base+Duration::from_millis(2500)).is_err());

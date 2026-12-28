@@ -1,0 +1,820 @@
+diff --git a/include/sway/ipc-server.h b/include/sway/ipc-server.h
+--- a/include/sway/ipc-server.h
++++ b/include/sway/ipc-server.h
+@@ -1,12 +1,24 @@
+ #ifndef _SWAY_IPC_SERVER_H
+ #define _SWAY_IPC_SERVER_H
+ #include <sys/socket.h>
++#include <stdint.h>
+ #include "sway/config.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/tree/container.h"
+ #include "ipc.h"
+ 
+ struct sway_server;
++struct sway_output;
++struct timespec;
++struct wlr_output_event_present;
++struct wlr_output_state;
++uint64_t ipc_odin_tear_candidate(struct sway_output *out,
++		const struct wlr_output_state *state);
++void ipc_odin_tear_committed(struct sway_output *out, uint64_t ticket, uint32_t seq,
++		struct timespec submitted);
++void ipc_odin_tear_present(struct sway_output *out, const struct wlr_output_event_present *event,
++		bool physical);
++void ipc_odin_tear_invalidate(void);
+ 
+ void ipc_init(struct sway_server *server);
+ 
+diff --git a/sway/ipc-server.c b/sway/ipc-server.c
+--- a/sway/ipc-server.c
++++ b/sway/ipc-server.c
+@@ -1,3 +1,6 @@
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
+ // See https://i3wm.org/docs/ipc.html for protocol information
+ #include <linux/input-event-codes.h>
+ #include <assert.h>
+@@ -19,6 +22,7 @@
+ #include "sway/desktop/transaction.h"
+ #include "sway/ipc-json.h"
+ #include "sway/ipc-server.h"
++#include "sway/odin_menu.h"
+ #include "sway/output.h"
+ #include "sway/server.h"
+ #include "sway/input/input-manager.h"
+@@ -53,6 +57,7 @@
+ 	// The following are for storing data between event_loop calls
+ 	uint32_t pending_length;
+ 	enum ipc_command_type pending_type;
++	bool odin_seen, odin_private_only;
+ };
+ 
+ int ipc_handle_connection(int fd, uint32_t mask, void *data);
+@@ -64,7 +69,545 @@
+ bool ipc_send_reply(struct ipc_client *client, enum ipc_command_type payload_type,
+ 	const char *payload, uint32_t payload_length);
+ 
++// Private, single-target SDR lease for the supervised native Sway pair.
++#include <limits.h>
++#include <inttypes.h>
++#include <wlr/types/wlr_buffer.h>
++#if WLR_HAS_DRM_BACKEND
++#include <wlr/backend/drm.h>
++#endif
++#include <poll.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <time.h>
++#include <wlr/backend/session.h>
++#include <wlr/types/wlr_xdg_shell.h>
++
++#define ODIN_NATIVE_REQUEST 0x4f44494eu
++
++struct odin_watch {
++	int fd;
++	struct wl_event_source *source;
++	uint64_t birth;
++};
++
++static struct {
++	bool enabled;
++	struct ipc_client *control;
++	pid_t supervisor, owner, game;
++	uint64_t owner_birth, last_ticket, app_id, dev, ino, view_id;
++	struct odin_watch owner_watch, game_watch;
++	struct wl_listener unmap, destroy;
++} odin_sdr;
++
++static struct {
++	struct ipc_client *client;
++	struct sway_output *output;
++	struct wlr_surface *surface;
++	struct wl_listener output_commit, session_active, session_destroy;
++	uint64_t ticket, granted_ns, queued_after_ns, proven_ns;
++	uint32_t queued_seq, proven_seq;
++	bool queued;
++} odin_tear;
++
++static void odin_tear_revoke(void);
++
++static void odin_init(void) {
++	const char *managed = getenv("AURORA_ODIN_MANAGED_TEARING");
++	const char *gate = getenv("WLR_ODIN_DSI_NATIVE_HDR");
++	odin_sdr.supervisor = getppid();
++	odin_sdr.enabled = managed && !strcmp(managed, "1") &&
++		(!gate || !strcmp(gate, "0")) && !getenv("WLR_ODIN_DSI_HDR") &&
++		odin_sdr.supervisor > 1 && geteuid() != 0;
++}
++
++static void odin_unwatch(struct odin_watch *watch) {
++	if (watch->source) {
++		wl_event_source_remove(watch->source);
++		watch->source = NULL;
++		close(watch->fd);
++	}
++}
++
++static void odin_disconnect(struct ipc_client *client) {
++	if (client == odin_tear.client) {
++		odin_tear_revoke();
++	}
++	if (client == odin_sdr.control) {
++		odin_tear_revoke();
++		odin_sdr.control = NULL;
++		odin_unwatch(&odin_sdr.owner_watch);
++		shutdown(client->fd, SHUT_RDWR);
++	}
++}
++
++static int odin_dead(int fd, uint32_t mask, void *data) {
++	struct ipc_client *client = data;
++	odin_disconnect(client);
++	return 0;
++}
++
++static bool odin_alive(struct odin_watch *watch) {
++	struct pollfd pfd = { .fd = watch->fd, .events = POLLIN };
++	return watch->source && poll(&pfd, 1, 0) == 0;
++}
++
++static bool odin_watch_pid(struct odin_watch *watch, pid_t pid,
++		struct ipc_client *client, pid_t parent, uint64_t ticks) {
++	int fd = syscall(SYS_pidfd_open, pid, 0);
++	if (fd < 0) {
++		return false;
++	}
++	char path[64], line[4096];
++	snprintf(path, sizeof(path), "/proc/%d/stat", pid);
++	FILE *file = fopen(path, "re");
++	struct stat st;
++	bool ok = file && !fstat(fileno(file), &st) && st.st_uid == geteuid() &&
++		fgets(line, sizeof(line), file) && strchr(line, '\n');
++	if (file) {
++		fclose(file);
++	}
++	char *end = ok ? strrchr(line, ')') : NULL;
++	char *save = NULL;
++	char *field = end ? strtok_r(end + 1, " ", &save) : NULL;
++	for (int i = 3; i <= 22 && field; ++i) {
++		if ((i == 4 && parent && strtol(field, NULL, 10) != parent) ||
++				(i == 22 && ticks && strtoull(field, NULL, 10) != ticks)) {
++			field = NULL;
++			break;
++		}
++		if (i != 22) {
++			field = strtok_r(NULL, " ", &save);
++		}
++	}
++	if (field) {
++		watch->source = wl_event_loop_add_fd(client->server->wl_event_loop,
++			fd, WL_EVENT_READABLE, odin_dead, client);
++	}
++	if (!watch->source) {
++		close(fd);
++		return false;
++	}
++	watch->fd = fd;
++	// Capture the already pinned stat identity for SDR owner generations.
++	watch->birth = field ? strtoull(field, NULL, 10) : 0;
++	if (!odin_alive(watch)) {
++		odin_unwatch(watch);
++		return false;
++	}
++	return true;
++}
++
++// The observed game may be a pressure-vessel descendant. The grant names
++// the exact launch scope inode, never a suffix or a PID-derived directory.
++static bool odin_scope_for(pid_t game, pid_t owner, uint64_t app, uint64_t dev, uint64_t ino) {
++	char path[PATH_MAX], raw[PATH_MAX], unit[96];
++	snprintf(path, sizeof(path), "/proc/%d/cgroup", game);
++	FILE *file = fopen(path, "re");
++	if (!file) {
++		return false;
++	}
++	bool ok = fgets(raw, sizeof(raw), file) && !strncmp(raw, "0::/", 4) &&
++		strchr(raw, '\n') && fgetc(file) == EOF && !ferror(file);
++	fclose(file);
++	if (!ok) {
++		return false;
++	}
++	raw[strcspn(raw, "\n")] = 0;
++	snprintf(unit, sizeof(unit), "app-aurora-game%u-%d.scope",
++		(unsigned)app, owner);
++	char *dir = raw + 3;
++	char *found = NULL;
++	for (char *part = dir + 1; part; ) {
++		char *next = strchr(part, '/');
++		if (next) {
++			*next = 0;
++		}
++		if (!*part || !strcmp(part, ".") || !strcmp(part, "..")) {
++			return false;
++		}
++		if (!strncmp(part, "app-aurora-game", 15)) {
++			if (found || strcmp(part, unit)) {
++				return false;
++			}
++			found = part + strlen(part);
++		}
++		if (next) {
++			*next++ = '/';
++		}
++		part = next;
++	}
++	if (!found) {
++		return false;
++	}
++	*found = 0;
++	int n = snprintf(path, sizeof(path), "/sys/fs/cgroup%s", dir);
++	struct stat st;
++	return n > 0 && (size_t)n < sizeof(path) && !stat(path, &st) &&
++		S_ISDIR(st.st_mode) && st.st_dev == dev && st.st_ino == ino;
++}
++
++static bool odin_matches_view_for(struct sway_container *con, uint64_t id, pid_t game) {
++	struct sway_view *view = con->view;
++	if (con->node.id != id || con->node.destroying || !view ||
++			view->destroying || !view->surface || !view->surface->mapped ||
++			view->pid != game) {
++		return false;
++	}
++	if (view->type == SWAY_VIEW_XDG_SHELL) {
++		struct wlr_xdg_toplevel *top = view->wlr_xdg_toplevel;
++		if (!top || top->parent || top->base->surface != view->surface) {
++			return false;
++		}
++		pid_t pid;
++		uid_t uid;
++		wl_client_get_credentials(wl_resource_get_client(view->surface->resource),
++			&pid, &uid, NULL);
++		return pid == game && uid == geteuid();
++	}
++	return false;
++}
++
++static bool odin_fields(const char *p, size_t count, uint64_t *values) {
++	for (size_t i = 0; i < count; ++i) {
++		if (*p < '1' || *p > '9') {
++			return false;
++		}
++		char *end;
++		errno = 0;
++		values[i] = strtoull(p, &end, 10);
++		if (errno || *end != (i + 1 == count ? '\0' : ' ')) {
++			return false;
++		}
++		p = end + 1;
++	}
++	return true;
++}
++
++struct odin_visible {
++	struct wlr_surface *surface;
++	struct wlr_buffer *root_buffer;
++	bool seen;
++	bool other;
++};
++
++static void odin_buffer(struct wlr_scene_buffer *buffer, int x, int y, void *data) {
++	struct odin_visible *visible = data;
++	if (!buffer->buffer) {
++		return;
++	}
++	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buffer);
++	// A mapped xdg root may be completely occluded by its own opaque
++	// child. Count rendered buffers, not that hidden backing surface.
++	if (ss && ss->surface == visible->surface &&
++			!pixman_region32_not_empty(&buffer->node.WLR_PRIVATE.visible)) {
++		return;
++	}
++	// Only the single rendered surface of this exact tree is eligible.
++	if (!ss || !ss->surface->mapped || visible->seen ||
++			wlr_surface_get_root_surface(ss->surface) != visible->surface ||
++			wl_resource_get_client(ss->surface->resource) !=
++			wl_resource_get_client(visible->surface->resource)) {
++		visible->other = true;
++	} else {
++		visible->seen = true;
++		if (ss->surface == visible->surface) {
++			visible->root_buffer = buffer->buffer;
++		}
++	}
++}
++
++static bool odin_open(struct ipc_client *client) {
++	// A queued CLEAR or EOF revokes this frame, even before IPC dispatch.
++	struct pollfd pfd = { .fd = client->fd, .events = POLLIN | POLLRDHUP };
++	return !client->pending_length && poll(&pfd, 1, 0) == 0;
++}
++
++static struct wlr_surface *odin_current_surface(struct sway_output *out,
++		pid_t game, pid_t owner, uint64_t app, uint64_t view, uint64_t dev, uint64_t ino) {
++	if (odin_menu_active() || !out || !out->enabled || !out->wlr_output ||
++			!out->wlr_output->enabled || !root || !root->outputs || !out->scene_output ||
++			root->outputs->length != 1 || root->outputs->items[0] != out ||
++			strcmp(out->wlr_output->name, "DSI-1") || root->fullscreen_global ||
++			server.session_lock.lock || !server.input ||
++			wl_list_length(&server.input->seats) != 1) {
++		return NULL;
++	}
++	struct sway_workspace *ws = out->current.active_workspace;
++	if (!ws || ws->node.destroying || strcmp(ws->name, "1") ||
++			ws->output != out || ws->current.output != out ||
++			ws->layout != L_STACKED || ws->current.layout != L_STACKED ||
++			!ws->floating || ws->floating->length ||
++			!ws->current.floating || ws->current.floating->length ||
++			ws != output_get_active_workspace(out)) {
++		return NULL;
++	}
++	struct sway_container *con = ws->current.fullscreen;
++	if (!con || ws->fullscreen != con || !odin_matches_view_for(con, view, game) ||
++			con->pending.workspace != ws || con->current.workspace != ws ||
++			con->current.fullscreen_mode != FULLSCREEN_WORKSPACE ||
++			con->pending.fullscreen_mode != FULLSCREEN_WORKSPACE ||
++			con->view->saved_surface_tree || !view_is_visible(con->view)) {
++		return NULL;
++	}
++	struct sway_seat *seat = wl_container_of(server.input->seats.next, seat, link);
++	if (seat->focused_layer || seat->has_exclusive_layer ||
++			seat_get_focus(seat) != &con->node ||
++			seat->wlr_seat->keyboard_state.focused_surface != con->view->surface) {
++		return NULL;
++	}
++	struct odin_visible visible = { .surface = con->view->surface };
++	wlr_scene_output_for_each_buffer(out->scene_output, odin_buffer, &visible);
++	if (!visible.seen || visible.other || !odin_scope_for(game, owner, app, dev, ino)) {
++		return NULL;
++	}
++	return visible.surface;
++}
++
++static void odin_tear_count_views(struct sway_container *con, void *data) {
++	unsigned *n = data;
++	pid_t game = odin_sdr.game;
++	struct sway_view *v = con->view;
++	if (v && !v->destroying && !con->node.destroying && v->type == SWAY_VIEW_XDG_SHELL &&
++			v->pid == game && v->surface && v->surface->mapped && *n < 2) {
++		++*n;
++	}
++}
++
++static struct wlr_surface *odin_tear_target(struct sway_output *out) {
++	if (!out || !out->wlr_output || !out->allow_tearing || !server.session ||
++			!server.session->active || !root || !root->outputs) {
++		return NULL;
++	}
++#if WLR_HAS_DRM_BACKEND
++	if (!wlr_output_is_drm(out->wlr_output)) {
++		return NULL;
++	}
++#else
++	return NULL;
++#endif
++	if (!odin_sdr.enabled || !odin_sdr.control || !odin_open(odin_sdr.control) ||
++			getppid() != odin_sdr.supervisor || !odin_alive(&odin_sdr.owner_watch) ||
++			!odin_alive(&odin_sdr.game_watch)) {
++		return NULL;
++	}
++	struct wlr_surface *surface = odin_current_surface(out, odin_sdr.game, odin_sdr.owner,
++		odin_sdr.app_id, odin_sdr.view_id, odin_sdr.dev, odin_sdr.ino);
++	if (!surface) {
++		return NULL;
++	}
++	struct sway_view *v = out->current.active_workspace->current.fullscreen->view;
++	if (v->type != SWAY_VIEW_XDG_SHELL || v->surface != surface ||
++			(v->tearing_mode != TEARING_WINDOW_HINT && v->tearing_mode != TEARING_OVERRIDE_TRUE)) {
++		return NULL;
++	}
++	unsigned matches = 0;
++	root_for_each_container(odin_tear_count_views, &matches);
++	return matches == 1 ? surface : NULL;
++}
++
++static uint64_t odin_tear_ns(struct timespec t) {
++	if (t.tv_sec < 0 || t.tv_nsec < 0 || t.tv_nsec >= 1000000000L ||
++			(uint64_t)t.tv_sec > (UINT64_MAX - (uint64_t)t.tv_nsec) / 1000000000ull) {
++		return 0;
++	}
++	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++}
++
++static void odin_tear_revoke(void) {
++	struct ipc_client *client = odin_tear.client;
++	if (!client) {
++		return;
++	}
++	ipc_json_set_odin_tear_probe(NULL);
++	wl_list_remove(&odin_tear.output_commit.link);
++	wl_list_remove(&odin_tear.session_active.link);
++	wl_list_remove(&odin_tear.session_destroy.link);
++	wl_list_remove(&odin_sdr.unmap.link);
++	wl_list_remove(&odin_sdr.destroy.link);
++	odin_unwatch(&odin_sdr.game_watch);
++	odin_tear.client = NULL;
++	odin_tear.surface = NULL;
++	odin_tear.output = NULL;
++	odin_tear.ticket = odin_tear.granted_ns = odin_tear.proven_ns = 0;
++	odin_tear.queued = false;
++	// Destruction remains with the IPC loop. Never free a client while a
++	// focus, session, rendering or output callback has borrowed it.
++	shutdown(client->fd, SHUT_RDWR);
++}
++
++static void odin_tear_output_commit(struct wl_listener *listener, void *data) {
++	const struct wlr_output_event_commit *event = data;
++	if (event->state->committed & (WLR_OUTPUT_STATE_MODE | WLR_OUTPUT_STATE_ENABLED |
++			WLR_OUTPUT_STATE_TRANSFORM | WLR_OUTPUT_STATE_SCALE)) {
++		odin_tear_revoke();
++	}
++}
++
++static void odin_tear_session_changed(struct wl_listener *listener, void *data) {
++	odin_tear_revoke(); // even an off/on round trip starts a new generation
++}
++
++static bool odin_tear_live(struct sway_output *out) {
++	if (!odin_tear.client || odin_tear.output != out) {
++		return false;
++	}
++	if (!odin_open(odin_tear.client) || odin_tear_target(out) != odin_tear.surface) {
++		odin_tear_revoke();
++		return false;
++	}
++	return true;
++}
++
++static uint64_t odin_tear_proof(struct sway_output *out, uint32_t seq, uint64_t ns) {
++	return odin_tear_live(out) && ns && ns == odin_tear.proven_ns &&
++		seq == odin_tear.proven_seq ? odin_tear.ticket : 0;
++}
++
++static void odin_sdr_surface_gone(struct wl_listener *listener, void *data) {
++	odin_tear_revoke();
++}
++
++static bool odin_tear_grant(struct ipc_client *client, const uint64_t v[7]) {
++	if (odin_tear.client || client == odin_sdr.control || !v[6] ||
++			!odin_open(client) || !root || !root->outputs || root->outputs->length != 1) {
++		return false;
++	}
++	if (!odin_sdr.enabled || !odin_sdr.control || v[0] > UINT32_MAX ||
++			v[1] <= 1 || v[1] > INT_MAX || v[1] == (uint64_t)odin_sdr.owner ||
++			v[1] == (uint64_t)getpid() || v[1] == (uint64_t)odin_sdr.supervisor ||
++			!v[2] || !v[4] || !v[5] || v[6] <= odin_sdr.last_ticket ||
++			!odin_watch_pid(&odin_sdr.game_watch, v[1], client, 0, v[2])) {
++		return false;
++	}
++	odin_sdr.app_id = v[0];
++	odin_sdr.game = v[1];
++	odin_sdr.dev = v[3];
++	odin_sdr.ino = v[4];
++	odin_sdr.view_id = v[5];
++	struct sway_output *out = root->outputs->items[0];
++	struct wlr_surface *surface = odin_tear_target(out);
++	struct timespec now;
++	if (!surface || clock_gettime(CLOCK_MONOTONIC, &now) || !odin_tear_ns(now)) {
++		odin_unwatch(&odin_sdr.game_watch);
++		return false;
++	}
++	odin_tear.output = out;
++	odin_tear.surface = surface;
++	odin_tear.granted_ns = odin_tear_ns(now);
++	odin_tear.client = client;
++	odin_sdr.last_ticket = odin_tear.ticket = v[6];
++	odin_sdr.unmap.notify = odin_sdr_surface_gone;
++	wl_signal_add(&surface->events.unmap, &odin_sdr.unmap);
++	odin_sdr.destroy.notify = odin_sdr_surface_gone;
++	wl_signal_add(&surface->events.destroy, &odin_sdr.destroy);
++	odin_tear.output_commit.notify = odin_tear_output_commit;
++	wl_signal_add(&out->wlr_output->events.commit, &odin_tear.output_commit);
++	odin_tear.session_active.notify = odin_tear_session_changed;
++	wl_signal_add(&server.session->events.active, &odin_tear.session_active);
++	odin_tear.session_destroy.notify = odin_tear_session_changed;
++	wl_signal_add(&server.session->events.destroy, &odin_tear.session_destroy);
++	ipc_json_set_odin_tear_probe(odin_tear_proof);
++	return true; // no fabricated repaint/flip; only a future real commit qualifies
++}
++
++static bool odin_request(struct ipc_client *client, char *buf, size_t size, bool first,
++		uint64_t *granted_ticket) {
++	struct ucred peer;
++	socklen_t length = sizeof(peer);
++	if (!odin_sdr.enabled || size > 160 || strlen(buf) != size ||
++			getppid() != odin_sdr.supervisor ||
++			getsockopt(client->fd, SOL_SOCKET, SO_PEERCRED, &peer, &length) ||
++			length != sizeof(peer) || peer.uid != geteuid()) {
++		return false;
++	}
++	uint64_t v[7] = {0};
++	if (!strncmp(buf, "TEAR_OWNER1 ", 12)) {
++		if (!first || odin_sdr.control ||
++				peer.pid != odin_sdr.supervisor || !odin_open(client) ||
++				!odin_fields(buf + 12, 1, v) || v[0] <= 1 || v[0] > INT_MAX ||
++				v[0] == (uint64_t)getpid() || v[0] == (uint64_t)peer.pid ||
++				!odin_watch_pid(&odin_sdr.owner_watch, v[0], client, peer.pid, 0)) {
++			return false;
++		}
++		if (!odin_sdr.owner_watch.birth) {
++			odin_unwatch(&odin_sdr.owner_watch);
++			return false;
++		}
++		// Reconnect to the same still-live child cannot recycle a ticket.
++		if (odin_sdr.owner != (pid_t)v[0] || odin_sdr.owner_birth != odin_sdr.owner_watch.birth) {
++			odin_sdr.last_ticket = 0;
++		}
++		odin_sdr.owner = v[0];
++		odin_sdr.owner_birth = odin_sdr.owner_watch.birth;
++		odin_sdr.control = client;
++		return true;
++	}
++	if (strncmp(buf, "TEAR1 ", 6) || !first || !odin_sdr.control ||
++			peer.pid != odin_sdr.owner || !odin_alive(&odin_sdr.owner_watch) ||
++			!odin_open(odin_sdr.control) || !odin_fields(buf + 6, 7, v) ||
++			!odin_tear_grant(client, v)) {
++		return false;
++	}
++	*granted_ticket = v[6];
++	return true;
++}
++
++uint64_t ipc_odin_tear_candidate(struct sway_output *out,
++		const struct wlr_output_state *state) {
++	if (!odin_tear_live(out) || !odin_tear.surface ||
++			!(state->committed & WLR_OUTPUT_STATE_BUFFER) || !state->buffer ||
++			!out->scene_output->WLR_PRIVATE.prev_scanout) {
++		return 0;
++	}
++	struct odin_visible vis = { .surface = odin_tear.surface };
++	wlr_scene_output_for_each_buffer(out->scene_output, odin_buffer, &vis);
++	if (!vis.seen || vis.other || !vis.root_buffer) {
++		return 0; // a visible same-client child is not the bound root
++	}
++	// Normalize exactly as pinned wlroots scene_entry_try_direct_scanout.
++	struct wlr_buffer *buffer = vis.root_buffer;
++	struct wlr_client_buffer *cb = wlr_client_buffer_get(buffer);
++	if (cb && cb->source && cb->source->n_locks > 0) {
++		buffer = cb->source;
++	}
++	return buffer == state->buffer ? odin_tear.ticket : 0;
++}
++
++void ipc_odin_tear_committed(struct sway_output *out, uint64_t ticket, uint32_t seq,
++		struct timespec submitted) {
++	if (out == odin_tear.output) {
++		odin_tear.proven_ns = 0;
++		odin_tear.queued_after_ns = odin_tear_ns(submitted);
++		odin_tear.queued = ticket && ticket == odin_tear.ticket &&
++			odin_tear.queued_after_ns >= odin_tear.granted_ns && odin_tear_live(out);
++		odin_tear.queued_seq = seq;
++	}
++}
++
++void ipc_odin_tear_present(struct sway_output *out, const struct wlr_output_event_present *e,
++		bool physical) {
++	if (!odin_tear_live(out)) {
++		return;
++	}
++	uint32_t needed = WLR_OUTPUT_PRESENT_HW_CLOCK | WLR_OUTPUT_PRESENT_HW_COMPLETION |
++		WLR_OUTPUT_PRESENT_ZERO_COPY;
++	uint64_t ns = odin_tear_ns(e->when);
++	bool same = odin_tear.queued && e->output == out->wlr_output &&
++		e->commit_seq == odin_tear.queued_seq && e->commit_seq == out->wlr_output->commit_seq;
++	odin_tear.queued = false; // no duplication or reuse across a later generic commit
++	odin_tear.proven_ns = same && physical && e->presented && (e->flags & needed) == needed &&
++		ns > odin_tear.granted_ns && ns >= odin_tear.queued_after_ns ? ns : 0;
++	odin_tear.proven_seq = e->commit_seq;
++}
++
++void ipc_odin_tear_invalidate(void) {
++	odin_tear_revoke();
++}
++
+ static void handle_display_destroy(struct wl_listener *listener, void *data) {
++	odin_sdr.enabled = false;
++	odin_tear_revoke();
+ 	if (ipc_event_source) {
+ 		wl_event_source_remove(ipc_event_source);
+ 	}
+@@ -82,6 +625,7 @@
+ }
+ 
+ void ipc_init(struct sway_server *server) {
++	odin_init();
+ 	ipc_socket = socket(AF_UNIX, SOCK_STREAM, 0);
+ 	if (ipc_socket == -1) {
+ 		sway_abort("Unable to create IPC socket");
+@@ -170,7 +714,7 @@
+ 		return 0;
+ 	}
+ 
+-	struct ipc_client *client = malloc(sizeof(struct ipc_client));
++	struct ipc_client *client = calloc(1, sizeof(struct ipc_client));
+ 	if (!client) {
+ 		sway_log(SWAY_ERROR, "Unable to allocate ipc client");
+ 		close(client_fd);
+@@ -565,6 +1109,7 @@
+ 		return;
+ 	}
+ 
++	odin_disconnect(client);
+ 	shutdown(client->fd, SHUT_RDWR);
+ 
+ 	sway_log(SWAY_INFO, "IPC Client %d disconnected", client->fd);
+@@ -615,6 +1160,14 @@
+ 		return;
+ 	}
+ 
++	const bool first = !client->odin_seen;
++	client->odin_seen = true;
++	const bool native = (uint32_t)payload_type == ODIN_NATIVE_REQUEST;
++	if (client->odin_private_only || (native && (!odin_sdr.enabled ||
++			!first || !payload_length || payload_length > 160))) {
++		ipc_client_disconnect(client);
++		return;
++	}
+ 	char *buf = malloc(payload_length + 1);
+ 	if (!buf) {
+ 		sway_log_errno(SWAY_INFO, "Unable to allocate IPC payload");
+@@ -624,7 +1177,7 @@
+ 	if (payload_length > 0) {
+ 		// Payload should be fully available
+ 		ssize_t received = recv(client->fd, buf, payload_length, 0);
+-		if (received == -1)
++		if (received == -1 || (native && received != (ssize_t)payload_length))
+ 		{
+ 			sway_log_errno(SWAY_INFO, "Unable to receive payload from IPC client");
+ 			ipc_client_disconnect(client);
+@@ -633,6 +1186,26 @@
+ 		}
+ 	}
+ 	buf[payload_length] = '\0';
++
++	if (native) {
++		client->odin_private_only = true;
++		uint64_t ticket = 0;
++		bool ok = odin_request(client, buf, payload_length, first, &ticket);
++		free(buf);
++		if (ok && ticket) {
++			char reply[128];
++			int n = snprintf(reply, sizeof(reply), "[{\"success\":true,\"ticket\":%" PRIu64 "}]", ticket);
++			if (n <= 0 || (size_t)n >= sizeof(reply)) {
++				odin_tear_revoke();
++				return;
++			}
++			ipc_send_reply(client, payload_type, reply, (uint32_t)n);
++			return;
++		}
++		const char *reply = ok ? "[{\"success\":true}]" : "[{\"success\":false}]";
++		ipc_send_reply(client, payload_type, reply, strlen(reply));
++		return;
++	}
+ 
+ 	switch (payload_type) {
+ 	case IPC_COMMAND:
+diff --git a/sway/input/seat.c b/sway/input/seat.c
+--- a/sway/input/seat.c
++++ b/sway/input/seat.c
+@@ -187,6 +187,7 @@
+  * keyboard input on any.
+  */
+ static void seat_send_focus(struct sway_node *node, struct sway_seat *seat) {
++	ipc_odin_tear_invalidate();
+ 	seat_send_activate(node, seat);
+ 
+ 	struct sway_view *view = node->type == N_CONTAINER ?
+@@ -1087,6 +1088,7 @@
+ 
+ // Unfocus the container and any children (eg. when leaving `focus parent`)
+ static void seat_send_unfocus(struct sway_node *node, struct sway_seat *seat) {
++	ipc_odin_tear_invalidate();
+ 	sway_cursor_constrain(seat->cursor, NULL);
+ 	wlr_seat_keyboard_notify_clear_focus(seat->wlr_seat);
+ 	if (node->type == N_WORKSPACE) {
+@@ -1291,6 +1293,7 @@
+ 
+ void seat_set_focus_surface(struct sway_seat *seat,
+ 		struct wlr_surface *surface, bool unfocus) {
++	ipc_odin_tear_invalidate();
+ 	if (seat->has_focus && unfocus) {
+ 		struct sway_node *focus = seat_get_focus(seat);
+ 		seat_send_unfocus(focus, seat);
+diff --git a/include/sway/odin_menu.h b/include/sway/odin_menu.h
+--- a/include/sway/odin_menu.h
++++ b/include/sway/odin_menu.h
+@@ -17,6 +17,7 @@
+ struct wlr_surface;
+ enum odin_stream_kind { ODIN_BUTTON, ODIN_GESTURE, ODIN_TOUCH };
+ enum odin_edge { ODIN_BEGIN, ODIN_UPDATE, ODIN_END };
++bool odin_menu_active(void);
+ bool odin_menu_shields(struct sway_seat *seat);
+ bool odin_menu_accepts(struct sway_seat *seat, struct wlr_surface *surface);
+ bool odin_menu_default_op(struct sway_seat *seat);
+diff --git a/sway/odin_menu.c b/sway/odin_menu.c
+--- a/sway/odin_menu.c
++++ b/sway/odin_menu.c
+@@ -15,6 +15,7 @@
+ #include "aurora-odin-menu-v1-protocol.h"
+ #include "log.h"
+ #include "sway/odin_menu.h"
++#include "sway/ipc-server.h"
+ #include "sway/input/cursor.h"
+ #include "sway/input/input-manager.h"
+ #include "sway/input/keyboard.h"
+@@ -306,6 +307,7 @@
+ 	}
+ 	odin_menu_mouse_leave(nav->seat);
+ 	active = NULL;
++	ipc_odin_tear_invalidate();
+ 	cancel_touch(nav);
+ 	wl_list_remove(&nav->game_destroy.link);
+ 	nav->game = NULL;
+@@ -355,6 +357,10 @@
+ 		cancel_touch(active);
+ 		aurora_odin_menu_v1_send_revoked(active->resource);
+ 	}
++}
++
++bool odin_menu_active(void) {
++	return active != NULL;
+ }
+ 
+ bool odin_menu_shields(struct sway_seat *seat) {
+@@ -817,6 +823,7 @@
+ 	wl_signal_add(&nav->seat->wlr_seat->events.destroy, &nav->destroy);
+ 	nav->locked_at_acquire = nav->seat->cursor->active_constraint != NULL;
+ 	active = nav;
++	ipc_odin_tear_invalidate();
+ 	nav->used = true;
+ 	aurora_odin_menu_v1_send_granted(resource);
+ 	return;
+diff --git a/sway/tree/output.c b/sway/tree/output.c
+--- a/sway/tree/output.c
++++ b/sway/tree/output.c
+@@ -158,6 +158,7 @@
+ 	output->enabled = true;
+ 	output_live_reset(output);
+ 	list_add(root->outputs, output);
++	ipc_odin_tear_invalidate();
+ 
+ 	sway_ext_workspace_output_enable(output);
+ 	restore_workspaces(output);
+@@ -291,6 +292,7 @@
+ 	}
+ 
+ 	sway_log(SWAY_DEBUG, "Disabling output '%s'", output->wlr_output->name);
++	ipc_odin_tear_invalidate();
+ 
+ 	// Remove the output now to avoid interacting with it during e.g.,
+ 	// transactions, as the output might be physically removed with the scene
+diff --git a/sway/desktop/output.c b/sway/desktop/output.c
+--- a/sway/desktop/output.c
++++ b/sway/desktop/output.c
+@@ -353,7 +353,8 @@
+ 		return 0;
+ 	}
+ 
+-	if (output_can_tear(output)) {
++	uint64_t tear_ticket = ipc_odin_tear_candidate(output, &pending);
++	if (output_can_tear(output) || tear_ticket) {
+ 		pending.tearing_page_flip = true;
+ 
+ 		if (!wlr_output_test_state(output->wlr_output, &pending)) {
+@@ -368,10 +369,19 @@
+ 		live_output_now() : 0;
+ 	output->live_submit_seq = output->wlr_output->commit_seq + 1;
+ 	output->live_submit_buffer = pending.buffer;
++	struct timespec tear_submitted = {0};
++	if (tear_ticket && (!pending.tearing_page_flip || ipc_odin_tear_candidate(output,
++			&pending) != tear_ticket || clock_gettime(CLOCK_MONOTONIC, &tear_submitted))) {
++		tear_ticket = 0;
++		if (!output_can_tear(output)) {
++			pending.tearing_page_flip = false;
++		}
++	}
+ 	if (!wlr_output_commit_state(output->wlr_output, &pending)) {
+ 		odin_scaling_commit(output, false);
+ 		sway_log(SWAY_ERROR, "Page-flip failed on output %s", output->wlr_output->name);
+ 	} else if (pending.committed & WLR_OUTPUT_STATE_BUFFER) {
++		ipc_odin_tear_committed(output, tear_ticket, output->wlr_output->commit_seq, tear_submitted);
+ 		// Sway and the private wlroots are pinned together. Only classify
+ 		// successful commits from this exact scene repaint.
+ 		odin_queue(&output->odin, output->wlr_output->commit_seq,
+@@ -506,6 +516,7 @@
+ }
+ 
+ static void begin_destroy(struct sway_output *output) {
++	ipc_odin_tear_invalidate();
+ 
+ 	wl_list_remove(&output->layout_destroy.link);
+ 	wl_list_remove(&output->destroy.link);
+@@ -561,6 +572,7 @@
+ 			physical && (output_event->flags & flags) == flags,
+ 			(output_event->flags & WLR_OUTPUT_PRESENT_ZERO_COPY) != 0);
+ 	}
++	ipc_odin_tear_present(output, output_event, physical);
+ 	odin_complete(&output->odin, output_event->commit_seq,
+ 		(uint64_t)output_event->when.tv_sec * 1000000000ull + output_event->when.tv_nsec,
+ 		output->enabled && output_event->presented,

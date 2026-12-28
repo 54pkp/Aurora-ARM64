@@ -107,10 +107,13 @@ pub(crate) fn overview_layout(view: Rect, top: f32, s: f32) -> OverviewLayout {
     let hit_growth = |length: f32| (paint::MIN_HIT_TARGET_PX - length).max(0.0) * 0.5;
     let button_h = 40.0 * s;
     let gear_w = 40.0 * s;
-    // The standard gap contains a passive 24 CSS px provenance strip,
-    // with 2 px above it and 10 px below it; it is never a tap target.
-    let toolbar_top = current.bottom()
-        + (36.0 * s).max(hit_growth(current.height()) + hit_growth(button_h) + 1.0);
+    // The standard gap contains the optional 24 CSS px catalog cue,
+    // with 2 px above it and 10 px below it. It shares the old chooser ID.
+    let extra_cue = 26.0 * s;
+    let toolbar_gap = (36.0 * s).max(
+        extra_cue + hit_growth(current.height() + extra_cue) + hit_growth(button_h) + 1.0,
+    );
+    let toolbar_top = current.bottom() + toolbar_gap;
     let gap = 10.0 * s;
     let gear_gap = gap.max(hit_growth(gear_w) + 1.0);
     let inline_w = (width - gear_w - gap - gear_gap) * 0.5;
@@ -157,7 +160,6 @@ pub(crate) fn paint_overview_shell(
     bottom_layout_h: f32,
     s: f32,
     heading: &str,
-    game_title: &str,
 ) {
     let OverviewLayout {
         left,
@@ -183,35 +185,32 @@ pub(crate) fn paint_overview_shell(
         CornerRadius::ZERO,
         SpPalette::GREYNEUTRAL_2,
     );
-    // Leave the verified top-right help slot to the interactive host.
-    let heading_w = (section_w - 50.0 * s).max(1.0);
-    paint::line(
-        p,
-        pos2(left, top + 14.0 * s),
-        Align2::LEFT_TOP,
-        heading,
-        w::font(18.0 * s),
-        SpPalette::HIGH_EMPHASIS,
-        heading_w,
-    );
-    if !game_title.trim().is_empty() {
+    // Only the content heading belongs here; global chrome owns the
+    // page title. Keep the long localized line outside the help target.
+    let heading_w = (section_w - (40.0 * s).max(paint::MIN_HIT_TARGET_PX) - 8.0 * s).max(0.0);
+    if heading_w > 0.0 {
+        let bounds = Rect::from_min_size(pos2(left, top), vec2(heading_w, 48.0 * s));
         paint::line(
-            p,
-            pos2(left, top + 35.0 * s),
-            Align2::LEFT_TOP,
-            game_title,
-            w::font(12.0 * s),
-            SpPalette::GREYNEUTRAL_12,
+            &p.with_clip_rect(p.clip_rect().intersect(bounds)),
+            pos2(left, top + 25.0 * s),
+            Align2::LEFT_CENTER,
+            heading,
+            w::font_semibold(16.0 * s),
+            SpPalette::HIGH_EMPHASIS,
             heading_w,
         );
     }
 }
 
-fn overview_note_rects(layout: &OverviewLayout, s: f32) -> (Rect, Rect) {
-    let community = Rect::from_min_size(
+pub(super) fn community_hint_rect(layout: &OverviewLayout, s: f32) -> Rect {
+    Rect::from_min_size(
         pos2(layout.left, layout.current.bottom() + 2.0 * s),
         vec2(layout.width, 24.0 * s),
-    );
+    )
+}
+
+fn overview_note_rects(layout: &OverviewLayout, s: f32) -> (Rect, Rect) {
+    let community = community_hint_rect(layout, s);
     let toolbar_bottom = layout
         .inspect
         .bottom()
@@ -224,8 +223,8 @@ fn overview_note_rects(layout: &OverviewLayout, s: f32) -> (Rect, Rect) {
     (community, note)
 }
 
-/// Passive only: the host supplies proven source/scope text or leaves it absent.
-/// Blank or unknown state must not advertise a source or a capability.
+/// Paint the optional catalog cue inside the parent layout chooser target.
+/// The host supplies the existing catalog capability, never a guessed origin.
 pub(crate) fn paint_overview_notes(
     p: &Painter,
     layout: &OverviewLayout,
@@ -260,6 +259,45 @@ pub(crate) fn paint_overview_notes(
             note.width(),
         );
     }
+}
+
+/// A measured, centered row of action-set pills. Extra rows, if required
+/// by long labels or a narrow viewport, advance the same content extent.
+pub(super) struct ActionSetLayout {
+    pub(super) cells: Vec<Rect>,
+    pub(super) height: f32,
+}
+
+pub(super) fn action_set_layout(
+    p: &Painter, labels: &[&str], left: f32, width: f32, s: f32, height: f32,
+) -> ActionSetLayout {
+    let floor = paint::MIN_HIT_TARGET_PX.min(width);
+    let cap = (220.0 * s).max(floor).min(width);
+    let gap = (4.0 * s).max(2.0);
+    let widths: Vec<_> = labels.iter().map(|label| {
+        let text = p.layout_no_wrap((*label).to_owned(), w::font_bold(12.0 * s), Color32::WHITE);
+        (text.size().x + 32.0 * s).clamp(floor, cap)
+    }).collect();
+    let mut cells = Vec::with_capacity(widths.len());
+    let mut first = 0;
+    let mut y = 0.0;
+    while first < widths.len() {
+        let mut end = first + 1;
+        let mut row_w = widths[first];
+        while let Some(&next) = widths.get(end) {
+            if row_w + gap + next > width { break; }
+            row_w += gap + next;
+            end += 1;
+        }
+        let mut x = left + ((width - row_w) / 2.0).max(0.0);
+        for &w in &widths[first..end] {
+            cells.push(Rect::from_min_size(pos2(x, y), vec2(w, height)));
+            x += w + gap;
+        }
+        first = end;
+        y += height + gap;
+    }
+    ActionSetLayout { cells, height: (y - gap).max(0.0) }
 }
 
 pub(crate) fn paint_passive_layout_plate(p: &Painter, rect: Rect, s: f32) {
@@ -445,7 +483,12 @@ mod tests {
             let view = Rect::from_min_size(pos2(13.0, 17.0), vec2(width, 520.0));
             let layout = overview_layout(view, view.top(), s);
             let (community, note) = overview_note_rects(&layout, s);
-            assert!(community.bottom() < layout.inspect.top());
+            let chooser = layout.current.union(community);
+            let min_hit = |r: Rect| r.expand2(vec2(
+                (paint::MIN_HIT_TARGET_PX - r.width()).max(0.0) * 0.5,
+                (paint::MIN_HIT_TARGET_PX - r.height()).max(0.0) * 0.5,
+            ));
+            assert!(min_hit(chooser).bottom() < min_hit(layout.inspect).top());
             assert!(layout.inspect.bottom() < layout.edit.top());
             assert!(layout.edit.bottom() < layout.settings.top());
             assert!(layout.settings.bottom() < note.top());
@@ -459,6 +502,37 @@ mod tests {
                 assert!(view.contains_rect(rect), "width={width}, scale={s}: {rect:?}");
             }
         }
+    }
+
+    #[test]
+    fn w40_action_sets_measure_and_wrap_without_moving_later_content_under_them() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let labels = ["Combat", "Menu", "A long translated action set title", "Aim"];
+            for (width, s) in [(780.0, 1.42), (780.0, 1.775), (168.0, 1.775)] {
+                let h = (34.0_f32 * s).max(paint::MIN_HIT_TARGET_PX);
+                let l = action_set_layout(ui.painter(), &labels, 7.0, width, s, h);
+                assert_eq!(l.cells.len(), labels.len());
+                for (i, cell) in l.cells.iter().enumerate() {
+                    assert!(cell.left() >= 7.0 && cell.right() <= 7.0 + width + 0.001);
+                    assert!(cell.width() >= paint::MIN_HIT_TARGET_PX);
+                    assert!(cell.bottom() <= l.height);
+                    for other in l.cells.iter().skip(i + 1) {
+                        assert!(!cell.intersects(*other));
+                    }
+                }
+                if width > 300.0 {
+                    assert_eq!(l.height, h);
+                    assert!(l.cells[0].width() < width / 3.0);
+                } else {
+                    assert!(l.height > h);
+                }
+            }
+            let empty = action_set_layout(ui.painter(), &["Browse Action Sets"], 0.0, 780.0, 1.42, 48.28);
+            assert!(empty.cells[0].width() < 250.0);
+            assert!((empty.cells[0].center().x - 390.0).abs() < 0.01);
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
