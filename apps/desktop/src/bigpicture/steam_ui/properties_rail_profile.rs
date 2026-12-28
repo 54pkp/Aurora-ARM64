@@ -89,6 +89,33 @@ impl WideBody {
         minimum.max(name + extra(description) + extra(stacked_date) + 18.0 * self.unit)
     }
 
+    /// A private Beta keyboard owns a viewport overlay, not the scrolling
+    /// right pane. Admit only a complete visible source field; the overlay
+    /// itself is constrained to the actual viewport rather than the body.
+    pub fn beta_overlay_bounds(
+        screen: egui::Rect, viewport: egui::Rect, source_clip: egui::Rect, field: egui::Rect,
+    ) -> Option<egui::Rect> {
+        let valid = |r: egui::Rect| r.is_finite() && r.is_positive();
+        if ![screen, viewport, source_clip, field].into_iter().all(valid) { return None; }
+        let bounds = screen.intersect(viewport);
+        let source = source_clip.intersect(bounds);
+        (valid(bounds) && valid(source) && source.contains(field.min) && source.contains(field.max))
+            .then_some(bounds)
+    }
+
+    /// Keep a pending/rejected check in its original body coordinate space.
+    /// The measured error may sit below stacked input/check controls at 150%.
+    /// A one-shot reveal includes the actual text, never an invented hit row.
+    pub fn beta_result_reveal(
+        field: egui::Rect, status: egui::Rect, viewport: egui::Rect, scroll: f32,
+    ) -> Option<(f32, f32, f32)> {
+        if ![field, status, viewport].into_iter().all(|r| r.is_finite() && r.is_positive())
+            || !scroll.is_finite() || scroll < 0.0 { return None; }
+        let region = field.union(status);
+        let start = region.top() - viewport.top() + scroll;
+        Some((start, start + region.height(), viewport.height()))
+    }
+
     /// Field caption, optional explanation, inset selector and bottom padding.
     /// Matches `tb1d2.properties.updates`: well at `+38/+66`, height `56`, bottom `+12` CSS px.
     pub fn selector(self, y: f32, help: bool) -> (f32, f32, f32) {
@@ -203,6 +230,28 @@ mod tests {
             assert!(value > 0.0 && value < source.unwrap() && source.unwrap() < height);
             assert_eq!(form.selector_value_centers(height * 0.5, false), (height * 0.5, None));
             assert_eq!(form.update_metadata_pitch(), 24.0 * unit);
+        }
+    }
+
+    #[test]
+    fn w44_beta_overlay_and_result_reveal_are_owned_by_actual_viewport() {
+        use egui::{Rect, pos2, vec2};
+        use super::WideBody;
+        for scale in [1.0, 1.5, 1.8] {
+            let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,720.0));
+            let body = Rect::from_min_max(pos2(210.0,42.0*scale),pos2(1280.0,720.0-42.0*scale));
+            let field = Rect::from_min_size(pos2(255.0,body.bottom()-70.0*scale),vec2(300.0,40.0*scale));
+            assert_eq!(WideBody::beta_overlay_bounds(screen,screen,body,field),Some(screen));
+            let cut = field.translate(vec2(0.0,50.0*scale));
+            assert_eq!(WideBody::beta_overlay_bounds(screen,screen,body,cut),None);
+            let narrower = screen.shrink(8.0);
+            assert_eq!(WideBody::beta_overlay_bounds(screen,narrower,body,field),Some(narrower));
+            let note = Rect::from_min_size(pos2(field.left(),field.bottom()+68.0*scale),vec2(300.0,65.0*scale));
+            let (a,b,h) = WideBody::beta_result_reveal(field,note,body,380.0).unwrap();
+            assert!((a-(field.top()-body.top()+380.0)).abs()<0.01);
+            assert!((b-a-(note.bottom()-field.top())).abs()<0.01);
+            assert_eq!(h,body.height());
+            assert!(WideBody::beta_result_reveal(field,note,body,f32::NAN).is_none());
         }
     }
 
