@@ -1986,7 +1986,7 @@ mod row_renderer {
                 // The Steam Play heading belongs to the first real Proton control. It
                 // contributes to the same scroll/reveal extent without another focus stop.
                 #[cfg(target_os = "linux")]
-                if section == COMPATIBILITY && matches!(&row, Row::Button { key, .. } if key == "compat-auto")
+                if section == COMPATIBILITY && matches!(&row, Row::Choice { key, .. } if key == "compat-tool")
                     && let Some(style) = gap_style.filter(|_| gap1b_cards)
                 {
                     if calibrated {
@@ -2681,15 +2681,16 @@ mod row_renderer {
                         }
                         let disabled_update_selector = section == SYSTEM
                             && matches!(key.as_str(), "sys-os-update-channel" | "sys-client-update-channel");
+                        let disabled_compatibility_selector = section == COMPATIBILITY && key == "compat-tool";
                         if steam_skin && steam_launcher && step.menu.is_none() && at_start && at_end
                             && (section == AUDIO && matches!(key.as_str(), "audio-output-device" | "audio-input-source")
-                                || disabled_update_selector)
+                                || disabled_update_selector || disabled_compatibility_selector)
                         {
                             // Same dropdown-shaped affordance with no hidden action.
                             let u = control_scale;
                             let h = field_height(16.0*u, if note.is_empty() { 0.0 } else { 12.0*u }, !note.is_empty());
                             let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
-                            let (hit, shown) = if disabled_update_selector {
+                            let (hit, shown) = if disabled_update_selector || disabled_compatibility_selector {
                                 // An unavailable managed update provider is not an actionable focus stop.
                                 q.rect_filled(r, paint::radius(2.*u), Color32::from_rgb(36,39,46));
                                 (None, r)
@@ -3271,7 +3272,7 @@ mod categories {
                 APPEARANCE => notifications::appearance_rows(bp, f),
                 ACCOUNT => account::account_rows(bp, f, flags, steam_launcher),
                 #[cfg(target_os = "linux")]
-                COMPATIBILITY => notifications::compatibility_rows(bp),
+                COMPATIBILITY => notifications::compatibility_rows(bp, f, ctx),
                 SYSTEM => system::system_rows(bp, f, ctx, steam_skin, _gap2_system),
                 ACCESSIBILITY => accessibility_rows(bp, f.app.prefs.bigpicture_instant_menus, steam_skin, steam_skin.then_some(ctx)),
                 DISPLAY => display::display_rows(bp, f, ctx, steam_skin),

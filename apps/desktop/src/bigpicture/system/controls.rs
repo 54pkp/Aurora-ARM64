@@ -8,8 +8,8 @@ use super::audio_mixer::{
 };
 use super::display_ergonomics::{BacklightCurve, ODIN3_MAX_BRIGHTNESS};
 use super::net_diag::{
-    SavedWifiNetwork, WifiConnectionDetail, WifiNetwork, WifiSecurity, is_valid_nmcli_uuid,
-    validate_wifi_ssid, WifiNetworkDetails,
+    SavedWifiNetwork, ScopedWifiReadback, WifiConnectionDetail, WifiNetwork, WifiNetworkDetails,
+    WifiSecurity, is_valid_nmcli_uuid, validate_wifi_ssid,
 };
 use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
 use super::telemetry::{Battery, BluetoothPower, Health, Refresh, Wifi, minute};
@@ -430,6 +430,7 @@ pub struct Controls {
     pub saved_wifi: Vec<SavedWifiNetwork>,
     pub wifi_detail: Option<WifiConnectionDetail>,
     pub(crate) wifi_network_details: Option<WifiNetworkDetails>,
+    scoped_wifi_readback: Option<ScopedWifiReadback>,
     pub wifi_busy: bool,
     pub wifi_status: Option<String>,
 }
@@ -500,6 +501,11 @@ impl Controls {
     /// connected receipt and non-busy controls are required for publication.
     pub(crate) fn wifi_network_details(&self) -> Option<&WifiNetworkDetails> {
         self.wifi_network_details.as_ref()
+    }
+
+    /// AP, address families and proxy are one fresh publication, not joined by SSID.
+    pub(crate) fn scoped_wifi_readback(&self) -> Option<&ScopedWifiReadback> {
+        self.scoped_wifi_readback.as_ref()
     }
 
     /// Only a confirmed idle radio can be toggled; queue_radio and its
@@ -775,6 +781,9 @@ trait Backend {
     fn wifi_snapshot(&mut self, _rescan: bool) -> WifiSnapshot {
         WifiSnapshot::default()
     }
+    fn wifi_snapshot_with_details(&mut self) -> (WifiSnapshot, Option<(ScopedWifiReadback, Instant)>) {
+        (self.wifi_snapshot(false), None)
+    }
     fn wifi_connect(
         &mut self,
         _ssid: &str,
@@ -807,6 +816,7 @@ struct Report {
     radios: Option<Radios>,
     mixer: Option<MixerSnapshot>,
     wifi: Option<WifiSnapshot>,
+    wifi_route_details: Option<(ScopedWifiReadback, NetworkObservation)>,
     // Worker completion of an attempted Wi-Fi read; scheduling throttle,
     // never authority for the scoped detail payload's own timestamp.
     wifi_read_finished: Option<Instant>,
@@ -1709,7 +1719,11 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
     } else if job.read_wifi && running() {
         // Already on the slow worker; rescan=false never changes radio state.
         backend.begin(Instant::now() + Duration::from_secs(2));
-        report.wifi = Some(backend.wifi_snapshot(false));
+        let (snapshot, scoped) = backend.wifi_snapshot_with_details();
+        report.wifi = Some(snapshot);
+        report.wifi_route_details = scoped.map(|(group, at)| {
+            (group, NetworkObservation { generation: job.network_generation, at })
+        });
         report.wifi_read_finished = Some(Instant::now());
     }
     if job.read_sysfs && running() {
@@ -1868,6 +1882,7 @@ impl State {
     }
 
     fn invalidate_wifi_association(&mut self) {
+        self.report.wifi_route_details = None;
         if let Some(wifi) = &mut self.report.wifi {
             wifi.detail = None;
             wifi.scoped_details = None;
@@ -2107,9 +2122,19 @@ impl State {
             // Use the host's exact scoped observation when present, or the
             // actual worker read completion to throttle an unsuccessful read.
             // Never extend the lease at publication/UI time.
-            self.network_details_at = report.wifi.as_ref()
-                .and_then(|wifi| wifi.scoped_details.as_ref().map(|(_, at)| *at))
+            self.network_details_at = report.wifi_route_details.as_ref().map(|(_, stamp)| stamp.at)
+                .or_else(|| report.wifi.as_ref()
+                    .and_then(|wifi| wifi.scoped_details.as_ref().map(|(_, at)| *at)))
                 .or(report.wifi_read_finished);
+            // A current mutation or failed worker read retires the whole
+            // group. A late worker must not replace a newer proof.
+            if report.network_generation == job.network_generation
+                && self.report.wifi_route_details.as_ref()
+                    .is_none_or(|(_, old)| job.network_generation >= old.generation)
+            {
+                self.report.wifi_route_details = report.wifi_route_details.take()
+                    .filter(|(_, stamp)| stamp.generation == job.network_generation);
+            }
             if let Some(wifi) = report.wifi.take() {
                 if matches!(job.wifi, Some(WifiRequest::Scan))
                     || !self.report.wifi.as_ref().is_some_and(|old| old.same_scan(&wifi))
@@ -2638,6 +2663,12 @@ impl State {
             }
         }
         if wifi_associated {
+            state.scoped_wifi_readback = self.report.wifi_route_details.as_ref()
+                .filter(|(_, stamp)| {
+                    now.saturating_duration_since(stamp.at) < WIFI_DETAIL_VALID
+                        && self.wifi_cutover.is_none_or(|edge| stamp.follows(edge))
+                })
+                .map(|(group, _)| group.clone());
             state.wifi_network_details = self.report.wifi.as_ref()
                 .and_then(|snap| snap.scoped_details.as_ref())
                 .filter(|(_, at)| now.saturating_duration_since(*at) < WIFI_DETAIL_VALID)
@@ -5053,5 +5084,48 @@ mod w32_radio_observation_tests {
         assert_eq!(visible.health.wifi, Wifi::Unknown);
         assert_eq!(visible.header_wifi_readback(), (None, false));
         assert!(state.health_observation.is_none() && state.radio_observation.is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod w41_scoped_wifi_publication_tests {
+    use super::*;
+    use super::super::net_diag::{HttpProxyState, WifiBroadcast, WifiIpv6Readback};
+
+    #[test]
+    fn ap_and_both_families_expire_and_retire_as_one_receipt() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.report.health.wifi = Wifi::Connected;
+        state.report.wifi_route_details = Some((
+            ScopedWifiReadback {
+                network: WifiNetworkDetails {
+                    detail: WifiConnectionDetail {
+                        device: "wlan-fixture".to_owned(),
+                        ip4_address: "192.0.2.8/24".to_owned(),
+                        ..Default::default()
+                    },
+                    proxy: HttpProxyState::Unknown,
+                },
+                ap: Some(WifiBroadcast { ssid: "Synthetic".to_owned(), signal: Some(0) }),
+                ipv6: WifiIpv6Readback {
+                    address: Some(("2001:db8::8".parse().unwrap(), 64)),
+                    gateway: Some("fe80::1".parse().unwrap()),
+                },
+            },
+            NetworkObservation { generation: 1, at: now },
+        ));
+        let ready = state.cached_at(now);
+        let group = ready.controls.scoped_wifi_readback().expect("fresh grouped receipt");
+        assert_eq!(group.ap.as_ref().unwrap().signal, Some(0));
+        assert!(group.ipv6.address.is_some());
+        assert!(state.cached_at(now + WIFI_DETAIL_VALID).controls.scoped_wifi_readback().is_none());
+        state.queued.wifi = Some(WifiRequest::DisconnectActive);
+        assert!(state.cached_at(now).controls.scoped_wifi_readback().is_none());
+        state.queued.wifi = None;
+        state.invalidate_wifi_association();
+        assert!(state.report.wifi_route_details.is_none());
+        assert!(state.cached_at(now).controls.scoped_wifi_readback().is_none());
     }
 }

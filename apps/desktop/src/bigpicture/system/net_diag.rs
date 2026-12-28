@@ -429,6 +429,78 @@ pub(crate) struct WifiNetworkDetails {
     pub(crate) proxy: HttpProxyState,
 }
 
+/// Network Details reads AP and routes as one indivisible publication.
+/// The identity witness authorizes this sample but is kept on the worker.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ScopedWifiReadback {
+    pub(crate) network: WifiNetworkDetails,
+    pub(crate) ap: Option<WifiBroadcast>,
+    pub(crate) ipv6: WifiIpv6Readback,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct WifiBroadcast {
+    pub(crate) ssid: String,
+    pub(crate) signal: Option<u8>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct WifiIpv6Readback {
+    pub(crate) address: Option<(std::net::Ipv6Addr, u8)>,
+    pub(crate) gateway: Option<std::net::Ipv6Addr>,
+}
+
+/// One sample of the configuration/route owning objects. Equality includes
+/// the AP object, not its name, so same-name roaming cannot stitch a group.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct WifiRouteWitness {
+    pub(super) ap: Option<String>,
+    pub(super) ip4: Option<String>,
+    pub(super) ip6: Option<String>,
+    pub(super) default4: bool,
+    pub(super) default6: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl WifiRouteWitness {
+    pub(super) fn finish(
+        &self,
+        mut detail: WifiConnectionDetail,
+        mut ipv6: WifiIpv6Readback,
+        proxy: HttpProxyState,
+        ap: Option<WifiBroadcast>,
+    ) -> ScopedWifiReadback {
+        // GENERAL.CONNECTION is a saved-profile alias, never a broadcast name.
+        detail.ssid.clear();
+        if self.ip4.is_none() {
+            detail.ip4_address.clear();
+        }
+        if self.ip4.is_none() || !self.default4 {
+            detail.gateway.clear();
+        }
+        if self.ip6.is_none() {
+            ipv6.address = None;
+        }
+        if self.ip6.is_none() || !self.default6 {
+            ipv6.gateway = None;
+        }
+        detail.dns.retain(|server| match server.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(_)) => self.ip4.is_some(),
+            Ok(std::net::IpAddr::V6(_)) => self.ip6.is_some(),
+            Err(_) => false,
+        });
+        ScopedWifiReadback {
+            network: WifiNetworkDetails { detail, proxy },
+            ap: self.ap.as_ref().and(ap),
+            ipv6,
+        }
+    }
+}
+
 // Keep the actual identity inside the worker; UI never receives device object
 // paths, active profile UUIDs, proxy URLs, PAC contents or credentials.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -450,8 +522,16 @@ pub(super) fn nm_object_path(value: &str, prefix: &str) -> bool {
 pub(super) fn active_wifi_identity(raw: &str) -> Option<WifiLinkIdentity> {
     // Use the same latest-record and uniqueness rules as route readback. The
     // post-read bracket must not authenticate a retired record from this read.
+    scoped_wifi_lease(raw).map(|(identity, _, _)| identity)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn scoped_wifi_lease(
+    raw: &str,
+) -> Option<(WifiLinkIdentity, WifiConnectionDetail, WifiIpv6Readback)> {
     let sample = select_nmcli_wifi(raw).ok()?;
     if sample.identity_changed
+        || sample.competing_transition
         || !nm_object_path(&sample.device_path, "/org/freedesktop/NetworkManager/Devices/")
         || !nm_object_path(
             &sample.activation_path,
@@ -460,11 +540,58 @@ pub(super) fn active_wifi_identity(raw: &str) -> Option<WifiLinkIdentity> {
     {
         return None;
     }
-    Some(WifiLinkIdentity {
-        device: sample.detail.device,
+    let identity = WifiLinkIdentity {
+        device: sample.detail.device.clone(),
         device_path: sample.device_path,
         activation_path: sample.activation_path,
-    })
+    };
+    Some((identity, sample.detail, sample.ipv6))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn decode_nm_object<'a>(raw: &'a str, prefix: &str) -> Option<Option<&'a str>> {
+    let path = raw.trim().strip_prefix("o \"")?.strip_suffix('"')?;
+    if path == "/" {
+        Some(None)
+    } else {
+        nm_object_path(path, prefix).then_some(Some(path))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn decode_nm_bool(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "b true" => Some(true),
+        "b false" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(super) fn decode_wifi_broadcast(ssid: &str, strength: Option<&str>) -> Option<WifiBroadcast> {
+    let mut octets = ssid.split_ascii_whitespace();
+    if octets.next()? != "ay" {
+        return None;
+    }
+    let len = octets.next()?.parse::<usize>().ok()?;
+    if !(1..=32).contains(&len) {
+        return None;
+    }
+    let bytes: Vec<u8> = (0..len)
+        .map(|_| octets.next()?.parse::<u8>().ok())
+        .collect::<Option<_>>()?;
+    if octets.next().is_some() {
+        return None;
+    }
+    let ssid = String::from_utf8(bytes).ok()?;
+    if ssid.trim().is_empty() || validate_wifi_ssid(&ssid).is_err() {
+        return None;
+    }
+    let signal = strength
+        .and_then(|value| value.trim().strip_prefix("y "))
+        .and_then(|value| value.parse::<u8>().ok())
+        .filter(|&value| value <= 100);
+    Some(WifiBroadcast { ssid, signal })
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -723,12 +850,17 @@ pub(crate) struct WifiDnsFailure<'a> {
 #[derive(Default)]
 struct NmcliWifiSample {
     detail: WifiConnectionDetail,
+    ipv6: WifiIpv6Readback,
     kind: String,
     state: Option<u32>,
     connectivity: [Option<u8>; 2],
     device_path: String,
     activation_path: String,
     identity_changed: bool,
+    // A different Wi-Fi interface is changing state. Keep the old
+    // association available for generic diagnostics, not a scoped receipt
+    // paired with separately sampled status during this transition.
+    competing_transition: bool,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -738,6 +870,7 @@ impl NmcliWifiSample {
         self.detail.ip4_address.clear();
         self.detail.gateway.clear();
         self.detail.dns.clear();
+        self.ipv6 = WifiIpv6Readback::default();
         self.connectivity = [None; 2];
     }
 
@@ -787,6 +920,12 @@ fn select_nmcli_wifi(raw: &str) -> Result<NmcliWifiSample, WifiLinkReadback> {
             s
         };
         ip.parse::<std::net::Ipv4Addr>().is_ok_and(|a| !a.is_unspecified())
+    }
+
+    fn ipv6(value: &str) -> Option<std::net::Ipv6Addr> {
+        let address = value.parse::<std::net::Ipv6Addr>().ok()?;
+        (!address.is_unspecified() && !address.is_multicast() && !address.is_loopback())
+            .then_some(address)
     }
 
     let mut row = NmcliWifiSample::default();
@@ -870,6 +1009,23 @@ fn select_nmcli_wifi(raw: &str) -> Result<NmcliWifiSample, WifiLinkReadback> {
                     String::new()
                 };
             }
+            _ if indexed(key, "IP6.ADDRESS") => {
+                // Select one assigned address. Prefer a non-link-local sample,
+                // but preserve a genuine link-local address on a local-only link.
+                if let Some((ip, bits)) = value.split_once('/')
+                    && let Some(address) = ipv6(ip)
+                    && let Ok(prefix) = bits.parse::<u8>()
+                    && prefix <= 128
+                    && row.ipv6.address.is_none_or(|(old, _)| {
+                        old.is_unicast_link_local() && !address.is_unicast_link_local()
+                    })
+                {
+                    row.ipv6.address = Some((address, prefix));
+                }
+            }
+            "IP6.GATEWAY" => {
+                row.ipv6.gateway = ipv6(value);
+            }
             _ if row.detail.dns.len() < 8 => {
                 let v4 = indexed(key, "IP4.DNS");
                 let v6 = indexed(key, "IP6.DNS");
@@ -917,7 +1073,10 @@ fn select_nmcli_wifi(raw: &str) -> Result<NmcliWifiSample, WifiLinkReadback> {
         // unique active interface. A wired device is filtered out above.
         return Err(WifiLinkReadback::Unknown);
     }
-    active.ok_or(if transitioning {
+    active.map(|mut sample| {
+        sample.competing_transition = transitioning;
+        sample
+    }).ok_or(if transitioning {
         WifiLinkReadback::Transition
     } else if disconnected && !unresolved {
         WifiLinkReadback::Offline
@@ -1525,6 +1684,48 @@ IP4.DNS[2]:8.8.8.8
     }
 
     #[test]
+    fn w40_scoped_wifi_does_not_adopt_competing_transitional_or_non_wifi_routes() {
+        let wifi = concat!(
+            "GENERAL.DEVICE:wlan-test\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
+            "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/6\n",
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n",
+            "GENERAL.CONNECTION:Same name profile\n",
+            "IP6.DNS[1]:2001\\:db8\\:\\:53\n",
+        );
+        let non_wifi = concat!(
+            "GENERAL.DEVICE:eth-test\nGENERAL.TYPE:ethernet\nGENERAL.STATE:100\n",
+            "IP4.ADDRESS[1]:192.0.2.21/24\nIP4.GATEWAY:192.0.2.1\n",
+            "IP4.DNS[1]:192.0.2.53\n",
+            "GENERAL.DEVICE:tun-test\nGENERAL.TYPE:tun\nGENERAL.STATE:100\n",
+            "IP4.ADDRESS[1]:198.51.100.21/24\nIP4.GATEWAY:198.51.100.1\n",
+            "IP4.DNS[1]:198.51.100.53\n",
+        );
+        let current = format!("{non_wifi}{wifi}");
+        assert_eq!(active_wifi_identity(&current).unwrap().device, "wlan-test");
+        let routes = parse_nmcli_device_detail(&current).unwrap();
+        assert!(routes.ip4_address.is_empty() && routes.gateway.is_empty());
+        assert_eq!(routes.dns, ["2001:db8::53"]);
+
+        let entering = concat!(
+            "GENERAL.DEVICE:wlan-next\nGENERAL.TYPE:wifi\nGENERAL.STATE:70\n",
+            "GENERAL.CONNECTION:Same name profile\n",
+        );
+        let switching = format!("{current}{entering}");
+        assert!(active_wifi_identity(&switching).is_none());
+        assert_eq!(parse_nmcli_device_detail(&switching).unwrap().device, "wlan-test");
+
+        let settled = wifi
+            .replace("wlan-test", "wlan-next")
+            .replace("/Devices/6", "/Devices/7")
+            .replace("/ActiveConnection/9", "/ActiveConnection/10")
+            .replace("53\n", "54\n");
+        let disconnected = "GENERAL.DEVICE:wlan-test\nGENERAL.TYPE:wifi\nGENERAL.STATE:30\n";
+        let settled = format!("{current}{disconnected}{settled}");
+        assert_eq!(active_wifi_identity(&settled).unwrap().device, "wlan-next");
+        assert_eq!(parse_nmcli_device_detail(&settled).unwrap().dns, ["2001:db8::54"]);
+    }
+
+    #[test]
     fn w38_dual_stack_never_turns_one_familys_observation_into_link_wide_loss() {
         let base = concat!(
             "GENERAL.DEVICE:wlan-test\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
@@ -1638,5 +1839,28 @@ IP4.DNS[2]:8.8.8.8
             extract_nmcli_added_uuid("Connection 'HomeWiFi' (not-a-uuid!) successfully added."),
             None
         );
+    }
+}
+
+
+#[cfg(test)]
+mod w41_nm_readback_tests {
+    use super::*;
+
+    #[test]
+    fn broadcast_and_object_properties_fail_closed_without_substitution() {
+        let ap = decode_wifi_broadcast("ay 4 32 195 169 32", Some("y 75")).unwrap();
+        assert_eq!(ap.ssid.as_bytes(), &[32, 195, 169, 32]);
+        assert_eq!(ap.signal, Some(75));
+        assert_eq!(decode_wifi_broadcast("ay 1 65", Some("y 101")).unwrap().signal, None);
+        for malformed in ["ay 0", "ay 2 65", "ay 1 65 66", "ay 1 255", "ay 1 0", "s \"Alias\""] {
+            assert!(decode_wifi_broadcast(malformed, Some("y 86")).is_none(), "{malformed}");
+        }
+        let prefix = "/org/freedesktop/NetworkManager/AccessPoint/";
+        assert_eq!(decode_nm_object("o \"/\"", prefix), Some(None));
+        assert_eq!(decode_nm_object("o \"/org/freedesktop/NetworkManager/AccessPoint/4\"", prefix),
+            Some(Some("/org/freedesktop/NetworkManager/AccessPoint/4")));
+        assert!(decode_nm_object("s \"/org/freedesktop/NetworkManager/AccessPoint/4\"", prefix).is_none());
+        assert!(decode_nm_object("o \"/org/freedesktop/NetworkManager/Devices/4\"", prefix).is_none());
     }
 }

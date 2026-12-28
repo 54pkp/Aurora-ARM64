@@ -228,6 +228,33 @@ pub(super) fn toggle(
     hit.activated
 }
 
+// Cloud's locked copy keeps its original band and endpoint; no widget/
+// hit/sound is registered for either the label or the switch.
+pub(super) fn cloud_toggle_readonly(
+    ui: &Ui, r: Rect, clip: Rect, label: &str, reason: Option<&str>, on: bool, s: f32,
+) {
+    let visible = clip.intersect(r);
+    if !visible.is_positive() { return; }
+    let p = ui.painter().with_clip_rect(visible);
+    p.rect_filled(r, CornerRadius::ZERO, SpPalette::GREYNEUTRAL_6);
+    let track = Rect::from_center_size(
+        pos2(r.right() - 34.0 * s, r.center().y),
+        vec2(40.0 * s, 24.0 * s),
+    );
+    let mut switch = p.clone();
+    switch.multiply_opacity(0.52);
+    primitives::sp_toggle(&switch, track, on, false, if on { 1.0 } else { 0.0 }, s);
+    let x = r.left() + 12.0 * s;
+    let width = (track.left() - x - 10.0 * s).max(1.0);
+    let label_y = r.center().y - if reason.is_some() { 8.0 * s } else { 0.0 };
+    paint::line(&p, pos2(x, label_y), Align2::LEFT_CENTER, label,
+        w::font(16.0 * s), SpPalette::FIELD_LABEL, width);
+    if let Some(reason) = reason {
+        paint::line(&p, pos2(x, r.center().y + 10.0 * s), Align2::LEFT_CENTER,
+            reason, w::font(12.0 * s), SpPalette::GREYNEUTRAL_11, width);
+    }
+}
+
 // The field's label, current value and drop arrow all have distinct measured
 // lanes. Keep the reference width for short values, but allow longer locale
 // strings to take spare row width before wrapping; the whole row still owns input.
