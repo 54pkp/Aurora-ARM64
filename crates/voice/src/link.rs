@@ -116,6 +116,42 @@ impl ReceiveWindow {
 }
 
 
+// One normalized transport roster drives registration, receive-window
+// retention, and the actual Audio event. It is only a numeric SSRC boundary,
+// not proof of the remote account or the current engine's membership epoch.
+#[derive(Debug,Default,PartialEq,Eq)]
+struct ReceiveRosterDelta {
+    added:Vec<u32>,
+    removed:Vec<u32>,
+}
+fn replace_receive_roster(
+    own:u32, speakers:&mut Vec<u32>, windows:&mut HashMap<u32,ReceiveWindow>, incoming:&[u32],
+)->ReceiveRosterDelta {
+    let mut next:Vec<_>=incoming.iter().copied().filter(|ssrc|*ssrc!=0 && *ssrc!=own).collect();
+    next.sort_unstable();
+    next.dedup();
+    // A retained stream's registration and sequence/loss window survive
+    // duplicate, reordered, or unchanged roster updates.
+    let added=next.iter().copied().filter(|ssrc|!speakers.contains(ssrc)).collect();
+    let removed=speakers.iter().copied().filter(|ssrc|next.binary_search(ssrc).is_err()).collect();
+    windows.retain(|ssrc,_|next.binary_search(ssrc).is_ok());
+    *speakers=next;
+    ReceiveRosterDelta{added,removed}
+}
+
+fn receive_audio_event(
+    own:u32,speakers:&[u32],windows:&mut HashMap<u32,ReceiveWindow>,stats:&mut LossStats,
+    ssrc:u32,seq:u64,payload:&[u8],
+)->Option<LinkEvent>{
+    // Reject own/zero/unlisted packets before either accounting or copying
+    // data into the worker event batch. A packet already delivered in a
+    // previous batch still requires the engine's current version/identity
+    // check; SSRC alone cannot label a delayed packet for a reused number.
+    if ssrc==0 || ssrc==own || speakers.binary_search(&ssrc).is_err(){return None;}
+    windows.entry(ssrc).or_default().observe(seq,stats);
+    Some(LinkEvent::Audio{ssrc,seq,payload:payload.to_vec()})
+}
+
 // Revocable one-shot authorization at the actual UDP egress. str0m owns an
 // opaque RTP/pacing/retransmission queue; no imaginary lib API clears it.
 // A discarded token can NEVER send, including after PTT re-press or regrant.
@@ -419,15 +455,15 @@ impl Link {
         if self.closed {
             return;
         }
-        self.receive_window.retain(|s, _| ssrcs.contains(s));
+        let change=replace_receive_roster(*self.ssrc,&mut self.speakers,&mut self.receive_window,ssrcs);
+        if change.added.is_empty() && change.removed.is_empty(){return;}
         let mut api = self.rtc.direct_api();
-        for gone in self.speakers.iter().filter(|s| !ssrcs.contains(s)) {
-            api.remove_stream_rx((*gone).into());
+        for gone in change.removed {
+            api.remove_stream_rx(gone.into());
         }
-        for ssrc in ssrcs.iter().filter(|s| **s != *self.ssrc) {
-            api.expect_stream_rx((*ssrc).into(), None, self.mid, None);
+        for ssrc in change.added {
+            api.expect_stream_rx(ssrc.into(), None, self.mid, None);
         }
-        self.speakers = ssrcs.to_vec();
     }
 
     /// Queue one Opus packet to send.
@@ -537,10 +573,11 @@ impl Link {
                 },
                 Output::Event(Event::RtpPacket(p)) if self.connected && !self.lost => {
                     let (ssrc, seq) = (*p.header.ssrc, *p.seq_no);
-                    if ssrc != *self.ssrc && self.speakers.contains(&ssrc) {
-                        self.receive_window.entry(ssrc).or_default().observe(seq, &mut self.loss_stats);
+                    if let Some(audio)=receive_audio_event(*self.ssrc,&self.speakers,
+                        &mut self.receive_window,&mut self.loss_stats,ssrc,seq,&p.payload)
+                    {
+                        events.push(audio);
                     }
-                    events.push(LinkEvent::Audio { ssrc, seq, payload: p.payload.to_vec() });
                 }
                 Output::Event(_) => {}
             }
@@ -692,6 +729,101 @@ mod tests {
         assert!(after.ufrag != before.ufrag || after.pwd != before.pwd);
         assert!(link.socket.is_none());
         assert_eq!(link.loss_stats(), LossStats::default());
+    }
+
+    #[test]
+    fn w31_receive_transport_normalizes_table_and_gates_statistics_and_audio_together(){
+        let own=90;
+        let mut speakers=Vec::new();
+        let mut windows=HashMap::new();
+        let mut stats=LossStats::default();
+        let payload=[3,5,7]; // opaque fixture bytes, never played or transmitted
+        for ssrc in [0,own,7]{
+            assert!(receive_audio_event(own,&speakers,&mut windows,&mut stats,ssrc,1,&payload).is_none());
+        }
+        assert_eq!(stats,LossStats::default());
+        assert!(windows.is_empty());
+        assert_eq!(replace_receive_roster(own,&mut speakers,&mut windows,&[0,own,11,7,11,7,0]),
+            ReceiveRosterDelta{added:vec![7,11],removed:vec![]});
+        assert_eq!(speakers,vec![7,11]);
+        for ssrc in [0,own,63]{
+            assert!(receive_audio_event(own,&speakers,&mut windows,&mut stats,ssrc,10,&payload).is_none());
+        }
+        assert!(windows.is_empty());
+        assert_eq!(stats,LossStats::default());
+        assert_eq!(receive_audio_event(own,&speakers,&mut windows,&mut stats,7,10,&payload),
+            Some(LinkEvent::Audio{ssrc:7,seq:10,payload:payload.to_vec()}));
+        assert_eq!(stats,LossStats{received:1,missing:0});
+        assert_eq!(windows.get(&7).unwrap().highest,Some(10));
+        assert!(!windows.contains_key(&11));
+    }
+
+    #[test]
+    fn w31_receive_same_roster_and_retained_member_keep_existing_loss_window(){
+        let own=90;
+        let mut speakers=Vec::new();
+        let mut windows=HashMap::new();
+        let mut stats=LossStats::default();
+        let payload=[1];
+        let first=replace_receive_roster(own,&mut speakers,&mut windows,&[11,7]);
+        assert_eq!(first.added,vec![7,11]);
+        for (ssrc,seq) in [(7,10),(7,12),(11,50)]{
+            assert!(receive_audio_event(own,&speakers,&mut windows,&mut stats,ssrc,seq,&payload).is_some());
+        }
+        assert_eq!(stats,LossStats{received:3,missing:1});
+        let same=replace_receive_roster(own,&mut speakers,&mut windows,&[11,own,7,11,0]);
+        assert_eq!(same,ReceiveRosterDelta::default(),"unchanged set must not re-register");
+        assert_eq!(windows.get(&7).unwrap().highest,Some(12));
+        assert_eq!(windows.get(&11).unwrap().highest,Some(50));
+        assert!(receive_audio_event(own,&speakers,&mut windows,&mut stats,7,11,&payload).is_some());
+        assert_eq!(stats,LossStats{received:4,missing:0});
+        let delta=replace_receive_roster(own,&mut speakers,&mut windows,&[13,11]);
+        assert_eq!(delta,ReceiveRosterDelta{added:vec![13],removed:vec![7]});
+        assert!(!windows.contains_key(&7));
+        assert_eq!(windows.get(&11).unwrap().highest,Some(50));
+        assert!(receive_audio_event(own,&speakers,&mut windows,&mut stats,7,13,&payload).is_none());
+        assert!(receive_audio_event(own,&speakers,&mut windows,&mut stats,11,52,&payload).is_some());
+        assert!(receive_audio_event(own,&speakers,&mut windows,&mut stats,13,9000,&payload).is_some());
+        assert_eq!(stats,LossStats{received:6,missing:1});
+        assert_eq!(windows.get(&13).unwrap().highest,Some(9000),"new member's first packet has no fabricated gap");
+    }
+
+    #[test]
+    fn w31_receive_late_batch_is_rejected_after_removal_and_readd_starts_fresh(){
+        let own=90;
+        let mut speakers=Vec::new();
+        let mut windows=HashMap::new();
+        let mut stats=LossStats::default();
+        let payload=[2];
+        replace_receive_roster(own,&mut speakers,&mut windows,&[7]);
+        let old_batch=[100,102].into_iter().filter_map(|seq|
+            receive_audio_event(own,&speakers,&mut windows,&mut stats,7,seq,&payload)).collect::<Vec<_>>();
+        assert_eq!(old_batch.len(),2);
+        assert_eq!(stats,LossStats{received:2,missing:1});
+        // Previously delivered batch remains the engine's versioned input;
+        // the transport must deny every subsequent arrival from a removed
+        // numeric SSRC, including a late packet that would fill an old gap.
+        assert_eq!(replace_receive_roster(own,&mut speakers,&mut windows,&[11]),
+            ReceiveRosterDelta{added:vec![11],removed:vec![7]});
+        assert!(windows.is_empty());
+        let late=[101,103,99].into_iter().filter_map(|seq|
+            receive_audio_event(own,&speakers,&mut windows,&mut stats,7,seq,&payload)).collect::<Vec<_>>();
+        assert!(late.is_empty());
+        assert_eq!(stats,LossStats{received:2,missing:1});
+        assert!(receive_audio_event(own,&speakers,&mut windows,&mut stats,11,7,&payload).is_some());
+        replace_receive_roster(own,&mut speakers,&mut windows,&[7]);
+        assert!(windows.is_empty());
+        // Same numeric SSRC admitted by the new roster gets a fresh numeric
+        // window. We cannot assert the wire packet's account identity.
+        assert!(receive_audio_event(own,&speakers,&mut windows,&mut stats,7,101,&payload).is_some());
+        assert_eq!(windows.get(&7).unwrap().highest,Some(101));
+        assert_eq!(stats,LossStats{received:4,missing:1});
+        assert_eq!(replace_receive_roster(own,&mut speakers,&mut windows,&[0,own]),
+            ReceiveRosterDelta{added:vec![],removed:vec![7]});
+        assert!(windows.is_empty());
+        assert!(speakers.is_empty());
+        assert!(receive_audio_event(own,&speakers,&mut windows,&mut stats,7,102,&payload).is_none());
+        assert_eq!(stats,LossStats{received:4,missing:1});
     }
 
     #[test]

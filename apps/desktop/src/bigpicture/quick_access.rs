@@ -16,11 +16,11 @@ use super::color_pass::{
     ColorPreset, DISPLAY_TEMP_STEPS_K, DisplayColorEngine, VIBRANCY_MAX, VIBRANCY_MIN,
 };
 use super::system::display_ergonomics::NightModeConfig;
-use super::system::recording::RecordingState;
+use super::system::recording::{RecordingMode, RecordingState};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::system::recording::RecordingScope;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-use super::system::recording::{RecordingManager, RecordingMode};
+use super::system::recording::RecordingManager;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::system::panel_refresh::{self, OdinRefreshRate};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1624,7 +1624,7 @@ pub struct QuickAccess {
     // Retain ownership of that entire viewport/frame, including extra egui passes.
     preset_retired_frame: Option<(egui::ViewportId, u64)>,
     perf_status: perf_status::Panel,
-    recording_notice: Option<String>,
+    recording_notice: Option<QamRecordingNotice>,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     steam_recording: SteamQamRecording,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7600,7 +7600,7 @@ fn steam_quick_settings_rows(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] controls: &mut host_controls::Panel,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))] recording: &mut SteamQamRecording,
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))] palette: &SteamSkinPalette,
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))] recording_notice: &mut Option<String>,
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))] recording_notice: &mut Option<QamRecordingNotice>,
 ) -> bool {
     use quick_settings::{QuickSettingsAvailability, QuickSettingsDragScope, QuickSettingsDragTargets,
         QuickSettingsSectionIntent, QuickSettingsSectionsModel, observe_qam_endpoint};
@@ -8394,11 +8394,108 @@ fn draw_manual_recording_row(rows: &mut DrawerRows<'_>, manual: &mut QamManualUi
     allowed && (pointer_ok || pad_ok)
 }
 
+// QAM is an ordinary game cover. ROOT only admits a new background save
+// through Hotkey on a currently attested unobscured game (mod.rs). Neither
+// a saved rolling-tail duration nor a button can confer that authority.
+type QamRecordingSession = (crate::app::client_lifecycle::RecordingIdentity, u64);
+type QamRecordingNotice = (QamRecordingSession, Option<crate::app::client_lifecycle::RecentRecordingState>, String);
+
+fn qam_recording_session(app: &crate::app::SteamApp) -> Option<QamRecordingSession> {
+    if app.demo || app.exiting { return None; }
+    let launch = super::recording_identity(app)?;
+    let login = app.state.launch_epoch;
+    app.recording_ui.matches_session(launch.0, login, Some(launch)).then_some((launch, login))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QamRecordingInfo {
+    recent: Option<crate::app::client_lifecycle::RecentRecordingState>,
+    replay_help: bool,
+}
+
+fn qam_recording_info(control: &super::RecordingControlSnapshot, current: bool) -> QamRecordingInfo {
+    use crate::app::client_lifecycle::RecentRecordingState;
+    if !current { return QamRecordingInfo { recent: None, replay_help: false }; }
+    // Preserve the actual scoped job result before considering generic recorder
+    // state. A verified receipt, not elapsed capture time, supplies saved length.
+    let recent = match control.recent {
+        Some(RecentRecordingState::Saved { duration_ms: 0 }) => Some(RecentRecordingState::Failed),
+        Some(state) => Some(state),
+        None if matches!(&control.state, Some(RecordingState::Saving)) => Some(RecentRecordingState::Saving),
+        None => None,
+    };
+    let replay_help = control.mode == RecordingMode::Background && control.manual_ticket.is_none()
+        && !(control.reviewing || control.awaiting_return || control.review_elsewhere)
+        && recent != Some(RecentRecordingState::Saving);
+    QamRecordingInfo { recent, replay_help }
+}
+
+fn draw_qam_recording_receipt(rows: &mut DrawerRows<'_>, info: QamRecordingInfo) {
+    use crate::app::client_lifecycle::RecentRecordingState;
+    match info.recent {
+        Some(RecentRecordingState::Saving) => rows.note(t!("Saving recording clip…")),
+        Some(RecentRecordingState::Saved { duration_ms }) => {
+            let seconds = format!("{:.1}", duration_ms as f64 / 1000.0);
+            rows.note(&t!("Clip saved locally ({seconds}s)", seconds = seconds));
+        }
+        Some(RecentRecordingState::Failed) => rows.note(t!("Unable to save clip")),
+        None => {}
+    }
+}
+
+fn qam_replay_help_text() -> (&'static str, &'static str) {
+    if i18n::language() == i18n::Lang::SimplifiedChinese {
+        ("返回游戏保存回放",
+         "后台录制已授权且游戏画面完全无遮挡时，按 Guide + Select 保存片段。")
+    } else {
+        // Required EN/zh-CN copy belongs to this UI; no unowned locale keys.
+        ("Return to the game to save a replay",
+         "With background recording authorized and the game fully unobscured, press Guide + Select to save a clip.")
+    }
+}
+
+fn qam_replay_help_layout(p: &egui::Painter, width: f32, s: f32, heading: &str, detail: &str)
+    -> (f32, std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>) {
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let pad = (16.0*s).min(width*0.1);
+    let room = (width-2.0*pad).max(1.0);
+    let title = p.layout(heading.to_owned(), w::font_medium(16.0*s), palette.text_primary, room);
+    let body = p.layout(detail.to_owned(), w::font(15.0*s), palette.text_secondary, room);
+    (pad, title, body)
+}
+
+fn draw_qam_replay_help(rows: &mut DrawerRows<'_>, steam_skin: bool) {
+    let (title, detail) = qam_replay_help_text();
+    if !steam_skin {
+        rows.note(title);
+        rows.note(detail);
+        return;
+    }
+    let s = rows.s;
+    let width = rows.span.span() + 2.0*steam_skin_panels::QAM_CONTENT_PAD_X*s;
+    let (pad, title, detail) = qam_replay_help_layout(rows.ui.painter(), width, s, title, detail);
+    let gap = 4.0*s;
+    let height = (title.size().y + detail.size().y + gap + 20.0*s).max(48.0*s);
+    let rect = steam_qam_field_rect(rows, height/s);
+    let visible = rect.intersect(rows.clip).intersect(rows.ui.clip_rect());
+    if !visible.is_positive() { return; }
+    let painter = rows.ui.painter().with_clip_rect(visible);
+    let palette = SteamSkinPalette::steam_deck_dark();
+    // Native quiet field/description card, never a button, focus item,
+    // hover handler or pointer target. Preserve the scroll layout and B path.
+    steam_skin_panels::paint_qam_field_surface(&painter, rect, false, s);
+    let top = rect.top() + 10.0*s;
+    let left = rect.left() + pad;
+    let detail_top = top + title.size().y + gap;
+    painter.galley(pos2(left,top), title, palette.text_primary);
+    painter.galley(pos2(left,detail_top), detail, palette.text_secondary);
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct SteamQamRecording {
     review: Option<SteamQamRecordingReview>,
-    notice: Option<(RecordingScope, &'static str)>,
+    notice: Option<(RecordingScope, u64, Option<crate::app::client_lifecycle::RecentRecordingState>, &'static str)>,
     manual: QamManualUi,
 }
 
@@ -8422,7 +8519,8 @@ impl SteamQamRecording {
         let frame = ctx.cumulative_frame_nr();
         let page_epoch = bp.page_focus_epoch;
         let now = f.now;
-        let launch = super::recording_identity(f.app);
+        let session = qam_recording_session(f.app);
+        let launch = session.map(|(launch, _)| launch);
         let target = f.app.recording_ui.target(launch).cloned();
         let owns_input = rows.active && rows.ui.is_enabled() && super::handoff::focused(&ctx);
         if !owns_input || self.review.as_ref().is_some_and(|review| {
@@ -8431,16 +8529,20 @@ impl SteamQamRecording {
         }) {
             self.cancel_review(f.app);
         }
-        if self.notice.as_ref().is_some_and(|(scope, _)| target.as_ref() != Some(scope)) {
+        let control = recording_controls(f.app, surface);
+        let info = qam_recording_info(&control, session.is_some());
+        if self.notice.as_ref().is_some_and(|(scope, login, prior, _)| target.as_ref() != Some(scope)
+            || *login != f.app.state.launch_epoch || *prior != info.recent) {
             self.notice = None;
         }
-        let control = recording_controls(f.app, surface);
         let recording = matches!(&control.state, Some(RecordingState::Recording { .. }));
-        let saving = matches!(&control.state, Some(RecordingState::Saving));
+        let saving = info.recent == Some(RecentRecordingState::Saving);
         let unavailable = if f.app.demo || f.app.exiting {
             Some(t!("Unavailable"))
-        } else if launch.is_none() {
+        } else if f.app.state.playing.is_none() {
             Some(t!("Start a game first"))
+        } else if launch.is_none() {
+            Some(t!("Recording scope changed or expired"))
         } else if saving {
             Some(t!("Saving recording clip…"))
         } else if control.mode == RecordingMode::Off {
@@ -8456,7 +8558,7 @@ impl SteamQamRecording {
             None
         };
         let eligible = owns_input && action_free && !bp.recording_drawer_blocked() && !ctx.will_discard()
-            && !f.app.demo && !f.app.exiting;
+            && session.is_some();
         let manual_key = control.manual_ticket.filter(|_| control.mode == RecordingMode::Manual
             && !control.reviewing && !control.awaiting_return && !control.review_elsewhere)
             .and_then(|ticket| f.app.recording_ui.sealed_manual(launch, std::time::Instant::now())
@@ -8481,15 +8583,7 @@ impl SteamQamRecording {
         let manual_current = self.manual.key.clone();
         // A real result is separate from the request admission. Never label
         // the accepted SaveManual call as a saved clip.
-        match control.recent {
-            Some(RecentRecordingState::Saving) => rows.note(t!("Saving recording clip…")),
-            Some(RecentRecordingState::Saved { duration_ms }) => {
-                let seconds = format!("{:.1}", duration_ms as f64 / 1000.0);
-                rows.note(&t!("Clip saved locally ({seconds}s)", seconds = seconds));
-            }
-            Some(RecentRecordingState::Failed) => rows.note(t!("Unable to save clip")),
-            None => {}
-        }
+        draw_qam_recording_receipt(rows, info);
         if control.reviewing || control.awaiting_return || control.review_elsewhere {
             if control.awaiting_return { rows.note(t!("Return to the game to start recording")); }
             if control.reviewing {
@@ -8544,16 +8638,15 @@ impl SteamQamRecording {
             }
         }
         if manual_current.is_none() {
-            if let Some(reason) = unavailable { rows.note(i18n::tr(reason)); }
-            // Manual mode exposes only its exact sealed tail, never SaveRecent.
-            if control.mode == RecordingMode::Background
-                && draw(rows, "recording-save-30s", icons::DOWNLOAD, t!("Save 30s clip"), "",
-                    eligible && intent.is_none() && control.can_save)
-            {
-                intent = Some(RecordingUiAction::SaveRecent);
+            // The real job receipt already described Saving once. Under a
+            // cover there is no new replay ticket, even if the prior tail was
+            // nonempty; display a passive instruction, not an inert save row.
+            if !saving {
+                if let Some(reason) = unavailable { rows.note(i18n::tr(reason)); }
             }
+            if info.replay_help { draw_qam_replay_help(rows, true); }
         }
-        if let Some((_, why)) = self.notice.as_ref() { rows.note(i18n::tr(*why)); }
+        if let Some((_, _, _, why)) = self.notice.as_ref() { rows.note(i18n::tr(*why)); }
         if manual_ui_consumed {
             rows.focus.take_press();
             ctx.request_repaint();
@@ -8596,7 +8689,7 @@ impl SteamQamRecording {
                     if matches!(intent, RecordingUiAction::SaveManual(_) | RecordingUiAction::DiscardManual(_)) {
                         self.manual.error = Some(reason);
                     } else {
-                        self.notice = target.map(|scope| (scope, reason));
+                        self.notice = target.map(|scope| (scope, f.app.state.launch_epoch, info.recent, reason));
                     }
                 }
             }
@@ -8604,6 +8697,127 @@ impl SteamQamRecording {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+fn w31_recording_control_fixture() -> super::RecordingControlSnapshot {
+    super::RecordingControlSnapshot {
+        mode: RecordingMode::Background, state: None, reviewing: false,
+        awaiting_return: false, review_elsewhere: false, can_review: false,
+        can_save: false, sealed_ticket: None, manual_ticket: None,
+        savable_ms: None, recent: None, can_revoke: false, elapsed: 0, app_id: Some(42),
+    }
+}
+
+#[test]
+fn w31_qam_replay_receipts_are_current_and_help_never_claims_savable_seconds() {
+    use crate::app::client_lifecycle::{RecordingUiLifecycle, RecentRecordingState};
+    use std::time::Instant;
+
+    let mut control = w31_recording_control_fixture();
+    let silent = QamRecordingInfo { recent: None, replay_help: false };
+    let help = QamRecordingInfo { replay_help: true, ..silent };
+    assert_eq!(qam_recording_info(&control,false), silent, "no game, transition or revoked current session");
+    assert_eq!(qam_recording_info(&control,true), help, "no proof is passive guidance, not 00:00");
+    // Even an old positive duration/cover ticket is not the live Hotkey scope.
+    control.can_save = true;
+    control.sealed_ticket = Some(Instant::now() + Duration::from_secs(1));
+    control.savable_ms = Some(29_500);
+    assert_eq!(qam_recording_info(&control,true), help);
+    control.savable_ms = Some(0);
+    assert_eq!(qam_recording_info(&control,true), help);
+
+    let scope = RecordingScope { account:17,app_id:42,session:5,output:"DSI-1".into() };
+    let launch = Some((17,42,5));
+    let mut lifecycle = RecordingUiLifecycle::default();
+    lifecycle.bind_session(Some(17), 11, launch);
+    lifecycle.observe(&scope);
+    lifecycle.record_recent_admission(scope.clone(),77,false);
+    control.recent = lifecycle.recent_state(launch);
+    assert_eq!(qam_recording_info(&control,true),
+        QamRecordingInfo { recent:Some(RecentRecordingState::Saving),replay_help:false });
+    lifecycle.record_recent_result(&scope,76,Some(29_000)); // unrelated job
+    assert_eq!(lifecycle.recent_state(launch),Some(RecentRecordingState::Saving));
+    lifecycle.record_recent_result(&scope,77,Some(21_000));
+    control.recent = lifecycle.recent_state(launch);
+    control.state = Some(RecordingState::Saving);
+    assert_eq!(qam_recording_info(&control,true),
+        QamRecordingInfo { recent:Some(RecentRecordingState::Saved {duration_ms:21_000}),replay_help:true },
+        "terminal job receipt supersedes generic Saving; no inferred elapsed amount");
+
+    // Re-login and app/session change remove the prior receipt, even for same
+    // account and app. A late terminal cannot become the new session's result.
+    lifecycle.bind_session(Some(17),12,launch);
+    assert!(!lifecycle.matches_session(17,11,launch));
+    lifecycle.observe(&scope);
+    lifecycle.record_recent_result(&scope,77,Some(21_000));
+    assert_eq!(lifecycle.recent_state(launch),None);
+    assert_eq!(qam_recording_info(&control,false),silent, "do not expose stale projection across session boundary");
+    let new_launch = Some((17,42,6));
+    lifecycle.bind_session(Some(17),12,new_launch);
+    assert!(lifecycle.recent_state(new_launch).is_none());
+    lifecycle.bind_session(Some(18),13,Some((18,42,7)));
+    assert!(lifecycle.recent_state(Some((18,42,7))).is_none());
+
+    control.recent = Some(RecentRecordingState::Failed);
+    assert_eq!(qam_recording_info(&control,true).recent,Some(RecentRecordingState::Failed));
+    control.mode = RecordingMode::Manual;
+    control.manual_ticket = Some(44);
+    assert!(!qam_recording_info(&control,true).replay_help, "original manual ticket remains distinct");
+    control.mode = RecordingMode::Background;
+    control.manual_ticket = None;
+    for (reviewing, awaiting_return, review_elsewhere) in [(true,false,false),(false,true,false),(false,false,true)] {
+        control.reviewing = reviewing;
+        control.awaiting_return = awaiting_return;
+        control.review_elsewhere = review_elsewhere;
+        assert!(!qam_recording_info(&control,true).replay_help);
+    }
+    control.review_elsewhere = false;
+    control.mode = RecordingMode::Off;
+    assert!(!qam_recording_info(&control,true).replay_help);
+}
+
+#[test]
+fn w31_qam_replay_help_wraps_native_en_zh_at_all_scales_and_never_takes_focus_or_press() {
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let theme = Theme::daylight();
+    let bounds = Rect::from_min_size(pos2(0.0,0.0),vec2(900.0,700.0));
+    for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            let (heading, body) = qam_replay_help_text();
+            assert!(body.contains("Guide + Select"));
+            assert!(!body.contains("00:00") && !heading.contains("30s"));
+            if lang == i18n::Lang::SimplifiedChinese {
+                assert!(heading.contains("返回游戏") && body.contains("完全无遮挡") && body.contains("已授权"));
+            } else {
+                assert!(heading.contains("Return to the game") && body.contains("fully unobscured") && body.contains("authorized"));
+            }
+            for scale in [1.0,1.25,1.42,1.5] {
+                let mut focus = Focus::default();
+                let other = qa_id("w31-neighbor");
+                focus.current = Some(other);
+                let _ = ctx.run_ui(egui::RawInput {focused:true,screen_rect:Some(bounds),..Default::default()}, |root| {
+                    let child = clipped_child(root,bounds,bounds);
+                    focus.begin(&child,None,true);
+                    let mut rows = DrawerRows {ui:&child,theme:&theme,focus:&mut focus,clip:bounds,
+                        span:Rangef::new(40.0,320.0),y:20.0,s:scale,active:true,place:Place::Page,open_style:true};
+                    let width = rows.span.span()+2.0*steam_skin_panels::QAM_CONTENT_PAD_X*scale;
+                    let (pad,title,detail) = qam_replay_help_layout(rows.ui.painter(),width,scale,heading,body);
+                    let expected = (title.size().y+detail.size().y+24.0*scale).max(48.0*scale);
+                    assert!(title.size().x <= width-2.0*pad+0.5 && detail.size().x <= width-2.0*pad+0.5);
+                    assert!(detail.size().y > 15.0*scale);
+                    draw_qam_replay_help(&mut rows,true);
+                    assert!((rows.y-(20.0+expected)).abs()<0.5, "native field reserves full wrapped height");
+                    let next = rows.next_rect(48.0);
+                    let hit = rows.focus.item(rows.ui,other,next,bounds,Place::Page);
+                    assert!(hit.focused && hit.activated,"passive help added no focus target and consumed no A");
+                    let _ = rows.focus.end(&[other],other);
+                    assert_eq!(rows.focus.current,Some(other));
+                });
+            }
+        });
     }
 }
 
@@ -8788,12 +9002,18 @@ fn recording_rows(
     f: &mut Frame<'_>,
     palette: &SteamSkinPalette,
     steam_skin: bool,
-    recording_notice: &mut Option<String>,
+    recording_notice: &mut Option<QamRecordingNotice>,
 ) -> bool {
-    use crate::app::client_lifecycle::{RecentRecordingState, RecordingSurface};
+    use crate::app::client_lifecycle::RecordingSurface;
     use super::{RecordingUiAction, recording_controls, request_recording_control};
     let surface = RecordingSurface::QuickAccess;
     let control = recording_controls(f.app, surface);
+    let session = qam_recording_session(f.app);
+    let info = qam_recording_info(&control, session.is_some());
+    if recording_notice.as_ref().is_some_and(|(scope, prior, _)| Some(*scope) != session
+        || *prior != info.recent) {
+        *recording_notice = None;
+    }
     // No extra control or focus slot in the idle retail Quick Settings skin.
     if steam_skin && f.app.state.playing.is_none() && !control.awaiting_return && !control.reviewing {
         *recording_notice = None;
@@ -8801,6 +9021,7 @@ fn recording_rows(
     }
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Game Recording"));
+    draw_qam_recording_receipt(rows, info);
     let intent = if control.awaiting_return || control.review_elsewhere || control.reviewing {
         if control.awaiting_return {
             rows.note(t!("Return to the game to start recording"));
@@ -8830,40 +9051,23 @@ fn recording_rows(
             _ => None,
         }
     } else {
-        match control.recent {
-            Some(RecentRecordingState::Saving) => rows.note(t!("Saving recording clip…")),
-            Some(RecentRecordingState::Saved { duration_ms }) => {
-                let seconds = format!("{:.1}", duration_ms as f64 / 1000.0);
-                rows.note(&t!("Clip saved locally ({seconds}s)", seconds = seconds));
-            }
-            Some(RecentRecordingState::Failed) => rows.note(t!("Unable to save clip")),
-            None if matches!(&control.state, Some(RecordingState::Saving)) => {
-                rows.note(t!("Saving recording clip…"));
-            }
-            None => {}
-        }
-        let review = control.can_review
+        let review = session.is_some() && control.can_review
             && qa_button(rows, qa_id("recording-consent-review"), icons::PLAY, t!("Start recording"), "", false);
-        let save = control.can_save && !bp.recording_drawer_blocked()
-            && control.savable_ms.zip(control.sealed_ticket).is_some_and(|(ms, ticket)| {
-                let seconds = format!("{:.1}", ms as f64 / 1000.0);
-                let label = t!("Save last {seconds}s", seconds = seconds);
-                qa_button(rows, qa_id("recording-save-30s").with(ticket), icons::DOWNLOAD, &label, "", false)
-            });
-        let revoke = control.can_revoke
+        let revoke = session.is_some() && control.can_revoke
             && qa_button(rows, qa_id("recording-stop"), icons::STOP, t!("Stop recording"), "", true);
+        if info.replay_help { draw_qam_replay_help(rows, steam_skin); }
         if revoke { Some(RecordingUiAction::Revoke) }
-        else if save { Some(RecordingUiAction::SaveRecent) }
         else if review { Some(RecordingUiAction::Review) }
         else { None }
     };
     if let Some(intent) = intent {
         let result = request_recording_control(f.app, surface, intent);
         play_sound(rows.ui.ctx(), bp, f, if result.is_ok() { Cue::Confirm } else { Cue::Back });
-        *recording_notice = result.err().map(|reason| i18n::tr(reason).to_owned());
+        *recording_notice = result.err().and_then(|reason| session.map(|scope| (scope, info.recent, i18n::tr(reason).to_owned())));
         rows.ui.ctx().request_repaint();
     }
-    if let Some(notice) = recording_notice.as_deref() {
+    if let Some((_, _, notice)) = recording_notice.as_ref().filter(|(scope, prior, _)|
+        Some(*scope) == session && *prior == info.recent) {
         rows.note(notice);
     }
     if qa_button(rows, qa_id("recording-settings"), icons::GEAR, t!("Game Recording settings"), "", false) {
@@ -8884,7 +9088,7 @@ fn system_rows(
     steam_skin: bool,
     palette: &SteamSkinPalette,
     night_mode: &mut NightModeConfig,
-    recording_notice: &mut Option<String>,
+    recording_notice: &mut Option<QamRecordingNotice>,
 ) -> bool {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     legacy_device_rows(rows, bp, f, step);

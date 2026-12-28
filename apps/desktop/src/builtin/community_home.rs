@@ -307,13 +307,109 @@ struct StatusBox {
     game: Option<(AppId, String)>,
     /// Typed in the game menu's search.
     game_search: String,
-    /// Waiting for Steam; the post to show once it's in.
-    sending: Option<Post>,
+    /// Only an actual C02 engine ticket owns a real request.
+    sending: Option<PendingStatus>,
+    edit_revision: u64,
+    last_settled_attempt: u64,
+    unknown: Option<UnconfirmedStatus>,
     error: Option<String>,
-    /// What you posted, at the top of the feed until Steam's feed has it.
+    /// Confirmed posts, or demo-only local posts, until feed readback contains them.
     posted: Vec<Post>,
-    /// Reading the feed again after a post: `posted` goes once it's back.
-    refreshing: bool,
+    refresh_ticket: Option<client::StatusPostTicket>,
+}
+
+struct StatusDraftStamp {
+    raw: String,
+    app: Option<AppId>,
+    revision: u64,
+}
+
+struct SubmittedStatus {
+    ticket: client::StatusPostTicket,
+    draft: StatusDraftStamp,
+    post: Post,
+}
+
+struct PendingStatus {
+    handle: client::StatusPostPending,
+    submission: SubmittedStatus,
+}
+
+/// An uncertain send is never an invitation to automatically post again.
+/// A separate explicit review action can unlock the same draft.
+struct UnconfirmedStatus {
+    owner: model::SteamId,
+    app: Option<AppId>,
+    text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusDecision { Ignored, Confirmed, Rejected, Unknown }
+
+fn current_status_scope(state: &State, ticket: &client::StatusPostTicket, lang: &str) -> bool {
+    state.online() && state.phase == client::state::Phase::LoggedIn
+        && state.account != "demo" && !state.account.is_empty()
+        && ticket.owner != 0 && ticket.launch_epoch != 0
+        && ticket.owner == state.steam_id && ticket.launch_epoch == state.launch_epoch
+        && ticket.language == lang && ticket.app_id != Some(0) && ticket.attempt != 0
+}
+
+impl StatusBox {
+    fn app_id(&self) -> Option<AppId> { self.game.as_ref().map(|(app,_)| *app) }
+    fn changed(&mut self) { self.edit_revision = self.edit_revision.saturating_add(1); }
+    fn draft(&self) -> Option<StatusDraftStamp> {
+        let text = self.text.trim();
+        if text.is_empty() || text.chars().count() > 1000 || self.app_id() == Some(0) { return None; }
+        Some(StatusDraftStamp { raw: self.text.clone(), app: self.app_id(), revision: self.edit_revision })
+    }
+    fn same_draft(&self, draft: &StatusDraftStamp) -> bool {
+        self.edit_revision == draft.revision && self.text == draft.raw && self.app_id() == draft.app
+    }
+    fn clear_confirmed_draft(&mut self) {
+        self.text.clear();
+        self.game = None;
+        self.changed();
+    }
+    fn review_required(&self, owner: model::SteamId) -> bool {
+        self.unknown.as_ref().is_some_and(|old| old.owner == owner
+            && old.app == self.app_id() && old.text == self.text.trim())
+    }
+    fn remember_unknown(&mut self, sent: &SubmittedStatus) {
+        self.unknown = Some(UnconfirmedStatus { owner: sent.ticket.owner, app: sent.draft.app,
+            text: sent.draft.raw.trim().to_owned() });
+        self.error = Some(t!("Steam did not confirm whether the status was posted. Check your activity before trying again.").to_owned());
+    }
+    fn settle(&mut self, state: &State, language: &str, sent: &SubmittedStatus,
+        done: client::StatusPostCompletion) -> StatusDecision {
+        use client::feed::StatusPostReceipt as R;
+        if !current_status_scope(state, &sent.ticket, language)
+            || done.ticket != sent.ticket || done.ticket.app_id != sent.draft.app
+            || done.ticket.attempt <= self.last_settled_attempt {
+            return StatusDecision::Ignored;
+        }
+        self.last_settled_attempt = done.ticket.attempt;
+        match done.receipt {
+            R::Confirmed => {
+                self.posted.push(sent.post.clone());
+                if self.same_draft(&sent.draft) { self.clear_confirmed_draft(); }
+                if self.unknown.as_ref().is_some_and(|old| old.owner == sent.ticket.owner
+                    && old.app == sent.draft.app && old.text == sent.draft.raw.trim()) {
+                    self.unknown = None;
+                }
+                self.error = None;
+                self.refresh_ticket = Some(sent.ticket.clone());
+                StatusDecision::Confirmed
+            }
+            R::Rejected { reason } => {
+                self.error = Some(t!("Couldn't post your status: {error}", error = i18n::tr_dyn(&reason)));
+                StatusDecision::Rejected
+            }
+            R::Unknown { .. } => {
+                self.remember_unknown(sent);
+                StatusDecision::Unknown
+            }
+        }
+    }
 }
 
 impl CommunityHome {
@@ -475,8 +571,9 @@ impl Extension for CommunityHome {
         Some(self)
     }
 
-    fn tick(&mut self, _ctx: &mut Ctx) {
+    fn tick(&mut self, ctx: &mut Ctx) {
         self.finish_broadcast_frame();
+        self.settle_status(ctx);
     }
 
     fn manifest(&self) -> Manifest {
@@ -545,16 +642,23 @@ impl Extension for CommunityHome {
         match event {
             // Signed in again (or as someone else): load the feeds afresh.
             Event::LoggedIn { .. } => self.asked.clear(),
-            Event::Hub(client::hub::Response::StatusPosted { result }) => {
-                if self.status_answered(result) {
-                    ctx.toast(t!("Status posted"));
-                }
-            }
+            // The old unscoped Hub status event belongs to other/legacy
+            // surfaces. It has no authority over this draft or its refresh.
+            Event::Hub(client::hub::Response::StatusPosted { .. }) => {}
             Event::Hub(client::hub::Response::Activity { start, result }) => {
                 self.asked.remove(&format!("activity:{start}"));
-                if *start == 0 && result.is_ok() && self.status.refreshing {
-                    self.status.refreshing = false;
-                    self.status.posted.clear();
+                if *start == 0
+                    && let Some(ticket) = self.status.refresh_ticket.as_ref()
+                    && current_status_scope(ctx.state,ticket,i18n::language().steam_name())
+                    && let Ok(feed) = result {
+                    // A generic activity read is not the status receipt.
+                    // Retire only confirmed preview rows actually seen in
+                    // this current owner's feed, never the draft.
+                    self.status.posted.retain(|p| !feed.posts.iter().any(|actual|
+                        actual.kind == PostKind::Status && actual.author == p.author
+                        && actual.app_id == p.app_id && actual.text.trim() == p.text.trim()
+                        && actual.time >= p.time.saturating_sub(5)));
+                    if self.status.posted.is_empty() { self.status.refresh_ticket = None; }
                 }
             }
             Event::Hub(client::hub::Response::Explore { key, .. }) => {
@@ -1176,7 +1280,9 @@ impl CommunityHome {
     fn status_box(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let me = ctx.state.persona(ctx.state.steam_id);
         let sending = self.status.sending.is_some();
+        let review_required = self.status.review_required(ctx.state.steam_id);
         let mut submit = false;
+        let mut reviewed = false;
         egui::Frame::new()
             .fill(t.surface)
             .stroke(Stroke::new(1.0, t.border))
@@ -1191,7 +1297,11 @@ impl CommunityHome {
                         ui.spacing_mut().item_spacing.y = 8.0;
                         let id = egui::Id::unique(("community-status-text", self.edit_epoch));
                         let focused = ui.memory(|m| m.has_focus(id));
-                        if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
+                        if focused && !sending && !review_required && ui.input(|i|
+                            i.events.iter().any(|event| matches!(event, egui::Event::Key {
+                                key: egui::Key::Enter, pressed:true, repeat:false, modifiers,.. }
+                                if modifiers.matches_logically(egui::Modifiers::COMMAND))))
+                            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
                             submit = true;
                         }
                         let border = if focused { t.accent.gamma_multiply(0.6) } else { t.border };
@@ -1201,7 +1311,7 @@ impl CommunityHome {
                             .corner_radius(t.corner_small())
                             .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
-                                ui.add_enabled(
+                                let response=ui.add_enabled(
                                     !sending,
                                     egui::TextEdit::multiline(&mut self.status.text)
                                         .id(id)
@@ -1212,15 +1322,20 @@ impl CommunityHome {
                                         .desired_rows(2)
                                         .char_limit(1000)
                                         .desired_width(f32::INFINITY),
-                                )
-                                .with_edit_menu();
+                                );
+                                let changed=response.changed();
+                                response.with_edit_menu();
+                                if changed { self.status.changed(); }
                             });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
+                            let old_tag=self.status.app_id();
                             self.game_menu(ui, t, ctx.state);
+                            if old_tag!=self.status.app_id() { self.status.changed(); }
                             ui.label(w::text(t!("Your friends see what you post here."), 12.0, t.text_faint));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let ready = !self.status.text.trim().is_empty() && !sending;
+                                let ready = !self.status.text.trim().is_empty() && !sending
+                                    && !self.status.review_required(ctx.state.steam_id);
                                 let label = if sending { t!("Posting…") } else { t!("Post") };
                                 let posted = ui.add_enabled_ui(ready, |ui| w::button(ui, t, Some(icons::SEND), label, w::Kind::Primary, w::Size::Md).clicked()).inner;
                                 submit |= posted;
@@ -1229,10 +1344,18 @@ impl CommunityHome {
                         if let Some(e) = &self.status.error {
                             ui.label(w::text(e, 12.0, t.danger));
                         }
+                        if self.status.review_required(ctx.state.steam_id) && !sending {
+                            reviewed = w::button(ui,t,None,t!("I checked my activity"),
+                                w::Kind::Secondary,w::Size::Sm).clicked();
+                        }
                     });
                 });
             });
-        if submit {
+        if reviewed {
+            // Acknowledging review is not a send edge and does not read/repost.
+            self.status.unknown=None;
+            self.status.error=None;
+        } else if submit {
             self.post_status(ctx);
         }
     }
@@ -1265,25 +1388,50 @@ impl CommunityHome {
         });
     }
 
-    /// Send the status (in `--demo`, it's only added here).
+    /// Sole real send edge: the C02 engine allocates and owns one attempt.
     fn post_status(&mut self, ctx: &mut Ctx) {
-        let demo = std::env::args().any(|a| a == "--demo");
-        if let Some(req) = self.submit(ctx.state, demo) {
-            ctx.send(Command::Hub(req));
+        let demo = ctx.state.account == "demo" || std::env::args().any(|a| a == "--demo");
+        if demo {
+            self.post_demo_status(ctx.state);
+            return;
         }
+        if self.status.sending.is_some() || self.status.review_required(ctx.state.steam_id) { return; }
+        let Some(draft) = self.status.draft() else { return; };
+        let owner=ctx.state.steam_id;
+        let launch_epoch=ctx.state.launch_epoch;
+        let language=i18n::language().steam_name().to_owned();
+        if self.owner != Some(owner) || owner==0 || launch_epoch==0
+            || !ctx.state.online() || ctx.state.phase != client::state::Phase::LoggedIn
+            || ctx.state.account.is_empty() {
+            self.status.error=Some(t!("The posting session is no longer available. Sign in again.").to_owned());
+            return;
+        }
+        let post=self.make_status_post(ctx.state,&draft);
+        let egui=self.egui.clone();
+        let Some(handle)=ctx.try_post_status(owner,launch_epoch,draft.app,language.clone(),
+            draft.raw.trim().to_owned(),move || {
+                if let Some(ctx)=&egui { ctx.request_repaint(); }
+            }) else {
+                self.status.error=Some(t!("Request not queued").to_owned());
+                return;
+            };
+        let ticket=handle.ticket().clone();
+        let submission=SubmittedStatus { ticket,draft,post };
+        if !current_status_scope(ctx.state,&submission.ticket,&language)
+            || submission.ticket.app_id!=submission.draft.app {
+            handle.revoke();
+            self.status.remember_unknown(&submission);
+            return;
+        }
+        self.status.error=None;
+        self.status.sending=Some(PendingStatus { handle,submission });
     }
 
-    /// Take the status as written: in the demo it's posted here at once;
-    /// else it waits for Steam and the request to send comes back.
-    fn submit(&mut self, state: &State, demo: bool) -> Option<Request> {
-        let text = self.status.text.trim().to_string();
-        if text.is_empty() || self.status.sending.is_some() {
-            return None;
-        }
+    fn make_status_post(&self, state: &State, draft: &StatusDraftStamp) -> Post {
         let me = state.persona(state.steam_id);
         let (app_id, game) = self.status.game.clone().unwrap_or_default();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let post = Post {
+        Post {
             kind: PostKind::Status,
             author: state.steam_id,
             author_name: me.name.clone(),
@@ -1291,40 +1439,65 @@ impl CommunityHome {
             app_id,
             game: game.clone(),
             action: if app_id != 0 { t!("posted a status about {game}", game = game) } else { String::new() },
-            text: text.clone(),
+            text: draft.raw.trim().to_owned(),
             when: t!("Today").to_string(),
             time: now,
             ..Default::default()
-        };
-        self.status.error = None;
-        if demo {
-            self.status.posted.push(post);
-            self.status.text.clear();
-            self.status.game = None;
-            return None;
         }
-        self.status.sending = Some(post);
-        Some(Request::PostStatus { text, app_id })
     }
 
-    /// Steam answered a posted status. True when it's in.
-    fn status_answered(&mut self, result: &Result<(), String>) -> bool {
-        let post = self.status.sending.take();
-        match result {
-            Ok(()) => {
-                self.status.posted.extend(post);
-                self.status.text.clear();
-                self.status.game = None;
-                self.status.error = None;
-                // Steam's feed has it now: read it again.
-                self.status.refreshing = true;
-                self.asked.retain(|k, _| !k.starts_with("activity:"));
-                true
+    /// Explicit demo path cannot construct a real request or a fake receipt.
+    fn post_demo_status(&mut self, state: &State) -> bool {
+        if self.status.sending.is_some() { return false; }
+        let Some(draft)=self.status.draft() else { return false; };
+        let post=self.make_status_post(state,&draft);
+        self.status.posted.push(post);
+        self.status.clear_confirmed_draft();
+        self.status.error=None;
+        true
+    }
+
+    /// Registry tick also runs off-page: only our exact pending handle may be
+    /// consumed. No generic Hub::StatusPosted broadcast reaches this path.
+    fn settle_status(&mut self, ctx: &mut Ctx) {
+        let language=i18n::language().steam_name();
+        if self.status.refresh_ticket.as_ref().is_some_and(|ticket|
+            !current_status_scope(ctx.state,ticket,language)) {
+            self.status.refresh_ticket=None;
+        }
+        let Some(mut pending)=self.status.sending.take() else { return; };
+        let same_owner=ctx.state.steam_id==pending.submission.ticket.owner
+            && self.owner==Some(pending.submission.ticket.owner);
+        let current=same_owner && current_status_scope(ctx.state,&pending.submission.ticket,language)
+            && pending.handle.ticket()==&pending.submission.ticket;
+        if !current {
+            pending.handle.revoke();
+            if same_owner {
+                // Reconnect or locale change cannot claim an old receipt for
+                // a new session. Preserve the draft and only show conservative
+                // feedback. A started request may already have posted.
+                match pending.handle.try_recv().map(|done|done.receipt) {
+                    Some(client::feed::StatusPostReceipt::Rejected { .. }) =>
+                        self.status.error=Some(t!("The posting session is no longer available. Sign in again.").to_owned()),
+                    _ => self.status.remember_unknown(&pending.submission),
+                }
+            } else {
+                self.status=StatusBox::default();
+                self.edit_epoch=self.edit_epoch.wrapping_add(1);
             }
-            Err(e) => {
-                self.status.error = Some(t!("Couldn't post your status: {error}", error = i18n::tr_dyn(e)));
-                false
-            }
+            return;
+        }
+        let Some(done)=pending.handle.try_recv() else {
+            self.status.sending=Some(pending);
+            return;
+        };
+        if self.status.settle(ctx.state,language,&pending.submission,done)==StatusDecision::Confirmed {
+            ctx.toast(t!("Status posted"));
+            // C02 never emits the old status event nor refreshes itself.
+            // Exactly one read-only refresh after this exact confirmation.
+            self.asked.retain(|k,_|!k.starts_with("activity:"));
+            self.asked.insert("activity:0".into(),std::time::Instant::now());
+            ctx.send(Command::Hub(Request::Activity { start:0,language:pending.submission.ticket.language.clone() }));
         }
     }
 
@@ -1722,7 +1895,25 @@ mod tests {
     fn signed_in() -> State {
         let mut state = State::default();
         state.steam_id = 76561197960265729;
+        state.phase=client::state::Phase::LoggedIn;
+        state.link=client::Link::Online;
+        state.launch_epoch=11;
+        state.account="fixture".into();
         state
+    }
+
+    fn synthetic_submission(home: &CommunityHome,state: &State,attempt:u64) -> SubmittedStatus {
+        let draft=home.status.draft().unwrap();
+        SubmittedStatus {
+            ticket:client::StatusPostTicket{owner:state.steam_id,launch_epoch:state.launch_epoch,
+                app_id:draft.app,language:"english".into(),attempt},
+            post:home.make_status_post(state,&draft),draft,
+        }
+    }
+
+    fn synthetic_completion(sent:&SubmittedStatus,receipt:client::feed::StatusPostReceipt)
+        -> client::StatusPostCompletion {
+        client::StatusPostCompletion { ticket:sent.ticket.clone(),receipt }
     }
 
     #[test]
@@ -1730,38 +1921,128 @@ mod tests {
         let mut home = CommunityHome::default();
         home.status.text = "  one more round?  ".into();
         home.status.game = Some((570, "Dota 2".into()));
-        assert!(home.submit(&signed_in(), true).is_none());
+        assert!(home.post_demo_status(&signed_in()));
         assert_eq!(home.status.posted.len(), 1);
         let p = &home.status.posted[0];
         assert_eq!((p.kind, p.app_id, p.text.as_str(), p.author), (PostKind::Status, 570, "one more round?", 76561197960265729));
         assert!(home.status.text.is_empty() && home.status.game.is_none());
         // Nothing to post: nothing happens.
-        assert!(home.submit(&signed_in(), true).is_none());
+        assert!(!home.post_demo_status(&signed_in()));
         assert_eq!(home.status.posted.len(), 1);
     }
 
     #[test]
+    fn w31_classic_status_ctx_no_engine_never_dispatches_or_consumes_draft() {
+        let state = signed_in();
+        let theme = Theme::default();
+        let local = local::LocalState::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let (send, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(send);
+        let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        let mut home = CommunityHome::default();
+        home.owner = Some(state.steam_id + 1);
+        home.status.text = " synthetic draft ".into();
+        home.status.game = Some((42, "Fixture".into()));
+
+        home.post_status(&mut ctx);
+        assert_eq!(
+            home.status.error.as_deref(),
+            Some(t!("The posting session is no longer available. Sign in again.").to_string().as_str()),
+        );
+        home.owner = Some(state.steam_id);
+        home.post_status(&mut ctx);
+        assert_eq!(home.status.error.as_deref(), Some(t!("Request not queued").to_string().as_str()));
+        assert!(matches!(commands.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        assert_eq!(home.status.text, " synthetic draft ");
+        assert_eq!(home.status.app_id(), Some(42));
+        assert!(home.status.sending.is_none() && home.status.refresh_ticket.is_none());
+        assert!(home.status.posted.is_empty());
+    }
+
+    #[test]
     fn a_status_waits_for_steam() {
+        use client::feed::StatusPostReceipt as R;
+        let state=signed_in();
         let mut home = CommunityHome::default();
         home.status.text = "gg".into();
-        match home.submit(&signed_in(), false) {
-            Some(Request::PostStatus { text, app_id }) => assert_eq!((text.as_str(), app_id), ("gg", 0)),
-            other => panic!("expected a post, got {other:?}"),
+        let sent=synthetic_submission(&home,&state,1);
+        assert_eq!(sent.ticket.app_id,None);
+        assert!(home.status.posted.is_empty() && home.status.text=="gg");
+        let mut wrong=synthetic_completion(&sent,R::Confirmed);
+        wrong.ticket.attempt=2;
+        assert_eq!(home.status.settle(&state,"english",&sent,wrong),StatusDecision::Ignored);
+        assert_eq!(home.status.text,"gg");
+        assert!(home.status.refresh_ticket.is_none());
+        // A typed refusal keeps text and allows another explicit attempt.
+        assert_eq!(home.status.settle(&state,"english",&sent,
+            synthetic_completion(&sent,R::Rejected{reason:"Fixture rejection".into()})),StatusDecision::Rejected);
+        assert_eq!(home.status.text,"gg");
+        assert!(home.status.error.is_some() && home.status.refresh_ticket.is_none());
+        let next=synthetic_submission(&home,&state,2);
+        assert_eq!(home.status.settle(&state,"english",&next,synthetic_completion(&next,R::Confirmed)),
+            StatusDecision::Confirmed);
+        assert_eq!(home.status.posted.len(),1);
+        assert!(home.status.text.is_empty() && home.status.refresh_ticket.as_ref()==Some(&next.ticket));
+        // Repeat success is not another read-only refresh or another clear.
+        home.status.text="new unsent draft".into();
+        assert_eq!(home.status.settle(&state,"english",&next,synthetic_completion(&next,R::Confirmed)),
+            StatusDecision::Ignored);
+        assert_eq!(home.status.text,"new unsent draft");
+        assert_eq!(home.status.posted.len(),1);
+    }
+
+    #[test]
+    fn w31_classic_status_exact_ticket_preserves_aba_edit_and_other_tag() {
+        use client::feed::StatusPostReceipt as R;
+        let state=signed_in();
+        let mut home=CommunityHome::default();
+        home.status.text=" original ".into();
+        home.status.game=Some((42,"Fixture".into()));
+        let sent=synthetic_submission(&home,&state,12);
+        assert_eq!(sent.ticket.app_id,Some(42));
+        home.status.text="new".into();home.status.changed();
+        home.status.text=" original ".into();home.status.changed(); // text equality is not revision equality
+        home.status.game=Some((43,"Other".into()));home.status.changed();
+        assert_eq!(home.status.settle(&state,"english",&sent,synthetic_completion(&sent,R::Confirmed)),
+            StatusDecision::Confirmed);
+        assert_eq!(home.status.text," original ");
+        assert_eq!(home.status.app_id(),Some(43));
+        assert_eq!(home.status.posted.len(),1);
+        assert_eq!(home.status.refresh_ticket.as_ref(),Some(&sent.ticket));
+    }
+
+    #[test]
+    fn w31_classic_status_unknown_does_not_refresh_or_repost_and_scope_change_is_ignored() {
+        use client::feed::StatusPostReceipt as R;
+        let state=signed_in();
+        let mut home=CommunityHome::default();
+        home.status.text="check before retry".into();
+        let sent=synthetic_submission(&home,&state,21);
+        let mut other=signed_in();other.steam_id+=1;
+        let mut epoch=signed_in();epoch.launch_epoch+=1;
+        for (live,lang) in [(&other,"english"),(&epoch,"english"),(&state,"japanese")] {
+            assert_eq!(home.status.settle(live,lang,&sent,synthetic_completion(&sent,R::Confirmed)),
+                StatusDecision::Ignored);
         }
-        // Sent once, kept until Steam answers.
-        assert!(home.submit(&signed_in(), false).is_none());
-        assert!(home.status.posted.is_empty() && home.status.text == "gg");
-        // A refusal keeps the text and says why.
-        assert!(!home.status_answered(&Err("You've been posting too frequently".into())));
-        assert_eq!(home.status.text, "gg");
-        assert!(home.status.error.is_some());
-        // Then it goes through: on top of the feed, the feed read again.
-        home.asked.insert("activity:0".into(), std::time::Instant::now());
-        assert!(home.submit(&signed_in(), false).is_some());
-        assert!(home.status_answered(&Ok(())));
-        assert_eq!(home.status.posted.len(), 1);
-        assert!(home.status.text.is_empty() && home.status.refreshing);
-        assert!(!home.asked.contains_key("activity:0"));
+        assert!(home.status.refresh_ticket.is_none());
+        assert_eq!(home.status.settle(&state,"english",&sent,
+            synthetic_completion(&sent,R::Unknown{reason:"fixture".into()})),StatusDecision::Unknown);
+        assert_eq!(home.status.text,"check before retry");
+        assert!(home.status.posted.is_empty() && home.status.refresh_ticket.is_none());
+        assert!(home.status.review_required(state.steam_id));
+        assert!(!home.status.review_required(other.steam_id));
+        // Fresh late confirmation of the old terminal attempt cannot convert
+        // Unknown into success or clear a new unsent draft.
+        home.status.text="new unsent".into();home.status.changed();
+        assert_eq!(home.status.settle(&state,"english",&sent,synthetic_completion(&sent,R::Confirmed)),
+            StatusDecision::Ignored);
+        assert_eq!(home.status.text,"new unsent");
+        assert!(home.status.refresh_ticket.is_none());
+        assert!(!home.status.review_required(state.steam_id));
+        home.status.text="check before retry ".into();home.status.changed();
+        assert!(home.status.review_required(state.steam_id)); // whitespace cannot bypass review
     }
 
     #[test]

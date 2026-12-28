@@ -7,7 +7,7 @@
 //! enumeration opens a graph connection and playback opens a sink. PCM never
 //! leaves the process pipes or goes to disk.
 
-use super::{Device, DeviceRoute, Devices, OnFrame, Pull, Stream, output_cancelled};
+use super::{Device, DeviceRoute, Devices, OnFrame, OutputRetirement, Pull, Stream, output_cancelled};
 use crate::codec::{FRAME, SAMPLE_RATE};
 use serde_json::Value;
 use std::io::{self, Read, Write};
@@ -551,6 +551,18 @@ impl Stream for Running {
             thread.thread().unpark();
         }
     }
+
+    fn output_retirement(&self)->Option<OutputRetirement>{
+        if self.chosen.direction!=Direction::Output{return None;}
+        // This closure owns precisely the current pipe's irreversible Signal,
+        // not a global flag, a pipe lock, or a future replacement backend.
+        let signal=self.signal.clone();
+        let supervisor=self.supervisor.as_ref().map(|t|t.thread().clone());
+        Some(OutputRetirement::new(move||{
+            signal.retire();
+            if let Some(thread)=&supervisor{thread.unpark();}
+        }))
+    }
 }
 
 impl Drop for Running {
@@ -934,6 +946,54 @@ mod tests {
         let chosen = graph.pick(Direction::Output, None).unwrap().clone();
         let route = graph.route(&chosen).unwrap();
         Running { route, chosen, follows_default: true, link: None, signal, supervisor }
+    }
+
+    #[test]
+    fn w31_output_retirement_handle_seals_after_pull_before_first_or_next_short_write(){
+        let old_signal=Arc::new(Signal::default());
+        let old=synthetic_output(old_signal.clone(),None);
+        let old_handle=old.output_retirement().unwrap();
+        let mut bytes=[0;FRAME_BYTES];
+        // An old frame has already left Pull and has been encoded, but it
+        // has not been admitted to the pipe. No real audio device involved.
+        encode(&[0.25;FRAME],&mut bytes);
+        old_handle.retire();
+        let mut first=Vec::new();
+        assert!(!write_playback_frame(&mut first,&bytes,&old_signal).unwrap());
+        assert!(first.is_empty());
+
+        struct ShortThenRetire{handle:OutputRetirement,bytes:Vec<u8>,calls:usize}
+        impl Write for ShortThenRetire{
+            fn write(&mut self,bytes:&[u8])->io::Result<usize>{
+                self.calls+=1;
+                assert_eq!(self.calls,1);
+                let n=bytes.len().min(17);
+                self.bytes.extend_from_slice(&bytes[..n]);
+                self.handle.retire();
+                Ok(n)
+            }
+            fn flush(&mut self)->io::Result<()>{panic!("retiring cannot flush old PCM")}
+        }
+        let second_signal=Arc::new(Signal::default());
+        let second=synthetic_output(second_signal.clone(),None);
+        let handle=second.output_retirement().unwrap();
+        let mut sink=ShortThenRetire{handle:handle.clone(),bytes:Vec::new(),calls:0};
+        assert!(!write_playback_frame(&mut sink,&bytes,&second_signal).unwrap());
+        assert_eq!(sink.calls,1);
+        assert_eq!(sink.bytes.len(),17); // already-admitted bytes are not claimed erased
+        handle.retire();old_handle.retire();
+
+        let replacement_signal=Arc::new(Signal::default());
+        let replacement=synthetic_output(replacement_signal.clone(),None);
+        let next_handle=replacement.output_retirement().unwrap();
+        drop(old);drop(second);
+        old_handle.retire();handle.retire();
+        assert!(!replacement_signal.stopping());
+        let mut next=Vec::new();
+        assert!(write_playback_frame(&mut next,&bytes,&replacement_signal).unwrap());
+        assert_eq!(next.len(),FRAME_BYTES);
+        next_handle.retire();
+        assert!(!write_playback_frame(&mut next,&bytes,&replacement_signal).unwrap());
     }
 
     #[test]
