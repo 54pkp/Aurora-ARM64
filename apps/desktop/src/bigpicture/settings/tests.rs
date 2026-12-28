@@ -1897,6 +1897,8 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
             // the entrance/moving focus animation's inset and opacity.
             now += 0.2;
             let mut footer = false;
+            let capture_rows = visible && !open && key != Some(egui::Key::Enter);
+            let mut current_rows = Vec::new();
             let events = key.into_iter().flat_map(|key| [true, false].map(|pressed| egui::Event::Key {
                 key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE,
             })).collect();
@@ -1928,18 +1930,27 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
                         ),
                         visible, "{case:?}: foreground host ownership"
                     );
+                    if capture_rows {
+                        // Egui swaps its widget maps at end_pass. Capture the
+                        // current actual responses before returning this render
+                        // closure, not the previous pass's interaction rect.
+                        current_rows = (0..choices.len()).map(|i| {
+                            let id = Id::unique(("sp-dropdown-opt", title, i));
+                            ctx.read_response(id).expect("actual current picker option Response").interact_rect
+                        }).collect();
+                    }
                 },
             );
             assert_eq!(footer, visible);
             out.textures_delta.clear();
-            out
+            (out, current_rows)
         };
 
-        let selected_rect = |out: &egui::FullOutput, focused, pose: f32, focus_t: f32| {
+        let selected_rect = |frame: &(egui::FullOutput, Vec<Rect>), focused, pose: f32, focus_t: f32| {
+            let (out, rows) = frame;
             let mut focus_rect = None;
-            for (i, label) in choices.iter().enumerate() {
-                let id = Id::unique(("sp-dropdown-opt", title, i));
-                let r = ctx.read_response(id).expect("actual picker option Response").interact_rect;
+            assert_eq!(rows.len(), choices.len());
+            for (i, (label, r)) in choices.iter().zip(rows.iter().copied()).enumerate() {
                 assert!(r.is_positive() && modal_screen.contains_rect(r), "{case:?}: visible option {label}");
                 assert!(out.shapes.iter().any(|s| visible_label(&s.shape, s.clip_rect, r, label)),
                     "{case:?}: clipped label {label} must really be painted");
@@ -1948,9 +1959,9 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
                 }
             }
             let r = focus_rect.unwrap();
-            // Exact real animated pill: at pose=focus_t=1 this is the
-            // previous strict full hit rectangle + untinted focus color.
-            let r = r.translate(vec2(0.0, (pose - 1.0) * 8.0 * 0.85));
+            // The live option response is already translated along with the
+            // painted row. Focus settlement only insets this current rect;
+            // applying the entry offset again would test a different location.
             let pill = r.shrink2(vec2((4.0 * 0.85 * (1.0 - focus_t)).min(r.width() * 0.25), 0.0));
             let fill = SpPalette::FOCUS_BG.gamma_multiply(pose);
             assert!(out.shapes.iter().any(|s| s.clip_rect.contains_rect(pill)
@@ -1960,15 +1971,32 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
             assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(rs)
                 if rs.rect == modal_screen && rs.fill == scrim.gamma_multiply(pose))),
                 "{case:?}: the modal paints a scrim and real text, not only a dim background");
+            rows.to_vec()
+        };
+        let check_entry_motion = |entry: &[Rect], settled: &[Rect]| {
+            assert_eq!(entry.len(), choices.len());
+            assert_eq!(entry.len(), settled.len());
+            let offset = (1.0_f32 - 0.35) * 8.0 * 0.85;
+            for (first, last) in entry.iter().zip(settled) {
+                assert_eq!((first.left(), first.right()), (last.left(), last.right()));
+                // The independently observed response travels with its painted
+                // row. Keep the original strict shape/fill checks above and
+                // allow only subpixel arithmetic rounding in this delta.
+                assert!((last.top() - first.top() - offset).abs() < 0.01
+                    && (last.bottom() - first.bottom() - offset).abs() < 0.01,
+                    "{case:?}: each hit rect must follow exactly one entry transform");
+            }
         };
 
         frame(&mut bp, Some(egui::Key::Enter), true, true);
-        selected_rect(&frame(&mut bp, None, false, true), from, 0.35, 0.0); // actual entrance
-        selected_rect(&frame(&mut bp, None, false, true), from, 1.0, 1.0);
-        selected_rect(&frame(&mut bp, Some(direction), false, true), to, 1.0, 0.0); // new focus settles inward
-        selected_rect(&frame(&mut bp, None, false, true), to, 1.0, 1.0);
+        let entry = selected_rect(&frame(&mut bp, None, false, true), from, 0.35, 0.0); // actual entrance
+        let settled = selected_rect(&frame(&mut bp, None, false, true), from, 1.0, 1.0);
+        check_entry_motion(&entry, &settled);
+        let moving = selected_rect(&frame(&mut bp, Some(direction), false, true), to, 1.0, 0.0); // new focus settles inward
+        let steady = selected_rect(&frame(&mut bp, None, false, true), to, 1.0, 1.0);
+        assert_eq!(moving, steady, "{case:?}: focus settle must not move hit rects");
         let dismissed = frame(&mut bp, Some(egui::Key::Escape), false, false);
-        assert!(dismissed.shapes.iter().all(|s| !matches!(&s.shape, egui::Shape::Rect(rs)
+        assert!(dismissed.0.shapes.iter().all(|s| !matches!(&s.shape, egui::Shape::Rect(rs)
             if rs.rect == modal_screen && rs.fill == scrim)));
         assert!(!settings_dropdown_visible(&bp));
         assert_eq!(bp.page(), Page::Settings);
@@ -1978,9 +2006,11 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
         assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::SteamGameMode);
 
         frame(&mut bp, Some(egui::Key::Enter), true, true);
-        selected_rect(&frame(&mut bp, None, false, true), from, 0.35, 0.0);
-        selected_rect(&frame(&mut bp, None, false, true), from, 1.0, 1.0);
-        selected_rect(&frame(&mut bp, Some(direction), false, true), to, 1.0, 0.0);
+        let entry = selected_rect(&frame(&mut bp, None, false, true), from, 0.35, 0.0);
+        let settled = selected_rect(&frame(&mut bp, None, false, true), from, 1.0, 1.0);
+        check_entry_motion(&entry, &settled);
+        let moving = selected_rect(&frame(&mut bp, Some(direction), false, true), to, 1.0, 0.0);
+        assert_eq!(moving, settled, "{case:?}: focus movement leaves settled hit geometry unchanged");
         frame(&mut bp, Some(egui::Key::Enter), false, true);
         assert!(!settings_dropdown_visible(&bp));
         assert_eq!(bp.focus.current, Some(root));
