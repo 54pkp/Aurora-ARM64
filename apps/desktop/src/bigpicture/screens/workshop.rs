@@ -329,6 +329,13 @@ enum DetailReadState {
     Failed(WorkshopItemFailure),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailRefresh {
+    Ready,
+    Retry,
+    Blocked,
+}
+
 struct DetailRead {
     visit: DetailVisit,
     ticket: WorkshopItemTicket,
@@ -1051,6 +1058,44 @@ impl History {
         wait
     }
 
+    fn detail_refresh(&self, visit: DetailVisit) -> DetailRefresh {
+        if self.disconnected || self.owner == 0 || self.owner != visit.owner
+            || self.detail_launch_epoch == 0 || self.detail_launch_epoch != visit.launch_epoch
+            || self.language != visit.language || visit.app == 0 || visit.item == 0
+            || self.blocked.contains_key(&(visit.app, visit.item))
+        {
+            return DetailRefresh::Blocked;
+        }
+        if let Some(read) = &self.detail_read {
+            if read.visit != visit {
+                return DetailRefresh::Blocked;
+            }
+            match &read.state {
+                // A staged response is still in flight until this exact frame
+                // applies it. Refresh must neither replace it nor issue a duplicate.
+                DetailReadState::Pending | DetailReadState::Received(_)
+                | DetailReadState::Failed(WorkshopItemFailure::Hidden) => return DetailRefresh::Blocked,
+                DetailReadState::Failed(_) => return DetailRefresh::Retry,
+                DetailReadState::Ready => {}
+            }
+        }
+        if self.detail(visit.app, visit.item)
+            .is_some_and(|row| row.dependencies == DependencyCoverage::Incomplete)
+        {
+            DetailRefresh::Retry
+        } else {
+            DetailRefresh::Ready
+        }
+    }
+
+    fn rearm_detail_read(&mut self, visit: DetailVisit) -> bool {
+        if self.detail_refresh(visit) == DetailRefresh::Blocked {
+            return false;
+        }
+        self.detail_read = None;
+        true
+    }
+
     fn detail_failure(&self, visit: DetailVisit) -> Option<WorkshopItemFailure> {
         match self.detail_read.as_ref().filter(|r| r.visit == visit).map(|r| &r.state) {
             Some(DetailReadState::Failed(reason)) => Some(*reason),
@@ -1681,6 +1726,17 @@ fn open_dependency(bp: &mut BigPicture, link: DependencyLink, now: f64) -> bool 
     true
 }
 
+fn finish_detail(
+    bp: &mut BigPicture, ctx: &egui::Context, chosen: Option<DependencyLink>, now: f64, height: f32,
+) -> f32 {
+    // The host still clamps the outgoing parent's scroller with this height.
+    // Navigation must not replace it with the selected row's bottom.
+    if let Some(link) = chosen && open_dependency(bp, link, now) {
+        ctx.request_repaint();
+    }
+    height
+}
+
 fn finish_list(bp: &mut BigPicture, activated: Option<ListAnchor>, now: f64, height: f32) -> f32 {
     if let Some(anchor) = activated {
         bp.workshop.list_anchor = Some(anchor);
@@ -2067,6 +2123,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let sync_label = if syncing { t!("Syncing") } else { t!("Sync now") };
     let sync_kind = if !online || syncing { paint::Kind::Muted } else { paint::Kind::Primary };
     let refresh_id = Id::unique(("ws-refresh", owner, app, selected));
+    let detail_refresh = detail_visit.map(|visit| bp.workshop.detail_refresh(visit));
+    let refresh_available = (online || selected.is_some())
+        && detail_refresh != Some(DetailRefresh::Blocked);
     let mut toolbar = vec![
         (back_id, Some(icons::CARET_LEFT), t!("Back"), paint::Kind::Secondary, QaAction::Back),
         (sync_id, Some(icons::DOWNLOAD), sync_label, sync_kind, QaAction::Sync),
@@ -2075,14 +2134,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         toolbar.push((
             refresh_id,
             Some(icons::REFRESH),
-            if detail_visit.is_some_and(|visit| {
-                bp.workshop.detail_failure(visit).map_or_else(
-                    || bp.workshop.detail(visit.app, visit.item)
-                        .is_some_and(|row| row.dependencies == DependencyCoverage::Incomplete),
-                    |reason| reason != WorkshopItemFailure::Hidden,
-                )
-            }) { t!("Retry") } else { t!("Refresh") },
-            if online || selected.is_some() { paint::Kind::Secondary } else { paint::Kind::Muted },
+            if detail_refresh == Some(DetailRefresh::Retry) { t!("Retry") } else { t!("Refresh") },
+            if refresh_available { paint::Kind::Secondary } else { paint::Kind::Muted },
             QaAction::Refresh,
         ));
     }
@@ -2106,15 +2159,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 f.app.client.send(Command::SyncWorkshop { app_id: app });
                 ui.ctx().request_repaint();
             }
-            2 if online || selected.is_some() => {
-                bp.workshop.local_inventory.invalidate(app);
-                if selected.is_some() {
-                    bp.workshop.detail_read = None;
-                } else {
-                    let tab = bp.workshop.active_tab;
-                    trigger_catalog_query(bp, f, app, tab);
+            2 if refresh_available => {
+                if detail_visit.is_none_or(|visit| bp.workshop.rearm_detail_read(visit)) {
+                    bp.workshop.local_inventory.invalidate(app);
+                    if selected.is_none() {
+                        let tab = bp.workshop.active_tab;
+                        trigger_catalog_query(bp, f, app, tab);
+                    }
+                    ui.ctx().request_repaint();
                 }
-                ui.ctx().request_repaint();
             }
             _ => {}
         }
@@ -2148,6 +2201,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 && let Some(ticket) = bp.workshop.start_detail_read(visit, now)
             {
                 f.app.client.send(Command::Hub(hub::Request::WorkshopItem { ticket }));
+                ui.ctx().request_repaint();
             }
             let previous_failure = bp.workshop.detail_failure(visit);
             let previous_coverage = bp.workshop.detail(visit.app, visit.item).map(|row| row.dependencies);
@@ -2286,6 +2340,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             }
         }
 
+        let mut chosen_dependency = None;
         if let Some(item) = bp.workshop.detail(app, id) {
             let change_err = item.change_error_notice();
             let download = (item.subscription() != Some(false)).then_some(item.download).flatten();
@@ -2364,8 +2419,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                         if stable {
                             qa_record(bp.workshop.qa_frame.as_mut(), ui, key, QaAction::Dependency, &hit);
                         }
-                        if intent == DependencyIntent::Open && open_dependency(bp, link, f.now) {
-                            return y - top + row_h;
+                        if intent == DependencyIntent::Open {
+                            chosen_dependency.get_or_insert(link);
                         }
                         if intent == DependencyIntent::Reveal {
                             // Do not navigate or replay the consumed input on
@@ -2382,7 +2437,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 }
             }
         }
-        return y - top + 24.0 * s;
+        return finish_detail(bp, ui.ctx(), chosen_dependency, f.now, y - top + 24.0 * s);
     }
 
     // List view: clear detail-only transient state.
@@ -3415,6 +3470,31 @@ mod tests {
     }
 
     #[test]
+    fn w36_workshop_detail_retry_preserves_pending_and_staged_exact_attempt() {
+        let visit = detail_visit(8);
+        let mut history = detail_history(visit);
+        let now = Instant::now();
+        assert_eq!(history.detail_refresh(visit), DetailRefresh::Ready);
+        let first = history.start_detail_read(visit, now).unwrap();
+        assert!(!history.rearm_detail_read(visit));
+        assert!(!history.rearm_detail_read(DetailVisit { page_epoch: visit.page_epoch + 1, ..visit }));
+        history.queue_detail_reply(&first, &Err(WorkshopItemFailure::TimedOut), now);
+        assert!(!history.rearm_detail_read(visit));
+        assert_eq!(history.detail_read.as_ref().unwrap().ticket, first);
+        assert!(history.poll_detail_read(visit, now).is_none());
+        assert_eq!(history.detail_refresh(visit), DetailRefresh::Retry);
+        assert!(history.rearm_detail_read(visit));
+        let next = history.start_detail_read(visit, now).unwrap();
+        assert_ne!(first.attempt, next.attempt);
+        history.queue_detail_reply(&first, &Err(WorkshopItemFailure::Unavailable), now);
+        assert!(matches!(history.detail_read.as_ref().unwrap().state, DetailReadState::Pending));
+        history.queue_detail_reply(&next, &Err(WorkshopItemFailure::Hidden), now);
+        assert!(history.poll_detail_read(visit, now).is_none());
+        assert!(!history.rearm_detail_read(visit));
+        assert!(history.start_detail_read(visit, now).is_none());
+    }
+
+    #[test]
     fn w33_workshop_detail_refresh_uses_only_latest_exact_attempt() {
         let visit = detail_visit(8);
         let now = Instant::now();
@@ -3897,6 +3977,31 @@ mod tests {
         assert_eq!(h.is_subscribed_in_view(11, 8), None);
         h.items.get_mut(&8).unwrap().detail_cached = true;
         assert_eq!(h.uncached_dependency_parent(11, 8), None);
+    }
+
+    #[test]
+    fn w36_nested_dependency_keeps_parent_scroll_through_outgoing_clamp() {
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(41);
+        bp.workshop.fixture_item(&detail());
+        bp.open(Page::Workshop(41, 11, None), 1.0);
+        let parent = Page::Workshop(41, 11, Some(7));
+        bp.open(parent.clone(), 2.0);
+        let key = format!("{}/page", parent.key());
+        let scroller = bp.scroller("page");
+        scroller.pos = 740.0;
+        scroller.target = 760.0;
+        let link = DependencyLink { app: 11, parent: 7, child: 8 };
+        let full_height = 1800.0;
+        let height = finish_detail(&mut bp, &egui::Context::default(), Some(link), 3.0, full_height);
+        assert_eq!(height, full_height);
+        assert_eq!(bp.page(), Page::Workshop(41, 11, Some(8)));
+        bp.scroll.get_mut(&key).unwrap().clamp(height, 600.0);
+        bp.back(4.0);
+        assert_eq!(bp.page(), parent);
+        assert_eq!(bp.focus.current, Some(dependency_row_id(41, link)));
+        let scroller = bp.scroller("page");
+        assert_eq!((scroller.pos, scroller.target), (740.0, 760.0));
     }
 
     #[test]

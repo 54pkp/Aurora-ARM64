@@ -576,15 +576,22 @@ impl SteamFocusRingAnim {
         }
     }
 
-    /// Only the entrance/flash needs full-rate presentation. Once the ring
-    /// settles no timer is armed; focus/input starts the next animation.
+    /// Only the entrance/flash needs full-rate presentation. During the pulse,
+    /// wake at the sample interval or the terminal frame, whichever comes first.
     pub fn next_repaint_delay(&self) -> Option<std::time::Duration> {
+        use std::time::Duration;
+
         if self.reduced_motion || !self.is_animating() {
             None
         } else if self.elapsed_secs < FOCUS_RING_FLASH_SECS {
-            Some(std::time::Duration::ZERO)
+            Some(Duration::ZERO)
         } else {
-            Some(std::time::Duration::from_millis(33))
+            // Other panels can repaint during the pulse. Recomputing the
+            // remaining time on any such frame must not move the terminal
+            // deadline out by another full 33 ms.
+            let remaining = FOCUS_RING_TOTAL_SECS - self.elapsed_secs;
+            (remaining > 0.0)
+                .then(|| Duration::from_secs_f32(remaining).min(Duration::from_millis(33)))
         }
     }
 
@@ -900,6 +907,100 @@ mod tests {
         assert_eq!(ring.next_repaint_delay(), None);
         ring.trigger(true);
         assert_eq!(ring.next_repaint_delay(), None);
+    }
+
+    #[test]
+    fn steam_ring_tail_wakes_at_the_terminal_frame_at_120hz() {
+        use std::time::Duration;
+
+        let mut ring = SteamFocusRingAnim::new();
+        ring.trigger(false);
+        for _ in 0..335 {
+            ring.advance(1.0 / 120.0, false);
+        }
+        let delay = ring.next_repaint_delay().expect("pending terminal frame");
+        assert!(delay > Duration::from_millis(8) && delay < Duration::from_millis(9));
+        assert!(!ring.advance(delay.as_secs_f32(), false).animating);
+        assert_eq!(ring.next_repaint_delay(), None);
+    }
+
+    #[test]
+    fn steam_ring_motion_toggle_preserves_independent_repaint_deadlines() {
+        use crate::bigpicture::frame_pacer::FramePacerState;
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let ms = Duration::from_millis;
+        let tick = 1.0 / 120.0;
+        let paint_frame = |n, ring: &SteamFocusRingAnim, deadlines: [Option<Duration>; 3]| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(f64::from(n) / 120.0),
+                    predicted_dt: tick,
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    if let Some(delay) = ring.next_repaint_delay() {
+                        ui.ctx().request_repaint_after(delay);
+                    }
+                    // Synthetic OSK, drawer and Toast requests go directly to
+                    // egui, as the native owners do; they are not pacer reasons.
+                    for deadline in deadlines.into_iter().flatten() {
+                        ui.ctx().request_repaint_after(deadline);
+                    }
+                    let mut pacer = FramePacerState::new();
+                    pacer.begin_frame();
+                    if deadlines.iter().any(Option::is_some) {
+                        pacer.set_clock_boundary_ms(1_000);
+                    }
+                    pacer.plan_repaint(0).apply(ui.ctx());
+                },
+            );
+            output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .expect("ROOT output")
+                .repaint_delay
+        };
+
+        let mut ring = SteamFocusRingAnim::new();
+        // Consume egui's bootstrap repaint before checking the competing timers.
+        for n in 0..3 {
+            paint_frame(n, &ring, [None; 3]);
+        }
+        ring.trigger(false);
+        for _ in 0..333 {
+            ring.advance(tick, false);
+        }
+        let terminal = ring.next_repaint_delay().unwrap();
+        assert!(terminal > ms(24) && terminal < ms(26));
+        assert_eq!(
+            paint_frame(3, &ring, [Some(ms(500)), Some(ms(28)), Some(ms(29))]),
+            terminal
+        );
+
+        // Neither toggle happens as the old pulse naturally finishes.
+        // Without the snap/retirement the ring would still beat Toast here.
+        let mut uninterrupted = ring;
+        assert!(uninterrupted.advance(tick, false).animating);
+        assert!(uninterrupted.next_repaint_delay().unwrap() < ms(21));
+        ring.advance(tick, true);
+        assert_eq!(
+            paint_frame(4, &ring, [Some(ms(492)), Some(ms(1_000)), Some(ms(21))]),
+            ms(21)
+        );
+        assert!(uninterrupted.advance(tick, false).animating);
+        assert!(uninterrupted.next_repaint_delay().unwrap() < ms(13));
+        ring.advance(tick, false);
+        assert_eq!(
+            paint_frame(5, &ring, [Some(ms(483)), Some(ms(992)), Some(ms(13))]),
+            ms(13)
+        );
+        assert_eq!(
+            paint_frame(7, &ring, [Some(ms(467)), Some(ms(975)), None]),
+            ms(467)
+        );
+        assert_eq!(paint_frame(131, &ring, [None; 3]), Duration::MAX);
     }
 
     #[test]

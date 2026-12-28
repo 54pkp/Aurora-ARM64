@@ -184,13 +184,27 @@ impl Rows<'_> {
         self.button_at(key, title, None, None, rect)
     }
 
+    /// Let an offscreen controller press initiate the existing reveal by
+    /// registering its row; never forward it to an activity receiver.
+    fn register_for_reveal(&mut self, id: Id, rect: Rect) {
+        let hit = self.focus.item(self.ui, id, rect, Rect::NOTHING, self.place);
+        if hit.focused {
+            self.focus.hide_ring();
+        }
+    }
+
     fn button_at(&mut self, key: &str, title: &str, subtitle: Option<&str>, value: Option<&str>, rect: Rect) -> bool {
+        let id = qa_id(key);
+        let Some(visible) = super::rail::complete_activity_row(rect, self.viewport) else {
+            self.register_for_reveal(id, rect);
+            return false;
+        };
         primitives::sp_row_action(
             self.ui,
             self.focus,
-            qa_id(key),
+            id,
             rect,
-            self.clip,
+            visible.intersect(self.clip),
             title,
             subtitle,
             value,
@@ -203,12 +217,17 @@ impl Rows<'_> {
 
     fn toggle(&mut self, key: &str, title: &str, value: bool) -> bool {
         let rect = self.next(SpMetrics::FIELD_ROW_HEIGHT);
+        let id = qa_id(key);
+        let Some(visible) = super::rail::complete_activity_row(rect, self.viewport) else {
+            self.register_for_reveal(id, rect);
+            return false;
+        };
         primitives::sp_row_toggle(
             self.ui,
             self.focus,
-            qa_id(key),
+            id,
             rect,
-            self.clip,
+            visible.intersect(self.clip),
             title,
             None,
             value,
@@ -252,15 +271,14 @@ impl Rows<'_> {
             rect.max.x = (rect.right() + bleed).min(viewport.right()).max(rect.right());
         }
         // Keep every row in the navigation sequence so the host can scroll
-        // it into view. A slice at either pane edge must not flash a half-card,
+        // it into view. A slice at any edge must not flash a half-card,
         // fetch an avatar, or become an invisible pointer/controller action.
-        let whole = rect.top() >= viewport.top() && rect.bottom() <= viewport.bottom()
-            && rect.intersect(viewport).is_positive();
-        let hit_clip = if whole { self.clip } else { Rect::NOTHING };
-        let hit = self.focus.item(self.ui, id, rect, hit_clip, self.place);
-        if !whole && hit.focused { self.focus.hide_ring(); }
-        let visible = rect.intersect(viewport);
-        if whole {
+        let Some(visible) = super::rail::complete_activity_row(rect, viewport) else {
+            self.register_for_reveal(id, rect);
+            return false;
+        };
+        let hit = self.focus.item(self.ui, id, rect, visible.intersect(self.clip), self.place);
+        {
             let p = self.ui.painter().with_clip_rect(visible);
             if hit.focused {
                 self.focus.hide_ring();
@@ -286,13 +304,14 @@ impl Rows<'_> {
                 } else if timeline {
                     ((55.5 * s).min(rect.height() - 10.0 * s).min(rect.width() * 0.24).max(1.0), 0.0)
                 } else {
-                    ((46.0 * s).min(rect.height() - 10.0 * s).max(1.0), 11.0 * s)
+                    ((46.0 * s).min(rect.height() - 10.0 * s).min(rect.width() * 0.28).max(0.0),
+                     (11.0 * s).min(rect.width() * 0.10))
                 };
                 let thumb = Rect::from_center_size(
                     rect.left_center() + vec2(leading + size * 0.5, 0.0),
                     vec2(size, size),
                 );
-                if thumb.intersect(visible).is_positive() {
+                if thumb.is_positive() && visible.contains_rect(thumb) {
                     paint_image(self.ui, thumb);
                 }
                 let left = if friend {
@@ -305,19 +324,25 @@ impl Rows<'_> {
                 } else {
                     thumb.right() + if timeline { 19.5 * s } else { 10.0 * s }
                 };
-                let right = rect.right() - if timeline { 3.0 * s } else { 11.0 * s };
+                let right = rect.right() - ((if timeline { 3.0 } else { 11.0 }) * s)
+                    .min(rect.width() * 0.12);
                 let label_right = if text.unread_count > 0 {
                     let count = if text.unread_count > 99 {
                         "99+".to_owned()
                     } else {
                         text.unread_count.to_string()
                     };
+                    let badge_text = p.layout_no_wrap(count.clone(), w::font_bold(15.0 * s), SpPalette::HIGH_EMPHASIS);
+                    let nominal_width = (badge_text.size().x + 18.0 * s).max(28.0 * s);
+                    let shrink = (rect.width() * 0.44 / nominal_width)
+                        .min(rect.height() * 0.75 / (28.0 * s))
+                        .min(1.0);
                     let badge = paint::badge(
                         &p,
                         pos2(right, rect.center().y),
                         Align2::RIGHT_CENTER,
                         &count,
-                        s,
+                        s * shrink,
                         SpPalette::BLUE_8,
                         SpPalette::HIGH_EMPHASIS,
                     );
@@ -369,11 +394,12 @@ impl Rows<'_> {
                     }
                 }
                 if text.unread_dot {
-                    p.circle_filled(pos2(right, rect.center().y), 3.0 * s, SpPalette::BLUE_8);
+                    let r = (3.0 * s).min(rect.width() * 0.10).min(rect.height() * 0.25);
+                    p.circle_filled(pos2(right, rect.center().y), r, SpPalette::BLUE_8);
                 }
             }
         }
-        self.active && whole && hit.activated
+        self.active && hit.activated
     }
 }
 
@@ -1042,6 +1068,103 @@ mod tests {
                 assert_eq!(avatars, vec![MOCK_FRIEND + 1]);
                 assert_eq!(action, (n == 1).then_some(ActivityAction::OpenChat(id)));
             }
+        }
+    }
+
+    #[test]
+    fn w36_activity_scroll_keeps_long_list_identity_until_a_whole_fresh_hit() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 720.0));
+        let pane = Rect::from_min_max(pos2(60.0, 80.0), pos2(420.0, 410.0));
+        let sliced = Rect::from_min_max(pane.min, pos2(310.0, pane.bottom()));
+        let span = Rangef::new(80.0, 400.0);
+        let model = FriendsModel { friends: (0..48).map(|i| FriendRowItem {
+            steam_id: MOCK_FRIEND + i,
+            display_name: format!("Long fixture friend {i}"),
+            status_text: "Online".into(),
+            status_color: SpPalette::BLUE_8,
+            unread: if i == 47 { 123 } else { 0 },
+        }).collect() };
+        let target = Id::unique(("bp-qa-friend", MOCK_FRIEND + 47));
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        for s in [1.0, 1.25, 1.42, 1.5] {
+            let mut focus = Focus::default();
+            focus.current = Some(target);
+            let frame = |focus: &mut Focus, visible: Rect, start: f32, press: bool| {
+                let mut avatars = Vec::new();
+                let mut result = (0.0, None);
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    ui.set_clip_rect(visible);
+                    focus.begin(ui, None, press);
+                    result = draw_friends(ui, focus, pane, span, start, s, true, Place::Page, &model, None,
+                        |_, id, avatar| {
+                            assert!(visible.contains_rect(avatar));
+                            avatars.push(id);
+                        });
+                    assert!(focus.exists(target));
+                    assert_eq!(focus.current, Some(target));
+                });
+                out.textures_delta.clear();
+                let badge = out.shapes.iter().any(|item| has_text(&item.shape, "99+"));
+                (result.0, result.1, avatars, badge)
+            };
+            let (end, action, avatars, badge) = frame(&mut focus, pane, pane.top(), true);
+            assert!(end > pane.bottom() && !avatars.contains(&(MOCK_FRIEND + 47)));
+            assert_eq!((action, badge), (None, false));
+            let scrolled = pane.top() - (end - pane.bottom()) - 1.0;
+            let (_, action, avatars, badge) = frame(&mut focus, sliced, scrolled, true);
+            assert_eq!((action, avatars.len(), badge), (None, 0, false));
+            // A newly revealed row is not the release/replay of a previous A.
+            let (_, action, avatars, badge) = frame(&mut focus, pane, scrolled, false);
+            assert_eq!(action, None);
+            assert!(avatars.contains(&(MOCK_FRIEND + 47)) && badge);
+            assert_eq!(frame(&mut focus, pane, scrolled, true).1,
+                Some(ActivityAction::OpenChat(MOCK_FRIEND + 47)));
+        }
+    }
+
+    #[test]
+    fn w36_activity_pointer_release_cannot_click_a_sliced_toolbar_or_notice() {
+        use egui::{Event, Modifiers, PointerButton};
+        let model = w27_live_notice_fixture();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        let pane = Rect::from_min_max(pos2(50.0, 60.0), pos2(450.0, 550.0));
+        // The pointer remains within the exposed strip, but the target itself
+        // is incomplete. Use an actual synthetic egui press/release pair.
+        let sliced = Rect::from_min_max(pane.min, pos2(260.0, pane.bottom()));
+        let span = Rangef::new(72.0, 428.0);
+        let pos = pos2(155.0, 136.0);
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut focus = Focus::default();
+        let mut frame = |clip, events| {
+            let mut action = None;
+            let mut avatars = 0;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                ui.set_clip_rect(clip);
+                focus.begin(ui, None, false);
+                (_, action) = draw_notifications(ui, &mut focus, pane, span, 80.0, 1.0, true, Place::Page,
+                    &model, false, |_, _, _, _| avatars += 1);
+            });
+            out.textures_delta.clear();
+            (action, avatars)
+        };
+        assert_eq!(frame(pane, vec![Event::PointerMoved(pos)]).0, None);
+        assert_eq!(frame(pane, vec![button(true)]).0, None);
+        assert_eq!(frame(sliced, vec![button(false)]), (None, 0));
+        assert_eq!(frame(pane, vec![]).0, None);
+        assert_eq!(frame(pane, vec![button(true)]).0, None);
+        assert_eq!(frame(pane, vec![button(false)]).0, Some(ActivityAction::OpenNotification { id: 42, index: 0 }));
+
+        // No hidden settings/mark-all controller intent either.
+        for target in [qa_id("notification-preferences"), qa_id("mark-all")] {
+            let (action, _) = run(target, true, |ui, focus, _, _, _| {
+                draw_notifications(ui, focus, sliced, span, 80.0, 1.0, true, Place::Page,
+                    &model, true, |_, _, _, _| panic!("sliced notice has no thumbnail receiver"))
+            });
+            assert_eq!(action, None);
         }
     }
 

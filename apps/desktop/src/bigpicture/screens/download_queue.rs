@@ -1,7 +1,7 @@
 //! Big Picture cancellation is a decision about one visible job. A queued
 //! removal must never turn into consent to delete an active download.
 use super::super::steam_skin::SpPalette;
-use super::{AppId, BigPicture, Command, Frame, Id, Kind, Page, Ui, button, heading, icons, paint, pos2, t, w};
+use super::{AppId, BigPicture, Command, Frame, Id, Kind, Page, Tab, Ui, button, heading, icons, paint, pos2, t, w};
 use crate::builtin::downloads::held_ui;
 use crate::odin_resume::{Input, InputStamp};
 use model::{DownloadStatus, SteamId};
@@ -342,14 +342,13 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
 
 // Fixed card heights and reserved single-line metric slots prevent layout
 // jitter under the user's thumb/focus while transfer speed or ETA fluctuates.
+fn has_transfer_metrics(state: QueueVisualState) -> bool {
+    !matches!(state, QueueVisualState::Empty | QueueVisualState::Queued)
+}
+
 fn confirm_layout(left: f32, top: f32, width: f32, s: f32, state: QueueVisualState, steam: bool) -> ConfirmLayout {
     let s = sanitize_scale(s);
-    let show_bar = matches!(
-        state,
-        QueueVisualState::Active | QueueVisualState::Paused | QueueVisualState::AutoPausedForGameplay
-            | QueueVisualState::PausedFailure | QueueVisualState::OfflineRetry | QueueVisualState::Forbidden
-            | QueueVisualState::Error
-    );
+    let show_bar = has_transfer_metrics(state);
     let pad = (20.0 * s).min(width.max(0.0) * 0.25);
     let text_w = (width - 2.0 * pad).max(0.0);
     // Compact Steam cards reserve two full measure lines. The layout depends on the
@@ -404,6 +403,99 @@ fn d01_cancel_modal_rect(view: egui::Rect, s: f32, has_bar: bool) -> egui::Rect 
     egui::Rect::from_center_size(view.center(), egui::vec2(card_w, card_h))
 }
 
+struct SteamCancelLayout {
+    scale: f32,
+    title: egui::Pos2,
+    divider_y: f32,
+    metrics: ConfirmLayout,
+    warning: egui::Rect,
+    keep: egui::Rect,
+    stop: egui::Rect,
+}
+
+fn steam_cancel_layout(card: egui::Rect, scale: f32, state: QueueVisualState) -> Option<SteamCancelLayout> {
+    // Preserve the configured scale when the card fits. In a short
+    // viewport reserve both a complete warning and two physical hit floors
+    // before sizing the body (including the taller stacked metric variant).
+    let body_h = if has_transfer_metrics(state) { 340.0 } else { 260.0 };
+    let s = sanitize_scale(scale)
+        .min(card.height() / (body_h + 46.0))
+        .min((card.height() - MIN_HIT_TARGET_PX) / body_h)
+        .min((card.width() - 2.0 * MIN_HIT_TARGET_PX) / 60.0);
+    if !s.is_finite() || s < 0.5 {
+        return None;
+    }
+    let pad = (24.0 * s).min(card.width() * 0.12);
+    let left = card.left() + pad;
+    let width = card.width() - 2.0 * pad;
+    let title = pos2(left, card.top() + pad);
+    let divider_y = title.y + 34.0 * s;
+    let metrics = confirm_layout(left, divider_y + 14.0 * s, width, s, state, true);
+
+    let btn_h = (46.0 * s).max(MIN_HIT_TARGET_PX);
+    let btn_gap = 12.0 * s;
+    let btn_top = card.bottom() - pad - btn_h;
+    let btn_w = ((width - btn_gap) * 0.5).max(MIN_HIT_TARGET_PX);
+    let keep = egui::Rect::from_min_size(pos2(left, btn_top), egui::vec2(btn_w, btn_h));
+    let stop = egui::Rect::from_min_size(pos2(keep.right() + btn_gap, btn_top), keep.size());
+    let warn_top = metrics.card.bottom() + 12.0 * s;
+    let warn_h = (btn_top - warn_top - 12.0 * s).min(72.0 * s);
+    let warning = egui::Rect::from_min_size(pos2(left, warn_top), egui::vec2(width, warn_h));
+    if !warning.is_positive() || !card.contains_rect(warning)
+        || !cancel_buttons_visible(keep, stop, card)
+    {
+        return None;
+    }
+    Some(SteamCancelLayout { scale: s, title, divider_y, metrics, warning, keep, stop })
+}
+
+fn cancel_buttons_visible(keep: egui::Rect, stop: egui::Rect, clip: egui::Rect) -> bool {
+    keep.is_positive() && stop.is_positive()
+        && clip.contains_rect(keep) && clip.contains_rect(stop)
+        && keep.right() <= stop.left()
+}
+
+fn keep_requested(first: bool, moved: bool, activated: bool, clicked: bool, outside: bool) -> bool {
+    // A held over from opening the review must not close it; a real pointer
+    // dismissal still has precedence over any simultaneous stop intent.
+    outside || clicked || (!first && !moved && activated)
+}
+
+fn queued_cancel_neighbor(
+    queue: &[AppId], removed: AppId, usable: impl Fn(AppId) -> bool,
+) -> Option<(usize, AppId)> {
+    let index = queue.iter().position(|&id| id == removed)?;
+    ((index + 1)..queue.len()).chain((0..index).rev())
+        .map(|candidate| (candidate, queue[candidate]))
+        .find(|&(_, id)| id != 0 && id != removed && usable(id))
+}
+
+fn stop_and_return(bp: &mut BigPicture, ui: &Ui, f: &Frame, review: Review, input: Option<&Input>) {
+    let mut dispatched = false;
+    review.send(input, |command| {
+        f.app.client.send(command);
+        dispatched = true;
+    });
+    bp.back(f.now);
+    // A confirmed enqueue is not a successful removal. Move to a neighboring
+    // currently admitted queue row so the next publication cannot orphan focus
+    // if it removes the reviewed row. A dismissed dialog keeps origin focus.
+    let state = &f.app.state;
+    if dispatched && matches!(review.target, Target::Queued { .. })
+        && bp.page() == Page::Tab(Tab::Downloads)
+        && state.steam_id == review.owner && state.launch_epoch == review.login_epoch
+        && let Some((n, id)) = queued_cancel_neighbor(&state.download_queue, review.id, |id| {
+            !state.download_held(id) && !held_ui::worker_active(state, id)
+        })
+    {
+        let row = super::re5_download_pending_row(f, id, n, state.download_queue.len(), n == 0);
+        bp.focus.current = Some(row.key);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+    }
+    ui.ctx().request_repaint();
+}
+
 pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review: Review) -> f32 {
     use super::super::steam_skin::{SpMetrics, SpTypography};
     use super::super::steam_ui::primitives::{
@@ -440,18 +532,11 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     }
 
     if steam_skin {
-        let has_bar = matches!(
-            state,
-            QueueVisualState::Active
-                | QueueVisualState::Paused
-                | QueueVisualState::AutoPausedForGameplay
-                | QueueVisualState::PausedFailure
-                | QueueVisualState::OfflineRetry
-                | QueueVisualState::Forbidden
-                | QueueVisualState::Error
-        );
-        let screen = f.view;
-        let modal_rect = d01_cancel_modal_rect(screen, s, has_bar);
+        let screen = f.view.intersect(ui.clip_rect());
+        if !screen.is_positive() {
+            return f.view.height();
+        }
+        let modal_rect = d01_cancel_modal_rect(screen, s, has_transfer_metrics(state));
         // Official `D01` `rgba(0,0,0,0.85)` scrim + `#0E141B` modal card with `2px #23262E` border.
         ui.painter().rect_filled(
             screen,
@@ -460,29 +545,35 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         );
         let chrome = sp_modal_dialog_shell(ui, screen, modal_rect, 1.0, s);
         let card = chrome.content_rect;
-        let pad = (24.0 * s).min(card.width() * 0.12);
-        let left = card.left() + pad;
-        let width = (card.width() - 2.0 * pad).max(1.0);
-        let mut y = card.top() + pad;
-        let p = ui.painter().with_clip_rect(card.intersect(ui.clip_rect()));
+        let clip = card.intersect(screen);
+        let Some(placement) = steam_cancel_layout(card, s, state) else {
+            // At an unusably small size, do not register invisible actions.
+            // The outside gesture and physical Back still dismiss the review.
+            if chrome.dismissed_outside {
+                bp.back(f.now);
+                ui.ctx().request_repaint();
+            }
+            return f.view.height();
+        };
+        let s = placement.scale;
+        let p = ui.painter().with_clip_rect(clip);
 
         paint::line(
             &p,
-            pos2(left, y),
+            placement.title,
             egui::Align2::LEFT_TOP,
             label,
             w::font_bold(SpTypography::PAGE_TITLE * s),
             SpPalette::HIGH_EMPHASIS,
-            width,
+            placement.warning.width(),
         );
-        y += 34.0 * s;
         p.line_segment(
-            [pos2(left, y), pos2(left + width, y)],
+            [pos2(placement.warning.left(), placement.divider_y),
+             pos2(placement.warning.right(), placement.divider_y)],
             egui::Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
         );
-        y += 14.0 * s;
 
-        let layout = confirm_layout(left, y, width, s, state, true);
+        let layout = placement.metrics;
         p.rect_filled(layout.card, paint::radius(SpMetrics::RADIUS_SM * s), SpPalette::GREYNEUTRAL_6);
         let away_color = SpPalette::AMBER;
         let dim_color = SpPalette::GREYNEUTRAL_11;
@@ -542,30 +633,29 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
             }
         }
 
-        let btn_h = (46.0 * s).max(MIN_HIT_TARGET_PX);
-        let btn_gap = 12.0 * s;
-        let btn_top = (card.bottom() - pad - btn_h).max(layout.card.bottom() + 12.0 * s);
-        let warn_h = (btn_top - layout.card.bottom() - 24.0 * s).clamp(44.0 * s, 72.0 * s);
-        let warn_rect = egui::Rect::from_min_size(pos2(left, layout.card.bottom() + 12.0 * s), egui::vec2(width, warn_h));
-        sp_warning_callout(&p, warn_rect, warning, matches!(review.target, Target::Active { .. }), s);
-
-        let btn_w = ((width - btn_gap) * 0.5).max(1.0);
-        let back_rect = egui::Rect::from_min_size(pos2(left, btn_top), egui::vec2(btn_w, btn_h));
-        let accept_rect = egui::Rect::from_min_size(pos2(back_rect.right() + btn_gap, btn_top), egui::vec2(btn_w, btn_h));
-        let clip = card.intersect(ui.clip_rect());
-        super::super::qa_state::record_focus_label(back, back_rect, t!("Cancel"));
-        super::super::qa_state::record_focus_label(accept, accept_rect, label);
-        let keep = sp_button(ui, &mut bp.focus, back, back_rect, clip, None, t!("Cancel"), SpButtonKind::Neutral, None, s);
-        let focused = bp.focus.current == Some(accept);
-        let cancel = sp_button(ui, &mut bp.focus, accept, accept_rect, clip, Some(icons::TRASH), label, SpButtonKind::Danger, None, s);
-        let clicked = cancel.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-        match cancel_decision(first, bp.focus.moved, keep.activated || chrome.dismissed_outside, cancel.activated, focused, clicked) {
-            Some(CancelDecision::Dismiss) => { bp.back(f.now); }
-            Some(CancelDecision::StopTransfer) if ui.ctx().current_pass_index() == 0 => {
-                review.send(input.as_ref(), |command| f.app.client.send(command));
-                bp.back(f.now);
+        sp_warning_callout(&p, placement.warning, warning, matches!(review.target, Target::Active { .. }), s);
+        let (back_rect, accept_rect) = (placement.keep, placement.stop);
+        // Do not register even a partially clipped destructive button. The
+        // focus primitive permits A on a sliver; the full review does not.
+        if cancel_buttons_visible(back_rect, accept_rect, clip) {
+            super::super::qa_state::record_focus_label(back, back_rect, t!("Cancel"));
+            super::super::qa_state::record_focus_label(accept, accept_rect, label);
+            let keep = sp_button(ui, &mut bp.focus, back, back_rect, clip, None, t!("Cancel"), SpButtonKind::Neutral, None, s);
+            let focused = bp.focus.current == Some(accept);
+            let cancel = sp_button(ui, &mut bp.focus, accept, accept_rect, clip, Some(icons::TRASH), label, SpButtonKind::Danger, None, s);
+            let primary = |hit: &super::Hit| hit.response.as_ref()
+                .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+            let moved = bp.focus.moved;
+            let dismiss = keep_requested(first, moved, keep.activated, primary(&keep), chrome.dismissed_outside);
+            match cancel_decision(first, moved, dismiss, cancel.activated, focused, primary(&cancel)) {
+                Some(CancelDecision::Dismiss) => { bp.back(f.now); }
+                Some(CancelDecision::StopTransfer) if ui.ctx().current_pass_index() == 0 => {
+                    stop_and_return(bp, ui, f, review, input.as_ref());
+                }
+                _ => {}
             }
-            _ => {}
+        } else if chrome.dismissed_outside {
+            bp.back(f.now);
         }
         return f.view.height();
     }
@@ -1319,6 +1409,50 @@ mod tests {
         assert!(count_ring_shapes(true, None) > 0);
         assert!(count_ring_shapes(false, Some(0)) > 0);
         assert!(count_ring_shapes(false, Some(1)) > 0);
+    }
+
+    #[test]
+    fn w36_cancel_geometry_keeps_warning_and_two_complete_hit_targets() {
+        for (w, h) in [(1920.0, 900.0), (1280.0, 590.0), (852.0, 480.0), (500.0, 320.0)] {
+            let view = egui::Rect::from_min_size(pos2(11.0, 27.0), egui::vec2(w, h));
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                for state in [QueueVisualState::Empty, QueueVisualState::Queued, QueueVisualState::Active,
+                    QueueVisualState::Paused, QueueVisualState::OfflineRetry] {
+                    let card = d01_cancel_modal_rect(view, scale, has_transfer_metrics(state));
+                    let layout = steam_cancel_layout(card, scale, state).unwrap();
+                    assert!(view.contains_rect(card));
+                    assert!(card.contains_rect(layout.metrics.card) && card.contains_rect(layout.warning));
+                    assert!(layout.metrics.card.bottom() < layout.warning.top());
+                    assert!(layout.warning.bottom() < layout.stop.top());
+                    assert!(layout.keep.width() >= 43.99 && layout.stop.height() >= 43.99);
+                    assert!(cancel_buttons_visible(layout.keep, layout.stop, card));
+                    let clipped = egui::Rect::from_min_max(card.min, pos2(card.right(), layout.stop.bottom() - 1.0));
+                    assert!(!cancel_buttons_visible(layout.keep, layout.stop, clipped));
+                }
+            }
+        }
+        let tiny = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(90.0, 80.0));
+        assert!(steam_cancel_layout(tiny, 1.5, QueueVisualState::Active).is_none());
+    }
+
+    #[test]
+    fn w36_cancel_open_does_not_let_stale_a_dismiss_default_focus() {
+        assert!(!keep_requested(true, false, true, false, false));
+        assert!(!keep_requested(false, true, true, false, false));
+        assert!(keep_requested(false, false, true, false, false));
+        assert!(keep_requested(true, true, false, true, false));
+        assert!(keep_requested(true, true, false, false, true));
+        assert_eq!(cancel_decision(false, false, true, true, true, true), Some(CancelDecision::Dismiss));
+    }
+
+    #[test]
+    fn w36_queue_cancel_prefers_next_surviving_identity_then_previous() {
+        let queue = [12, 17, 0, 17, 22, 25];
+        assert_eq!(queued_cancel_neighbor(&queue, 17, |_| true), Some((4, 22)));
+        assert_eq!(queued_cancel_neighbor(&queue, 17, |id| id != 22), Some((5, 25)));
+        assert_eq!(queued_cancel_neighbor(&queue, 17, |id| id < 20), Some((0, 12)));
+        assert_eq!(queued_cancel_neighbor(&[17], 17, |_| true), None);
+        assert_eq!(queued_cancel_neighbor(&queue, 8, |_| true), None);
     }
 
     #[test]

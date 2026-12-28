@@ -4541,7 +4541,7 @@ fn bounded_media_output_with_input(cmd:&mut std::process::Command,timeout:Durati
     (current()&&text.len() as u64<=max_output).then_some(text)
 }
 #[cfg(target_os="linux")]
-fn measured_video_duration(probe:&Path,path:&Path)->Option<u64>{
+fn measured_container_duration(probe:&Path,path:&Path)->Option<u64>{
     let text=bounded_media_output(media_command(probe).args(["-v","error","-protocol_whitelist","file",
         "-format_whitelist",TRIM_FORMATS,"-show_entries","format=duration","-of","default=noprint_wrappers=1:nokey=1","-i"]).arg(path),Duration::from_secs(8))?;
     let secs=text.trim().parse::<f64>().ok()?;
@@ -4550,9 +4550,13 @@ fn measured_video_duration(probe:&Path,path:&Path)->Option<u64>{
 #[cfg(target_os="linux")]
 fn encoded_game_audio(probe:&Path,path:&Path)->Option<bool>{
     let text=bounded_media_output(media_command(probe).args(["-v","error","-protocol_whitelist","file",
-        "-select_streams","a:0","-show_entries","stream=channels,sample_rate","-of","json","-i"]).arg(path),
-        Duration::from_secs(8))?;
-    let json:serde_json::Value=serde_json::from_str(&text).ok()?;
+        "-format_whitelist",TRIM_FORMATS,"-select_streams","a","-show_entries","stream=channels,sample_rate",
+        "-of","json","-i"]).arg(path),Duration::from_secs(8))?;
+    game_audio_layout(&text)
+}
+#[cfg(any(target_os="linux",test))]
+fn game_audio_layout(text:&str)->Option<bool>{
+    let json:serde_json::Value=serde_json::from_str(text).ok()?;
     let streams=json.get("streams")?.as_array()?;
     match streams.as_slice(){
         []=>Some(false),
@@ -4564,10 +4568,11 @@ fn encoded_game_audio(probe:&Path,path:&Path)->Option<bool>{
 fn verified_video(ffmpeg:&Path,probe:&Path,path:&Path)->Option<u64>{
     if !is_valid_non_empty_file(path){return None;}
     let stamp=TrimSourceStamp::read(path).ok()?;
-    let ms=measured_video_duration(probe,path)?;
+    let ms=measured_container_duration(probe,path)?;
     let timeout=Duration::from_secs((ms/1000).saturating_mul(2).clamp(30,240));
     let text=bounded_media_output(media_command(ffmpeg).args(["-nostdin","-v","error","-xerror","-protocol_whitelist","file","-format_whitelist",TRIM_FORMATS,"-i"])
-        .arg(path).args(["-map","0:v:0","-map","0:a:0?","-progress","pipe:1","-f","null","-"]),timeout)?;
+        .arg(path).args(["-map","0:v:0","-map","0:a:0?","-abort_on","empty_output+empty_output_stream",
+            "-progress","pipe:1","-f","null","-"]),timeout)?;
     let frames=text.lines().filter_map(|s|s.strip_prefix("frame=")?.trim().parse::<u64>().ok()).max()?;
     (frames>0 && TrimSourceStamp::read(path).ok()==Some(stamp)).then_some(ms)
 }
@@ -4882,6 +4887,64 @@ fn tail_range_ms(total_ms:u64,requested_secs:u32)->Option<(u64,u64)>{
 fn tail_output_duration_ok(measured:u64, requested:u64)->bool{
     measured>0 && measured.abs_diff(requested)<=250 // bounded encoder timestamp/frame tolerance
 }
+// Check replay start, continuity and the final presentation using only the
+// re-encoded video packets. Container duration can be extended by AAC and
+// cannot stand in for the requested video interval.
+#[cfg(any(target_os="linux",test))]
+fn replay_output_video_duration_ms(text:&str,requested_ms:u64)->Option<u64>{
+    let requested=i64::try_from(requested_ms).ok()?.checked_mul(1000)?;
+    let slop=i64::try_from(MAX_CAPTURE_GAP_MS).ok()?.checked_mul(1000)?+2;
+    let mut origin=None;
+    let mut packets=Vec::new();
+    for line in text.lines() {
+        let mut fields=line.split('|');
+        let kind=fields.next()?;
+        let get=|key|fields.clone().filter_map(|f|f.split_once('='))
+            .find(|(name,_)|*name==key).map(|(_,value)|value);
+        match kind {
+            "format" => {
+                if origin.replace(replay_timestamp_us(get("start_time")?)?).is_some(){return None;}
+            }
+            "packet" => {
+                let flags=get("flags")?;
+                if flags.contains('C')||flags.contains('D'){return None;}
+                let pts=replay_timestamp_us(get("pts_time")?)?;
+                let duration=match get("duration_time"){
+                    None|Some("N/A")=>None,
+                    Some(raw)=>Some(replay_timestamp_us(raw)?.max(0)),
+                };
+                packets.push((pts,duration));
+            }
+            _=>return None,
+        }
+    }
+    // Packet decode order is not necessarily presentation order (B frames).
+    packets.sort_unstable_by_key(|(pts,_)|*pts);
+    if packets.windows(2).any(|pair|{
+        pair[1].0.checked_sub(pair[0].0).is_none_or(|gap|gap==0||gap>slop)
+    }) {return None;}
+    let origin=origin?;
+    let first=packets.first()?.0.checked_sub(origin)?;
+    let &(last,duration)=packets.last()?;
+    let duration=duration.filter(|&d|d>0)?;
+    let end=last.checked_sub(origin)?.checked_add(duration)?;
+    let visible=end.checked_sub(first.max(0))?;
+    // Re-encoding an unaligned VFR cut can start/end one admitted frame
+    // away, but even a startup tail cannot pass on a token frame near its end.
+    (requested>0&&first>=-2&&first<=slop.min(requested/2)&&visible>=requested/2
+        &&end.abs_diff(requested)<=slop as u64&&visible.abs_diff(requested)<=slop as u64)
+        .then(||u64::try_from(visible).ok()?.checked_add(500).map(|us|us/1000))
+        .flatten().filter(|ms|*ms>0)
+}
+#[cfg(target_os="linux")]
+fn probe_replay_video_duration(probe:&Path,stage:&Path,length:u64,current:&impl Fn()->bool)->Option<u64>{
+    let file=fs::File::open(stage).ok()?;
+    let report=bounded_media_output_with_input(media_command(probe).args(["-v","error","-protocol_whitelist","file",
+        "-format_whitelist",TRIM_FORMATS,"-select_streams","v:0","-show_packets",
+        "-show_entries","packet=pts_time,duration_time,flags:format=start_time","-of","compact=p=1:nk=0",
+        "-i","/proc/self/fd/0"]),Duration::from_secs(8),current,file.into(),512*1024)?;
+    replay_output_video_duration_ms(&report,length)
+}
 // FFprobe prints PTS and format start as decimal seconds. Parse their
 // signed microsecond values without a floating-point or guessed origin.
 #[cfg(any(target_os="linux",test))]
@@ -4988,7 +5051,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
             let has_audio=encoded_game_audio(probe,snap).ok_or("Replay audio layout could not be verified")?;
             if audio.replace(has_audio).is_some_and(|prior|prior!=has_audio){return Err("Replay changed audio layout");}
             if !current(){return Err("Recording publication authorization revoked");}
-            let duration=measured_video_duration(probe,snap).ok_or("Replay segment duration unavailable")?;
+            let duration=measured_container_duration(probe,snap).ok_or("Replay segment duration unavailable")?;
             let interval=seg.end_ms.checked_sub(seg.start_ms).ok_or("Invalid segment timestamp")?;
             if duration.abs_diff(interval)>250{return Err("Replay segment duration disagrees with encoder close receipt");}
             if !is_ring_segment_extension(snap.as_path()){return Err("Invalid replay segment");}
@@ -5039,12 +5102,16 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
             .args(["-ss",&offset,"-t",&duration,"-map","0:v:0","-map","0:a:0?","-c:a","aac","-c:v",export_encoder.name(),"-pix_fmt","yuv420p","-fps_mode","vfr","-movflags","+faststart"]).arg(&stage);
         bounded_media_output_while(&mut cmd,Duration::from_secs((length/1000).saturating_mul(4).clamp(30,240)),&current).ok_or("Failed to export actual replay interval")?;
         if !current(){return Err("Recording publication authorization revoked");}
-        let measured=verified_video(ffmpeg,probe,&stage).ok_or("Replay output could not be decoded")?;
+        let stamp=TrimSourceStamp::read(&stage)?;
+        let mux_duration=verified_video(ffmpeg,probe,&stage).ok_or("Replay output could not be decoded")?;
         if !current(){return Err("Recording publication authorization revoked");}
-        if !tail_output_duration_ok(measured,length){return Err("Replay output duration differs from requested captured interval");}
+        if !tail_output_duration_ok(mux_duration,length){return Err("Replay mux duration differs from requested captured interval");}
+        let measured=probe_replay_video_duration(probe,&stage,length,&current)
+            .ok_or("Replay video does not cover the requested captured interval")?;
+        if !current(){return Err("Recording publication authorization revoked");}
         if encoded_game_audio(probe,&stage)!=audio{return Err("Replay audio did not survive export");}
         fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
-        let stamp=TrimSourceStamp::read(&stage)?;
+        if TrimSourceStamp::read(&stage)?!=stamp{return Err("Replay staging file changed during verification");}
         quota.publish(root,&stage,stamp,target,permit,|| {
             if !permit.not_expired() || !scope.valid() || job_id==0{return Err("Recording publication authorization revoked");}
             Ok(())
@@ -6737,6 +6804,32 @@ mod ui_w09_k3_scope_tests{
         assert_eq!(tail_range_ms(0,30),None);
         assert!(tail_output_duration_ok(29967,30000));
         assert!(!tail_output_duration_ok(31500,30000));
+    }
+    #[test]
+    fn ui_w36_replay_duration_requires_contiguous_video_not_aac_tail(){
+        let row=|pts:&str,duration:&str|format!("packet|pts_time={pts}|duration_time={duration}|flags=K__\n");
+        let header="format|start_time=0.000000\n";
+        let start=row("0.000000","0.033000");
+        let mid=row("0.033000","0.043000");
+        let last=row("0.076000","0.033000");
+        let short=format!("{start}{last}{mid}{header}"); // decode-order packets
+        assert_eq!(replay_output_video_duration_ms(&short,110),Some(109));
+        assert_eq!(replay_output_video_duration_ms(&short,300),None); // audio cannot fill the tail
+        let gap=format!("{start}{}{header}",row("0.500000","0.033000"));
+        assert_eq!(replay_output_video_duration_ms(&gap,533),None);
+        assert_eq!(replay_output_video_duration_ms(&format!("{mid}{header}"),70),Some(43));
+        assert_eq!(replay_output_video_duration_ms(&format!("{last}{header}"),110),None);
+        assert_eq!(replay_output_video_duration_ms(&short.replace("0.033000|flags=K__","N/A|flags=K__"),110),None);
+        assert_eq!(replay_output_video_duration_ms(&short.replace("flags=K__","flags=K_C"),110),None);
+        assert_eq!(replay_output_video_duration_ms(&format!("{short}{last}"),110),None);
+    }
+    #[test]
+    fn ui_w36_only_one_expected_pcm_derived_track_is_accepted(){
+        let stereo=r#"{"channels":2,"sample_rate":"48000"}"#;
+        assert_eq!(game_audio_layout(r#"{"streams":[]}"#),Some(false));
+        assert_eq!(game_audio_layout(&format!(r#"{{"streams":[{stereo}]}}"#)),Some(true));
+        assert_eq!(game_audio_layout(&format!(r#"{{"streams":[{stereo},{stereo}]}}"#)),None);
+        assert_eq!(game_audio_layout(r#"{"streams":[{"channels":1,"sample_rate":"48000"}]}"#),None);
     }
     #[test]
     fn ui_w09_k3_bare_capture_never_creates_files_or_guesses_game(){

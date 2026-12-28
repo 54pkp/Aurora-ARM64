@@ -3496,6 +3496,78 @@ fn restore_properties_scroll(bp: &mut BigPicture, offset: f32) {
     scroller.target = offset;
 }
 
+// The overlay paints only its own options. The host calls Focus::end before the
+// actual parent rows return, so assigning the opener on that pass is not enough.
+#[derive(Clone, Copy)]
+struct PropertiesPickerReturn {
+    scope: PropertiesDropdownScope,
+    login: u64,
+    focus_epoch: u64,
+    viewport: egui::ViewportId,
+    closed_frame: u64,
+    opener: Id,
+}
+
+impl PropertiesPickerReturn {
+    fn current(
+        self, scope: Option<PropertiesDropdownScope>, login: u64, focus_epoch: u64,
+        viewport: egui::ViewportId, frame: u64,
+    ) -> bool {
+        Some(self.scope) == scope && self.login == login && self.focus_epoch == focus_epoch
+            && self.viewport == viewport && performance_contiguous(self.closed_frame, frame)
+    }
+}
+
+fn properties_picker_return_key(ctx: &egui::Context) -> Id {
+    Id::unique(("properties-picker-return", ctx.viewport_id()))
+}
+
+fn queue_properties_picker_return(
+    bp: &mut BigPicture, ctx: &egui::Context, scope: PropertiesDropdownScope,
+    login: u64, opener: Id,
+) {
+    let key = properties_picker_return_key(ctx);
+    let pending = PropertiesPickerReturn {
+        scope, login, focus_epoch: bp.page_focus_epoch, viewport: ctx.viewport_id(),
+        closed_frame: ctx.cumulative_frame_nr(), opener,
+    };
+    ctx.data_mut(|d| d.insert_temp(key, pending));
+    // Do not let the old option rectangles become the parent scroll/focus
+    // geometry. No surrogate row is registered on this closing frame.
+    bp.focus.clear_page_geometry();
+    bp.focus.current = Some(opener);
+    bp.focus.moved = false;
+    bp.focus.hide_ring();
+    ctx.request_repaint();
+}
+
+fn properties_picker_return_opener(
+    bp: &BigPicture, ctx: &egui::Context, scope: Option<PropertiesDropdownScope>, login: u64,
+) -> Option<Id> {
+    let key = properties_picker_return_key(ctx);
+    let viewport = ctx.viewport_id();
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let pending = d.get_temp::<PropertiesPickerReturn>(key)?;
+        // Egui may run more than one pass of the returning frame. Reapply
+        // only the same focus intent, never the old confirm or pointer edge.
+        if pending.current(scope, login, bp.page_focus_epoch, viewport, frame) {
+            Some(pending.opener)
+        } else {
+            d.remove::<PropertiesPickerReturn>(key);
+            None
+        }
+    })
+}
+
+fn restore_properties_picker_opener(focus: &mut Focus, opener: Id) {
+    focus.redirect_direction(opener);
+    focus.take_press();
+    focus.last_dir = None;
+    focus.set_first_page_entry(false);
+    focus.suppress_drawer_pointer();
+}
+
 fn properties_dropdown_key() -> Id {
     Id::unique("properties-dropdown-current-visit")
 }
@@ -6362,6 +6434,7 @@ fn draw_properties_inner(
         || bp.manage.beta_preview.is_some() || bp.manage.dlc_plan.is_some();
     let frame = ui.ctx().cumulative_frame_nr();
     let mut retired_dropdown = false;
+    let mut reflow_opener = None;
     let live_scope = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, earlier_inline_confirm);
     if dropdown_session.is_some_and(|sheet| controller_handoff || !sheet.current(live_scope, frame)) {
         retire_properties_dropdown(ui.ctx());
@@ -6567,13 +6640,14 @@ fn draw_properties_inner(
     let compat_input_key = Id::unique("properties-compat-picker-input");
     #[cfg(target_os = "linux")]
     if let Some(mut sheet) = bp.manage.gap5_tools.take() {
-        let valid = compat_block.is_none() && compat_input_ready && sheet.id == id
+        let same_parent = compat_block.is_none() && compat_input_ready && sheet.id == id
             && sheet.owner == f.app.state.steam_id && sheet.properties_generation == compat_visit.generation
             && sheet.path.as_deref() == installed.as_ref().map(|g| g.install_dir.as_path())
-            && bp.manage.property_tab == GamePropertiesTab::Compatibility
-            && replay_parent_ink(ui, live_scope, orig_view, orig_s);
-        if valid && let Some(app) = owned.as_ref()
-            && let Some((parent_extent, offset)) = live_scope.and_then(|scope| property_parent_scroll(ui.ctx(), scope))
+            && bp.manage.property_tab == GamePropertiesTab::Compatibility && live_scope.is_some();
+        let can_replay = same_parent && replay_parent_ink(ui, live_scope, orig_view, orig_s);
+        if can_replay && let Some(app) = owned.as_ref()
+            && let Some(scope) = live_scope
+            && let Some((parent_extent, offset)) = property_parent_scroll(ui.ctx(), scope)
         {
             restore_properties_scroll(bp, offset);
             let mut labels: Vec<_> = sheet.options.iter().map(|(_,label)| label.as_str()).collect();
@@ -6642,12 +6716,13 @@ fn draw_properties_inner(
                 _ => {}
             }
             refresh_steam_compat_display(ui, bp, f.app.state.steam_id, id);
-            bp.focus.current = Some(compat_opener);
-            bp.focus.moved = true;
-            ui.ctx().request_repaint();
+            queue_properties_picker_return(bp, ui.ctx(), scope, f.app.state.launch_epoch, compat_opener);
             return parent_extent;
         }
         ui.ctx().data_mut(|d| d.remove::<(u64, PropertiesDropdownInput)>(compat_input_key));
+        // A geometry change still retires the modal. Keep the initiating
+        // field only if the native owner, visit and eligibility are intact.
+        reflow_opener = same_parent.then_some(compat_opener);
         // The former sheet no longer belongs to this active route. Draw the
         // current parent, instead of targeting a blocked or foreign opener.
         bp.focus.current = Some(bp.manage.property_tab.id());
@@ -6690,8 +6765,10 @@ fn draw_properties_inner(
 
     // If a verified dropdown is open, paint passive background chrome and
     // route exclusive gamepad focus into the existing shared overlay renderer.
-    if dropdown_session.is_some() && !replay_parent_ink(ui, live_scope, orig_view, orig_s) {
-        // A resized/replaced parent can't authorize replay: close without applying.
+    if let Some(sheet) = dropdown_session && !replay_parent_ink(ui, live_scope, orig_view, orig_s) {
+        // A resized parent can't authorize replay or selection. This session
+        // already passed the live owner/visit/preference checks above.
+        reflow_opener = Some(sheet.kind.origin(id));
         retire_properties_dropdown(ui.ctx());
         dropdown_session = None;
         retired_dropdown = true;
@@ -6904,23 +6981,20 @@ fn draw_properties_inner(
             }
             // A stale first/changed-view A or pointer release is not a choice.
             SpDropdownOutcome::Selected(_) => {}
-            SpDropdownOutcome::Cancelled => {
-                if dismiss_ordinary_properties_dropdown_on_back(bp, ui.ctx(), dropdown_owner) {
-                    return parent_extent;
-                }
-                dismiss = true;
-            }
+            SpDropdownOutcome::Cancelled => dismiss = true,
         }
         if dismiss {
             retire_properties_dropdown(ui.ctx());
             if open_language_review {
                 bp.open(Page::GameLanguage(id), f.now);
+                bp.focus.take_press();
+                bp.focus.moved = true;
+                ui.ctx().request_repaint();
             } else {
-                bp.focus.current = Some(dd_kind.origin(id));
+                queue_properties_picker_return(
+                    bp, ui.ctx(), sheet.scope, f.app.state.launch_epoch, dd_kind.origin(id),
+                );
             }
-            bp.focus.take_press();
-            bp.focus.moved = true;
-            ui.ctx().request_repaint();
         } else {
             ui.ctx().data_mut(|d| d.insert_temp(dropdown_key, sheet));
             drawn.dropdown = true;
@@ -6951,6 +7025,20 @@ fn draw_properties_inner(
     }
     let show_language = language_access != PropertyLanguageAccess::Hidden;
     let language_row = Id::unique(("bp-manage-language", id));
+    let returned_opener = properties_picker_return_opener(bp, ui.ctx(), live_scope, f.app.state.launch_epoch);
+    let returning_opener = reflow_opener.or(returned_opener).filter(|_| !controller_handoff)
+        .map(|opener| {
+            if (opener == language_row && language_access != PropertyLanguageAccess::Select)
+                || (opener == compat_opener && compat_block.is_some())
+            {
+                bp.manage.property_tab.id()
+            } else {
+                opener
+            }
+        });
+    if let Some(opener) = returning_opener {
+        restore_properties_picker_opener(&mut bp.focus, opener);
+    }
     let perf_scope = properties_owner.filter(|_| {
         // The old local-profile diagnostic is not part of native Odin
         // SteamGameMode Properties. Leave older session routes untouched.
@@ -6966,7 +7054,9 @@ fn draw_properties_inner(
     let private_beta_blocks_rail = private_beta_input_fenced(ui.ctx())
         || private_beta_editor_active(bp, ui.ctx(), properties_owner, f.app.state.launch_epoch);
     // Shoulder / trigger tab stepping when no inline confirmation or OSK launch edit is open.
-    if !private_beta_blocks_rail && !controller_handoff && !has_inline_confirm && bp.manage.launch.is_none() {
+    if !private_beta_blocks_rail && !controller_handoff && !has_inline_confirm
+        && returning_opener.is_none() && bp.manage.launch.is_none()
+    {
         if f.lb || f.lt || f.rb || f.rt {
             bp.focus.take_press();
         }
@@ -6990,7 +7080,7 @@ fn draw_properties_inner(
     );
     let enter_body = properties_column_move(&mut bp.focus, bp.manage.property_tab, tabs,
         private_beta_blocks_rail || controller_handoff || focus_rebased || retired_dropdown
-            || compat_focus_retired || has_inline_confirm || bp.manage.launch.is_some()
+            || returning_opener.is_some() || compat_focus_retired || has_inline_confirm || bp.manage.launch.is_some()
             || f.lb || f.lt || f.rb || f.rt);
     bp.focus.set_first_page_entry(enter_body);
     let parent_first = ui.ctx().graphics(|g| g.get(ui.layer_id()).map_or(0, |l| l.next_idx().0));
@@ -11820,6 +11910,135 @@ mod tests {
             assert_eq!(bp.focus.current, Some(kind.origin(42)));
             assert!(!dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(7)), "already dismissed");
         }
+    }
+
+    #[test]
+    fn w36_properties_picker_cancel_returns_to_the_live_field_after_focus_end() {
+        use super::super::gap5_geometry::Menu;
+
+        for (menu, tab, opener) in [
+            (Menu::Language, GamePropertiesTab::General, PropertiesDropdownKind::Language.origin(42)),
+            (Menu::Resolution, GamePropertiesTab::General, PropertiesDropdownKind::Resolution.origin(42)),
+            (Menu::Proton, GamePropertiesTab::Compatibility, Id::unique(("bp-manage-compat-tool", 42_u32))),
+        ] {
+            for (scale, text_pct) in [(1.0, 100), (1.25, 125), (1.5, 150)] {
+                let ctx = egui::Context::default();
+                let mut fonts = egui::FontDefinitions::default();
+                let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+                for family in [w::font_medium(30.0).family, w::font_semibold(30.0).family, w::font_bold(30.0).family] {
+                    fonts.families.insert(family, fallback.clone());
+                }
+                ctx.set_fonts(fonts);
+                super::super::settings_paint::publish_native_text_scale(&ctx, text_pct);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0));
+                let picker_view = Rect::from_min_max(pos2(8.0, 50.0), pos2(952.0, 486.0));
+                let id = Id::new(("w36-properties-picker", tab));
+                let mut bp = BigPicture::default();
+                bp.open(Page::GameManage(42), 1.0);
+                bp.manage.property_tab = tab;
+                let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: bp.page_since.to_bits(), tab };
+                let mut input = PropertiesDropdownInput::default();
+                let options = ["Previously saved verified option", "Another supported option with a deliberately long label"];
+                let title = "Deliberately long localized option-sheet title";
+                for step in 0..3 {
+                    ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, ..Default::default()
+                    }, |ui| {
+                        let cancel = step == 2;
+                        if cancel {
+                            bp.focus.current = Some(id.with(options.len()));
+                        }
+                        bp.focus.begin(ui, None, cancel);
+                        let outcome = show_properties_adaptive_picker(
+                            ui, &mut bp.focus, picker_view, id, menu, &options, Some(0), scale,
+                            title, &mut input,
+                        );
+                        if !cancel {
+                            assert_eq!(outcome, SpDropdownOutcome::Open);
+                            // The actual response, including at 150%, never bleeds
+                            // under the adjacent header or footer.
+                            let r = ui.ctx().read_response(id.with(0_usize)).unwrap().interact_rect;
+                            assert!(r.is_positive() && picker_view.contains_rect(r));
+                            return;
+                        }
+                        assert_eq!(outcome, SpDropdownOutcome::Cancelled);
+                        let rail = tab.id();
+                        let target = Rect::from_min_size(pos2(4.0, 120.0), vec2(140.0, 62.0));
+                        // Reproduce the original exit: the logical assignment
+                        // alone loses to the currently registered modal options.
+                        bp.focus.current = Some(opener);
+                        bp.focus.end(&[rail], rail);
+                        assert_ne!(bp.focus.current, Some(opener));
+
+                        queue_properties_picker_return(&mut bp, ui.ctx(), scope, 3, opener);
+                        assert!(!bp.focus.exists(opener));
+                        assert!(!bp.focus.exists(id.with(0_usize)));
+                        bp.focus.item(ui, rail, target, screen, Place::Bar);
+                        bp.focus.end(&[rail], rail);
+                        assert_eq!(bp.focus.current, Some(rail));
+                    }).textures_delta.clear();
+                }
+
+                ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    bp.focus.begin(ui, Some(Dir::Down), true);
+                    let actual = properties_picker_return_opener(&bp, ui.ctx(), Some(scope), 3);
+                    assert_eq!(actual, Some(opener));
+                    restore_properties_picker_opener(&mut bp.focus, actual.unwrap());
+                    let layout = compute_properties_layout(picker_view, scale);
+                    paint_properties_left_rail(
+                        ui, &mut bp.focus, layout,
+                        (42, "A very long synthetic game title with enough words to require ellipsis at every scale"),
+                        tab, &GamePropertiesTab::ALL, false, (scale, scale), RailProfile::Existing,
+                    );
+                    let row = Rect::from_min_size(
+                        layout.content_rect.min + vec2(12.0, 130.0 * scale), vec2(410.0, 64.0 * scale),
+                    );
+                    let activated = match menu {
+                        Menu::Language => paint_property_language_entry(
+                            ui, &mut bp.focus, opener, row, layout.content_rect, "Installed",
+                            scale, PropertyLanguageAccess::Select, true,
+                        ),
+                        _ => paint_properties_card_dropdown(
+                            ui, &mut bp.focus, opener, row, layout.content_rect, "Current preference",
+                            None, "Previously saved verified option", scale,
+                        ),
+                    };
+                    assert!(!activated, "the closing action must not enter or write the parent field");
+                    assert_eq!(bp.focus.last_dir, None);
+                    bp.focus.end(&[tab.id()], tab.id());
+                    assert_eq!(bp.focus.current, Some(opener));
+                    assert_eq!(bp.focus.focused(), Some((row, Place::Page)));
+                }).textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
+    fn w36_properties_picker_return_rejects_different_scope_and_expired_frame() {
+        let scope = PropertiesDropdownScope { owner: 7, app: 42, visit: 10, tab: GamePropertiesTab::General };
+        let root = egui::ViewportId::ROOT;
+        let pending = PropertiesPickerReturn {
+            scope, login: 3, focus_epoch: 5, viewport: root,
+            closed_frame: 20, opener: PropertiesDropdownKind::Language.origin(42),
+        };
+        assert!(pending.current(Some(scope), 3, 5, root, 20));
+        assert!(pending.current(Some(scope), 3, 5, root, 21));
+        assert!(!pending.current(None, 3, 5, root, 21));
+        for other in [
+            PropertiesDropdownScope { owner: 8, ..scope },
+            PropertiesDropdownScope { app: 43, ..scope },
+            PropertiesDropdownScope { visit: 11, ..scope },
+            PropertiesDropdownScope { tab: GamePropertiesTab::Compatibility, ..scope },
+        ] {
+            assert!(!pending.current(Some(other), 3, 5, root, 21));
+        }
+        assert!(!pending.current(Some(scope), 4, 5, root, 21));
+        assert!(!pending.current(Some(scope), 3, 6, root, 21));
+        assert!(!pending.current(Some(scope), 3, 5, egui::ViewportId::from_hash_of("other"), 21));
+        assert!(!pending.current(Some(scope), 3, 5, root, 19));
+        assert!(!pending.current(Some(scope), 3, 5, root, 22));
     }
 
     #[test]

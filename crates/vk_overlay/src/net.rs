@@ -32,6 +32,118 @@ struct NativeControl {
     probe: Option<(Ticket, Instant)>,
     probe_high_water: u64,
     retired_half_launch: Option<u64>,
+    tearing: TearingLane,
+    tearing_offered: bool,
+}
+
+/// One native, reversible endpoint. A lease is not evidence; only the
+/// per-submission surface callback can produce TearingHintSent. An outstanding
+/// restore survives disconnect and blocks taking ownership of another surface.
+#[derive(Default)]
+struct TearingLane {
+    cap: Option<(u64, u64, u64, Instant)>, // local connection, native source, submit sequence, seen
+    last_submission: Option<(u64,u64,u64)>,
+    command: Option<Installed>,
+    owned: Option<(u64, Ticket)>,
+    high: u64,
+    sent: bool,
+}
+fn tear_scope(a: Ticket, b: Ticket) -> bool {
+    (a.connection_generation,a.launch_generation,a.output_generation,a.chain_generation)
+        == (b.connection_generation,b.launch_generation,b.output_generation,b.chain_generation)
+}
+impl TearingLane {
+    fn capable(&self, local:u64, chain:u64, now:Instant) -> bool {
+        self.owned.is_none_or(|(g,w)| g==local && w.chain_generation==chain)
+            && self.cap.is_some_and(|(g,c,_,at)| g == local && c == chain && g != 0 && c != 0
+            && now.checked_duration_since(at).is_some_and(|age| age < Duration::from_millis(1500)))
+    }
+    fn request(&mut self,t:Ticket,target:u32,local:u64,chain:u64,now:Instant)->Option<Ack>{
+        if target > 1 || t.chain_generation == 0 || t.request_id == 0
+            || t.launch_generation == 0 || t.output_generation == 0 || local == 0 {return Some(Ack::Rejected);}
+        if let Some(previous)=self.command.as_mut()
+            && previous.wire==t && previous.target==target
+        {
+            if now.checked_duration_since(previous.seen).is_some_and(|age| age < Duration::from_secs(2)) {
+                previous.seen=now;
+            }
+            return None;
+        }
+        if t.request_id <= self.high {return None;}
+        // Consume even a rejected, once-addressed command. A replay cannot turn
+        // yesterday's rejection into a grant after the endpoint becomes available.
+        self.high=t.request_id;
+        // A malformed newer Off never alters an existing permit from another scope.
+        let owned=self.owned.is_some_and(|(g,w)| g==local && tear_scope(w,t));
+        let same=self.command.is_some_and(|v| tear_scope(v.wire,t));
+        // Withdrawal of this lease must stop further On work even if the
+        // source is no longer present. Keep only an exact-source restore debt;
+        // never claim a surface write that could not be witnessed.
+        if target==0 && (same || owned) && (t.chain_generation!=chain || !self.capable(local,chain,now)){
+            self.command=None;self.sent=false;
+            return Some(Ack::Rejected);
+        }
+        let active=self.command.is_some_and(|v|v.target!=0 || !self.sent);
+        if chain != t.chain_generation || !self.capable(local,chain,now)
+            || (self.owned.is_some() && !owned)
+            || (active && !same) {return Some(Ack::Rejected);}
+        if target==0 && !owned {
+            // An unsent On may be cancelled, but there is no owned hint to
+            // restore and therefore no positive surface-send receipt.
+            if same {self.command=None;self.sent=false;}
+            return Some(Ack::Rejected);
+        }
+        self.command=Some(Installed{wire:t,target,seen:now});
+        self.sent=false;
+        Some(Ack::Armed)
+    }
+    fn expire(&mut self,local:u64,chain:u64,now:Instant)->Option<Ticket>{
+        let v=self.command?;
+        if v.wire.chain_generation!=chain || !self.capable(local,chain,now)
+            || now.checked_duration_since(v.seen).is_none_or(|age| age>=Duration::from_secs(2)){
+            self.command=None;
+            return (!self.sent || v.target!=0).then_some(v.wire);
+        }
+        None
+    }
+    fn submit(&mut self,local:u64,chain:u64,seq:u64,legitimate:bool,now:Instant,
+              hint:impl FnOnce(bool)->bool)->Option<(Ticket,Reply)>{
+        if local==0 || chain==0 || seq==0 {return None;}
+        if self.last_submission.is_some_and(|(g,c,n)| (g,c)==(local,chain) && seq<=n){return None;}
+        if legitimate || self.command.is_some_and(|v|v.wire.chain_generation==chain)
+            || self.owned.is_some_and(|(g,w)|g==local && w.chain_generation==chain){
+            self.last_submission=Some((local,chain,seq));
+        }
+        if legitimate {
+            self.cap=Some((local,chain,seq,now));
+        } else if self.cap.is_some_and(|(g,c,_,_)| (g,c)==(local,chain)) {self.cap=None;}
+        let v=self.command.filter(|v| legitimate && v.wire.chain_generation==chain
+            && now.checked_duration_since(v.seen).is_some_and(|age| age<Duration::from_secs(2)));
+        if let Some(v)=v {
+            if self.sent {return None;}
+            if self.owned.is_some_and(|(g,w)| g!=local || !tear_scope(w,v.wire)){return None;}
+            let allow=v.target==1;
+            self.sent=true;
+            if !hint(allow) {
+                self.command=None;
+                return Some((v.wire,Reply::Admission(Lane::WaylandTearing,Ack::Rejected)));
+            }
+            self.owned=allow.then_some((local,v.wire));
+            return Some((v.wire,Reply::TearingHintSent{submit_sequence:seq,allow}));
+        }
+        // Do not write to unrelated endpoints on fallback. Only undo our own
+        // earlier write for this source, even if its connection was retired.
+        if self.owned.is_some_and(|(g,w)| g==local && w.chain_generation==chain) && hint(false){
+            self.owned=None;
+        }
+        if let Some(v)=self.command.filter(|v|v.wire.chain_generation==chain) {
+            self.command=None;
+            if v.target!=0 || !self.sent {
+                return Some((v.wire,Reply::Admission(Lane::WaylandTearing,Ack::Rejected)));
+            }
+        }
+        None
+    }
 }
 
 // Never run Vulkan/procfs queries on the game's present thread. Native driver
@@ -72,13 +184,13 @@ fn pacing_proof(w: Ticket, local: u64, target: u32) -> Option<Reply> {
 }
 fn release(lane: Lane, local: u64) {
     match lane {
-        Lane::PresentIntervals => {}, // observation holds no render permit
+        Lane::PresentIntervals | Lane::WaylandTearing => {}, // observation and the independently scoped surface endpoint
         Lane::HalfRate => crate::half_rate::revoke_permit(local),
         Lane::FramePacing => crate::frame_pacing::revoke_permit(local),
     }
 }
 fn retire(s: &mut NativeControl, lane: Lane) {
-    if lane == Lane::PresentIntervals { return; }
+    if matches!(lane,Lane::PresentIntervals | Lane::WaylandTearing) {return;}
     if let Some(v) = s.slots[lane as usize].take() {
         release(lane, s.local);
         if lane == Lane::HalfRate {
@@ -105,7 +217,7 @@ pub(crate) fn same_permit(
 }
 fn install(lane: Lane, t: Ticket, local: u64, target: u32) -> Ack {
     match lane {
-        Lane::PresentIntervals => Ack::Rejected, // not a feature setting
+        Lane::PresentIntervals | Lane::WaylandTearing => Ack::Rejected, // not handled by VRS/pacing
         Lane::HalfRate => {
             use crate::half_rate::{HalfRateAdmission as A, HalfRatePermit as P, install_permit};
             match install_permit(P {
@@ -444,11 +556,54 @@ impl Shared {
             .then_some((last.sequence, age, last.included_overlay_draw))
     }
 
+    /// Call only from a known native Wayland surface's submission path,
+    /// outside overlay registry locks. The caller owns the reversible endpoint;
+    /// it must not touch an app/third-party object or equate a hint with scanout.
+    /// Sequence is a nonzero strictly increasing submission ID for this source.
+    /// The closure returns true only after sending the hint / restoring original
+    /// state; no fallback may claim success and it must not reenter Shared.
+    pub(crate) fn wayland_tearing_submit(&self,local:u64,chain:u64,submit_sequence:u64,
+            capable:bool,apply_hint:impl FnOnce(bool)->bool) {
+        // A busy worker is not a capability change. Skip rather than block the
+        // game's submission path or fabricate a hint on lock contention.
+        let Ok(mut s)=self.control.try_lock() else {return;};
+        let now=Instant::now();
+        let authorized=s.local==local && local!=0 && self.connection_generation()==local && s.host!=0;
+        let live=if authorized && capable {
+            let Ok(w)=self.present_window.try_lock() else {return;};
+            w.stable_chain(local,now)==Some(chain)
+        } else {false};
+        // Old-connection callbacks may only restore an old owned source.
+        if !authorized {
+            if s.tearing.owned.is_some_and(|(g,w)| g==local && w.chain_generation==chain)
+                && apply_hint(false) {s.tearing.owned=None;}
+            return;
+        }
+        if let Some((t,r))=s.tearing.submit(local,chain,submit_sequence,live,now,apply_hint){
+            if self.connection_generation()==local {self.send(FromGame::RenderReply(t,r));}
+        }
+    }
+    /// Called *before* retiring a native source. Only undo this exact local
+    /// connection/source's own hint. Never turn destruction into a success ACK.
+    pub(crate) fn retire_wayland_tearing(&self, local:u64, chain:u64, restore:impl FnOnce()->bool) {
+        let Ok(mut s)=self.control.lock() else {return;};
+        if s.tearing.owned.is_some_and(|(g,w)| g==local && w.chain_generation==chain)
+            && restore(){s.tearing.owned=None;}
+        if s.local==local {
+            if s.tearing.cap.is_some_and(|(g,c,_,_)|(g,c)==(local,chain)){s.tearing.cap=None;}
+            if let Some(v)=s.tearing.command.filter(|v|v.wire.chain_generation==chain){
+                s.tearing.command=None;
+                self.send(FromGame::RenderReply(v.wire,Reply::Admission(Lane::WaylandTearing,Ack::Rejected)));
+            }
+        }
+    }
     fn retire_control(&self) {
         let mut s = self.control.lock().unwrap_or_else(|e| e.into_inner());
         retire(&mut s, Lane::HalfRate);
         retire(&mut s, Lane::FramePacing);
+        let restore=s.tearing.owned.take();
         *s = NativeControl::default();
+        s.tearing.owned=restore; // never reuse a previous grant; preserve only the obligation to undo
     }
     fn bind_control(&self, host: u64) -> Option<u64> {
         let mut s = self.control.lock().ok()?;
@@ -483,8 +638,15 @@ impl Shared {
             }
             return;
         }
+        if lane==Lane::WaylandTearing {
+            let (local,chain)=(s.local,s.chain);
+            if let Some(a)=s.tearing.request(t,target,local,chain,now){
+                self.send(FromGame::RenderReply(t,Reply::Admission(lane,a)));
+            }
+            return;
+        }
         let advertised = match lane {
-            Lane::PresentIntervals => return,
+            Lane::PresentIntervals | Lane::WaylandTearing => return,
             Lane::HalfRate => s.half,
             Lane::FramePacing => s.pacing,
         };
@@ -578,16 +740,21 @@ impl Shared {
                 ));
             }
         }
-        let changed = (s.chain, s.half, s.pacing) != (chain, half, pacing);
+        if let Some(t)=s.tearing.expire(local,chain,now){
+            self.send(FromGame::RenderReply(t,Reply::Admission(Lane::WaylandTearing,Ack::Rejected)));
+        }
+        let tearing=s.tearing.capable(local,chain,now);
+        let changed=(s.chain,s.half,s.pacing,s.tearing_offered)!=(chain,half,pacing,tearing);
         if changed && chain == 0 && s.chain != 0 {
             self.send(FromGame::RenderOffer {
                 connection: s.host,
                 chain: s.chain,
                 half_rate: false,
                 pacing: false,
+                tearing: false,
             });
         }
-        (s.chain, s.half, s.pacing) = (chain, half, pacing);
+        (s.chain,s.half,s.pacing,s.tearing_offered)=(chain,half,pacing,tearing);
         if chain != 0
             && (changed
                 || s.last_offer
@@ -598,6 +765,7 @@ impl Shared {
                 chain,
                 half_rate: half,
                 pacing,
+                tearing,
             });
             s.last_offer = Some(now);
         }
@@ -1029,6 +1197,73 @@ fn start_client() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uiw35_tearing_needs_a_fresh_owned_surface_and_later_real_send() {
+        let now=Instant::now();
+        let t=Ticket{connection_generation:7,launch_generation:2,output_generation:3,chain_generation:4,request_id:11};
+        let mut l=TearingLane::default();
+        let too_early=Ticket{request_id:10,..t};
+        assert_eq!(l.request(too_early,1,1,4,now),Some(Ack::Rejected));
+        assert!(l.submit(1,4,10,true,now,|_|panic!("no grant")).is_none());
+        assert_eq!(l.request(too_early,1,1,4,now),None);
+        assert_eq!(l.request(t,1,1,4,now),Some(Ack::Armed));
+        assert_eq!(l.request(t,1,1,4,now),None); // heartbeat is not a receipt
+        assert!(l.submit(1,4,10,true,now,|_|panic!("same submission")).is_none());
+        assert_eq!(l.submit(1,4,11,true,now,|allow|allow),
+            Some((t,Reply::TearingHintSent{submit_sequence:11,allow:true})));
+        assert!(l.submit(1,4,12,true,now,|_|panic!("duplicate change")).is_none());
+        let off=Ticket{request_id:13,..t};
+        let forged=Ticket{output_generation:999,request_id:12,..off};
+        assert_eq!(l.request(forged,0,1,4,now),Some(Ack::Rejected));
+        assert_eq!(l.request(t,0,1,4,now),None);
+        assert_eq!(l.request(off,0,1,4,now),Some(Ack::Armed));
+        assert!(l.submit(1,4,12,true,now,|_|panic!("duplicate sequence")).is_none());
+        assert_eq!(l.submit(1,4,13,true,now,|allow|!allow),
+            Some((off,Reply::TearingHintSent{submit_sequence:13,allow:false})));
+        assert!(l.owned.is_none());
+        let retry=Ticket{request_id:14,..t};
+        assert_eq!(l.request(retry,1,1,4,now),Some(Ack::Armed));
+        assert_eq!(l.submit(1,4,14,true,now,|_|false),
+            Some((retry,Reply::Admission(Lane::WaylandTearing,Ack::Rejected))));
+        assert!(l.owned.is_none());
+    }
+
+    #[test]
+    fn uiw35_tearing_withdraw_before_send_never_mutates_an_unowned_hint() {
+        let at=Instant::now();let mut l=TearingLane::default();
+        let t=Ticket{connection_generation:7,launch_generation:2,output_generation:3,chain_generation:4,request_id:1};
+        assert!(l.submit(1,4,1,true,at,|_|panic!("no ticket")).is_none());
+        assert_eq!(l.request(t,1,1,4,at),Some(Ack::Armed));
+        assert_eq!(l.request(Ticket{request_id:2,..t},0,1,4,at),Some(Ack::Rejected));
+        assert!(l.submit(1,4,2,true,at,|_|panic!("no owned hint to undo")).is_none());
+        assert!(l.command.is_none() && l.owned.is_none());
+        let again=Ticket{request_id:3,..t};
+        assert_eq!(l.request(again,1,1,4,at),Some(Ack::Armed));
+        assert_eq!(l.request(Ticket{request_id:4,..t},0,1,0,at),Some(Ack::Rejected));
+        assert!(l.submit(1,4,3,true,at,|_|panic!("withdrawn while chain unavailable")).is_none());
+    }
+    #[test]
+    fn uiw35_tearing_reconnect_preserves_only_exact_restore_debt() {
+        let s=Shared::new(); let now=Instant::now();
+        let t=Ticket{connection_generation:7,launch_generation:2,output_generation:3,chain_generation:4,request_id:21};
+        {
+            let mut c=s.control.lock().unwrap();
+            c.host=7;c.local=1;c.chain=4;
+            assert!(c.tearing.submit(1,4,1,true,now,|_|panic!("no write")).is_none());
+            assert_eq!(c.tearing.request(t,1,1,4,now),Some(Ack::Armed));
+            assert!(c.tearing.submit(1,4,2,true,now,|x|x).is_some());
+        }
+        s.retire_control();
+        {let c=s.control.lock().unwrap();assert!(c.tearing.command.is_none());assert_eq!(c.tearing.owned,Some((1,t)));}
+        s.wayland_tearing_submit(2,4,3,true,|_|panic!("new connection cannot inherit"));
+        s.retire_wayland_tearing(1,5,||panic!("other chain cannot restore"));
+        s.retire_wayland_tearing(1,4,||false);
+        assert!(s.control.lock().unwrap().tearing.owned.is_some());
+        s.retire_wayland_tearing(1,4,||true);
+        assert!(s.control.lock().unwrap().tearing.owned.is_none());
+        s.retire_wayland_tearing(1,4,||panic!("repeat cannot restore"));
+    }
 
     #[test]
     fn uiw15_native_present_window_separates_chain_connection_and_overlay() {

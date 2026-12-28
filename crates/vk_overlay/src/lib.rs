@@ -37,10 +37,13 @@ mod vk_abi;
 pub(crate) mod half_rate;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod frame_pacing;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod wayland_tearing;
 
 #[cfg(any(target_os = "linux", test))]
 mod layer {
     use crate::frame_pacing;
+    use crate::wayland_tearing;
     use crate::half_rate;
     use crate::input::{self, SurfaceKind};
     use crate::net;
@@ -90,6 +93,8 @@ mod layer {
     struct Entry {
         surface: SurfaceKey,
         present_source: u64,
+        fixed_mode: wayland_tearing::FixedMode,
+        last_tear_local: AtomicU64,
         retired: AtomicBool,
         state: Mutex<SwapchainState>,
     }
@@ -124,13 +129,14 @@ mod layer {
             }
         }
 
-        fn retire(&mut self, key: ChainKey) {
+        fn retire(&mut self, key: ChainKey) -> Option<Arc<Entry>> {
             self.release_input(key);
-            if let Some(entry) = self.live.remove(&key) {
-                entry.retired.store(true, Ordering::Release);
-                frame_pacing::retire(entry.present_source);
-                self.retired.insert(key, entry);
-            }
+            let entry = self.live.remove(&key)?;
+            entry.retired.store(true, Ordering::Release);
+            frame_pacing::retire(entry.present_source);
+            wayland_tearing::retire_chain(entry.present_source);
+            self.retired.insert(key, Arc::clone(&entry));
+            Some(entry)
         }
 
         fn take(&mut self, key: ChainKey) -> Option<Arc<Entry>> {
@@ -138,12 +144,13 @@ mod layer {
             let entry = self.live.remove(&key).or_else(|| self.retired.remove(&key))?;
             entry.retired.store(true, Ordering::Release);
             frame_pacing::retire(entry.present_source);
+            wayland_tearing::retire_chain(entry.present_source);
             Some(entry)
         }
 
-        fn retire_surface(&mut self, surface: SurfaceKey) {
+        fn retire_surface(&mut self, surface: SurfaceKey) -> Vec<Arc<Entry>> {
             let keys: Vec<_> = self.live.iter().filter_map(|(&k, e)| (e.surface == surface).then_some(k)).collect();
-            for key in keys { self.retire(key); }
+            keys.into_iter().filter_map(|key| self.retire(key)).collect()
         }
 
         fn take_device(&mut self, dev_key: usize) -> Vec<Arc<Entry>> {
@@ -153,7 +160,21 @@ mod layer {
         }
     }
 
+    fn retire_tearing_control(entry: &Entry) {
+        // Never call the control ingress under a registry, queue, or entry lock.
+        // Drain an in-flight WSI observer before extracting the exact generation.
+        let local = {
+            let _drained = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            entry.last_tear_local.swap(0, Ordering::AcqRel)
+        };
+        if local != 0 {
+            // No native hint was issued on this borrowed surface: never fabricate restoration.
+            net::shared().retire_wayland_tearing(local, entry.present_source, || false);
+        }
+    }
+
     fn teardown(entry: Arc<Entry>) {
+        retire_tearing_control(&entry);
         // Wait for any layer submission + present, then release the entry lock before
         // the driver idle wait. Retirement alone never releases a renderer.
         let renderer = entry.state.lock().unwrap_or_else(|e| e.into_inner()).renderer.take();
@@ -275,6 +296,7 @@ mod layer {
         };
         half_rate::instance_destroyed(key);
         frame_pacing::instance_destroyed(key);
+        wayland_tearing::retire_instance(key);
         if empty {
             net::shared().shutdown();
         }
@@ -329,9 +351,13 @@ mod layer {
         let f = INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|d| d.create_wayland_surface);
         let Some(f) = f else { return -3 };
         let res = unsafe { f(instance, p_create_info, p_allocator, p_surface) };
-        if res == VK_SUCCESS && !p_surface.is_null() {
+        if res == VK_SUCCESS && !p_create_info.is_null() && !p_surface.is_null() {
             let surf = unsafe { *p_surface };
-            SURFACES.lock().unwrap_or_else(|e| e.into_inner()).insert((key, surf), SurfaceKind::Wayland);
+            let ci = unsafe { &*p_create_info };
+            if surf != 0 && !ci.display.is_null() && !ci.surface.is_null() {
+                // The app owns both Wayland pointers. Record only the WSI kind.
+                SURFACES.lock().unwrap_or_else(|e| e.into_inner()).insert((key, surf), SurfaceKind::Wayland);
+            }
         }
         res
     }
@@ -344,7 +370,8 @@ mod layer {
         let key = unsafe { dispatch_key(instance) };
         let surface_key = (key, surface);
         half_rate::surface_destroyed(surface_key);
-        SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).retire_surface(surface_key);
+        let retired = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).retire_surface(surface_key);
+        for entry in retired { retire_tearing_control(&entry); }
         SURFACES.lock().unwrap_or_else(|e| e.into_inner()).remove(&surface_key);
         let f = INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|d| d.destroy_surface);
         if let Some(f) = f {
@@ -506,6 +533,7 @@ mod layer {
         }
         let key = unsafe { dispatch_key(device) };
         // Remove matching swapchains under the map lock, then destroy their renderers outside it.
+        wayland_tearing::retire_device(key);
         let removed = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).take_device(key);
         for entry in removed { teardown(entry); }
         let state = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
@@ -614,7 +642,8 @@ mod layer {
         // Already-acquired images are still passed through until the application destroys it.
         if ci.oldSwapchain != 0 {
             half_rate::chain_retired(dev_key, ci.oldSwapchain);
-            SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).retire((dev_key, ci.oldSwapchain));
+            let old = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).retire((dev_key, ci.oldSwapchain));
+            if let Some(old) = old { retire_tearing_control(&old); }
         }
         let mut res = if mutated_usage {
             unsafe { create_fn(device, &ci, p_allocator, p_swapchain) }
@@ -642,6 +671,9 @@ mod layer {
                     chains.live.insert((dev_key, sw), Arc::new(Entry {
                         surface,
                         present_source,
+                        fixed_mode: wayland_tearing::FixedMode::new(ci.presentMode, native && ci.pNext.is_null()
+                            && ci.imageExtent.width >= 128 && ci.imageExtent.height >= 128),
+                        last_tear_local: AtomicU64::new(0),
                         retired: AtomicBool::new(false),
                         state: Mutex::new(SwapchainState {
                             device, device_key: dev_key, format: ci.imageFormat,
@@ -692,6 +724,7 @@ mod layer {
     fn record_pacing_device_result(dev_key: usize, result: VkResult) {
         if result == VK_VRS_DEVICE_LOST {
             frame_pacing::device_lost(dev_key);
+            wayland_tearing::retire_device(dev_key);
         }
     }
 
@@ -720,6 +753,7 @@ mod layer {
         let record_result = |result| {
             record_pacing_device_result(dev_key, result);
             if matches!(result, VK_ERROR_OUT_OF_DATE_KHR | VK_ERROR_SURFACE_LOST_KHR) {
+                let mut retired = Vec::new();
                 let mut chains = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner());
                 for i in 0..pi.swapchainCount as usize {
                     // Preserve healthy siblings when the caller requested per-chain results.
@@ -727,17 +761,38 @@ mod layer {
                     if matches!(item, VK_ERROR_OUT_OF_DATE_KHR | VK_ERROR_SURFACE_LOST_KHR) {
                         let sw = unsafe { *pi.pSwapchains.add(i) };
                         half_rate::chain_retired(dev_key, sw);
-                        chains.retire((dev_key, sw));
+                        if let Some(entry) = chains.retire((dev_key, sw)) { retired.push(entry); }
                     }
                 }
+                drop(chains);
+                for entry in retired { retire_tearing_control(&entry); }
             }
             result
         };
-        let forward = |provided, direct, pace: Option<(&Entry, Option<frame_pacing::Waited>)>| with_queue(queue, || unsafe {
+        let observed_mode = std::cell::Cell::new(None);
+        let forward = |provided, direct, pace: Option<(&Entry, Option<frame_pacing::Waited>)>, local: Option<u64>| with_queue(queue, || unsafe {
             let call = pace.and_then(|(entry, waited)| {
                 frame_pacing::before_present(entry.present_source, waited, || !entry.retired.load(Ordering::Acquire))
             });
+            let wsi = net::is_enabled().then(|| {
+                let source = local.and_then(|local| {
+                    let (entry, _) = pace?;
+                    if entry.retired.load(Ordering::Acquire) { return None; }
+                    Some(wayland_tearing::Source {
+                        local, chain: entry.present_source, device: dev_key,
+                        instance: entry.surface.0, mode: entry.fixed_mode.get()?,
+                    })
+                });
+                wayland_tearing::begin(source)
+            });
             let r = present_fn(queue, provided);
+            if let Some(wsi) = wsi {
+                // The driver need not initialize pResults on aggregate failure.
+                let ok = local.is_some() && pi.swapchainCount == 1 && accepted_present(r, None)
+                    && accepted_present(r, (!pi.pResults.is_null()).then(|| *pi.pResults))
+                    && pace.is_some_and(|(e, _)| !e.retired.load(Ordering::Acquire) && e.fixed_mode.get().is_some());
+                observed_mode.set(wsi.finish(ok, if ok { net::shared().connection_generation() } else { 0 }));
+            }
             if let (Some(call), Some((entry, _))) = (call, pace) {
                 let after = Instant::now();
                 // A failed aggregate operation need not populate every item.
@@ -750,10 +805,21 @@ mod layer {
             }
             r
         });
-        let passthrough = || record_result(forward(p_present_info, true, None));
+        let passthrough = || record_result(forward(p_present_info, true, None, None));
         if !net::is_enabled() { return passthrough(); }
         let (entry, _mixed) = {
             let chains = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner());
+            if !pi.pNext.is_null() {
+                // Do not parse or mutate a foreign extension list. An application may
+                // select another mode persistently, including in a multi-chain call.
+                for i in 0..pi.swapchainCount as usize {
+                    let handle = unsafe { *pi.pSwapchains.add(i) };
+                    if let Some(e) = chains.live.get(&(dev_key, handle)) {
+                        e.fixed_mode.note_extended_present();
+                        wayland_tearing::retire_chain(e.present_source);
+                    }
+                }
+            }
             let mixed = (pi.swapchainCount > 1).then(|| {
                 // Keep the affected sources unattributable until this whole
                 // mixed call has returned, even on a different queue.
@@ -887,9 +953,9 @@ mod layer {
             let mut modified_pi = pi;
             modified_pi.waitSemaphoreCount = 1;
             modified_pi.pWaitSemaphores = &done_sem;
-            forward(&modified_pi, false, pace)
+            forward(&modified_pi, false, pace, native_present)
         } else {
-            forward(p_present_info, true, pace)
+            forward(p_present_info, true, pace, native_present)
         };
         if let Some(generation) = native_present && accepted_present(res, None)
             && !sw_entry.retired.load(Ordering::Acquire)
@@ -900,7 +966,21 @@ mod layer {
                     done_sem.is_some() && drew_overlay);
             }
         }
+        let observed_mode = observed_mode.get();
+        if let Some(proof) = observed_mode {
+            sw_entry.last_tear_local.store(proof.local, Ordering::Release);
+        }
         drop(sw);
+        if let Some(proof) = observed_mode
+            && !sw_entry.retired.load(Ordering::Acquire)
+            && wayland_tearing::native_mode_readback(proof.local, proof.chain) == Some(proof)
+        {
+            // W35-C30: this is an application-owned WSI surface, NOT an owned
+            // wp_tearing_control_v1. Even a verified immediate-mode present cannot
+            // acknowledge changing a user's profile, restoring a hint, or scanout.
+            net::shared().wayland_tearing_submit(proof.local, proof.chain,
+                proof.submit_sequence, false, |_| false);
+        }
         record_result(res)
     }
 
@@ -967,6 +1047,8 @@ mod layer {
             let mut chains = Swapchains::default();
             let make = |instance| Arc::new(Entry {
                 surface: (instance, 99), retired: AtomicBool::new(false),
+                last_tear_local: AtomicU64::new(0),
+                fixed_mode: wayland_tearing::FixedMode::new(-1, false),
                 present_source: NEXT_PRESENT_SOURCE.fetch_add(1, Ordering::Relaxed),
                 state: Mutex::new(SwapchainState {
                     device: ptr::null_mut(), device_key: 7, format: 0, can_copy_src: false,
@@ -977,8 +1059,8 @@ mod layer {
             let b = make(2);
             chains.live.insert((7, 10), a.clone());
             chains.live.insert((8, 10), b.clone());
-            chains.retire_surface((1, 99));
-            chains.retire_surface((1, 99));
+            assert_eq!(chains.retire_surface((1, 99)).len(), 1);
+            assert!(chains.retire_surface((1, 99)).is_empty());
             assert!(a.retired.load(Ordering::Acquire));
             assert!(!b.retired.load(Ordering::Acquire));
             assert_eq!(chains.take_device(7).len(), 1);

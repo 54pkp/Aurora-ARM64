@@ -6262,10 +6262,15 @@ mod power_tests {
         assert_eq!(menu.focus.current, Some(menu_id("controller")));
         assert_eq!(frame(&mut menu, Some(Press::A)), Some(MainMenuTarget::ControllerSettings(app_id)));
 
-        // With Notes, Game Recording and Switch Windows unavailable, the
-        // real focus order skips those capabilities but still reaches Exit.
-        // Assert each intermediate row instead of wrapping on an old count.
-        for key in ["running-achievements", "running-guides", "game", "stop"] {
+        // Details is the next real focus target after Controller settings.
+        assert_eq!(frame(&mut menu, Some(Press::Move(Dir::Down))), None);
+        assert_eq!(menu.focus.current, Some(menu_id("game")));
+        let target = frame(&mut menu, Some(Press::A)).expect("Details row selected");
+        assert_eq!(target, MainMenuTarget::GameDetails(app_id));
+        assert!(matches!(map_main_menu_target(target, &state), MenuAction::Page(Page::Game(id)) if id == app_id));
+
+        // Unavailable capabilities do not break the route down to Exit.
+        for key in ["running-achievements", "running-guides", "stop"] {
             assert_eq!(frame(&mut menu, Some(Press::Move(Dir::Down))), None);
             assert_eq!(menu.focus.current, Some(menu_id(key)));
         }

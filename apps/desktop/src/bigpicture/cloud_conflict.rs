@@ -603,6 +603,7 @@ pub(crate) struct ReviewSession {
     last_confirm_frame: Option<u64>,
     continue_focused: bool,
     pending_source: Option<ConflictAction>,
+    source_revision: u64,
     manual_copy: Option<(client::CloudReportSource, u64, Option<u64>)>,
     manual_retry: Option<(u64, std::time::Instant)>,
     manual_retry_unsent: bool,
@@ -636,6 +637,7 @@ impl ReviewSession {
             last_confirm_frame: None,
             continue_focused: false,
             pending_source: None,
+            source_revision: 0,
             manual_copy: None,
             manual_retry: None,
             manual_retry_unsent: false,
@@ -724,6 +726,15 @@ impl ReviewSession {
                 self.manual_retry.as_ref().map(|(read, _)| *read), active))
             .with((card.left().to_bits(), card.top().to_bits(), card.width().to_bits(),
                 card.height().to_bits(), scale.to_bits()))
+    }
+
+    fn pointer_control_id(&self, presentation: Id, control: ReviewControl, rect: Rect) -> Id {
+        // Continue cannot reuse a down gesture after a different (or
+        // re-staged) source choice, even if every control stays put.
+        presentation.with((
+            control, self.source_revision, self.selected_source(),
+            rect.left().to_bits(), rect.top().to_bits(), rect.right().to_bits(), rect.bottom().to_bits(),
+        ))
     }
 
     pub(crate) fn armed(&self, frame: u64) -> bool {
@@ -878,6 +889,7 @@ impl ReviewSession {
         self.last_confirm_frame = Some(frame);
         match control {
             ReviewControl::Action(action) if is_source(action) => {
+                self.source_revision = self.source_revision.wrapping_add(1);
                 self.pending_source = Some(action);
                 None
             }
@@ -904,8 +916,9 @@ impl ReviewSession {
         }
         if !ready { return None; } // consume, do not queue opener/held presses
         let moved = presses.iter().any(|(press, _)| matches!(press, Press::Move(_)));
+        let scrolled = presses.iter().any(|&(press, _)| matches!(press, Press::Scroll(n) if n != 0));
         for &(press, repeated) in presses {
-            if press == Press::A && (repeated
+            if press == Press::A && (repeated || scrolled
                 || (moved && self.continue_focused)
                 || visible.is_some_and(|controls| !controls.contains(&self.focused_control()))) {
                 continue;
@@ -1469,6 +1482,48 @@ fn review_fully_visible(rect: Rect, clip: Rect) -> bool {
     rect.is_finite() && clip.is_finite() && rect.is_positive() && rect.intersect(clip) == rect
 }
 
+struct ReviewBody {
+    reading: Rect,
+    source_strip: Option<Rect>,
+}
+
+/// Reserve the footer before sizing the reading viewport. If text and the
+/// first file row cannot both fit, keep the two source targets separately
+/// visible above the footer while the metadata scrolls.
+fn review_body(inner: Rect, top: f32, footer_top: f32, gap: f32, min_reading_h: f32, source_h: f32) -> ReviewBody {
+    let top = top.min(inner.bottom());
+    let bottom = (footer_top - gap).max(top);
+    let rect = |from, to| Rect::from_min_max(pos2(inner.left(), from), pos2(inner.right(), to));
+    if min_reading_h <= bottom - top {
+        ReviewBody { reading: rect(top, bottom), source_strip: None }
+    } else {
+        let source_top = (bottom - source_h).max(top);
+        ReviewBody {
+            reading: rect(top, (source_top - gap * 0.5).max(top)),
+            source_strip: Some(rect(source_top, bottom)),
+        }
+    }
+}
+
+fn review_scroller(ui: &mut Ui, viewport: Rect, id: Id, scroll: i32, scale: f32, paint_contents: impl FnOnce(&mut Ui)) {
+    let clip = viewport.intersect(ui.clip_rect());
+    if !clip.is_positive() { return; }
+    let mut body = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(viewport)
+        .layout(egui::Layout::top_down(egui::Align::Min)));
+    body.set_clip_rect(clip);
+    egui::ScrollArea::vertical().id_salt("cloud-review-reading")
+        .auto_shrink([false, false]).max_height(viewport.height())
+        .show(&mut body, |ui| {
+            if scroll != 0 { ui.scroll_with_delta(vec2(0.0, -(scroll as f32) * (34.0 * scale))); }
+            paint_contents(ui);
+        });
+}
+
+fn paint_review_note(p: &egui::Painter, at: egui::Pos2, s: f32, icon: &str, text: Arc<egui::Galley>, color: Color32) {
+    p.text(at + vec2(0.0, 10.0 * s), Align2::LEFT_CENTER, icon, w::font(18.0 * s), color);
+    p.galley(at + vec2(26.0 * s, 0.0), text, color);
+}
+
 /// Draw the Big Picture Cloud Save Conflict Review modal overlay and apply any
 /// explicit user confirmation.
 pub(crate) fn show(
@@ -1512,7 +1567,8 @@ pub(crate) fn show(
     }
     let footer = session.footer_controls();
     let hardware_activation = presses.iter()
-        .any(|&(press, _)| matches!(press, Press::A | Press::B | Press::Move(_)));
+        .any(|&(press, _)| matches!(press, Press::A | Press::B | Press::Move(_))
+            || matches!(press, Press::Scroll(n) if n != 0));
     let pointer_focus = window_focused && input_pass && armed && !hardware_activation
         && ui.input(|i| i.pointer.delta().length_sq() > 0.0);
     let mut clicked = None;
@@ -1556,7 +1612,7 @@ pub(crate) fn show(
         cloud_review_width(screen.width(), f.pad, s)
     } else { max_card_w.min(980.0 * s) };
     let inner_pad = 28.0 * s;
-    let inner_w = (card_w - inner_pad * 2.0).max(200.0 * s);
+    let inner_w = (card_w - inner_pad * 2.0).max(1.0);
     let max_files = if screen.height() >= 840.0 * s { 4 } else { 3 };
     let (ideal_files, ideal_extra) = preview_conflicts(session.report.conflicts.len(), max_files);
 
@@ -1571,23 +1627,23 @@ pub(crate) fn show(
             paint::pill_width(ui, true, label, s * 0.88).min(inner_w)
         })
         .collect();
-    let mut btn_rows = 1usize;
+    let mut footer_origins = Vec::with_capacity(widths.len());
     let mut row_x = 0.0f32;
+    let mut row_y = 0.0f32;
     for &bw in &widths {
-        if row_x > 0.0 && row_x + bw > inner_w + 1.0 {
-            btn_rows += 1;
+        if row_x > 0.0 && row_x + bw > inner_w {
+            row_y += btn_h + btn_gap;
             row_x = 0.0;
         }
+        footer_origins.push(vec2(row_x, row_y));
         row_x += bw + btn_gap;
     }
-    let needed_btn_h = btn_rows as f32 * btn_h + (btn_rows.saturating_sub(1)) as f32 * btn_gap;
+    let needed_btn_h = row_y + btn_h;
 
     // Compute card layout height cleanly for Deck (1280x800) and desktop monitors.
     let header_h = 66.0 * s;
-    let guide = p.layout(
-        t!("Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud.").to_owned(),
-        w::font(17.5 * s), t.text_dim, inner_w,
-    );
+    let guide_text = t!("Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud.");
+    let guide = p.layout(guide_text.to_owned(), w::font(17.5 * s), t.text_dim, inner_w);
     let subtitle_h = guide.size().y + 14.0 * s;
     let gap = if steam_skin { zoo::MODAL_DUAL_COLUMN_GAP_CSS * s } else { 16.0 * s };
     let col_w = ((inner_w - gap) / 2.0).max(1.0);
@@ -1595,17 +1651,25 @@ pub(crate) fn show(
         else { file_count_label(summary.cloud_file_count) };
     let cloud_size = if summary.cloud_file_count == 0 { "—".to_string() }
         else { ui::bytes(summary.cloud_total_bytes) };
-    let local_rows = layout_meta_rows(p, t, s, col_w, &[
+    let local_metadata = [
         (t!("Files"), file_count_label(summary.local_file_count)),
         (t!("Modified"), timestamp_label(summary.local_latest_time)),
         (t!("Total size"), ui::bytes(summary.local_total_bytes)),
         (t!("Drive location"), summary.drive.label().to_string()),
-    ]);
-    let cloud_rows = layout_meta_rows(p, t, s, col_w, &[
+    ];
+    let cloud_metadata = [
         (t!("Files"), cloud_files), (t!("Modified"), timestamp_label(summary.cloud_latest_time)),
         (t!("Total size"), cloud_size), (t!("Storage"), t!("Steam Cloud").to_string()),
-    ]);
+    ];
+    let local_rows = layout_meta_rows(p, t, s, col_w, &local_metadata);
+    let cloud_rows = layout_meta_rows(p, t, s, col_w, &cloud_metadata);
     let compare_h = meta_card_height(s, &local_rows).max(meta_card_height(s, &cloud_rows));
+    let cloud_title = t!("Cloud saves");
+    let local_title = t!("Local saves");
+    let compact_titles = [cloud_title, local_title].map(|title|
+        p.layout(title.to_owned(), w::font_bold(17.0 * s), t.text, (col_w - 50.0 * s).max(1.0)));
+    let compact_source_h = compact_titles.iter().map(|title| title.size().y + 16.0 * s)
+        .fold((38.0 * s).max(44.0), f32::max);
     let file_row_h = 34.0 * s;
     let extra_row_h = 24.0 * s;
     let files_block_pad = 12.0 * s;
@@ -1674,18 +1738,13 @@ pub(crate) fn show(
     let note_text = if session.held_launch.is_some() && session.watch.is_none() && session.hold_cancel.is_none() {
         format!("{}\n{}", note_text, scoped_bypass_reason())
     } else { note_text.into_owned() };
-    let note_galley = p.layout(note_text, w::font(15.5 * s), note_color,
+    let note_galley = p.layout(note_text.clone(), w::font(15.5 * s), note_color,
         (inner_w - 26.0 * s).max(1.0));
     let backup_note_h = note_galley.size().y.max(20.0 * s) + 6.0 * s;
-    let total_h = (inner_pad * 2.0
-        + header_h
-        + subtitle_h
-        + compare_h
-        + files_block_h
-        + backup_note_h
-        + 16.0 * s
-        + needed_btn_h)
-        .min((screen.height() - 64.0 * s).max(400.0 * s));
+    let file_gap = if ideal_files > 0 { 6.0 * s } else { 0.0 };
+    let fixed_read_h = subtitle_h + compare_h + 14.0 * s + backup_note_h;
+    let total_h = (inner_pad * 2.0 + header_h + fixed_read_h + files_block_h + file_gap
+        + 16.0 * s + needed_btn_h).min((screen.height() - 64.0 * s).max(400.0 * s));
 
     let mut card = Rect::from_center_size(
         pos2(screen.center().x, screen.center().y - 16.0 * s),
@@ -1694,18 +1753,18 @@ pub(crate) fn show(
     let active = input_visible && review_fully_visible(card, screen.intersect(ui.clip_rect()))
         && f.app.state.steam_id == session.owner
         && (session.login_epoch == 0 || f.app.state.launch_epoch == session.login_epoch);
-    if steam_skin && !active && input_visible {
+    if !active && input_visible {
         session.reset_controls(frame);
     }
     let identity = session.presentation_identity(page_visit, f.app.state.steam_id,
         f.app.state.launch_epoch, card, s, active);
     let mut entrance = None;
-    let mut ready = !steam_skin;
+    let mut ready = !steam_skin && active;
     if steam_skin {
         let (shown, _, guard) = zoo::paint_d01_entrance_gated(ui, screen, card, s,
             active, identity, true, 1.0);
         card = shown;
-        ready = guard.confirmation_allowed() && review_fully_visible(card, screen.intersect(ui.clip_rect()));
+        ready = active && guard.confirmation_allowed() && review_fully_visible(card, screen.intersect(ui.clip_rect()));
         // Keep the guard through the complete actual content and footer, so
         // the shell, rows, warning and controls fade together as one object.
         entrance = Some(guard);
@@ -1723,9 +1782,23 @@ pub(crate) fn show(
 
     let ready = input_visible && input_pass && armed && ready && !ui.ctx().will_discard();
     let inner = card.shrink(inner_pad);
-    let mut y = inner.top();
+    let buttons_top = (inner.bottom() - needed_btn_h).max(inner.top());
+    let body = review_body(inner, inner.top() + header_h, buttons_top, 16.0 * s,
+        fixed_read_h + if ideal_files > 0 { file_row_h + file_gap } else { 0.0 }, compact_source_h);
+    let control_identity = identity.with(body.source_strip.is_some());
+    let modal_clip = card.intersect(screen).intersect(ui.clip_rect());
+    let reading_visible = body.reading.height() >= 24.0 * s && review_fully_visible(body.reading, modal_clip);
+    let scroll = if ready {
+        presses.iter().filter_map(|&(press, _)| match press {
+            Press::Scroll(n) => Some(i32::from(n)),
+            _ => None,
+        }).fold(0_i32, i32::saturating_add)
+    } else { 0 };
+    let y = inner.top();
 
     // ---- Header + Drive Location badge ----
+    let header_clip = Rect::from_min_max(inner.min, pos2(inner.right(), body.reading.top()));
+    let p = &p.with_clip_rect(header_clip.intersect(modal_clip));
     let badge_text = format!("{}  {}", icons::DRIVES, summary.drive.label());
     let badge_bg = match summary.drive {
         DriveLocation::Internal => t.accent.gamma_multiply(0.22),
@@ -1753,7 +1826,7 @@ pub(crate) fn show(
         t.away,
     );
     let title_x = inner.left() + 44.0 * s;
-    let title_w = (drive_badge.left() - title_x - 16.0 * s).max(120.0 * s);
+    let title_w = (drive_badge.left() - title_x - 16.0 * s).max(1.0);
     paint::line(
         p,
         pos2(title_x, y + 4.0 * s),
@@ -1772,103 +1845,119 @@ pub(crate) fn show(
         t.text_dim,
         title_w,
     );
-    y += header_h;
+    let cloud_accent = if !summary.can_use_cloud { t.away }
+        else if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent_2 };
+    let local_accent = if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent };
+    let in_scroll_view = body.source_strip.is_some();
 
-    // ---- Guidance text ----
-    p.galley(pos2(inner.left(), y), guide, t.text_dim);
-    y += subtitle_h;
+    if in_scroll_view {
+        // One reading surface, with no buttons or nested scrolling. Reflow to
+        // the width actually offered by egui (including a reserved scrollbar).
+        files_ui.set_clip_rect(modal_clip);
+        review_scroller(&mut files_ui, body.reading, identity.with("overflow"), scroll, s, |ui| {
+            let width = ui.available_width().max(1.0);
+            let columns = ((width - gap) / 2.0).max(1.0);
+            let guide = ui.painter().layout(guide_text.to_owned(), w::font(17.5 * s), t.text_dim, width);
+            let note = ui.painter().layout(note_text.clone(), w::font(15.5 * s), note_color,
+                (width - 26.0 * s).max(1.0));
+            let cloud = layout_meta_rows(ui.painter(), t, s, columns, &cloud_metadata);
+            let local = layout_meta_rows(ui.painter(), t, s, columns, &local_metadata);
+            let compare = meta_card_height(s, &cloud).max(meta_card_height(s, &local));
+            let note_y = guide.size().y + 10.0 * s;
+            let compare_y = note_y + note.size().y.max(20.0 * s) + 14.0 * s;
+            let (_, rect) = ui.allocate_space(vec2(width, compare_y + compare + 8.0 * s));
+            let p = ui.painter();
+            p.galley(rect.min, guide, t.text_dim);
+            paint_review_note(p, rect.min + vec2(0.0, note_y), s, note_icon, note, note_color);
+            let left = Rect::from_min_size(rect.min + vec2(0.0, compare_y), vec2(columns, compare));
+            paint_meta_card(p, t, s, steam_skin, left, icons::CLOUD_CHECK, cloud_title, &cloud, cloud_accent);
+            paint_meta_card(p, t, s, steam_skin, left.translate(vec2(columns + gap, 0.0)),
+                icons::DESKTOP, local_title, &local, local_accent);
+            paint_conflict_content(ui, &session.report, s, t.text, t.text_dim);
+        });
+    } else {
+        ui.painter().with_clip_rect(body.reading.intersect(modal_clip))
+            .galley(body.reading.min, guide, t.text_dim);
+    }
 
-    // ---- Independent source cards, cloud before local ----
-    let cloud_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(col_w, compare_h));
-    let local_rect = Rect::from_min_size(pos2(cloud_rect.right() + gap, y), vec2(col_w, compare_h));
+    // Compact reading mode keeps source selectors separate from scrollable
+    // metadata. Otherwise the complete comparison cards remain the targets.
+    let (source_top, source_h, source_bounds) = if let Some(strip) = body.source_strip {
+        (strip.top(), compact_source_h, strip)
+    } else {
+        (body.reading.top() + subtitle_h, compare_h, body.reading)
+    };
+    let source_clip = source_bounds.intersect(modal_clip);
+    let p = &ui.painter().with_clip_rect(source_clip);
+    let cloud_rect = Rect::from_min_size(pos2(inner.left(), source_top), vec2(col_w, source_h));
+    let local_rect = cloud_rect.translate(vec2(col_w + gap, 0.0));
     let source_cards = [
-        (ConflictAction::UseCloudWithBackup, cloud_rect, icons::CLOUD_CHECK, t!("Cloud saves"), &cloud_rows,
-            if summary.can_use_cloud {
-                if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent_2 }
-            } else { t.away }),
-        (ConflictAction::KeepLocalUpload, local_rect, icons::DESKTOP, t!("Local saves"), &local_rows,
-            if steam_skin { super::steam_skin::SpPalette::BLUE_8 } else { t.accent }),
+        (ConflictAction::UseCloudWithBackup, cloud_rect, icons::CLOUD_CHECK, cloud_title, &cloud_rows, cloud_accent),
+        (ConflictAction::KeepLocalUpload, local_rect, icons::DESKTOP, local_title, &local_rows, local_accent),
     ];
-    for (action, rect, icon, title, rows, accent) in source_cards {
-        paint_meta_card(p, t, s, steam_skin, rect, icon, title, rows, accent);
+    for (i, (action, rect, icon, title, rows, accent)) in source_cards.into_iter().enumerate() {
         let control = ReviewControl::Action(action);
         let enabled = session.control_enabled(control);
-        let hit_rect = rect.intersect(ui.clip_rect()).intersect(screen).intersect(card);
-        let visible = if steam_skin { review_fully_visible(rect, hit_rect) } else { hit_rect.is_positive() };
+        let radius = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 12.0 * s });
+        if in_scroll_view {
+            if steam_skin { zoo::paint_field_card(p, rect, false, s); }
+            else { p.rect_filled(rect, radius, t.surface); }
+            p.text(pos2(rect.left() + 14.0 * s, rect.center().y), Align2::LEFT_CENTER,
+                icon, w::font(19.0 * s), accent);
+            let title = &compact_titles[i];
+            p.galley(pos2(rect.left() + 42.0 * s, rect.center().y - title.size().y / 2.0),
+                title.clone(), t.text);
+        } else {
+            paint_meta_card(p, t, s, steam_skin, rect, icon, title, rows, accent);
+        }
+        let visible = reading_visible && review_fully_visible(rect, source_clip);
         if enabled && visible { visible_controls.push(control); }
         if ready && enabled && visible {
-            let response = ui.interact(hit_rect,
-                identity.with(("source", action)), Sense::click());
+            let response = ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click());
             if pointer_focus && response.hovered() {
                 session.focus_control_pointer(control, armed);
             }
-            if response.clicked() {
-                clicked = Some(control);
-            }
+            if response.clicked() { clicked = Some(control); }
         }
-        let radius = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 12.0 * s });
         if session.selected_source() == Some(action) {
             p.rect_stroke(rect.shrink(2.0 * s), radius, Stroke::new(3.0 * s, accent), StrokeKind::Inside);
         }
-        if enabled && session.focused_control() == control {
-            p.rect_stroke(rect, radius, Stroke::new(2.0 * s, t.text), StrokeKind::Outside);
+        if enabled && visible && session.focused_control() == control {
+            p.rect_stroke(rect, radius, Stroke::new(2.0 * s, t.text), StrokeKind::Inside);
         }
     }
-    y = local_rect.bottom() + 14.0 * s;
 
-    // ---- Conflicting files preview (dynamically clamped above backup note + buttons) ----
-    let buttons_top = (inner.bottom() - needed_btn_h).max(inner.top());
-    let backup_reserve = backup_note_h + 16.0 * s;
-    let avail_files_h = (buttons_top - backup_reserve - y).max(0.0);
-    let (shown_files, extra_files) = clamp_visible_conflicts(
-        session.report.conflicts.len(),
-        max_files,
-        avail_files_h,
-        file_row_h,
-        extra_row_h,
-        files_block_pad,
-    );
-    if !session.report.conflicts.is_empty() && avail_files_h > 1.0 {
-        let ideal = shown_files as f32 * file_row_h + if extra_files > 0 { extra_row_h } else { 0.0 };
-        let list_h = (ideal.max(file_row_h)).min(avail_files_h);
-        let list_clip = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), list_h));
-        let scroll: i32 = if window_focused { presses.iter().map(|(press, _)| match press {
-            Press::Scroll(n) => i32::from(*n), _ => 0,
-        }).sum() } else { 0 };
-        paint_conflict_rows(&mut files_ui, list_clip, &session.report, session.owner,
-            session.opened_frame, scroll, s, t.text, t.text_dim);
-        y += list_h + 6.0 * s;
+    if !in_scroll_view {
+        // Only the file list scrolls in the normal layout. The fit test above
+        // also reserves every wrapped note line plus the gap after the list.
+        let mut y = local_rect.bottom() + 14.0 * s;
+        let avail_files_h = (body.reading.bottom() - backup_note_h - y - file_gap).max(0.0);
+        let (shown_files, extra_files) = clamp_visible_conflicts(
+            session.report.conflicts.len(), max_files, avail_files_h, file_row_h, extra_row_h, files_block_pad,
+        );
+        if ideal_files > 0 && avail_files_h > 1.0 {
+            let ideal = shown_files as f32 * file_row_h + if extra_files > 0 { extra_row_h } else { 0.0 };
+            let list_h = ideal.max(file_row_h).min(avail_files_h);
+            let clip = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), list_h));
+            files_ui.set_clip_rect(body.reading.intersect(modal_clip));
+            paint_conflict_rows(&mut files_ui, clip, &session.report, session.owner,
+                session.opened_frame, scroll, s, t.text, t.text_dim);
+            y += list_h + file_gap;
+        }
+        let note_p = ui.painter().with_clip_rect(body.reading.intersect(modal_clip));
+        paint_review_note(&note_p, pos2(inner.left(), y), s, note_icon, note_galley, note_color);
     }
-
-    // Render the complete measured note; the bounded file viewport is
-    // what yields room, not the restore/backup warning or the footer.
-    let note_clip = Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), buttons_top.max(y)));
-    let np = p.with_clip_rect(note_clip);
-    np.text(
-        pos2(inner.left(), y + 10.0 * s),
-        Align2::LEFT_CENTER,
-        note_icon,
-        w::font(18.0 * s),
-        note_color,
-    );
-    np.galley(pos2(inner.left() + 26.0 * s, y), note_galley, note_color);
 
     // ---- Independent Continue / Cancel footer (Cancel focused by default) ----
-    let mut bx = inner.left();
-    let mut by = buttons_top;
-    for (control, bw) in footer.into_iter().zip(widths) {
-        let label = if control == ReviewControl::Action(ConflictAction::Cancel) { session.cancel_label() } else { control.label() };
-        let enabled = session.control_enabled(control);
-        if bx > inner.left() && bx + bw > inner.right() + 1.0 {
-            bx = inner.left();
-            by += btn_h + btn_gap;
-        }
-        let rect = Rect::from_min_size(pos2(bx, by), vec2(bw, btn_h));
-        let hit_rect = rect.intersect(ui.clip_rect()).intersect(screen).intersect(card);
-        let visible = if steam_skin { review_fully_visible(rect, hit_rect) } else { hit_rect.is_positive() };
-        if enabled && visible { visible_controls.push(control); }
-        let response = (ready && enabled && visible).then(|| {
-            ui.interact(hit_rect, identity.with(("footer", control)), Sense::click())
+    for ((control, bw), offset) in footer.into_iter().zip(widths).zip(footer_origins) {
+        let cancel = control == ReviewControl::Action(ConflictAction::Cancel);
+        let label = if cancel { session.cancel_label() } else { control.label() };
+        let enabled = session.control_enabled(control) && (cancel || reading_visible);
+        let rect = Rect::from_min_size(pos2(inner.left(), buttons_top) + offset, vec2(bw, btn_h));
+        if !review_fully_visible(rect, modal_clip) { continue; }
+        if enabled { visible_controls.push(control); }
+        let response = (ready && enabled).then(|| {
+            ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click())
         });
         let hovered = response.as_ref().is_some_and(|response| response.hovered());
         if pointer_focus && hovered {
@@ -1912,17 +2001,16 @@ pub(crate) fn show(
                 clicked = Some(control);
             }
         }
-        bx = rect.right() + btn_gap;
     }
     // Fade only the actual modal paint range and let the end-pass observer
     // credit it; no affirmative input is deferred or retried after discard.
     drop(entrance);
     let discarded = ui.ctx().will_discard();
-    if discarded && steam_skin { session.reset_controls(frame); }
+    if discarded { session.reset_controls(frame); }
     let ready = ready && !discarded;
     let hardware = if window_focused && input_pass {
         session.choose_presented_frame_press(presses, frame, ready,
-            steam_skin.then_some(visible_controls.as_slice()), || {
+            Some(visible_controls.as_slice()), || {
                 nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
             })
     } else { None };
@@ -2107,32 +2195,28 @@ pub(crate) fn show(
 #[allow(clippy::too_many_arguments)]
 fn paint_conflict_rows(ui: &mut Ui, list_clip: Rect, report: &CloudReport,
     owner: SteamId, opening_frame: u64, scroll: i32, s: f32, text: Color32, dim: Color32) {
-        let mut list = ui.new_child(egui::UiBuilder::new().max_rect(list_clip)
-            .layout(egui::Layout::top_down(egui::Align::Min)));
-        list.set_clip_rect(list_clip.intersect(ui.clip_rect()));
-        let remote_names: BTreeSet<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
-        egui::ScrollArea::vertical()
-            .id_salt(("cloud-review-files", owner, report.app_id, opening_frame))
-            .auto_shrink([false, false]).max_height(list_clip.height())
-            .show(&mut list, |ui| {
-                if scroll != 0 { ui.scroll_with_delta(vec2(0.0, -(scroll as f32) * (34.0 * s))); }
-                for c in &report.conflicts {
-                    // Do not ellipsize the object or either timestamp: wrapping
-                    // increases row height inside the scroll viewport instead.
-                    let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
-                    let local = format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size));
-                    let cloud = if remote_names.contains(c.name.as_str()) {
-                        format!("{} · {}", timestamp_label(c.cloud_time), ui::bytes(c.cloud_size))
-                    } else { t!("No cloud copy").to_string() };
-                    ui.columns(3, |columns| {
-                        for (column, value, color) in [(0, name, text), (1, local, dim), (2, cloud, dim)] {
-                            columns[column].add(egui::Label::new(egui::RichText::new(value)
-                                .font(w::font(14.5 * s)).color(color)).wrap().selectable(false));
-                        }
-                    });
-                    ui.separator();
-                }
-            });
+    review_scroller(ui, list_clip, Id::new(("cloud-review-files", owner, report.app_id, opening_frame)),
+        scroll, s, |ui| paint_conflict_content(ui, report, s, text, dim));
+}
+
+fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, s: f32, text: Color32, dim: Color32) {
+    let remote_names: BTreeSet<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
+    for c in &report.conflicts {
+        // Keep full values; wrapping increases row height inside whichever
+        // reading viewport is active instead of hiding part of a timestamp.
+        let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
+        let local = format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size));
+        let cloud = if remote_names.contains(c.name.as_str()) {
+            format!("{} · {}", timestamp_label(c.cloud_time), ui::bytes(c.cloud_size))
+        } else { t!("No cloud copy").to_string() };
+        ui.columns(3, |columns| {
+            for (column, value, color) in [(0, name, text), (1, local, dim), (2, cloud, dim)] {
+                columns[column].add(egui::Label::new(egui::RichText::new(value)
+                    .font(w::font(14.5 * s)).color(color)).wrap().selectable(false));
+            }
+        });
+        ui.separator();
+    }
 }
 
 fn cloud_review_width(view_width: f32, pad: f32, scale: f32) -> f32 {
@@ -2504,6 +2588,125 @@ mod tests {
             out.textures_delta.clear();
         }
         assert!(first_y.is_some() && moved, "controller must scroll the file viewport, not the buttons");
+    }
+
+    #[test]
+    fn w36_cloud_overflow_scrolls_full_note_without_moving_source_or_footer() {
+        let note = "Gerät: sehr langer Gerätename ohne Abkürzung / 2026-12-28 23:59:59 GMT+13:45.                     磁盘副本暂不可用。 Wait for the original request to finish; no save was changed. ".repeat(22);
+        for s in [1.0_f32, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 560.0));
+            let inner = view.shrink(28.0 * s);
+            let footer = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 54.0 * s), inner.max);
+            let mut start = None;
+            let mut stable = None;
+            let mut tail_seen = false;
+            for frame in 0..90 {
+                let mut viewport = Rect::ZERO;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(view), time: Some(frame as f64 / 60.0), ..Default::default()
+                }, |ui| {
+                    let note = ui.painter().layout(note.clone(), w::font(15.5 * s), Color32::WHITE,
+                        inner.width() - 46.0 * s);
+                    assert!(!note.elided);
+                    let body = review_body(inner, inner.top() + 66.0 * s, footer.top(), 16.0 * s,
+                        235.0 * s + note.size().y, 44.0 * s);
+                    let sources = body.source_strip.expect("long notes need the compact layout");
+                    viewport = body.reading;
+                    assert!(review_fully_visible(sources, view) && review_fully_visible(footer, view));
+                    assert!(viewport.bottom() < sources.top() && sources.bottom() < footer.top());
+                    assert_eq!(*stable.get_or_insert((viewport, sources, footer)), (viewport, sources, footer));
+                    ui.painter().rect_filled(sources, 0.0, Color32::BLUE);
+                    ui.painter().rect_filled(footer, 0.0, Color32::RED);
+                    review_scroller(ui, viewport, Id::new("w36-synthetic-overflow"),
+                        if frame == 0 { 0 } else { 3 }, s, |ui| {
+                            let (_, region) = ui.allocate_space(vec2(inner.width() - 20.0 * s, note.size().y + 6.0 * s));
+                            paint_review_note(ui.painter(), region.min, s, "!", note, Color32::WHITE);
+                        });
+                });
+                for shape in &out.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape
+                        && text.galley.job.text == note
+                    {
+                        assert!(!text.galley.elided);
+                        assert!(viewport.contains_rect(shape.clip_rect));
+                        let end = text.pos.y + text.galley.size().y;
+                        let initial = *start.get_or_insert(end);
+                        tail_seen |= end < initial - 1.0 && end <= viewport.bottom() + 1.0
+                            && end >= viewport.top();
+                    }
+                }
+                out.textures_delta.clear();
+                if tail_seen { break; }
+            }
+            assert!(tail_seen, "every wrapped line must be readable with the controls outside the scroll clip at {s}");
+        }
+    }
+
+    #[test]
+    fn w36_cloud_continue_release_cannot_reuse_another_source_or_geometry() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let session = modal.session.as_mut().unwrap();
+        session.click_control(Action(KeepLocalUpload), 11);
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 450.0));
+        let target = Rect::from_center_size(view.center(), vec2(130.0, 45.0));
+        let point = target.center();
+        let presented = Id::new("w36-continue");
+        let event = |pressed| egui::Event::PointerButton {
+            pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let render = |session: &ReviewSession, time, events| {
+            let mut clicked = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(view), time: Some(time), events, focused: true, ..Default::default()
+            }, |ui| {
+                clicked = ui.interact(target, session.pointer_control_id(presented, Continue, target), Sense::click()).clicked();
+            });
+            out.textures_delta.clear();
+            clicked
+        };
+        let old = session.pointer_control_id(presented, Continue, target);
+        assert_ne!(old, session.pointer_control_id(presented, Continue, target.translate(vec2(1.0, 0.0))));
+        assert!(!render(session, 1.0, vec![egui::Event::PointerMoved(point)]));
+        assert!(!render(session, 1.016, vec![event(true)]));
+        session.click_control(Action(UseCloudWithBackup), 12);
+        // ABA within identical geometry still represents a new decision.
+        session.click_control(Action(KeepLocalUpload), 13);
+        assert_ne!(old, session.pointer_control_id(presented, Continue, target));
+        assert!(!render(session, 1.032, vec![event(false)]));
+        assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+        assert!(!render(session, 1.400, vec![event(true)]));
+        assert!(render(session, 1.416, vec![event(false)]));
+        assert_eq!(apply_review_pointer(session, None, false, Some(Continue), 14), Some(KeepLocalUpload));
+        assert!(session.selected_source().is_none());
+    }
+
+    #[test]
+    fn w36_cloud_scrolling_cannot_consume_without_sync_and_b_only_cancels() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let session = modal.session.as_mut().unwrap();
+        session.login_epoch = 7;
+        session.origin = Some(client::LaunchScope {
+            owner: session.owner, login_epoch: 7, app_id: session.app_id, turn: 9, phase: client::LaunchPhase::Cloud,
+        });
+        session.set_focus(Action(PlayWithoutSyncing));
+        assert!(session.can_apply(PlayWithoutSyncing));
+        let visible = [Action(PlayWithoutSyncing), Action(Cancel)];
+        assert_eq!(session.choose_presented_frame_press(
+            &[(Press::A, false), (Press::Scroll(2), false)], 12, true, Some(&visible), || {}), None);
+        let back = session.choose_presented_frame_press(
+            &[(Press::A, false), (Press::B, false)], 13, true, Some(&visible), || {});
+        assert_eq!(apply_review_pointer(session, back, true, Some(Action(PlayWithoutSyncing)), 13), Some(Cancel));
+        assert!(session.resolving.is_none() && session.held_launch.is_some());
+        session.set_focus(Action(PlayWithoutSyncing));
+        assert_eq!(session.choose_presented_frame_press(
+            &[(Press::A, false)], 14, true, Some(&visible), || {}), Some(PlayWithoutSyncing));
     }
 
     #[test]

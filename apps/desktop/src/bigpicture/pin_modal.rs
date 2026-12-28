@@ -170,6 +170,35 @@ impl KeypadCell {
         }
     }
 
+    fn focusable(self, mode: PinInputMode, entered: usize, cooldown: bool) -> bool {
+        match self {
+            Self::SwitchMode | Self::Cancel => true,
+            Self::Digit(_) => mode == PinInputMode::Numeric && !cooldown && entered < MAX_PIN_LEN,
+            Self::Backspace => entered > 0,
+            Self::Confirm => !cooldown && entered >= MIN_PIN_LEN,
+        }
+    }
+
+    fn move_to_focusable(self, dir: Dir, entered: usize, cooldown: bool) -> Self {
+        if cooldown && self == Self::SwitchMode && matches!(dir, Dir::Down) {
+            // The disabled central column cannot otherwise reach Cancel.
+            return Self::Cancel;
+        }
+        let mut next = self;
+        // The whole keypad has 14 cells; bound even a fully blocked cycle.
+        for _ in 0..14 {
+            let step = next.move_dir(dir);
+            if step == next || step == self {
+                break;
+            }
+            if step.focusable(PinInputMode::Numeric, entered, cooldown) {
+                return step;
+            }
+            next = step;
+        }
+        self
+    }
+
     fn id(self) -> Id {
         Id::unique(("bp-pin-cell", self.coords()))
     }
@@ -237,6 +266,27 @@ impl PinClearBatch {
     }
 }
 
+/// The covered launcher focus is safe to retain only in this exact visit.
+#[derive(Clone, Copy)]
+struct PinReturnOrigin {
+    session: Option<PinSessionScope>,
+    visit: u64,
+    viewport: egui::ViewportId,
+    focus: Option<Id>,
+}
+
+impl PinReturnOrigin {
+    fn still_covers(self, current: Self) -> bool {
+        self.session.is_some()
+            && self.session == current.session
+            && self.visit == current.visit
+            && self.viewport == egui::ViewportId::ROOT
+            && self.viewport == current.viewport
+            && self.focus.is_some()
+            && self.focus == current.focus
+    }
+}
+
 /// Native fullscreen gamepad PIN entry modal for Family View / Lock Screen.
 pub(crate) struct PinLockModal {
     purpose: PinModalPurpose,
@@ -260,6 +310,7 @@ pub(crate) struct PinLockModal {
     mandatory_release_frame: Option<u64>,
     // IDs only: never keep entered symbols, credentials or paths in the bookmark.
     opener: Option<(usize, Id, Id)>,
+    return_origin: Option<PinReturnOrigin>,
 }
 
 impl fmt::Debug for PinLockModal {
@@ -306,6 +357,7 @@ impl PinLockModal {
             persist_path: None,
             status_notice: None,
             opener: None,
+            return_origin: None,
             bound_owner: None,
             mandatory: None,
             mandatory_input_fenced: false,
@@ -327,6 +379,7 @@ impl PinLockModal {
         self.wipe_draft();
         self.pending_presses.clear();
         self.clear_batch = PinClearBatch::default();
+        self.return_origin = None;
         if self.mandatory.is_some() {
             self.mandatory_input_fenced = true;
             self.mandatory_release_frame = None;
@@ -341,7 +394,10 @@ impl PinLockModal {
     /// Toggle between Numeric (`0-9`) and Steam Deck Quick-PIN (`A/B/X/Y/LB/RB/LT/RT`) modes.
     pub(crate) fn toggle_input_mode(&mut self) {
         self.input_mode = self.input_mode.toggled();
-        self.focus = KeypadCell::Digit(1);
+        self.focus = match self.input_mode {
+            PinInputMode::Numeric => KeypadCell::Digit(1),
+            PinInputMode::QuickPin => KeypadCell::SwitchMode,
+        };
     }
 
     #[cfg(test)]
@@ -750,6 +806,24 @@ impl PinLockModal {
         }
     }
 
+    // Keep focus on a control the current presentation actually enables.
+    // On cooldown expiry, leave the user's selected control in place.
+    fn keep_focus_visible(&mut self, cooldown: bool) {
+        let entered = self.digits.len();
+        if self.focus.focusable(self.input_mode, entered, cooldown) {
+            return;
+        }
+        self.focus = if cooldown || self.purpose == PinModalPurpose::VerifyToDisable {
+            KeypadCell::Cancel
+        } else if entered == MAX_PIN_LEN {
+            KeypadCell::Confirm
+        } else if self.input_mode == PinInputMode::Numeric {
+            KeypadCell::Digit(1)
+        } else {
+            KeypadCell::SwitchMode
+        };
+    }
+
     /// Process a single controller/keyboard [`Press`] against `ctrl` at `now_secs`.
     pub(crate) fn apply_press(
         &mut self,
@@ -770,8 +844,11 @@ impl PinLockModal {
         match press {
             Press::L3 => self.clear_current_entry(),
             Press::Move(dir) => {
-                self.focus = self.focus.move_dir(dir);
-                (PinModalOutcome::Pending, Some(Cue::FocusMove))
+                let cooldown = self.is_in_cooldown(ctrl, now_secs);
+                let target = self.focus.move_to_focusable(dir, self.digits.len(), cooldown);
+                let cue = (target != self.focus).then_some(Cue::FocusMove);
+                self.focus = target;
+                (PinModalOutcome::Pending, cue)
             }
             Press::X => {
                 let removed = self.backspace();
@@ -912,6 +989,31 @@ impl PinLockModal {
         else { (PinModalOutcome::Pending, None) }
     }
 
+    // Fresh keyboard edit edges are applied in event order. The original
+    // Cancel/Clear precedence is resolved by the host before calling this.
+    fn apply_keyboard_edits(
+        &mut self, events: &[egui::Event], reviewed: bool, ctrl: &PinLockController, now_secs: u64,
+    ) -> Vec<Cue> {
+        let keys = || events.iter().filter_map(pin_keyboard_key);
+        let switch_mode = reviewed && keys().any(|key| key == egui::Key::Tab);
+        let mut cues = Vec::new();
+        if switch_mode {
+            self.toggle_input_mode();
+            cues.push(Cue::FocusMove);
+        }
+        for key in keys() {
+            if key == egui::Key::Backspace {
+                if self.backspace() {
+                    cues.push(Cue::Back);
+                }
+            } else if reviewed && !switch_mode && let Some(digit) = pin_keyboard_digit(key) {
+                let added = self.push_digit(digit, ctrl, now_secs);
+                cues.push(if added { Cue::Confirm } else { Cue::Back });
+            }
+        }
+        cues
+    }
+
     /// Existing status copy shared by both skins; never contains PIN tokens.
     fn display_feedback(&self, danger: Color32, accent: Color32, body_fg: Color32) -> Option<(String, Color32)> {
         match self.feedback {
@@ -977,6 +1079,7 @@ impl PinLockModal {
             return (PinModalOutcome::Pending, Some(if ok { Cue::Confirm } else { Cue::Back }));
         }
         if let Some(cell) = events.clicked_cell {
+            self.focus = cell;
             return self.activate_cell(cell, ctrl, now_secs);
         }
         (PinModalOutcome::Pending, None)
@@ -1013,18 +1116,34 @@ impl PinLockModal {
             bp.focus.by_pointer = false;
             return PinModalOutcome::Cancelled;
         }
+        let covered = PinReturnOrigin {
+            session: PinSessionScope::new(owner, f.app.state.launch_epoch),
+            visit: bp.page_focus_epoch,
+            viewport: ui.ctx().viewport_id(),
+            focus: bp.focus.current,
+        };
+        if self.mandatory.is_none() && self.return_origin.is_none() {
+            self.return_origin = Some(covered);
+        }
         let outcome = self.show_inner(bp, ui, f, ctrl, now_secs, true);
         // The host already consumes status_notice for ConfigureNew. Its Disabled
         // branch uses a generic title, so deliver the failure via its toast queue.
         self.queue_disabled_notice(outcome, &mut bp.pin_pending_toast);
+        let settings_origin = self.opener.is_some();
         if let Some((section, row)) = self.return_row(outcome)
             && bp.page() == super::Page::Settings && bp.settings.restore_pin_row(section, row) {
             bp.focus.current = Some(row);
             bp.focus.by_pointer = false;
         } else if outcome == PinModalOutcome::Cancelled {
-            // The opener vanished or the page changed. Let the current page choose
-            // its default instead of restoring a stale modal/previous-account ID.
-            bp.focus.current = None;
+            let current = PinReturnOrigin {
+                visit: bp.page_focus_epoch,
+                focus: bp.focus.current,
+                ..covered
+            };
+            if settings_origin || !self.return_origin.take().is_some_and(|saved| saved.still_covers(current)) {
+                // A vanished opener or a changed visit must not restore an old ID.
+                bp.focus.current = None;
+            }
             bp.focus.by_pointer = false;
         }
         outcome
@@ -1073,6 +1192,7 @@ impl PinLockModal {
             self.feedback = None;
         }
 
+        self.keep_focus_visible(cooldown_secs > 0);
         let nav_policy = ctx
             .data(|d| d.get_temp::<nav_sound::PlaybackPolicy>(Id::unique("aurora_nav_sound_policy")))
             .unwrap_or(nav_sound::PlaybackPolicy {
@@ -1093,25 +1213,27 @@ impl PinLockModal {
             if outcome == PinModalOutcome::Cancelled { return outcome; }
             // Mandatory Back clears, but never returns before drawing the
             // cover or allows another press/pointer/keyboard event in this batch.
+            self.clear_batch.claim(frame_nr, ctx.input(|i| i.pointer.primary_down()));
+            self.keep_focus_visible(cooldown_secs > 0);
             presses.clear();
             armed = false;
         }
         let full = ui.max_rect().intersect(ctx.content_rect());
         let s = sanitize_scale(f.s);
         let (screen, footer) = clear_control_layout(full, s);
-        // Clear is an independent fixed strip. Do not register a cropped
-        // fragment or transfer a press across viewport/stage changes.
-        let clear = (footer.is_positive() && ui.clip_rect().contains_rect(footer))
-            .then(|| ui.interact(footer, Id::new(("bp-pin-clear-current", opened_frame,
-                std::mem::discriminant(&self.input_mode), self.pin_layout().1,
-                [footer.min.x.to_bits(), footer.min.y.to_bits(), footer.max.x.to_bits(), footer.max.y.to_bits()],
-                ctx.pixels_per_point().to_bits())), Sense::click()));
         let primary_down = ctx.input(|i| i.pointer.primary_down());
         let pointer_blocked = self.clear_batch.blocks_pointer(frame_nr, primary_down);
         let pointer_armed = armed && !pointer_blocked;
-        let clear_clicked = pointer_armed
-            && clear.is_some_and(|response| response.clicked_by(egui::PointerButton::Primary))
-            && ctx.input(|i| i.pointer.interact_pos().is_some_and(|pos| footer.contains(pos)));
+        let pointer_active = ctx.input(|i| i.pointer.delta().length_sq() > 0.0 || i.pointer.any_pressed());
+        let footer_targets = pin_footer_targets(footer, s);
+        let footer_id = Id::new(("bp-pin-footer", opened_frame,
+            std::mem::discriminant(&self.input_mode), self.pin_layout().1,
+            ctx.viewport_id(), ctx.pixels_per_point().to_bits()));
+        let (clear_clicked, footer_cancel) = footer_targets.map_or((false, false), |(clear, cancel)| (
+            pin_footer_clicked(ui, clear, footer_id.with("clear"), pointer_armed),
+            self.mandatory.is_none()
+                && pin_footer_clicked(ui, cancel, footer_id.with("cancel"), pointer_armed),
+        ));
         let clear_requested = ctx.input(|i| pin_clear_requested(armed, clear_clicked, &i.events));
         // Drawing may report an otherwise reviewed layout even with pointer
         // dispatch disabled. It never grants affirmative input to a clear batch.
@@ -1154,13 +1276,13 @@ impl PinLockModal {
                 opened_frame, active: !bp.chat_input_blocked, allow_motion: !reduced_motion, feedback_scroll,
             }))
         } else { None };
-        if steam_view.is_some_and(|(e, _)| e.dismissed_outside || e.clicked_cell == Some(KeypadCell::Cancel)) {
+        if footer_cancel || steam_view.is_some_and(|(e, _)| e.dismissed_outside || e.clicked_cell == Some(KeypadCell::Cancel)) {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
             return self.handle_back();
         }
-        let layout_reviewed = |modal: &Self| steam_view.as_ref().is_none_or(|(_, ready)|
-            *ready && modal.pin_layout() == painted_layout);
+        let layout_reviewed = |modal: &Self| modal.pin_layout() == painted_layout
+            && steam_view.as_ref().is_none_or(|(_, ready)| *ready);
         let reviewed = layout_reviewed(self);
         if let Some(cue) = self.apply_batch_clear(frame_nr, clear_requested, reviewed, cooldown_secs, primary_down) {
             nav_sound::play_with_policy(cue, nav_policy);
@@ -1189,76 +1311,38 @@ impl PinLockModal {
             }
         }
 
-        // Delete was handled before any routing. Ordinary keys still need
-        // the live layout, except for the existing single-symbol Backspace.
+        // Delete was handled before any routing. Continue to ignore key
+        // repeat and preserve standalone Backspace even while unreviewed.
         if armed {
-            let positive_keys = layout_reviewed(self);
-            let mut key_digits = Vec::new();
-            let mut key_backspace = false;
-            let mut key_toggle_mode = false;
-            ctx.input(|i| {
-                for key in i.events.iter().filter_map(pin_keyboard_key) {
-                    if !positive_keys && key != egui::Key::Backspace {
-                        continue;
-                    }
-                    let digit = match key {
-                        egui::Key::Num0 => Some(0),
-                        egui::Key::Num1 => Some(1),
-                        egui::Key::Num2 => Some(2),
-                        egui::Key::Num3 => Some(3),
-                        egui::Key::Num4 => Some(4),
-                        egui::Key::Num5 => Some(5),
-                        egui::Key::Num6 => Some(6),
-                        egui::Key::Num7 => Some(7),
-                        egui::Key::Num8 => Some(8),
-                        egui::Key::Num9 => Some(9),
-                        egui::Key::Backspace => {
-                            key_backspace = true;
-                            None
-                        }
-                        egui::Key::Tab => {
-                            key_toggle_mode = true;
-                            None
-                        }
-                        _ => None,
-                    };
-                    if let Some(d) = digit {
-                        key_digits.push(d);
-                    }
-                }
-            });
-            if key_toggle_mode && layout_reviewed(self) {
-                self.toggle_input_mode();
-                nav_sound::play_with_policy(Cue::FocusMove, nav_policy);
-                ctx.request_repaint();
-            }
-            // A Tab in this batch may already have changed the visible layout.
-            let accept_digits = layout_reviewed(self);
-            for d in key_digits.into_iter().filter(|_| accept_digits) {
-                let ok = self.push_digit(d, ctrl, now_secs);
-                nav_sound::play_with_policy(if ok { Cue::Confirm } else { Cue::Back }, nav_policy);
-                ctx.request_repaint();
-            }
-            if key_backspace && self.backspace() {
-                nav_sound::play_with_policy(Cue::Back, nav_policy);
+            let reviewed = layout_reviewed(self);
+            let cues = ctx.input(|i| self.apply_keyboard_edits(&i.events, reviewed, ctrl, now_secs));
+            for cue in cues {
+                nav_sound::play_with_policy(cue, nav_policy);
                 ctx.request_repaint();
             }
         }
+        self.keep_focus_visible(self.is_in_cooldown(ctrl, now_secs));
 
-        let hint = if self.input_mode == PinInputMode::Numeric { "L3" } else { "←" };
-        let quick = if self.input_mode == PinInputMode::QuickPin { "    → = B" } else { "" };
         ui.painter().rect_filled(footer, CornerRadius::ZERO, f.t.surface);
-        paint::line(ui.painter(), footer.center(), Align2::CENTER_CENTER,
-            &format!("{hint} / Del  {}    B / Esc  {}{quick}", t!("Clear"),
-                if self.mandatory.is_some() { t!("Clear") } else { t!("Cancel") }),
-            w::font_semibold(16.0 * s), f.t.text, footer.width());
+        if let Some((clear, cancel)) = footer_targets {
+            let clear_hint = match painted_layout.0 {
+                PinInputMode::Numeric => "L3 / Del",
+                PinInputMode::QuickPin => "← / Del   → = B",
+            };
+            paint_pin_footer(ui, clear, t!("Clear"), clear_hint, s, f.t.text);
+            let cancel_label = if self.mandatory.is_some() { t!("Clear") } else { t!("Cancel") };
+            paint_pin_footer(ui, cancel, cancel_label, "B / Esc", s, f.t.text);
+        }
         // Neither a claimed batch nor the release of a pre-clear gesture may
         // act on the card, even if its geometry overlaps on a narrow screen.
         let armed = armed && pointer_armed;
         if let Some((events, _)) = steam_view {
             // Hardware may already have switched the page. A pointer intent
             // from that previous layout must not affect the new one.
-            let events = if self.pin_layout() == painted_layout { events } else { Default::default() };
+            let mut events = if self.pin_layout() == painted_layout { events } else { Default::default() };
+            if !pointer_active || self.focus != painted_focus {
+                events.hovered_cell = None;
+            }
             let (outcome, cue) = self.apply_steam_pin_pointer(events, armed, ctrl, now_secs);
             if let Some(cue) = cue {
                 nav_sound::play_with_policy(cue, nav_policy);
@@ -1396,7 +1480,8 @@ impl PinLockModal {
         // Input mode switcher bar (>= 48px height, toggles Numeric 0-9 <-> Quick-PIN gamepad buttons).
         let mode_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), mode_h));
         let mode_resp = ui.interact(mode_rect, KeypadCell::SwitchMode.id(), Sense::click());
-        if armed && mode_resp.hovered() && self.input_mode == PinInputMode::Numeric {
+        if armed && pointer_active && self.focus == painted_focus && mode_resp.hovered()
+            && self.input_mode == PinInputMode::Numeric {
             self.focus = KeypadCell::SwitchMode;
         }
         if mode_resp.clicked() && armed {
@@ -1464,7 +1549,7 @@ impl PinLockModal {
                             KeypadCell::Confirm => !locked_out && self.digits.len() >= MIN_PIN_LEN,
                         };
                         let resp = ui.interact(rect, cell.id(), Sense::click());
-                        if armed && resp.hovered() && enabled {
+                        if armed && pointer_active && self.focus == painted_focus && resp.hovered() && enabled {
                             self.focus = cell;
                         }
                         if resp.clicked() && armed {
@@ -1614,7 +1699,7 @@ impl PinLockModal {
         );
         let confirm_enabled = !locked_out && self.digits.len() >= MIN_PIN_LEN;
         let confirm_resp = ui.interact(confirm_rect, KeypadCell::Confirm.id(), Sense::click());
-        if armed && confirm_resp.hovered() && confirm_enabled {
+        if armed && pointer_active && self.focus == painted_focus && confirm_resp.hovered() && confirm_enabled {
             self.focus = KeypadCell::Confirm;
         }
         if confirm_resp.clicked() && armed {
@@ -1699,6 +1784,22 @@ fn pin_keyboard_key(event: &egui::Event) -> Option<egui::Key> {
     }
 }
 
+fn pin_keyboard_digit(key: egui::Key) -> Option<u8> {
+    Some(match key {
+        egui::Key::Num0 => 0,
+        egui::Key::Num1 => 1,
+        egui::Key::Num2 => 2,
+        egui::Key::Num3 => 3,
+        egui::Key::Num4 => 4,
+        egui::Key::Num5 => 5,
+        egui::Key::Num6 => 6,
+        egui::Key::Num7 => 7,
+        egui::Key::Num8 => 8,
+        egui::Key::Num9 => 9,
+        _ => return None,
+    })
+}
+
 fn pin_clear_requested(armed: bool, footer_clicked: bool, events: &[egui::Event]) -> bool {
     armed && (footer_clicked || events.iter().any(|event| {
         pin_keyboard_key(event) == Some(egui::Key::Delete)
@@ -1715,6 +1816,57 @@ fn clear_control_layout(full: Rect, scale: f32) -> (Rect, Rect) {
     let y = full.bottom() - height;
     (Rect::from_min_max(full.min, pos2(full.right(), y)),
      Rect::from_min_max(pos2(full.left(), y), full.max))
+}
+
+fn pin_footer_targets(footer: Rect, scale: f32) -> Option<(Rect, Rect)> {
+    let gap = (8.0 * scale).clamp(4.0, 16.0);
+    if !footer.is_positive() || footer.width() < 2.0 * MIN_KEYPAD_CELL_PX + gap {
+        return None;
+    }
+    let x = footer.center().x;
+    Some((
+        Rect::from_min_max(footer.min, pos2(x - gap * 0.5, footer.bottom())),
+        Rect::from_min_max(pos2(x + gap * 0.5, footer.top()), footer.max),
+    ))
+}
+
+fn pin_footer_clicked(ui: &Ui, rect: Rect, id: Id, armed: bool) -> bool {
+    if !armed || !ui.clip_rect().contains_rect(rect) {
+        return false;
+    }
+    let geometry = [rect.left().to_bits(), rect.top().to_bits(), rect.right().to_bits(), rect.bottom().to_bits()];
+    ui.interact(rect, id.with(geometry), Sense::click()).clicked_by(egui::PointerButton::Primary)
+        && ui.input(|i| i.pointer.interact_pos().is_some_and(|pos| rect.contains(pos)))
+}
+
+fn pin_footer_galley(
+    p: &egui::Painter, rect: Rect, label: &str, hint: &str, scale: f32, ink: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut size = (16.0 * scale).max(10.0);
+    loop {
+        let mut job = egui::text::LayoutJob::simple(
+            format!("{label}\n{hint}"), w::font_semibold(size), ink, rect.width().max(1.0),
+        );
+        job.wrap.break_anywhere = true;
+        job.halign = egui::Align::Center;
+        let galley = p.layout_job(job);
+        if galley.size().y <= rect.height() || size <= 8.0 {
+            return galley;
+        }
+        size = (size * 0.88).max(8.0);
+    }
+}
+
+fn paint_pin_footer(ui: &Ui, rect: Rect, label: &str, hint: &str, scale: f32, ink: Color32) {
+    let clip = ui.clip_rect().intersect(rect);
+    if !clip.is_positive() {
+        return;
+    }
+    let text = rect.shrink2(vec2(4.0, 1.0));
+    let p = ui.painter().with_clip_rect(clip);
+    let galley = pin_footer_galley(&p, text, label, hint, scale, ink);
+    let pos = Align2::CENTER_CENTER.anchor_size(text.center(), galley.size()).min;
+    p.galley(pos, galley, ink);
 }
 
 fn sanitize_scale(scale: f32) -> f32 {
@@ -2471,6 +2623,113 @@ mod tests {
             assert_eq!(modal.apply_presented_press(Press::B, false, &mut ctrl, 1).0, PinModalOutcome::Cancelled);
             assert_eq!(modal.entered_len(), 0);
         }
+    }
+
+    #[test]
+    fn w36_pin_keyboard_edits_keep_fresh_edges_in_order_and_drop_repeat() {
+        let ctrl = PinLockController::unconfigured();
+        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 1);
+        for n in [1, 2, 3] {
+            assert!(modal.push_digit(n, &ctrl, 1));
+        }
+        let mut held = w21_pin_key_event(egui::Key::Backspace, true);
+        if let egui::Event::Key { repeat, .. } = &mut held {
+            *repeat = true;
+        }
+        let events = [
+            w21_pin_key_event(egui::Key::Backspace, true),
+            w21_pin_key_event(egui::Key::Backspace, false),
+            w21_pin_key_event(egui::Key::Num8, true),
+            w21_pin_key_event(egui::Key::Backspace, true),
+            held,
+            w21_pin_key_event(egui::Key::Backspace, false),
+            w21_pin_key_event(egui::Key::Backspace, true),
+            w21_pin_key_event(egui::Key::Num9, true),
+        ];
+        assert_eq!(modal.apply_keyboard_edits(&events, true, &ctrl, 1).len(), 5);
+        assert!(modal.digits == [PinInputKey::Digit(1), PinInputKey::Digit(9)]);
+        modal.apply_keyboard_edits(
+            &[w21_pin_key_event(egui::Key::Tab, true), w21_pin_key_event(egui::Key::Num4, true)],
+            true, &ctrl, 1,
+        );
+        assert_eq!(modal.input_mode(), PinInputMode::QuickPin);
+        assert_eq!(modal.entered_len(), 2, "no entry on the pre-switch layout");
+        modal.apply_keyboard_edits(
+            &[w21_pin_key_event(egui::Key::Num6, true), w21_pin_key_event(egui::Key::Backspace, true)],
+            false, &ctrl, 1,
+        );
+        assert_eq!(modal.entered_len(), 1, "unreviewed input can only erase");
+    }
+
+    #[test]
+    fn w36_pin_focus_never_lands_on_disabled_confirmation_and_cooldown_keeps_back() {
+        let ctrl = PinLockController::unconfigured();
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 1);
+        modal.focus = KeypadCell::Confirm;
+        modal.keep_focus_visible(false);
+        assert_eq!(modal.focus, KeypadCell::Digit(1));
+        modal.focus = KeypadCell::Backspace;
+        modal.keep_focus_visible(false);
+        assert_eq!(modal.focus, KeypadCell::Digit(1));
+        for _ in 0..MIN_PIN_LEN {
+            assert!(modal.push_digit(1, &ctrl, 1));
+        }
+        modal.focus = KeypadCell::Confirm;
+        assert!(modal.backspace());
+        modal.keep_focus_visible(false);
+        assert_ne!(modal.focus, KeypadCell::Confirm);
+        modal.keep_focus_visible(true);
+        assert_eq!(modal.focus, KeypadCell::Cancel);
+        let mode = modal.focus.move_to_focusable(Dir::Up, 0, true);
+        assert_eq!(mode, KeypadCell::SwitchMode);
+        assert_eq!(mode.move_to_focusable(Dir::Down, 0, true), KeypadCell::Cancel);
+        modal.keep_focus_visible(false);
+        assert_eq!(modal.focus, KeypadCell::Cancel, "expiry does not move focus to an affirmative action");
+    }
+
+    #[test]
+    fn w36_pin_return_focus_is_limited_to_same_signed_visit_and_existing_row() {
+        let origin = PinReturnOrigin {
+            session: PinSessionScope::new(Some(7), 2),
+            visit: 4,
+            viewport: egui::ViewportId::ROOT,
+            focus: Some(Id::new("synthetic-origin")),
+        };
+        assert!(origin.still_covers(origin));
+        for other in [
+            PinReturnOrigin { session: None, ..origin },
+            PinReturnOrigin { session: PinSessionScope::new(Some(7), 3), ..origin },
+            PinReturnOrigin { session: PinSessionScope::new(Some(8), 2), ..origin },
+            PinReturnOrigin { visit: 5, ..origin },
+            PinReturnOrigin { viewport: egui::ViewportId::from_hash_of("synthetic-secondary"), ..origin },
+            PinReturnOrigin { focus: None, ..origin },
+            PinReturnOrigin { focus: Some(Id::new("unrelated-row")), ..origin },
+        ] {
+            assert!(!origin.still_covers(other));
+        }
+    }
+
+    #[test]
+    fn w36_pin_footer_large_text_uses_two_disjoint_fully_visible_targets() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 360.0));
+        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let scale = 1.5;
+            let (body, footer) = clear_control_layout(screen, scale);
+            let (clear, cancel) = pin_footer_targets(footer, scale).unwrap();
+            assert!(footer.contains_rect(clear) && footer.contains_rect(cancel));
+            assert!(clear.right() < cancel.left() && body.bottom() <= footer.top());
+            for (rect, label, hint) in [
+                (clear, "Eingabe für diese Bestätigung vollständig löschen", "← / Del   → = B"),
+                (cancel, "Cancelar y volver a la vista que estaba restringida", "B / Esc"),
+            ] {
+                let text = rect.shrink2(vec2(4.0, 1.0));
+                let galley = pin_footer_galley(ui.painter(), text, label, hint, scale, Color32::WHITE);
+                assert!(galley.size().y <= text.height() && galley.size().x <= text.width() + 1.0);
+                paint_pin_footer(ui, rect, label, hint, scale, Color32::WHITE);
+            }
+        });
+        drop(output.textures_delta);
     }
 
     #[test]

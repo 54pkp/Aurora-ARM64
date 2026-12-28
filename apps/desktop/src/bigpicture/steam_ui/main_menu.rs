@@ -377,6 +377,7 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
         add("resume-game", icons::PLAY, t!("Resume game"), Target::ResumeGame, false);
     }
     add("controller", icons::CONTROLLER, t!("Controller settings"), Target::ControllerSettings(id), false);
+    add("game", icons::INFO, t!("View game details"), Target::GameDetails(id), false);
     add("running-achievements", icons::TROPHY, t!("Achievements"), Target::Achievements(id), false);
     add("running-guides", icons::BOOKS, t!("Guides"), Target::Guides(id), false);
     if running.notes_available {
@@ -403,7 +404,6 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
             }
         }
     }
-    add("game", icons::INFO, t!("View game details"), Target::GameDetails(id), false);
     if running.can_switch_windows {
         add("running-windows", icons::MONITOR, t!("Switch Windows"), Target::SwitchWindows(id), false);
     }
@@ -1352,9 +1352,9 @@ mod tests {
             in_game: true, notes_available: true, recording_available: true, recording: None, can_switch_windows: false,
         };
         let normal = [
-            Target::ResumeGame, Target::ControllerSettings(app), Target::Achievements(app),
-            Target::Guides(app), Target::Notes(app), Target::GameRecording(app),
-            Target::GameDetails(app), Target::ExitGame(app),
+            Target::ResumeGame, Target::ControllerSettings(app), Target::GameDetails(app),
+            Target::Achievements(app), Target::Guides(app), Target::Notes(app),
+            Target::GameRecording(app), Target::ExitGame(app),
         ];
         let targets = |r: &MainMenuRunningGame| {
             build_running_game_rows(r).into_iter().map(|r| r.target).collect::<Vec<_>>()
@@ -1363,7 +1363,10 @@ mod tests {
         running.notes_available = false;
         assert!(!targets(&running).contains(&Target::Notes(app)));
         running.recording_available = false;
-        assert!(!targets(&running).contains(&Target::GameRecording(app)));
+        assert_eq!(targets(&running).as_slice(), &[
+            Target::ResumeGame, Target::ControllerSettings(app), Target::GameDetails(app),
+            Target::Achievements(app), Target::Guides(app), Target::ExitGame(app),
+        ]);
         running.notes_available = true;
         running.recording_available = true;
         running.in_game = false;
