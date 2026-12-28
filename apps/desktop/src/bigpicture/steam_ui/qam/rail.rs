@@ -97,18 +97,60 @@ pub(crate) fn compute_calibrated_qam_layout(
         is_ingame_drawer,
         pixels_per_point,
     );
-    (
-        QamLayout {
-            bounds: g.bounds,
-            panel_rect: g.panel_rect,
-            rail_rect: g.rail_rect,
-            divider_x: g.divider_x,
-            content_pane: g.content_pane,
-            header_rect: g.header_rect,
-            viewport: g.viewport,
-        },
-        cal_scale,
-    )
+    (QamLayout::from_shell(g), cal_scale)
+}
+
+/// Launcher composition has two rectangles: the full output in egui points
+/// (scale reference) and the area ROOT reserved between its shared chrome bars
+/// (paint, scrim, scroll and hit bounds). They are from the same layout pass.
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) struct LauncherQamFrame {
+    pub full: Rect,
+    pub body: Rect,
+    pub picture_scale: f32,
+    pub auto_view: bool,
+}
+
+impl LauncherQamFrame {
+    pub(in crate::bigpicture) fn layout(
+        self,
+        pixels_per_point: f32,
+        ui_text_scale_pct: u8,
+        high_contrast: bool,
+        extent: f32,
+    ) -> (QamLayout, f32) {
+        use super::panel_paint::{REFERENCE_DPR, compute_steam_qam_layout, sanitize_scale};
+
+        let picture = sanitize_scale(self.picture_scale);
+        let base = if self.auto_view && !high_contrast
+            && primitives::rect_is_finite(self.full) && self.full.is_positive()
+            && pixels_per_point.is_finite() && pixels_per_point > 0.0
+        {
+            // The full output is already in logical points. The 1080p
+            // reference in physical pixels converts to points just once,
+            // including the historical one-physical-pixel-per-CSS floor.
+            let fit = (self.full.width() / 1920.0).min(self.full.height() / 1080.0);
+            (fit * REFERENCE_DPR).max(pixels_per_point.recip())
+        } else {
+            picture
+        };
+        let scale = if high_contrast {
+            picture
+        } else {
+            sanitize_scale(base * f32::from(ui_text_scale_pct.clamp(75, 200)) / 100.0)
+        };
+        let bounds = if primitives::rect_is_finite(self.full)
+            && primitives::rect_is_finite(self.body)
+        {
+            self.body.intersect(self.full)
+        } else {
+            Rect::ZERO
+        };
+        // The live ROOT footer and header are already excluded. In
+        // particular, do not back-solve the output height from this strip.
+        let shell = compute_steam_qam_layout(bounds, 0.0, 0.0, scale, extent, false);
+        (QamLayout::from_shell(shell), scale)
+    }
 }
 
 /// Compute vertically centered `64 CSS px` (`91px` @ 1.42×) rail slots using the shared
@@ -142,6 +184,18 @@ pub(crate) struct QamLayout {
 }
 
 impl QamLayout {
+    fn from_shell(shell: super::panel_paint::QamShellGeometry) -> Self {
+        Self {
+            bounds: shell.bounds,
+            panel_rect: shell.panel_rect,
+            rail_rect: shell.rail_rect,
+            divider_x: shell.divider_x,
+            content_pane: shell.content_pane,
+            header_rect: shell.header_rect,
+            viewport: shell.viewport,
+        }
+    }
+
     pub(crate) fn visible_panel(self) -> Rect {
         self.panel_rect.intersect(self.bounds)
     }
@@ -648,6 +702,70 @@ mod tests {
                 assert!(focus.moved);
             });
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn w42_launcher_auto_uses_full_output_and_exact_chrome_bounds() {
+        let near = |actual: f32, expected: f32| {
+            assert!((actual - expected).abs() < 0.2, "{actual} != {expected}");
+        };
+        for ppp in [1.0_f32, 1.42, 2.0] {
+            let full = Rect::from_min_size(pos2(23.0, 17.0), vec2(1920.0 / ppp, 1080.0 / ppp));
+            // Both former Home chrome and stock chrome must be used exactly,
+            // never as inputs to QAM scale or a second subtraction.
+            for (top, footer) in [(46.0, 48.0), (57.0, 59.0)] {
+                let body = Rect::from_min_max(
+                    pos2(full.left(), full.top() + top / ppp),
+                    pos2(full.right(), full.bottom() - footer / ppp),
+                );
+                for raw in [1.15, 1.38, 1.90] {
+                    let frame = LauncherQamFrame { full, body, picture_scale: raw / ppp, auto_view: true };
+                    for extent in [0.0_f32, 0.5, 1.0] {
+                        let (layout, scale) = frame.layout(ppp, 100, false, extent);
+                        near(scale * ppp, 1.42);
+                        near(layout.panel_rect.width() * ppp, 492.03);
+                        near(layout.rail_rect.width() * ppp, 67.45);
+                        near((layout.panel_rect.left() - full.left()) * ppp, 1920.0 - 492.03 * extent);
+                        near(layout.visible_panel().width().max(0.0) * ppp, 492.03 * extent);
+                        assert_eq!(layout.bounds, body);
+                        assert_eq!(layout.panel_rect.top(), body.top());
+                        assert_eq!(layout.panel_rect.bottom(), body.bottom());
+                        assert_eq!(layout.rail_rect.right(), layout.content_pane.left());
+                        assert_eq!(layout.header_rect.bottom(), layout.viewport.top());
+                        assert!(layout.viewport.bottom() < body.bottom());
+                        let slots = compute_calibrated_rail_slots(layout.rail_rect, &[0, 1, 2, 3, 4, 5, 6], scale);
+                        assert!(slots.iter().all(|slot| layout.rail_rect.expand(0.001).contains_rect(slot.rect)));
+                        let scrim = super::super::panel_paint::qam_exposed_backdrop(layout.bounds, layout.panel_rect);
+                        assert_eq!(scrim.right(), layout.panel_rect.left());
+                        assert_eq!(scrim.bottom(), body.bottom());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w42_launcher_manual_view_text_contrast_and_aspect_remain_independent() {
+        let near = |actual: f32, expected: f32| {
+            assert!((actual - expected).abs() < 0.002, "{actual} != {expected}");
+        };
+        let ppp = 1.6;
+        for (w, h, auto_scale) in [(1920.0, 1080.0, 1.42), (2560.0, 1080.0, 1.42), (1280.0, 720.0, 1.0)] {
+            let full = Rect::from_min_size(Pos2::ZERO, vec2(w / ppp, h / ppp));
+            let body = full.shrink(30.0);
+            let auto = LauncherQamFrame { full, body, picture_scale: 1.38 / ppp, auto_view: true };
+            let manual_100 = LauncherQamFrame { auto_view: false, ..auto };
+            let manual_150 = LauncherQamFrame { picture_scale: 2.07 / ppp, ..manual_100 };
+            near(auto.layout(ppp, 100, false, 1.0).1 * ppp, auto_scale);
+            near(auto.layout(ppp, 125, false, 1.0).1 * ppp, auto_scale * 1.25);
+            near(manual_100.layout(ppp, 100, false, 1.0).1 * ppp, 1.38);
+            near(manual_150.layout(ppp, 100, false, 1.0).1 * ppp, 2.07);
+            near(manual_150.layout(ppp, 125, false, 1.0).1 * ppp, 2.07 * 1.25);
+            let (contrast, scale) = auto.layout(ppp, 150, true, 1.0);
+            near(scale * ppp, 1.38);
+            assert_eq!(contrast.bounds, body);
+            assert_eq!(contrast.panel_rect.right(), body.right());
         }
     }
 
