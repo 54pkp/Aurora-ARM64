@@ -5577,7 +5577,8 @@ fn draw_properties_inner(
                         }
                     }
 
-                    if let Some(rep) = report
+                    // Retain the actual same-frame Review admission for the later rollback gate.
+                    let conflict_act = if let Some(rep) = report
                         .as_ref()
                         .filter(|r| !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some())
                     {
@@ -5638,7 +5639,8 @@ fn draw_properties_inner(
                                 ui.ctx().request_repaint();
                             }
                         }
-                    }
+                        conflict_act
+                    } else { false };
 
                     if let Some(receipt) =
                         client::cloud::latest_backup(id, f.app.state.steam_id)

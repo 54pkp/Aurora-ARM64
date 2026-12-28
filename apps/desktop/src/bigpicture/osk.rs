@@ -2858,7 +2858,7 @@ pub fn draw_overlay(
             }
             draw_panel(
                 state, panel_ui, t, effective_s, screen, panel, dock_top, key_h, master_h, gap, pad_y, steam_metrics,
-                now, go_label, input, shortcut, armed, passive_offset,
+                now, go_label, input, shortcut, armed, physical_draft, passive_offset,
             )
         })
         .inner
@@ -2915,6 +2915,8 @@ fn draw_panel(
     input: OskInput,
     mut shortcut: Option<OverlayAction>,
     armed: bool,
+    // The same frame sampled at draw_overlay before controller dispatch.
+    physical_draft: bool,
     passive_offset: Option<egui::Vec2>,
 ) -> Vec<OverlayAction> {
     let (grid_left, grid_w, bottom_pad, gap_x) = if let Some(g) = steam_metrics {

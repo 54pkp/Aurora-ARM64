@@ -4405,6 +4405,7 @@
 "Battery at 10% — plug in soon" = "Batterie à 10 % — branchez bientôt l'appareil"
 "Critical battery" = "Batterie critique"
 "Battery at 5% — sleeping in 15 seconds" = "Batterie à 5 % — mise en veille dans 15 secondes"
+"Critical battery — sleeping in {secs}s" = "Batterie critique — mise en veille dans {secs} s"
 "Betas" = "Bêtas"
 "Another operation is in progress. Please wait." = "Une autre opération est en cours. Veuillez patienter."
 "Go online to sync Steam Cloud saves." = "Passez en ligne pour synchroniser les sauvegardes Steam Cloud."

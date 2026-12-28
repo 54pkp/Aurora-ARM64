@@ -4514,6 +4514,7 @@
 "Battery at 10% — plug in soon" = "Заряд батареи 10% — скоро потребуется зарядка"
 "Critical battery" = "Критический уровень заряда"
 "Battery at 5% — sleeping in 15 seconds" = "Заряд батареи 5% — переход в сон через 15 секунд"
+"Critical battery — sleeping in {secs}s" = "Критический уровень заряда — переход в сон через {secs} с"
 "Betas" = "Бета-версии"
 "Another operation is in progress. Please wait." = "Выполняется другая операция. Пожалуйста, подождите."
 "Go online to sync Steam Cloud saves." = "Перейдите в сеть для синхронизации сохранений Steam Cloud."
