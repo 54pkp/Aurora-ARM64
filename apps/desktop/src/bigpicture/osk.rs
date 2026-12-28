@@ -1475,21 +1475,43 @@ fn osk_cluster_spans(text: &str) -> Vec<(usize, usize)> {
             0xe0020..=0xe007f | 0xe0100..=0xe01ef)
     }
     fn regional(c: char) -> bool { matches!(c as u32, 0x1f1e6..=0x1f1ff) }
+    // Retain the existing common pictograph coverage, including the two
+    // newer head-shake sequence arrows (U+2194/U+2195). RI and modifiers
+    // have their own rules, and are not standalone pictograph prefixes.
+    fn pictographic(c: char) -> bool {
+        !extend(c) && !regional(c)
+            && matches!(c as u32, 0x2194..=0x2195 | 0x2300..=0x27ff | 0x1f000..=0x1faff)
+    }
     let mut spans = Vec::new();
     let mut start = 0;
     let mut count = 0;
     let mut prior: Option<char> = None;
     let mut ri = 0usize;
+    // GB11 shape for the supported subset: pictograph Extend* ZWJ
+    // pictograph. The joiner alone is not proof of a pictographic prefix.
+    // A+ZWJ+emoji must not eat the ordinary A when deleting the emoji.
+    let mut pictograph_prefix = false;
+    let mut pictograph_zwj = false;
     for (i, c) in text.chars().enumerate() {
         let joins = prior.is_some_and(|p| {
             (p == '\r' && c == '\n')
                 || (!p.is_control() && !c.is_control()
-                    && (extend(c) || c == '\u{200d}' || (p == '\u{200d}' && matches!(c as u32, 0x2300..=0x27ff | 0x1f000..=0x1faff))
+                    && (extend(c) || c == '\u{200d}' || (p == '\u{200d}' && pictograph_zwj && pictographic(c))
                         || (regional(p) && regional(c) && ri % 2 == 1)))
         });
         if i > 0 && !joins {
             spans.push((start, i));
             start = i;
+            pictograph_prefix = false;
+        }
+        if c == '\u{200d}' {
+            pictograph_zwj = pictograph_prefix;
+            pictograph_prefix = false;
+        } else {
+            pictograph_zwj = false;
+            if !extend(c) {
+                pictograph_prefix = pictographic(c);
+            }
         }
         ri = if regional(c) { ri + 1 } else { 0 };
         prior = Some(c);
@@ -8270,6 +8292,100 @@ mod tests {
         assert!(insert_text_at_caret_with_linebreaks(&mut state, &mut text, "\n", Some(3), false, true));
         assert_eq!(text, "e\u{301}\n");
         assert!(!insert_text_at_caret(&mut state, &mut text, "\n", None, false));
+    }
+
+    #[test]
+    fn w25_head_shake_zwj_editing_uses_one_whole_scalar_cluster() {
+        use OverlayAction::{Backspace, CaretLeft, CaretRight, ForwardDelete};
+        let cases = [
+            "\u{1f642}\u{200d}\u{2194}\u{fe0f}",
+            "\u{1f642}\u{200d}\u{2195}\u{fe0f}",
+            // Existing independent examples also exercise an Extend* prefix,
+            // regional pairing, and CRLF after tightening the ZWJ context.
+            "\u{1f469}\u{1f3fd}\u{200d}\u{1f4bb}",
+            "\u{1f44b}\u{1f3fd}", "\u{1f1fa}\u{1f1f8}", "\r\n",
+        ];
+        for cluster in cases {
+            let whole = format!("甲{cluster}乙");
+            let end = 1 + cluster.chars().count();
+            assert_eq!(osk_cluster_spans(&whole), [(0, 1), (1, end), (end, end + 1)]);
+            let mut state = OskState::default();
+            // Every scalar index inside an existing cluster, not merely its
+            // usual end, resolves to the same whole left/right/delete span.
+            for caret in 1..end {
+                let mut text = whole.clone();
+                state.caret = caret;
+                apply_overlay_action(&mut state, &mut text, CaretRight, None, false);
+                assert_eq!((text.as_str(), state.caret), (whole.as_str(), end));
+                apply_overlay_action(&mut state, &mut text, CaretLeft, None, false);
+                assert_eq!(state.caret, 1);
+                state.caret = caret;
+                assert!(apply_overlay_action(&mut state, &mut text, ForwardDelete, None, false).changed);
+                assert_eq!((text.as_str(), state.caret), ("甲乙", 1));
+                assert!(!text.contains('\u{200d}'));
+            }
+            for caret in 2..=end {
+                let mut text = whole.clone();
+                state.caret = caret;
+                apply_overlay_action(&mut state, &mut text, CaretLeft, None, false);
+                assert_eq!(state.caret, 1);
+                state.caret = caret;
+                assert!(apply_overlay_action(&mut state, &mut text, Backspace, None, false).changed);
+                assert_eq!((text.as_str(), state.caret), ("甲乙", 1));
+                assert!(!text.contains('\u{200d}'));
+            }
+        }
+    }
+
+    #[test]
+    fn w25_head_shake_paste_limit_atomic_and_nonpictographic_zwj_boundary() {
+        use OverlayAction::{Backspace, CaretLeft, CaretRight, ForwardDelete};
+        for cluster in ["\u{1f642}\u{200d}\u{2194}\u{fe0f}", "\u{1f642}\u{200d}\u{2195}\u{fe0f}"] {
+            let mut state = OskState::default();
+            let mut text = "旧".into();
+            state.selected_all = true;
+            state.caret = 1;
+            assert!(!insert_text_at_caret(&mut state, &mut text, cluster, Some(3), false));
+            assert_eq!((text.as_str(), state.caret, state.selected_all), ("旧", 1, true));
+            assert!(insert_text_at_caret(&mut state, &mut text, cluster, Some(4), false));
+            assert_eq!((text.as_str(), state.caret, state.selected_all), (cluster, 4, false));
+            assert!(apply_overlay_action(&mut state, &mut text, Backspace, None, false).changed);
+            assert_eq!((text.as_str(), state.caret), ("", 0));
+        }
+        let mut state = OskState::default();
+        let mut text = "甲\u{2194}\u{2195}\u{fe0f}乙".to_owned();
+        assert_eq!(osk_cluster_spans(&text), [(0, 1), (1, 2), (2, 4), (4, 5)]);
+        state.caret = 1;
+        apply_overlay_action(&mut state, &mut text, CaretRight, None, false);
+        assert_eq!(state.caret, 2); // independent horizontal arrow
+        apply_overlay_action(&mut state, &mut text, CaretRight, None, false);
+        assert_eq!(state.caret, 4); // independent vertical arrow plus VS16
+        apply_overlay_action(&mut state, &mut text, CaretLeft, None, false);
+        assert_eq!(state.caret, 2);
+        assert!(apply_overlay_action(&mut state, &mut text, ForwardDelete, None, false).changed);
+        assert_eq!(text, "甲\u{2194}乙");
+        assert!(apply_overlay_action(&mut state, &mut text, Backspace, None, false).changed);
+        assert_eq!(text, "甲乙");
+
+        // UAX GB11 requires a pictographic prefix before ZWJ: the ordinary
+        // A and its trailing joiner are not the laptop or arrow cluster.
+        for suffix in ["\u{1f4bb}", "\u{2194}\u{fe0f}", "\u{2195}\u{fe0f}"] {
+            text = format!("A\u{200d}{suffix}");
+            assert_eq!(osk_cluster_spans(&text), [(0, 2), (2, text.chars().count())]);
+            state.caret = text.chars().count();
+            assert!(apply_overlay_action(&mut state, &mut text, Backspace, None, false).changed);
+            assert_eq!((text.as_str(), state.caret), ("A\u{200d}", 2));
+            assert!(apply_overlay_action(&mut state, &mut text, Backspace, None, false).changed);
+            assert!(text.is_empty());
+            assert_eq!(state.caret, 0);
+        }
+        text = "甲A乙".into();
+        state.caret = 0;
+        for expected in 1..=3 {
+            apply_overlay_action(&mut state, &mut text, CaretRight, None, false);
+            assert_eq!(state.caret, expected);
+        }
+        assert_eq!(text, "甲A乙");
     }
 
     #[test]

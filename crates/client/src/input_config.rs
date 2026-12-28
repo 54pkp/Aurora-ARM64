@@ -376,6 +376,7 @@ struct ActionRuntime {
     native: HashMap<u32, RuntimeActionReceipt>,
     legacy: HashMap<u32, RuntimeActionReceipt>,
     virtual_write: Option<VirtualActionWrite>,
+    native_write:Option<NativeWriteReceipt>,
 }
 static ACTION_RUNTIME: OnceLock<Mutex<ActionRuntime>> = OnceLock::new();
 static ACTIVE_ACTIVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1737,6 +1738,89 @@ impl BackPaddleBindings {
     }
 }
 
+/// The editor's twenty independently addressable sources. The variant includes
+/// side and slot; UI row offsets are never wire identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+#[repr(u8)]
+pub enum NativeSource {
+    LtFull, LtSoft, RtFull, RtSoft, LeftStickClick, LeftStickTouch, RightStickClick, RightStickTouch,
+    LeftPadClick, LeftPadTouch, LeftPadUp, LeftPadDown, LeftPadLeft, LeftPadRight,
+    RightPadClick, RightPadTouch, RightPadUp, RightPadDown, RightPadLeft, RightPadRight,
+}
+impl NativeSource {
+    pub const ROWS:[Self;20]=[Self::LtFull,Self::LtSoft,Self::RtFull,Self::RtSoft,
+        Self::LeftStickClick,Self::LeftStickTouch,Self::RightStickClick,Self::RightStickTouch,
+        Self::LeftPadClick,Self::LeftPadTouch,Self::LeftPadUp,Self::LeftPadDown,Self::LeftPadLeft,Self::LeftPadRight,
+        Self::RightPadClick,Self::RightPadTouch,Self::RightPadUp,Self::RightPadDown,Self::RightPadLeft,Self::RightPadRight];
+    pub fn bit(self)->u32 {1u32 << self as u8}
+    pub fn inherited_label(self)->&'static str {
+        match self { Self::LtFull => "LT (analog)", Self::RtFull => "RT (analog)",
+            Self::LeftStickClick => "L3", Self::RightStickClick => "R3", _ => "Unbound" }
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum NativeTarget { Unbound,A,B,X,Y,Lb,Rb,L3,R3,Start,Back,Up,Down,Left,Right,Lt,Rt }
+impl NativeTarget {
+    pub const CHOICES:[Self;17]=[Self::Unbound,Self::A,Self::B,Self::X,Self::Y,Self::Lb,Self::Rb,
+        Self::L3,Self::R3,Self::Start,Self::Back,Self::Up,Self::Down,Self::Left,Self::Right,Self::Lt,Self::Rt];
+    pub fn label(self)->&'static str { match self { Self::Unbound=>"Unbound",Self::A=>"A",Self::B=>"B",
+        Self::X=>"X",Self::Y=>"Y",Self::Lb=>"LB",Self::Rb=>"RB",Self::L3=>"L3",Self::R3=>"R3",Self::Start=>"Start",
+        Self::Back=>"Back",Self::Up=>"Up",Self::Down=>"Down",Self::Left=>"Left",Self::Right=>"Right",Self::Lt=>"LT",Self::Rt=>"RT" } }
+    pub(crate) fn mask(self)->u16 {match self {Self::A=>0x1000,Self::B=>0x2000,Self::X=>0x4000,Self::Y=>0x8000,
+        Self::Lb=>0x0100,Self::Rb=>0x0200,Self::L3=>0x0040,Self::R3=>0x0080,Self::Start=>0x0010,Self::Back=>0x0020,
+        Self::Up=>1,Self::Down=>2,Self::Left=>4,Self::Right=>8,_=>0}}
+}
+#[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub struct NativeBindingGroup {
+    pub scope:serde_json::Value,
+    pub entries:BTreeMap<NativeSource,NativeTarget>,
+}
+impl NativeBindingGroup {
+    pub fn validate(app: AppId, groups:&[Self])->bool {
+        app != 0 && groups.len()<=128 && groups.iter().enumerate().all(|(i,g)| {
+            let s=&g.scope;
+            !g.entries.is_empty() && g.entries.len()<=20 && !groups[..i].iter().any(|p|p.scope==*s)
+                && s.get("game").and_then(|v|v.as_u64())==Some(u64::from(app))
+                && s.get("account").and_then(|v|v.as_u64()).is_some_and(|a|a>0 && a<=u64::from(u32::MAX))
+                && s.get("layout_sha256").and_then(|v|v.as_str()).is_some_and(|h|h.len()==64 && h.bytes().all(|b|b.is_ascii_hexdigit()))
+                && s.get("choice").is_some_and(|v|serde_json::from_value::<BindingChoice>(v.clone()).is_ok())
+                && s.get("device").is_none_or(|d| d.get("id").and_then(|v|v.as_str()).is_some_and(|id|!id.is_empty())
+                    && matches!(d.get("backend").and_then(|v|v.as_str()),Some("SDL3"|"XInput"|"evdev"|"js")))
+                && match (s.get("set"),s.get("index")) { (None,None)=>true, (Some(name),Some(index))=>
+                    name.as_str().is_some_and(|s|!s.is_empty()) && index.as_u64().is_some(), _=>false }
+        })
+    }
+    pub fn set(app:AppId,groups:&mut Vec<Self>,scope:&serde_json::Value,source:NativeSource,target:Option<NativeTarget>)->bool {
+        let mut next=groups.clone();
+        if let Some(pos)=next.iter().position(|group|&group.scope==scope) {
+            if let Some(t)=target {next[pos].entries.insert(source,t);} else {next[pos].entries.remove(&source);}
+            if next[pos].entries.is_empty(){next.remove(pos);}
+        } else if let Some(t)=target {next.push(Self{scope:scope.clone(),entries:BTreeMap::from([(source,t)])});}
+        if !Self::validate(app,&next){return false;}
+        *groups=next; true
+    }
+    pub fn readback(path:&Path,app:AppId,expected:&[Self])->bool {
+        let Ok(raw)=storage::read_file(path) else{return false;};
+        let Ok(doc)=serde_json::from_str::<serde_json::Value>(&raw) else{return false;};
+        if doc.get("schema_version").and_then(|v|v.as_u64())!=Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)){return false;}
+        let Some(entry)=doc.get("games").and_then(|g|g.get(app.to_string())) else{return false;};
+        let actual=Self::from_entry(app,entry);
+        let equal=actual.as_deref()==Some(expected);
+        if equal && let Some(cache)=GAME_CONTROLLER_CONFIG_CACHE.get() && let Ok(mut guard)=cache.lock() {
+            // Same-size edits within a coarse filesystem clock tick are still new.
+            guard.path=None;guard.last_checked=None;guard.readback_generation=guard.readback_generation.wrapping_add(1);
+        }
+        equal
+    }
+    fn from_entry(app:AppId,entry:&serde_json::Value)->Option<Vec<Self>>{
+        let groups=match entry.get("native_bindings"){Some(v)=>serde_json::from_value(v.clone()).ok()?,None=>vec![]};
+        Self::validate(app,&groups).then_some(groups)
+    }
+}
+
 /// Per-game controller runtime overrides loaded read-only from `game_controller_config.json`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -1848,6 +1932,7 @@ struct CachedGameControllerConfigs {
     scoped_games: std::collections::BTreeSet<AppId>,
     action_only_games: std::collections::BTreeSet<AppId>,
     identities: BTreeMap<AppId, Vec<serde_json::Value>>,
+    native_groups: BTreeMap<AppId,Vec<NativeBindingGroup>>,
     readback_generation: u64,
     paddle_poll: Option<(AppId, u64, Instant)>,
 }
@@ -1898,6 +1983,9 @@ impl CachedGameControllerConfigs {
                 }
                 Some((app, identities))
             }).collect()).unwrap_or_default();
+        self.native_groups=parsed.as_ref().filter(|doc|doc.get("schema_version").and_then(|v|v.as_u64())==Some(u64::from(GAME_CONTROLLER_CONFIG_SCHEMA_VERSION))).and_then(|doc|doc.get("games")?.as_object())
+            .map(|games|games.iter().filter_map(|(key,v)|{let app=key.parse().ok()?;
+                let groups=NativeBindingGroup::from_entry(app,v)?;(!groups.is_empty()).then_some((app,groups))}).collect()).unwrap_or_default();
         self.store = parsed.and_then(|doc| serde_json::from_value::<GameControllerRuntimeStore>(doc).ok())
             .filter(|s| s.schema_version == GAME_CONTROLLER_CONFIG_SCHEMA_VERSION)
             .map(|mut s| { s.games.remove(&0); s }).unwrap_or_default();
@@ -2047,6 +2135,64 @@ fn active_game_controller_config_scoped(current:&CurrentAction,identity: &serde_
     Some(config)
 }
 
+/// A lookup never uses an identity from the setting as its own proof. The game
+/// foreground and layout digest come from the active launch, the device from
+/// the sole SDL handle and (when selected) the action set from the scoped handoff.
+pub(crate) struct NativeRoute {
+    current:CurrentAction,scope:serde_json::Value,
+    pub generation:(u64,u64,u64,u64),
+    pub entries:BTreeMap<NativeSource,NativeTarget>,
+}
+struct NativeWriteReceipt {
+    scope:serde_json::Value, sources:u32, generation:(u64,u64,u64,u64), at:Instant,
+}
+impl NativeRoute {
+    fn same_foreground(&self,runtime:&ActionRuntime)->bool {
+        foreground_current(runtime,self.current.proof.app,Instant::now())
+            .is_some_and(|current|same_publication(&current,&self.current))
+    }
+    pub(crate) fn still_current(&self)->bool {
+        if game_config_cache().lock().map_or(true,|g|g.readback_generation!=self.generation.3){return false;}
+        action_runtime().lock().is_ok_and(|runtime|self.same_foreground(&runtime))
+    }
+    pub(crate) fn receipt(&self,sources:u32) {
+        if sources==0{return;}
+        let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+        if self.same_foreground(&runtime) {
+            runtime.native_write=Some(NativeWriteReceipt{scope:self.scope.clone(),sources,generation:self.generation,at:Instant::now()});
+        }
+    }
+}
+/// True only for a fresh, attributable kernel transition on the same active
+/// game/layout/device. Absence means "not witnessed", not proof of failure.
+pub fn native_binding_written(app:AppId,scope:&serde_json::Value,source:NativeSource)->bool {
+    if app==0 || active_game_app_id()!=app{return false;}
+    let Some(generation)=GAME_CONTROLLER_CONFIG_CACHE.get().and_then(|m|m.try_lock().ok()).map(|g|g.readback_generation) else{return false;};
+    let Some(runtime)=ACTION_RUNTIME.get().and_then(|m|m.try_lock().ok()) else{return false;};
+    let Some(w)=runtime.native_write.as_ref() else{return false;};
+    let Some(current)=foreground_current(&runtime,app,Instant::now()) else{return false;};
+    w.scope==*scope && (w.sources & source.bit())!=0 && fresh(w.at,Instant::now(),SDL_READY_MAX_AGE) &&
+        w.generation==(current.active_epoch,current.launch.key.instance,current.proof.revision,generation)
+}
+pub(crate) fn native_route(app:AppId,device:Option<&serde_json::Value>,selection:&ScopedActionSet)->Option<NativeRoute>{
+    let device=device.filter(|d|valid_sdl_device(d))?;
+    if app==0 || matches!(selection,ScopedActionSet::Unavailable){return None;}
+    // runtime_action_set_for_device in this poll has refreshed the file cache.
+    if !game_config_cache().lock().ok()?.native_groups.contains_key(&app){return None;}
+    let current=current_action_publication(app)?;
+    let scope=match selection {
+        ScopedActionSet::Ready(_,stamp) if same_publication(&stamp.current,&current) &&
+            stamp.identity.get("device")==Some(device)=>stamp.identity.clone(),
+        ScopedActionSet::Legacy=>serde_json::json!({"account":current.proof.account,"game":app,
+            "choice":current.proof.choice,"layout_sha256":current.proof.digest,"device":device}),
+        _=>return None,
+    };
+    let guard=game_config_cache().lock().ok()?;
+    let group=guard.native_groups.get(&app)?.iter().find(|g|g.scope==scope)?;
+    Some(NativeRoute{generation:(current.active_epoch,current.launch.key.instance,current.proof.revision,guard.readback_generation),
+        entries:group.entries.clone(),scope,current})
+}
+
 pub(crate) enum ScopedActionSet {
     Legacy,
     Unavailable,
@@ -2130,6 +2276,30 @@ pub(crate) fn runtime_action_set_for_device(app: AppId, device: Option<&serde_js
 pub fn active_game_controller_config() -> Option<GameControllerRuntimeConfig> {
     let app_id = active_game_app_id();
     game_controller_config(app_id)
+}
+
+
+#[cfg(test)]
+mod w25_native_scope_tests {
+    use super::*;
+    #[test]
+    fn source_slot_roundtrip_clear_without_crossing_device_or_layout() {
+        let scope=serde_json::json!({"account":7,"game":42,"choice":BindingChoice::Auto,"layout_sha256":"b".repeat(64),
+            "device":{"backend":"SDL3","id":"a","slot":0,"transport":"Wired","vendor":1,"product":2}});
+        let mut other=scope.clone();other["device"]["id"]="b".into();
+        let mut groups=Vec::new();
+        for source in NativeSource::ROWS {assert!(NativeBindingGroup::set(42,&mut groups,&scope,source,Some(NativeTarget::A)));}
+        assert!(NativeBindingGroup::set(42,&mut groups,&other,NativeSource::LeftPadTouch,Some(NativeTarget::Rt)));
+        let raw=serde_json::to_vec(&groups).unwrap();let mut copy:Vec<NativeBindingGroup>=serde_json::from_slice(&raw).unwrap();assert_eq!(copy,groups);
+        assert!(NativeBindingGroup::set(42,&mut copy,&scope,NativeSource::LeftPadTouch,None));
+        assert_eq!(copy[0].entries.len(),19);
+        assert_eq!(copy[1].entries[&NativeSource::LeftPadTouch],NativeTarget::Rt);
+        assert!(!NativeBindingGroup::validate(99,&copy));
+        let mut dup=copy.clone();dup.push(copy[0].clone());assert!(!NativeBindingGroup::validate(42,&dup));
+        assert!(NativeBindingGroup::from_entry(42,&serde_json::json!({"active_action_set":0})).unwrap().is_empty());
+        assert!(NativeBindingGroup::from_entry(42,&serde_json::json!({"native_bindings":false})).is_none());
+        for t in NativeTarget::CHOICES {assert_eq!(t.mask(),paddle_action_button_mask(t.label()));}
+    }
 }
 
 #[cfg(test)]
