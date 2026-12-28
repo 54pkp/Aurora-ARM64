@@ -130,6 +130,20 @@ impl Shared {
     fn same(&self,target:&Target,now:Instant)->bool{
         self.current(now).is_some_and(|r| &r.target==target)
     }
+    /// Display-only proof, taken without waiting on the compositor worker.
+    /// At the poll boundary require the exact original observation. A later
+    /// paint may use that still-fresh ticket after a monotonic refresh on
+    /// the very same object/target, never after a revoke or a new target.
+    fn retains_focus_ticket(&self, ticket: &FocusReceipt, exact: bool, now: Instant) -> bool {
+        let Ok(focus) = self.focus.try_lock() else { return false; };
+        let now = now.max(Instant::now());
+        let matched = ticket.fresh(now) && focus.as_ref().is_some_and(|current| {
+            let same = current.serial == ticket.serial && current.sent_at == ticket.sent_at;
+            let refresh = !exact && current.serial > ticket.serial && current.sent_at >= ticket.sent_at;
+            current.target == ticket.target && current.fresh(now) && (same || refresh)
+        });
+        matched && self.live(now)
+    }
     fn publish(&self,observation:Option<FocusReceipt>){
         if !self.live(Instant::now()){return;}
         if let Ok(mut focus)=self.focus.lock(){
@@ -420,15 +434,40 @@ pub(crate) fn revoke(){
     if let Ok(mut observer)=observer().lock(){observer.reset();}
 }
 
-/// Same-frame current status and separate history of the exact live lease.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// An authenticated, current compositor foreground observation for display.
+#[derive(Clone)]
+pub(crate) struct ForegroundProof {
+    key: Key,
+    shared: Arc<Shared>,
+    ticket: FocusReceipt,
+}
+
+impl ForegroundProof {
+    fn verified(key: Key, current: Option<Key>, shared: Arc<Shared>, ticket: FocusReceipt, now: Instant) -> Option<Self> {
+        if current != Some(key) || !shared.retains_focus_ticket(&ticket, true, now) {
+            return None;
+        }
+        Some(Self { key, shared, ticket })
+    }
+
+    /// This cannot authorize motion or imply that any output was presented.
+    pub(crate) fn matches(&self, (owner, login, app, launch): (u64, u64, u32, u64)) -> bool {
+        Key::new(owner, login, app, launch) == Some(self.key)
+            && self.shared.retains_focus_ticket(&self.ticket, false, Instant::now())
+    }
+}
+
+/// Separate current foreground, same-frame input status, and the exact
+/// live input lease's last write. None of the three substitutes for another.
+#[derive(Clone)]
 pub(crate) struct PollReadback {
     pub availability: Availability,
     pub last_write: Option<GyroLastWrite>,
+    pub foreground: Option<ForegroundProof>,
 }
 
 impl From<Availability> for PollReadback {
-    fn from(availability: Availability) -> Self { Self { availability, last_write: None } }
+    fn from(availability: Availability) -> Self { Self { availability, last_write: None, foreground: None } }
 }
 
 /// Compatibility entry for the signed owning launcher. Use poll_readback
@@ -464,6 +503,21 @@ pub(crate) fn poll_readback(owner:u64,login_epoch:u64,app_id:u32,playing_revisio
     let Some(receipt)=shared.current(Instant::now()) else{
         state.active=None;return Availability::Checking.into();
     };
+    let mut readback = poll_gyro(state, &shared, commands, &receipt, key);
+    // Pad work may have outlasted or invalidated the original observation.
+    // Recheck the owning key, worker and exact ticket before issuing proof;
+    // Shared also rechecks the root revocation generation and heartbeat.
+    let current = state.worker.as_ref().filter(|worker| Arc::ptr_eq(&worker.shared, &shared))
+        .and(state.key);
+    readback.foreground = ForegroundProof::verified(key, current, shared, receipt, Instant::now());
+    readback
+}
+
+fn poll_gyro(
+    state: &mut Observer, shared: &Arc<Shared>, commands: mpsc::SyncSender<Motion>,
+    receipt: &FocusReceipt, key: Key,
+) -> PollReadback {
+    let app_id = key.app;
     let Some(device)=client::pads::gyro_live_endpoint().filter(|d|d.app==app_id && d.device_generation!=0 && !d.id.is_empty()) else{
         state.active=None;return Availability::WaitingDevice.into();
     };
@@ -489,23 +543,23 @@ pub(crate) fn poll_readback(owner:u64,login_epoch:u64,app_id:u32,playing_revisio
         if readback.current == GyroOutputReceipt::Unavailable {
             return Availability::Checking.into();
         }
-        return PollReadback { availability: Availability::Ready(readback.current), last_write: readback.last_write };
+        return PollReadback { availability: Availability::Ready(readback.current), last_write: readback.last_write, foreground: None };
     }
     if receipt.serial<=state.used_serial{return Availability::Checking.into();}
     state.used_serial=receipt.serial;
     if !shared.same(&receipt.target,Instant::now()){return Availability::Checking.into();}
     let gate=Arc::new(AtomicBool::new(true));
-    let sink=relative_sink(shared.clone(),commands,receipt.target.clone(),gate.clone());
+    let sink=relative_sink(Arc::clone(shared),commands,receipt.target.clone(),gate.clone());
     // Session revision comes from actual root launch scope; pad engine also
     // allocates a fresh grant epoch and discards retained motion on changes.
-    let Some(lease)=client::pads::authorize_gyro_foreground(app_id,playing_revision,
+    let Some(lease)=client::pads::authorize_gyro_foreground(app_id,key.launch,
         device.device_generation,&device.id,Some(sink)) else{
         gate.store(false,Release);return Availability::WaitingDevice.into();
     };
     if !shared.same(&receipt.target,Instant::now()){
         gate.store(false,Release);drop(lease);return Availability::Checking.into();
     }
-    state.active=Some(Active{target:receipt.target,device,serial:receipt.serial,gate,lease});
+    state.active=Some(Active{target:receipt.target.clone(),device,serial:receipt.serial,gate,lease});
     Availability::Checking.into()
 }
 
@@ -513,6 +567,69 @@ pub(crate) fn poll_readback(owner:u64,login_epoch:u64,app_id:u32,playing_revisio
 mod tests{
     use super::*;
     fn target()->Target{Target{epoch:4,surface:7,seat:3,instance:"fixture".into()}}
+    #[test]
+    fn w22_foreground_readback_needs_no_pad_and_does_not_upgrade_idle() {
+        // No worker thread, device enumeration, vpad, or Wayland socket.
+        let key = Key::new(41, 7, 42, 12).unwrap();
+        let shared = Arc::new(Shared::new());
+        let now = Instant::now();
+        let ticket = FocusReceipt { target: target(), serial: 1, sent_at: now };
+        shared.publish(Some(ticket.clone()));
+        let no_device: PollReadback = Availability::WaitingDevice.into();
+        assert!(no_device.foreground.is_none());
+        let mut no_device = no_device;
+        no_device.foreground = ForegroundProof::verified(key, Some(key), shared.clone(), ticket.clone(), now);
+        assert!(no_device.foreground.as_ref().is_some_and(|proof| proof.matches((41, 7, 42, 12))));
+        assert_eq!(no_device.availability, Availability::WaitingDevice);
+        assert_eq!(no_device.last_write, None);
+
+        let mut idle: PollReadback = Availability::Ready(GyroOutputReceipt::Idle).into();
+        let historical = GyroLastWrite {
+            sequence: 1, kind: client::pads::GyroWriteKind::VirtualPadWritten, written_at: now,
+        };
+        idle.last_write = Some(historical);
+        idle.foreground = ForegroundProof::verified(key, Some(key), shared.clone(), ticket, now);
+        assert!(idle.foreground.is_some());
+        assert_eq!(idle.availability, Availability::Ready(GyroOutputReceipt::Idle));
+        assert_eq!(idle.last_write, Some(historical));
+        shared.retire();
+        assert!(!idle.foreground.as_ref().unwrap().matches((41, 7, 42, 12)));
+    }
+
+    #[test]
+    fn w22_foreground_requires_same_live_ticket_key_target_and_revoke_generation() {
+        let key = Key::new(41, 7, 42, 12).unwrap();
+        let now = Instant::now();
+        let shared = Arc::new(Shared::new());
+        let ticket = FocusReceipt { target: target(), serial: 1, sent_at: now };
+        assert!(ForegroundProof::verified(key, Some(key), shared.clone(), ticket.clone(), now).is_none());
+        shared.publish(Some(ticket.clone()));
+        assert!(ForegroundProof::verified(key, Some(key), shared.clone(), ticket.clone(), now + FOCUS_MAX_AGE).is_none());
+        let proof = ForegroundProof::verified(key, Some(key), shared.clone(), ticket.clone(), now).unwrap();
+        for scope in [(0, 7, 42, 12), (40, 7, 42, 12), (41, 8, 42, 12), (41, 7, 43, 12), (41, 7, 42, 13)] {
+            assert!(!proof.matches(scope));
+        }
+        assert!(ForegroundProof::verified(key, Key::new(41, 8, 42, 12), shared.clone(), ticket.clone(), now).is_none());
+
+        let newer = FocusReceipt { serial: 2, ..ticket.clone() };
+        shared.publish(Some(newer.clone()));
+        // A newer serial is not the original observation at the poll boundary.
+        assert!(ForegroundProof::verified(key, Some(key), shared.clone(), ticket.clone(), now).is_none());
+        assert!(proof.matches((41, 7, 42, 12)));
+        assert!(ForegroundProof::verified(key, Some(key), shared.clone(), newer.clone(), now).is_some());
+
+        let other = FocusReceipt { target: Target { surface: 9, ..target() }, ..newer };
+        shared.publish(Some(other));
+        assert!(!proof.matches((41, 7, 42, 12)));
+        shared.publish(None);
+        assert!(!proof.matches((41, 7, 42, 12)));
+
+        // Exercise stale root generation without touching the process-global
+        // revocation counter or influencing another test's live projection.
+        let fenced = Arc::new(Shared { root_generation: shared.root_generation ^ 1, ..Shared::new() });
+        *fenced.focus.lock().unwrap() = Some(ticket.clone());
+        assert!(ForegroundProof::verified(key, Some(key), fenced, ticket, now).is_none());
+    }
     #[test]
     fn w15_observe_needs_new_response_same_epoch_and_fresh_serial(){
         let now=Instant::now();
