@@ -9945,6 +9945,7 @@ async fn online(
                     if current && (idle_holder || active) {
                         st.cloud_review_origins.remove(&scope.app_id);
                         st.cloud_reviews.remove(&scope.app_id);
+                        st.cloud_retry_blocked.remove(&scope.app_id);
                         st.cloud_turn = st.cloud_turn.wrapping_add(1);
                         sink(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Cancelled });
                     } else {
@@ -10208,8 +10209,10 @@ async fn online(
                 }
                 Some(Command::CheckCloudCopy { source, request }) => {
                     let app_id = source.app_id();
-                    // An ordinary manual-copy read must never retire a held offer.
-                    if st.cloud_review_origins.get(&app_id).is_some_and(|(_, holder, _, _)| holder.is_some()) {
+                    // An ordinary manual-copy read must never retire a current held offer.
+                    // A superseded turn is no longer an offer and must not block manual reads.
+                    if st.cloud_review_origins.get(&app_id).is_some_and(|(_, holder, _, _)|
+                        *holder == Some(st.launch_scope(app_id, crate::LaunchPhase::Cloud))) {
                         sink(Event::CloudSourceReadRejected { source, request, busy: false });
                         continue;
                     }
@@ -10234,7 +10237,8 @@ async fn online(
                 }
                 Some(Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch }) => {
                     if then_launch.is_none() && st.cloud_review_origins.get(&app_id)
-                        .is_some_and(|(_, holder, _, _)| holder.is_some()) {
+                        .is_some_and(|(_, holder, _, _)|
+                            *holder == Some(st.launch_scope(app_id, crate::LaunchPhase::Cloud))) {
                         sink(Event::StoreError("This held cloud review requires a new explicit review action.".into()));
                         continue;
                     }
