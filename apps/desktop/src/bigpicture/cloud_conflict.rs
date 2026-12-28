@@ -99,6 +99,8 @@ pub(crate) struct ConflictSummary {
     pub cloud_file_count: usize,
     pub cloud_latest_time: u64,
     pub cloud_total_bytes: u64,
+    local_size_exact: bool,
+    cloud_size_exact: bool,
     pub drive: DriveLocation,
     pub can_use_cloud: bool,
 }
@@ -106,20 +108,31 @@ pub(crate) struct ConflictSummary {
 impl ConflictSummary {
     pub(crate) fn from_report(report: &CloudReport, drive: DriveLocation) -> Self {
         let local_file_count = report.conflicts.len();
-        let local_latest_time = report.conflicts.iter().map(|c| c.local_time).max().unwrap_or(0);
-        let local_total_bytes = report
+        // The latest known timestamp is not necessarily the latest version
+        // when any of the conflicting files has no verified modified time.
+        let local_latest_time = report
             .conflicts
             .iter()
-            .fold(0u64, |acc, c| acc.saturating_add(c.local_size));
+            .try_fold(0u64, |latest, c| (c.local_time != 0).then(|| latest.max(c.local_time)))
+            .unwrap_or(0);
+        // The local hash scan provides an actual byte count, including zero.
+        let local_size = report.conflicts.iter().try_fold(0u64, |sum, c| sum.checked_add(c.local_size));
 
         let mut cloud_file_count = 0usize;
         let mut cloud_latest_time = 0u64;
         let mut cloud_total_bytes = 0u64;
+        let mut cloud_times_known = true;
+        let mut cloud_size_exact = true;
         let remote: BTreeMap<_, _> = report.files.iter().map(|f| (f.name.as_str(), f)).collect();
         for c in &report.conflicts {
             if let Some(f) = remote.get(c.name.as_str()) {
                 cloud_file_count += 1;
                 cloud_latest_time = cloud_latest_time.max(f.time);
+                cloud_times_known &= f.time != 0;
+                // The Steam listing currently flattens missing raw_file_size
+                // and a genuine zero into the same number. Never present a
+                // zero or a mixed subtotal as a verified cloud byte count.
+                cloud_size_exact &= f.size != 0 && cloud_total_bytes.checked_add(f.size).is_some();
                 cloud_total_bytes = cloud_total_bytes.saturating_add(f.size);
             }
         }
@@ -127,13 +140,23 @@ impl ConflictSummary {
         Self {
             local_file_count,
             local_latest_time,
-            local_total_bytes,
+            local_total_bytes: local_size.unwrap_or(u64::MAX),
             cloud_file_count,
-            cloud_latest_time,
+            cloud_latest_time: if cloud_times_known { cloud_latest_time } else { 0 },
             cloud_total_bytes,
+            local_size_exact: local_file_count != 0 && local_size.is_some(),
+            cloud_size_exact: cloud_file_count != 0 && cloud_size_exact,
             drive,
             can_use_cloud: cloud_file_count != 0 && report_ready(report),
         }
+    }
+
+    fn local_size_label(&self) -> String {
+        review_size_label(self.local_size_exact.then_some(self.local_total_bytes))
+    }
+
+    fn cloud_size_label(&self) -> String {
+        review_size_label(self.cloud_size_exact.then_some(self.cloud_total_bytes))
     }
 }
 
@@ -242,6 +265,10 @@ pub(crate) fn timestamp_label(unix: u64) -> String {
     } else {
         ui::date_time(unix)
     }
+}
+
+fn review_size_label(bytes: Option<u64>) -> String {
+    bytes.map(ui::bytes).unwrap_or_else(|| "\u{2014}".to_owned())
 }
 
 /// Split a bounded conflict-file preview into visible rows and overflow rows.
@@ -956,8 +983,10 @@ impl ReviewSession {
         let moved = presses.iter().any(|(press, _)| matches!(press, Press::Move(_)));
         let scrolled = presses.iter().any(|&(press, _)| matches!(press, Press::Scroll(n) if n != 0));
         for &(press, repeated) in presses {
-            if press == Press::A && (repeated || scrolled
-                || (moved && self.continue_focused)
+            // A and direction can enter one batch in either order. Route the
+            // direction first by dropping every A in that batch; never confirm
+            // the old or the not-yet-presented focus (including offline Play).
+            if press == Press::A && (repeated || scrolled || moved
                 || visible.is_some_and(|controls| !controls.contains(&self.focused_control()))) {
                 continue;
             }
@@ -1746,17 +1775,15 @@ pub(crate) fn show(
     let col_w = ((inner_w - gap) / 2.0).max(1.0);
     let cloud_files = if summary.cloud_file_count == 0 { t!("No cloud copy").to_string() }
         else { file_count_label(summary.cloud_file_count) };
-    let cloud_size = if summary.cloud_file_count == 0 { "—".to_string() }
-        else { ui::bytes(summary.cloud_total_bytes) };
     let local_metadata = [
         (t!("Files"), file_count_label(summary.local_file_count)),
         (t!("Modified"), timestamp_label(summary.local_latest_time)),
-        (t!("Total size"), ui::bytes(summary.local_total_bytes)),
+        (t!("Total size"), summary.local_size_label()),
         (t!("Drive location"), summary.drive.label().to_string()),
     ];
     let cloud_metadata = [
         (t!("Files"), cloud_files), (t!("Modified"), timestamp_label(summary.cloud_latest_time)),
-        (t!("Total size"), cloud_size), (t!("Storage"), t!("Steam Cloud").to_string()),
+        (t!("Total size"), summary.cloud_size_label()), (t!("Storage"), t!("Steam Cloud").to_string()),
     ];
     let local_rows = layout_meta_rows(p, t, s, col_w, &local_metadata);
     let cloud_rows = layout_meta_rows(p, t, s, col_w, &cloud_metadata);
@@ -2301,7 +2328,8 @@ fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, s: f32, text: Color
         let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
         let local = format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size));
         let cloud = if remote_names.contains(c.name.as_str()) {
-            format!("{} · {}", timestamp_label(c.cloud_time), ui::bytes(c.cloud_size))
+            let size = review_size_label((c.cloud_size != 0).then_some(c.cloud_size));
+            format!("{} · {size}", timestamp_label(c.cloud_time))
         } else { t!("No cloud copy").to_string() };
         ui.columns(3, |columns| {
             for (column, value, color) in [(0, name, text), (1, local, dim), (2, cloud, dim)] {
@@ -4238,6 +4266,112 @@ mod tests {
         assert_eq!(modal.choose_frame_press(&[(Press::Move(Dir::Down), false), (Press::A, false)], 12, || {}), None);
         assert_eq!(modal.session.as_ref().unwrap().focused_control(), Continue);
         assert_eq!(modal.choose_frame_press(&[(Press::A, false)], 13, || {}), Some(KeepLocalUpload));
+    }
+
+    #[test]
+    fn w42_cloud_direction_and_a_cannot_activate_either_focus_in_any_order() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let visible = [Action(Cancel), Action(PlayWithoutSyncing)];
+        for from in [Cancel, PlayWithoutSyncing] {
+            let (dir, to) = if from == Cancel { (Dir::Right, PlayWithoutSyncing) } else { (Dir::Left, Cancel) };
+            for presses in [
+                [(Press::Move(dir), false), (Press::A, false)],
+                [(Press::A, false), (Press::Move(dir), false)],
+            ] {
+                let mut modal = inert_launch_review();
+                let session = modal.session.as_mut().unwrap();
+                session.login_epoch = 7;
+                session.origin = Some(client::LaunchScope {
+                    owner: session.owner, login_epoch: 7, app_id: session.app_id,
+                    turn: 9, phase: client::LaunchPhase::Cloud,
+                });
+                assert!(session.can_apply(PlayWithoutSyncing));
+                session.set_focus(Action(from));
+                assert_eq!(session.choose_presented_frame_press(&presses, 12, true, Some(&visible), || {}), None);
+                assert_eq!(session.focused_control(), Action(to));
+                assert_eq!(session.choose_presented_frame_press(
+                    &[(Press::A, false)], 13, true, Some(&visible), || {}), Some(to));
+                session.set_focus(Action(PlayWithoutSyncing));
+                assert_eq!(session.choose_presented_frame_press(
+                    &[(Press::A, false), (Press::Move(Dir::Left), false), (Press::B, false)],
+                    14, true, Some(&visible), || {}), Some(Cancel));
+            }
+        }
+    }
+
+    #[test]
+    fn w42_conflict_metadata_distinguishes_unknowns_from_local_empty_and_no_cloud_copy() {
+        let mut report = sample_report(true);
+        report.conflicts[0].local_time = 0;
+        report.conflicts[0].local_size = 0;
+        report.conflicts[0].cloud_time = 0;
+        report.conflicts[0].cloud_size = 0;
+        report.files[0].time = 0;
+        report.files[0].size = 0;
+        let partial = ConflictSummary::from_report(&report, DriveLocation::Internal);
+        assert_eq!(partial.local_file_count, 2);
+        assert_eq!(partial.cloud_file_count, 2);
+        assert_eq!(timestamp_label(partial.local_latest_time), "\u{2014}");
+        assert_eq!(timestamp_label(partial.cloud_latest_time), "\u{2014}");
+        assert_eq!(partial.local_size_label(), ui::bytes(1024));
+        assert_eq!(partial.cloud_size_label(), "\u{2014}");
+        assert!(partial.can_use_cloud, "presentation does not alter restore authorization");
+
+        report.conflicts.truncate(1);
+        report.files.truncate(1);
+        let empty_local = ConflictSummary::from_report(&report, DriveLocation::Internal);
+        assert_eq!(empty_local.local_size_label(), ui::bytes(0));
+        assert_eq!(empty_local.cloud_file_count, 1);
+        assert_eq!(empty_local.cloud_size_label(), "\u{2014}");
+        report.files.clear();
+        let local_only = ConflictSummary::from_report(&report, DriveLocation::Internal);
+        assert_eq!(local_only.cloud_file_count, 0);
+        assert!(!local_only.can_use_cloud);
+        assert_eq!(local_only.cloud_size_label(), "\u{2014}");
+    }
+
+    #[test]
+    fn w42_cloud_two_long_versions_wrap_without_clipping_source_targets() {
+        let stamps = [
+            "Remote 2099-12-31 23:59:59 / very long synthetic source name UTC+13:45 ".repeat(24),
+            "Local 1999-01-01 00:00:00 / distinct synthetic source name UTC-11:30 ".repeat(24),
+        ];
+        for (w, h, s) in [(1280.0, 800.0, 1.0), (1920.0, 1080.0, 1.42), (1920.0, 1080.0, 1.5)] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let theme = ui::Theme::daylight();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let width = cloud_review_width(w, 40.0 * s, s);
+                let inner_w = width - 56.0 * s;
+                let gap = zoo::MODAL_DUAL_COLUMN_GAP_CSS * s;
+                let col_w = (inner_w - gap) / 2.0;
+                let rows = stamps.each_ref().map(|stamp| layout_meta_rows(ui.painter(), &theme, s, col_w,
+                    &[("Modified", stamp.clone()), ("Total size", review_size_label(None))]));
+                let compare_h = meta_card_height(s, &rows[0]).max(meta_card_height(s, &rows[1]));
+                for (i, side) in rows.iter().enumerate() {
+                    let rect = Rect::from_min_size(pos2(i as f32 * (col_w + gap), 0.0), vec2(col_w, compare_h));
+                    let g = &side[0].value;
+                    let value_allowed = rect.shrink(14.0 * s);
+                    let y = value_allowed.top() + 34.0 * s
+                        + if side[0].stacked { side[0].label.size().y } else { 0.0 };
+                    let bounds = Rect::from_min_size(pos2(value_allowed.right() - g.size().x, y), g.size());
+                    assert_eq!(g.job.text.as_str(), stamps[i].as_str());
+                    assert!(!g.elided && g.rows.len() > 1 && value_allowed.expand(0.1).contains_rect(bounds));
+                    paint_meta_card(ui.painter(), &theme, s, true, rect, "",
+                        if i == 0 { "Cloud saves" } else { "Local saves" }, side, theme.accent);
+                }
+                let inner = Rect::from_min_size(pos2(0.0, 0.0), vec2(inner_w, h - 120.0 * s));
+                let footer_top = inner.bottom() - 54.0 * s;
+                let body = review_body(inner, 66.0 * s, footer_top, 16.0 * s, 60.0 * s + compare_h, 46.0 * s);
+                let strip = body.source_strip.expect("two long versions require a reading viewport");
+                let cloud = Rect::from_min_size(strip.min, vec2(col_w, strip.height()));
+                let local = cloud.translate(vec2(col_w + gap, 0.0));
+                assert!(strip.expand(0.1).contains_rect(cloud) && strip.expand(0.1).contains_rect(local));
+                assert!(cloud.right() < local.left() && body.reading.bottom() < strip.top() && strip.bottom() < footer_top);
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]

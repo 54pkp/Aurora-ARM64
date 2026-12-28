@@ -439,6 +439,17 @@ fn controller_card_key(
     )
 }
 
+// Share the qualified UI test row identity with the actual TestRequest
+// producer. This key is never the backend reader token used for dispatch.
+fn controller_test_key(id: &str, backend: &str, vendor: u16, product: u16,
+    connection: ConnectionKind) -> String {
+    format!("ctrl-test-{}", controller_card_key(id, backend, vendor, product, connection))
+}
+
+pub(super) fn controller_test_row_key(pad: &DetectedController) -> String {
+    controller_test_key(&pad.id, pad.backend, pad.vendor_id, pad.product_id, pad.connection)
+}
+
 /// An ephemeral, observed input instance, never a controller display name or
 /// a source node. Once a view observes removal it cannot bind to a replacement.
 #[derive(Clone)]
@@ -485,7 +496,7 @@ impl ControllerInstance {
     }
 
     pub(super) fn input_key(&self) -> String {
-        format!("ctrl-test-{}", self.id.trim())
+        controller_test_key(&self.id, self.backend, self.vendor_id, self.product_id, self.connection)
     }
 }
 
@@ -671,7 +682,7 @@ impl DetailEndpoint {
     }
 
     pub(super) fn input_key(&self) -> String {
-        format!("ctrl-test-{}", self.id.trim())
+        controller_test_key(&self.id, self.backend, self.vendor, self.product, self.connection)
     }
 }
 
@@ -1359,6 +1370,9 @@ mod tests {
         let endpoint = DetailEndpoint::select(&current, &current[0]).unwrap();
         let wireless = address.row_key();
         assert_eq!(wireless, endpoint.card_key());
+        let wireless_test=address.input_key();
+        assert_eq!(wireless_test, endpoint.input_key());
+        assert_eq!(wireless_test, controller_test_row_key(&current[0]));
         let [Row::Info { label, value }, _] = steam_device_summary(&current[0], &FamilyToggles::default())
             else { panic!("device summary changed") };
         assert_eq!(label.len(), 80);
@@ -1370,6 +1384,8 @@ mod tests {
         assert!(endpoint.resolve(&current).is_none());
         let next = ControllerInstance::current(&current, &current[0]).unwrap();
         assert_ne!(next.row_key(), wireless);
+        assert_ne!(next.input_key(), wireless_test);
+        assert_eq!(next.input_key(), controller_test_row_key(&current[0]));
         assert_eq!(next.row_key(), DetailEndpoint::select(&current, &current[0]).unwrap().card_key());
         let [Row::Info { value, .. }, _] = steam_device_summary(&current[0], &FamilyToggles::default())
             else { panic!("device summary changed") };

@@ -4583,8 +4583,14 @@ mod initial_connect_retry_tests {
 }
 
 async fn connect_any() -> Result<(Connection, net::connection::Events), Error> {
-    let servers = net::directory::websocket_servers().await?;
-    first_cm(&servers, Duration::from_secs(1), Connection::connect).await.map_err(Into::into)
+    let round = net::directory::websocket_connect_round().await?;
+    let result = first_cm(round.endpoints(), Duration::from_secs(1), Connection::connect).await;
+    // Only an actually completed existing transport race may advance the
+    // directory cursor. Cancel/replaced/offline drops this future and every
+    // dial without consuming the round. Authentication remains exactly once
+    // in the unchanged caller after a transport winner.
+    round.complete(result.is_ok());
+    result.map_err(Into::into)
 }
 
 // Race only the transport handshake. Login starts once, after the remaining
@@ -4599,7 +4605,12 @@ where
 {
     use futures_util::{stream::FuturesUnordered, StreamExt};
     let mut pending = FuturesUnordered::new();
-    let mut servers = servers.iter().take(4);
+    // Directory selection already validates and deduplicates authorities;
+    // defensively prevent exact duplicates in this bounded generic race too.
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<_> = servers.iter().filter(|&server| !server.is_empty() && seen.insert(server.as_str()))
+        .take(net::directory::MAX_CM_DIALS).collect();
+    let mut servers = unique.into_iter();
     let mut last = net::Error::NoServers;
     loop {
         if let Some(server) = servers.next() {
@@ -4631,8 +4642,8 @@ where
 
 #[cfg(test)]
 mod cm_stagger_tests {
-    use super::first_cm;
-    use std::{cell::Cell, time::Duration};
+    use super::{first_cm, CloudInbox, Cmds, Command, Queued, mpsc};
+    use std::{cell::{Cell, RefCell}, time::Duration};
 
     #[tokio::test]
     async fn two_stalled_handshakes_do_not_block_the_third() {
@@ -4672,6 +4683,71 @@ mod cm_stagger_tests {
         }
         assert!(matches!(first_cm::<(), _>(&[], Duration::ZERO, |_| std::future::pending()).await,
                          Err(net::Error::NoServers)));
+    }
+
+    #[tokio::test]
+    async fn w42_cm_deduplicated_fake_race_keeps_four_limit_and_next_wave_can_win() {
+        let servers = ["a", "a", "b", "c", "d", "e", "f"].map(String::from);
+        let dialed = RefCell::new(Vec::new());
+        assert!(first_cm(&servers, Duration::ZERO, |name| {
+            dialed.borrow_mut().push(name.to_owned());
+            std::future::ready(Err::<(), _>(net::Error::Timeout))
+        }).await.is_err());
+        assert_eq!(dialed.into_inner(), ["a", "b", "c", "d"].map(String::from));
+        // The next already-authorized wave can succeed on a candidate beyond
+        // the old prefix with the same race and no additional login.
+        let next = ["e", "f"].map(String::from);
+        let calls = Cell::new(0);
+        let selected = first_cm(&next, Duration::ZERO, |name| {
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok(name))
+        }).await.unwrap();
+        assert_eq!(selected, "e");
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn w42_cm_explicit_offline_and_cancel_drop_fake_transport_without_logging_in() {
+        let servers = ["a", "b", "c", "d", "e"].map(String::from);
+        for prequeued in [true, false] {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let mut cmds = Cmds { rx, cloud: CloudInbox::default(), voice_rooms: Default::default(),
+                auto_downloads: true, remember_login: true, deferred: Default::default() };
+            let inbox = cmds.cloud.clone();
+            let mut next = None;
+            let called = Cell::new(0);
+            let active = Cell::new(0);
+            if prequeued {
+                assert!(tx.send(Queued::new(Command::StartOffline { account: "fixture".into() }, &inbox)).is_ok());
+            }
+            struct Guard<'a>(&'a Cell<usize>);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) { self.0.set(self.0.get() - 1); }
+            }
+            let race = first_cm(&servers, Duration::from_secs(30), |_| {
+                called.set(called.get() + 1);
+                if !prequeued && called.get() == 1 {
+                    assert!(tx.send(Queued::new(Command::CancelLogin, &inbox)).is_ok());
+                }
+                let active = &active;
+                async move {
+                    active.set(active.get() + 1);
+                    let _guard = Guard(active);
+                    std::future::pending::<Result<(), net::Error>>().await
+                }
+            });
+            let result = tokio::time::timeout(Duration::from_secs(1), cmds.login_wait(&mut next, race))
+                .await.expect("explicit command must win, not the 30s stagger");
+            assert!(result.is_err());
+            assert_eq!(active.get(), 0);
+            if prequeued {
+                assert_eq!(called.get(), 0);
+                assert!(matches!(next, Some(Command::StartOffline { account }) if account == "fixture"));
+            } else {
+                assert_eq!(called.get(), 1);
+                assert!(matches!(next, Some(Command::CancelLogin)));
+            }
+        }
     }
 }
 

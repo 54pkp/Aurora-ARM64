@@ -1104,6 +1104,12 @@ pub(crate) fn draw(
     if activity_read == Some(DetailRead::Ready) && social.as_ref().is_some_and(|social| social.activity.is_empty()) {
         activity_read = Some(DetailRead::Empty);
     }
+    let activity_read = activity_read.map(|read| ActivityReadView {
+        read,
+        retry: (read == DetailRead::Failed)
+            .then(|| detail_activity_retry_binding(bp, f, model, detail_language()))
+            .flatten(),
+    });
     // Per-viewport cache carries only the current verified scope's negative
     // AppId guard; current ownership and occupancy are always re-inspected.
     let family_key = Id::unique(("detail-family-recheck", ui.ctx().viewport_id()));
@@ -1257,12 +1263,18 @@ pub(crate) fn draw(
                     }
                 }
             }
-            Some(DetailAuxiliary::RetryActivity) if personal && activity_enabled => {
-                // Reset only this failed, selected AppID/language, not successful
-                // friends/news caches or another account's visit.
-                let language = detail_language().to_owned();
-                let key = (model.app_id, language.clone());
-                if matches!(f.app.state.app_user_news.get(&key), Some(Some(Err(_)))) {
+            Some(DetailAuxiliary::RetryActivity(observed)) => {
+                let language = detail_language();
+                // As with achievement retries, revalidate immediately before
+                // resetting only the same failed feed. Do not rearm on Back,
+                // a tab switch, or a new account/visit with the same AppID.
+                if personal && activity_enabled && detail_retry_input(bp, ui, f)
+                    && super::super::handoff::focused(ui.ctx())
+                    && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+                    && detail_activity_retry_binding(bp, f, model, language) == Some(observed)
+                {
+                    let language = language.to_owned();
+                    let key = (model.app_id, language.clone());
                     f.app.state.app_user_news.insert(key, None);
                     f.app.client.send(client::Command::LoadAppUserNews { app_id: model.app_id, language });
                     ui.ctx().request_repaint();
@@ -1277,7 +1289,7 @@ pub(crate) fn draw(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailAuxiliary {
     ReviewFamilyCopies,
-    RetryActivity,
+    RetryActivity(Id),
     RetryAchievements(Id),
     Navigate(DetailNavIntent),
 }
@@ -1611,28 +1623,62 @@ fn activity_read_state(state: &client::State, app_id: AppId, language: &str) -> 
     }
 }
 
+#[derive(Clone, Copy)]
+struct ActivityReadView {
+    read: DetailRead,
+    retry: Option<Id>,
+}
+
+fn detail_activity_retry_binding(
+    bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel, language: &str,
+) -> Option<Id> {
+    let state = &f.app.state;
+    let owner = crate::offline_ui::session_owner(state)?;
+    if !bp.is_steam_skin() || bp.in_game() || f.app.demo || model.is_soundtrack
+        || model.app_id == 0 || !state.online() || state.launch_epoch == 0
+        || bp.page() != Page::Game(model.app_id) || bp.steam_detail_tab != DetailTab::Activity
+        || model.active_tab != DetailTab::Activity
+        || activity_read_state(state, model.app_id, language) != DetailRead::Failed
+    {
+        return None;
+    }
+    Some(private_ui_id(("detail-activity-retry", owner, state.launch_epoch, model.app_id,
+        bp.page_focus_epoch, bp.page_since.to_bits(), language)))
+}
+
+fn detail_activity_retry_id(app_id: AppId) -> Id {
+    Id::unique(("bp-detail-retry-activity", app_id))
+}
+
 fn draw_detail_activity_receipt(
     bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect,
-    app_id: AppId, state: Option<DetailRead>, s: f32,
-) -> (f32, bool) {
-    let label = match state {
-        Some(DetailRead::NotRequested) => t!("Activity has not been loaded."),
-        Some(DetailRead::InFlight) => t!("Loading activity…"),
-        Some(DetailRead::Empty) => t!("No activity yet"),
-        Some(DetailRead::Failed) => t!("Could not load activity."),
-        None | Some(DetailRead::Ready) => return (0.0, false),
+    app_id: AppId, state: Option<ActivityReadView>, s: f32, interactive: bool,
+) -> (f32, Option<Id>) {
+    let Some(state) = state else { return (0.0, None); };
+    let label = match state.read {
+        DetailRead::NotRequested => t!("Activity has not been loaded."),
+        DetailRead::InFlight => t!("Loading activity…"),
+        DetailRead::Empty => t!("No activity yet"),
+        DetailRead::Failed => t!("Could not load activity."),
+        DetailRead::Ready => return (0.0, None),
     };
     let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let rect = Rect::from_min_size(area.min, vec2(area.width(), row_h));
-    let retry = if state == Some(DetailRead::Failed) {
-        primitives::sp_row_action(ui, &mut bp.focus,
-            Id::unique(("bp-detail-retry-activity", app_id)), rect, clip, label,
-            None, Some(t!("Retry")), false, s).activated
+    let retry = if let Some(binding) = state.retry.filter(|_| state.read == DetailRead::Failed) {
+        let id = detail_activity_retry_id(app_id);
+        let controller = detail_secondary_controller(bp, id);
+        // Keep the logical focus row so scrolling can uncover it. Focus::item
+        // can consume A while fully clipped; that is a reveal, not a retry.
+        let hit_clip = if interactive { detail_secondary_hit_clip(ui, rect, clip) } else { Rect::NOTHING };
+        let hit = primitives::sp_row_action(ui, &mut bp.focus, id, rect, hit_clip, label,
+            None, Some(t!("Retry")), false, s);
+        observe_detail_gesture(ui, ("detail-activity-retry", id), Some(binding), rect, clip,
+            &hit, interactive && hit_clip.is_positive(), controller).then_some(binding)
     } else {
         let p = ui.painter().with_clip_rect(clip.intersect(rect));
         paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, label,
             w::font(SpTypography::FIELD_DESC * s), SpPalette::GREYNEUTRAL_11, rect.width());
-        false
+        None
     };
     (row_h + 8.0 * s, retry)
 }
@@ -2092,7 +2138,7 @@ fn draw_inner_observed(
     input: DetailDrawInput<'_>,
     model: &GameDetailModel,
     mut qa_detail: Option<&mut qa_tool_detail::Draw>,
-    activity_read: Option<DetailRead>,
+    activity_read: Option<ActivityReadView>,
     achievement: Option<AchievementView>,
     notes: Option<(&GameNotesSnapshot, bool)>,
     navigation: DetailNavView,
@@ -2494,13 +2540,15 @@ fn draw_inner_observed(
     let content_ui = body_ui.as_ref().unwrap_or(ui);
     let (panel_h, panel_action) = match model.active_tab {
         DetailTab::Activity => {
+            let retry_interactive = navigation.interactive && !gear_owns_input
+                && action.is_none() && auxiliary.is_none();
             let (receipt_h, retry) = draw_detail_activity_receipt(
-                bp, content_ui, panel_area, body_clip, model.app_id, activity_read, s,
+                bp, content_ui, panel_area, body_clip, model.app_id, activity_read, s, retry_interactive,
             );
-            if retry && action.is_none() && auxiliary.is_none() {
-                auxiliary = Some(DetailAuxiliary::RetryActivity);
+            if let Some(binding) = retry {
+                auxiliary = Some(DetailAuxiliary::RetryActivity(binding));
             }
-            let allow_generic_empty = activity_read.is_none_or(|state| state == DetailRead::Ready);
+            let allow_generic_empty = activity_read.is_none_or(|state| state.read == DetailRead::Ready);
             let (body_h, event) = draw_activity_tab_observed(
                 bp, content_ui, panel_area.translate(vec2(0.0, receipt_h)), body_clip, model, s, gap2,
                 style.native_rail && !style.high_contrast, input.social, input.share, allow_generic_empty,
@@ -5341,6 +5389,63 @@ mod tests {
         assert_eq!(current(&s, 0), DetailRead::InFlight);
         assert_eq!(current(&s, 1), DetailRead::Empty);
         assert_eq!(current(&s, 2), DetailRead::Failed);
+    }
+
+    #[test]
+    fn w42_activity_retry_requires_a_fresh_visible_intent_at_both_scales() {
+        let app = 42;
+        let row = detail_activity_retry_id(app);
+        let a = Id::new(("w42-activity-fixture", 1));
+        let b = Id::new(("w42-activity-fixture", 2));
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let area = Rect::from_min_size(pos2(30.0, 100.0), vec2(900.0, 1.0));
+            let shown = Rect::from_min_max(pos2(0.0, 90.0), screen.max);
+            let partly_clipped = Rect::from_min_max(pos2(0.0, 107.0), screen.max);
+            let hidden = Rect::from_min_max(pos2(0.0, 300.0), screen.max);
+            let mut bp = BigPicture::default();
+            let mut frame = |read, retry, clip, interactive, press, events| {
+                let mut accepted = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, events, ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(clip);
+                    bp.focus.current = Some(row);
+                    bp.focus.by_pointer = false;
+                    bp.recording_fresh_a = press;
+                    bp.focus.begin(ui, None, press);
+                    accepted = draw_detail_activity_receipt(&mut bp, ui, area, clip, app,
+                        Some(ActivityReadView { read, retry }), scale, interactive).1;
+                    assert_eq!(bp.focus.exists(row), read == DetailRead::Failed && retry.is_some());
+                });
+                out.textures_delta.clear();
+                accepted
+            };
+            let failed = DetailRead::Failed;
+            assert_eq!(frame(failed, Some(a), shown, true, false, vec![]), None);
+            assert_eq!(frame(failed, Some(a), partly_clipped, true, true, vec![]), None);
+            assert_eq!(frame(failed, Some(a), hidden, true, true, vec![]), None);
+            assert_eq!(frame(failed, Some(a), shown, true, true, vec![]), None);
+            assert_eq!(frame(failed, Some(a), shown, true, false, vec![]), None);
+            assert_eq!(frame(failed, Some(a), shown, true, true, vec![]), Some(a));
+            assert_eq!(frame(DetailRead::InFlight, None, shown, true, true, vec![]), None);
+            assert_eq!(frame(DetailRead::Empty, None, shown, true, true, vec![]), None);
+            assert_eq!(frame(failed, Some(a), shown, false, true, vec![]), None);
+            assert_eq!(frame(failed, Some(a), shown, true, false, vec![]), None);
+            let at = pos2(100.0, 111.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            assert_eq!(frame(failed, Some(a), shown, true, false,
+                vec![egui::Event::PointerMoved(at), button(true)]), None);
+            assert_eq!(frame(failed, Some(b), shown, true, false, vec![button(false)]), None);
+            assert_eq!(frame(failed, Some(b), shown, true, false, vec![button(true)]), None);
+            assert_eq!(frame(failed, Some(b), shown, true, false, vec![button(false)]), Some(b));
+        }
     }
 
     #[test]

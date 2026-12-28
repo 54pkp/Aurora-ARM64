@@ -1282,9 +1282,156 @@ use host::{Dir, SettingsActionField, SettingsColumnMove, SettingsPageLayout, pai
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use host::SteamSystemStatus;
 
+// Controller focus belongs to a semantic connection-qualified row, not its
+// current index. Keep this separate from other categories' ordinal fallback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ControllerFocusRows {
+    shape: Vec<Option<Id>>,
+    safe: Vec<Id>,
+    generation: Vec<(Id, Option<u32>)>,
+}
+impl ControllerFocusRows {
+    fn contains(&self,id: Id) -> bool { self.shape.contains(&Some(id)) }
+    fn from_rows(rows: &[Row]) -> Self {
+        let shape=rows.iter().map(|row| match row {
+            Row::Button {key,..} | Row::Toggle {key,..} | Row::Choice {key,..} =>
+                Some(host::controller_calibration_row_id(key)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        // Only real non-device navigation/return controls, never the next
+        // controller at the same position, test action, or slot-order write.
+        let safe=[
+            "ctrl-w13-device-back", host::CONTROLLER_CALIBRATION_BACK,
+            "ctrl-gap18-back", host::HUB_BACK, host::gap18_inventory::ADD,
+            "ctrl-refresh", host::gap18_inventory::ADVANCED,
+        ].into_iter().map(host::controller_calibration_row_id)
+            .filter(|id| shape.contains(&Some(*id))).collect();
+        Self{shape,safe,generation:Vec::new()}
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ControllerFocusVisit {
+    frame: u64,
+    scope: (u64,u64,u64,Option<Id>),
+    rows: ControllerFocusRows,
+    blocked_frame: Option<u64>,
+    held_pointer: bool,
+    retired: Vec<Id>,
+}
+
+fn controller_focus_visit(previous: Option<ControllerFocusVisit>, frame: u64,
+    scope: (u64,u64,u64,Option<Id>), rows: ControllerFocusRows,
+    pointer_down: bool, pointer_released: bool) -> (ControllerFocusVisit, bool, Vec<Id>) {
+    let adjacent=previous.as_ref().filter(|p| p.scope==scope && frame>=p.frame
+        && frame<=p.frame.saturating_add(1));
+    let changed=adjacent.is_none_or(|p| p.rows!=rows);
+    // A new independently known provider generation under the same UI key
+    // retires the previous target. No claim for indistinguishable unknowns.
+    let mut retired=previous.as_ref().filter(|p| p.scope.0==scope.0 && p.scope.1==scope.1
+        && p.scope.2==scope.2).map_or_else(Vec::new,|p| {
+        p.rows.generation.iter().filter_map(|(id,old)| {
+            rows.generation.iter().find(|(next,_)| next==id)
+                .filter(|(_,generation)| generation!=old).map(|_| *id)
+        }).collect()
+    });
+    if let Some(prior)=previous.as_ref().filter(|p|p.frame==frame && p.scope==scope) {
+        for id in &prior.retired {
+            if !retired.contains(id) { retired.push(*id); }
+        }
+    }
+    let mut held_pointer=previous.as_ref().is_some_and(|p| p.held_pointer)
+        || (changed && (pointer_down || pointer_released));
+    let blocked=changed || previous.as_ref().is_some_and(|p| p.blocked_frame==Some(frame))
+        || (held_pointer && (pointer_down || pointer_released));
+    if !pointer_down && !pointer_released { held_pointer=false; }
+    (ControllerFocusVisit{frame,scope,rows,blocked_frame:blocked.then_some(frame),held_pointer,
+        retired:retired.clone()},blocked,retired)
+}
+
+fn controller_semantic_focus(current: Option<Id>, rendered: &[Id], safe: &[Id], retired: &[Id]) -> Option<Id> {
+    current.filter(|id| rendered.contains(id) && !retired.contains(id))
+        .or_else(|| safe.iter().copied().find(|id| rendered.contains(id) && !retired.contains(id)))
+}
+
+#[cfg(test)]
+mod w42_controller_focus_tests {
+    use super::*;
+    use crate::bigpicture::settings as settings;
+
+    fn projection(keys: &[&str], generation: Vec<(Id,Option<u32>)>) -> ControllerFocusRows {
+        let rows=keys.iter().map(|key|settings::action_row(key,"","Synthetic",
+            settings::act(|_,_,_| {}))).collect::<Vec<_>>();
+        let mut projected=ControllerFocusRows::from_rows(&rows);
+        projected.generation=generation;
+        projected
+    }
+
+    #[test]
+    fn w42_controller_focus_returns_exact_twin_or_real_navigation_not_index() {
+        let a=settings::controller_calibration_row_id("ctrl-w13-device-Wired:synthetic-a");
+        let b=settings::controller_calibration_row_id("ctrl-w13-device-Wireless:synthetic-b");
+        let replacement=settings::controller_calibration_row_id("ctrl-w13-device-Wired:synthetic-b");
+        let add=settings::controller_calibration_row_id(settings::gap18_inventory::ADD);
+        let back=settings::controller_calibration_row_id("ctrl-w13-device-back");
+        let refresh=settings::controller_calibration_row_id("ctrl-refresh");
+        assert_eq!(controller_semantic_focus(Some(b),&[b,a,add],&[add],&[]),Some(b));
+        assert_eq!(controller_semantic_focus(Some(b),&[a,replacement,add],&[add],&[]),Some(add));
+        assert_eq!(controller_semantic_focus(Some(b),&[a,b,add],&[add],&[b]),Some(add));
+        assert_eq!(controller_semantic_focus(Some(b),&[back,refresh],&[back,refresh],&[]),Some(back));
+        assert_eq!(controller_semantic_focus(Some(b),&[a],&[],&[]),None);
+        assert_eq!(controller_semantic_focus(Some(b),&[],&[add],&[]),None);
+        let projected=projection(&["ctrl-w13-device-Wired:synthetic-a",settings::gap18_inventory::ADD],vec![]);
+        assert_eq!(projected.safe,vec![add]);
+    }
+
+    #[test]
+    fn w42_controller_focus_roster_change_drains_expired_edges_and_same_frame_passes() {
+        let a="ctrl-w13-device-Wired:synthetic-a";
+        let b="ctrl-w13-device-Wired:synthetic-b";
+        let add=settings::gap18_inventory::ADD;
+        let bid=settings::controller_calibration_row_id(b);
+        let scope=(7,8,9,None);
+        let roster=|| projection(&[a,b,add],vec![(bid,Some(11))]);
+        let (first,blocked,_)=controller_focus_visit(None,10,scope,roster(),false,false);
+        assert!(blocked);
+        let (stable,blocked,_)=controller_focus_visit(Some(first),11,scope,roster(),false,false);
+        assert!(!blocked);
+        let replacement=|| projection(&[a,b,add],vec![(bid,Some(12))]);
+        let (changed,blocked,retired)=controller_focus_visit(Some(stable),12,scope,replacement(),true,false);
+        assert!(blocked && retired.contains(&bid));
+        let (same,blocked,retired)=controller_focus_visit(Some(changed),12,scope,replacement(),true,false);
+        assert!(blocked && retired.contains(&bid));
+        let (held,blocked,_)=controller_focus_visit(Some(same),13,scope,replacement(),true,false);
+        assert!(blocked);
+        let (released,blocked,_)=controller_focus_visit(Some(held),14,scope,replacement(),false,true);
+        assert!(blocked,"pre-replacement click release is never adopted by new row");
+        let (neutral,blocked,_)=controller_focus_visit(Some(released),15,scope,replacement(),false,false);
+        assert!(!blocked);
+        // Empty roster and a later reappearance still require new input.
+        let empty=projection(&[],vec![]);
+        let (lost,blocked,_)=controller_focus_visit(Some(neutral),16,scope,empty,false,false);
+        assert!(blocked);
+        let (returned,blocked,_)=controller_focus_visit(Some(lost),18,scope,replacement(),false,false);
+        assert!(blocked,"B return/gap cannot reuse earlier input");
+        let (_,blocked,_)=controller_focus_visit(Some(returned),19,scope,replacement(),false,false);
+        assert!(!blocked);
+    }
+
+    #[test]
+    fn w42_controller_focus_child_target_switch_with_identical_rows_is_new_visit() {
+        let row=|| projection(&["ctrl-w13-device-back","ctrl-refresh"],vec![]);
+        let first=(1,2,3,Some(Id::new("old-device")));
+        let second=(1,2,3,Some(Id::new("new-device")));
+        let (visit,_,_)=controller_focus_visit(None,1,first,row(),false,false);
+        let (stable,blocked,_)=controller_focus_visit(Some(visit),2,first,row(),false,false);
+        assert!(!blocked);
+        let (_,blocked,_)=controller_focus_visit(Some(stable),3,second,row(),false,false);
+        assert!(blocked);
+    }
+}
+
 impl SettingsPageLayout {
-
-
 
 
     /// AuroraDefault keeps its usual rail, 30px gutter and capped content width when
@@ -4278,6 +4425,81 @@ mod columns {
             let gap18_inventory = reference.is_some() && controller_inventory && bp.settings.input_test.is_none();
             let gap18_advanced = gap18_inventory && bp.settings.gap18_advanced_parent.is_some();
             let list_rows = if gap18_inventory { gap18_inventory::project(list_rows, gap18_advanced) } else { list_rows };
+            // Resolve the projected Controller roster before stale previous
+            // geometry or a cached row index can admit a same-frame action.
+            let mut controller_focus=None;
+            let mut controller_retargeted=false;
+            let mut controller_block_input=false;
+            if steam_skin && bp.settings.section==CONTROLLER && matches!(bp.page(),Page::Settings)
+                && !mixed_section && !skin_overlay && ui.is_enabled()
+                && crate::bigpicture::handoff::focused(ctx)
+            {
+                let key=Id::unique(("w42-controller-focus-roster",ctx.viewport_id()));
+                let route=bp.settings.controller_hub.as_ref()
+                    .or_else(|| bp.settings.controller_calibration_parent.as_ref()
+                        .and_then(|parent| parent.return_hub.as_ref()))
+                    .and_then(|hub| hub.device.as_ref())
+                    .map(|device| controller_calibration_row_id(&device.row_key()));
+                let scope=(bp.page_focus_epoch,bp.page_since.to_bits(),f.app.state.launch_epoch,route);
+                let mut projected=super::ControllerFocusRows::from_rows(&list_rows);
+                // No new device probe: use the snapshot already produced by
+                // this route, and the existing Detail owner's generation lookup.
+                if let Some((_,snapshot))=bp.settings.controller_cache.as_ref() {
+                    for pad in &snapshot.controllers {
+                        let Some(instance)=pad_details::ControllerInstance::current(&snapshot.controllers,pad) else { continue; };
+                        let card=controller_calibration_row_id(&instance.row_key());
+                        let test=controller_calibration_row_id(&pad_details::controller_test_row_key(pad));
+                        let generation=client::ActionSetSummary::input_action_device_generation(&pad.id);
+                        for id in [card,test] {
+                            if projected.contains(id) || route==Some(id) {
+                                projected.generation.push((id,generation));
+                            }
+                        }
+                    }
+                }
+                let prior=ctx.data(|d|d.get_temp::<super::ControllerFocusVisit>(key));
+                let previous_route=prior.as_ref().map(|p|p.scope.3);
+                let stale_source=source.filter(|id| prior.as_ref().is_some_and(|p|p.rows.contains(*id)));
+                let (pointer_down,pointer_released)=ui.input(|i|(i.pointer.primary_down(),i.pointer.primary_released()));
+                let (visit,blocked,retired)=super::controller_focus_visit(prior,ctx.cumulative_frame_nr(),
+                    scope,projected,pointer_down,pointer_released);
+                controller_block_input=blocked;
+                if blocked {
+                    bp.focus.take_press();
+                    bp.settings.pending_step=None;
+                    // Explicit Details/Test B return marker is owner-validated.
+                    // Otherwise discard old direction and keep only exact IDs.
+                    let current=bp.focus.current;
+                    let marked=current.is_some() && bp.settings.rows_paused==current;
+                    let body=current.is_some_and(|id| !is_nav(Some(id)) && !is_tab(Some(id))
+                        && !crate::bigpicture::is_bar_id(id));
+                    let source_lost=stale_source.is_some_and(|id| !visit.rows.contains(id) || retired.contains(&id));
+                    let route_retired=route.is_some_and(|id| retired.contains(&id));
+                    let route_changed=previous_route.is_some_and(|old|old!=route) || route_retired;
+                    if body || (source_lost && !marked) {
+                        let requested=if marked && !route_retired {current} else if route_changed {None}
+                            else {stale_source.or(current)};
+                        let ids=visit.rows.shape.iter().flatten().copied().collect::<Vec<_>>();
+                        let target=super::controller_semantic_focus(requested,&ids,&visit.rows.safe,&retired);
+                        if target!=current || (!marked && (source_lost || route_changed)) || route_retired {
+                            controller_retargeted=true;
+                            bp.settings.rows_paused=None;
+                            bp.settings.last_row_index=None;
+                            if let Some(target)=target {
+                                bp.focus.redirect_direction(target);
+                                bp.settings.last_focus=Some(target);
+                            } else {
+                                focus_current_section_rail(bp);
+                            }
+                        }
+                    }
+                    // A held pointer is already being drained; wake only
+                    // after a neutral/release boundary rather than busy-loop.
+                    if !pointer_down { ctx.request_repaint(); }
+                }
+                controller_focus=Some((visit.rows.safe.clone(),retired));
+                ctx.data_mut(|d|d.insert_temp(key,visit));
+            }
             let visible_controller_cards = if controller_inventory {
                 // Count the actual rows the renderer has, not the detected total,
                 // which may include devices that cannot receive a test button.
@@ -4301,6 +4523,7 @@ mod columns {
             let body_input = dropdowns::W21BodyInput {
                 native: steam_skin,
                 active: !mixed_section && !skin_overlay && ui.is_enabled()
+                    && !controller_block_input
                     && matches!(bp.page(), Page::Settings) && crate::bigpicture::handoff::focused(ctx),
                 scrolling,
                 direction: dir,
@@ -4351,21 +4574,35 @@ mod columns {
                 && !is_tab(bp.focus.current)
                 && !(root_owns_input && bp.focus.current.is_some_and(crate::bigpicture::is_bar_id))
                 && reveal.is_none()
-                && !rendered_rows.is_empty()
+                && !(steam_skin && bp.settings.section==CONTROLLER && controller_focus.is_none())
+                && (!rendered_rows.is_empty() || controller_focus.is_some())
             {
                 let ids: Vec<Id> = rendered_rows.iter().map(|(id, _, _)| *id).collect();
-                if let Some(fallback_id) = Self::resolve_row_focus(bp.focus.current, &ids, bp.settings.last_row_index)
+                let fallback=if let Some((safe,retired))=controller_focus.as_ref() {
+                    super::controller_semantic_focus(bp.focus.current,&ids,safe,retired)
+                } else {
+                    Self::resolve_row_focus(bp.focus.current,&ids,bp.settings.last_row_index)
+                };
+                if let Some(fallback_id)=fallback
                     && let Some(idx) = rendered_rows.iter().position(|(id, _, _)| *id == fallback_id)
                 {
+                    if controller_focus.is_some() && bp.focus.current!=Some(fallback_id) {
+                        bp.focus.take_press();
+                        bp.focus.redirect_direction(fallback_id);
+                        bp.settings.rows_paused=None;
+                    }
                     bp.focus.current = Some(fallback_id);
                     bp.settings.last_focus = Some(fallback_id);
                     bp.settings.last_row_index = Some(idx);
                     reveal = Some(rendered_rows[idx]);
+                } else if controller_focus.is_some() {
+                    bp.focus.take_press();
+                    focus_current_section_rail(bp);
                 }
             }
             // Leading info rows can fill the entire viewport. Reveal the first
             // actionable row before stepping the scroller, including on A / Right.
-            let entry = first_row.filter(|_| enter_rows || into_rows);
+            let entry = first_row.filter(|_| (enter_rows || into_rows) && !controller_retargeted);
             if let Some((id, _, _)) = entry {
                 bp.focus.current = Some(id);
                 bp.settings.last_focus = Some(id);
@@ -4377,7 +4614,7 @@ mod columns {
                 &mut bp.settings.rows_paused,
                 entry.or(reveal),
                 entry.is_none() && !activated_row && reveal_only.is_none() && manual,
-                entry.is_some() || dir.is_some() || activated_row || reveal_only.is_some(),
+                entry.is_some() || (dir.is_some() && !controller_block_input) || activated_row || reveal_only.is_some(),
             );
             let reveal = if reveal_only.is_some() { reveal }
                 else { Self::adjust_first_row_reveal(reveal, bp.focus.current, first_row, view) };
