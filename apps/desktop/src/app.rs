@@ -4453,10 +4453,38 @@ impl SteamApp {
                     }
                 }
                 Event::LaunchScoped { scope, outcome } => {
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let cancelled_ui = self.launch_progress.scoped_cancel_ui(
+                        self.launch_popup.as_ref(), &self.state, scope,
+                    );
                     if let Some(cancelled) = self.launch_progress.observe_scoped(
                         &mut self.launch_popup, &self.state, scope, outcome, now,
                     ) {
                         if cancelled {
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            if let Some((notice, owned_modal)) = cancelled_ui {
+                                if let Some(notice) = notice {
+                                    self.toast(now, notice.title(), String::new());
+                                }
+                                if owned_modal && private_odin_launch_ui && self.launch_popup.is_none() {
+                                    let env = Env {
+                                        state: &self.state, local: &self.local, theme: &self.prefs.theme,
+                                        zoom: self.prefs.zoom, client: &self.client, actions: &mut *actions,
+                                    };
+                                    let other_library_dialog = self.registry
+                                        .with_ext::<crate::builtin::library::Library, _>("library", env, |lib, _| {
+                                            lib.launch_dialog_pending_for(true) || lib.has_cloud_hold()
+                                        }).unwrap_or(true);
+                                    if self.bigpicture.launch_dialog && !other_library_dialog
+                                        && !self.bigpicture.cloud_conflict.is_open()
+                                        && !self.exiting && !self.confirm_exit
+                                        && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty()
+                                    {
+                                        self.bigpicture.launch_dialog = false;
+                                    }
+                                }
+                            }
+                            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                             self.toast(now, i18n::t!("Game launch cancelled."), String::new());
                         }
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -4704,7 +4732,12 @@ impl SteamApp {
                 }
                 Event::Error(msg) => {
                     if let Some((app_id, kind)) = self.steam_handoff_tracker.on_error(self.state.steam_id, now, msg) {
-                        if self.launch_popup.as_ref().is_some_and(|p| p.app_id == app_id) {
+                        // A legacy handoff error may describe an older request
+                        // of this AppID. It cannot own an exact native launch
+                        // card (including a replacement awaiting Begun).
+                        if !private_odin_launch_ui
+                            && !self.launch_progress.owns_scoped_popup(self.launch_popup.as_ref())
+                            && self.launch_popup.as_ref().is_some_and(|p| p.app_id == app_id) {
                             self.launch_popup = None;
                         }
                         let game = self.state.app_name(app_id)
