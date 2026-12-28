@@ -232,6 +232,92 @@ fn native_upcoming(
         && !held(id) && seen.insert(id)).collect()
 }
 
+/// A one-second slot comes from an accepted Download event (or a confirmed
+/// pause transition), not from the renderer's frame clock. Missing seconds
+/// remain missing, including while no page is open. The local monotonic
+/// receipt time does not claim to be Steam's server sample timestamp.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+pub(crate) struct NativeThroughputHistory {
+    origin: Option<std::time::Instant>,
+    samples: std::collections::VecDeque<(u64, u64, u64)>,
+    peak: Option<u64>,
+    current: Option<(std::time::Instant, u64, u64)>,
+    paused: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct NativeThroughputView {
+    pub(crate) net: Vec<f64>,
+    pub(crate) disk: Vec<f64>,
+    pub(crate) peak: Option<u64>,
+    pub(crate) rates: Option<(u64, u64)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl NativeThroughputHistory {
+    const SLOTS: u64 = 120;
+
+    fn second(origin: std::time::Instant, now: std::time::Instant) -> Option<u64> {
+        Some(now.checked_duration_since(origin)?.as_secs_f64().round() as u64)
+    }
+
+    pub(crate) fn record(&mut self, now: std::time::Instant, rates: (u64, u64), paused: bool) {
+        let origin = *self.origin.get_or_insert(now);
+        let Some(second) = Self::second(origin, now) else { return };
+        if self.samples.back().is_some_and(|&(old, _, _)| second < old)
+            || self.current.is_some_and(|(old, _, _)| now < old) { return; }
+        let (net, disk) = if paused { (0, 0) } else { rates };
+        self.paused = paused;
+        self.current = Some((now, net, disk));
+        self.peak = Some(self.peak.map_or(net, |old| old.max(net)));
+        if self.samples.back().is_some_and(|&(old, _, _)| old == second) {
+            self.samples.pop_back();
+        }
+        self.samples.push_back((second, net, disk));
+        let oldest = second.saturating_sub(Self::SLOTS - 1);
+        while self.samples.front().is_some_and(|&(at, _, _)| at < oldest) {
+            self.samples.pop_front();
+        }
+    }
+
+    /// The actor may publish a held pause before the ticker's paused bit.
+    /// A resumed old rate is not evidence of resumed I/O; wait for a real
+    /// new event, retaining only the historical bucket(s) already observed.
+    fn pause_boundary(&mut self, now: std::time::Instant, paused: bool) {
+        if paused == self.paused { return; }
+        if paused { self.record(now, (0, 0), true); }
+        else { self.paused = false; self.current = None; }
+    }
+
+    pub(crate) fn view(&self, now: std::time::Instant, paused: bool) -> NativeThroughputView {
+        let rates = if paused {
+            Some((0, 0)) // current worker's explicitly observed policy
+        } else {
+            // Real native events are published about twice a second. Four
+            // missed nominal ticks do not renew the last instantaneous rate.
+            self.current.filter(|(at, _, _)| !self.paused &&
+                now.checked_duration_since(*at).is_some_and(|dt| dt <= std::time::Duration::from_secs(2)))
+                .map(|(_, net, disk)| (net, disk))
+        };
+        let mut view = NativeThroughputView { peak: self.peak, rates, ..Default::default() };
+        let Some(second) = self.origin.and_then(|origin| Self::second(origin, now)) else { return view };
+        let oldest = second.saturating_sub(Self::SLOTS - 1);
+        let Some(first) = self.samples.iter().find(|&&(at, _, _)| at >= oldest && at <= second)
+            .map(|&(at, _, _)| at) else { return view };
+        let count = (second - first + 1) as usize;
+        view.net.resize(count, f64::NAN);
+        view.disk.resize(count, f64::NAN);
+        for &(at, net, disk) in &self.samples {
+            if at >= first && at <= second {
+                view.net[(at - first) as usize] = net as f64;
+                view.disk[(at - first) as usize] = disk as f64;
+            }
+        }
+        view
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct CapsuleEvidence {
@@ -240,6 +326,7 @@ struct CapsuleEvidence {
     result: Option<NativeTransferResult>,
     announced: Option<CapsuleWorker>,
     sampled: Option<CapsuleWorker>,
+    graph: NativeThroughputHistory,
     failure: Option<(CapsuleWorker, std::time::Instant)>,
 }
 
@@ -266,6 +353,7 @@ impl CapsuleEvidence {
         }
         self.announced = worker;
         self.sampled = None;
+        self.graph = NativeThroughputHistory::default();
         // A new worker supersedes the short error indication of a retired one.
         if worker.is_some() {
             self.failure = None;
@@ -287,7 +375,10 @@ impl CapsuleEvidence {
             }
             // A verify tick is independent of the install worker. Do not
             // certify it, or the old sample previously held under that AppID.
-            Verifying | Queued => { self.sampled = None; }
+            Verifying | Queued => {
+                self.sampled = None;
+                self.graph = NativeThroughputHistory::default();
+            }
             _ => {}
         }
     }
@@ -300,6 +391,7 @@ impl CapsuleEvidence {
         if let Some(worker) = self.announced.filter(|w| w.app == id) {
             self.failure = (failed && self.ready(worker)).then_some((worker, now));
             self.sampled = None;
+            self.graph = NativeThroughputHistory::default();
         }
     }
 
@@ -363,6 +455,19 @@ fn native_queue_scope(state: &client::State) -> Option<(model::SteamId, u64)> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn native_transfer_pause(state: &client::State, app: model::AppId) -> Option<client::download::TransferPause> {
+    use client::download::TransferPause;
+    let gaming = state.held.paused_for_game(app);
+    let storage = state.held.paused.as_ref().is_some_and(|(id, _)| *id == app);
+    match (gaming, storage) {
+        (true, false) => Some(TransferPause::Gameplay),
+        (false, true) => Some(TransferPause::Storage),
+        (true, true) => Some(TransferPause::Unspecified),
+        _ => None,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn capsule_worker(state: &client::State) -> Option<CapsuleWorker> {
     if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0 || state.account == "demo" {
         return None;
@@ -378,6 +483,46 @@ mod capsule_tests {
     use model::{DownloadPhase as Phase, DownloadStatus};
 
     const WORKER: CapsuleWorker = CapsuleWorker { owner: 7, app: 91, job: 5 };
+
+    #[test]
+    fn w47_native_graph_uses_real_equal_receipts_and_sparse_seconds_across_pause() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut history = NativeThroughputHistory::default();
+        history.record(at(0), (80, 25), false);
+        history.record(at(1000), (80, 25), false); // equal, but a fresh real event
+        history.record(at(4000), (50, 0), false);
+        let view = history.view(at(4000), false);
+        assert_eq!(&view.net[..2], &[80.0, 80.0]);
+        assert!(view.net[2..4].iter().all(|n| n.is_nan()));
+        assert!(view.disk[2..4].iter().all(|n| n.is_nan()));
+        assert_eq!((view.net[4], view.disk[4]), (50.0, 0.0));
+        assert_eq!(view.rates, Some((50, 0)));
+        assert_eq!(view.peak, Some(80));
+        history.pause_boundary(at(4100), true);
+        let paused = history.view(at(24000), true);
+        assert_eq!((paused.net[4], paused.disk[4]), (0.0, 0.0));
+        assert!(paused.net[5..].iter().all(|n| n.is_nan()));
+        assert_eq!(paused.rates, Some((0, 0)));
+        history.pause_boundary(at(24100), false);
+        assert_eq!(history.view(at(24100), false).rates, None);
+        history.record(at(25000), (80, 25), false);
+        assert_eq!(history.view(at(25000), false).rates, Some((80, 25)));
+        assert_eq!(history.view(at(28000), false).rates, None);
+        assert!(history.view(at(146000), false).net.is_empty());
+
+        let mut evidence = CapsuleEvidence::default();
+        evidence.set_scope((7, 3));
+        evidence.announce(Some(WORKER));
+        evidence.graph = history;
+        evidence.announce(Some(CapsuleWorker { job: WORKER.job + 1, ..WORKER }));
+        assert!(evidence.graph.view(at(25000), false).net.is_empty());
+        assert_eq!(evidence.graph.peak, None);
+        evidence.graph.record(at(25000), (80, 25), false);
+        evidence.set_scope((7, 4));
+        assert_eq!(evidence.graph.view(at(26000), false).rates, None);
+    }
 
     #[test]
     fn ui_w14_queue_frame_keeps_actor_order_and_never_promotes_an_old_row() {
@@ -1381,6 +1526,14 @@ impl Downloads {
             if *owner == scope.0 {
                 self.capsule.set_scope(scope);
                 self.capsule.announce(worker);
+                if scope.1 != 0
+                    && let Some(w) = worker.filter(|w| self.capsule.ready(*w))
+                    && let Some(d) = state.downloads.get(&w.app)
+                    && !state.download_held(w.app) && !state.download_queue.contains(&w.app)
+                {
+                    self.capsule.graph.pause_boundary(std::time::Instant::now(),
+                        d.paused || native_transfer_pause(state, w.app).is_some());
+                }
             }
             return;
         }
@@ -1392,9 +1545,29 @@ impl Downloads {
             // job, but reconnect must see a fresh post-link sample.
             Event::Link(link) => {
                 self.capsule.failure = None;
+                self.capsule.graph = NativeThroughputHistory::default();
                 if *link == client::Link::Online { self.capsule.sampled = None; }
             }
-            Event::Download(d) if worker.is_some() => self.capsule.sample(d),
+            Event::Download(d) if worker.is_some() => {
+                self.capsule.sample(d);
+                if scope.1 != 0
+                    && let Some(w) = worker.filter(|w| self.capsule.ready(*w) && w.app == d.app_id)
+                    && !state.download_held(w.app) && !state.download_queue.contains(&w.app)
+                    && d.error.is_none()
+                    && matches!(d.phase, model::DownloadPhase::Preparing | model::DownloadPhase::Checking
+                        | model::DownloadPhase::Downloading | model::DownloadPhase::Finishing)
+                    && let Some(current) = state.downloads.get(&w.app)
+                {
+                    let pause = native_transfer_pause(state, w.app);
+                    let event_metrics = client::download::transfer_readback(d, state.online(), pause);
+                    let live = client::download::transfer_readback(current, state.online(), pause);
+                    if current.app_id == w.app && current.install_dir == d.install_dir && live == event_metrics {
+                        self.capsule.graph.record(std::time::Instant::now(),
+                            (live.network_bps, live.disk_bps),
+                            matches!(live.phase, client::download::TransferActivity::Paused(_)));
+                    }
+                }
+            }
             Event::DownloadFinished { app_id, result } => {
                 if let Some(w) = worker.filter(|w| w.app == *app_id) {
                     let outcome = match result {
@@ -1537,7 +1710,6 @@ impl Downloads {
     pub(crate) fn native_queue_frame(&self, state: &client::State) -> Option<NativeQueueFrame> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            use client::download::TransferPause;
             let scope = native_queue_scope(state)?;
             if self.capsule.scope != Some(scope) { return None; }
             let native = capsule_worker(state);
@@ -1547,14 +1719,7 @@ impl Downloads {
                 let d = state.downloads.get(&w.app).filter(|d| d.app_id == w.app && d.error.is_none()
                     && matches!(d.phase, model::DownloadPhase::Preparing | model::DownloadPhase::Checking
                         | model::DownloadPhase::Downloading | model::DownloadPhase::Finishing))?;
-                let gaming = state.held.paused_for_game(w.app);
-                let storage = state.held.paused.as_ref().is_some_and(|(app, _)| *app == w.app);
-                let pause = match (gaming, storage) {
-                    (true, false) => Some(TransferPause::Gameplay),
-                    (false, true) => Some(TransferPause::Storage),
-                    (true, true) => Some(TransferPause::Unspecified),
-                    _ => None,
-                };
+                let pause = native_transfer_pause(state, w.app);
                 let metrics = client::download::transfer_readback(d, state.online(), pause);
                 let controls = transfer_controls(d, worker, true);
                 Some(NativeTransfer { owner: scope.0, login_epoch: scope.1, app: w.app, job: w.job,
@@ -1576,6 +1741,25 @@ impl Downloads {
             let _ = state;
             None
         }
+    }
+
+    /// Read-only snapshot for the exact native hero. Rendering cannot add a
+    /// sample. A same-app replacement, new login, or missing worker supplies
+    /// neither a graph nor a current rate.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn native_throughput(&self, state: &client::State, job: &NativeTransfer) -> Option<NativeThroughputView> {
+        if job.login_epoch == 0 || native_queue_scope(state) != Some((job.owner, job.login_epoch))
+            || self.capsule.scope != Some((job.owner, job.login_epoch))
+            || capsule_worker(state) != Some(CapsuleWorker { owner: job.owner, app: job.app, job: job.job })
+            || !self.capsule_worker_seen(state, job.app)
+            || state.download_held(job.app) || state.download_queue.contains(&job.app)
+        { return None; }
+        let paused = matches!(job.metrics.phase, client::download::TransferActivity::Paused(_));
+        let mut view = self.capsule.graph.view(std::time::Instant::now(), paused);
+        // An independently changed policy or an unconfirmed resume cannot
+        // recycle a previous event's instantaneous values.
+        view.rates = view.rates.filter(|rates| *rates == (job.metrics.network_bps, job.metrics.disk_bps));
+        Some(view)
     }
 
     pub(crate) fn header_capsule(&self, state: &client::State) -> Option<CapsuleTransfer> {
