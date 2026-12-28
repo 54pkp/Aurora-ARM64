@@ -6857,3 +6857,6 @@
 "Operating systems" = "操作系统"
 "All platforms" = "所有平台"
 "No selection shows all platforms." = "未选择时显示所有平台。"
+
+# W49 C04: signed Store platform scope
+"Only games with confirmed platform support are shown." = "仅显示已确认支持所选平台的游戏。"
