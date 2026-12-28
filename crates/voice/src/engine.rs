@@ -197,6 +197,7 @@ struct ReceivePolicy {
     scope: Option<ptt::PadCall>,
     version: u64,
     members: Vec<ReceiveMember>,
+    output_ready: bool,
     mix: Mixer,
 }
 
@@ -255,6 +256,16 @@ impl ReceivePolicy {
         if self.mix.silenced() != was_silent { self.bump_version(); }
     }
 
+    // Called while holding the confirmed output gate, in the same lock order
+    // as speaker_pull. A healthy handoff never crosses a no-output edge.
+    fn set_output_ready(&mut self, ready: bool) {
+        if self.output_ready != ready {
+            self.mix.clear_received_audio();
+            self.output_ready = ready;
+            self.bump_version();
+        }
+    }
+
     // One bounded transport step may return Lost, Back and Audio together.
     // No Audio in such a batch is provably post-recovery. Retire known
     // sequence numbers only under that exact roster; never relabel a reused
@@ -281,6 +292,13 @@ impl ReceivePolicy {
         // floor. For a current muted/zero member, Mixer::push keeps just the
         // sequence floor; it cannot queue/decode speech while inaudible.
         if self.version != version || !self.members.iter().any(|m| m.ssrc == ssrc) {
+            return false;
+        }
+        if !self.output_ready {
+            // A device can be unavailable while the transport stays online.
+            // Account for current-stream arrivals without accumulating audio
+            // for an eventual speaker, even if no callback is running.
+            self.mix.discard_received_packet(ssrc, seq, payload);
             return false;
         }
         let audible = self.admits(version, ssrc);
@@ -345,6 +363,7 @@ impl Shared {
         self.reset_owned_keys(true);
         stop_output(self);
         let mut rx = self.receive.lock().unwrap_or_else(|p| p.into_inner());
+        rx.set_output_ready(false);
         rx.replace(Vec::new());
         rx.mix.retain(&[]);
     }
@@ -407,7 +426,7 @@ impl Engine {
     fn start_bound(transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn Backend>, scope: Option<ptt::PadCall>, on_event: OnEvent, changed: Option<OnOutputChanged>) -> Self {
         let mut mixer = Mixer::new(config.output_gain);
         mixer.set_deaf(config.deaf);
-        let shared = Arc::new(Shared { gate: Mutex::new(Gate::new(&config)), receive: Mutex::new(ReceivePolicy { scope, version: 0, members: Vec::new(), mix: mixer }), output: Mutex::new(OutputGate::default()), retired: AtomicBool::new(false), life: Mutex::new(()) });
+        let shared = Arc::new(Shared { gate: Mutex::new(Gate::new(&config)), receive: Mutex::new(ReceivePolicy { scope, version: 0, members: Vec::new(), output_ready: false, mix: mixer }), output: Mutex::new(OutputGate::default()), retired: AtomicBool::new(false), life: Mutex::new(()) });
         Shared::claim_keys(&shared);
         let (control, controls) = mpsc::channel();
         let state = Arc::clone(&shared);
@@ -843,7 +862,11 @@ impl OutputSwitch {
         if let Some(active) = &self.active {
             // A stale worker may only retire its own exact handle; never clear
             // a different published generation as a side effect.
-            if !output.retire_generation(active.generation){active.retirement.retire();}
+            if output.retire_generation(active.generation) {
+                shared.receive.lock().unwrap_or_else(|p| p.into_inner()).set_output_ready(false);
+            } else {
+                active.retirement.retire();
+            }
         }
         drop(output);
         let old = self.active.take();
@@ -870,6 +893,7 @@ impl OutputSwitch {
                     request.report(Err("speaker selection superseded".into()),on_event);
                     return;
                 }
+                shared.receive.lock().unwrap_or_else(|p| p.into_inner()).set_output_ready(true);
                 let old = self.active.replace(candidate);
                 drop(gate);
                 self.unavailable_reported = false;
@@ -1979,12 +2003,29 @@ mod tests {
         let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let (e, f, events) = engine(EngineConfig { output: Some("speaker-A".into()), ..Default::default() });
         wait_for(|| w17_active(&e) == Some(0));
+        e.set_speakers(vec![937]);
+        let packet = w40_numeric_packet();
+        {
+            let mut rx = e.shared.receive.lock().unwrap();
+            let version = rx.version;
+            for seq in 1..9 {
+                assert!(rx.receive(version, 937, seq, &packet));
+            }
+        }
+        // Leave the authorized output's queued audio unconsumed before loss.
         e.set_output_device_scoped(71, Some("denied-output".into()));
         wait_for(|| f.old_output_entered.load(Ordering::SeqCst));
         f.output_lives.lock().unwrap()[0].store(false, Ordering::Release);
         assert!(matches!(events.recv_timeout(Duration::from_secs(5)).unwrap(), EngineEvent::NoSpeakers(_)));
         assert_eq!(w17_active(&e), None);
-        w17_seed_output(&e);
+        let outage_version = {
+            let mut rx = e.shared.receive.lock().unwrap();
+            let version = rx.version;
+            for seq in 9..17 {
+                assert!(!rx.receive(version, 937, seq, &packet));
+            }
+            version
+        };
         assert_eq!(rms(&w17_sample_output(&f, 0)), 0.0);
         assert_eq!(rms(&w17_sample_output(&f, 1)), 0.0);
         f.release_old_output.store(true, Ordering::SeqCst);
@@ -1998,7 +2039,24 @@ mod tests {
             }
             other => panic!("expected the explicit A reopen, got {other:?}"),
         }
-        assert!(rms(&w17_sample_output(&f, 2)) > 0.001);
+        {
+            let mut rx = e.shared.receive.lock().unwrap();
+            let now = rx.version;
+            assert_ne!(outage_version, now);
+            for seq in 17..25 {
+                assert!(!rx.receive(outage_version, 937, seq, &packet));
+            }
+            for seq in 9..17 {
+                rx.receive(now, 937, seq, &packet);
+            }
+            let mut frame = [1.0; FRAME];
+            rx.mix.pull(&mut frame);
+            assert_eq!(frame, [0.0; FRAME], "no carried queue, replay or stale batch");
+            for seq in 17..25 {
+                assert!(rx.receive(now, 937, seq, &packet));
+            }
+        }
+        wait_for(|| rms(&w17_sample_output(&f, 2)) > 0.001);
         assert_eq!(f.opens.load(Ordering::SeqCst), 0);
     }
 
@@ -2036,7 +2094,11 @@ mod tests {
     fn voice_v7_receiver_plays_encoded_synthetic_frames_without_microphone() {
         let _serial=SERIAL.lock().unwrap_or_else(|p|p.into_inner());
         let (e,f,_)=engine(EngineConfig::default());
+        wait_for(|| e.with_active_output(|_, _| ()).is_some());
         e.set_speakers(vec![99]);
+        // Wait for the worker to stamp ingress with this roster instead of
+        // pushing a fake batch that was collected before the viewer joined.
+        e.barrier();
         let mut enc=Encoder::new().unwrap();
         for seq in 0..8usize {
             let mut packet=[0u8;500];
@@ -2060,6 +2122,7 @@ mod tests {
         let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         let call = proof_context(1).call;
         let (e, f, _) = engine_bound(EngineConfig::default(), Some(call));
+        wait_for(|| w17_active(&e) == Some(0));
         let a = ReceiveMember { who: 11, revision: 1, ssrc: 7, gain: 2.0, muted: true };
         let b = ReceiveMember { who: 22, revision: 2, ssrc: 8, gain: 0.0, muted: false };
         assert!(e.set_receive_members(call, vec![b, a]));
@@ -2123,7 +2186,7 @@ mod tests {
     fn w40_receive_policy() -> (ReceivePolicy, ReceiveMember) {
         let member = ReceiveMember { who: 11, revision: 1, ssrc: 7, gain: 1.0, muted: false };
         let mut rx = ReceivePolicy { scope: Some(proof_context(1).call), version: 0,
-            members: Vec::new(), mix: Mixer::new(1.0) };
+            members: Vec::new(), output_ready: true, mix: Mixer::new(1.0) };
         rx.replace(vec![member]);
         (rx, member)
     }
@@ -2313,7 +2376,7 @@ mod tests {
         let call=proof_context(1).call;
         let shared=Arc::new(Shared{
             gate:Mutex::new(Gate::new(&config)),
-            receive:Mutex::new(ReceivePolicy{scope:Some(call),version:0,members:Vec::new(),mix:Mixer::new(1.0)}),
+            receive:Mutex::new(ReceivePolicy{scope:Some(call),version:0,members:Vec::new(),output_ready:false,mix:Mixer::new(1.0)}),
             output:Mutex::new(OutputGate::default()),retired:AtomicBool::new(false),life:Mutex::new(()),
         });
         let (live,handle)=fake_retirement();
@@ -2335,7 +2398,7 @@ mod tests {
 
     #[test]
     fn w31_scoped_talking_tracks_full_roster_same_ssrc_new_speaker_and_me(){
-        let mut rx=ReceivePolicy{scope:Some(proof_context(1).call),version:0,members:Vec::new(),mix:Mixer::new(1.0)};
+        let mut rx=ReceivePolicy{scope:Some(proof_context(1).call),version:0,members:Vec::new(),output_ready:true,mix:Mixer::new(1.0)};
         assert_eq!(rx.talking_event(false),EngineEvent::TalkingScoped{roster:vec![],active:vec![],me:false});
         let a=ReceiveMember{who:11,revision:1,ssrc:7,gain:1.0,muted:false};
         let b=ReceiveMember{who:22,revision:2,ssrc:8,gain:1.0,muted:false};
