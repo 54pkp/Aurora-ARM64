@@ -2749,7 +2749,8 @@ impl Drawer {
                     hud_now, merged_rm, hidden, bp.is_steam_skin());
                 if app.overlay.ingame.is_none() && !app.toasts.is_empty()
                     && let Some(notice_screen) = drawer_notice_screen(
-                        screen, bp.menu.is_some(), bp.quick_access.is_some(), qam_footer,
+                        screen, bp.menu.is_some(), bp.quick_access.is_some(),
+                        crate::shell::painted_qam_panel_rect(ui.ctx()),
                     )
                 {
                     let notices: Vec<_> = visible_notices(&app.toasts, notice_now, direct_scanout_toast_suppressed()).collect();
@@ -5287,16 +5288,13 @@ fn ingame_notice_budget(
 // horizontal extent. The painter-only toast cannot obscure actionable rows:
 // use the free shade column and clip animated entry/exit to that column.
 // Without a current QAM witness, no safe shade column is proven.
-fn drawer_notice_screen(screen: Rect, guide: bool, qam: bool, footer: Option<(Rect, f32)>) -> Option<Rect> {
-    if !qam { return Some(screen); }
+fn drawer_notice_screen(screen: Rect, guide: bool, qam: bool, panel: Option<Rect>) -> Option<Rect> {
+    // The footer spans the whole output, not the QAM's moving left edge.
+    // Even if a B-close retires the drawer state this pass, its already
+    // painted pixels still own their real portion of this viewport.
+    if !qam && panel.is_none() { return Some(screen); }
     if guide { return None; }
-    let (strip, _) = footer?;
-    if !strip.is_finite() || !strip.is_positive() || !screen.intersects(strip) {
-        return None;
-    }
-    let free = Rect::from_min_max(screen.min, egui::pos2(
-        (strip.left() - 8.0).min(screen.right()), screen.bottom(),
-    ));
+    let free = crate::shell::qam_notice_left_region(screen, panel?, 8.0)?;
     (free.width() >= 220.0).then_some(free)
 }
 
@@ -5524,11 +5522,17 @@ mod tests {
         ui::install_fonts(&ctx);
         let t = ui::Theme::default();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 540.0));
+        let panel = Rect::from_min_max(egui::pos2(600.0, 0.0), egui::pos2(960.0, 500.0));
         let strip = Rect::from_min_max(egui::pos2(600.0, 500.0), screen.max);
-        let free = drawer_notice_screen(screen, false, true, Some((strip, 1.0))).unwrap();
+        let free = drawer_notice_screen(screen, false, true, Some(panel)).unwrap();
         assert!(drawer_notice_screen(screen, false, true, None).is_none());
-        assert!(drawer_notice_screen(screen, true, true, Some((strip, 1.0))).is_none());
+        assert!(drawer_notice_screen(screen, true, true, Some(panel)).is_none());
         assert_eq!(drawer_notice_screen(screen, true, false, None), Some(screen));
+        assert_eq!(drawer_notice_screen(screen, false, false, Some(panel)), Some(free));
+        let closing = panel.translate(egui::vec2(120.0, 0.0));
+        assert!(drawer_notice_screen(screen, false, true, Some(closing)).unwrap().right() > free.right());
+        let too_wide = Rect::from_min_max(egui::pos2(120.0, 0.0), screen.max);
+        assert!(drawer_notice_screen(screen, false, true, Some(too_wide)).is_none());
         let notices = [
             Toast::feedback_for_test("Recording saved", "", 10.0),
             Toast::feedback_for_test("Offline", "", 10.0),
@@ -5537,9 +5541,10 @@ mod tests {
         ];
         let refs = visible_notices(&notices, 7.0, false).collect::<Vec<_>>();
         assert_eq!(refs.len(), 4);
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_ingame_toasts_refs(ui, free, &refs, &t, true, 40.0, ToastCorner::TopRight, None, true);
         });
+        out.textures_delta.clear(); // synthetic frame has no GPU consumer
         let fill = native_notice_visuals(&t, menu::is_steam_skin(&ctx)).fill;
         let cards: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
@@ -5554,10 +5559,11 @@ mod tests {
         // pixels must still stay outside the actionable QAM column.
         for elapsed in [150, 4_850] {
             let moving = notices.iter().map(|t| (t, elapsed)).collect::<Vec<_>>();
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_ingame_toasts_scoped(ui, free, &moving, &t, true, 40.0,
                     ToastCorner::TopRight, None, None, true, false);
             });
+            out.textures_delta.clear(); // synthetic frame has no GPU consumer
             let clips = out.shapes.iter().filter_map(|s| match &s.shape {
                 egui::Shape::Rect(r) if r.rect.width() > 200.0 && r.rect.height() >= 46.0 => Some(s.clip_rect),
                 _ => None,
