@@ -1733,7 +1733,12 @@ pub fn transfer_readback(
     let paused = native_pause.or_else(|| d.paused.then_some(TransferPause::Unspecified));
     // Historical speed windows can outlive pause or equality on either axis.
     let live = paused.is_none() && d.error.is_none();
-    let network_bps = if live && online && transfer && network.remaining() != Some(0) {
+    // Depot planning reserves wire bytes before entering Downloading and
+    // adds a reservation before falling back from failed local reuse.
+    // Confirmed reuse with neither reserved nor received wire bytes is
+    // therefore disk work; a historical network window is not new traffic.
+    let disk_reuse = transfer && d.downloaded == 0 && d.download_total == 0 && d.reused > 0;
+    let network_bps = if live && online && transfer && !disk_reuse && network.remaining() != Some(0) {
         d.speed
     } else { 0 };
     let disk_bps = if live && matches!(d.phase, Checking | Downloading | Verifying | Finishing)
@@ -1753,8 +1758,7 @@ pub fn transfer_readback(
             Verifying => TransferActivity::LocalVerify,
             Downloading if !online => TransferActivity::Offline,
             Downloading if network_bps > 0 => TransferActivity::Downloading,
-            Downloading if d.downloaded == 0 && d.download_total == 0 && d.reused > 0 =>
-                TransferActivity::DiskReuse,
+            Downloading if disk_reuse => TransferActivity::DiskReuse,
             Downloading if disk_bps > 0 => TransferActivity::DiskWrite,
             Downloading => TransferActivity::Waiting,
             Queued | Finishing | Done | Failed => unreachable!("handled above"),
@@ -1791,6 +1795,22 @@ mod ui_w14_transfer_readback {
         let reused = transfer_readback(&d, true, None);
         assert_eq!(reused.phase, TransferActivity::DiskReuse);
         assert_eq!((reused.network.total, reused.reused_bytes), (None, 56));
+        assert_eq!((reused.network_bps, reused.disk_bps, reused.eta_seconds), (0, 5, None));
+
+        // A real wire sample with unknown denominator must not be demoted
+        // to local reuse or given an invented ETA.
+        d.downloaded = 9;
+        let unknown_wire = transfer_readback(&d, true, None);
+        assert_eq!(unknown_wire.phase, TransferActivity::Downloading);
+        assert_eq!((unknown_wire.network.done, unknown_wire.network.total), (9, None));
+        assert_eq!((unknown_wire.network_bps, unknown_wire.eta_seconds, unknown_wire.reused_bytes), (20, None, 56));
+
+        // A failed reuse can reserve real wire work before the first byte.
+        d.downloaded = 0;
+        d.download_total = 40;
+        let reserved_wire = transfer_readback(&d, true, None);
+        assert_eq!(reserved_wire.phase, TransferActivity::Downloading);
+        assert_eq!((reserved_wire.network_bps, reserved_wire.eta_seconds), (20, Some(2)));
     }
 
     #[test]
