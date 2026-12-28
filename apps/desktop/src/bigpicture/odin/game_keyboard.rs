@@ -406,8 +406,41 @@ fn paint_multiline_field(
     }
 }
 
+// The game-layer owner retains the concrete Cancel cap that actually
+// captured a primary pointer press. A valid raw click can finish that same
+// gesture even if an egui layout pass loses the widget activation. This is
+// not a synthetic click: an abandoned/retired/changed cap never authorizes
+// cancellation and the captured gesture owns competing RT/edit edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GameCancelCap {
+    rect: Rect,
+    screen: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+    steam_skin: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GameCancelTouch {
+    cap: GameCancelCap,
+    valid: bool,
+}
+
+impl GameCancelTouch {
+    fn still_on(self, cap: Option<GameCancelCap>, pos: Option<egui::Pos2>) -> bool {
+        self.valid && cap == Some(self.cap) && pos.is_some_and(|p| self.cap.rect.contains(p))
+    }
+
+    fn clicked(self, cap: Option<GameCancelCap>, pos: Option<egui::Pos2>,
+        pressed: bool, released: bool, clicked: bool) -> bool {
+        released && !pressed && clicked && self.still_on(cap, pos)
+    }
+}
+
 pub(super) struct Editor {
     osk: OskState,
+    cancel_touch: Option<GameCancelTouch>,
+    cancel_touch_frame: Option<f64>,
     prefs_cache: OskPrefsCache,
     physical: DraftTextInput,
     draft: String,
@@ -442,6 +475,8 @@ impl Editor {
     pub(super) fn new() -> Self {
         Self {
             osk: OskState::game_draft(),
+            cancel_touch: None,
+            cancel_touch_frame: None,
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
             draft: String::new(),
@@ -498,6 +533,8 @@ impl Editor {
         };
         Self {
             osk,
+            cancel_touch: None,
+            cancel_touch_frame: None,
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
             draft,
@@ -645,6 +682,8 @@ impl Editor {
     // A close can precede dispatch of a Steamworks reply. Freeze text but
     // retire all physical/pointer state immediately, not when it is consumed.
     fn release_input(&mut self) {
+        self.cancel_touch = None;
+        self.cancel_touch_frame = None;
         self.osk.clear_emoji_recent();
         self.osk.cancel_confirm();
         self.osk.discard_presses();
@@ -654,6 +693,8 @@ impl Editor {
     }
 
     fn discard_draft(&mut self) {
+        self.cancel_touch = None;
+        self.cancel_touch_frame = None;
         wipe_draft(&mut self.draft);
         // Reset the draft and physical state, not the layer's cancellation
         // contract. A manual or Steamworks field can reactivate without
@@ -723,6 +764,9 @@ impl Editor {
         // Install a changed language list before deciding whether this field
         // can compose; otherwise enabling Pinyin live can consult yesterday's list.
         if self.prefs_cache.last_applied.as_ref() != Some(&prefs) {
+            // Layout/pref transitions retire the predecessor's captured cap.
+            self.cancel_touch = None;
+            self.cancel_touch_frame = None;
             self.prefs_cache.last_applied = Some(prefs.clone());
             self.osk.apply_preferences(prefs);
         }
@@ -1330,8 +1374,69 @@ impl Editor {
             }
         }
         let spelling = self.osk.draft_spelling();
+        // Sample the actual primary pointer stream before drawing. The game
+        // layer's Cancel cap has the same semantic ID on the base layouts,
+        // emoji and symbols; it is not the launcher's Back-to-tab button.
+        let game_layer = self.osk.game_layer_back_cancels();
+        let (pressed, down, released, clicked, pointer_pos) = ui.input(|i| {
+            let pointer = &i.pointer;
+            (pointer.primary_pressed(), pointer.primary_down(), pointer.primary_released(),
+                pointer.button_clicked(egui::PointerButton::Primary), pointer.interact_pos())
+        });
+        let previous_touch = self.cancel_touch;
+        let captured_frame = game_layer && (self.cancel_touch_frame == Some(now)
+            || (previous_touch.is_some() && (down || released)));
+        if captured_frame {
+            input.rt = false;
+        }
         let mut actions = osk::draw_overlay(&mut self.osk, ui, t, s, screen, now, t!("Insert text"), input);
-        if physical_typing {
+        let cancel_id = Id::unique(("bp-osk-k", 4usize, 6usize));
+        let cancel_response = (game_layer && ui.is_enabled() && ui.is_visible()
+            && super::super::handoff::focused(ui.ctx()) && self.osk.focus.exists(cancel_id))
+            .then(|| ui.ctx().read_response(cancel_id)).flatten()
+            .filter(|r| r.rect.is_positive() && r.rect.is_finite()
+                && screen.intersect(ui.clip_rect()).expand(0.01).contains_rect(r.rect));
+        let current_cap = cancel_response.as_ref().map(|r| GameCancelCap {
+            rect: r.rect, screen, scale: s, pixels_per_point: ui.ctx().pixels_per_point(), steam_skin,
+        });
+        let mut cancel_owned_frame = captured_frame;
+        if game_layer {
+            if let Some(mut touch) = previous_touch {
+                if released {
+                    // During an egui multi-pass release the shared OSK may
+                    // consume its boolean capture before a widget activation
+                    // reaches this owner. Only an actual raw primary click
+                    // on the exact still-live cap may close the draft.
+                    if touch.clicked(current_cap, pointer_pos, pressed, released, clicked)
+                        && !actions.iter().any(|a| matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape))
+                    {
+                        actions.clear();
+                        actions.push(osk::OverlayAction::Hide);
+                    }
+                    self.cancel_touch = None;
+                } else if down && !pressed {
+                    touch.valid &= touch.still_on(current_cap, pointer_pos);
+                    self.cancel_touch = Some(touch);
+                } else if !down {
+                    self.cancel_touch = None;
+                }
+            } else if pressed && down && !released
+                && cancel_response.as_ref().is_some_and(|r| r.is_pointer_button_down_on())
+                && let Some(cap) = current_cap
+                && pointer_pos.is_some_and(|pos| cap.rect.contains(pos))
+            {
+                self.cancel_touch = Some(GameCancelTouch { cap, valid: true });
+                cancel_owned_frame = true;
+            }
+        }
+        if cancel_owned_frame {
+            self.cancel_touch_frame = Some(now);
+            // Prefer real Cancel. If the touch dragged off, expired, or
+            // released on a different cap, consume competing edits/RT but
+            // keep the original draft. A fresh later RT remains eligible.
+            actions.retain(|a| matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape));
+        }
+        if physical_typing && !cancel_owned_frame {
             if self.osk.physical_draft_frame(ui.ctx()) && actions.is_empty() {
                 if !physical_text.is_empty() {
                     self.osk.retire_for_physical_text();
@@ -1351,7 +1456,7 @@ impl Editor {
                     actions.extend(self.osk.physical_draft_backspace());
                 }
             }
-        } else if newline {
+        } else if newline && !cancel_owned_frame {
             // RT and hardware Enter share the overlay arbitration: an open
             // popup or candidate consumes it before this conversion; only a
             // surviving owner Submit becomes an explicit line break.
@@ -2239,11 +2344,35 @@ mod tests {
                 } else {
                     assert!(res.is_none(), "manual touch Cancel must not queue a commit");
                 }
-                assert!(ed.draft.is_empty() && ed.label().is_none());
+                assert!(ed.draft.is_empty() && ed.label().is_none(),
+                    "touch Cancel did not close skin={skin:?} language={language:?} extra={extra_page:?} kind={kind:?}");
                 w07_g11_draw(&ctx, &mut ed, screen, 2.4, vec![Press::Rt, Press::B]);
                 assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
             }
         }
+    }
+
+    #[test]
+    fn w24_cancel_capture_requires_same_live_geometry_and_real_pointer_click() {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let cap = GameCancelCap {
+            rect: Rect::from_min_size(pos2(100.0, 100.0), vec2(70.0, 40.0)),
+            screen, scale: 1.0, pixels_per_point: 1.5, steam_skin: true,
+        };
+        let mut touch = GameCancelTouch { cap, valid: true };
+        let inside = Some(cap.rect.center());
+        assert!(touch.clicked(Some(cap), inside, false, true, true));
+        assert!(!touch.clicked(Some(cap), inside, true, true, true), "mixed press/release is stale");
+        assert!(!touch.clicked(Some(cap), inside, false, false, true), "not a release");
+        assert!(!touch.clicked(Some(cap), inside, false, true, false), "no actual pointer click");
+        assert!(!touch.clicked(None, inside, false, true, true), "hidden or retired cap");
+        assert!(!touch.clicked(Some(GameCancelCap { pixels_per_point: 2.0, ..cap }), inside, false, true, true));
+        assert!(!touch.clicked(Some(GameCancelCap { steam_skin: false, ..cap }), inside, false, true, true));
+        assert!(!touch.clicked(Some(GameCancelCap { rect: cap.rect.translate(vec2(0.0, 1.0)), ..cap }), inside, false, true, true));
+        let outside = Some(pos2(2.0, 2.0));
+        assert!(!touch.clicked(Some(cap), outside, false, true, true));
+        touch.valid &= touch.still_on(Some(cap), outside);
+        assert!(!touch.clicked(Some(cap), inside, false, true, true), "drag back never revives capture");
     }
 
     #[test]
