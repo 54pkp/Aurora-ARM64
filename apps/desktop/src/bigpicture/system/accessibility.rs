@@ -13,17 +13,64 @@ pub(crate) mod reader;
 /// future sibling settings keep their exact persistence format.
 const READER_SETTINGS_KEY: &str = "screen_reader_settings";
 
+/// Reader voice preference is a stable local whitelist, independent of the
+/// interface locale and of any arbitrary provider/user-supplied string.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReaderLanguage {
+    #[default]
+    Auto,
+    SimplifiedChinese,
+    English,
+    French,
+    Russian,
+    Spanish,
+}
+
+impl ReaderLanguage {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Auto, Self::SimplifiedChinese, Self::English,
+        Self::French, Self::Russian, Self::Spanish,
+    ];
+
+    pub(crate) const fn wire(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::SimplifiedChinese => "zh-CN",
+            Self::English => "en",
+            Self::French => "fr",
+            Self::Russian => "ru",
+            Self::Spanish => "es",
+        }
+    }
+
+    fn from_wire(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|language| language.wire() == value)
+    }
+
+    pub(crate) const fn resolve(self, interface: i18n::Lang) -> i18n::Lang {
+        match self {
+            Self::Auto => interface,
+            Self::SimplifiedChinese => i18n::Lang::SimplifiedChinese,
+            Self::English => i18n::Lang::English,
+            Self::French => i18n::Lang::French,
+            Self::Russian => i18n::Lang::Russian,
+            Self::Spanish => i18n::Lang::Spanish,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ReaderSettings {
     pub(crate) enabled: bool,
     pub(crate) volume: u8,
     pub(crate) rate: u8,
     pub(crate) pitch: u8,
+    pub(crate) language: ReaderLanguage,
 }
 
 impl Default for ReaderSettings {
     fn default() -> Self {
-        Self { enabled: false, volume: 80, rate: 50, pitch: 50 }
+        Self { enabled: false, volume: 100, rate: 50, pitch: 50, language: ReaderLanguage::Auto }
     }
 }
 
@@ -34,6 +81,7 @@ impl ReaderSettings {
             volume: self.volume.min(100),
             rate: self.rate.min(100),
             pitch: self.pitch.min(100),
+            language: self.language,
         }
     }
 }
@@ -309,6 +357,10 @@ impl AccessibilityConfig {
             volume: number("volume", defaults.volume),
             rate: number("rate", defaults.rate),
             pitch: number("pitch", defaults.pitch),
+            // Older records and unrecognized future values safely use Auto.
+            // Never forward a raw persisted value to the voice command.
+            language: map.get("language").and_then(|v| v.as_str())
+                .and_then(ReaderLanguage::from_wire).unwrap_or_default(),
         }
     }
 
@@ -326,6 +378,14 @@ impl AccessibilityConfig {
         map.insert("volume".into(), settings.volume.into());
         map.insert("rate".into(), settings.rate.into());
         map.insert("pitch".into(), settings.pitch.into());
+        // An unknown future-language value resolves to Auto in this build,
+        // but a sibling volume/rate/pitch edit must not erase it. Explicitly
+        // selecting a known manual language does replace an unknown value.
+        let unknown_language = map.get("language").is_some_and(|value|
+            value.as_str().and_then(ReaderLanguage::from_wire).is_none());
+        if !unknown_language || settings.language != ReaderLanguage::Auto {
+            map.insert("language".into(), settings.language.wire().into());
+        }
     }
 
     /// Clamp all bounded fields in place (`ui_text_scale_pct` to `100..=150`,
@@ -565,15 +625,69 @@ mod tests {
                                        "pitch":"30", "future_voice":"synthetic"}
         });
         let mut cfg = AccessibilityConfig::from_json(&raw.to_string()).unwrap();
-        assert_eq!(cfg.reader_settings(), ReaderSettings { enabled: true, volume: 0, rate: 100, pitch: 50 });
-        cfg.set_reader_settings(ReaderSettings { enabled: false, volume: 255, rate: 33, pitch: 0 });
+        assert_eq!(cfg.reader_settings(), ReaderSettings { enabled: true, volume: 0, rate: 100, pitch: 50, language: ReaderLanguage::Auto });
+        cfg.set_reader_settings(ReaderSettings { enabled: false, volume: 255, rate: 33, pitch: 0, language: ReaderLanguage::Auto });
         let encoded = cfg.to_json_pretty().unwrap();
         let saved: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(saved["unrelated_future"], raw["unrelated_future"]);
         assert_eq!(saved["screen_reader_settings"]["future_voice"], "synthetic");
         assert!(cfg.screen_reader_hints);
         assert_eq!(AccessibilityConfig::from_json(&encoded).unwrap().reader_settings(),
-            ReaderSettings { enabled: false, volume: 100, rate: 33, pitch: 0 });
+            ReaderSettings { enabled: false, volume: 100, rate: 33, pitch: 0, language: ReaderLanguage::Auto });
+    }
+
+    #[test]
+    fn w50_reader_language_is_independent_and_legacy_values_stay_intact() {
+        use serde_json::json;
+        let new = AccessibilityConfig::default();
+        assert_eq!(new.reader_settings(), ReaderSettings {
+            enabled: false, volume: 100, rate: 50, pitch: 50, language: ReaderLanguage::Auto
+        });
+        let raw = json!({
+            "screen_reader_hints":true, "future_sibling":{"keep":7},
+            "screen_reader_settings":{"enabled":true,"volume":80,"rate":32,"pitch":74}
+        });
+        let mut cfg = AccessibilityConfig::from_json(&raw.to_string()).unwrap();
+        assert_eq!(cfg.reader_settings().volume, 80); // do not migrate saved 80 to new 100
+        for language in ReaderLanguage::ALL {
+            let mut selected = cfg.reader_settings();
+            selected.language = language;
+            cfg.set_reader_settings(selected);
+            let encoded = cfg.to_json_pretty().unwrap();
+            let wire: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(wire["screen_reader_settings"]["language"], language.wire());
+            assert_eq!(wire["future_sibling"], raw["future_sibling"]);
+            cfg = AccessibilityConfig::from_json(&encoded).unwrap();
+            assert_eq!(cfg.reader_settings(), selected);
+            assert_eq!(selected.volume, 80);
+            assert_eq!((selected.rate, selected.pitch), (32, 74));
+        }
+        for value in [json!("future-voice"), json!("-v bad"), json!({"version":2}), json!(null)] {
+            let raw = json!({"screen_reader_settings":{"language":value,"volume":41,"future":7}});
+            let mut cfg = AccessibilityConfig::from_json(&raw.to_string()).unwrap();
+            let mut selected = cfg.reader_settings();
+            assert_eq!(selected.language, ReaderLanguage::Auto);
+            selected.rate = 22;
+            cfg.set_reader_settings(selected);
+            let saved: serde_json::Value = serde_json::from_str(&cfg.to_json_pretty().unwrap()).unwrap();
+            assert_eq!(saved["screen_reader_settings"]["language"], raw["screen_reader_settings"]["language"]);
+            assert_eq!(saved["screen_reader_settings"]["future"], 7);
+            selected.language = ReaderLanguage::French;
+            cfg.set_reader_settings(selected);
+            assert_eq!(cfg.reader_settings(), selected);
+        }
+        for interface in i18n::Lang::ALL {
+            assert_eq!(ReaderLanguage::Auto.resolve(interface), interface);
+            for (manual, expected) in [
+                (ReaderLanguage::SimplifiedChinese, i18n::Lang::SimplifiedChinese),
+                (ReaderLanguage::English, i18n::Lang::English),
+                (ReaderLanguage::French, i18n::Lang::French),
+                (ReaderLanguage::Russian, i18n::Lang::Russian),
+                (ReaderLanguage::Spanish, i18n::Lang::Spanish),
+            ] {
+                assert_eq!(manual.resolve(interface), expected);
+            }
+        }
     }
 
     #[test]
