@@ -412,7 +412,7 @@ fn w41_compatibility_receipt_keeps_global_and_filter_independent() {
     assert_eq!(CompatibilityPreferences::load(root.clone(), false).show_all(), Some(false));
     let before = CompatibilityPreferences::read(&root).unwrap();
     let mut stale = CompatibilityPreferences::load(root.clone(), false);
-    let mut stages = std::cell::Cell::new(0);
+    let stages = std::cell::Cell::new(0);
     assert!(authority.commit(None, Some(true), || {
         let count = stages.get();
         stages.set(count + 1);

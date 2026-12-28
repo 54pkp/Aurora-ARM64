@@ -1010,7 +1010,7 @@ pub(super) fn compatibility_rows(bp: &mut BigPicture, frame: &Frame<'_>, ctx: &e
         })
     } else { step_act(|_, _, _, _| {}) };
     vec![
-        choice("compat-tool", label, &note, value, true, true, step),
+        choice("compat-tool", &label, &note, value, true, true, step),
         Row::Toggle {
             key: "compat-show-all".into(), label: show_all_label.to_owned(),
             note: if show_all.is_none() { t!("Not confirmed").into() } else { String::new() },
