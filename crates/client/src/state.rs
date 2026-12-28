@@ -213,6 +213,10 @@ pub struct State {
     pub playing: Option<AppId>,
     /// In-memory game/session generation, even when start/stop events arrive between frames.
     pub playing_revision: u64,
+    /// Paired actor receipt and the state revision it followed. Ticket fields
+    /// are opaque even though State is publicly constructible for fixtures.
+    pub stop_review_binding: Option<(crate::StopReviewTicket, u64)>,
+    pub stop_review_floor: u64,
     /// The running game's lobby, if it's in one ("Invite to lobby").
     pub game_lobby: Option<u64>,
     /// The running game's join string, rich presence `connect` ("Invite to game").
@@ -308,6 +312,14 @@ fn now() -> u64 {
 }
 
 impl State {
+    /// Capture only when opening a review. Re-reading it on confirm would
+    /// target a different same-AppId launch after a delayed UI update.
+    pub fn stop_review_ticket(&self, app_id: AppId) -> Option<crate::StopReviewTicket> {
+        let (ticket, revision) = self.stop_review_binding?;
+        (self.phase == Phase::LoggedIn && self.account != "demo" && self.playing == Some(app_id)
+            && self.playing_revision == revision && ticket.matches(self.steam_id, self.launch_epoch, app_id))
+            .then_some(ticket)
+    }
     fn retire_voice(&mut self) {
         self.voice = Default::default();
         self.voice_settings = Default::default();
@@ -766,6 +778,7 @@ impl State {
         }
         match e {
             Event::Connecting => {
+                self.stop_review_binding = None;
                 self.retire_voice();
                 self.phase = Phase::Connecting;
                 self.last_error = None;
@@ -790,6 +803,7 @@ impl State {
                 };
             }
             Event::LoggedIn { steam_id, account } => {
+                self.stop_review_binding = None;
                 self.retire_cloud_choice_views();
                 self.other_device_playing = None;
                 self.steam_collection_rules = None;
@@ -1603,6 +1617,7 @@ impl State {
             Event::LaunchEpoch { owner, epoch } => {
                 if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch {
                     self.launch_epoch = *epoch;
+                    self.stop_review_binding = None;
                     // The actor publishes LaunchEpoch before Link::Online on
                     // reconnect. Arm the new identity here, not on Online;
                     // the actual request/response paths also require Online.
@@ -1686,6 +1701,7 @@ impl State {
                 }
             }
             Event::GameStarted { app_id } => {
+                self.stop_review_binding = None;
                 if self.launching == Some(*app_id) {
                     self.launching = None;
                 }
@@ -1701,10 +1717,27 @@ impl State {
                     p.game_app_id = Some(*app_id);
                 }
             }
+            Event::StopReviewReady { ticket } => {
+                if self.phase == Phase::LoggedIn && self.account != "demo"
+                    && self.playing == Some(ticket.app_id)
+                    && ticket.matches(self.steam_id, self.launch_epoch, ticket.app_id)
+                    && ticket.route_nonce > self.stop_review_floor {
+                    self.stop_review_floor = ticket.route_nonce;
+                    self.stop_review_binding = Some((*ticket, self.playing_revision));
+                }
+            }
+            Event::StopReviewRevoked { ticket } => {
+                if self.stop_review_binding.is_some_and(|(current, _)| current == *ticket) {
+                    self.stop_review_binding = None;
+                }
+            }
             // The terminal marker carries evidence only. The immediately
             // following ordinary stop still owns all lifecycle/Cloud cleanup.
             Event::NativeLauncherExit { .. } => {}
             Event::GameStopped { app_id } => {
+                if self.stop_review_binding.is_some_and(|(ticket, _)| ticket.app_id == *app_id) {
+                    self.stop_review_binding = None;
+                }
                 if self.launching == Some(*app_id) {
                     self.launching = None;
                 }
@@ -4776,5 +4809,45 @@ mod w20_cloud_source_tests {
         s.apply(&good);
         assert!(s.cloud_report_for(&a, 2).is_none());
         assert!(!s.cloud_check_rejected(&a, 101));
+    }
+}
+
+#[cfg(test)]
+mod w32_stop_review_state_tests {
+    use super::*;
+    fn ticket(owner: SteamId, epoch: u64, app: AppId, nonce: u64) -> crate::StopReviewTicket {
+        crate::StopReviewTicket { owner, launch_epoch: epoch, app_id: app, route_nonce: nonce, worker_nonce: nonce + 1 }
+    }
+    #[test]
+    fn w32_review_state_never_adopts_old_same_title_or_other_login() {
+        let mut s = State { steam_id: 7, launch_epoch: 9, phase: Phase::LoggedIn,
+            account: "fixture".into(), ..Default::default() };
+        let a = ticket(7, 9, 42, 10);
+        let b = ticket(7, 9, 42, 20);
+        s.apply(&Event::GameStarted { app_id: 42 });
+        assert!(s.stop_review_ticket(42).is_none());
+        s.apply(&Event::StopReviewReady { ticket: a });
+        assert_eq!(s.stop_review_ticket(42), Some(a));
+        s.apply(&Event::GameStopped { app_id: 42 });
+        assert!(s.stop_review_ticket(42).is_none());
+        s.apply(&Event::GameStarted { app_id: 42 });
+        s.apply(&Event::StopReviewReady { ticket: a });
+        assert!(s.stop_review_ticket(42).is_none());
+        s.apply(&Event::StopReviewReady { ticket: b });
+        assert_eq!(s.stop_review_ticket(42), Some(b));
+        s.apply(&Event::StopReviewRevoked { ticket: a });
+        assert_eq!(s.stop_review_ticket(42), Some(b));
+        assert!(s.stop_review_ticket(43).is_none());
+        s.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+        assert!(s.stop_review_ticket(42).is_none());
+        s.apply(&Event::StopReviewReady { ticket: b });
+        assert!(s.stop_review_ticket(42).is_none());
+        let c = ticket(7, 11, 42, 30);
+        s.apply(&Event::StopReviewReady { ticket: c });
+        assert_eq!(s.stop_review_ticket(42), Some(c));
+        s.apply(&Event::StopReviewRevoked { ticket: c });
+        assert!(s.stop_review_ticket(42).is_none());
+        s.apply(&Event::StopReviewReady { ticket: c });
+        assert!(s.stop_review_ticket(42).is_none());
     }
 }

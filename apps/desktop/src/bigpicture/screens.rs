@@ -59,6 +59,7 @@ pub fn with_store<R>(app: &mut SteamApp, actions: &mut Vec<Action>, f: impl FnOn
 }
 
 pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
+    chat_invites::retire_group_surfaces(bp, ui, f);
     let top = f.view.top() - pos;
     if !matches!(bp.page(), Page::Game(..)) {
         clear_game_notes(ui.ctx());
@@ -6503,7 +6504,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         let top = if restored.is_some() || import_return.is_some() {
             f.view.top() - bp.scroller("page").pos
         } else { top };
-        let (height, action) = super::steam_ui::library::draw(bp, ui, f, top, model.as_ref());
+        let (height, action) = super::steam_ui::library::draw(bp, ui, f, top, &model);
         if let Some(saved) = import_return {
             let opener = saved.opener(&model.shortcuts);
             let fallback = super::shortcuts::steam_import_id();
@@ -9651,7 +9652,8 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         can_open_calibration: calibration_owner.is_some(),
         rumble_enabled: client::controller_settings().calibration.rumble_enabled, quick,
     };
-    let (height, action) = controller::draw_controller_overview(ui, &mut bp.focus, f.view, top, f.s, &model);
+    let overview_mode = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+    let (height, action, view_layout_rect) = controller::draw_controller_overview_mode(ui, &mut bp.focus, f.view, top, f.s, &model, overview_mode);
     match action {
         Some(Intent::OpenControllerSettings) => controller_settings_navigation(bp, f.now),
         Some(Intent::OpenCalibrationReadback)
@@ -9718,8 +9720,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Some(Intent::ViewLayout) => {
-            let rect = controller::view_layout_hit_rect(f.view, top, f.s);
-            controller_view::open_overview_view(bp, ui, f, id, rect);
+            controller_view::open_overview_view(bp, ui, f, id, view_layout_rect);
         }
         _ => {}
     }
@@ -18398,6 +18399,10 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         sy = tab_rect.bottom() + 14.0 * vs;
 
         if active_tab == 1 {
+            let (next, expanded) = chat_invites::group_management(bp, ui, f,
+                chat_invites::GroupManagePlace::Roster, f_left, sy, f_width, vs, active);
+            sy = next;
+            if expanded { return (sy - top + 20.0 * vs).max(f.view.height()); }
             if f.app.state.chat_groups.is_empty() {
                 empty(bp, ui, f, sy, icons::USERS, t!("Group chats"), t!("No messages yet"), None);
                 return (sy - top + 300.0 * vs).max(f.view.height());
@@ -18440,6 +18445,7 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             return sy - top + 20.0 * vs;
         }
 
+        chat_invites::close_group_management_tab(bp, ui);
         let voice_row = Rect::from_min_size(pos2(f_left, sy),
             vec2(f_width, (52.0*vs).max(paint::MIN_HIT_TARGET_PX)));
         if voice_entry(bp, ui, f, Id::unique("bp-friends-voice"), voice_row,
@@ -18802,11 +18808,17 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
         use super::steam_ui::primitives::sp_row_action;
         let vp_fill = Rect::from_min_size(pos2(f.view.left(), top), vec2(f.view.width(), f.view.height().max(720.0 * s)));
         ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
-        if channels.is_empty() && !has_voice {
-            return chat_history::unavailable(bp, ui, f, top);
-        }
         heading(ui, f, &mut y, &name);
         let width = (f.view.width() - 2.0 * f.pad).min(880.0 * s).max(1.0);
+        let (next, expanded) = chat_invites::group_management(bp, ui, f,
+            chat_invites::GroupManagePlace::Group(id), left, y, width, s, ui.is_enabled());
+        y=next;
+        if expanded { return (y-top+20.0*s).max(f.view.height()); }
+        if channels.is_empty() && !has_voice {
+            paint::line(ui.painter(), pos2(left,y+12.0*s), Align2::LEFT_TOP, t!("No channels available"),
+                w::font_medium(17.0*s), SpPalette::GREYNEUTRAL_11, width);
+            return (y-top+68.0*s).max(f.view.height());
+        }
         let row_h = (52.0 * s).max(paint::MIN_HIT_TARGET_PX);
         let clip = ui.clip_rect();
         if has_voice {
@@ -18825,10 +18837,17 @@ fn group_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mod
         }
         return y - top + 20.0 * s;
     }
-    if channels.is_empty() && !has_voice {
-        return chat_history::unavailable(bp, ui, f, top);
-    }
     heading(ui, f, &mut y, &name);
+    let width=(f.view.width()-2.0*f.pad).max(1.0);
+    let (next,expanded)=chat_invites::group_management(bp,ui,f,
+        chat_invites::GroupManagePlace::Group(id),left,y,width,s,ui.is_enabled());
+    y=next;
+    if expanded { return (y-top+20.0*s).max(f.view.height()); }
+    if channels.is_empty() && !has_voice {
+        paint::line(ui.painter(),pos2(left,y+12.0*s),Align2::LEFT_TOP,t!("No channels available"),
+            w::font_medium(17.0*s),f.t.text_dim,width);
+        return (y-top+68.0*s).max(f.view.height());
+    }
     if has_voice {
         let rect = Rect::from_min_size(pos2(left,y), vec2((f.view.width()-2.0*f.pad).max(1.0), (52.0*s).max(paint::MIN_HIT_TARGET_PX)));
         if voice_entry(bp, ui, f, Id::unique("bp-group-voice"), rect,

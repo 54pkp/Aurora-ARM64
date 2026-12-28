@@ -12,6 +12,7 @@ use super::system::power::{
     managed_desktop_switch_target, PowerReview as ScopedPowerReview, PowerReviewRejection,
 };
 use super::{BigPicture, Frame, Page, Tab, paint, quick_access};
+use crate::overlay::GameStopReview;
 use client::Command;
 use egui::{Align2, Color32, Id, Rangef, Rect, Sense, Stroke, Ui, pos2, vec2};
 use extensions::Action;
@@ -881,6 +882,7 @@ impl ForceQuitAdmission {
 #[derive(Clone, Copy, Debug)]
 struct StopReview {
     scope: StopScope,
+    route: GameStopReview,
     from_detail: bool,
     force_quit: Option<super::input::ForceQuitTicket>,
     opened: f64,
@@ -925,12 +927,13 @@ pub(super) fn open_detail_stop(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
         return false;
     }
     let Some(scope) = StopScope::current(bp, f, id) else { return false; };
+    let Some(route) = GameStopReview::capture(&f.app.state, id) else { return false; };
     let origin = bp.focus.current;
     bp.open_menu(f.now);
     if let Some(menu) = &mut bp.menu {
         menu.capture_parent_focus(origin);
         menu.set_view(View::ConfirmStop(id));
-        menu.stop_review = Some(StopReview { scope, from_detail: true, force_quit: None, opened: f.now,
+        menu.stop_review = Some(StopReview { scope, route, from_detail: true, force_quit: None, opened: f.now,
             opened_frame: ui.ctx().cumulative_frame_nr(), presented: None });
         menu.wait_pointer_up = true;
     }
@@ -953,6 +956,7 @@ pub(super) fn open_force_quit(bp: &mut BigPicture, ui: &Ui, app: &super::SteamAp
     {
         return false;
     }
+    let Some(route) = GameStopReview::capture(&app.state, id) else { return false; };
     let origin = bp.focus.current;
     bp.open_menu(now);
     admission.opened = true;
@@ -960,7 +964,7 @@ pub(super) fn open_force_quit(bp: &mut BigPicture, ui: &Ui, app: &super::SteamAp
     if let Some(menu) = &mut bp.menu {
         menu.capture_parent_focus(origin);
         menu.set_view(View::ConfirmStop(id));
-        menu.stop_review = Some(StopReview { scope: admission.scope, from_detail: false,
+        menu.stop_review = Some(StopReview { scope: admission.scope, route, from_detail: false,
             force_quit: Some(admission.ticket), opened: now,
             opened_frame: ui.ctx().cumulative_frame_nr(), presented: None });
         menu.wait_pointer_up = true;
@@ -1556,6 +1560,7 @@ impl Menu {
         {
             return None;
         }
+        let command = self.stop_review?.route.command(state, id)?;
         self.closing = Some(now);
         self.stop_review = None;
         self.reviewed = None;
@@ -1563,7 +1568,7 @@ impl Menu {
         self.key_down = None;
         self.key_requested = false;
         self.press = false;
-        Some(Command::StopGame { app_id: id })
+        Some(command)
     }
 
     fn pointer_quarantined(&mut self, primary_down: bool, released: bool) -> bool {
@@ -2211,7 +2216,9 @@ pub(super) fn show_with_picture_scale(
         .then(managed_desktop_switch_target).flatten();
     if let View::ConfirmStop(id) = menu.view && menu.closing.is_none() {
         let live = StopScope::current(bp, f, id);
-        if !menu.stop_review.is_some_and(|r| live == Some(r.scope) && r.source_current(bp)) {
+        if !menu.stop_review.is_some_and(|r| live == Some(r.scope) && r.source_current(bp)
+            && r.route.is_current(&f.app.state, id))
+        {
             if menu.is_force_quit() { menu.revoke_force_quit(); } else { menu.blur(); }
         }
     }
@@ -2555,15 +2562,16 @@ pub(super) fn show_with_picture_scale(
             }else{None};
             // Cancel/blur/stale paths derive the restored row from the view.
             if view == View::ConfirmDesktop && desktop_target.is_none() { return; }
-            let stop_scope = match view {
+            let stop_target = match view {
                 View::ConfirmStop(id) => {
-                    let Some(scope) = StopScope::current(bp, f, id) else {
+                    let Some(target) = StopScope::current(bp, f, id)
+                        .and_then(|scope| GameStopReview::capture(&f.app.state, id).map(|route| (scope, route))) else {
                         f.actions.push(Action::Toast(t!("Unavailable").into()));
                         bp.menu = Some(menu);
                         ui.ctx().request_repaint();
                         return;
                     };
-                    Some(scope)
+                    Some(target)
                 }
                 _ => None,
             };
@@ -2590,8 +2598,8 @@ pub(super) fn show_with_picture_scale(
             }else if let Some(ticket)=scoped{
                 ticket.revoke();
             }
-            if let Some(scope) = stop_scope {
-                menu.stop_review = Some(StopReview { scope, from_detail: false, force_quit: None, opened: now,
+            if let Some((scope, route)) = stop_target {
+                menu.stop_review = Some(StopReview { scope, route, from_detail: false, force_quit: None, opened: now,
                     opened_frame: ui.ctx().cumulative_frame_nr(), presented: None });
             }
             if view == View::ConfirmDesktop {
@@ -4764,15 +4772,26 @@ mod power_tests {
         power: None,
     };
 
+    fn seed_legacy_stop(menu: &mut Menu, state: &client::State) {
+        menu.stop_review = Some(StopReview {
+            scope: StopScope { owner: state.steam_id, login: 1, instance: 1, app: 42,
+                playing_revision: state.playing_revision, visit: 1, page: 1 },
+            route: GameStopReview::Legacy, from_detail: false, force_quit: None,
+            opened: 0.0, opened_frame: 0, presented: Some(1),
+        });
+    }
+
     #[test]
     fn confirmed_stop_dispatch_retires_drawer_once_without_waiting_for_game_exit() {
         let mut state = client::State::default();
         state.steam_id = 7;
         state.playing = Some(42);
+        state.launch_modes.insert(42, client::LaunchMode::HeadlessHost { steam_drm: false });
         let power = PowerStatus::default();
         let (review, _) = review_snapshot(View::ConfirmStop(42), &state, &power);
         let mut menu = Menu::new(0.0);
         menu.set_view(View::ConfirmStop(42));
+        seed_legacy_stop(&mut menu, &state);
         assert!(!menu.review(&review, true));
         assert!(menu.confirmed_stop(42, &state, 2.0, false).is_none());
         assert!(menu.review(&review, true));
@@ -4785,6 +4804,18 @@ mod power_tests {
     }
 
     #[test]
+    fn w32_menu_stop_requires_an_original_route_even_when_the_row_is_ready() {
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.playing = Some(42);
+        let mut menu = Menu::new(0.0);
+        menu.set_view(View::ConfirmStop(42));
+        menu.reviewed = Some(review_snapshot(menu.view, &state, &PowerStatus::default()).0);
+        assert!(menu.confirmed_stop(42, &state, 2.0, true).is_none());
+        assert!(menu.closing.is_none());
+    }
+
+    #[test]
     fn confirmed_stop_never_dispatches_a_different_account_app_or_same_id_relaunch() {
         for change in 0..3 {
             let mut state = client::State::default();
@@ -4794,6 +4825,7 @@ mod power_tests {
             let (review, _) = review_snapshot(View::ConfirmStop(42), &state, &power);
             let mut menu = Menu::new(0.0);
             menu.set_view(View::ConfirmStop(42));
+            seed_legacy_stop(&mut menu, &state);
             assert!(!menu.review(&review, true));
             assert!(menu.review(&review, true));
             match change {
@@ -6293,7 +6325,7 @@ mod power_tests {
 fn detail_stop_requires_later_visible_neutral_frame_and_exact_instance() {
     let scope = StopScope { owner: 8, login: 2, instance: 6, app: 42,
         playing_revision: 7, visit: 10, page: 5 };
-    let mut review = StopReview { scope, from_detail: true, force_quit: None, opened: 0.0,
+    let mut review = StopReview { scope, route: GameStopReview::Legacy, from_detail: true, force_quit: None, opened: 0.0,
         opened_frame: 10, presented: None };
     review.observe(Some(scope), 11, 0.6, true, false);
     assert!(!review.fresh(Some(scope), 12));
@@ -6317,7 +6349,7 @@ fn detail_stop_b_preempts_a_without_dispatch() {
     menu.set_view(View::ConfirmStop(42));
     let scope = StopScope { owner: 8, login: 2, instance: 6, app: 42,
         playing_revision: 7, visit: 10, page: 5 };
-    menu.stop_review = Some(StopReview { scope, from_detail: true, force_quit: None, opened: 1.0,
+    menu.stop_review = Some(StopReview { scope, route: GameStopReview::Legacy, from_detail: true, force_quit: None, opened: 1.0,
         opened_frame: 10, presented: Some(12) });
     menu.focus.current = Some(Id::unique(("bp-stop", 42)));
     assert!(matches!(menu.input(&[(Press::A, false), (Press::B, false)], 2.0), Outcome::None));
@@ -6338,7 +6370,7 @@ fn w24_force_quit_review_requires_matching_release_later_visible_and_fresh_confi
     let origin = Id::unique("force-quit-original-row");
     menu.capture_parent_focus(Some(origin));
     menu.set_view(View::ConfirmStop(42));
-    menu.stop_review = Some(StopReview { scope, from_detail: false, force_quit: Some(ticket),
+    menu.stop_review = Some(StopReview { scope, route: GameStopReview::Legacy, from_detail: false, force_quit: Some(ticket),
         opened: 0.0, opened_frame: 10, presented: None });
     menu.focus.current = menu.view.confirm_id();
     menu.wait_pointer_up = true;

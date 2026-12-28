@@ -406,7 +406,7 @@ fn review_step(cancelled: bool, expected: Option<u64>, probe: Option<&SpaceResul
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ReviewedCopy {
     app: AppId,
     source: PathBuf,
@@ -655,7 +655,102 @@ fn stop_confirmation_requires_a_fresh_activation_in_the_reviewed_cancellable_pha
     assert!(stop_confirmed(true, false, 11, 10, CopiedSourceRetained, CopiedSourceRetained));
 }
 
+// An accepted Storage Y opens the real Properties Installed Files picker,
+// not a destination or a move request. The receiver consumes this origin
+// once, after the new view has checked the same source again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StorageMoveVisit { owner: model::SteamId, login: u64, visit: u64, opened: u64, frame: u64 }
+
+impl StorageMoveVisit {
+    fn follows(self, origin: Self) -> bool {
+        self.owner != 0 && self.login != 0 && self.owner == origin.owner && self.login == origin.login
+            && self.visit == origin.visit && self.opened == origin.opened
+            && self.frame.checked_sub(origin.frame) == Some(1)
+    }
+}
+
+#[derive(Clone)]
+struct StorageMoveOrigin {
+    scope: StorageMoveVisit, copy: ReviewedCopy, volume: LibraryId,
+}
+
+#[test]
+fn w32_storage_move_visit_requires_same_owner_login_new_visit_and_later_frame() {
+    let origin = StorageMoveVisit { owner: 17, login: 4, visit: 7, opened: 9, frame: 100 };
+    let later = StorageMoveVisit { frame: 101, ..origin };
+    assert!(later.follows(origin));
+    assert!(!origin.follows(origin));
+    assert!(!StorageMoveVisit { frame: 102, ..origin }.follows(origin));
+    assert!(!StorageMoveVisit { frame: 103, ..origin }.follows(origin));
+    for changed in [StorageMoveVisit { owner: 18, ..later },
+        StorageMoveVisit { login: 5, ..later }, StorageMoveVisit { visit: 8, ..later },
+        StorageMoveVisit { opened: 10, ..later }, StorageMoveVisit { login: 0, ..later }] {
+        assert!(!changed.follows(origin));
+    }
+}
+
+fn storage_move_origin_key(ctx: &egui::Context) -> Id {
+    Id::unique(("w32-storage-move-origin", ctx.viewport_id()))
+}
+
 impl BigPicture {
+    pub(in crate::bigpicture) fn open_storage_move_picker(
+        &mut self, f: &mut Frame, ctx: &egui::Context, game: &model::InstalledGame, volume: LibraryId,
+    ) -> bool {
+        use crate::bigpicture::steam_ui::game_menus::GamePropertiesTab;
+        if !authenticated_move(f) || self.page() != Page::Settings
+            || f.app.state.launch_epoch == 0 || game.app_id == 0
+            || local::odin_storage::scanned_library(&game.library).as_ref() != Ok(&volume) {
+            return false;
+        }
+        let depth = self.stack.len();
+        self.open(Page::GameManage(game.app_id), f.now);
+        if self.stack.len() <= depth || self.page() != Page::GameManage(game.app_id) { return false; }
+        self.slot = Default::default();
+        // The normal native Properties refresh resets General on a new AppID.
+        // Run that same initialization for this exact already-verified source
+        // before setting the tab; never fake a GearDestination or press A.
+        self.manage.refresh_if_needed(game.app_id, Some(game), &f.app.local.libraries, false);
+        self.manage.property_tab = GamePropertiesTab::InstalledFiles;
+        self.focus.current = Some(GamePropertiesTab::InstalledFiles.id());
+        self.focus.take_press();
+        self.focus.pause_frame();
+        let origin = StorageMoveOrigin { scope: StorageMoveVisit {
+            owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+            visit: self.page_focus_epoch, opened: self.page_since.to_bits(), frame: ctx.cumulative_frame_nr(),
+        }, copy: ReviewedCopy::new(game), volume };
+        let key = storage_move_origin_key(ctx);
+        ctx.data_mut(|data| data.insert_temp(key, origin));
+        ctx.request_repaint();
+        true
+    }
+
+    pub(in crate::bigpicture) fn take_storage_move_picker(
+        &mut self, f: &Frame, ctx: &egui::Context, game: &model::InstalledGame, allowed: bool,
+    ) -> bool {
+        let key = storage_move_origin_key(ctx);
+        let frame = ctx.cumulative_frame_nr();
+        // Never consume a request in the opener's frame or a throwaway extra
+        // layout pass. Its first real subsequent frame consumes it even on
+        // refusal (no retry, no auto-replay after a revoked gate).
+        if ctx.current_pass_index() != 0 || ctx.will_discard() { return false; }
+        if ctx.data(|data| data.get_temp::<StorageMoveOrigin>(key)).is_some_and(|origin| origin.scope.frame == frame) {
+            return false;
+        }
+        let Some(origin) = ctx.data_mut(|data| data.remove_temp::<StorageMoveOrigin>(key)) else { return false; };
+        use crate::bigpicture::steam_ui::game_menus::GamePropertiesTab;
+        let current = StorageMoveVisit { owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+            visit: self.page_focus_epoch, opened: self.page_since.to_bits(), frame };
+        allowed && authenticated_move(f) && current.follows(origin.scope)
+            && self.page() == Page::GameManage(game.app_id)
+            && self.stack.iter().rev().nth(1) == Some(&Page::Settings)
+            && self.manage.property_tab == GamePropertiesTab::InstalledFiles
+            && origin.copy.still_current(game)
+            && f.app.local.installations.iter().filter(|g| g.app_id == game.app_id).count() == 1
+            && f.app.local.libraries.contains(&game.library)
+            && local::odin_storage::scanned_library(&game.library).as_ref() == Ok(&origin.volume)
+    }
+
     // The native review hides Properties while it is active; re-open only
     // the same picker, not any consent, so Back can reveal its exact row.
     pub(in crate::bigpicture) fn installed_move_picker_return_pending(&self, id: AppId) -> bool {

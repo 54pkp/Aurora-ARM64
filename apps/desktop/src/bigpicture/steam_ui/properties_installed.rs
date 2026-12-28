@@ -232,6 +232,35 @@
             } else {
                 None
             };
+            // W32 Storage Y is an explicit one-use source handoff, not a
+            // synthetic A or a preselected destination. Only the real fully
+            // painted opener in this exact new InstalledFiles visit can
+            // consume it. An unavailable/covered source retires it instead.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let storage_handoff = {
+                let r = Rect::from_min_size(pos2(left, y), vec2(width,
+                    if odin_body { card_detail_h } else { row_h }));
+                let target = if odin_body { r } else {
+                    Rect::from_center_size(r.center(), vec2(r.width().max(paint::MIN_HIT_TARGET_PX),
+                        r.height().max(paint::MIN_HIT_TARGET_PX)))
+                };
+                let whole = target.is_finite() && target.is_positive()
+                    && clip.is_finite() && clip.intersect(ui.clip_rect()).contains_rect(target);
+                bp.take_storage_move_picker(f, ui.ctx(), g,
+                    panel.is_none() && !retired && base_enabled && copy_live && allow_scoped_panel
+                    && !busy && fresh && whole && move_block.is_none()
+                    && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
+                    && bp.shortcut_picker.is_none() && !bp.guide_chord_sheet)
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let storage_handoff = false;
+            if storage_handoff {
+                // Do not borrow stale pending focus, a held A or an old
+                // Properties panel; the existing chooser opens on Cancel.
+                pending_focus = None;
+                bp.focus.take_press();
+                bp.focus.set_first_page_entry(false);
+            }
             let switching = if panel.is_none() {
                 bp.preferred = Some(if move_block.is_some() {
                     Id::unique(("bp-manage-verify", id))
@@ -241,7 +270,7 @@
                 let request = action(ui, &mut bp.focus, &mut y, move_id,
                     t!("Move this game's content to another folder or drive"),
                     t!("Move install folder"), move_block);
-                if request && fresh {
+                if storage_handoff || request && fresh {
                     next_panel = Some(FilePanel::Move);
                     bp.focus.pause_frame();
                     bp.focus.current = Some(move_back);
