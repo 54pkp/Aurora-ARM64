@@ -173,6 +173,42 @@ mod delivery {
     }
 }
 
+// A receipt is tied to a single wake generation and boot/monotonic offset.
+// MONOTONIC deliberately excludes suspend, so graph/PCM age on that clock
+// alone cannot tell a buffered pre-suspend packet from a current one.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+#[derive(Clone, Copy)]
+struct WakeFence {
+    epoch: u64,
+    suspended_min_ns: u64,
+    suspended_max_ns: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+impl WakeFence {
+    const MAX_SAMPLE_WINDOW_NS: u64 = 2_000_000;
+    const CLOCK_SLOP_NS: u64 = 10_000;
+
+    fn observe(epoch: u64, before: u64, boot: u64, after: u64) -> Option<Self> {
+        if before == 0 || after.checked_sub(before)? > Self::MAX_SAMPLE_WINDOW_NS {
+            return None;
+        }
+        Some(Self {
+            epoch,
+            suspended_min_ns: boot.saturating_sub(after),
+            suspended_max_ns: boot.checked_sub(before)?,
+        })
+    }
+
+    fn accepts(self, observed: Self) -> bool {
+        self.epoch == observed.epoch
+            && self.suspended_min_ns
+                <= observed.suspended_max_ns.saturating_add(Self::CLOCK_SLOP_NS)
+            && observed.suspended_min_ns
+                <= self.suspended_max_ns.saturating_add(Self::CLOCK_SLOP_NS)
+    }
+}
+
 /// Implemented by the recording manager's real, currently observed game scope.
 /// A browsing AppId or display label is not a recording scope.
 pub(crate) trait RecordingAudioScope {
@@ -382,6 +418,8 @@ struct Admission {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
     route_evidence: evidence::Published,
     #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
+    wake_fence: WakeFence,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
     child: Mutex<Option<std::process::Child>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
     pcm: Mutex<linux::CaptureBuffer>,
@@ -389,6 +427,10 @@ struct Admission {
 
 impl Admission {
     fn current(&self, epoch: u64) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
+        if self.wake_fence.epoch != crate::odin_resume::recovery::global_wake_epoch() {
+            return false;
+        }
         epoch == self.epoch
             && !self.stopped.load(Ordering::Acquire)
             && (self.still_current)()
@@ -447,6 +489,8 @@ impl RecordingAudioReceipt {
             fault: Mutex::new(None),
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
             route_evidence: evidence::Published::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
+            wake_fence: linux::wake_observation()?.0,
             #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
             child: Mutex::new(None),
             #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
@@ -575,7 +619,7 @@ pub(crate) fn open<S: RecordingAudioScope + ?Sized>(
 impl GameAudio {
     pub(crate) fn is_current(&self, epoch: u64) -> bool {
         if !self.grant.current(epoch) {
-            self.grant.stop("game audio scope or capture epoch changed");
+            self.grant.stop("game audio scope, capture epoch or wake generation changed");
             return false;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
@@ -893,6 +937,12 @@ fn exact_pulse_hint(
     {
         return Err(denied("game Pulse stream identity is ambiguous or changed"));
     }
+    // This receiver taps the verified playback node, not the sink's mixed
+    // output. A valid volume/identity receipt does not prove it is unmuted.
+    // Do not route private PCM when mute is true or was not observed.
+    if stream.observed_pulse_mute() != Some(false) {
+        return Err(denied("game playback is muted or mute could not be verified"));
+    }
     Ok(hint)
 }
 
@@ -1002,7 +1052,7 @@ mod linux {
         cmd
     }
 
-    fn authorized(grant: &Admission) -> io::Result<()> {
+    fn verify_owner(grant: &Admission) -> io::Result<()> {
         if !grant.current(grant.epoch) {
             return Err(grant.error());
         }
@@ -1013,20 +1063,58 @@ mod linux {
         Ok(())
     }
 
-    fn mono_ns() -> io::Result<u64> {
+    fn authorized(grant: &Admission) -> io::Result<()> {
+        verify_owner(grant)?;
+        current_mono_ns(grant)?;
+        Ok(())
+    }
+
+    fn clock_ns(clock: libc::clockid_t) -> io::Result<u64> {
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // The paired native game-frame contract uses CLOCK_MONOTONIC.
-        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
             return Err(io::Error::last_os_error());
         }
         u64::try_from(ts.tv_sec)
             .ok()
             .and_then(|ns| ns.checked_mul(1_000_000_000))
             .and_then(|ns| ns.checked_add(u64::try_from(ts.tv_nsec).ok()?))
-            .ok_or_else(|| invalid("invalid monotonic clock"))
+            .ok_or_else(|| invalid("invalid game audio clock"))
+    }
+
+    fn mono_ns() -> io::Result<u64> {
+        // The paired native game-frame contract uses CLOCK_MONOTONIC.
+        clock_ns(libc::CLOCK_MONOTONIC)
+    }
+
+    pub(super) fn wake_observation() -> io::Result<(WakeFence, u64)> {
+        use crate::odin_resume::recovery::global_wake_epoch;
+
+        let epoch = global_wake_epoch();
+        // Bracket BOOTTIME by MONOTONIC. Allow scheduler noise via a small
+        // offset interval; retry only an over-wide observation, never a wake.
+        for _ in 0..3 {
+            let before = mono_ns()?;
+            let boot = clock_ns(libc::CLOCK_BOOTTIME)?;
+            let after = mono_ns()?;
+            if global_wake_epoch() != epoch {
+                return Err(denied("game audio wake generation changed"));
+            }
+            if let Some(fence) = WakeFence::observe(epoch, before, boot, after) {
+                return Ok((fence, after));
+            }
+        }
+        Err(denied("game audio wake clock could not be verified"))
+    }
+
+    fn current_mono_ns(grant: &Admission) -> io::Result<u64> {
+        let (observed, now) = wake_observation()?;
+        if !grant.wake_fence.accepts(observed) {
+            return Err(denied("game audio crossed suspend or wake generation"));
+        }
+        Ok(now)
     }
 
     fn tool_output(
@@ -1109,7 +1197,7 @@ mod linux {
     impl Route {
         fn check(&self, grant: &Admission) -> io::Result<evidence::Sample> {
             evidence::sample_route(
-                mono_ns,
+                || current_mono_ns(grant),
                 || {
                     authorized(grant)?;
                     if pulse(grant, self.uid)? != self.pulse {
@@ -1204,7 +1292,7 @@ mod linux {
         delivery::verify(
             grant,
             || {
-                authorized(grant)?;
+                verify_owner(grant)?;
                 let mut slot = grant
                     .child
                     .lock()
@@ -1223,7 +1311,7 @@ mod linux {
                 }
                 Ok(())
             },
-            mono_ns,
+            || current_mono_ns(grant),
         )
     }
 
@@ -1338,11 +1426,11 @@ mod linux {
             }
             // Anchor immediately after the verified setup drain. A delayed
             // first read must not re-label pre-encoder buffered bytes as live.
-            let clock=SampleClock::after_drain(grant.epoch, mono_ns()?)?;
+            let clock = SampleClock::after_drain(grant.epoch, current_mono_ns(&grant)?)?;
             authorized(&grant)?;
             // The PCM drain is part of the first proof's age, not a
             // reason to timestamp that proof again.
-            evidence::publish(&grant, sample, mono_ns)?;
+            evidence::publish(&grant, sample, || current_mono_ns(&grant))?;
             let monitor_grant = grant.clone();
             thread::Builder::new()
                 .name("recording-game-audio-watch".into())
@@ -1355,7 +1443,7 @@ mod linux {
                         if !evidence::refresh(
                             &monitor_grant,
                             || route.check(&monitor_grant),
-                            mono_ns,
+                            || current_mono_ns(&monitor_grant),
                         ) {
                             return;
                         }
@@ -1750,6 +1838,20 @@ mod tests {
         assert!(replaced.packet(8,at+20_000_000,vec![0;CHUNK_BYTES]).is_err());
     }
 
+    #[test]
+    fn w46_audio_wake_fence_rejects_suspend_before_notification() {
+        let initial = WakeFence::observe(7, 1_000_000_000, 1_100_000_020, 1_000_000_040).unwrap();
+        let live = WakeFence::observe(7, 1_020_000_000, 1_120_000_030, 1_020_000_045).unwrap();
+        assert!(initial.accepts(live));
+        // A nominal 20 ms of PCM time elapsed, but the kernel reports over
+        // five seconds of additional suspend even before the wake event.
+        let slept = WakeFence::observe(7, 1_020_000_000, 6_120_000_020, 1_020_000_040).unwrap();
+        assert!(!initial.accepts(slept));
+        let reconnected = WakeFence::observe(8, 1_020_000_000, 1_120_000_020, 1_020_000_040).unwrap();
+        assert!(!initial.accepts(reconnected));
+        assert!(WakeFence::observe(7, 1_000_000_000, 1_100_000_000, 1_003_000_000).is_none());
+    }
+
     fn fixture() -> Vec<Value> {
         fn node(id: u32, serial: u64, client: u32, media: &str, name: &str) -> Value {
             json!({"id":id,"type":"PipeWire:Interface:Node","info":{"props":{
@@ -1881,7 +1983,11 @@ mod tests {
         let mut unobserved_mute = stream.clone();
         unobserved_mute.pulse_receipt.as_mut().unwrap().observed_mute = None;
         assert_eq!(unobserved_mute.observed_pulse_mute(), None);
-        assert_eq!(unique_game_playback_hint(&[unobserved_mute], 7), Some(hint));
+        assert!(exact_pulse_hint(&[unobserved_mute], 7, 42).is_err());
+        let mut muted = stream.clone();
+        muted.muted = true;
+        muted.pulse_receipt.as_mut().unwrap().observed_mute = Some(true);
+        assert!(exact_pulse_hint(&[muted], 7, 42).is_err());
         let mut unobserved_gain = stream.clone();
         unobserved_gain.pulse_receipt.as_mut().unwrap().observed_gain = false;
         assert!(unique_game_playback_hint(&[unobserved_gain], 7).is_none());

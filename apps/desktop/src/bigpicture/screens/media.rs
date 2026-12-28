@@ -2743,7 +2743,7 @@ impl TrimModalState {
     }
 
     fn previously_presented(&self, frame: u64) -> bool {
-        self.reviewed && self.review_frame.is_some_and(|seen| seen < frame)
+        self.reviewed && self.review_frame.and_then(|seen| seen.checked_add(1)) == Some(frame)
     }
 
     fn record_presentation(&mut self, frame: u64, presented: bool) -> bool {
@@ -2752,12 +2752,11 @@ impl TrimModalState {
             self.review_frame = None;
             return false;
         }
-        if !self.reviewed || self.review_frame.is_none() {
-            self.reviewed = true;
-            self.review_frame = Some(frame);
-            return true;
-        }
-        false
+        // A covered/skipped frame breaks endpoint review just like input ownership.
+        let new_review = !self.previously_presented(frame) && self.review_frame != Some(frame);
+        self.reviewed = true;
+        self.review_frame = Some(frame);
+        new_review
     }
 
     /// Motion preview never credits the export gate. Keep the original
@@ -3530,12 +3529,14 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
 
     let view = &pending.origin;
     let key = &pending.job.key;
-    let same_page = {
+    let owns_focus = app.bigpicture.media.take_trim_focus_job(pending.job.job_id);
+    let same_page = owns_focus && {
         let bp = &app.bigpicture;
         let media = &bp.media;
         let selected = media.album.as_ref().and_then(|album| album.entry_path(album.at));
-        bp.active && !media.shared && !media.fullscreen && !media.media_modal_open()
-            && media.same_scope(app, view.view_game) && media.select_index.is_none()
+        bp.active && !media.shared && !media.fullscreen
+            && media.selection_ready(media.same_scope(app, view.view_game))
+            && media.select_index.is_none()
             && media.step == 0 && media.page_step == 0
             && view.shows_source(&bp.page(), bp.page_focus_epoch, selected.as_deref(), key)
     };
@@ -3800,6 +3801,10 @@ pub(in crate::bigpicture) struct Gallery {
     asset_return: Option<MediaAssetReturn>,
     asset_return_pending: bool,
     asset_return_reveal: bool,
+    // Publication/toast ownership is separate from permission to change focus
+    // or retry a draft in this gallery after the user has moved on.
+    trim_focus_job: Option<u64>,
+    trim_child_return_edge: bool,
     fullscreen: bool,
     focus_before_fullscreen: Option<Id>,
     steam_overlay: Option<SteamMediaOverlay>,
@@ -4201,6 +4206,7 @@ impl Gallery {
     }
 
     fn open_fullscreen(&mut self, focus: &mut super::super::focus::Focus, origin: Id) {
+        self.trim_focus_job = None;
         self.fullscreen = true;
         self.cloud_fullscreen = None;
         self.focus_before_fullscreen = Some(origin);
@@ -4243,6 +4249,7 @@ impl Gallery {
     }
 
     fn open_steam_overlay(&mut self, focus: &mut super::super::focus::Focus, kind: SteamMediaOverlay) {
+        self.trim_focus_job = None;
         self.forget_steam_overlay();
         self.focus_before_overlay = focus.current;
         self.steam_overlay = Some(kind);
@@ -4342,8 +4349,9 @@ impl Gallery {
     /// D01 context menu overlay, or fullscreen preview without exiting the Media page,
     /// clearing any armed destructive flag and scheduling focus restoration to the triggering control (Q-P0-4).
     pub(crate) fn dismiss_active_dialog_or_fullscreen(&mut self) -> bool {
+        self.trim_focus_job = None;
         // The rest of this input batch still belongs to the dismissed child.
-        if self.d01_cancel_edge { return true; }
+        if self.d01_cancel_edge || self.trim_child_return_edge { return true; }
         if self.cancel_playback() { return true; }
         if self.steam_overlay.is_some() {
             let target = self.pop_steam_overlay();
@@ -4360,6 +4368,7 @@ impl Gallery {
             return true;
         }
         if let Some(trim) = self.trim.take() {
+            self.trim_child_return_edge = true;
             self.trim_review=None;
             self.step = 0;
             self.page_step = 0;
@@ -4443,6 +4452,7 @@ impl Gallery {
     }
 
     fn begin_confirm(&mut self, focus: &mut super::super::focus::Focus, state: ConfirmState) {
+        self.trim_focus_job = None;
         self.confirm = Some(state);
         self.d01_instance = next_media_d01_instance();
         self.d01_keys = MediaD01KeyFence::default();
@@ -4484,7 +4494,14 @@ impl Gallery {
         true
     }
 
+    fn take_trim_focus_job(&mut self, job_id: u64) -> bool {
+        if self.trim_focus_job != Some(job_id) { return false; }
+        self.trim_focus_job = None;
+        true
+    }
+
     fn begin_trim(&mut self, focus: &mut super::super::focus::Focus, mut state: TrimModalState) {
+        self.trim_focus_job = None;
         // Confirmed failed export may reopen an older cloned draft. Only its
         // exact range/source is retained, never input or endpoint presentation.
         state.prepare_motion_preview();
@@ -4499,13 +4516,15 @@ impl Gallery {
     }
 
     fn cancel_trim(&mut self, focus: &mut super::super::focus::Focus) {
+        self.trim_focus_job = None;
+        self.trim_child_return_edge = true;
+        focus.take_press();
         self.step = 0;
         self.page_step = 0;
         self.select_index = None;
         self.trim_review=None;
         let target = self.trim.take().map_or_else(shot_focus_id, |t| t.return_focus);
         if self.schedule_asset_return(){
-            focus.take_press();
             restore_focus(focus,shot_focus_id());
         }else{
             self.pending_focus=Some(target);
@@ -4630,8 +4649,11 @@ impl Gallery {
     fn start_playback(&mut self, origin: Id, source: PathBuf, f: &mut Frame, ctx: &egui::Context, view_epoch:u64) {
         if self.local_player.is_some() {return;}
         self.local_player=player::Session::open(self,f.app,ctx,source,origin,view_epoch);
-        if self.local_player.is_some() && is_steam_skin(ctx){
-            self.remember_asset_return(f.app.state.launch_epoch,view_epoch);
+        if self.local_player.is_some() {
+            self.trim_focus_job = None;
+            if is_steam_skin(ctx) {
+                self.remember_asset_return(f.app.state.launch_epoch,view_epoch);
+            }
         }
         if self.local_player.is_none(){f.app.toast(f.now,player::disabled_reason(),"");}
         ctx.request_repaint();
@@ -4674,7 +4696,9 @@ impl Gallery {
     }
 
     fn apply_pending_focus(&mut self, focus: &mut super::super::focus::Focus) {
-        if self.d01_cancel_edge || self.asset_return_pending || self.asset_return_reveal {focus.take_press();}
+        if self.d01_cancel_edge || self.trim_child_return_edge || self.asset_return_pending || self.asset_return_reveal {
+            focus.take_press();
+        }
         if let Some(target) = self.pending_focus.take() {
             restore_focus(focus, target);
         }
@@ -4692,6 +4716,8 @@ impl Gallery {
         self.d01_cancel_edge = false;
         self.focus_before_fullscreen = None;
         self.pending_focus = None;
+        self.trim_focus_job = None;
+        self.trim_child_return_edge = false;
         self.asset_return=None;self.asset_return_pending=false;self.asset_return_reveal=false;
         self.confirm = None;
         self.trim = None;
@@ -4748,6 +4774,13 @@ impl Gallery {
             return;
         }
         let fresh = !self.same_scope(app, id);
+        // Retire before a pending scan's early return: picking A, then B,
+        // then A again is not the interaction that started the old job.
+        if toggle || cycle_sort || set_tab.is_some_and(|tab| tab != self.tab)
+            || self.step != 0 || self.page_step != 0 || self.select_index.is_some()
+        {
+            self.trim_focus_job = None;
+        }
         // Keep the modal's original item stable, including against an album reply
         // already in flight when it opened. Account/game changes must still retire it.
         if !fresh && self.has_open_confirm() {
@@ -5028,6 +5061,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         bp.media.apply_pending_focus(&mut bp.focus);
     }
     if !steam_skin { bp.media.d01_cancel_edge = false; }
+    // Input runs before paint. Consume the return fence on the first paint
+    // of either destination (including a still-open trim modal).
+    let trim_child_return = std::mem::take(&mut bp.media.trim_child_return_edge);
+    if trim_child_return {
+        bp.focus.take_press();
+        if steam_skin && bp.media.trim.is_none() { bp.media.d01_cancel_edge = true; }
+    }
+    if bp.focus.moved { bp.media.trim_focus_job = None; }
 
     // The root owns the terminal delivery and gives this owner+game
     // a refresh revision after the real file has been verified.
@@ -5054,7 +5095,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     }
 
     // Both skins use a single owner-bound player inside the existing root.
-    if player::page(bp,ui,f,area) {return f.view.height();}
+    if player::page(bp,ui,f,area) {
+        // After the old workers really join, the returning paint is still
+        // separated from all input (including another Back) in this batch.
+        if bp.media.local_player.is_none() {
+            bp.media.trim_child_return_edge = true;
+            bp.focus.take_press();
+        }
+        return f.view.height();
+    }
     // Confirmation modal (Delete / Share): Cancel is always first and default-focused.
     if bp.media.confirm.is_some() {
         bp.media.step = 0;
@@ -5281,7 +5330,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let mut dismissed = false;
             if steam_skin {
                 ui.painter().rect_filled(area, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 115));
-                dismissed = super::super::steam_ui::primitives::sp_modal_dialog_shell(ui, area, card, 1.0, s).dismissed_outside;
+                dismissed = super::super::steam_ui::primitives::sp_modal_dialog_shell(ui, area, card, 1.0, s).dismissed_outside
+                    && !trim_child_return;
             }
             let clip = card.intersect(area).intersect(ui.clip_rect());
             let p = ui.painter().with_clip_rect(clip);
@@ -5361,9 +5411,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 let cancelled = input.raw.events.iter().any(|event| matches!(event,
                     egui::Event::WindowFocused(false) | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
                 (input.pointer.primary_pressed(), input.pointer.primary_down(), input.pointer.primary_released(),
-                    input.raw.focused && !cancelled)
+                    input.raw.focused && input.viewport().focused != Some(false) && !cancelled)
             });
-            let pointer_live = pointer_live && !ui.ctx().will_discard();
+            let pointer_live = pointer_live && !trim_child_return && !ui.ctx().will_discard();
             let visit_identity = (f.app.state.steam_id, f.app.state.launch_epoch, bp.page_focus_epoch);
             let draft_instance = bp.media.trim.as_ref().unwrap().input_instance;
             // A clipped or disabled control is never registered for hit testing or focus.
@@ -5388,6 +5438,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     if h.focused { bp.focus.ring_around(shown, shown.height() / 2.0); }
                     h
                 };
+                if trim_child_return { return false; }
                 if id==trim_cancel_id() { return h.activated && !bp.focus.moved; }
                 let Some(trim)=bp.media.trim.as_mut() else { return false; };
                 let geometry = media_d01_identity(draft_instance,id,r,limit);
@@ -5428,7 +5479,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     range, total,
                 });
             let rail_resp = view.map(|_| ui.interact(rail, rail_id, egui::Sense::click_and_drag()));
-            let sample = TimelinePointerSample::read(ui, rail, controls_clip, rail_resp.as_ref());
+            let mut sample = TimelinePointerSample::read(ui, rail, controls_clip, rail_resp.as_ref());
+            // Only the already owned drag can paint this clamped transient
+            // cue; keep the clipped release witness and player controls unchanged.
+            sample.drag_x = rail_resp.as_ref().and_then(egui::Response::interact_pointer_pos)
+                .filter(|pos| pos.x.is_finite()).map(|pos| pos.x);
             let drag = bp.media.trim.as_mut().unwrap().rail_pointer.observe(frame, view, sample);
             let point_prev = button(bp, trim_control_id("point-dec"), prev, "-1ms",
                 source_current && !drag.blocking && rail_visible && cursor > 0, false, controls_clip);
@@ -5567,7 +5622,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let export_rect = edge(cancel_rect.right() + gap, foot_y, tile_w);
             bp.preferred = Some(trim_cancel_id());
             let cancel = button(bp, trim_cancel_id(), cancel_rect, t!("Cancel"), true, false, clip);
-            let review_presented = trim_review_presented(matching, previews_visible, source_current, mutating);
+            let review_presented = trim_review_presented(matching,
+                previews_visible && pointer_live && ui.is_enabled() && ui.is_visible(),
+                source_current, mutating);
             let export_available = review_presented && reviewed && !unconfirmed && !preview && recheck.is_none()
                 && !f.app.recording_trim.is_pending();
             let export = button(bp, trim_export_id(), export_rect, t!("Export trimmed clip"), export_available, true, clip);
@@ -5595,6 +5652,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                         &page, visible_source.as_deref(), draft, job_id)
                 {
                     bp.media.cancel_trim(&mut bp.focus);
+                    bp.media.trim_focus_job = f.app.recording_trim.pending.as_ref().map(|p| p.job.job_id);
                     ui.ctx().request_repaint();
                     return f.view.height();
                 }
@@ -5606,6 +5664,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                     && start_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch, draft, current)
                 {
                     bp.media.cancel_trim(&mut bp.focus);
+                    bp.media.trim_focus_job = f.app.recording_trim.pending.as_ref().map(|p| p.job.job_id);
                     ui.ctx().request_repaint();
                 }
             } else if let Some(t) = bp.media.trim.as_mut() {
@@ -9848,6 +9907,63 @@ mod tests {
         assert_eq!(format_trim_ms(500),"00:00.500");
         assert_eq!(format_trim_ms(9400),"00:09.400");
         assert_eq!(trim_coarse_step_ms(500),100);
+    }
+
+    #[test]
+    fn w46_trim_terminal_focus_is_one_shot_and_back_retires_it() {
+        let mut gallery = Gallery {trim_focus_job: Some(17), ..Default::default()};
+        assert!(!gallery.take_trim_focus_job(16), "older completion must not claim the newer job");
+        assert!(gallery.take_trim_focus_job(17));
+        assert!(!gallery.take_trim_focus_job(17), "a repeated terminal cannot steal focus");
+        gallery.trim_focus_job = Some(18);
+        assert!(!gallery.dismiss_active_dialog_or_fullscreen(), "Back may leave this gallery");
+        assert!(!gallery.take_trim_focus_job(18), "returning to the same file cannot re-arm an old job");
+        let draft = TrimModalState::open("synthetic.mp4".into(), "synthetic".into(),
+            0, 500, clip_trim_action_id()).unwrap();
+        let mut focus = Default::default();
+        gallery.begin_trim(&mut focus, draft);
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(gallery.dismiss_active_dialog_or_fullscreen(), "same input batch stays in trim");
+        assert_eq!(gallery.pending_focus, Some(clip_trim_action_id()));
+        assert!(std::mem::take(&mut gallery.trim_child_return_edge));
+        assert!(!gallery.dismiss_active_dialog_or_fullscreen(), "a fresh Back can leave after repaint");
+    }
+
+    #[test]
+    fn w46_trim_review_requires_previous_visible_frame_and_drag_cue_is_bounded() {
+        let track = Rect::from_min_max(pos2(10.0, 0.0), pos2(210.0, 24.0));
+        for total in [431, 83_000_911] {
+            let mut draft = TrimModalState::open("synthetic.mp4".into(), "synthetic".into(),
+                0, total, clip_trim_action_id()).unwrap();
+            let old = draft.range;
+            let mut pointer = TimelinePointer::default();
+            let idle = TimelinePointerSample {live:true, ..Default::default()};
+            pointer.observe(1, Some(5), idle);
+            assert!(pointer.observe(2, Some(5), w40_c51_press(33.0)).started);
+            let right = pointer.observe(3, Some(5), TimelinePointerSample {
+                live: true, down: true, drag_x: Some(450.0), ..Default::default()
+            });
+            assert_eq!(trim_track_ms(track, right.preview_x.unwrap(), total), Some(total));
+            // No visible release witness: only the transient indicator reached the edge.
+            assert!(pointer.observe(4, Some(5), idle).committed_x.is_none());
+            assert_eq!(draft.range, old);
+            assert_eq!(draft.cursor_ms, 0);
+            assert!(pointer.observe(5, Some(5), w40_c51_press(44.0)).started);
+            let end = pointer.observe(6, Some(5), w40_c51_release(94.0));
+            assert!(draft.place_cursor(trim_track_ms(track, end.committed_x.unwrap(), total).unwrap()));
+            assert!(draft.set_cursor_endpoint(false));
+            assert!(0 < draft.range.end_ms && draft.range.end_ms < total);
+
+            assert!(draft.record_presentation(10, true));
+            assert!(!draft.previously_presented(10));
+            assert!(draft.previously_presented(11));
+            assert!(!draft.record_presentation(11, true));
+            assert!(draft.previously_presented(12));
+            assert!(!draft.previously_presented(13), "a skipped presentation invalidates credit");
+            assert!(draft.record_presentation(13, true));
+            assert!(!draft.previously_presented(13));
+            assert!(draft.previously_presented(14));
+        }
     }
 
     #[test]
