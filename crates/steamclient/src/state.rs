@@ -349,6 +349,23 @@ pub fn lock() -> MutexGuard<'static, Global> {
     G.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+mod network_privacy;
+
+/// A restriction on the existing managed direct-peer policy, not a transport
+/// authorization of its own. Callers must retain their current route, game,
+/// system and peer authorization checks. Does not initiate IPC or acquire any
+/// transport lock; if G is already held, this reads as denied without waiting.
+pub(crate) fn permits_direct_peer(me: u64, peer: u64) -> bool {
+    direct_peer_scope(me, peer).is_some()
+}
+
+/// The same restrictive decision plus its accepted Hello (app, owner, epoch).
+/// Async routes may retain the tuple and recheck it at their existing send
+/// boundary; a mismatched or unavailable scope is not authorization.
+pub(crate) fn direct_peer_scope(me: u64, peer: u64) -> Option<(u32, u64, u64)> {
+    network_privacy::direct_peer_scope_in(&G, me, peer)
+}
+
 #[cfg(test)]
 pub(crate) static TEST_SESSION_LOCK: Mutex<()> = Mutex::new(());
 
