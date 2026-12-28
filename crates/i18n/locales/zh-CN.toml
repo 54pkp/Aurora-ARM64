@@ -6716,3 +6716,15 @@
 "Power limit unavailable. Try a performance profile instead." = "功耗上限不可用。请尝试使用性能配置。"
 "System power limit unavailable" = "系统功耗上限不可用"
 "Clip is shorter than one second" = "片段不足 1 秒"
+
+# UI-W42: Vulkan shader processing, Workshop subscriptions, and Night Mode.
+"Stopping Vulkan shader processing…" = "正在停止处理 Vulkan 着色器…"
+"Vulkan shader processing stopped." = "已停止处理 Vulkan 着色器。"
+"Vulkan shaders processed." = "Vulkan 着色器处理完成。"
+"Vulkan shader processing skipped." = "已跳过 Vulkan 着色器处理。"
+"Vulkan shader processing could not be completed." = "未能完成 Vulkan 着色器处理。"
+"Vulkan shader processing did not start." = "未开始处理 Vulkan 着色器。"
+"Subscribing…" = "正在订阅…"
+"Unsubscribing…" = "正在取消订阅…"
+"No subscribed Workshop items match your search." = "未找到符合搜索条件的已订阅创意工坊物品。"
+"Enable Night Mode Until Morning" = "开启夜间模式，直到明早"

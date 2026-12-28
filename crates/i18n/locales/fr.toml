@@ -6726,3 +6726,15 @@
 "GPU settings unavailable" = "Réglages du GPU indisponibles"
 "GPU write access unavailable" = "Accès en écriture au GPU indisponible"
 "Clip is shorter than one second" = "Le clip dure moins d’une seconde"
+
+# W42 launch, Workshop, and Night Mode statuses.
+"Stopping Vulkan shader processing…" = "Arrêt du traitement des shaders Vulkan…"
+"Vulkan shader processing stopped." = "Traitement des shaders Vulkan arrêté."
+"Vulkan shaders processed." = "Shaders Vulkan traités."
+"Vulkan shader processing skipped." = "Traitement des shaders Vulkan ignoré."
+"Vulkan shader processing could not be completed." = "Le traitement des shaders Vulkan n’a pas pu être terminé."
+"Vulkan shader processing did not start." = "Le traitement des shaders Vulkan n’a pas démarré."
+"Subscribing…" = "Abonnement en cours…"
+"Unsubscribing…" = "Désabonnement en cours…"
+"No subscribed Workshop items match your search." = "Aucun objet de l’Atelier auquel vous êtes abonné ne correspond à votre recherche."
+"Enable Night Mode Until Morning" = "Activer le mode nuit jusqu’au matin"
