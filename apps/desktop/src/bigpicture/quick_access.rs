@@ -3573,9 +3573,10 @@ fn legacy_pages_qam_screen(
 /// Single outer `<BackgroundGlass>` backdrop for Steam QAM across ALL 7 tabs
 /// (`Notifications`, `Friends`, `Settings`, `Performance`, `Media`, `Help`, `Decky`)
 /// and all Decky subpages (`sp.js` Mod 13434 / Mod 70240):
-/// - Launcher (`!is_ingame`): single invariant Gaussian blur (gated only by
-///   `accessibility.high_contrast`, never by `aurora_decky_live_high_contrast`) +
-///   single `rgba(0, 0, 0, 0.70)` pure-black dim over the exposed left canvas.
+/// - Launcher (`!is_ingame`): invariant Gaussian glass (gated only by
+///   `accessibility.high_contrast`, never by `aurora_decky_live_high_contrast`) and
+///   a single `rgba(0, 0, 0, 0.70)` pure-black dim per disjoint body/footer
+///   aperture. The ordinary root footer shares the body's pre-glass sample.
 /// - In-game (`is_ingame`): `transparent` (no blur, no dim veil).
 fn paint_steam_qam_outer_backdrop(
     painter: &egui::Painter,
@@ -14968,6 +14969,11 @@ fn sh2_qam_outer_backdrop_is_identical_across_all_tabs_and_decoupled_from_decky_
     let launcher = Rect::from_min_max(full.min, pos2(full.right(), 1080.0 - 41.5 * 1.42));
     let (layout, s) = rail::compute_calibrated_qam_layout(launcher, 1.495, 1.0, 100, false, 1.0, false);
     let exposed = Rect::from_min_max(layout.bounds.min, pos2(layout.panel_rect.left(), layout.bounds.bottom()));
+    // The W49 shared launcher glass now reserves the actual full-width
+    // root footer separately, with the same pre-glass sample. It must be
+    // adjacent to (never overlap or double-dim) the exposed body.
+    let footer = Rect::from_min_max(pos2(full.left(), layout.bounds.bottom()), full.max);
+    assert!(footer.is_positive() && !footer.intersect(exposed).is_positive());
     let palette = SteamSkinPalette::steam_deck_dark();
 
     // 1. All visible QAM tabs (6 stock on Windows; all 7 including Decky on Linux) share the
@@ -15023,16 +15029,23 @@ fn sh2_qam_outer_backdrop_is_identical_across_all_tabs_and_decoupled_from_decky_
                 .shapes
                 .iter()
                 .filter_map(|sh| match &sh.shape {
-                    egui::Shape::Rect(r) if r.rect == exposed => Some((r.rect, r.fill)),
+                    egui::Shape::Rect(r) if r.rect == exposed || r.rect == footer => Some((r.rect, r.fill)),
                     _ => None,
                 })
                 .collect();
-            assert_eq!(cb_rects, vec![exposed], "tab={tab:?} live_hc={live_hc_noise} must emit 1 exposed blur callback");
+            assert_eq!(cb_rects, vec![exposed, footer],
+                "tab={tab:?} live_hc={live_hc_noise} must emit one body and one disjoint footer callback");
             assert_eq!(
                 dim_rects,
-                vec![(exposed, Color32::from_black_alpha(179))],
-                "tab={tab:?} must emit exactly ONE pure-black 0.70 dim on exposed rect (no second gray veil)"
+                vec![(exposed, Color32::from_black_alpha(179)), (footer, Color32::from_black_alpha(179))],
+                "tab={tab:?} must emit exactly ONE pure-black 0.70 dim per disjoint aperture (no redundant veil)"
             );
+            for region in [exposed, footer] {
+                let cb = out.shapes.iter().position(|sh| matches!(&sh.shape, egui::Shape::Callback(c) if c.rect == region)).unwrap();
+                let veil = out.shapes.iter().position(|sh| matches!(&sh.shape,
+                    egui::Shape::Rect(r) if r.rect == region && r.fill == Color32::from_black_alpha(179))).unwrap();
+                assert!(cb < veil, "sample must precede its own dim, tab={tab:?}");
+            }
             assert!(
                 !out.shapes.iter().any(|sh| matches!(&sh.shape,
                     egui::Shape::Rect(r) if r.fill == Color32::from_rgba_unmultiplied(3, 3, 3, 184))),
@@ -15062,6 +15075,9 @@ fn sh2_qam_outer_backdrop_is_identical_across_all_tabs_and_decoupled_from_decky_
         1,
         "accessibility.high_contrast must keep single 0.70 pure-black dim fallback"
     );
+    assert!(!out_hc.shapes.iter().any(|sh| matches!(&sh.shape,
+        egui::Shape::Rect(r) if r.rect == footer && r.fill == Color32::from_black_alpha(179))),
+        "opaque high-contrast footer must not gain a second backdrop");
 
     // 3. In-game QAM is strictly `transparent` (zero blur, zero dim veil).
     let ctx_game = egui::Context::default();
