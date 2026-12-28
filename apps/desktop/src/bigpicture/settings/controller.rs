@@ -126,6 +126,19 @@ struct DeviceDetailVisit {
     endpoint: pad_details::DetailEndpoint,
     name: String,
     lost: bool,
+    scope: Option<pad_details::DevicePreferenceScope>,
+    nonce: u64,
+}
+
+fn preference_scope(f: &Frame) -> Option<pad_details::DevicePreferenceScope> {
+    let owner = crate::offline_ui::session_owner(&f.app.state)?;
+    let epoch = f.app.state.launch_epoch;
+    (!f.app.demo && owner != 0 && epoch != 0).then_some(pad_details::DevicePreferenceScope { owner, epoch })
+}
+
+fn next_device_visit() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn device_detail_visit_id() -> Id {
@@ -151,7 +164,8 @@ fn detail_return_key(visit: &DeviceDetailVisit, pads: &[client::DetectedControll
     }
 }
 
-fn open_device_detail(bp: &mut BigPicture, ctx: &egui::Context, endpoint: &pad_details::DetailEndpoint) {
+fn open_device_detail(bp: &mut BigPicture, ctx: &egui::Context, endpoint: &pad_details::DetailEndpoint,
+    scope: Option<pad_details::DevicePreferenceScope>) {
     if !controller_calibration_scope(bp) || bp.settings.gap18_advanced_parent.is_some()
         || bp.settings.controller_calibration_parent.is_some() || bp.settings.controller_hub.is_some()
         || bp.settings.input_test.is_some()
@@ -165,25 +179,35 @@ fn open_device_detail(bp: &mut BigPicture, ctx: &egui::Context, endpoint: &pad_d
         ctx.request_repaint();
         return;
     };
-    if open_controller_panel(bp, ControllerPanel::Tests) {
+    let Some(instance) = pad_details::ControllerInstance::current(&snapshot.controllers, pad) else { return; };
+    if begin_device_details(bp, instance, &snapshot) {
         let visit = DeviceDetailVisit {
             endpoint: endpoint.clone(),
             name: pad_details::controller_label(pad),
             lost: false,
+            scope,
+            nonce: next_device_visit(),
         };
-        ctx.data_mut(|data| data.insert_temp(device_detail_visit_id(), visit));
+        pad_details::reconcile_device_preferences(ctx, scope, &snapshot.controllers);
+        ctx.data_mut(|data| {
+            data.remove::<AliasDraft>(alias_draft_id());
+            data.insert_temp(device_detail_visit_id(), visit);
+        });
         ctx.request_repaint();
     }
 }
 
 fn device_detail_is_live(bp: &BigPicture, ctx: &egui::Context, owner: &DeviceDetailVisit) -> bool {
-    current_controller_panel(bp) == Some(ControllerPanel::Tests)
+    let on_detail = bp.settings.controller_hub.as_ref().is_some_and(|hub| hub.pane == HubPane::Details)
+        || (current_controller_panel(bp) == Some(ControllerPanel::Tests)
+            && bp.settings.controller_calibration_parent.as_ref().is_some_and(|parent| parent.return_hub.is_none()));
+    on_detail && !owner.lost && controller_calibration_scope(bp)
         && bp.settings.input_test.is_none()
         && device_detail_visit(ctx).as_ref() == Some(owner)
         && owner.endpoint.resolve(&client::poll_controllers().controllers).is_some()
 }
 
-fn legacy_device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context, mut visit: DeviceDetailVisit) -> Vec<Row> {
+fn endpoint_detail_rows(bp: &mut BigPicture, ctx: &egui::Context, mut visit: DeviceDetailVisit) -> Vec<Row> {
     // The client returns its live reader's snapshot. Do not use the settings
     // inventory's settled cache: an unplug plus add can keep the same count.
     let snapshot = client::poll_controllers();
@@ -236,19 +260,23 @@ fn legacy_device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context, mut visit
 pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool) -> Vec<Row> {
     if steam_skin && let Some(hub) = &bp.settings.controller_hub {
         if hub.pane == HubPane::Details {
-            return device_detail_rows(bp, ctx);
+            return device_detail_rows(bp, f, ctx);
         }
         return hub_rows(hub.profile, hub.pane, hub.template, &client::controller_settings());
     }
     let panel = current_controller_panel(bp);
     if steam_skin && let Some(visit) = device_detail_visit(ctx) {
-        if panel == Some(ControllerPanel::Tests) {
-            return legacy_device_detail_rows(bp, ctx, visit);
+        if panel == Some(ControllerPanel::Tests)
+            && bp.settings.controller_calibration_parent.as_ref().is_some_and(|parent| parent.return_hub.is_none()) {
+            return endpoint_detail_rows(bp, ctx, visit);
         }
         if bp.settings.controller_calibration_parent.is_none() {
             // Only the child Back path sets this owner marker. A skin/category
             // reset discards the old visit instead of overriding its focus.
-            ctx.data_mut(|data| data.remove::<DeviceDetailVisit>(device_detail_visit_id()));
+            ctx.data_mut(|data| {
+                data.remove::<DeviceDetailVisit>(device_detail_visit_id());
+                data.remove::<AliasDraft>(alias_draft_id());
+            });
             if controller_calibration_scope(bp)
                 && bp.settings.rows_paused == Some(controller_calibration_row_id(CONTROLLER_CALIBRATION_ENTRY))
             {
@@ -262,6 +290,7 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
         return controller_panel_rows(bp, ctx, panel);
     }
     let devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
+    pad_details::reconcile_device_preferences(ctx, preference_scope(f), &devices.controllers);
     controller_root_rows(bp, ctx, steam_skin, &f.app.prefs, &client::controller_settings(), &devices)
 }
 
@@ -480,7 +509,7 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
     // global reset/desktop rows. Preserve the original capability-bound action.
     if steam_skin {
         let cards = pad_details::inventory_devices(&devices.controllers)
-            .map(|pad| pad_details::inventory_card(pad, &devices.controllers))
+            .map(|pad| personalized_inventory_card(ctx, pad, &devices.controllers))
             .chain(gap18_inventory::root_actions());
         out.splice(2..2, cards);
         return out;
@@ -492,7 +521,7 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
             let label = format!("#{} · {}", index + 1, pad_details::controller_label(pad));
             device_cards.push(match pad_details::DetailEndpoint::select(&devices.controllers, pad) {
                 Some(endpoint) => panel_button(&endpoint.card_key(), icons::CONTROLLER, &label,
-                    act(move |bp, _, ctx| open_device_detail(bp, ctx, &endpoint))),
+                    act(move |bp, f, ctx| open_device_detail(bp, ctx, &endpoint, preference_scope(f)))),
                 None => Row::Info {
                     label,
                     value: if pad_details::indexed_detail_backend(pad) {
@@ -519,6 +548,191 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
     }
     out.extend(device_cards);
     out
+}
+
+const ALIAS_EDIT: &str = "ctrl-detail-alias-edit";
+pub(super) const ALIAS_FIELD: &str = "ctrl-detail-alias-field";
+const ALIAS_SAVE: &str = "ctrl-detail-alias-save";
+const ALIAS_CANCEL: &str = "ctrl-detail-alias-cancel";
+const ALIAS_CLEAR: &str = "ctrl-detail-alias-clear";
+
+#[derive(Clone)]
+struct AliasDraft {
+    visit: DeviceDetailVisit,
+    target: pad_details::DevicePreferenceTarget,
+    text: String,
+    keyboard: Option<std::sync::Arc<std::sync::Mutex<crate::bigpicture::osk::OskState>>>,
+}
+
+fn alias_draft_id() -> Id { Id::unique("bp-controller-alias-draft") }
+
+fn personalized_inventory_card(ctx: &egui::Context, pad: &client::DetectedController, pads: &[client::DetectedController]) -> Row {
+    let label = pad_details::personalized_label(ctx, pad, pads);
+    let Some(endpoint) = pad_details::DetailEndpoint::select(pads, pad) else {
+        return Row::Info { label, value: t!("Input unavailable").into() };
+    };
+    let Some(instance) = pad_details::ControllerInstance::current(pads, pad) else {
+        return Row::Info { label, value: t!("Input unavailable").into() };
+    };
+    let (mut ordinal, mut same_count) = (1, 0);
+    for other in pad_details::inventory_devices(pads).filter(|other| pad_details::personalized_label(ctx, other, pads) == label) {
+        same_count += 1;
+        if other.id == pad.id { ordinal = same_count; }
+    }
+    let label = if same_count > 1 { format!("#{ordinal} · {label}") } else { label };
+    panel_button(&instance.row_key(), "", &label, act(move |bp, f, ctx| {
+        open_device_detail(bp, ctx, &endpoint, preference_scope(f));
+    }))
+}
+
+fn alias_authorized(bp: &BigPicture, f: &Frame, ctx: &egui::Context, visit: &DeviceDetailVisit,
+    target: &pad_details::DevicePreferenceTarget) -> Option<pad_details::DevicePreferenceScope> {
+    let scope = preference_scope(f)?;
+    if visit.scope != Some(scope) || !device_detail_is_live(bp, ctx, visit) { return None; }
+    let live = client::poll_controllers();
+    let pad = visit.endpoint.resolve(&live.controllers)?;
+    pad_details::reconcile_device_preferences(ctx, Some(scope), &live.controllers);
+    (pad_details::scoped_preference_target(ctx, pad, &live.controllers).as_ref() == Some(target)).then_some(scope)
+}
+
+fn edit_pref(bp: &BigPicture, f: &mut Frame, ctx: &egui::Context, visit: &DeviceDetailVisit,
+    target: &pad_details::DevicePreferenceTarget, change: impl FnOnce(&mut pad_details::DevicePreference)) -> bool {
+    let Some(scope) = alias_authorized(bp, f, ctx, visit, target) else {
+        f.actions.push(Action::Toast(t!("Controller or account changed. Open its details again.").into()));
+        return false;
+    };
+    match pad_details::update_device_preference(ctx, scope, target, change) {
+        Ok(()) => true,
+        Err(_) => {
+            f.actions.push(Action::Toast(t!("Could not save controller preference. The previous setting is still active.").into()));
+            false
+        }
+    }
+}
+
+fn new_alias_keyboard() -> std::sync::Arc<std::sync::Mutex<crate::bigpicture::osk::OskState>> {
+    std::sync::Arc::new(std::sync::Mutex::new(crate::bigpicture::osk::OskState::local_draft()))
+}
+
+fn personalization_rows(owner: &DeviceDetailVisit, target: pad_details::DevicePreferenceTarget,
+    pref: pad_details::DevicePreference) -> Vec<Row> {
+    let initial = pref.alias.clone();
+    let bound = owner.clone();
+    let edit_target = target.clone();
+    let mut rows = vec![
+        Row::Info {
+            label: t!("Controller preference").into(),
+            value: if matches!(&target, pad_details::DevicePreferenceTarget::Durable(_)) {
+                t!("Saved for this account and controller")
+            } else { t!("Current connection only; no unique hardware identity") }.into(),
+        },
+        panel_button(ALIAS_EDIT, icons::CONTROLLER, t!("Edit controller alias"), act(move |bp, f, ctx| {
+            if alias_authorized(bp, f, ctx, &bound, &edit_target).is_some() {
+                let draft = AliasDraft { visit: bound, target: edit_target, text: initial, keyboard: Some(new_alias_keyboard()) };
+                ctx.data_mut(|data| data.insert_temp(alias_draft_id(), draft));
+                focus_device_detail(bp, ALIAS_FIELD, None);
+                ctx.request_repaint();
+            }
+        })),
+    ];
+    if !pref.alias.is_empty() {
+        let bound = owner.clone();
+        let clear_target = target.clone();
+        rows.push(panel_button(ALIAS_CLEAR, icons::RESTORE, t!("Clear controller alias"), act(move |bp, f, ctx| {
+            if edit_pref(bp, f, ctx, &bound, &clear_target, |p| p.alias.clear()) {
+                focus_device_detail(bp, ALIAS_EDIT, None);
+            }
+        })));
+    }
+    let bound = owner.clone();
+    rows.push(toggle("ctrl-detail-identify-allowed", t!("Allow identification vibration"),
+        t!("Also requires the global rumble setting and this controller's capability."), pref.allow_identify,
+        act(move |bp, f, ctx| { edit_pref(bp, f, ctx, &bound, &target, |p| p.allow_identify = !p.allow_identify); })));
+    rows
+}
+
+fn alias_editor_rows(owner: &DeviceDetailVisit, target: pad_details::DevicePreferenceTarget, draft: &AliasDraft) -> Vec<Row> {
+    let owner = owner.clone();
+    let edit_visit = owner.clone();
+    let edit_target = target.clone();
+    let save_visit = owner.clone();
+    let save_target = target.clone();
+    let value = draft.text.clone();
+    vec![
+        Row::Info { label: t!("Controller alias").into(), value: t!("Choose a name for this controller in Aurora only.").into() },
+        panel_button(ALIAS_FIELD, "", &value, act(move |bp, f, ctx| {
+            if alias_authorized(bp, f, ctx, &edit_visit, &edit_target).is_none() { return; }
+            ctx.data_mut(|data| {
+                if let Some(mut draft) = data.get_temp::<AliasDraft>(alias_draft_id()) {
+                    if draft.visit == edit_visit && draft.target == edit_target {
+                        draft.keyboard = Some(new_alias_keyboard());
+                        data.insert_temp(alias_draft_id(), draft);
+                    }
+                }
+            });
+            focus_device_detail(bp, ALIAS_FIELD, None);
+            ctx.request_repaint();
+        })),
+        panel_button(ALIAS_SAVE, icons::CHECK, t!("Save"), act(move |bp, f, ctx| {
+            let draft = ctx.data(|data| data.get_temp::<AliasDraft>(alias_draft_id()));
+            if let Some(draft) = draft.filter(|d| d.visit == save_visit && d.target == save_target && d.keyboard.is_none()) {
+                if edit_pref(bp, f, ctx, &save_visit, &save_target, |p| p.set_alias(&draft.text)) {
+                    ctx.data_mut(|data| data.remove::<AliasDraft>(alias_draft_id()));
+                    focus_device_detail(bp, ALIAS_EDIT, None);
+                }
+            }
+        })),
+        panel_button(ALIAS_CANCEL, icons::CARET_LEFT, t!("Cancel"), act(move |bp, _, ctx| {
+            ctx.data_mut(|data| data.remove::<AliasDraft>(alias_draft_id()));
+            focus_device_detail(bp, ALIAS_EDIT, None);
+            ctx.request_repaint();
+        })),
+    ]
+}
+
+pub(super) fn alias_field_state(ctx: &egui::Context) -> Option<(String, bool, usize, bool)> {
+    let draft = ctx.data(|data| data.get_temp::<AliasDraft>(alias_draft_id()))?;
+    let (active, caret, selected) = draft.keyboard.as_ref().map_or((false, draft.text.chars().count(), false), |keyboard| {
+        let state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
+        (true, state.caret, state.selected_all)
+    });
+    Some((draft.text, active, caret, selected))
+}
+
+pub(super) fn alias_keyboard_input(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) -> Option<crate::bigpicture::osk::OskInput> {
+    let draft = ctx.data(|data| data.get_temp::<AliasDraft>(alias_draft_id()))?;
+    if draft.keyboard.is_none() || alias_authorized(bp, f, ctx, &draft.visit, &draft.target).is_none() { return None; }
+    let nav = crate::bigpicture::osk::OskInput {
+        dir: bp.focus.last_dir, confirm: bp.focus.take_press(),
+        x: f.x, y: f.y, lt: f.lt, rt: f.rt, lb: f.lb, rb: f.rb, ..Default::default()
+    };
+    bp.focus.pause_frame();
+    Some(nav)
+}
+
+pub(super) fn draw_alias_keyboard(bp: &mut BigPicture, ui: &egui::Ui, f: &mut Frame, nav: crate::bigpicture::osk::OskInput) {
+    use crate::bigpicture::osk;
+    let Some(mut draft) = ui.ctx().data(|data| data.get_temp::<AliasDraft>(alias_draft_id())) else { return; };
+    let Some(keyboard) = draft.keyboard.clone() else { return; };
+    if !ui.is_enabled() || alias_authorized(bp, f, ui.ctx(), &draft.visit, &draft.target).is_none() { return; }
+    let mut osk_state = keyboard.lock().unwrap_or_else(|e| e.into_inner());
+    osk_state.sync_target(controller_calibration_row_id(ALIAS_FIELD), &draft.text);
+    osk::edit_physical_segment(&mut osk_state, &mut draft.text, ui.ctx(), true, false, true, false);
+    let actions = osk::draw_overlay(&mut osk_state, ui, &f.t, f.s, ui.ctx().content_rect(), f.now, t!("Done"), nav);
+    let mut close = false;
+    for action in actions {
+        let result = osk::apply_overlay_action(&mut osk_state, &mut draft.text, action, Some(80), false);
+        if result.hide || result.submitted { close = true; break; }
+    }
+    if draft.text.chars().count() > 80 { draft.text = draft.text.chars().take(80).collect(); }
+    if close {
+        draft.keyboard = None;
+        focus_device_detail(bp, ALIAS_SAVE, None);
+    } else {
+        bp.focus.current = Some(controller_calibration_row_id(ALIAS_FIELD));
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(alias_draft_id(), draft));
+    ui.ctx().request_repaint();
 }
 
 const DEVICE_BACK: &str = "ctrl-w13-device-back";
@@ -593,17 +807,26 @@ fn restore_device_card(bp: &mut BigPicture, hub: ControllerHub) {
     }
 }
 
-fn device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
-    // The open card is tied to a live full inventory, not the settled count/cache.
+fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    // Actual connection snapshot, not the inventory's settled same-count cache.
     let snapshot = client::poll_controllers();
     bp.settings.controller_cache = Some((Instant::now(), snapshot.clone()));
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    let scope = preference_scope(f);
+    pad_details::reconcile_device_preferences(ctx, scope, &snapshot.controllers);
     let mut rows = vec![panel_button(DEVICE_BACK, icons::CARET_LEFT, t!("Back to Controller"),
         act(|bp, _, _| { back_hub(bp); }))];
     let Some(index) = bp.settings.controller_hub.as_mut()
         .and_then(|hub| hub.device.as_mut())
         .and_then(|device| device.observe(&snapshot.controllers))
     else {
+        ctx.data_mut(|data| {
+            data.remove::<AliasDraft>(alias_draft_id());
+            if let Some(mut visit) = data.get_temp::<DeviceDetailVisit>(device_detail_visit_id()) {
+                visit.lost = true;
+                data.insert_temp(device_detail_visit_id(), visit);
+            }
+        });
         rows.push(Row::Info {
             label: t!("Controller").into(), value: t!("Input unavailable").into(),
         });
@@ -615,21 +838,69 @@ fn device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
     pad_test::ProbeAddress::reconcile(ctx, &snapshot.controllers);
     let pad = &snapshot.controllers[index];
     let cfg = client::controller_settings();
-    rows.extend(pad_details::steam_device_summary(pad, &cfg.families));
-    if pad.has_rumble && cfg.calibration.rumble_enabled {
+    let mut visit = device_detail_visit(ctx);
+    if let Some(owner) = visit.as_mut() {
+        if owner.lost || owner.scope != scope || owner.endpoint.resolve(&snapshot.controllers).is_none() {
+            owner.lost = true;
+            ctx.data_mut(|data| {
+                data.insert_temp(device_detail_visit_id(), owner.clone());
+                data.remove::<AliasDraft>(alias_draft_id());
+            });
+            rows.push(Row::Info { label: owner.name.clone(), value: t!("Input unavailable").into() });
+            focus_device_detail(bp, DEVICE_BACK, Some(0));
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return rows;
+        }
+    }
+    if let Some(owner) = visit.as_ref() {
+        if let (Some(scope), Some(target)) = (scope, pad_details::scoped_preference_target(ctx, pad, &snapshot.controllers)) {
+            let pref = pad_details::device_preference(ctx, &target);
+            if let Some(draft) = ctx.data(|data| data.get_temp::<AliasDraft>(alias_draft_id())) {
+                if draft.visit == *owner && draft.target == target && draft.visit.scope == Some(scope)
+                    && bp.focus.current != Some(controller_calibration_row_id(ALIAS_EDIT)) {
+                    return alias_editor_rows(owner, target, &draft);
+                }
+                ctx.data_mut(|data| data.remove::<AliasDraft>(alias_draft_id()));
+            }
+            if !pref.alias.is_empty() {
+                rows.push(Row::Info { label: t!("Controller alias").into(), value: pref.alias.clone() });
+            }
+            rows.extend(pad_details::steam_device_summary(pad, &cfg.families));
+            rows.extend(personalization_rows(owner, target, pref));
+        } else {
+            rows.extend(pad_details::steam_device_summary(pad, &cfg.families));
+        }
+    } else {
+        rows.extend(pad_details::steam_device_summary(pad, &cfg.families));
+    }
+    let identify_allowed = visit.as_ref().and_then(|_| pad_details::scoped_preference_target(ctx, pad, &snapshot.controllers))
+        .is_none_or(|target| pad_details::device_preference(ctx, &target).allow_identify);
+    if pad.has_rumble && cfg.calibration.rumble_enabled && identify_allowed {
         let address = pad_test::ProbeAddress::from(pad);
         let label = address.annotate(ctx, t!("Test a short vibration pulse").into());
-        let owner = bp.settings.controller_hub.as_ref().and_then(|hub| hub.device.clone());
+        let owner = visit.clone();
+        let instance = bp.settings.controller_hub.as_ref().and_then(|hub| hub.device.clone());
         rows.push(panel_button("ctrl-w13-device-pulse", icons::CONTROLLER, &label,
-            act(move |bp, _, ctx| {
+            act(move |bp, f, ctx| {
+                if !controller_calibration_scope(bp) || bp.settings.input_test.is_some()
+                    || preference_scope(f) != scope { return; }
                 let live = client::poll_controllers();
-                if controller_calibration_scope(bp) && bp.settings.input_test.is_none()
-                    && bp.settings.controller_hub.as_ref().is_some_and(|hub| {
-                        hub.pane == HubPane::Details && hub.device.as_ref().zip(owner.as_ref())
-                            .is_some_and(|(current, owner)| current.index(&live.controllers)
-                                .is_some_and(|i| owner.index(&live.controllers) == Some(i)))
-                    })
-                {
+                let Some(index) = bp.settings.controller_hub.as_ref().filter(|hub| hub.pane == HubPane::Details)
+                    .and_then(|hub| hub.device.as_ref()).zip(instance.as_ref())
+                    .and_then(|(current, captured)| current.index(&live.controllers)
+                        .filter(|i| captured.index(&live.controllers) == Some(*i))) else { return; };
+                let pad = &live.controllers[index];
+                let permitted = if let Some(owner) = owner.as_ref() {
+                    if owner.scope != preference_scope(f) || !device_detail_is_live(bp, ctx, owner)
+                        || !owner.endpoint.resolve(&live.controllers).is_some_and(|endpoint| std::ptr::eq(endpoint, pad))
+                    { return; }
+                    pad_details::reconcile_device_preferences(ctx, owner.scope, &live.controllers);
+                    pad_details::scoped_preference_target(ctx, pad, &live.controllers)
+                        .is_none_or(|target| pad_details::device_preference(ctx, &target).allow_identify)
+                } else {
+                    device_detail_visit(ctx).is_none()
+                };
+                if pad.has_rumble && permitted && client::controller_settings().calibration.rumble_enabled {
                     address.request(ctx);
                 }
             })));
@@ -648,25 +919,55 @@ fn device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
     } else {
         rows.push(Row::Info {
             label: t!("Vibration test").into(),
-            value: if pad.has_rumble { t!("Game rumble is disabled") }
-                else { pad_test::ProbeReceipt::NoEndpoint.label() }.into(),
+            value: if !pad.has_rumble { pad_test::ProbeReceipt::NoEndpoint.label() }
+                else if !identify_allowed { t!("Identification vibration is disabled for this controller") }
+                else { t!("Game rumble is disabled") }.into(),
         });
     }
     rows.push(controller_toggle("ctrl-rumble", t!("Game rumble"), cfg.calibration.rumble_enabled,
         |c| &mut c.calibration.rumble_enabled));
     rows.push(pad_details::rumble_intensity_row());
+    if let Some(owner) = visit.as_ref() {
+        let input = owner.endpoint.input_key();
+        if let Some(Row::Button { act: Act::TestController(request), .. }) =
+            pad_test::device_rows(bp, &snapshot, pad_test::TestOrigin::CalibrationReadOnly)
+                .into_iter().find(|row| matches!(row, Row::Button { key, .. } if key == &input))
+        {
+            let owner = owner.clone();
+            rows.push(panel_button(&input, icons::CONTROLLER, t!("Test Device Inputs"), act(move |bp, f, ctx| {
+                if owner.scope == preference_scope(f) && device_detail_is_live(bp, ctx, &owner) {
+                    pad_test::activate(bp, request, ctx, f.app.prefs.bigpicture_swap_ab, f.app._rt.handle());
+                }
+            })));
+        }
+    }
     rows.push(panel_button(DEVICE_CALIBRATION, icons::CONTROLLER, controller_calibration_title(),
-        act(|bp, _, ctx| {
-            let live = client::poll_controllers();
-            if let Some(device) = bp.settings.controller_hub.as_mut()
-                .and_then(|hub| hub.device.as_mut())
-            {
-                device.observe(&live.controllers);
-            }
-            bp.settings.controller_cache = Some((Instant::now(), live));
-            open_device_calibration(bp);
-            ctx.request_repaint();
-        })));
+        {
+            let calibration_instance = bp.settings.controller_hub.as_ref().and_then(|hub| hub.device.clone());
+            act(move |bp, f, ctx| {
+                if !controller_calibration_scope(bp) || bp.settings.input_test.is_some()
+                    || preference_scope(f) != scope { return; }
+                let live = client::poll_controllers();
+                let Some(captured) = calibration_instance.as_ref() else { return; };
+                let Some(current) = bp.settings.controller_hub.as_mut().filter(|hub| hub.pane == HubPane::Details)
+                    .and_then(|hub| hub.device.as_mut()) else { return; };
+                if current.row_key() != captured.row_key() { return; }
+                let index = current.observe(&live.controllers);
+                bp.settings.controller_cache = Some((Instant::now(), live.clone()));
+                let Some(index) = index.filter(|i| captured.index(&live.controllers) == Some(*i)) else {
+                    ctx.request_repaint();
+                    return;
+                };
+                if let Some(owner) = visit.as_ref() {
+                    if owner.scope != preference_scope(f) || !device_detail_is_live(bp, ctx, owner)
+                        || !owner.endpoint.resolve(&live.controllers)
+                            .is_some_and(|endpoint| std::ptr::eq(endpoint, &live.controllers[index])) { return; }
+                } else if device_detail_visit(ctx).is_some() { return; }
+                open_device_calibration(bp);
+                ctx.request_repaint();
+            })
+        }));
+    ctx.request_repaint_after(std::time::Duration::from_millis(250));
     rows
 }
 
@@ -1017,6 +1318,16 @@ pub(super) fn enter_hub_pane(bp: &mut BigPicture, pane: HubPane) {
 
 pub(super) fn back_hub(bp: &mut BigPicture) -> bool {
     if !controller_calibration_scope(bp) || bp.settings.input_test.is_some() { return false; }
+    if bp.settings.controller_hub.as_ref().is_some_and(|hub| hub.pane == HubPane::Details)
+        && [ALIAS_FIELD, ALIAS_SAVE, ALIAS_CANCEL].into_iter().any(|key| {
+            let id = controller_calibration_row_id(key);
+            bp.focus.current == Some(id) || bp.settings.last_focus == Some(id)
+        }) {
+        // The next detail paint retires the context-bound draft before it can
+        // consume another input. This B closes the editor, not the device visit.
+        focus_device_detail(bp, ALIAS_EDIT, None);
+        return true;
+    }
     let Some(mut hub) = bp.settings.controller_hub.take() else { return false };
     let pane = hub.pane;
     if pane == HubPane::Details {
@@ -1252,8 +1563,29 @@ mod ui_w06_settings_controller {
     }
 
     #[test]
-    fn device_detail_back_uses_the_opening_id_not_the_old_row_number() {
+    fn w26_alias_back_returns_to_edit_on_the_same_device_details() {
         let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(CONTROLLER, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        let pad = client::DetectedController {
+            id: "sdl-41-8".into(), name: "Pad".into(), family: client::ControllerFamily::Xbox,
+            vendor_id: 0x45e, product_id: 0x28e, connection: client::ConnectionKind::Wireless,
+            slot: Some(0), battery_percent: None, backend: "SDL3", has_rumble: true,
+            has_gyro: false, live: Default::default(),
+        };
+        let snapshot = client::DetectionSnapshot { controllers: vec![pad.clone()], ..Default::default() };
+        let instance = pad_details::ControllerInstance::current(&snapshot.controllers, &pad).unwrap();
+        assert!(begin_device_details(&mut bp, instance, &snapshot));
+        focus_device_detail(&mut bp, ALIAS_FIELD, None);
+        assert!(back_hub(&mut bp));
+        assert!(bp.settings.controller_hub.as_ref().is_some_and(|hub| hub.pane == HubPane::Details));
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(ALIAS_EDIT)));
+    }
+
+    #[test]
+    fn device_detail_back_uses_the_opening_id_not_the_old_row_number() {        let ctx = egui::Context::default();
         let mut bp = BigPicture::default();
         bp.open_settings_at(CONTROLLER, 0.0);
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
@@ -1268,6 +1600,8 @@ mod ui_w06_settings_controller {
             endpoint: pad_details::DetailEndpoint::select(std::slice::from_ref(&pad), &pad).unwrap(),
             name: pad.name.clone(),
             lost: false,
+            scope: None,
+            nonce: 1,
         };
         let mut twin = pad.clone();
         twin.id = "sdl-42".into();

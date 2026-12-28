@@ -38,6 +38,32 @@ pub(crate) struct LaunchProgress {
     scoped_popup: Option<ScopedPopup>,
 }
 
+/// Native drawer handoff is bound to the actor's live preparation turn and
+/// the particular visible popup, never merely to a game's AppID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchMenuTicket {
+    owner: model::SteamId,
+    epoch: u64,
+    app: AppId,
+    turn: u64,
+    instance: u64,
+    playing_revision: u64,
+}
+
+impl LaunchMenuTicket {
+    pub(crate) fn popup_instance(self) -> u64 { self.instance }
+}
+
+#[cfg(test)]
+impl LaunchMenuTicket {
+    pub(crate) fn fixture() -> Self {
+        Self { owner: 7, epoch: 2, app: 42, turn: 3, instance: 5, playing_revision: 9 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchMenuTarget { Guide, QuickAccess }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScopedPopup {
     owner: model::SteamId,
@@ -340,6 +366,18 @@ impl LaunchProgress {
             }
             client::LaunchOutcome::Advanced | client::LaunchOutcome::Begun => None,
         }
+    }
+
+    pub(crate) fn launch_menu_ticket(&self, state: &client::State, popup: Option<&LaunchPopup>) -> Option<LaunchMenuTicket> {
+        let p = popup?;
+        let scope = state.pending_launch_cancel_scope(p.app_id)?;
+        let bound = self.scoped_popup?;
+        if !matches!(p.stage, Stage::Launching) || state.playing.is_some()
+            || !bound.matches(scope.owner, scope.login_epoch, scope.app_id, scope.turn, p.instance)
+        { return None; }
+        Some(LaunchMenuTicket { owner: scope.owner, epoch: scope.login_epoch,
+            app: scope.app_id, turn: scope.turn, instance: p.instance,
+            playing_revision: state.playing_revision })
     }
 
     pub(crate) fn owns_scoped_popup(&self, popup: Option<&LaunchPopup>) -> bool {
@@ -666,6 +704,8 @@ fn native_progress_owner(app: &SteamApp, ctx: &egui::Context, pad_present: bool)
 }
 
 impl LaunchPopup {
+    pub(crate) fn menu_instance(&self) -> u64 { self.instance }
+
     fn progress_widget_generation(&self) -> u64 {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.progress_input.generation }
@@ -1619,7 +1659,9 @@ fn preparation_detail(state: &client::State, app: AppId) -> Option<String> {
     state.cloud_syncing.contains(&app).then(|| t!("Syncing Steam Cloud…").to_owned())
 }
 
-pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option<(i8, bool, bool)>) {
+pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option<(i8, bool, bool)>,
+    menu_request: Option<LaunchMenuTarget>,
+) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     settle_copy_admission(app, ctx.input(|i| i.time), None);
     if let Some(p) = app.launch_popup.as_mut() {
@@ -1686,6 +1728,9 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
                 pressed: true, repeat: true, .. })));
         edges
     };
+    // The exact owned, continuously visible preparation frame can hand off
+    // one native menu opener. It never replays the old batch nor makes a
+    // cancellation/terminal event. All deadlines above still run covered.
     let Some(p) = app.launch_popup.as_ref() else { return };
     let app_id = p.app_id;
     let instance = p.instance;
@@ -1806,6 +1851,23 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let action = merge_progress_actions(key_action, click_action);
     let action = action.filter(|action| *action != ProgressAction::Cancel || _cancel_original.is_some());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(target) = menu_request {
+        if input_edges.fresh && steam_skin && screen.is_finite() && screen.is_positive()
+            && owner.is_some_and(|original| native_progress_owner(app, ctx, pad.is_some()) == Some(original)
+                && app.launch_popup.as_ref().is_some_and(|p| p.progress_input.owns_frame(original, frame)))
+            && let Some(ticket) = app.launch_progress.launch_menu_ticket(&app.state, app.launch_popup.as_ref())
+            && app.bigpicture.begin_launch_menu(ctx, ticket, target)
+        {
+            if let Some(p) = app.launch_popup.as_mut() { p.revoke_progress_input(); }
+            app.launch_progress.record_progress_modal(None, false);
+        }
+        // Preserve the just-painted stage during the opening frame; its
+        // stale pointer release or same-batch B must not cancel/close it.
+        return;
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = menu_request;
     if moved {
         nav_sound::play_with_policy(Cue::FocusMove, policy);
         ctx.request_repaint();
@@ -2890,6 +2952,32 @@ mod tests {
         }
         let spawn = begin_scoped_window(&mut progress, &mut state, &mut popup, mode, 2, 3);
         (progress, state, popup, spawn)
+    }
+
+    #[test]
+    fn w26_launch_menu_ticket_retires_on_replacement_and_terminal_receipt() {
+        use client::{Event, LaunchMode, LaunchOutcome};
+        for case in 0..7 {
+            let (mut progress, mut state, mut popup, scope) = scoped_pending_window(LaunchMode::Aurora);
+            let ticket = progress.launch_menu_ticket(&state, popup.as_ref()).expect("current actor turn");
+            assert_eq!(progress.launch_menu_ticket(&state, popup.as_ref()), Some(ticket));
+            match case {
+                0 => popup = Some(LaunchPopup::new(42, "replacement".into(), 1.0)),
+                1 => state.steam_id = 8,
+                2 => state.launch_epoch += 1,
+                3 => state.playing = Some(42),
+                4 => state.launching = Some(99),
+                5 => { assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, scope, LaunchOutcome::Cancelled), Some(true)); },
+                _ => { assert_eq!(scoped_step(&mut progress, &mut state, &mut popup, scope, LaunchOutcome::Failed("fixture".into())), Some(false)); },
+            }
+            assert_ne!(progress.launch_menu_ticket(&state, popup.as_ref()), Some(ticket), "case {case}");
+        }
+        let (mut progress, mut state, popup, _) = scoped_pending_window(LaunchMode::Aurora);
+        let ticket = progress.launch_menu_ticket(&state, popup.as_ref()).unwrap();
+        state.playing_revision = state.playing_revision.wrapping_add(1);
+        assert_ne!(progress.launch_menu_ticket(&state, popup.as_ref()), Some(ticket));
+        odin_step(&mut progress, &mut state, popup.as_ref(), Event::LoggedOut { reason: "fixture".into() });
+        assert!(progress.launch_menu_ticket(&state, popup.as_ref()).is_none());
     }
 
     fn odin_reconnect(progress: &mut LaunchProgress, state: &mut client::State, popup: Option<&LaunchPopup>) {
