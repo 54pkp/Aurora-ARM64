@@ -2942,7 +2942,11 @@ mod row_renderer {
                         }
                         let disabled_update_selector = section == SYSTEM
                             && matches!(key.as_str(), "sys-os-update-channel" | "sys-client-update-channel");
+                        // The managed Proton selector and category exist only in the Linux section map.
+                        #[cfg(target_os = "linux")]
                         let disabled_compatibility_selector = section == COMPATIBILITY && key == "compat-tool";
+                        #[cfg(not(target_os = "linux"))]
+                        let disabled_compatibility_selector = false;
                         if steam_skin && steam_launcher && step.menu.is_none() && at_start && at_end
                             && (section == AUDIO && matches!(key.as_str(), "audio-output-device" | "audio-input-source")
                                 || disabled_update_selector || disabled_compatibility_selector)
