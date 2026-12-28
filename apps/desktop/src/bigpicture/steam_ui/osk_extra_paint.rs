@@ -653,7 +653,12 @@ pub(crate) fn layout_candidate_bar(
     }
     let gap = (3.0 * s).min(bar_rect.width() * 0.02);
     let h = bar_rect.height();
-    let preedit_w = (bar_rect.width() * 0.18).clamp((72.0 * s).min(bar_rect.width()), (240.0 * s).min(bar_rect.width()));
+    // The spelling cell's CSS minimum must not consume the entire rail at
+    // high zoom / small viewports. Keep the normal reference proportions and
+    // reserve width for every real candidate, arrow and current-page cell.
+    let preedit_cap = (240.0 * s).min(bar_rect.width() * 0.24);
+    let preedit_floor = (72.0 * s).min(preedit_cap);
+    let preedit_w = (bar_rect.width() * 0.18).clamp(preedit_floor, preedit_cap);
     let nav_w = (36.0 * s).min(bar_rect.width() * 0.08);
     let page_w = (56.0 * s).min(bar_rect.width() * 0.10);
 
@@ -956,13 +961,13 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
         };
     }
 
-    let gap = EMOJI_CATEGORY_TAB_GAP_CSS * s;
-    let pad_l = 1.0 * s;
-    let pad_r = 3.0 * s;
-    let pad_t = 3.0 * s;
-    let pad_b = 1.0 * s;
+    let pad_l = (1.0 * s).min(panel_rect.width() * 0.025);
+    let pad_r = (3.0 * s).min(panel_rect.width() * 0.075);
+    let pad_t = (3.0 * s).min(panel_rect.height() * 0.075);
+    let pad_b = (1.0 * s).min(panel_rect.height() * 0.025);
     let inner_left = panel_rect.left() + pad_l;
     let inner_w = (panel_rect.width() - pad_l - pad_r).max(0.0);
+    let gap = (EMOJI_CATEGORY_TAB_GAP_CSS * s).min(inner_w / 28.0);
 
     let cat_bar_h = (EMOJI_CATEGORY_BAR_HEIGHT_CSS * s).min(panel_rect.height() * 0.30);
     let category_bar = Rect::from_min_size(pos2(inner_left, panel_rect.top() + pad_t), vec2(inner_w, cat_bar_h));
@@ -980,14 +985,17 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
     let tabs_avail_left = lb_rect.right() + (16.0 * s).min(inner_w * 0.03);
     let tabs_avail_right = (rb_rect.left() - (16.0 * s).min(inner_w * 0.03)).max(tabs_avail_left);
     let tabs_avail_w = (tabs_avail_right - tabs_avail_left).max(0.0);
-    let slot_gap = 2.78 * s;
+    // The fixed seams themselves can exceed a compressed category band.
+    // Fit them before allocating cap widths; all current tabs and the
+    // separator remain inside the same band as their hit geometry.
+    let slot_gap = (2.78 * s).min(tabs_avail_w / (2.0 * (total_slots - 1) as f32));
     let ideal_slot_w = EMOJI_CATEGORY_TAB_W_CSS * s;
     let total_gap = slot_gap * (total_slots - 1) as f32;
     let slot_w = ideal_slot_w.min(((tabs_avail_w - total_gap) / total_slots as f32).max(0.0));
     let used_w = slot_w * total_slots as f32 + total_gap;
     let centered_x = panel_rect.center().x - used_w * 0.5;
     let start_x = centered_x.clamp(tabs_avail_left, (tabs_avail_right - used_w).max(tabs_avail_left));
-    let tab_y = category_bar.top() + 1.75 * s;
+    let tab_y = category_bar.top() + (1.75 * s).min(category_bar.height() * 0.1);
     let tab_h = (EMOJI_CATEGORY_TAB_H_CSS * s).min((category_bar.bottom() - tab_y).max(0.0));
 
     let mut category_tabs = [Rect::NOTHING; EMOJI_CATEGORY_COUNT];
@@ -1007,12 +1015,14 @@ pub(crate) fn layout_emoji_panel(panel_rect: Rect, cols: usize, scale: f32) -> E
     // Bottom 7-key action row (`h = 47 CSS`, caps `h = 44 CSS`, aligned flush above 2.25 CSS bottom seam).
     let bot_row_h = (EMOJI_CATEGORY_BAR_HEIGHT_CSS * s).min(panel_rect.height() * 0.30);
     let bot_top = (panel_rect.bottom() - pad_b - bot_row_h).max(category_bar.bottom());
-    let cap_h = (EMOJI_CATEGORY_TAB_H_CSS * s).min((bot_row_h - 2.0 * s).max(0.0));
-    let cap_y = (panel_rect.bottom() - 2.25 * s - cap_h).max(bot_top);
+    let cap_h = (EMOJI_CATEGORY_TAB_H_CSS * s)
+        .min(bot_row_h - (2.0 * s).min(bot_row_h * 0.15));
+    let cap_y = (panel_rect.bottom() - (2.25 * s).min(bot_row_h * 0.12) - cap_h).max(bot_top);
     let raw_weights: [f32; 7] = [105.0, 540.0, 150.0, 150.0, 105.0, 105.0, 105.0];
     let sum_w: f32 = raw_weights.iter().sum();
-    let bot_left = inner_left + 3.0 * s;
-    let bot_w = (inner_w - 3.5 * s).max(0.0);
+    let bot_left = inner_left + (3.0 * s).min(inner_w * 0.06);
+    let bot_w = (inner_w - (3.5 * s).min(inner_w * 0.07)).max(0.0);
+    let gap = gap.min(bot_w / 12.0);
     let bot_avail = (bot_w - gap * 6.0).max(0.0);
     let mut bx = bot_left;
     let mut bottom_row = [Rect::NOTHING; 7];
@@ -1125,7 +1135,8 @@ pub(crate) fn paint_emoji_panel_chrome(
                 CornerRadius { nw: r_small, ne: r_big, sw: r_small, se: r_small }
             };
             p.rect_filled(pill, cr, Color32::WHITE);
-            p.text(pill.center(), Align2::CENTER_CENTER, text, bumper_font.clone(), STEAM_OSK_DARK_INK);
+            paint_ime_line(&p, pill, pill.center(), Align2::CENTER_CENTER, text,
+                bumper_font.clone(), STEAM_OSK_DARK_INK);
         }
     }
 
@@ -1622,6 +1633,37 @@ mod tests {
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[0] && r.fill == STEAM_OSK_ACCENT_BLUE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.candidate_rects[2] && r.fill == Color32::WHITE && r.corner_radius == CornerRadius::ZERO)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "2/4")));
+    }
+
+    #[test]
+    fn w45_narrow_high_zoom_keeps_real_ime_slots_and_emoji_rows_distinct() {
+        for width in [96.0,260.0,720.0] {
+            let bar=Rect::from_min_size(pos2(7.0,11.0),vec2(width,42.0));
+            let ime=layout_candidate_bar(bar,5,1.5);
+            assert_eq!(ime.candidate_rects.len(),5);
+            let mut cells=vec![ime.preedit_rect,ime.prev_btn];
+            cells.extend(ime.candidate_rects.iter().copied());
+            cells.extend([ime.next_btn,ime.page_rect]);
+            for (i,rect) in cells.iter().enumerate() {
+                assert!(rect.is_positive() && bar.expand(0.01).contains_rect(*rect));
+                assert!(cells[i+1..].iter().all(|other|!rect.intersect(*other).is_positive()));
+            }
+            let panel=Rect::from_min_size(pos2(7.0,60.0),vec2(width,130.0));
+            let emoji=layout_emoji_panel(panel,16,1.5);
+            let tabs=emoji.category_tabs;
+            for (i,rect) in tabs.iter().enumerate() {
+                assert!(rect.is_positive() && emoji.category_bar.expand(0.01).contains_rect(*rect));
+                assert!(!rect.intersect(emoji.lb_rect).is_positive());
+                assert!(!rect.intersect(emoji.rb_rect).is_positive());
+                assert!(tabs[i+1..].iter().all(|other|!rect.intersect(*other).is_positive()));
+            }
+            for (i,rect) in emoji.bottom_row.iter().enumerate() {
+                assert!(rect.is_positive() && panel.expand(0.01).contains_rect(*rect));
+                assert!(!rect.intersect(emoji.grid_rect).is_positive());
+                assert!(emoji.bottom_row[i+1..].iter().all(|other|!rect.intersect(*other).is_positive()));
+            }
+            assert!(emoji.grid_slots.iter().all(|r|emoji.grid_rect.expand(0.01).contains_rect(*r)));
+        }
     }
 
     #[test]

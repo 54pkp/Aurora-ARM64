@@ -254,9 +254,17 @@ impl SearchIme {
         events: &mut Vec<egui::Event>,
     ) -> (String, bool) {
         use egui::{Event, ImeEvent};
-        if self.frame == Some(frame) && self.scope == Some(scope) {
-            // Layout passes can revisit the same raw events. Never commit
-            // twice or cancel an active preedit merely because pass > 0.
+        if self.frame == Some(frame) {
+            // A commit itself changes edit_epoch before egui's next pass.
+            // The physical frame still belongs to the same edit, not to a new
+            // result/card/submit edge. Retire a preedit on a real scope change.
+            if self.scope != Some(scope) {
+                self.retired |= self.preediting;
+                self.fenced |= self.preediting;
+                self.preediting = false;
+                self.scope = Some(scope);
+            }
+            // Layout passes can revisit the same raw events. Never commit twice.
             events.retain(|event| {
                 if matches!(event, Event::Ime(_)) {
                     self.fenced = true;
@@ -325,12 +333,20 @@ struct SearchTabExt {
     tab: SearchTab,
     grid_focus: Option<GridFocusStamp>,
     ime: SearchIme,
+    transition_frame: Option<u64>,
     library_games_count: Option<usize>,
     friends_count: Option<usize>,
     tools_count: Option<usize>,
 }
 
 impl SearchTabExt {
+    /// Keep the edit/Back/category fence for every pass of the physical frame.
+    /// Re-syncing an already saved Visit must not re-admit its old input.
+    fn transition_in_frame(&mut self, frame: u64, changed: bool) -> bool {
+        if changed { self.transition_frame = Some(frame); }
+        self.transition_frame == Some(frame)
+    }
+
     fn clear_counts(&mut self) {
         self.library_partition = None;
         self.grid_focus = None;
@@ -339,11 +355,12 @@ impl SearchTabExt {
         self.tools_count = None;
     }
 
-    fn filtered_counts(&self, visit: &Visit) -> SearchCounts {
+    fn filtered_counts(&self, visit: &Visit, store_poll_current: bool) -> SearchCounts {
         SearchCounts {
             library: self.library_games_count,
             friends: self.friends_count,
-            store: visit.pill_count(Scope::Store),
+            // A blocked old submission/IME edge has no current Store answer.
+            store: store_poll_current.then(|| visit.pill_count(Scope::Store)).flatten(),
             tools: self.tools_count,
         }
     }
@@ -1227,6 +1244,24 @@ mod card_activation_tests {
     }
 
     #[test]
+    fn w44_search_ime_commit_epoch_cannot_release_the_same_physical_frame() {
+        use egui::{Event, ImeEvent};
+        let old = SearchImeScope { visit: 10, account: 42, session: (1, 2), language: "japanese", edit_epoch: 1 };
+        let next = SearchImeScope { edit_epoch: 2, ..old };
+        let mut ime = SearchIme::default();
+        assert_eq!(ime.take(old, 1, true, &mut vec![]), (String::new(), false));
+        let mut events = vec![Event::Ime(ImeEvent::Commit("\u{65e5}".into()))];
+        assert_eq!(ime.take(old, 2, true, &mut events), ("\u{65e5}".into(), true));
+        // The committed field has a new epoch on the next layout pass.
+        assert_eq!(ime.take(next, 2, false, &mut vec![]), (String::new(), true));
+        assert_eq!(ime.take(next, 2, true, &mut vec![Event::Ime(ImeEvent::Commit("duplicate".into()))]),
+            (String::new(), true));
+        // Delayed footer confirm is still owned by the edit, not the result.
+        assert_eq!(ime.take(next, 3, true, &mut vec![]), (String::new(), true));
+        assert_eq!(ime.take(next, 4, true, &mut vec![]), (String::new(), false));
+    }
+
+    #[test]
     fn w41_late_ime_commit_cannot_cross_the_search_owner_language_login_visit_or_edit() {
         use egui::{Event, ImeEvent};
         let old = SearchImeScope { visit: 5, account: 42, session: (1, 2), language: "english", edit_epoch: 1 };
@@ -1574,11 +1609,18 @@ impl Entry {
             bp.search_osk_open = false;
             restore_search_result_focus(bp, &visit);
         }
+        let transitioned = ext.transition_in_frame(frame, changed || return_from_result);
+        if transitioned || editor_fenced {
+            // Keep page geometry registered for the restored entity/scroll,
+            // but the old A/Enter/pointer edge must not move or activate focus.
+            let _ = bp.focus.take_press();
+            bp.focus.suppress_drawer_pointer();
+        }
         Self {
             owner,
             visit,
             ext,
-            transitioned: changed || return_from_result,
+            transitioned,
             editor_fenced,
         }
     }
@@ -1625,19 +1667,23 @@ impl Entry {
             self.ext.grid_focus = None;
             self.visit.scope = Scope::All;
             self.visit.clear_focus();
-            self.transitioned = true;
+            self.transitioned = self.ext.transition_in_frame(ui.ctx().cumulative_frame_nr(), true);
             let _ = bp.focus.take_press();
+            bp.focus.suppress_drawer_pointer();
             bp.focus.current = Some(if bp.search_osk_open { top_search_id() } else { tab_focus_id(SearchTab::All) });
             bp.focus.moved = true;
             ui.ctx().request_repaint();
         }
         let browse = browse && !forced_switch && !self.editor_fenced;
+        let epoch = bp.query_changed.to_bits();
+        let store_poll_current = self.visit.store_poll(
+            &owner(bp, f), search_session(f), &query, epoch, &bp.submitted, self.editor_fenced,
+        ).is_some();
         let pill_counts = search_pill_counts(
             query_empty,
             || read_idle_counts(&self.owner, ui, f),
-            || self.ext.filtered_counts(&self.visit),
+            || self.ext.filtered_counts(&self.visit, store_poll_current),
         );
-        let epoch = bp.query_changed.to_bits();
         let pill_font = w::font_bold(12.0 * s);
         let p = ui.painter().clone();
         // Same QA-only paint gate as the Home/Library cover probe; no extra
@@ -1756,6 +1802,8 @@ impl Entry {
             // pill is still registered, so a preferred fallback alone cannot
             // dislodge it (and A on the next frame would select it again).
             settle_switched_tab_focus(bp, next_tab, shoulder_tab.is_some());
+            self.transitioned = self.ext.transition_in_frame(ui.ctx().cumulative_frame_nr(), true);
+            bp.focus.suppress_drawer_pointer();
             self.ext.grid_focus = None;
             self.visit.clear_focus();
             // Paint the exiting tab once with its own original projection
@@ -3173,6 +3221,78 @@ mod search_idle_count_tests {
             [Some(3), Some(1), None, Some(2), Some(0)]);
         let unknown = search_pill_counts(true, || SearchCounts::idle(None, None, None), filtered);
         assert_eq!(unknown, [None, None, None, Some(0), None]);
+    }
+
+    #[test]
+    fn w44_search_five_tabs_clear_rapid_edit_and_back_keep_current_input_fenced() {
+        let (mut visit, who) = w19_friend_visit(42);
+        let session = (9, 11);
+        visit.sync_session(session);
+        visit.sync(who.clone(), "alpha", 1, 1, false);
+        let mut ext = SearchTabExt::default();
+        // All five official tabs share the same input revision, not cached
+        // result counts. Tools and Library deliberately share a projection scope.
+        for (i, tab) in SearchTab::ALL.into_iter().enumerate() {
+            ext.tab = tab;
+            visit.scope = tab.projection_scope();
+            let frame = i as u64 * 4 + 10;
+            let old_epoch = frame - 1;
+            visit.sync(who.clone(), "alpha", old_epoch, 1, false);
+            let old = visit.key(if tab == SearchTab::Store { Source::Store } else { Source::Library }, 99);
+            let old_friend = visit.friend_key(123);
+            visit.store_polled();
+            visit.set_source_count(Source::Store, Some(21));
+            ext.library_games_count = Some(2);
+            ext.friends_count = Some(3);
+            ext.tools_count = Some(4);
+            // Even the preceding verified Store total is not current during
+            // an IME fence or an unmatched submission.
+            assert_eq!(ext.filtered_counts(&visit, false).store, None);
+            assert_eq!(ext.filtered_counts(&visit, true).store, Some(21));
+            let (changed, back) = visit.sync(who.clone(), "", frame, 1, false);
+            assert!(changed && !back);
+            ext.clear_counts();
+            assert!(ext.transition_in_frame(frame, changed));
+            assert!(ext.transition_in_frame(frame, false));
+            assert_eq!(ext.tab, tab);
+            assert_eq!(visit.scope, tab.projection_scope());
+            assert!(!visit.current(old, &who, "", frame));
+            if let Some(key) = old_friend { assert!(!visit.friend_current(key, &who, "", frame)); }
+            assert!(visit.store_poll(&who, session, "", frame, "alpha", false).is_none());
+            assert_eq!(SearchTab::visible("", 0), &SearchTab::ALL);
+            assert!(!ext.transition_in_frame(frame + 1, false));
+            // Rapidly replace the text; old Store response/input must not open.
+            let (changed, _) = visit.sync(who.clone(), "beta", frame + 2, 1, false);
+            assert!(ext.transition_in_frame(frame + 2, changed));
+            assert!(visit.store_poll(&who, session, "beta", frame + 2, "alpha", false).is_none());
+            assert_eq!(visit.store_poll(&who, session, "beta", frame + 2, "beta", false), Some(true));
+            // The fixture now admits a fresh response; no old row is treated
+            // as the current beta result merely because its app ID matches.
+            visit.observe_store(true, &Projection::Ready(vec![99u32]));
+            visit.set_source_count(Source::Store, Some(1));
+            let key = match tab {
+                SearchTab::Friends => FocusAnchor::Friend { key: visit.friend_key(123).unwrap(), slot: 8 },
+                SearchTab::Store => FocusAnchor::Row(visit.key(Source::Store, 99)),
+                _ => FocusAnchor::Row(visit.key(Source::Library, 99)),
+            };
+            visit.remember_focus(key);
+            let (changed, back) = visit.sync(who.clone(), "beta", frame + 2, 2, true);
+            assert!(!changed && back);
+            assert!(ext.transition_in_frame(frame + 3, back));
+            assert!(ext.transition_in_frame(frame + 3, false));
+            assert_eq!(visit.focus_anchor(), Some(key));
+            assert_eq!(visit.scope, tab.projection_scope());
+            let mut bp = BigPicture::default();
+            bp.focus.current = None;
+            bp.scroller("page").pos = 123.0;
+            bp.scroller("page").target = 123.0;
+            restore_search_result_focus(&mut bp, &visit);
+            assert_eq!(bp.focus.current, Some(focus_id(key)));
+            assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (123.0, 123.0));
+            assert!(!ext.transition_in_frame(frame + 4, false));
+            // A new forward visit is distinct from the preceding Back.
+            visit.sync(who.clone(), "beta", frame + 2, 1, false);
+        }
     }
 
     #[test]

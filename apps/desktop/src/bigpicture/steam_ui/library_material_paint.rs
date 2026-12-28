@@ -62,29 +62,52 @@ pub(super) fn paint_resting_portrait(
     paint_portrait(p, card, texture, dpr, false)
 }
 
+/// Share the exact source crop with the same-card badge backdrop.
+pub(super) fn portrait_uv(card: Rect, size: egui::Vec2) -> Option<Rect> {
+    if !card.is_finite() || !card.is_positive() || !size.x.is_finite()
+        || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        return None;
+    }
+    let source = size.x / size.y;
+    let dest = card.width() / card.height();
+    if !source.is_finite() || !dest.is_finite() || source <= 0.0 || dest <= 0.0 { return None; }
+    let extent = vec2((dest / source).min(1.0), (source / dest).min(1.0));
+    if extent.x <= 0.0 || extent.y <= 0.0 { return None; }
+    Some(Rect::from_center_size(pos2(0.5, 0.5), extent))
+}
+
+fn focus_aa_half_px(raster: Rect, dpr: f32, focused: bool) -> Option<f32> {
+    if !focused || !dpr.is_finite() || dpr <= 0.0 || (dpr - 1.0).abs() <= 0.01 {
+        return None;
+    }
+    let half = 0.5 / dpr;
+    (raster.width() > 4.0 * half && raster.height() > 4.0 * half).then_some(half)
+}
+
+/// Only the actual snapped raster (including its existing AA fringe) can
+/// contribute visible material. Near-row registration is not a paint receipt.
+pub(super) fn visible_portrait_raster(p: &Painter, card: Rect, dpr: f32, focused: bool) -> Option<Rect> {
+    let raster = if focused { focused_compositor_rect(card, dpr) } else { snap_resting_raster(card, dpr) };
+    let bounds = raster.expand(focus_aa_half_px(raster, dpr, focused).unwrap_or(0.0));
+    (p.opacity() > 0.0 && raster.is_finite() && raster.is_positive()
+        && bounds.intersect(p.clip_rect()).is_positive()).then_some(raster)
+}
+
 /// Keep live and passive projection on one actual texture/UV/raster path.
 /// Focus transforms are already owned by the caller; never rerasterize a
 /// focused rect with resting-size snapping or infer art from its slot.
+/// True means valid ready art, even when entirely clipped. Returning false
+/// for a hidden but valid texture would make the live caller paint a fallback.
 pub(super) fn paint_portrait(
     p: &Painter, card: Rect, texture: egui::load::SizedTexture, dpr: f32, focused: bool,
 ) -> bool {
     let size = texture.size;
-    if !card.is_finite() || !card.is_positive() || !size.x.is_finite()
-        || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
-        return false;
-    }
-    let source = size.x / size.y;
-    let dest = card.width() / card.height();
-    if !source.is_finite() || !dest.is_finite() || source <= 0.0 || dest <= 0.0 { return false; }
-    let extent = vec2((dest / source).min(1.0), (source / dest).min(1.0));
-    if extent.x <= 0.0 || extent.y <= 0.0 { return false; }
-    let uv = Rect::from_center_size(pos2(0.5, 0.5), extent);
-    if focused && (dpr - 1.0).abs() > 0.01 {
+    let Some(uv) = portrait_uv(card, size) else { return false; };
+    let Some(raster) = visible_portrait_raster(p, card, dpr, focused) else { return true; };
+    if focused && dpr.is_finite() && dpr > 0.0 && (dpr - 1.0).abs() > 0.01 {
         // Model Chromium's GPU-composited `scale(1/0.95)` quad edge coverage:
         // inner core at full opacity + 1 physical pixel linear AA border ramp.
-        let raster = focused_compositor_rect(card, dpr);
-        let half_px = 0.5 / dpr;
-        if raster.width() > 4.0 * half_px && raster.height() > 4.0 * half_px {
+        if let Some(half_px) = focus_aa_half_px(raster, dpr, focused) {
             let inner = raster.shrink(half_px);
             let outer = raster.expand(half_px);
             let mut mesh = egui::Mesh::with_texture(texture.id);
@@ -123,7 +146,6 @@ pub(super) fn paint_portrait(
         p.image(texture.id, raster, uv, Color32::WHITE);
         return true;
     }
-    let raster = if focused { focused_compositor_rect(card, dpr) } else { snap_resting_raster(card, dpr) };
     let tint = if focused { Color32::WHITE } else { Color32::from_gray(230) };
     // Standard mip-1 box-filtered minification when downscaling >= 2:1 (e.g.
     // 600x900 `capsule_2x` into a 244x366 physical cell): 3x3 multi-tap mesh
@@ -276,7 +298,9 @@ pub(super) fn paint_recent_date_face(
         p.rect_filled(rect, rounding, Color32::from_black_alpha(20));
     }
     if let Some(label) = label {
-        let clipped = p.with_clip_rect(rect.intersect(p.clip_rect()));
+        let visible = rect.intersect(p.clip_rect());
+        if !visible.is_positive() { return; }
+        let clipped = p.with_clip_rect(visible);
         let ink = if focused { Color32::WHITE } else { Color32::from_gray(230) };
         let font = FontId::proportional((12.0 * s).min(rect.height() * 0.62));
         let mut job = LayoutJob::default();
@@ -354,6 +378,31 @@ mod tests {
             assert_eq!(fills.contains(&Color32::from_black_alpha(20)), !focused);
             let shadow_meshes = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Mesh(_))).count();
             assert_eq!(shadow_meshes, 12, "outer shadow must paint 4-sided 3-band exterior fades");
+        }
+    }
+
+    #[test]
+    fn w45_hidden_ready_portrait_keeps_ready_without_submitting_a_mesh() {
+        use egui::{Shape, TextureId, load::SizedTexture};
+        for dpr in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 320.0));
+            let clip = Rect::from_min_max(pos2(0.0, 70.0), pos2(400.0, 250.0));
+            let card = Rect::from_min_size(pos2(40.0, -180.0), vec2(160.0, 200.0));
+            let texture = SizedTexture::new(TextureId::User(451), vec2(600.0, 900.0));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                for focused in [false, true] {
+                    assert!(paint_portrait(&p, card, texture, dpr, focused));
+                    assert!(visible_portrait_raster(&p, card, dpr, focused).is_none());
+                }
+                assert!(paint_portrait(&p, card.translate(vec2(0.0, 60.0)), texture, dpr, false));
+            });
+            out.textures_delta.clear();
+            let art: Vec<_> = out.shapes.iter().filter(|shape| matches!(&shape.shape,
+                Shape::Mesh(m) if m.texture_id == texture.id)).collect();
+            assert_eq!(art.len(), 1, "only the partially revealed real portrait contributes");
+            assert!(clip.contains_rect(art[0].clip_rect));
         }
     }
 

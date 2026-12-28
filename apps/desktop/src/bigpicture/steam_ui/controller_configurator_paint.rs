@@ -1493,6 +1493,8 @@ pub(crate) struct EditorShellLayout {
     pub(crate) title_rect: Rect,
     pub(crate) help_btn_rect: Rect,
     pub(crate) rail_divider_y: f32,
+    rail_row_h: f32,
+    rail_pinned_top: f32,
 }
 
 impl EditorShellLayout {
@@ -1509,16 +1511,16 @@ impl EditorShellLayout {
         let max_fit_w = (pane.width() - pad_x - (pad_x - 1.5 * s).max(0.0)).max(1.0);
         let card_w = (EDITOR_CARD_MAX_W_CSS * s).min(max_fit_w);
         let content_x = pane.left() + pad_x;
+        let help_h=(HELP_BTN_H_CSS*s).max(paint::MIN_HIT_TARGET_PX);
+        let help_w=(HELP_BTN_W_CSS*s).max(paint::MIN_HIT_TARGET_PX).min(card_w);
+        let title_h=(EDITOR_TITLE_H_CSS*s).max(help_h-EDITOR_TITLE_TO_FIRST_GAP_CSS*s+2.0*s);
         let title_rect = Rect::from_min_size(
             pos2(content_x, view.top() + EDITOR_PANE_PAD_TOP_CSS * s),
-            vec2(card_w, EDITOR_TITLE_H_CSS * s),
+            vec2(card_w, title_h),
         );
         let help_btn_rect = Rect::from_min_size(
-            pos2(
-                content_x + card_w - HELP_BTN_W_CSS * s,
-                title_rect.top(),
-            ),
-            vec2(HELP_BTN_W_CSS * s, HELP_BTN_H_CSS * s),
+            pos2(content_x+card_w-help_w,title_rect.top()),
+            vec2(help_w,help_h),
         );
         let ref_bottom_gap = (REF_VIEWPORT_H_CSS
             - EDITOR_RAIL_PINNED_BOTTOM_Y_CSS
@@ -1526,12 +1528,23 @@ impl EditorShellLayout {
             - FOOTER_HEIGHT_CSS
             - 2.0)
             .max(15.5);
-        let pinned_top = (view.bottom()
-            - (FOOTER_HEIGHT_CSS + 1.0) * s
-            - 2.0 * EDITOR_RAIL_ROW_H_CSS * s
-            - ref_bottom_gap * s)
-            .max(view.top() + (HEADER_HEIGHT_CSS + 6.0 * EDITOR_RAIL_ROW_H_CSS + 16.0) * s);
-        let rail_divider_y = pinned_top - EDITOR_RAIL_DIVIDER_GAP_CSS * s;
+        let top_tab_y=view.top()+HEADER_HEIGHT_CSS*s;
+        let rail_bottom=(view.bottom()-(FOOTER_HEIGHT_CSS+1.0)*s).max(top_tab_y);
+        let regular_h=EDITOR_RAIL_ROW_H_CSS*s;
+        let ref_pin=rail_bottom-2.0*regular_h-ref_bottom_gap*s;
+        let ref_min=top_tab_y+6.0*regular_h+16.0*s;
+        let (rail_row_h,rail_pinned_top,rail_divider_y)=if ref_pin>=ref_min {
+            (regular_h,ref_pin,ref_pin-EDITOR_RAIL_DIVIDER_GAP_CSS*s)
+        }else{
+            // The old max(ref_min) pushed both bottom tabs below the rail
+            // at 150%. Fit all eight targets inside the actual content band;
+            // keep 44-point rows whenever the viewport can hold them.
+            let available=(rail_bottom-top_tab_y).max(0.0);
+            let gap=(EDITOR_RAIL_DIVIDER_GAP_CSS*s).min((available-8.0*paint::MIN_HIT_TARGET_PX).max(0.0));
+            let h=((available-gap)/8.0).min(regular_h).max(0.0);
+            let pin=rail_bottom-2.0*h;
+            (h,pin,pin-gap*0.5)
+        };
 
         Self {
             view,
@@ -1544,14 +1557,16 @@ impl EditorShellLayout {
             title_rect,
             help_btn_rect,
             rail_divider_y,
+            rail_row_h,
+            rail_pinned_top,
         }
     }
 
     pub(crate) fn rail_tab_rect(&self, tab: ConfiguratorNavTab) -> Rect {
         let s = self.scale;
-        let h = EDITOR_RAIL_ROW_H_CSS * s;
+        let h=self.rail_row_h;
         let y = if tab.is_bottom_pinned() {
-            let base = self.rail_divider_y + EDITOR_RAIL_DIVIDER_GAP_CSS * s;
+            let base=self.rail_pinned_top;
             match tab {
                 ConfiguratorNavTab::VirtualMenus => base,
                 ConfiguratorNavTab::ActionSets => base + h,
@@ -1562,7 +1577,7 @@ impl EditorShellLayout {
                 .iter()
                 .position(|&t| t == tab)
                 .unwrap_or(0) as f32;
-            self.view.top() + (HEADER_HEIGHT_CSS + idx * EDITOR_RAIL_ROW_H_CSS) * s
+            self.view.top()+HEADER_HEIGHT_CSS*s+idx*h
         };
         Rect::from_min_size(pos2(self.rail.left(), y), vec2(self.rail.width(), h))
     }
@@ -1817,6 +1832,9 @@ pub(crate) fn paint_editor_shell_focused(
         .enumerate()
     {
         let row = layout.rail_tab_rect(tab);
+        if !row.is_positive(){continue;}
+        let row_p=p.with_clip_rect(row.intersect(p.clip_rect()));
+        let p=&row_p;
         let (active, rail_focused) = rail_states(active_tab, focused_tab, tab);
         if active || rail_focused {
             let grad_start = if rail_focused {
@@ -1834,12 +1852,12 @@ pub(crate) fn paint_editor_shell_focused(
                 );
             }
         }
-        let icon_side = if active {
+        let icon_side = (if active {
             EDITOR_RAIL_ICON_ACTIVE_CSS * s
         } else {
             EDITOR_RAIL_ICON_IDLE_CSS * s
-        };
-        let icon_x = row.left() + if active { 30.0 * s } else { 32.5 * s };
+        }).min(row.height()*0.7).min(row.width()*0.22);
+        let icon_x=row.left()+(if active{30.0*s}else{32.5*s}).min(row.width()*0.15);
         let icon_rect = Rect::from_min_size(
             pos2(icon_x, row.center().y - icon_side * 0.5),
             vec2(icon_side, icon_side),
@@ -1853,7 +1871,7 @@ pub(crate) fn paint_editor_shell_focused(
         let label_x = icon_rect.right()
             + (if active { EDITOR_RAIL_ICON_GAP_CSS + 1.5 } else { EDITOR_RAIL_ICON_GAP_CSS }) * s;
         let label_w = (row.right() - label_x - 12.0 * s).max(1.0);
-        let tab_font = if active { w::font(17.4 * s) } else { w::font(16.0 * s) };
+        let tab_font=w::font((if active{17.4*s}else{16.0*s}).min(row.height()*0.55));
         paint::line(
             &p,
             pos2(label_x, row.center().y - 1.4 * s),
@@ -1883,8 +1901,10 @@ pub(crate) fn paint_editor_page_title(
     } else {
         layout.title_rect.width()
     };
+    let bounds=Rect::from_min_size(layout.title_rect.min,vec2(max_w,layout.title_rect.height()));
+    let title_p=p.with_clip_rect(p.clip_rect().intersect(bounds));
     paint::line(
-        p,
+        &title_p,
         layout.title_rect.left_center() - vec2(0.0, 2.0 * s),
         Align2::LEFT_CENTER,
         title,
@@ -1915,17 +1935,20 @@ pub(crate) fn paint_editor_section_heading(
     heading: &str,
 ) -> f32 {
     let s = layout.scale;
-    let h = EDITOR_SECTION_HEADING_H_CSS * s;
-    paint::line(
-        p,
-        pos2(layout.content_x, y + h * 0.5),
-        Align2::LEFT_CENTER,
-        heading,
-        w::font_medium(16.0 * s),
-        SpPalette::FIELD_LABEL,
-        layout.card_w,
-    );
-    y + h
+    let font=w::font_medium(16.0*s);
+    let mut job=LayoutJob::simple(heading.to_owned(),font.clone(),SpPalette::FIELD_LABEL,layout.card_w.max(1.0));
+    job.wrap.break_anywhere=true;
+    let galley=p.layout_job(job);
+    let h=(EDITOR_SECTION_HEADING_H_CSS*s).max(galley.size().y+8.0*s);
+    let bounds=Rect::from_min_size(pos2(layout.content_x,y),vec2(layout.card_w,h));
+    let bounded=p.with_clip_rect(p.clip_rect().intersect(bounds));
+    if galley.rows.len()>1 {
+        paint::line_galley(&bounded,bounds.left_center(),Align2::LEFT_CENTER,heading,galley,SpPalette::FIELD_LABEL);
+    }else{
+        paint::line(&bounded,bounds.left_center(),Align2::LEFT_CENTER,heading,font,
+            SpPalette::FIELD_LABEL,layout.card_w);
+    }
+    y+h
 }
 
 /// Paint one standard `1007 × 64 CSS` Configurator binding row with the exact
@@ -2158,6 +2181,20 @@ pub(crate) fn paint_inline_action_row(
     controls
 }
 
+// Measure the actual label width available before the gear. The production
+// ActionSets caller expands the same card and advances its scroll extent;
+// no synthetic set or changed index enters the measurement.
+pub(crate) fn actionset_card_height(p:&Painter,card:Rect,scale:f32,label:&str)->f32{
+    let s=primitives::sanitize_scale(scale);
+    let controls=BindingRowControlLayout::compute(card,s);
+    let left=card.left()+(EDITOR_CARD_PAD_CSS+20.0+10.0)*s;
+    let width=(controls.gear_btn.left()-10.0*s-left).max(1.0);
+    let mut job=LayoutJob::simple(label.to_owned(),w::font(16.0*s),SpPalette::FIELD_LABEL,width);
+    job.wrap.break_anywhere=true;
+    let g=p.layout_job(job);
+    card.height().max(g.size().y+8.0*s+1.0)
+}
+
 /// Paint an Action Set card row (`1007 × 64 CSS`, left ActionSets icon + label + right-aligned
 /// `40 × 40 CSS` gear button at `x = 1263.5`, matching `tb1d3.controller.cfg.actionsets.png`).
 pub(crate) fn paint_actionset_row_card(
@@ -2192,15 +2229,21 @@ pub(crate) fn paint_actionset_row_card(
         paint::GlyphFamily::SteamDeck,
         s,
     );
-    paint::line(
-        p,
-        pos2(icon_rect.right() + 10.0 * s, card.center().y - 1.4 * s),
-        Align2::LEFT_CENTER,
-        set_label,
-        w::font(16.0 * s),
-        label_ink,
-        (controls.gear_btn.left() - icon_rect.right() - 20.0 * s).max(1.0),
-    );
+    let label_bounds=Rect::from_min_max(pos2(icon_rect.right()+10.0*s,card.top()+4.0*s),
+        pos2(controls.gear_btn.left()-10.0*s,card.bottom()-4.0*s));
+    if label_bounds.is_positive(){
+        let bounded=p.with_clip_rect(p.clip_rect().intersect(label_bounds));
+        let font=w::font(16.0*s);
+        let mut job=LayoutJob::simple(set_label.to_owned(),font.clone(),label_ink,label_bounds.width());
+        job.wrap.break_anywhere=true;
+        let galley=p.layout_job(job);
+        if galley.rows.len()>1 && galley.size().y<=label_bounds.height(){
+            paint::line_galley(&bounded,label_bounds.left_center(),Align2::LEFT_CENTER,set_label,galley,label_ink);
+        }else{
+            paint::line(&bounded,label_bounds.left_center()-vec2(0.0,1.4*s),Align2::LEFT_CENTER,
+                set_label,font,label_ink,label_bounds.width());
+        }
+    }
     let gear_ink = paint_control_plate(p, controls.gear_btn, gear_state, s);
     let gear_hole_bg = match gear_state {
         ControlVisualState::Focused => CONTROL_FOCUSED_BG,
@@ -2993,6 +3036,44 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn w45_compact_editor_rail_help_and_long_current_chord_caption_stay_in_own_slots() {
+        let screen=Rect::from_min_size(pos2(7.0,9.0),vec2(720.0,480.0));
+        let layout=EditorShellLayout::compute(screen,1.5);
+        let tabs=ConfiguratorNavTab::ALL.map(|tab|layout.rail_tab_rect(tab));
+        let footer_top=screen.bottom()-FOOTER_HEIGHT_CSS*1.5;
+        for (i,tab) in tabs.iter().enumerate(){
+            assert!(tab.is_positive()&&layout.rail.expand(0.05).contains_rect(*tab));
+            assert!(tab.bottom()<=footer_top+0.05);
+            assert!(tab.height()>=paint::MIN_HIT_TARGET_PX-0.05);
+            assert!(tabs[i+1..].iter().all(|other|!tab.intersect(*other).is_positive()));
+        }
+        assert!(layout.help_btn_rect.width()>=paint::MIN_HIT_TARGET_PX);
+        assert!(layout.help_btn_rect.height()>=paint::MIN_HIT_TARGET_PX);
+        assert!(layout.help_btn_rect.bottom()<=layout.first_content_y());
+        let chord="Synthetic Ctrl + Shift + F12 / Alt + Meta + F10 with a distinctive suffix ".repeat(3);
+        let ctx=egui::Context::default();
+        let mut bottom=0.0;
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            bottom=paint_editor_section_heading(ui.painter(),&layout,layout.first_content_y(),&chord);
+        });
+        out.textures_delta.clear();
+        assert!(bottom-layout.first_content_y()>EDITOR_SECTION_HEADING_H_CSS*1.5);
+        assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==chord && !t.galley.elided)));
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let base=layout.card_rect(layout.first_content_y(),EDITOR_CARD_H_CSS);
+            let h=actionset_card_height(ui.painter(),base,1.5,&chord);
+            assert!(h>base.height());
+            let card=Rect::from_min_size(base.min,vec2(base.width(),h));
+            let controls=paint_actionset_row_card(ui.painter(),card,1.5,false,&chord,ControlVisualState::Normal);
+            assert!(card.contains_rect(controls.gear_btn));
+            assert!(controls.gear_btn.bottom()<card.bottom());
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
+            if t.galley.text()==chord && !t.galley.elided)));
     }
 
     #[test]

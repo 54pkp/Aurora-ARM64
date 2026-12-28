@@ -856,6 +856,9 @@ fn layout_with_pack(
     let native_fps = snapshot.sanitized_native_fps();
     let framegen_fps = snapshot.sanitized_framegen_fps();
     let frametime_ms = snapshot.sanitized_frametime_ms();
+    // The native layer and waiting/revoked hook scopes can have no admitted
+    // intervals. Do not reserve a blank graph at the expense of real units.
+    let has_frametime_history = !snapshot.frametime_history.is_empty();
 
     let native_seg = HudSegment::new(l.native_fps, format_fps(native_fps), fps_tone(native_fps));
     let framegen_seg = framegen_fps.map(|fg| {
@@ -935,7 +938,7 @@ fn layout_with_pack(
             let content = inset_hud_panel(panel, vec2(pad_x, (pad_y * 0.65).round()));
 
             let spark_w = (128.0 * scale).min((content.width() * 0.22).max(0.0));
-            let spark_rect = if spark_w >= 32.0 && content.height() >= 8.0 {
+            let spark_rect = if has_frametime_history && spark_w >= 32.0 && content.height() >= 8.0 {
                 Some(Rect::from_min_max(
                     pos2(content.right() - spark_w, content.top()),
                     content.max,
@@ -961,8 +964,8 @@ fn layout_with_pack(
                 battery_tone(snapshot.battery_percent),
             )));
 
-            let spark_h = (38.0 * scale).round();
-            let spark_gap = (6.0 * scale).round();
+            let spark_h = if has_frametime_history { (38.0 * scale).round() } else { 0.0 };
+            let spark_gap = if has_frametime_history { (6.0 * scale).round() } else { 0.0 };
             let width = (296.0 * scale).round();
             let height = (2.0 * pad_y + rows.len() as f32 * row_h + spark_gap + spark_h).round();
             let panel = anchor_corner_rect(viewport, vec2(width, height), margin, corner);
@@ -1016,8 +1019,8 @@ fn layout_with_pack(
             };
             rows.push(HudRow::single(HudSegment::new(l.scanout, scanout_val, scanout_tone).text_value()));
 
-            let spark_h = (44.0 * scale).round();
-            let spark_gap = (6.0 * scale).round();
+            let spark_h = if has_frametime_history { (44.0 * scale).round() } else { 0.0 };
+            let spark_gap = if has_frametime_history { (6.0 * scale).round() } else { 0.0 };
             let width = (336.0 * scale).round();
             let height = (2.0 * pad_y + rows.len() as f32 * row_h + spark_gap + spark_h).round();
             let panel = anchor_corner_rect(viewport, vec2(width, height), margin, corner);
@@ -1258,10 +1261,11 @@ fn reflow_hud_rows(ctx: &egui::Context, layout: &mut PerfHudLayout, viewport: Re
         PerfOverlayLevel::HorizontalBar => layout.sparkline_rect.map(|plot| {
             Rect::from_min_max(pos2(plot.left(), content.top()), content.max)
         }),
-        PerfOverlayLevel::DetailVertical | PerfOverlayLevel::FullVertical => {
+        PerfOverlayLevel::DetailVertical | PerfOverlayLevel::FullVertical if layout.sparkline_rect.is_some() => {
             let target_height = (if layout.level == PerfOverlayLevel::FullVertical { 44.0 } else { 38.0 }) * scale;
             vertical_sparkline(content, layout.rows.len(), scale, target_height.round())
         }
+        PerfOverlayLevel::DetailVertical | PerfOverlayLevel::FullVertical => None,
     };
     layout.row_height = (22.0 * scale).round()
         .min(hud_text_rect(layout).height() / layout.rows.len().max(1) as f32);
@@ -1944,6 +1948,60 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w45_lost_frametime_receipt_releases_plot_space_without_claiming_measurement() {
+        for dpi in [1.0, 1.25, 1.5] {
+            let viewport = Rect::from_min_size(pos2(10.0, 20.0), vec2(480.0, 600.0) / dpi);
+            let mut snapshot = sample_snapshot();
+            snapshot.native_fps = Some(60.0);
+            for level in [
+                PerfOverlayLevel::HorizontalBar,
+                PerfOverlayLevel::DetailVertical,
+                PerfOverlayLevel::FullVertical,
+            ] {
+                let measured = compute_perf_hud_layout(
+                    level, &snapshot, viewport, HudCorner::BottomRight, HudLocale::En,
+                ).unwrap();
+                assert!(measured.sparkline_rect.is_some());
+
+                // This is the snapshot the production paint receives when the
+                // scoped present window disappears, even if FPS is still valid.
+                let mut lost = snapshot.clone();
+                lost.frametime_ms = None;
+                lost.frametime_history.clear();
+                let ctx = egui::Context::default();
+                let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+                let mut painted = None;
+                let out = ctx.run_ui(raw, |ui| {
+                    painted = paint_perf_hud_with_observation(
+                        ui.ctx(), level, &lost, HudCorner::BottomRight, HudLocale::En, None, true,
+                    );
+                });
+                let layout = painted.unwrap();
+                assert!(layout.sparkline_rect.is_none());
+                assert_eq!(hud_text_rect(&layout), layout.content_rect);
+                assert_eq!(lost.sanitized_frametime_ms(), None);
+                let labels = flat_text(&layout);
+                assert!(labels.contains("Native FPS 60") && labels.contains("≈16.7 ms"), "{labels}");
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    Shape::Text(text) if text.galley.text().contains("\u{00a0}W"))));
+                assert_eq!(lost.frametime_history.len(), 0);
+                if level != PerfOverlayLevel::HorizontalBar {
+                    assert!(layout.panel_rect.height() < measured.panel_rect.height());
+                }
+            }
+            // A fresh next interval admits the real graph again, never the estimate.
+            snapshot.frametime_history.clear();
+            snapshot.push_frametime(17.0);
+            let restored = compute_perf_hud_layout(
+                PerfOverlayLevel::FullVertical, &snapshot, viewport, HudCorner::TopLeft, HudLocale::En,
+            ).unwrap();
+            assert!(restored.sparkline_rect.is_some());
+            assert_eq!(snapshot.sanitized_frametime_ms(), Some(17.0));
         }
     }
 

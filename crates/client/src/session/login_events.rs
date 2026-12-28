@@ -226,6 +226,8 @@ fn account_event(event: &Event) -> bool {
             | ControllerLayouts { .. }
             | ControllerLayoutDownloaded { .. }
             | DiscoveryQueue(_)
+            | DiscoveryQueueScoped { .. }
+            | DiscoveryQueueFollowedScoped { .. }
             | DiscoverySkipped { .. }
             | FollowedApps(_)
             | AppFollowed { .. }
@@ -318,6 +320,7 @@ fn account_event(event: &Event) -> bool {
             | CloudReport { .. }
             | CloudQuotaReadStarted { .. }
             | CloudQuotaReadFinished { .. }
+            | PropertiesQuotaResult { .. }
     )
 }
 
@@ -493,6 +496,8 @@ mod tests {
             Event::WishlistStatus(crate::WishlistStatus::Unconfirmed(Arc::new(()))),
             Event::WishlistChanging { app_id: 17, add: true },
             Event::DiscoveryQueue(Ok(vec![17])),
+            Event::DiscoveryQueueScoped {owner:7,launch_epoch:9,request:std::sync::Weak::new(),result:Ok(vec![17])},
+            Event::DiscoveryQueueFollowedScoped {owner:7,launch_epoch:9,request:std::sync::Weak::new(),ids:vec![17]},
             Event::DiscoverySkipped { request: Arc::new(()), confirmed: true },
             Event::StoreError("old".into()),
             Event::Cart(vec![]),

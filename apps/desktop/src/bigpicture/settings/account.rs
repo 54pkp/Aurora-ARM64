@@ -508,18 +508,69 @@ fn account_persona(state: &client::State, owner: Option<model::SteamId>) -> Opti
     state.me().filter(|m| Some(m.steam_id) == owner)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AccountSession {
+    owner: model::SteamId,
+    epoch: u64,
+    generation: u64,
+}
+impl AccountSession {
+    fn capture(state: &client::State) -> Option<Self> {
+        let generation=super::security::personal_action_generation();
+        let owner=crate::offline_ui::session_owner(state)?;
+        (state.launch_epoch!=0 && generation!=u64::MAX && !state.account.is_empty())
+            .then_some(Self{owner,epoch:state.launch_epoch,generation})
+    }
+    fn matches(self,state:&client::State)->bool { Self::capture(state)==Some(self) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AccountOrigin { session: AccountSession, visit: u64, in_game: bool }
+impl AccountOrigin {
+    fn capture(bp:&BigPicture,state:&client::State)->Option<Self> {
+        Some(Self{session:AccountSession::capture(state)?,visit:bp.page_focus_epoch,in_game:bp.in_game()})
+    }
+    fn current(self,bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool {
+        account_surface_current(bp,f,ctx) && !f.app.demo
+            && self.visit==bp.page_focus_epoch && self.in_game==bp.in_game()
+            && self.session.matches(&f.app.state)
+    }
+}
+
+fn account_surface_current(bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool {
+    bp.active && bp.page()==Page::Settings && bp.settings.section==ACCOUNT && !f.app.exiting
+        && !bp.pin_modal_open() && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+        && ctx.current_pass_index()==0 && !ctx.will_discard() && crate::bigpicture::handoff::focused(ctx)
+}
+
 fn account_edit_matches(
-    state: &client::State, owner: Option<model::SteamId>, steam_launcher: bool, link: client::Link,
+    state: &client::State, session: Option<AccountSession>, steam_launcher: bool, link: client::Link,
 ) -> bool {
-    crate::offline_ui::matches_session(state, owner) && (!steam_launcher || state.link == link)
+    session.is_some_and(|scope|scope.matches(state)) && (!steam_launcher || state.link == link)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SignoutReviewWitness {
+    origin: Option<AccountOrigin>,
+    visit: u64,
+    viewport: egui::ViewportId,
+    frame: u64,
+    demo: bool,
+}
+impl SignoutReviewWitness {
+    fn current(self,origin:Option<AccountOrigin>,visit:u64,viewport:egui::ViewportId,frame:u64,demo:bool)->bool {
+        self.origin==origin && self.visit==visit && self.viewport==viewport
+            && self.demo==demo && frame>self.frame && (origin.is_some() || demo)
+    }
 }
 
 fn account_status_row(
     steam_launcher: bool, owner: Option<model::SteamId>, link: client::Link, presence: Option<PersonaState>,
+    origin: Option<AccountOrigin>,
 ) -> Row {
-    if steam_launcher && (owner.is_none() || link != client::Link::Online || presence.is_none()) {
-        // A missing presence receipt is not the user's selected Offline status.
-        let value = if owner.is_some() && link == client::Link::Online {
+    if steam_launcher && (owner.is_none() || origin.is_none() || link != client::Link::Online || presence.is_none()) {
+        // A missing scope or presence receipt is not the user's selected Offline status.
+        let value = if owner.is_some() && origin.is_some() && link == client::Link::Online {
             t!("Unknown")
         } else {
             t!("Unavailable")
@@ -536,8 +587,10 @@ fn account_status_row(
         i18n::tr_dyn(me.label()),
         status_idx == 0,
         status_idx + 1 >= STATUSES.len(),
-        menu_step(STATUSES.iter().map(|state| i18n::tr_dyn(state.label())), index, move |_, f, _, change| {
-            if account_edit_matches(&f.app.state, owner, steam_launcher, link) {
+        menu_step(STATUSES.iter().map(|state| i18n::tr_dyn(state.label())), index, move |bp, f, ctx, change| {
+            if origin.is_some_and(|origin|origin.current(bp,f,ctx))
+                && account_edit_matches(&f.app.state, origin.map(|o|o.session), steam_launcher, link)
+                && account_persona(&f.app.state,owner).is_some_and(|p|p.state==me) {
                 f.app.client.send(Command::SetPersonaState(change.item(&STATUSES, me)));
             }
         }),
@@ -567,7 +620,10 @@ pub(super) fn session_offline_rows(
         if view.note.is_empty() { t!("Disconnect from Steam and play installed games offline.") } else { view.note },
         view.offline.unwrap_or(false), view.available && view.review.is_none(),
         act(move |bp, f, ctx| {
-            if transition::begin(bp, f, ctx, surface, view.offline) { bp.focus.current = Some(cancel_id); }
+            if transition::begin(bp, f, ctx, surface, view.offline) {
+                bp.focus.redirect_direction(cancel_id);
+                bp.settings.last_focus=Some(cancel_id);
+            }
         }),
     )];
     if let Some(offline) = view.review {
@@ -576,7 +632,8 @@ pub(super) fn session_offline_rows(
                 key: cancel.into(), icon: icons::X, label: t!("Cancel").into(), danger: false, checked: false,
                 act: act(move |bp, f, ctx| {
                     transition::finish(bp, f, ctx, surface, false);
-                    bp.focus.current = Some(origin_id);
+                    bp.focus.redirect_direction(origin_id);
+                    bp.settings.last_focus=Some(origin_id);
                 }),
             },
             Row::Button {
@@ -584,7 +641,8 @@ pub(super) fn session_offline_rows(
                 danger: false, checked: false,
                 act: act(move |bp, f, ctx| {
                     transition::finish(bp, f, ctx, surface, true);
-                    bp.focus.current = Some(origin_id);
+                    bp.focus.redirect_direction(origin_id);
+                    bp.settings.last_focus=Some(origin_id);
                 }),
             },
         ]);
@@ -593,8 +651,10 @@ pub(super) fn session_offline_rows(
 }
 
 pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
+    super::security::retire_personal_focus_on_render(bp);
     let demo = f.app.demo;
     let owner = crate::offline_ui::session_owner(&f.app.state);
+    let origin=AccountOrigin::capture(bp,&f.app.state);
     let persona = account_persona(&f.app.state, owner);
     let link = f.app.state.link;
     // Prefer the owner-tagged persona, falling back only to the authenticated
@@ -608,7 +668,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
         power_availability: None,
     };
     let signout_row_id = Id::unique(("bp-set-row", ACCOUNT, "acct-signout"));
-    let armed = if f.now < bp.settings.confirm_until && bp.focus.current == Some(signout_row_id) {
+    let armed = if (origin.is_some() || demo) && f.now < bp.settings.confirm_until && bp.focus.current == Some(signout_row_id) {
         bp.settings.signout_guard.as_mut().is_some_and(|guard| {
             let _ = guard.review(signout_ctx);
             !guard.is_invalidated()
@@ -631,41 +691,43 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
         account_profile_row(name, owner, &f.app.state.account, steam_launcher),
         Row::Info { label: t!("Wallet balance").to_string(), value: balance },
         Row::Info { label: t!("Your friend code").to_string(), value: friend_code },
-        account_status_row(steam_launcher, owner, link, persona.map(|m| m.state)),
+        account_status_row(steam_launcher, owner, link, persona.map(|m| m.state), origin),
     ];
     if steam_launcher {
         // Connection status is not persona presence. Nothing personal or stale
         // is inferred from an offline cache without a current authenticated owner.
         out.insert(0, account_connection_row(owner, link));
     }
-    if !f.app.demo && let Some(expected_owner) = owner {
+    if !f.app.demo && let Some(expected_origin) = origin {
         out.push(Row::Button {
             key: "acct-support".into(),
             icon: icons::SHIELD,
             label: t!("Privacy and security").into(),
             danger: false,
             checked: false,
-            act: act(move |bp, f, _| {
-                if !crate::offline_ui::matches_session(&f.app.state, Some(expected_owner)) { return; }
+            act: act(move |bp, f, ctx| {
+                if !expected_origin.current(bp,f,ctx) { return; }
                 bp.settings.confirm_until = 0.0;
                 bp.settings.signout_guard = None;
                 bp.open(Page::Support(f.app.state.steam_id, None), f.now);
             }),
         });
     }
-    out.push(Row::Button {
+    if origin.is_some() { out.push(Row::Button {
         key: "acct-activate".into(),
         icon: icons::KEY,
         label: t!("Activate a product…").into(),
         danger: false,
         checked: false,
         act: act(move |bp, f, ctx| {
-            if !crate::offline_ui::matches_session(&f.app.state, owner) { return; }
+            if !origin.is_some_and(|origin|origin.current(bp,f,ctx)) { return; }
             bp.settings.confirm_until = 0.0;
             bp.settings.signout_guard = None;
             bp.open_activate_product(f.app.state.steam_id, ctx.cumulative_frame_nr());
         }),
-    });
+    }); } else {
+        out.push(Row::Info {label:t!("Activate a product…").into(),value:t!("Unavailable").into()});
+    }
     if !f.app.demo {
         out.extend(session_offline_rows(bp, f, false));
     }
@@ -687,7 +749,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
     ]);
     // Stage 2: Family View / Lock Screen PIN settings (family_pin.rs + Contract E).
     out.extend(family_pin_rows(bp, "acct-pin"));
-    out.push(Row::Button {
+    if origin.is_some() || demo { out.push(Row::Button {
         key: "acct-signout".into(),
         icon: icons::SIGN_OUT,
         label: if armed {
@@ -698,7 +760,10 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
         danger: true,
         checked: false,
         act: act(move |bp, f, ctx| {
-            if !(demo && f.app.demo) && !crate::offline_ui::matches_session(&f.app.state, owner) { return; }
+            if !account_surface_current(bp,f,ctx)
+                || (!(demo && f.app.demo) && !origin.is_some_and(|origin|origin.current(bp,f,ctx))) { return; }
+            let key=Id::new(("account-signout-review",ctx.viewport_id()));
+            let frame=ctx.cumulative_frame_nr();
             let live_ctx = ConfirmContext {
                 account: f.app.state.steam_id,
                 active_download: active_download_id(&f.app.state),
@@ -706,10 +771,13 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
                 power_availability: None,
             };
             if armed {
-                let confirmed = bp.settings.signout_guard.as_mut().is_some_and(|guard| {
-                    guard.set_focus(ConfirmFocus::Confirm);
-                    guard.try_confirm(live_ctx) == Some(DestructiveAction::SignOut)
-                });
+                let witness=ctx.data_mut(|d|d.remove_temp::<SignoutReviewWitness>(key));
+                let current=witness.is_some_and(|w|w.current(origin,bp.page_focus_epoch,ctx.viewport_id(),frame,demo));
+                let confirmed = current && f.now < bp.settings.confirm_until && bp.focus.current==Some(signout_row_id)
+                    && bp.settings.signout_guard.as_mut().is_some_and(|guard| {
+                        guard.set_focus(ConfirmFocus::Confirm);
+                        guard.try_confirm(live_ctx) == Some(DestructiveAction::SignOut)
+                    });
                 bp.settings.confirm_until = 0.0;
                 bp.settings.signout_guard = None;
                 if confirmed {
@@ -724,9 +792,13 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
                 let _ = guard.review(live_ctx);
                 bp.settings.signout_guard = Some(guard);
                 bp.settings.confirm_until = f.now + 4.0;
+                let witness=SignoutReviewWitness{origin,visit:bp.page_focus_epoch,viewport:ctx.viewport_id(),frame,demo};
+                ctx.data_mut(|d|d.insert_temp(key,witness));
             }
         }),
-    });
+    }); } else {
+        out.push(Row::Info {label:t!("Sign out of account").into(),value:t!("Unavailable").into()});
+    }
     out
 }
 
@@ -795,11 +867,15 @@ fn launcher_account_does_not_show_fabricated_status_or_offline_toggle() {
         (Some(7), Offline, Some(PersonaState::Away), t!("Unavailable")),
         (Some(7), reconnecting, Some(PersonaState::Away), t!("Unavailable")),
     ] {
-        assert!(matches!(account_status_row(true, owner, link, presence), Row::Info { value, .. } if value == expected));
+        let origin=owner.map(|owner|AccountOrigin{session:AccountSession{owner,epoch:1,generation:1},visit:1,in_game:false});
+        assert!(matches!(account_status_row(true, owner, link, presence, origin), Row::Info { value, .. } if value == expected));
     }
-    assert!(matches!(account_status_row(true, Some(7), Online, Some(PersonaState::Away)),
+    assert!(matches!(account_status_row(true, Some(7), Online, Some(PersonaState::Away), None),
+        Row::Info {value,..} if value==t!("Unavailable")));
+    let origin=Some(AccountOrigin{session:AccountSession{owner:7,epoch:1,generation:1},visit:1,in_game:false});
+    assert!(matches!(account_status_row(true, Some(7), Online, Some(PersonaState::Away), origin),
         Row::Choice { key, value, .. } if key == "acct-status" && value == i18n::tr_dyn(PersonaState::Away.label())));
-    assert!(matches!(account_status_row(false, None, Online, None), Row::Choice { .. }));
+    assert!(matches!(account_status_row(false, None, Online, None, None), Row::Choice { .. }));
 }
 
 #[cfg(test)]
@@ -809,18 +885,45 @@ fn launcher_account_edit_uses_the_current_owner_and_displayed_link() {
     let mut state = client::State::default();
     let login = |steam_id| client::Event::LoggedIn { steam_id, account: format!("account-{steam_id}") };
     state.apply(&login(7));
+    state.apply(&client::Event::LaunchEpoch {owner:7,epoch:1});
     state.apply(&client::Event::Link(Online));
-    assert!(account_edit_matches(&state, Some(7), true, Online));
+    let first=AccountSession::capture(&state);
+    assert!(first.is_some());
+    assert!(account_edit_matches(&state, first, true, Online));
     state.apply(&client::Event::Link(Reconnecting { attempt: 1, retry_in: 2 }));
-    assert!(!account_edit_matches(&state, Some(7), true, Online));
-    assert!(!account_edit_matches(&state, Some(7), true, Offline));
-    assert!(account_edit_matches(&state, Some(7), false, Online));
+    assert!(!account_edit_matches(&state, first, true, Online));
+    assert!(!account_edit_matches(&state, first, true, Offline));
+    assert!(account_edit_matches(&state, first, false, Online));
+    state.apply(&login(7));
+    state.apply(&client::Event::LaunchEpoch {owner:7,epoch:2});
+    state.apply(&client::Event::Link(Online));
+    assert!(!account_edit_matches(&state, first, true, Online));
+    let second=AccountSession::capture(&state);
+    assert!(account_edit_matches(&state,second,true,Online));
     state.apply(&login(8));
+    state.apply(&client::Event::LaunchEpoch {owner:8,epoch:3});
     state.apply(&client::Event::Link(Offline));
-    assert!(!account_edit_matches(&state, Some(7), true, Offline));
-    assert!(account_edit_matches(&state, Some(8), true, Offline));
+    assert!(!account_edit_matches(&state, second, true, Offline));
+    let third=AccountSession::capture(&state);
+    assert!(account_edit_matches(&state, third, true, Offline));
     state.apply(&client::Event::LoggedOut { reason: String::new() });
-    assert!(!account_edit_matches(&state, Some(8), true, Offline));
+    assert!(!account_edit_matches(&state, third, true, Offline));
+}
+
+#[cfg(test)]
+#[test]
+fn w45_signout_review_is_exact_session_visit_and_fresh_frame() {
+    let origin=Some(AccountOrigin{session:AccountSession{owner:7,epoch:4,generation:2},visit:12,in_game:false});
+    let viewport=egui::ViewportId::ROOT;
+    let review=SignoutReviewWitness{origin,visit:12,viewport,frame:20,demo:false};
+    assert!(review.current(origin,12,viewport,21,false));
+    assert!(!review.current(origin,12,viewport,20,false));
+    assert!(!review.current(origin,13,viewport,21,false));
+    let mut changed=origin.unwrap();changed.session.epoch+=1;
+    assert!(!review.current(Some(changed),12,viewport,21,false));
+    changed=origin.unwrap();changed.session.generation+=1;
+    assert!(!review.current(Some(changed),12,viewport,21,false));
+    assert!(!review.current(None,12,viewport,21,false));
 }
 
 #[cfg(test)]

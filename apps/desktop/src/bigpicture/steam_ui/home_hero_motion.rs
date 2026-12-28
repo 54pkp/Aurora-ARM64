@@ -633,6 +633,7 @@ pub(super) fn paint(
     let now = scene.clock(if now.is_finite() { now } else { 0.0 }, hold);
     scene.select(app, index, now);
     if !visible {
+        custom::retire_repaint(ctx);
         // Keep selection across scrolling below the Hero; a hidden pane
         // cannot consume a held upgrade and does not start or draw new art.
         scene.clear_held_upgrade(ctx);
@@ -649,6 +650,7 @@ pub(super) fn paint(
     let selected_resident = scene.active.as_ref().is_some_and(|a| a.app == app);
     let deferred = moving && scene.defers_retarget(now);
     let picked = if deferred {
+        custom::retire_repaint(ctx);
         scene.clear_held_upgrade(ctx);
         // The selected app may be the outgoing one. A normal custom
         // poll writes into its retained frame's shared handle; postpone
@@ -661,6 +663,7 @@ pub(super) fn paint(
         }
         scene.active.as_ref().map(|a| a.uri.clone())
     } else if hold && scene.visible_active(app, animate).is_some() {
+        custom::retire_repaint(ctx);
         if selected_resident {
             scene.refresh_held_resolution(ctx, rect.size());
         } else {
