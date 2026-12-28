@@ -313,6 +313,7 @@ pub(crate) enum ShortcutStop {
 pub(crate) struct LibraryShortcutItem {
     pub owner: u64,
     pub needs_import: bool,
+    pub import_source: Option<super::super::shortcuts::ImportSourceKey>,
     pub index: usize,
     pub focus_id: Id,
     pub name: String,
@@ -399,6 +400,7 @@ pub(crate) struct LibraryModel {
     pub ready_only: bool,
     pub shortcut_view: ShortcutView,
     pub shortcut_revision: u64,
+    pub import_scope: Option<super::super::shortcuts::LibraryImportScope>,
     pub active_tab: LibraryTab,
     pub counts: LibraryTabCounts,
     pub sort_mode: LibrarySortMode,
@@ -500,7 +502,7 @@ pub(crate) enum LibraryAction {
     StopShortcut { key: Id, owner: u64, launch_id: u64 },
     SetShortcutCover { owner: u64, key: Id },
     ClearShortcutCover { owner: u64, key: Id },
-    OpenImportShortcuts,
+    OpenImportShortcuts(super::super::shortcuts::LibraryImportTicket),
     ToggleFilterDrawer,
     OpenSort,
     LibraryOptions,
@@ -1554,7 +1556,9 @@ pub(crate) fn draw(
         },
         model,
     );
-    if create_program.get() && !covered && steam_layout && model.active_tab == LibraryTab::NonSteam {
+    if create_program.get() && !covered && steam_layout && model.active_tab == LibraryTab::NonSteam
+        && !super::super::shortcuts::library_import_transition(ui.ctx())
+    {
         super::super::shortcuts::open_create_program(bp, ui, f);
         return (height, None);
     }
@@ -3641,6 +3645,20 @@ fn program_cta_width(p: &Painter, label: &str, s: f32, width: f32) -> f32 {
         .max(180.0 * s).min(width)
 }
 
+// Both visible entry points issue the same observed source/revision ticket.
+fn library_import_action(
+    model: &LibraryModel, source: super::super::shortcuts::ImportOrigin,
+) -> Option<LibraryAction> {
+    use super::super::shortcuts::LibraryImportTicket;
+    let scope = model.import_scope?;
+    if model.filter_scope != Some(scope.parent) || scope.parent.owner == 0 {
+        return None;
+    }
+    Some(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
+        scope, revision: model.shortcut_revision, source,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_non_steam_grid(
     bp: &mut BigPicture,
@@ -3656,6 +3674,10 @@ fn draw_non_steam_grid(
 ) -> (f32, Option<LibraryAction>) {
     let mut action = None;
 
+    use super::super::shortcuts::{ImportOrigin, steam_import_id};
+
+    let import_action = |source| library_import_action(model, source);
+
     // Clean SteamOS `Import from Steam` CTA.
     let import_label = t!("Import from Steam");
     let import_w = (paint::text_width(ui.painter(), import_label, w::font_semibold(14.0 * s)) + 56.0 * s)
@@ -3666,7 +3688,7 @@ fn draw_non_steam_grid(
     let import_hit = primitives::sp_button(
         ui,
         &mut bp.focus,
-        Id::unique("bp-steam-lib-import-shortcuts"),
+        steam_import_id(),
         import_rect,
         clip,
         Some(icons::DOWNLOAD),
@@ -3676,7 +3698,7 @@ fn draw_non_steam_grid(
         s,
     );
     if import_hit.activated {
-        action = Some(LibraryAction::OpenImportShortcuts);
+        action = import_action(ImportOrigin::Toolbar);
     }
     let add_label = t!("Add a non-Steam game");
     let add_w = program_cta_width(ui.painter(), add_label, s, width);
@@ -3724,7 +3746,13 @@ fn draw_non_steam_grid(
         }
         let select_card = hit.activated && action.is_none();
         if select_card && sc.stop.is_none() {
-            action = Some(if sc.needs_import { LibraryAction::OpenImportShortcuts } else { LibraryAction::OpenShortcut { owner: sc.owner, key: sc.focus_id } });
+            action = if sc.needs_import {
+                sc.import_source
+                    .filter(|_| model.import_scope.is_some_and(|scope| scope.parent.owner == sc.owner))
+                    .and_then(|source| import_action(ImportOrigin::Card(source)))
+            } else {
+                Some(LibraryAction::OpenShortcut { owner: sc.owner, key: sc.focus_id })
+            };
         }
 
         if cell_y + row_h > clip.top() && cell_y - row_h < clip.bottom() {
@@ -4747,7 +4775,7 @@ fn w11_drawer_cover_target_rejects_stale_foreign_or_duplicate_key() {
         shortcut_opener: Some(key),
     };
     let row = LibraryShortcutItem {
-        owner: 7, needs_import: false, index: 4, focus_id: key, name: "fixture".into(),
+        owner: 7, needs_import: false, import_source: None, index: 4, focus_id: key, name: "fixture".into(),
         cover_path: None, has_custom_cover: false, stop: None,
     };
     assert_eq!(w11_shortcut_cover_target(std::slice::from_ref(&row), view).map(|r| (r.owner, r.focus_id)), Some((7, key)));
@@ -4756,7 +4784,10 @@ fn w11_drawer_cover_target_rejects_stale_foreign_or_duplicate_key() {
     assert!(w11_shortcut_cover_target(&[row.clone(), reordered], view).is_none());
     let foreign = LibraryShortcutItem { owner: 8, ..row.clone() };
     assert!(w11_shortcut_cover_target(&[foreign], view).is_none());
-    let import = LibraryShortcutItem { needs_import: true, ..row.clone() };
+    let source = super::super::shortcuts::discover_library_imports(vec![(local::shortcuts::Shortcut {
+        app_id: 63, name: "fixture".into(), exe: "/synthetic/cover".into(), ..Default::default()
+    }, true)]).remove(0).key;
+    let import = LibraryShortcutItem { needs_import: true, import_source: Some(source), ..row.clone() };
     assert!(w11_shortcut_cover_target(&[import], view).is_none());
     assert!(w11_shortcut_cover_target(std::slice::from_ref(&row), W08View { owner: 8, ..view }).is_none());
     assert!(w11_shortcut_cover_target(std::slice::from_ref(&row), W08View { shortcut_opener: None, ..view }).is_none());
@@ -4769,20 +4800,23 @@ fn draw_w08_nonsteam(
 ) -> (Option<LibraryAction>, bool) {
     if state.view != LibraryOverlayView::Options || !primitives::rect_is_finite(screen)
         || !screen.is_positive() { return (None, true); }
+    let import = model.import_scope.filter(|scope| scope.parent.owner == view.owner)
+        .and_then(|_| library_import_action(model, super::super::shortcuts::ImportOrigin::Toolbar));
+    let import_available = import.is_some();
     let mut entries = vec![
-        (t!("Search"), Some(LibraryAction::OpenSearch)),
-        (t!("Filters"), Some(LibraryAction::ToggleFilterDrawer)),
-        (t!("Sort by"), Some(LibraryAction::OpenSort)),
-        (t!("Import from Steam"), Some(LibraryAction::OpenImportShortcuts)),
+        (t!("Search"), Some(LibraryAction::OpenSearch), true),
+        (t!("Filters"), Some(LibraryAction::ToggleFilterDrawer), true),
+        (t!("Sort by"), Some(LibraryAction::OpenSort), true),
+        (t!("Import from Steam"), import, import_available),
     ];
     if let Some(item) = w11_shortcut_cover_target(&model.shortcuts, view) {
         let label = if item.has_custom_cover { t!("Change cover") } else { t!("Custom cover") };
-        entries.insert(0, (label, Some(LibraryAction::SetShortcutCover { owner: item.owner, key: item.focus_id })));
+        entries.insert(0, (label, Some(LibraryAction::SetShortcutCover { owner: item.owner, key: item.focus_id }), true));
         if item.has_custom_cover {
-            entries.insert(1, (t!("Clear"), Some(LibraryAction::ClearShortcutCover { owner: item.owner, key: item.focus_id })));
+            entries.insert(1, (t!("Clear"), Some(LibraryAction::ClearShortcutCover { owner: item.owner, key: item.focus_id }), true));
         }
     }
-    entries.push((t!("Cancel"), None));
+    entries.push((t!("Cancel"), None, true));
     let title = t!("Options");
     let s = primitives::sanitize_scale(scale);
     let row_h = paint::row_height(46.0, s);
@@ -4806,11 +4840,26 @@ fn draw_w08_nonsteam(
     touch.apply(&mut state.scroll);
     state.scroll.clamp(content, clip.height());
     state.focus.begin_drawer(&body, dir, activate, |_| false, true);
-    let ids: Vec<_> = (0..entries.len()).map(|i| modal.with(i)).collect();
+    let ids: Vec<_> = entries.iter().enumerate().filter(|(_, (_, _, enabled))| *enabled)
+        .map(|(i, _)| modal.with(i)).collect();
     let mut chosen = None;
-    for (i, (label, action)) in entries.into_iter().enumerate() {
+    for (i, (label, action, enabled)) in entries.into_iter().enumerate() {
         let r = Rect::from_min_size(clip.min + vec2(0.0, i as f32 * row_h - state.scroll.pos), vec2(clip.width(), row_h));
-        let hit = primitives::sp_button(&body, &mut state.focus, ids[i], r, clip,
+        let id = modal.with(i);
+        if !enabled {
+            let visible = r.intersect(clip);
+            if visible.is_positive() {
+                body.painter().rect_filled(r, primitives::corner_radius(4.0 * s), SpPalette::GREYNEUTRAL_6);
+                body.painter().text(r.center(), Align2::CENTER_CENTER, label,
+                    w::font_semibold(16.0 * s), SpPalette::GREYNEUTRAL_11);
+                let response = body.interact(visible, id, egui::Sense::hover());
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, false, label));
+                let _ = response.on_hover_text(t!("Unavailable"));
+                paint::qa_record_control(body.painter(), visible, label);
+            }
+            continue;
+        }
+        let hit = primitives::sp_button(&body, &mut state.focus, id, r, clip,
             None, label, SpButtonKind::Neutral, None, s);
         if hit.activated && clip.contains_rect(r) && !opening && !touch.blocks_tap
             && chosen.is_none() && !state.focus.moved { chosen = Some(action); }
@@ -6445,8 +6494,9 @@ mod tests {
 
     #[test]
     fn w19_nonsteam_projection_preserves_owner_key_and_source_index() {
-        let item=|index,key,name:&str,needs_import|LibraryShortcutItem{
+        let item=|index,key,name:&str,needs_import:bool|LibraryShortcutItem{
             owner:7,index,focus_id:Id::new(key),name:name.into(),needs_import,
+            import_source: needs_import.then(|| import_fixture_key(index, name)),
             cover_path:None,has_custom_cover:false,stop:None
         };
         let base=vec![item(9,19,"Zulu",false),item(2,12,"Alpha",false),item(7,17,"Alpha",true)];
@@ -6461,6 +6511,7 @@ mod tests {
         ShortcutView{scope:ShortcutScope::Importable,alphabetical:true}.project(&mut available);
         assert_eq!(available.len(),1);assert_eq!(available[0].focus_id,Id::new(17));
         assert!(available[0].needs_import);
+        assert_eq!(available[0].import_source, Some(import_fixture_key(7, "Alpha")));
     }
 
     #[test]
@@ -6935,12 +6986,13 @@ mod tests {
 
     #[test]
     fn w08_library_nonsteam_scope_and_sort_preserve_host_card_keys() {
-        let item = |index, id, name: &str, needs_import| LibraryShortcutItem {
+        let item = |index, id, name: &str, needs_import: bool| LibraryShortcutItem {
             owner: 7,
             index,
             focus_id: Id::new(id),
             name: name.into(),
             needs_import,
+            import_source: needs_import.then(|| import_fixture_key(index, name)),
             has_custom_cover: false,
             cover_path: None,
             stop: None,
@@ -6957,12 +7009,21 @@ mod tests {
         let mut discovered = baseline;
         w08_project_shortcuts(&mut discovered, ShortcutScope::Importable, false);
         assert_eq!(discovered.iter().map(|s| s.index).collect::<Vec<_>>(), [9]);
+        assert_eq!(discovered[0].import_source, Some(import_fixture_key(9, "alpha")));
+    }
+
+    fn import_fixture_key(index: usize, name: &str) -> crate::bigpicture::shortcuts::ImportSourceKey {
+        crate::bigpicture::shortcuts::discover_library_imports(vec![(local::shortcuts::Shortcut {
+            app_id: 100 + index as u32, name: name.into(), exe: format!("/synthetic/{index}"),
+            ..Default::default()
+        }, true)]).remove(0).key
     }
 
     fn sample_model(active_tab: LibraryTab) -> LibraryModel {
         LibraryModel {
             filter_scope:Some(FilterScope{owner:7,visit:1,epoch:1}),
             ready_only:false, shortcut_view:ShortcutView::default(), shortcut_revision:1,
+            import_scope: None,
             active_tab,
             counts: LibraryTabCounts {
                 great_on_deck: 2,
@@ -7006,6 +7067,7 @@ mod tests {
             shortcuts: vec![LibraryShortcutItem {
                 owner: 7,
                 needs_import: false,
+                import_source: None,
                 index: 0,
                 focus_id: Id::unique(("bp-shortcut", 0_usize)),
                 name: "RetroArch".into(),
@@ -7062,6 +7124,80 @@ mod tests {
         });
         out.textures_delta.clear();
         action
+    }
+
+    #[test]
+    fn w20_shortcut_import_painted_toolbar_and_card_carry_distinct_origins() {
+        use crate::bigpicture::shortcuts::{ImportOrigin, LibraryImportScope, LibraryImportTicket,
+            discover_library_imports, steam_import_id};
+        use local::shortcuts::Shortcut;
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut model = sample_model(LibraryTab::NonSteam);
+        let scope = LibraryImportScope {
+            parent: FilterScope { owner: 7, visit: 21, epoch: 3 },
+            login: 4,
+            viewport: egui::ViewportId::ROOT,
+        };
+        model.filter_scope = Some(scope.parent);
+        model.import_scope = Some(scope);
+        model.shortcut_revision = 28;
+        let row = discover_library_imports(vec![(Shortcut {
+            app_id: 63, name: "Synthetic".into(), exe: "/synthetic/scope".into(), ..Default::default()
+        }, true)]).remove(0);
+        let expected_card = ImportOrigin::Card(row.key);
+        let opener = expected_card.opener(scope.parent.owner);
+        model.shortcuts[0].needs_import = true;
+        model.shortcuts[0].import_source = Some(row.key);
+        model.shortcuts[0].focus_id = opener;
+        for (focus, source) in [(opener, expected_card), (steam_import_id(), ImportOrigin::Toolbar)] {
+            bp.focus.current = Some(focus);
+            assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]),
+                Some(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
+                    scope, revision: model.shortcut_revision, source,
+                })));
+        }
+        model.filter_scope.as_mut().unwrap().visit += 1;
+        bp.focus.current = Some(steam_import_id());
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
+        model.import_scope = None;
+        bp.focus.current = Some(opener);
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
+    }
+
+    #[test]
+    fn w20_options_import_uses_observed_toolbar_ticket_or_stays_open() {
+        use crate::bigpicture::shortcuts::{ImportOrigin, LibraryImportScope, LibraryImportTicket};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut model = sample_model(LibraryTab::NonSteam);
+        let parent = model.filter_scope.unwrap();
+        let scope = LibraryImportScope { parent, login: 4, viewport: egui::ViewportId::ROOT };
+        model.import_scope = Some(scope);
+        let modal = Id::unique(("bp-w08-shortcut-modal", t!("Options")));
+        let render = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
+            let mut out = (None, false);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                out = draw_library_overlay(drawer, ui, screen, 1.0, 0.0, model, true);
+            }).textures_delta.clear();
+            out
+        };
+        let mut drawer = LibraryFilterDrawerState::options_menu(0.0);
+        assert_eq!(render(&mut drawer, &model), (None, false));
+        drawer.focus.current = Some(modal.with(3usize));
+        assert!(!drawer.handle_press(Press::A, 1.0));
+        assert_eq!(render(&mut drawer, &model), (Some(LibraryAction::ScopedFilter {
+            scope: parent, change: Box::new(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
+                scope, revision: model.shortcut_revision, source: ImportOrigin::Toolbar,
+            })),
+        }), true));
+
+        let mut stale = LibraryFilterDrawerState::options_menu(0.0);
+        assert_eq!(render(&mut stale, &model), (None, false));
+        stale.focus.current = Some(modal.with(3usize));
+        model.import_scope = None;
+        assert!(!stale.handle_press(Press::A, 1.0));
+        assert_eq!(render(&mut stale, &model), (None, false));
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub(crate) struct LaunchProgress {
     reconnect: Option<LocalPlay>,
     verified_play: Option<(model::SteamId, AppId, u64)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    abort_ticket: Option<(PendingWindowStart, client::LaunchAbortTicket)>,
+    abort_ticket: Option<(PendingWindowStart, client::LaunchScope, client::LaunchAbortTicket)>,
     progress_modal_owner: Option<u64>,
     scoped_popup: Option<ScopedPopup>,
 }
@@ -132,7 +132,8 @@ impl LaunchProgress {
             self.reconnect = self.local_play(state, popup);
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if self.abort_ticket.as_ref().is_some_and(|(b, _)| Some(*b) != self.window_start)
+        if self.abort_ticket.as_ref().is_some_and(|(b, scope, _)| Some(*b) != self.window_start
+            || !state.accepts_pending_launch_cancel(scope))
             || matches!(event, Event::LaunchMode { .. } | Event::GameLaunching { .. } | Event::GameStarted { .. }) {
             self.abort_ticket = None;
         }
@@ -141,7 +142,10 @@ impl LaunchProgress {
             Event::LaunchAbortReady(ticket) => {
                 self.abort_ticket = self.window_start
                     .filter(|b| b.local_observer && ticket.matches(b.app_id, b.account))
-                    .map(|b| (b, ticket.clone()));
+                    .and_then(|b| {
+                        let original = popup?.native_cancel_scope(self, state)?;
+                        Some((b, original, ticket.clone()))
+                    });
             }
             Event::LaunchMode { app_id, mode } => {
                 self.window_start = None;
@@ -344,25 +348,7 @@ impl LaunchProgress {
         })
     }
 
-    fn can_cancel_pending(&self, state: &client::State, popup: &LaunchPopup) -> bool {
-        if !matches!(popup.stage, Stage::Launching) || !popup.cancel_request.can_request()
-            || state.launching != Some(popup.app_id) || state.playing.is_some()
-        {
-            return false;
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            let Some(scope) = state.launch_scope.as_ref() else { return false };
-            self.scoped_popup.is_some_and(|b|
-                b.matches(scope.owner, scope.login_epoch, scope.app_id, scope.turn, popup.instance))
-                && self.abort_ticket.as_ref().is_some_and(|(binding, ticket)| {
-                    Some(*binding) == self.window_start && binding.matches(state, Some(popup))
-                        && ticket.matches(popup.app_id, state.steam_id)
-                })
-        }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        { false }
-    }
+
 
     pub(crate) fn for_app(&self, app: AppId) -> Preparation {
         if self.next_steam == Some(app) {
@@ -521,6 +507,8 @@ pub struct LaunchPopup {
     retry_allowed: bool,
     preparation_detail: Option<String>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    cancel_arm: CancelArm,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     copy_origin: Option<(client::LaunchCopyTicket, Option<client::LaunchScope>)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     copy_pending: Option<(client::LaunchCopyTicket, Option<PlaybackPolicy>)>,
@@ -535,7 +523,42 @@ pub(crate) fn note_library_copy(ticket: client::LaunchCopyTicket) {
     LIBRARY_COPY.with(|pending| *pending.borrow_mut() = Some(ticket));
 }
 
+// Pad/keyboard edges are consumed on the first frame of a replacement.
+// Pointer release independently carries the turn-keyed widget identity.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct CancelArm(Option<(client::LaunchScope, u64, u64)>);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl CancelArm {
+    fn sync(&mut self, scope: Option<client::LaunchScope>, frame: u64) -> Option<client::LaunchScope> {
+        if let (Some((original, opened, last)), Some(current)) = (self.0.as_mut(), scope)
+            && original.same_turn(&current) && frame >= *last && frame - *last <= 1
+        {
+            *last = frame;
+            return (frame > *opened).then_some(*original);
+        }
+        self.0 = scope.map(|current| (current, frame, frame));
+        None
+    }
+}
+
 impl LaunchPopup {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn native_cancel_scope(&self, progress: &LaunchProgress, state: &client::State) -> Option<client::LaunchScope> {
+        let bound = progress.scoped_popup?;
+        let current = state.pending_launch_cancel_scope(self.app_id)?;
+        (bound.matches(current.owner,current.login_epoch,current.app_id,current.turn,self.instance)
+            && matches!(self.stage, Stage::Launching) && self.cancel_request.can_request()
+            && state.playing.is_none() && self.copy_pending.is_none()
+            && self.copy_origin.as_ref().is_none_or(|(ticket, scope)|
+                scope.is_some_and(|copy| copy.same_turn(&current))
+                    && state.launch_copy_receipt.as_ref().is_some_and(|receipt|
+                        receipt.ticket.same_attempt(ticket)
+                            && matches!(receipt.status, client::LaunchCopyStatus::Accepted(accepted) if accepted.same_turn(&current)))))
+            .then_some(current)
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn expect_initial_copy(&mut self, ticket: client::LaunchCopyTicket) {
         self.copy_origin = Some((ticket.clone(), None));
@@ -557,6 +580,8 @@ impl LaunchPopup {
             cancel_unavailable: false,
             retry_allowed: true,
             preparation_detail: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            cancel_arm: CancelArm::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             copy_origin: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1022,7 +1047,7 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         if progress.scoped_popup.is_some_and(|b| b.instance==instance) { progress.scoped_popup=None; }
         if progress.window_start.is_some_and(|b| b.popup_instance==instance) { progress.window_start=None; }
         if progress.window_mode.is_some_and(|b| b.popup_instance==instance) { progress.window_mode=None; }
-        if progress.abort_ticket.as_ref().is_some_and(|(b,_)| b.popup_instance==instance) { progress.abort_ticket=None; }
+        if progress.abort_ticket.as_ref().is_some_and(|(b,_,_)| b.popup_instance==instance) { progress.abort_ticket=None; }
         if progress.progress_modal_owner==Some(instance) { progress.progress_modal_owner=None; }
         *slot=None;
         return None;
@@ -1047,6 +1072,7 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         popup.failure_focus = FailureFocus::default();
         popup.cancel_request = CancelRequest::Idle;
         popup.cancel_unavailable = false;
+        popup.cancel_arm = CancelArm::default();
         popup.preparation_detail = None;
         // The exact new worker receipt is the only way a same-instance retry
         // can replace its old scoped turn. Nothing in the pre-State hook writes it.
@@ -1345,21 +1371,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     ctx.request_repaint();
 }
 
-// ARM Big Picture owns one fullscreen surface. Progress must not become
-// a second Wayland toplevel or a modal that takes the game's pad input.
-fn request_scoped_cancel(app: &mut SteamApp, app_id: AppId, instance: u64, now: f64) {
-    let Some(p) = app.launch_popup.as_ref().filter(|p| p.app_id == app_id && p.instance == instance) else { return };
-    if !app.launch_progress.can_cancel_pending(&app.state, p) {
-        return;
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let delivered = app.launch_progress.abort_ticket.take()
-        .is_some_and(|(_, ticket)| app.client.try_cancel_pending_launch(ticket));
-    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let delivered = false;
-    let Some(p) = app.launch_popup.as_mut().filter(|p| p.app_id == app_id && p.instance == instance) else { return };
-    p.cancel_request = CancelRequest::submitted(delivered, now);
-}
+
 
 fn preparation_detail(state: &client::State, app: AppId) -> Option<String> {
     if let Some(step) = state.install_script.get(&app) {
@@ -1386,6 +1398,12 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         return; // show_failure owns dismissal.
     }
     let now = ctx.input(|i| i.time);
+    if let CancelRequest::Sent(at)=p.cancel_request {
+        let remaining=30.0-(now-at);
+        if remaining.is_finite() && remaining>0.0 {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining.min(30.0)));
+        }
+    }
     if let Some(until) = progress_deadline(p, app.state.launching, app.state.playing) {
         if now >= until {
             app.launch_popup = None;
@@ -1411,13 +1429,18 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     let swap_face_ink = active_pad_swap_face_ink(pad_mode);
     // Evaluate once against this popup instance's clock. The footer, pointer
     // action and B/Escape must all see exactly the same eligibility.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let cancel_scope = p.native_cancel_scope(&app.launch_progress, &app.state);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let cancel_scope: Option<client::LaunchScope> = None;
+    // Only a platform with the scoped preparation-cancel actor may offer Cancel.
+    // The other platforms can close the message; StopGame is never a substitute.
+    let cancel_allowed = cancel_scope.is_some();
     let steam_abort = steam_skin.then(|| {
         let probe = steam_launch_abort(p, preparation, now);
         if matches!(p.cancel_request, CancelRequest::Sent(_)) {
             SteamLaunchAbort::Waiting
-        } else if client::STANDALONE_ARM && probe == SteamLaunchAbort::Enabled
-            && !app.launch_progress.can_cancel_pending(&app.state, p)
-        {
+        } else if probe == SteamLaunchAbort::Enabled && !cancel_allowed {
             SteamLaunchAbort::Unavailable
         } else { probe }
     });
@@ -1428,12 +1451,19 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
         }
     }
 
-    let (moved, action) = {
+    let (moved, action, _cancel_original) = {
         let Some(p) = app.launch_popup.as_mut() else { return };
         let preparing = matches!(p.stage, Stage::Launching);
-        p.cancel_unavailable = steam_abort == Some(SteamLaunchAbort::Unavailable);
-        let can_cancel = steam_abort.map_or(preparing && preparation == Preparation::Local && !client::STANDALONE_ARM,
-            SteamLaunchAbort::can_cancel);
+        p.cancel_unavailable = steam_abort == Some(SteamLaunchAbort::Unavailable)
+            || (steam_abort.is_none() && !cancel_allowed && preparing && preparation == Preparation::Local
+                && p.cancel_request.can_request());
+        let can_cancel = cancel_allowed && steam_abort.map_or(
+            preparing && preparation == Preparation::Local, SteamLaunchAbort::can_cancel,
+        );
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let cancel_original = p.cancel_arm.sync(cancel_scope.filter(|_| can_cancel && focused), frame);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let cancel_original: Option<client::LaunchScope> = None;
         let (moved, key_action) = if let Some(abort) = steam_abort {
             let _ = p.focus.sync(can_cancel, frame);
             (false, handle_steam_launch_input(ctx, abort, focused, pad))
@@ -1462,6 +1492,7 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
             p,
             preparation,
             steam_abort,
+            (cancel_allowed, cancel_scope),
             ProgressPresentation {
                 scale: s,
                 reduced_motion,
@@ -1470,7 +1501,12 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
                 swap_face_ink,
             },
         );
-        (moved, key_action.or(click_action))
+        let action = if key_action == Some(ProgressAction::Close) || click_action == Some(ProgressAction::Close) {
+            Some(ProgressAction::Close)
+        } else { key_action.or(click_action) }.filter(|action| {
+            *action != ProgressAction::Cancel || cancel_original.is_some()
+        });
+        (moved, action, cancel_original)
     };
     if moved {
         nav_sound::play_with_policy(Cue::FocusMove, policy);
@@ -1478,15 +1514,17 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     }
     match action {
         Some(ProgressAction::Cancel) => {
-            nav_sound::play_with_policy(Cue::Back, policy);
-            if client::STANDALONE_ARM {
-                // Only a real queue admission can show "Waiting"; do not
-                // fall through to an unscoped AppID stop or close on send.
-                request_scoped_cancel(app, app_id, instance, now);
-            } else if app.state.playing != Some(app_id) {
-                app.client.send(Command::cancel_launch(app_id));
-                app.launch_popup = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(original) = _cancel_original
+                && send_native_popup_cancel(app, instance, original,
+                    steam_abort == Some(SteamLaunchAbort::Enabled), now) == Some(true)
+            {
+                nav_sound::play_with_policy(Cue::Back, policy);
             }
+            // Enqueue/rejection is not a terminal outcome. The owning card
+            // stays until its applied scoped receipt or an explicit Close.
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            { let _ = instance; }
         }
         Some(ProgressAction::Close) => {
             nav_sound::play_with_policy(Cue::Back, policy);
@@ -1880,6 +1918,7 @@ fn paint_steam_launch_stage(
     ctx: &egui::Context,
     popup: &LaunchPopup,
     can_cancel: bool,
+    cancel_scope: Option<client::LaunchScope>,
     focused: bool,
     presentation: ProgressPresentation,
 ) -> Option<ProgressAction> {
@@ -1979,7 +2018,8 @@ fn paint_steam_launch_stage(
                             && ui
                                 .interact(
                                     hit,
-                                    egui::Id::unique(("bp-launch-abort-footer", popup.app_id)),
+                                    egui::Id::unique(("bp-launch-abort-footer", popup.app_id, popup.instance,
+                                        cancel_scope.map(client::LaunchScope::turn_key))),
                                     Sense::click(),
                                 )
                                 .clicked_by(Primary)
@@ -2039,7 +2079,7 @@ fn progress_card_scaled(
 ) -> Option<ProgressAction> {
     let steam_abort = crate::bigpicture::is_steam_skin_ctx(ctx)
         .then(|| steam_launch_abort(popup, preparation, ctx.input(|i| i.time)));
-    progress_card_scaled_with_abort(ctx, t, popup, preparation, steam_abort, presentation)
+    progress_card_scaled_with_abort(ctx, t, popup, preparation, steam_abort, (true, None), presentation)
 }
 
 fn progress_card_scaled_with_abort(
@@ -2048,6 +2088,7 @@ fn progress_card_scaled_with_abort(
     popup: &LaunchPopup,
     preparation: Preparation,
     steam_abort: Option<SteamLaunchAbort>,
+    (cancel_allowed, cancel_scope): (bool, Option<client::LaunchScope>),
     presentation: ProgressPresentation,
 ) -> Option<ProgressAction> {
     use egui::PointerButton::Primary;
@@ -2056,9 +2097,10 @@ fn progress_card_scaled_with_abort(
     let focused = crate::bigpicture::handoff::focused(ctx);
 
     if let Some(abort) = steam_abort {
-        return paint_steam_launch_stage(ctx, popup, abort.can_cancel(), focused, presentation);
+        return paint_steam_launch_stage(ctx, popup, abort.can_cancel() && cancel_allowed,
+            cancel_scope, focused, presentation);
     }
-    let can_cancel = preparing && preparation == Preparation::Local;
+    let can_cancel = cancel_allowed && preparing && preparation == Preparation::Local;
 
     let ProgressPresentation { scale: s, reduced_motion, focused_action, .. } = presentation;
     let mut action = None;
@@ -2104,7 +2146,9 @@ fn progress_card_scaled_with_abort(
                     }
                     if can_cancel {
                         let cancel_focused = focused && focused_action == Some(ProgressAction::Cancel);
-                        let cancel_resp = popup_pill_button(ui, t, t!("Cancel"), true, cancel_focused, focused, s);
+                        let cancel_resp = ui.push_id(("launch-cancel", popup.instance,
+                            cancel_scope.map(client::LaunchScope::turn_key)), |ui|
+                            popup_pill_button(ui, t, t!("Cancel"), true, cancel_focused, focused, s)).inner;
                         if cancel_resp.clicked_by(Primary) {
                             action = Some(ProgressAction::Cancel);
                         }
@@ -2115,24 +2159,65 @@ fn progress_card_scaled_with_abort(
     action
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn send_native_popup_cancel(app: &mut SteamApp, instance: u64, original: client::LaunchScope,
+    allow_observer_abort: bool, now: f64) -> Option<bool> {
+    let popup=app.launch_popup.as_ref().filter(|p|p.instance==instance&&p.app_id==original.app_id)?;
+    if !popup.native_cancel_scope(&app.launch_progress, &app.state).is_some_and(|live| live.same_turn(&original)) {
+        return None;
+    }
+    let app_id = original.app_id;
+    if popup.copy_origin.as_ref().is_some_and(|(ticket, _)|
+        !app.state.accepts_pending_launch_cancel_from_ticket(&original, ticket))
+    {
+        // Current mount/copy evidence was revoked after the row was painted.
+        // This is a refusal, not a cancellation or a queue admission.
+        let popup=app.launch_popup.as_mut().filter(|p|p.app_id==app_id&&p.instance==instance)?;
+        popup.cancel_request=CancelRequest::submitted(false,now);
+        return Some(false);
+    }
+    let abort = app.launch_progress.abort_ticket.as_ref().filter(|(binding, scope, ticket)|
+        allow_observer_abort && app.state.playing.is_none()
+            && scope.same_turn(&original)
+            && Some(*binding) == app.launch_progress.window_start
+            && binding.matches(&app.state, Some(popup))
+            && ticket.matches(app_id, app.state.steam_id))
+        .map(|(_, _, ticket)| ticket.clone());
+    // A process-observer Abort is only possible with its precise live ticket.
+    // Otherwise use the actor's same-turn preparation cancellation, never StopGame.
+    // Neither successful queue admission nor failure establishes cancellation.
+    let delivered = if let Some(ticket) = abort {
+        app.client.try_cancel_pending_launch(original, ticket)
+    } else {
+        app.client.try_cancel_launch_scope(original)
+    };
+    app.launch_progress.abort_ticket=None;
+    let popup=app.launch_popup.as_mut().filter(|p|p.app_id==app_id && p.instance==instance)?;
+    popup.cancel_request=CancelRequest::submitted(delivered,now);
+    Some(delivered)
+}
+
 pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     settle_copy_admission(app, ctx.input(|i| i.time), None);
+    let now=ctx.input(|i| i.time);
+    if let Some(p)=app.launch_popup.as_mut(){p.cancel_request.expire(now);}
     let Some(p) = &app.launch_popup else { return };
-    let now = ctx.input(|i| i.time);
-    // Close a moment after the game is up, or if nothing happened for a while.
-    let done = match &p.stage {
-        Stage::Running(at) => now - at > 2.5,
-        Stage::Launching => now - p.since > 45.0,
-        Stage::Failed { .. } => false,
-    };
-    if done {
-        app.launch_popup = None;
-        return;
+    // The same receipt-aware deadline applies even to this desktop card.
+    if let Some(until)=progress_deadline(p,app.state.launching,app.state.playing) {
+        if now>=until { app.launch_popup=None; return; }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(until-now));
     }
     let t = app.prefs.theme.clone();
     let (app_id, name, instance) = (p.app_id, p.name.clone(), p.instance);
-    let scoped_can_cancel = !client::STANDALONE_ARM || app.launch_progress.can_cancel_pending(&app.state, p);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let cancel_scope = p.native_cancel_scope(&app.launch_progress, &app.state);
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let cancel_scope: Option<client::LaunchScope> = None;
+    if let Some(p)=app.launch_popup.as_mut(){
+        p.cancel_unavailable=matches!(p.stage,Stage::Launching)
+            && p.cancel_request.can_request() && cancel_scope.is_none();
+    }
     let builder = egui::ViewportBuilder::default()
         .with_title(t!("Launching {name}", name = name))
         .with_inner_size([440.0, 170.0])
@@ -2186,10 +2271,13 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
                             Some(Stage::Running(_)) => !client::STANDALONE_ARM,
                             _ => false,
                         };
-                        if launching && scoped_can_cancel && w::button(ui, &t, Some(icons::STOP), t!("Cancel"), w::Kind::Danger, w::Size::Sm).clicked() {
+                        if launching && cancel_scope.is_some()
+                            && ui.push_id(("launch-window-cancel", instance,
+                                cancel_scope.map(client::LaunchScope::turn_key)), |ui|
+                                w::button(ui, &t, Some(icons::STOP), t!("Cancel"), w::Kind::Danger, w::Size::Sm))
+                                .inner.clicked()
+                        {
                             stop = true;
-                            // Native cancel keeps its owning popup until scoped terminal.
-                            close = !client::STANDALONE_ARM;
                         }
                     });
                 });
@@ -2198,11 +2286,12 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     });
     ctx.request_repaint_after(std::time::Duration::from_millis(250));
     if stop {
-        if client::STANDALONE_ARM {
-            request_scoped_cancel(app, app_id, instance, now);
-        } else {
-            app.client.send(Command::cancel_launch(app_id));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !close && let Some(original)=cancel_scope {
+            let _=send_native_popup_cancel(app,instance,original,false,now);
         }
+        // Non-native platforms cannot turn a pending-launch edge into StopGame.
+        // Do not close automatically when the exact cancel was enqueued.
     }
     if close {
         app.launch_popup = None;
@@ -2316,6 +2405,43 @@ mod tests {
             assert!(copy.contains(detail));
             assert_eq!(guidance, None);
         }
+    }
+
+    #[test]
+    fn w20_cancel_arm_does_not_transfer_a_pad_edge_to_a_same_game_retry() {
+        use client::{LaunchPhase as P, LaunchScope};
+        let a = LaunchScope { owner: 7, login_epoch: 11, app_id: 42, turn: 8, phase: P::Prepare };
+        let mut arm = CancelArm::default();
+        assert_eq!(arm.sync(Some(a), 40), None);
+        assert_eq!(arm.sync(Some(LaunchScope { phase: P::Cloud, ..a }), 41), Some(a));
+        let b = LaunchScope { turn: 9, ..a };
+        assert_eq!(arm.sync(Some(b), 42), None);
+        assert_eq!(arm.sync(Some(b), 42), None); // same-frame second pass isn't new input
+        assert_eq!(arm.sync(Some(b), 43), Some(b));
+        let login = LaunchScope { login_epoch: 12, ..b };
+        assert_eq!(arm.sync(Some(login), 44), None);
+        assert_eq!(arm.sync(None, 45), None);
+        assert_eq!(arm.sync(Some(login), 46), None);
+        assert_eq!(arm.sync(Some(login), 48), None);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w20_native_popup_cancel_is_same_instance_turn_and_waits_for_terminal() {
+        use client::{LaunchMode, LaunchOutcome, LaunchPhase, LaunchScope};
+        let (mut progress, mut state, mut popup, scope)=scoped_pending_window(LaunchMode::Aurora);
+        let original=popup.as_ref().unwrap().native_cancel_scope(&progress,&state).unwrap();
+        assert!(original.same_turn(&scope));
+        let replacement=LaunchPopup::new(scope.app_id,"Replacement".into(),1.0);
+        assert!(replacement.native_cancel_scope(&progress,&state).is_none());
+        popup.as_mut().unwrap().cancel_request=CancelRequest::submitted(true,1.0);
+        assert!(popup.as_ref().unwrap().native_cancel_scope(&progress,&state).is_none());
+        assert_eq!(progress_deadline(popup.as_ref().unwrap(),None,None),None);
+        let stale=LaunchScope{turn:scope.turn+1,phase:LaunchPhase::Spawn,..scope};
+        assert_eq!(scoped_step(&mut progress,&mut state,&mut popup,stale,LaunchOutcome::Cancelled),None);
+        assert!(popup.is_some());
+        assert_eq!(scoped_step(&mut progress,&mut state,&mut popup,scope,LaunchOutcome::Cancelled),Some(true));
+        assert!(popup.is_none());
     }
 
     fn pending_window(mode: client::LaunchMode) -> (LaunchProgress, client::State, Option<LaunchPopup>) {
