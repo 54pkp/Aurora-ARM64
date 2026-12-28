@@ -42,7 +42,9 @@ pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: boo
     if let Some(scope) = scope.filter(|s| s.online && s.owner != 0 && extension_available && !demo) {
         rows.push(action_row("dl-retry-preferences", icons::REFRESH, t!("Retry current download settings request"),
             act(move |bp, f, ctx| {
-                if !scope.owns_row(bp, f) { return; }
+                if !scope.owns_policy_row(bp, f) || f.app.exiting
+                    || ctx.current_pass_index() != 0 || ctx.will_discard()
+                { return; }
                 with_downloads(f, |d, cx| d.tv_retry_preferences(cx));
                 ctx.request_repaint();
             })));
@@ -70,6 +72,27 @@ struct DownloadScope {
     login_epoch: u64,
     epoch: u64,
     expanded: bool,
+    queue_origin: Option<DownloadPolicyOrigin>,
+    queue_epoch: u64,
+}
+
+// A queue policy is global to the current account; a pending UI gesture is
+// not. Keep the actor's job/revision, not an AppID or a volatile speed sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DownloadPolicyOrigin {
+    worker: Option<(model::AppId, u64)>,
+    queue: Option<client::download::held::CancelTarget>,
+    catalog_ready: bool,
+}
+
+impl DownloadPolicyOrigin {
+    fn read(state: &client::State) -> Self {
+        Self {
+            worker: state.held.worker(),
+            queue: state.held.queued_target(),
+            catalog_ready: state.held.catalog_ready,
+        }
+    }
 }
 
 thread_local! {
@@ -89,7 +112,22 @@ impl DownloadScope {
         Self {
             owner, online, login_epoch,
             epoch: previous.map_or(0, |old| old.epoch.wrapping_add(1)), expanded: false,
+            queue_origin: None, queue_epoch: 0,
         }
+    }
+
+    fn with_queue_origin(mut self, origin: Option<DownloadPolicyOrigin>) -> Self {
+        if self.queue_origin != origin {
+            self.queue_origin = origin;
+            self.queue_epoch = self.queue_epoch.wrapping_add(1);
+        }
+        self
+    }
+
+    fn accepts_policy_origin(self, current: Self) -> bool {
+        (self.owner, self.online, self.login_epoch, self.epoch, self.queue_epoch, self.queue_origin)
+            == (current.owner, current.online, current.login_epoch, current.epoch,
+                current.queue_epoch, current.queue_origin)
     }
 
     fn observe(f: &Frame<'_>) -> Self {
@@ -97,7 +135,11 @@ impl DownloadScope {
             let state = &f.app.state;
             let online = state.online() && state.phase == client::state::Phase::LoggedIn
                 && state.account != "demo" && !f.app.demo;
-            let scope = Self::next(view.get(), state.steam_id, online, state.launch_epoch);
+            let origin = (client::STANDALONE_ARM && state.steam_id != 0
+                && state.phase == client::state::Phase::LoggedIn && state.account != "demo" && !f.app.demo)
+                .then(|| DownloadPolicyOrigin::read(state));
+            let scope = Self::next(view.get(), state.steam_id, online, state.launch_epoch)
+                .with_queue_origin(origin);
             view.set(Some(scope));
             scope
         })
@@ -105,6 +147,10 @@ impl DownloadScope {
 
     fn owns_row(self, bp: &BigPicture, f: &Frame<'_>) -> bool {
         bp.is_steam_skin() && self.owns_download_page(bp, f)
+    }
+
+    fn owns_policy_row(self, bp: &BigPicture, f: &Frame<'_>) -> bool {
+        self.owns_row(bp, f) && self.accepts_policy_origin(Self::observe(f))
     }
 
     fn owns_download_page(self, bp: &BigPicture, f: &Frame<'_>) -> bool {
@@ -141,6 +187,10 @@ impl DownloadScope {
 
     fn key(self, id: &str) -> String {
         format!("{}:{id}", self.epoch)
+    }
+
+    fn policy_key(self, id: &str) -> String {
+        format!("{}:{}:{id}", self.epoch, self.queue_epoch)
     }
 }
 
@@ -343,6 +393,11 @@ enum DownloadEdit {
 }
 
 impl DownloadEdit {
+    fn queue_sensitive(self) -> bool {
+        matches!(self, Self::LimitEnabled { .. } | Self::Limit { .. }
+            | Self::ScheduleEnabled { .. } | Self::ScheduleHours { .. } | Self::Connections { .. })
+    }
+
     fn apply(self, current: &mut DownloadSettings) -> bool {
         match self {
             Self::WhilePlaying(old) if current.while_playing == old => current.while_playing = !old,
@@ -387,7 +442,11 @@ fn download_hour_pick(current: u8, change: ChoiceChange) -> Option<u8> {
 
 fn commit_download_edit(scope: Option<DownloadScope>, bp: &mut BigPicture, f: &mut Frame,
     ctx: &egui::Context, edit: DownloadEdit) {
-    if scope.is_some_and(|scope| !scope.owns_row(bp, f) || f.app.exiting || ctx.will_discard()) { return; }
+    if let Some(scope) = scope {
+        let owned = if edit.queue_sensitive() { scope.owns_policy_row(bp, f) }
+            else { scope.owns_row(bp, f) };
+        if !owned || f.app.exiting || ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
+    }
     with_downloads(f, |d, cx| {
         let mut latest = d.tv_settings();
         if edit.apply(&mut latest) {
@@ -427,7 +486,7 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             before <= speeds[0],
             before >= speeds[speeds.len() - 1],
             keyed_menu_step(speeds.iter().map(|&speed| (
-                view.key(&format!("limit:{before}:{speed}")), shown_download_speed(speed))),
+                view.policy_key(&format!("limit:{before}:{speed}")), shown_download_speed(speed))),
             speeds.iter().position(|speed| *speed == before), move |bp, f, ctx, change| {
                 if let Some(after) = bounded_download_pick(speeds, before, change) {
                     commit_download_edit(scope, bp, f, ctx, DownloadEdit::Limit { before, after });
@@ -452,7 +511,7 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             hour(s.schedule_from),
             s.schedule_from == 0,
             s.schedule_from == 23,
-            keyed_menu_step((0u8..24).map(|h| (view.key(&format!("from:{}:{}:{h}", s.schedule_from, s.schedule_to)), hour(h))),
+            keyed_menu_step((0u8..24).map(|h| (view.policy_key(&format!("from:{}:{}:{h}", s.schedule_from, s.schedule_to)), hour(h))),
                 Some(s.schedule_from as usize), move |bp, f, ctx, change| {
                     if let Some(next_from) = download_hour_pick(s.schedule_from, change) {
                         commit_download_edit(scope, bp, f, ctx, DownloadEdit::ScheduleHours {
@@ -468,7 +527,7 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             hour(s.schedule_to),
             s.schedule_to == 0,
             s.schedule_to == 23,
-            keyed_menu_step((0u8..24).map(|h| (view.key(&format!("to:{}:{}:{h}", s.schedule_from, s.schedule_to)), hour(h))),
+            keyed_menu_step((0u8..24).map(|h| (view.policy_key(&format!("to:{}:{}:{h}", s.schedule_from, s.schedule_to)), hour(h))),
                 Some(s.schedule_to as usize), move |bp, f, ctx, change| {
                     if let Some(next_to) = download_hour_pick(s.schedule_to, change) {
                         commit_download_edit(scope, bp, f, ctx, DownloadEdit::ScheduleHours {
@@ -487,7 +546,7 @@ fn append_extension_download_rows(out: &mut Vec<Row>, snapshot: DownloadSnapshot
             before.to_string(),
             before <= CONNECTIONS[0],
             before >= CONNECTIONS[CONNECTIONS.len() - 1],
-            keyed_menu_step(CONNECTIONS.map(|count| (view.key(&format!("connections:{before}:{count}")), count.to_string())),
+            keyed_menu_step(CONNECTIONS.map(|count| (view.policy_key(&format!("connections:{before}:{count}")), count.to_string())),
                 CONNECTIONS.iter().position(|count| *count == before), move |bp, f, ctx, change| {
                     if let Some(after) = bounded_download_pick(&CONNECTIONS, before, change) {
                         commit_download_edit(scope, bp, f, ctx, DownloadEdit::Connections { before, after });
@@ -677,6 +736,49 @@ mod extension_availability_tests {
         assert_ne!(menu(&a, "dl-speed"), menu(&rows(changed_rate, first), "dl-speed"));
         let mut bits = original; bits.show_bits = !bits.show_bits;
         assert_eq!(menu(&a, "dl-speed"), menu(&rows(bits, first), "dl-speed"));
+    }
+
+    #[test]
+    fn w41_policy_choice_retires_on_exact_queue_or_job_replacement_without_changing_saved_settings() {
+        use client::download::held::CancelTarget::Queued;
+        let pending = DownloadPolicyOrigin {
+            worker: Some((41, 12)), queue: Some(Queued { revision: 8 }), catalog_ready: true,
+        };
+        let a = DownloadScope::next(None, 17, true, 9).with_queue_origin(Some(pending));
+        assert!(a.accepts_policy_origin(a.with_queue_origin(Some(pending))));
+        let replacement = a.with_queue_origin(Some(DownloadPolicyOrigin {
+            worker: Some((41, 13)), ..pending
+        }));
+        let next_app = replacement.with_queue_origin(Some(DownloadPolicyOrigin {
+            worker: Some((42, 14)), queue: Some(Queued { revision: 9 }), ..pending
+        }));
+        let same_rows_reissued = next_app.with_queue_origin(Some(DownloadPolicyOrigin {
+            worker: Some((42, 14)), queue: Some(Queued { revision: 10 }), ..pending
+        }));
+        let catalog_pending = a.with_queue_origin(Some(DownloadPolicyOrigin {
+            catalog_ready: false, ..pending
+        }));
+        let returned = replacement.with_queue_origin(Some(pending));
+        let old = DownloadSettings {
+            limit_bandwidth: true, limit_kbps: 500, schedule: true,
+            schedule_from: 23, schedule_to: 7, ..Default::default()
+        };
+        let choices = |scope| {
+            let mut rows = Vec::new();
+            append_extension_download_rows(&mut rows, DownloadSnapshot {
+                settings: old.clone(), regions: vec![], status: RegionProbeStatus::Empty, view: scope,
+            }, Some(scope));
+            ["dl-speed", "dl-from", "dl-to"].map(|name| rows.iter().find_map(|row| match row {
+                Row::Choice { key, step, .. } if key == name => step.menu.clone(),
+                _ => None,
+            }).expect("actual menu"))
+        };
+        for stale in [replacement, next_app, same_rows_reissued, catalog_pending, returned] {
+            assert!(!a.accepts_policy_origin(stale));
+            assert_ne!(choices(a), choices(stale));
+            assert_eq!(a.key("region"), stale.key("region"));
+        }
+        assert_eq!((old.limit_kbps, old.schedule_from, old.schedule_to), (500, 23, 7));
     }
 
     #[test]

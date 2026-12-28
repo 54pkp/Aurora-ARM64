@@ -17185,16 +17185,20 @@ fn steam_downloads(
         let mut hist = ui.ctx().data(|data| data.get_temp::<DownloadThroughputHistory>(hist_key)).unwrap_or_default();
         hist.record(f.now, net as f64, disk as f64, d.downloaded);
         let peak_u64 = hist.peak_net_bps.round().max(0.0) as u64;
-        let (net_rate_text, peak_rate_text, disk_rate_text, limit_kbps) = with_downloads(f.app, f.actions, |dl, _| {
-            (dl.tv_rate(net), dl.tv_rate(peak_u64), dl.tv_rate(disk), dl.tv_settings().limit_kbps)
+        let (net_rate_text, peak_rate_text, disk_rate_text, throttle_rate) = with_downloads(f.app, f.actions, |dl, _cx| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let throttle_rate = native_current.and_then(|job| download_queue::published_throttle_rate(dl, _cx.state, id, job));
+            // A non-native/raw transfer does not provide a scoped limits receipt.
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let throttle_rate: Option<String> = None;
+            (dl.tv_rate(net), dl.tv_rate(peak_u64), dl.tv_rate(disk), throttle_rate)
         }).unwrap_or_else(|| (
             ssv::format_throughput_bps(net as f64),
             ssv::format_throughput_bps(hist.peak_net_bps),
             ssv::format_throughput_bps(disk as f64),
-            0,
+            None,
         ));
-        let throttle_text = (limit_kbps > 0).then(|| {
-            let lim = ssv::format_throughput_bps(limit_kbps as f64 * 1024.0);
+        let throttle_text = throttle_rate.map(|lim| {
             format!("{} {lim}", i18n::steam_loc_or("#Downloads_Throttle", "Downloads limited to:"))
         });
         let (net_bar, disk_bar, fallback_status) = re5_download_active_bars(d);
