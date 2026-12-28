@@ -749,6 +749,7 @@ pub struct OskState {
     pub caret: usize,
     pub selected_all: bool,
     active_target: Option<Id>,
+    retired_steam_layer: RetiredSteamLayer,
     launcher_caret: LauncherCaretTap,
     pub focus: Focus,
     touchpads: [client::TouchpadFinger; 2],
@@ -787,6 +788,14 @@ pub struct OskState {
     launcher_key_shine: Option<(Id, f64)>,
     last_caps: Vec<(Id, Rect)>,
     pass_scratch: OskPassScratch,
+}
+
+#[derive(Clone, Copy, Default)]
+enum RetiredSteamLayer {
+    #[default]
+    None,
+    AwaitVisibleFrame,
+    Draining(u64),
 }
 
 #[cfg(test)]
@@ -837,6 +846,7 @@ impl Default for OskState {
             caret: 0,
             selected_all: false,
             active_target: None,
+            retired_steam_layer: RetiredSteamLayer::default(),
             launcher_caret: LauncherCaretTap::default(),
             focus: Focus::default(),
             touchpads: [client::TouchpadFinger::default(); 2],
@@ -1462,10 +1472,45 @@ impl OskState {
         self.rows().iter().map(|r| r.chars().count()).max().unwrap_or(10)
     }
 
+    // A modal sublayer owned the last overlay input before its editor
+    // disappeared. Never interpret its closing batch against a replacement
+    // field's base keyboard. No draft contents or field identity are retained.
+    fn retire_steam_layer_for_editor_change(&mut self) {
+        if self.active_target.is_some() && !self.cancel_owner
+            && (self.extended_popup.is_some() || self.composing()
+                || self.steam_extra_page != SteamExtraPage::Keyboard)
+        {
+            self.retired_steam_layer = RetiredSteamLayer::AwaitVisibleFrame;
+        }
+    }
+
+    fn draining_steam_layer(&mut self, ctx: &egui::Context, owner_visible: bool) -> bool {
+        if !self.steam_extra_layout(ctx) || self.cancel_owner {
+            self.retired_steam_layer = RetiredSteamLayer::None;
+            return false;
+        }
+        let frame = ctx.cumulative_frame_nr();
+        match self.retired_steam_layer {
+            RetiredSteamLayer::AwaitVisibleFrame => {
+                if owner_visible {
+                    self.retired_steam_layer = RetiredSteamLayer::Draining(frame);
+                    ctx.request_repaint();
+                }
+                true
+            }
+            RetiredSteamLayer::Draining(retired_frame) if retired_frame == frame => true,
+            _ => {
+                self.retired_steam_layer = RetiredSteamLayer::None;
+                false
+            }
+        }
+    }
+
     /// Bind the OSK cursor cleanly whenever the edited text field changes.
     pub fn sync_target(&mut self, target_id: Id, text: &str) {
         let len = text.chars().count();
         if self.active_target != Some(target_id) {
+            self.retire_steam_layer_for_editor_change();
             self.clear_emoji_recent();
             self.reset_edit_state();
             self.cancel_confirm();
@@ -1561,6 +1606,7 @@ impl OskState {
 
     /// Clear transient focus so opening the overlay starts at the center home key.
     pub fn reset_focus(&mut self) {
+        self.retire_steam_layer_for_editor_change();
         self.owned_asset_view = None;
         self.owned_asset_drag = None;
         self.launcher_caret = LauncherCaretTap::default();
@@ -3681,9 +3727,14 @@ fn draw_overlay_pass(
         }))
     });
     let owner_visible = ui.is_enabled() && ui.is_visible() && surface_clip.is_positive();
-    let armed = owner_visible && steam_progress.is_none_or(|progress| {
+    // Draw/position the new owner's shell as usual. This one frame, including
+    // any egui re-pass, is paint-only: the old sublayer's B, A, RT, or touch
+    // release must not dismiss, edit, or submit the new field.
+    let draining_layer = state.draining_steam_layer(ui.ctx(), owner_visible);
+    let paint_armed = owner_visible && steam_progress.is_none_or(|progress| {
         progress >= 1.0 && steam_panel.is_some_and(|panel| panel.intersect(surface_clip).is_positive())
     });
+    let armed = paint_armed && !draining_layer;
     // Consume any lingering physical arrow key events while the OSK is open
     // so they navigate the OSK and never leak to background widgets.
     ui.ctx().input_mut(|i| {
@@ -3851,7 +3902,7 @@ fn draw_overlay_pass(
             } else {
                 panel_ui.set_clip_rect(surface_clip);
             }
-            if !armed {
+            if !paint_armed {
                 panel_ui.disable();
             }
             draw_panel(
@@ -11760,6 +11811,107 @@ mod tests {
         assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
         assert_eq!(frame(&mut state, 1.7, OskInput { rt: true, ..Default::default() }),
             [OverlayAction::Submit], "an independent fresh Done still edits the actual owner");
+    }
+
+    #[test]
+    fn w43_retired_osk_sublayer_cannot_hide_or_submit_the_replacement_editor() {
+        let idle = OskInput::default;
+        let confirm = OskInput { confirm: true, ..idle() };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for (kind, scale) in [(0, 1.0), (1, 1.25), (2, 1.42), (0, 1.5), (1, 1.5), (2, 1.5)] {
+            let ctx = m5_steam_context();
+            let mut state = w41_steam_fixture();
+            let frame = |state: &mut OskState, at, events, input| {
+                w41_steam_synthetic_frame(&ctx, state, scale, at, events, input).0
+            };
+            let previous = String::from("fixture old");
+            let replacement = String::from("fixture current");
+            let field = |y| Rect::from_min_size(pos2(600.0, y), vec2(320.0, 44.0));
+            state.apply_preferences(OskPreferences {
+                position: OskPositionMode::AutoAvoidFocus,
+                enabled_languages: vec![OskInputLanguage::EnUsQwerty, OskInputLanguage::ZhCnPinyin],
+                ..Default::default()
+            });
+            state.sync_target(Id::unique("w43-old-editor"), &previous);
+            state.field_rect = Some(field(875.0));
+            frame(&mut state, 1.0, vec![], idle());
+            frame(&mut state, 1.1, vec![], idle());
+
+            let mut contact = None;
+            if kind == 1 {
+                // A synthetic held controller A drives the production accent route.
+                state.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 1usize)));
+                state.set_confirm_down(true);
+                assert!(frame(&mut state, 1.2, vec![], confirm).is_empty());
+                assert!(frame(&mut state, 1.8, vec![], idle()).is_empty());
+                assert!(state.extended_popup.is_some());
+            } else {
+                preedit(&mut state, "nihao");
+                frame(&mut state, 1.2, vec![], idle());
+                if kind == 2 {
+                    // Select Emoji from the live Pinyin keyboard, not legacy emoji_mode.
+                    state.focus.current = Some(SteamExtraPage::Emoji.entry_id());
+                    assert!(frame(&mut state, 1.3, vec![], confirm).is_empty());
+                    assert_eq!(state.steam_extra_page, SteamExtraPage::Emoji);
+                    assert!(!state.composing());
+                    // This host destroys its field before binding the replacement.
+                    state.reset_focus();
+                } else {
+                    let cap = Id::unique(("bp-osk-pinyin", 2usize));
+                    let pos = w41_cap_rect(&state, cap).center();
+                    contact = Some(pos);
+                    assert!(frame(&mut state, 1.3, vec![egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                            pressed: true, modifiers: egui::Modifiers::NONE }], idle()).is_empty());
+                    assert!(state.composing());
+                }
+            }
+
+            let next = Id::unique("w43-current-editor");
+            state.sync_target(next, &replacement);
+            state.field_rect = Some(field(75.0));
+            let mut release = Vec::new();
+            if let Some(pos) = contact {
+                release.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed: false, modifiers: egui::Modifiers::NONE });
+            }
+            let stale = match kind {
+                0 => OskInput { back: true, rt: true, confirm: true, ..idle() },
+                1 => OskInput { rt: true, ..idle() },
+                _ => OskInput { back: true, ..idle() },
+            };
+            assert!(frame(&mut state, 1.9, release, stale).is_empty(), "kind={kind} scale={scale}");
+            assert_eq!(state.active_target, Some(next));
+            assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
+            assert!(!state.composing() && state.extended_popup.is_none());
+            assert_eq!(state.caret, replacement.chars().count());
+            assert_eq!((previous.as_str(), replacement.as_str()), ("fixture old", "fixture current"));
+
+            // A fresh edge still reaches the new owner; the 150% shell stays
+            // outside its newly published input rect rather than the old rect.
+            assert!(frame(&mut state, 2.0, vec![], idle()).is_empty());
+            let g = SteamOskGeometry::measure(effective_steam_osk_scale(&ctx, screen, scale, &state), &state);
+            let panel = g.panel(screen, g.dock_top(screen, &state));
+            assert!(!panel.intersect(field(75.0)).is_positive());
+            let expected = if kind == 0 { OverlayAction::Submit } else { OverlayAction::Hide };
+            let fresh = if kind == 0 { OskInput { rt: true, ..idle() } }
+                else { OskInput { back: true, ..idle() } };
+            assert_eq!(frame(&mut state, 2.1, vec![], fresh), [expected]);
+        }
+    }
+
+    #[test]
+    fn w43_native_exclusive_editor_keeps_its_original_b_cancel_on_rebind() {
+        let ctx = m5_steam_context();
+        let mut state = OskState { instant_menus: true, nav_sounds: false,
+            ..OskState::owned_game_layer_draft() };
+        state.sync_target(Id::unique("w43-native-fixture-a"), "fixture");
+        preedit(&mut state, "nihao");
+        w41_steam_synthetic_frame(&ctx, &mut state, 1.5, 1.0, vec![], OskInput::default());
+        state.sync_target(Id::unique("w43-native-fixture-b"), "fixture");
+        let actions = w41_steam_synthetic_frame(&ctx, &mut state, 1.5, 1.1, vec![],
+            OskInput { back: true, rt: true, ..Default::default() }).0;
+        assert_eq!(actions, [OverlayAction::Hide]);
     }
 
     #[test]

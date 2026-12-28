@@ -129,10 +129,11 @@ impl ConflictSummary {
                 cloud_file_count += 1;
                 cloud_latest_time = cloud_latest_time.max(f.time);
                 cloud_times_known &= f.time != 0;
-                // The Steam listing currently flattens missing raw_file_size
-                // and a genuine zero into the same number. Never present a
-                // zero or a mixed subtotal as a verified cloud byte count.
-                cloud_size_exact &= f.size != 0 && cloud_total_bytes.checked_add(f.size).is_some();
+                // The raw size must belong to this exact listed version.
+                // Legacy or mixed metadata cannot make a verified total.
+                cloud_size_exact &= f.reported_size() == Some(c.cloud_size)
+                    && f.time == c.cloud_time
+                    && cloud_total_bytes.checked_add(f.size).is_some();
                 cloud_total_bytes = cloud_total_bytes.saturating_add(f.size);
             }
         }
@@ -2320,17 +2321,24 @@ fn paint_conflict_rows(ui: &mut Ui, list_clip: Rect, report: &CloudReport,
         scroll, s, |ui| paint_conflict_content(ui, report, s, text, dim));
 }
 
+fn review_cloud_file_label(c: &model::CloudConflict, remote: Option<&model::CloudFile>) -> String {
+    let Some(remote) = remote else { return t!("No cloud copy").to_string(); };
+    let size = if remote.size == c.cloud_size && remote.time == c.cloud_time {
+        remote.size_for_display()
+    } else {
+        None
+    };
+    format!("{} \u{00b7} {}", timestamp_label(c.cloud_time), review_size_label(size))
+}
+
 fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, s: f32, text: Color32, dim: Color32) {
-    let remote_names: BTreeSet<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
+    let remote: BTreeMap<_, _> = report.files.iter().map(|f| (f.name.as_str(), f)).collect();
     for c in &report.conflicts {
         // Keep full values; wrapping increases row height inside whichever
         // reading viewport is active instead of hiding part of a timestamp.
         let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
         let local = format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size));
-        let cloud = if remote_names.contains(c.name.as_str()) {
-            let size = review_size_label((c.cloud_size != 0).then_some(c.cloud_size));
-            format!("{} · {size}", timestamp_label(c.cloud_time))
-        } else { t!("No cloud copy").to_string() };
+        let cloud = review_cloud_file_label(c, remote.get(c.name.as_str()).copied());
         ui.columns(3, |columns| {
             for (column, value, color) in [(0, name, text), (1, local, dim), (2, cloud, dim)] {
                 columns[column].add(egui::Label::new(egui::RichText::new(value)
@@ -2878,11 +2886,11 @@ mod tests {
         ];
         let files = if include_remote {
             vec![
-                CloudFile { raw: "saves/slot1.sav".into(), name: "saves/slot1.sav".into(), size: 2_048, time: 1_767_222_000 },
-                CloudFile { raw: "profile.dat".into(), name: "profile.dat".into(), size: 1_536, time: 1_767_225_600 },
+                CloudFile { raw: "saves/slot1.sav".into(), name: "saves/slot1.sav".into(), size: 2_048, size_reported: true, time: 1_767_222_000 },
+                CloudFile { raw: "profile.dat".into(), name: "profile.dat".into(), size: 1_536, size_reported: true, time: 1_767_225_600 },
             ]
         } else {
-            vec![CloudFile { raw: "saves/slot1.sav".into(), name: "saves/slot1.sav".into(), size: 2_048, time: 1_767_222_000 }]
+            vec![CloudFile { raw: "saves/slot1.sav".into(), name: "saves/slot1.sav".into(), size: 2_048, size_reported: true, time: 1_767_222_000 }]
         };
         CloudReport {
             app_id: 440,
@@ -3316,8 +3324,8 @@ mod tests {
                 },
             ],
             files: vec![
-                CloudFile { raw: "a.sav".into(), name: "a.sav".into(), size: huge, time: 5 },
-                CloudFile { raw: "b.sav".into(), name: "b.sav".into(), size: 10, time: 15 },
+                CloudFile { raw: "a.sav".into(), name: "a.sav".into(), size: huge, size_reported: true, time: 5 },
+                CloudFile { raw: "b.sav".into(), name: "b.sav".into(), size: 10, size_reported: true, time: 15 },
             ],
             review: Some(Arc::new(())),
             ..Default::default()
@@ -3325,6 +3333,7 @@ mod tests {
         let summary = ConflictSummary::from_report(&report, DriveLocation::SdCard);
         assert_eq!(summary.local_total_bytes, u64::MAX);
         assert_eq!(summary.cloud_total_bytes, u64::MAX);
+        assert_eq!(summary.cloud_size_label(), "\u{2014}");
         assert_eq!(summary.local_latest_time, 20);
         assert_eq!(summary.cloud_latest_time, 15);
         assert!(summary.can_use_cloud);
@@ -3338,7 +3347,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        duplicated.files.push(CloudFile { raw: "a.sav".into(), name: "a.sav".into(), size: 1, time: 1 });
+        duplicated.files.push(CloudFile { raw: "a.sav".into(), name: "a.sav".into(), size: 1, time: 1, ..Default::default() });
         assert_eq!(conflict_names(&duplicated), vec!["a.sav".to_string(), "b.sav".to_string()]);
         assert!(!action_allowed(ConflictAction::KeepLocalUpload, &duplicated, false));
     }
@@ -4309,6 +4318,7 @@ mod tests {
         report.conflicts[0].cloud_size = 0;
         report.files[0].time = 0;
         report.files[0].size = 0;
+        report.files[0].size_reported = false;
         let partial = ConflictSummary::from_report(&report, DriveLocation::Internal);
         assert_eq!(partial.local_file_count, 2);
         assert_eq!(partial.cloud_file_count, 2);
@@ -4329,6 +4339,38 @@ mod tests {
         assert_eq!(local_only.cloud_file_count, 0);
         assert!(!local_only.can_use_cloud);
         assert_eq!(local_only.cloud_size_label(), "\u{2014}");
+    }
+
+    #[test]
+    fn w43_cloud_conflict_cards_and_rows_distinguish_explicit_zero_from_missing() {
+        let mut report = sample_report(true);
+        let ready = ConflictSummary::from_report(&report, DriveLocation::Internal).can_use_cloud;
+        report.conflicts[0].cloud_size = 0;
+        report.files[0].size = 0;
+        let summary = |r: &CloudReport| ConflictSummary::from_report(r, DriveLocation::Internal);
+        let first_label = |r: &CloudReport| review_cloud_file_label(&r.conflicts[0], r.files.first());
+
+        assert_eq!(summary(&report).cloud_size_label(), ui::bytes(1_536));
+        assert!(first_label(&report).ends_with(&ui::bytes(0)));
+        assert_eq!(summary(&report).can_use_cloud, ready);
+
+        report.conflicts[1].cloud_size = 0;
+        report.files[1].size = 0;
+        assert_eq!(summary(&report).cloud_size_label(), ui::bytes(0));
+        report.files[0].size_reported = false;
+        assert_eq!(summary(&report).cloud_size_label(), "\u{2014}");
+        assert!(first_label(&report).ends_with("\u{2014}"));
+        assert_eq!(summary(&report).can_use_cloud, ready);
+
+        report.conflicts[0].cloud_size = 42;
+        report.files[0].size = 42;
+        assert!(first_label(&report).ends_with(&ui::bytes(42)), "legacy positive row is still readable");
+        assert_eq!(summary(&report).cloud_size_label(), "\u{2014}", "legacy positive is not completeness");
+        report.files[0].size_reported = true;
+        report.conflicts[0].cloud_time += 1;
+        assert!(first_label(&report).ends_with("\u{2014}"), "proof cannot cross versions");
+        assert_eq!(summary(&report).cloud_size_label(), "\u{2014}");
+        assert_eq!(review_cloud_file_label(&report.conflicts[0], None), t!("No cloud copy").to_string());
     }
 
     #[test]
