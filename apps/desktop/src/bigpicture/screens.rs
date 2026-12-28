@@ -5862,17 +5862,32 @@ fn steam_library_query_title(
     })
 }
 
+fn library_sort_name_owner(state: &client::State, demo: bool, exiting: bool) -> Option<model::SteamId> {
+    if demo || exiting { return None; }
+    super::identity::viewer(state)
+}
+
+fn library_sort_name_stamp(
+    owner: Option<model::SteamId>, login: u64,
+    revision: impl FnOnce(model::SteamId) -> u64,
+) -> Option<(model::SteamId, u64, u64)> {
+    let owner = owner.filter(|owner| *owner != 0)?;
+    Some((owner, login, revision(owner)))
+}
+
 fn order_steam_library_rows(
     rows: &mut Vec<LibrarySortRow>,
     query: &str,
     mode: library_search::LibrarySortMode,
     explicit: Option<library_search::LibrarySortMode>,
     aliases: Option<&std::collections::HashMap<AppId, Vec<&str>>>,
+    sort_names: Option<&std::collections::BTreeMap<AppId, String>>,
 ) {
     // The projection orders every matched card once. For relevance, keep the
     // field sort as fallback when a query has no ranked match for a row.
     let effective = super::steam_ui::library::effective_sort(explicit.unwrap_or(mode));
-    rows.sort_by(|a, b| effective.cmp_entries(&a.sort_key(), &b.sort_key()));
+    let sort_names = if mode.uses_sort_names(explicit, query) { sort_names } else { None };
+    rows.sort_by(|a, b| effective.cmp_entries_with_sort_names(&a.sort_key(), &b.sort_key(), sort_names));
     if explicit.is_none() {
         super::search_rank::rank_filtered_entries_with_aliases(
             query,
@@ -5977,7 +5992,7 @@ mod w22_library_search_sort {
         let ids = |rows: &[LibrarySortRow]| rows.iter().map(|r| r.item.app_id).collect::<Vec<_>>();
         let focus_id = |r: &LibrarySortRow| r.item.focus_id;
         let mut reference = make_rows();
-        order_steam_library_rows(&mut reference, "test", Sort::Recent, None, Some(&aliases));
+        order_steam_library_rows(&mut reference, "test", Sort::Recent, None, Some(&aliases), None);
         assert_eq!(ids(&reference), [2, 1, 5, 3]);
         let selected = reference[0].item.focus_id;
         let anchor = GridAnchor::at(0, reference.len(), |i| focus_id(&reference[i])).unwrap();
@@ -5988,12 +6003,98 @@ mod w22_library_search_sort {
             (Sort::Recent, [5, 2, 3, 1]),
         ] {
             let mut next = make_rows();
-            order_steam_library_rows(&mut next, "test", Sort::Recent, Some(sort), Some(&aliases));
+            order_steam_library_rows(&mut next, "test", Sort::Recent, Some(sort), Some(&aliases), None);
             assert_eq!(ids(&next), expected);
             assert_eq!(anchor.replacement(Some(selected), next.len(), |i| focus_id(&next[i])), None);
             assert_eq!(next.iter().find(|r| focus_id(r) == selected).map(|r| r.item.app_id), Some(2));
             assert_eq!(next.last().unwrap().item.app_id, expected[3]);
         }
+    }
+
+    #[test]
+    fn w50_sort_as_keeps_matching_members_display_and_focus_across_orders() {
+        use std::collections::BTreeMap;
+        let order_names = BTreeMap::from([
+            (1, "Zeta".into()), (2, "Alpha".into()), (3, "Alpha".into()),
+            (9, "test".into()), // unrelated app, never a new search match
+        ]);
+        let query = Query::new("test");
+        let make_rows = || [(1, "Test Alpha", 20), (2, "Test Zulu", 10),
+            (3, "Test Beta", 40), (9, "Unrelated", 100)]
+            .into_iter().filter_map(|(id, title, recent)| {
+                steam_library_query_title(id, &[title], None, &query, false)
+                    .map(|title| row(id, title, true, recent, None, None))
+            }).collect::<Vec<_>>();
+        let ids = |rows: &[LibrarySortRow]| rows.iter().map(|r| r.item.app_id).collect::<Vec<_>>();
+        let mut ascending = make_rows();
+        let before = ascending.iter().map(|r| (r.item.app_id, (r.item.title.clone(), r.item.focus_id))).collect::<BTreeMap<_,_>>();
+        order_steam_library_rows(&mut ascending, "test", Sort::Recent, Some(Sort::Title), None, Some(&order_names));
+        assert_eq!(ids(&ascending), [2, 3, 1]);
+        for r in &ascending {
+            assert_eq!((&r.item.title, r.item.focus_id), (&before[&r.item.app_id].0, before[&r.item.app_id].1));
+        }
+        for (mode, explicit) in [(Sort::Title, None), (Sort::Recent, Some(Sort::Recent))] {
+            let (mut a, mut b) = (make_rows(), make_rows());
+            order_steam_library_rows(&mut a, "test", mode, explicit, None, Some(&order_names));
+            order_steam_library_rows(&mut b, "test", mode, explicit, None, None);
+            assert_eq!(ids(&a), ids(&b));
+        }
+        // Collection drill only passes current members, not every Prefs key.
+        let mut members = make_rows();
+        members.retain(|r| r.item.app_id != 3);
+        order_steam_library_rows(&mut members, "", Sort::Title, None, None, Some(&order_names));
+        assert_eq!(ids(&members), [2, 1]);
+        order_steam_library_rows(&mut members, "", Sort::Title, None, None, None);
+        assert_eq!(ids(&members), [1, 2]); // clear override/default restored
+        // The current Installed projection can lose a copy independently;
+        // retained local preferences cannot manufacture its row.
+        let mut installed = make_rows();
+        installed.iter_mut().find(|r| r.item.app_id == 2).unwrap().item.installed = false;
+        installed.retain(|r| r.item.installed);
+        order_steam_library_rows(&mut installed, "", Sort::Title, None, None, Some(&order_names));
+        assert_eq!(ids(&installed), [3, 1]);
+    }
+
+    #[test]
+    fn w50_sort_as_cache_stamp_fences_current_owner_login_and_same_length_change() {
+        let mut state = client::State::default();
+        assert_eq!(library_sort_name_owner(&state, false, false), None);
+        state.apply(&client::Event::LoggedIn { steam_id: 81, account: "fixture".into() });
+        assert_eq!(library_sort_name_owner(&state, false, false), Some(81));
+        assert_eq!(library_sort_name_owner(&state, true, false), None);
+        assert_eq!(library_sort_name_owner(&state, false, true), None);
+        // Use the actual signed C09 Prefs setter/revision, not a fabricated
+        // revision or map length as evidence of cache invalidation.
+        let mut prefs = crate::app::Prefs::default();
+        let stamp = |p: &crate::app::Prefs, owner, login| {
+            library_sort_name_stamp(owner, login, |owner| p.bp_library_sort_revision(owner))
+        };
+        let empty = stamp(&prefs, Some(81), 9);
+        assert!(prefs.set_bp_library_sort_as(81, 5, "Beta"));
+        let written = stamp(&prefs, Some(81), 9);
+        assert_ne!(empty, written);
+        assert_eq!(prefs.bp_library_sort_names(81).unwrap().len(), 1);
+        assert!(prefs.set_bp_library_sort_as(81, 5, "Zeta")); // equal byte length and count
+        let changed = stamp(&prefs, Some(81), 9);
+        assert_ne!(written, changed);
+        assert_eq!(prefs.bp_library_sort_names(81).unwrap().get(&5).map(String::as_str), Some("Zeta"));
+        assert!(!prefs.set_bp_library_sort_as(81, 5, "Zeta"));
+        assert_eq!(stamp(&prefs, Some(81), 9), changed);
+        assert!(prefs.set_bp_library_sort_as(82, 5, "Other owner"));
+        assert_eq!(stamp(&prefs, Some(81), 9), changed);
+        assert_ne!(stamp(&prefs, Some(82), 9), changed);
+        assert_ne!(stamp(&prefs, Some(81), 10), changed);
+        assert!(prefs.set_bp_library_sort_as(81, 5, ""));
+        let cleared = stamp(&prefs, Some(81), 9);
+        assert_ne!(cleared, changed);
+        assert_ne!(cleared, empty);
+        assert!(prefs.bp_library_sort_names(81).is_none());
+        assert_eq!(stamp(&prefs, None, 9), None);
+        assert_eq!(stamp(&prefs, Some(0), 9), None);
+        state.apply(&client::Event::LoggedIn { steam_id: 82, account: "fixture2".into() });
+        assert_eq!(library_sort_name_owner(&state, false, false), Some(82));
+        state.apply(&client::Event::LoggedOut { reason: "fixture".into() });
+        assert_eq!(library_sort_name_owner(&state, false, false), None);
     }
 
     #[test]
@@ -6007,7 +6108,7 @@ mod w22_library_search_sort {
             row(4, "Same title".into(), false, 500, Some(100), Some(89)),
             row(3, "Same title".into(), true, 0, Some(100), Some(89)),
         ];
-        order_steam_library_rows(&mut rows, "same", Sort::Recent, Some(Sort::ReviewScore), None);
+        order_steam_library_rows(&mut rows, "same", Sort::Recent, Some(Sort::ReviewScore), None, None);
         assert_eq!(rows.into_iter().map(|r| r.item.app_id).collect::<Vec<_>>(), [3, 4, 90]);
     }
 }
@@ -6562,6 +6663,12 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
         inputs.draw_deck_badges, collect_languages).hash(&mut h);
     hash_steam_filter(&inputs.steam_filter, &mut h);
     hash_library_search_sort(inputs.explicit_search_sort, f.app.state.launch_epoch, &mut h);
+    // The owning Prefs supplies one monotonic owner-local revision. No map or
+    // string traversal/cloning on the repaint cache-hit path.
+    if inputs.steam_filter.sort_mode.uses_sort_names(inputs.explicit_search_sort, &bp.library_query) {
+        library_sort_name_stamp(library_sort_name_owner(&f.app.state, f.app.demo, f.app.exiting),
+            f.app.state.launch_epoch, |owner| f.app.prefs.bp_library_sort_revision(owner)).hash(&mut h);
+    }
     (&inputs.ready_apps,inputs.shortcut_view,inputs.shortcut_revision).hash(&mut h);
     let sources = &inputs.sources;
     (sources.collection_rev, &sources.favorites, &sources.hidden, &sources.collections,
@@ -7098,7 +7205,12 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     }
     let sort_mode = super::steam_ui::library::effective_sort(steam_filter.sort_mode);
     let raw_query: &str = if query.is_empty() { "" } else { &bp.library_query };
-    order_steam_library_rows(&mut raw_games, raw_query, sort_mode, explicit_search_sort, aliases.as_ref());
+    let sort_names = if sort_mode.uses_sort_names(explicit_search_sort, raw_query) {
+        library_sort_name_owner(&f.app.state, f.app.demo, f.app.exiting)
+            .and_then(|owner| f.app.prefs.bp_library_sort_names(owner))
+    } else { None };
+    order_steam_library_rows(&mut raw_games, raw_query, sort_mode, explicit_search_sort,
+        aliases.as_ref(), sort_names);
     let games: Vec<LibraryCapsuleItem> = raw_games.into_iter().map(|r| r.item).collect();
 
     let mut tag_list: Vec<(String, usize)> = genre_counts.into_iter().collect();

@@ -91,6 +91,34 @@ impl LibrarySortMode {
         }
     }
 
+    /// Only an actual alphabetical sort uses the user's local Sort As name.
+    /// All other metrics (including their title tie breaks) stay unchanged.
+    pub(crate) fn uses_sort_names(self, explicit: Option<Self>, query: &str) -> bool {
+        explicit.unwrap_or(self) == Self::Title && (query.trim().is_empty() || explicit.is_some())
+    }
+
+    pub(crate) fn cmp_entries_with_sort_names(
+        self, a: &LibrarySortKey<'_>, b: &LibrarySortKey<'_>,
+        names: Option<&std::collections::BTreeMap<model::AppId, String>>,
+    ) -> Ordering {
+        if self != Self::Title || names.is_none() {
+            return self.cmp_entries(a, b);
+        }
+        let names = names.unwrap();
+        // Borrow the preference only for ordering. Never change the visible
+        // title or inject the private text into search aliases.
+        fn name<'a>(display: &'a str, id: model::AppId,
+            names: &'a std::collections::BTreeMap<model::AppId, String>) -> &'a str {
+            names.get(&id).map(String::as_str)
+                .filter(|value| !value.trim().is_empty()).unwrap_or(display)
+        }
+        let a_name = name(a.title, a.app_id, names);
+        let b_name = name(b.title, b.app_id, names);
+        crate::bigpicture::search_rank::cmp_normalized(a_name, b_name)
+            .then_with(|| a_name.cmp(b_name))
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    }
+
     /// Deterministically compare two library entries under this sort mode.
     pub(crate) fn cmp_entries(self, a: &LibrarySortKey<'_>, b: &LibrarySortKey<'_>) -> Ordering {
         use crate::bigpicture::search_rank::cmp_normalized;
@@ -1401,6 +1429,40 @@ mod tests {
         assert_eq!(LibrarySortMode::ReleaseDate.cmp_entries(&b, &a), Ordering::Less);
         assert_eq!(LibrarySortMode::ReviewScore.cmp_entries(&b, &a), Ordering::Less);
         assert_eq!(LibrarySortMode::ReviewScore.cmp_entries(&a, &unrated), Ordering::Less);
+    }
+}
+
+#[cfg(test)]
+mod w50_sort_as_checks {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn w50_sort_name_is_title_only_borrowed_and_stable() {
+        let a = LibrarySortKey { app_id: 9, title: "Alpha", last_played: 5, ..Default::default() };
+        let b = LibrarySortKey { app_id: 2, title: "Zulu", last_played: 5, ..Default::default() };
+        let names = BTreeMap::from([(9, "Zed".into()), (2, "Aardvark".into())]);
+        assert_eq!(LibrarySortMode::Title.cmp_entries_with_sort_names(&a, &b, Some(&names)), Ordering::Greater);
+        let equal = BTreeMap::from([(9, "Same".into()), (2, "Same".into())]);
+        assert_eq!(LibrarySortMode::Title.cmp_entries_with_sort_names(&a, &b, Some(&equal)), Ordering::Greater);
+        for mode in LibrarySortMode::ALL.into_iter().filter(|mode| *mode != LibrarySortMode::Title) {
+            assert_eq!(mode.cmp_entries_with_sort_names(&a, &b, Some(&names)), mode.cmp_entries(&a, &b));
+        }
+        let cleared = BTreeMap::from([(9, " ".into())]);
+        assert_eq!(LibrarySortMode::Title.cmp_entries_with_sort_names(&a, &b, Some(&cleared)), Ordering::Less);
+        assert_eq!(LibrarySortMode::Title.cmp_entries_with_sort_names(&a, &b, None), Ordering::Less);
+        assert_eq!((a.title, b.title), ("Alpha", "Zulu"));
+    }
+
+    #[test]
+    fn w50_sort_names_never_take_over_implicit_relevance_or_recent() {
+        use LibrarySortMode::*;
+        assert!(Title.uses_sort_names(None, ""));
+        assert!(Title.uses_sort_names(None, "  "));
+        assert!(!Title.uses_sort_names(None, "query"));
+        assert!(Recent.uses_sort_names(Some(Title), "query"));
+        assert!(!Title.uses_sort_names(Some(Recent), "query"));
+        assert!(!Recent.uses_sort_names(None, ""));
     }
 }
 
