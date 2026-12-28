@@ -9,6 +9,7 @@
 use super::{BigPicture, Frame, Id, Rect, Ui, pos2, vec2, steam_views_scale};
 use crate::bigpicture::steam_ui::primitives::sp_row_action;
 use crate::bigpicture::steam_skin::SpPalette;
+use crate::bigpicture::focus::Place;
 use crate::bigpicture::paint;
 use i18n::t;
 use model::{Relationship, SteamId};
@@ -70,6 +71,7 @@ enum Intent {
     Decline(SteamId),
     Scoped(VoiceCallScope, VoiceOp),
     Settings(VoiceSettingsChange),
+    Device { input: bool, selected: Option<String>, inventory: u64, call: Option<VoiceCallScope> },
     Devices,
 }
 
@@ -122,6 +124,17 @@ fn route(state: &State, expected: VoiceSessionScope, intent: Intent,
     live_room: impl Fn(VoiceRoomTicket) -> bool) -> Option<Command> {
     let session = session_scope(state)?;
     if session != expected { return None; }
+    let intent = match intent {
+        Intent::Device { input, selected, inventory, call } => {
+            if state.voice_settings.readback.inventory_revision != Some(inventory)
+                || call_scope(state) != call {
+                return None;
+            }
+            Intent::Settings(if input { VoiceSettingsChange::Input(selected) }
+                else { VoiceSettingsChange::Output(selected) })
+        }
+        other => other,
+    };
     let out = match intent {
         Intent::Confirmed(Confirm::Start(CallTarget::Friend(id)))
             if can_start(state, CallTarget::Friend(id)) =>
@@ -181,8 +194,12 @@ fn settings_allowed(state: &State, change: &VoiceSettingsChange) -> bool {
     match change {
         Input(selected) | Output(selected) => {
             let input = matches!(change, Input(_));
-            let current = if input { &old.input } else { &old.output };
-            selected != current && call.is_none_or(|c| c.phase == CallPhase::InCall)
+            // Selecting the saved preference is an explicit reopen, not a
+            // no-op. Never target a stale inventory or queue two same-direction opens.
+            old.readback.inventory_revision.is_some()
+                && old.readback.device(input).pending.as_ref().is_none_or(|(ticket, _)|
+                    ticket.session != session || ticket.call != call_scope(state))
+                && call.is_none_or(|c| c.phase == CallPhase::InCall)
                 && state.voice_devices.as_ref().is_some_and(|(ins, outs)| {
                     let list = if input { ins } else { outs };
                     selected.as_ref().map_or_else(|| !list.is_empty(), |id|
@@ -208,6 +225,7 @@ struct Panel {
     width: f32,
     y: f32,
     scale: f32,
+    input_blocked: bool,
 }
 
 impl Panel {
@@ -215,7 +233,7 @@ impl Panel {
         let scale = steam_views_scale(bp, ui, f);
         let pad = f.pad.min(f.view.width() * 0.08);
         Self { left: f.view.left() + pad, width: (f.view.width() - 2.0 * pad).max(1.0),
-            y: top + 12.0 * scale, scale }
+            y: top + 12.0 * scale, scale, input_blocked: false }
     }
 
     fn text(&mut self, ui: &Ui, label: &str, heading: bool) {
@@ -252,7 +270,7 @@ impl Panel {
             pos2(plus.left() - 8.0 * s, r.bottom()));
         let visible = ui.clip_rect().intersect(rail);
         let track = rail.shrink2(vec2(10.0 * s, 0.0));
-        let response = (enabled && visible.is_positive() && track.width() > 1.0)
+        let response = (enabled && !self.input_blocked && visible.is_positive() && track.width() > 1.0)
             .then(|| ui.interact(visible, id.with("track"), egui::Sense::click_and_drag()));
         let candidate = response.as_ref().and_then(|hit| hit.interact_pointer_pos())
             .filter(|p| visible.contains(*p)).map(|p|
@@ -270,7 +288,7 @@ impl Panel {
                 &format!("{:.0}%", shown * 100.0), w::font_medium(14.0 * s),
                 SpPalette::HIGH_EMPHASIS, rail.width());
         }
-        if !enabled { return None; }
+        if !enabled || self.input_blocked { return None; }
         let down = sp_row_action(ui, &mut bp.focus, id.with("down"), minus, ui.clip_rect(),
             "−", None, None, false, s).activated;
         let up = sp_row_action(ui, &mut bp.focus, id.with("up"), plus, ui.clip_rect(),
@@ -287,7 +305,7 @@ impl Panel {
             .max(paint::MIN_HIT_TARGET_PX);
         let rect = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, height));
         self.y += height + 5.0 * self.scale;
-        if enabled && ui.is_enabled() {
+        if enabled && ui.is_enabled() && !self.input_blocked {
             sp_row_action(ui, &mut bp.focus, id, rect, ui.clip_rect(), title, detail, value, danger, self.scale)
                 .activated && ui.input(|input| input.raw.focused)
         } else {
@@ -330,6 +348,56 @@ fn confirm_allowed(state: &State, action: Confirm, live_room: impl Fn(VoiceRoomT
     }
 }
 
+/// A local picker is bound to one visit, direction, call, and inventory
+/// presentation. An old focus/pointer edge cannot apply a new list entry.
+#[derive(Clone, Copy)]
+struct DevicePicker {
+    view: View,
+    visit: u64,
+    session: VoiceSessionScope,
+    call: Option<VoiceCallScope>,
+    input: bool,
+    inventory: u64,
+    origin: Id,
+    opened: u64,
+    armed: u64,
+    seen: u64,
+    page: Option<usize>,
+}
+
+impl DevicePicker {
+    fn same_visit(self, view: View, session: Option<VoiceSessionScope>, visit: u64, frame: u64) -> bool {
+        self.view == view && Some(self.session) == session && self.visit == visit
+            && (frame == self.seen || frame == self.seen.saturating_add(1))
+    }
+
+    fn current(self, state: &State) -> bool {
+        session_scope(state) == Some(self.session)
+            && state.voice_settings.readback.session == Some(self.session)
+            && state.voice_settings.readback.inventory_revision == Some(self.inventory)
+            && state.voice_devices.as_ref().is_some_and(|(inputs, outputs)| {
+                !(if self.input { inputs } else { outputs }).is_empty()
+            })
+            && call_scope(state) == self.call
+            && state.voice.call.is_some() == self.call.is_some()
+            && state.voice.call.as_ref().is_none_or(|call| call.phase == CallPhase::InCall)
+    }
+
+    fn can_apply(self, frame: u64, state: &State) -> bool {
+        frame > self.armed && frame == self.seen && self.current(state)
+    }
+
+    fn id(self, key: impl std::hash::Hash + std::fmt::Debug) -> Id {
+        voice_id(("device-choice", self.session, self.view, self.visit, self.call, self.input,
+            self.inventory, self.opened, self.page, key))
+    }
+}
+
+fn return_to_row(bp: &mut BigPicture, origin: Id) {
+    bp.preferred = Some(origin);
+    bp.focus.current = bp.preferred;
+}
+
 // One UI visit and one authenticated session. No consent survives page
 // departure, disabled content, loss of window focus or a new call generation.
 struct Controls {
@@ -339,6 +407,8 @@ struct Controls {
     visit: u64,
     key: Id,
     pending: Option<Pending>,
+    device_picker: Option<DevicePicker>,
+    block_panel: bool,
     intent: Option<Intent>,
     enabled: bool,
 }
@@ -349,6 +419,19 @@ pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
     owner: VoiceSessionScope, visit: u64) -> bool {
     let key = voice_id("confirmation");
     let frame = ctx.cumulative_frame_nr();
+    let picker = ctx.data_mut(|d| {
+        let key = voice_id("device-picker");
+        let p = d.get_temp::<DevicePicker>(key)?;
+        if !p.same_visit(p.view, Some(owner), visit, frame) { return None; }
+        d.remove::<DevicePicker>(key);
+        d.insert_temp(voice_id("device-picker-dismissed"), frame);
+        Some(p)
+    });
+    if let Some(picker) = picker {
+        return_to_row(bp, picker.origin);
+        ctx.request_repaint();
+        return true;
+    }
     let pending = ctx.data_mut(|d| {
         let p = d.get_temp::<Pending>(key)?;
         if !p.valid(p.view, Some(owner), visit, frame) { return None; }
@@ -362,7 +445,7 @@ pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
 }
 
 impl Controls {
-    fn new(bp: &BigPicture, ui: &Ui, f: &Frame, view: View) -> Self {
+    fn new(bp: &mut BigPicture, ui: &Ui, f: &Frame, view: View) -> Self {
         let frame = ui.ctx().cumulative_frame_nr();
         let visit = bp.page_focus_epoch;
         let key = voice_id("confirmation");
@@ -381,12 +464,25 @@ impl Controls {
             }
         }
         if let Some(p) = pending.as_mut() { p.seen_frame = frame; }
-        Self { view, session, frame, visit, key, pending, intent: None, enabled }
+        let (old_picker, dismissed) = ui.ctx().data(|d| (
+            d.get_temp::<DevicePicker>(voice_id("device-picker")),
+            d.get_temp::<u64>(voice_id("device-picker-dismissed")) == Some(frame),
+        ));
+        let from_this_visit = old_picker.filter(|p| p.same_visit(view, session, visit, frame));
+        let mut device_picker = from_this_visit.filter(|p| pending.is_none() && p.current(&f.app.state));
+        if let Some(p) = device_picker.as_mut() { p.seen = frame; }
+        if let Some(p) = from_this_visit.filter(|_| device_picker.is_none()) {
+            return_to_row(bp, p.origin);
+        }
+        // No fall-through to newly exposed rows on invalidation or B,
+        // including a picker retired by a different account/call visit.
+        let block_panel = old_picker.is_some() || dismissed;
+        Self { view, session, frame, visit, key, pending, device_picker, block_panel, intent: None, enabled }
     }
 
     fn activate(&mut self, bp: &mut BigPicture, origin: Id, action: Confirm) {
         let Some(session) = self.session else { return };
-        if self.pending.is_some() || self.intent.is_some() { return; }
+        if self.pending.is_some() || self.device_picker.is_some() || self.block_panel || self.intent.is_some() { return; }
         self.pending = Some(Pending { view: self.view, session, action,
             visit: self.visit, armed_frame: self.frame, seen_frame: self.frame, origin });
         bp.preferred = Some(voice_id("confirm-cancel"));
@@ -394,9 +490,23 @@ impl Controls {
     }
 
     fn choose(&mut self, intent: Intent) {
-        if self.session.is_some() && self.pending.is_none() && self.intent.is_none() {
+        if self.session.is_some() && self.pending.is_none() && self.device_picker.is_none()
+            && !self.block_panel && self.intent.is_none() {
             self.intent = Some(intent);
         }
+    }
+
+    fn open_devices(&mut self, ui: &Ui, state: &State, input: bool, origin: Id) {
+        let (Some(session), Some(inventory)) = (self.session, state.voice_settings.readback.inventory_revision)
+            else { return };
+        if self.pending.is_some() || self.intent.is_some() || self.device_picker.is_some() || self.block_panel { return; }
+        let picker = DevicePicker { view: self.view, visit: self.visit, session,
+            call: call_scope(state), input, inventory, origin, opened: self.frame, armed: self.frame,
+            seen: self.frame, page: None };
+        if !picker.current(state) { return; }
+        self.device_picker = Some(picker);
+        self.block_panel = true;
+        ui.ctx().request_repaint();
     }
 
     fn confirmation(&mut self, panel: &mut Panel, bp: &mut BigPicture, ui: &Ui, f: &Frame) {
@@ -440,9 +550,25 @@ impl Controls {
 
     fn finish(self, ui: &Ui, f: &mut Frame) {
         // No automatic action from rendering, returning focus, or settings readback.
-        ui.ctx().data_mut(|d| match self.pending {
-            Some(p) => { d.insert_temp(self.key, p); }
-            None => { d.remove::<Pending>(self.key); }
+        let live_session = self.session.filter(|session| {
+            self.enabled && session_scope(&f.app.state) == Some(*session)
+        });
+        let pending = self.pending.filter(|p| p.valid(self.view, live_session, self.visit, self.frame));
+        let picker = self.device_picker.filter(|p| {
+            pending.is_none() && self.intent.is_none()
+                && p.same_visit(self.view, live_session, self.visit, self.frame)
+                && p.current(&f.app.state)
+        });
+        ui.ctx().data_mut(|d| {
+            match pending {
+                Some(p) => { d.insert_temp(self.key, p); }
+                None => { d.remove::<Pending>(self.key); }
+            }
+            let key = voice_id("device-picker");
+            match picker {
+                Some(p) => { d.insert_temp(key, p); }
+                None => { d.remove::<DevicePicker>(key); }
+            }
         });
         if let (true, Some(session), Some(intent)) = (self.enabled, self.session, self.intent) {
             let dispatch_key = voice_id("last-dispatched-frame");
@@ -576,25 +702,164 @@ fn devices(entries: &[AudioDevice]) -> Vec<(Option<String>, String)> {
     let mut out = vec![(None, t!("System default").to_string())];
     let mut counts = std::collections::HashMap::new();
     for entry in entries { *counts.entry(&entry.id).or_insert(0usize) += 1; }
-    for entry in entries {
-        if !entry.id.is_empty() && counts.get(&entry.id) == Some(&1) {
-            out.push((Some(entry.id.clone()), entry.name.clone()));
+    let mut unique: Vec<_> = entries.iter().filter(|entry| !entry.id.is_empty()
+        && counts.get(&entry.id) == Some(&1)).collect();
+    // Stable ordinals distinguish equal names without exposing backend IDs.
+    unique.sort_by(|a,b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+    let mut start = 0;
+    while start < unique.len() {
+        let name = &unique[start].name;
+        let end = start + unique[start..].iter().take_while(|entry| &entry.name == name).count();
+        let label = if name.is_empty() { t!("Audio device") } else { name.as_str() };
+        for (index, entry) in unique[start..end].iter().enumerate() {
+            out.push((Some(entry.id.clone()), if end - start > 1 { format!("{label} ({})", index + 1) }
+                else { label.to_string() }));
         }
+        start = end;
     }
     out
 }
 
-fn settings_row(bp: &mut BigPicture, ui: &Ui, panel: &mut Panel, scope: VoiceSessionScope,
-    key: &'static str, selected: &Option<String>, list: &[AudioDevice], enabled: bool) -> Option<Option<String>> {
+fn device_label<'a>(options: &'a [(Option<String>, String)], selected: &Option<String>) -> &'a str {
+    options.iter().find(|(id, _)| id == selected).map_or(t!("Current selection unavailable"), |(_, name)| name)
+}
+
+fn device_row(bp: &mut BigPicture, ui: &Ui, panel: &mut Panel, controls: &mut Controls,
+    state: &State, input: bool, list: &[AudioDevice], enabled: bool) {
+    let Some(session) = controls.session else { return };
     let options = devices(list);
-    let selected_index = options.iter().position(|(id, _)| id == selected);
-    let label = if key == "input" { t!("Microphone") } else { t!("Speakers or headphones") };
-    let current = selected_index.map_or(t!("Current selection unavailable"), |i| options[i].1.as_str());
-    let next = selected_index.map_or(0, |i| (i + 1) % options.len());
-    let change = panel.row(bp, ui, voice_id((scope, key)), label, Some(t!("Select next device")),
-        Some(current), false, enabled && !list.is_empty()
-            && (options.len() > 1 || selected_index.is_none()));
-    (change && selected_index != Some(next)).then(|| options[next].0.clone())
+    let settings = &state.voice_settings;
+    let readback = settings.readback.device(input);
+    let call = call_scope(state);
+    let ticket_current = |ticket: VoiceSettingsTicket| ticket.session == session && ticket.call == call;
+    let selected = if input { &settings.input } else { &settings.output };
+    let pending = readback.pending.as_ref().filter(|(ticket, _)| ticket_current(*ticket));
+    let title = if input { t!("Microphone") } else { t!("Speakers or headphones") };
+    let reported_unavailable = state.voice.call.as_ref().is_some_and(|c|
+        if input { c.mic_problem.is_some() } else { c.speaker_problem.is_some() });
+    let verified_name = readback.verified_route.as_ref()
+        .filter(|(scope, _)| Some(*scope) == call && !reported_unavailable)
+        .map(|(_, id)| device_label(&options, &Some(id.clone())));
+    let detail = if let Some((_, target)) = pending {
+        format!("{}: {}", t!("Pending"), device_label(&options, target))
+    } else if reported_unavailable {
+        t!("Unavailable").to_owned()
+    } else if let Some(name) = verified_name {
+        format!("{}: {name}", t!("Confirmed device"))
+    } else if list.is_empty() || !options.iter().any(|(id, _)| id == selected) {
+        t!("Current selection unavailable").to_owned()
+    } else {
+        t!("Select device").to_owned()
+    };
+    let origin = voice_id((session, if input { "input" } else { "output" }));
+    if panel.row(bp, ui, origin, title, Some(&detail), Some(device_label(&options, selected)), false,
+        enabled && pending.is_none() && !list.is_empty()) {
+        controls.open_devices(ui, state, input, origin);
+    }
+    if pending.is_none()
+        && let Some(receipt) = readback.receipt.as_ref().filter(|r| ticket_current(r.ticket))
+    {
+        let label = match receipt.outcome {
+            VoiceSettingsOutcome::Unavailable => Some(t!("Device or stream unavailable. Kept the previous setting.")),
+            VoiceSettingsOutcome::Stale => Some(t!("Voice settings changed. Review and try again.")),
+            VoiceSettingsOutcome::Invalid => Some(t!("This voice setting is unavailable.")),
+            VoiceSettingsOutcome::Preference => Some(t!("Selected for the next voice connection.")),
+            VoiceSettingsOutcome::Applied => None,
+        };
+        if let Some(label) = label { panel.text(ui, label, false); }
+    }
+}
+
+fn device_option(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id,
+    text: &str, selected: bool, scale: f32) -> bool {
+    let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+    let p = ui.painter_at(rect.intersect(clip));
+    let color = if hit.focused {
+        bp.focus.hide_ring();
+        p.rect_filled(rect, 0.0, SpPalette::FOCUS_BG);
+        egui::Color32::from_rgb(14, 20, 27)
+    } else {
+        p.rect_filled(rect, 0.0, SpPalette::GREYNEUTRAL_5);
+        SpPalette::GREYNEUTRAL_11
+    };
+    let pad = 14.0 * scale;
+    let font = w::font_medium(16.0 * scale);
+    paint::line(&p, rect.left_center() + vec2(pad, 0.0), egui::Align2::LEFT_CENTER,
+        text, font.clone(), color, (rect.width() - (if selected { 3.5 } else { 2.0 }) * pad).max(1.0));
+    if selected {
+        paint::line(&p, rect.right_center() - vec2(pad, 0.0), egui::Align2::RIGHT_CENTER,
+            "✓", font, color, pad.max(1.0));
+    }
+    hit.activated && ui.input(|input| input.raw.focused)
+}
+
+fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mut Controls, scale: f32) {
+    let Some(mut picker) = controls.device_picker else { return };
+    let state = &frame.app.state;
+    let Some((inputs, outputs)) = state.voice_devices.as_ref() else { return };
+    let options = devices(if picker.input { inputs } else { outputs });
+    let current = if picker.input { &state.voice_settings.input } else { &state.voice_settings.output };
+    let clip = frame.view.intersect(ui.clip_rect());
+    if !clip.is_positive() { return; }
+    let step = (48.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+    let per_page = ((clip.height() / step).floor() as usize).saturating_sub(4).clamp(1, 8);
+    let pages = options.len().div_ceil(per_page);
+    let current_index = options.iter().position(|(id, _)| id == current).unwrap_or(0);
+    let first = picker.page.is_none();
+    let page = picker.page.unwrap_or(current_index / per_page).min(pages - 1);
+    if picker.page.is_some_and(|old| old != page) { picker.armed = controls.frame; }
+    picker.page = Some(page);
+    let items = &options[page * per_page..((page + 1) * per_page).min(options.len())];
+    let nav = (page > 0) as usize + (page + 1 < pages) as usize;
+    let gap = 2.0 * scale;
+    let height = step * (items.len() + nav + 1) as f32 + gap;
+    let width = (280.0 * scale).min(clip.width() * 0.85);
+    let rect = Rect::from_center_size(clip.center(), vec2(width, height));
+    ui.painter_at(clip).rect_filled(clip, 0.0, egui::Color32::from_black_alpha(190));
+    let mut top = rect.top();
+    let mut next_rect = || {
+        let row = Rect::from_min_size(pos2(rect.left(), top), vec2(width, step));
+        top += step;
+        row
+    };
+    if first {
+        let index = current_index.saturating_sub(page * per_page).min(items.len() - 1);
+        return_to_row(bp, picker.id(("endpoint", &items[index].0)));
+    }
+    let mut selected = None;
+    let mut move_page = None;
+    let accept = picker.can_apply(controls.frame, state);
+    if page > 0 && device_option(bp, ui, next_rect(), clip, picker.id("previous"), t!("Previous"), false, scale) {
+        move_page = Some(page - 1);
+    }
+    for (id, name) in items {
+        if device_option(bp, ui, next_rect(), clip, picker.id(("endpoint", id)), name, id == current, scale)
+            && selected.is_none() {
+            selected = Some(id.clone());
+        }
+    }
+    if page + 1 < pages && device_option(bp, ui, next_rect(), clip, picker.id("next"), t!("Next"), false, scale) {
+        move_page = Some(page + 1);
+    }
+    let cancel = device_option(bp, ui, next_rect().translate(vec2(0.0, gap)), clip,
+        picker.id("cancel"), t!("Cancel"), false, scale);
+    if accept && cancel {
+        controls.device_picker = None;
+        return_to_row(bp, picker.origin);
+    } else if let Some(next) = move_page.filter(|_| accept) {
+        picker.page = Some(next);
+        picker.armed = controls.frame;
+        controls.device_picker = Some(picker);
+        return_to_row(bp, picker.id(("endpoint", &options[next * per_page].0)));
+        ui.ctx().request_repaint();
+    } else if let Some(selected) = selected.filter(|_| accept) {
+        controls.device_picker = None;
+        controls.intent = Some(Intent::Device { input: picker.input, selected,
+            inventory: picker.inventory, call: picker.call });
+        return_to_row(bp, picker.origin);
+    } else {
+        controls.device_picker = Some(picker);
+    }
 }
 
 fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls: &mut Controls) {
@@ -607,7 +872,8 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
     let observed = ui.ctx().data(|d| d.get_temp::<(View, u64, VoiceSettingsTicket)>(voice_id("settings-request")));
     if let Some((_, _, ticket)) = observed.filter(|(view, visit, ticket)|
         *view == controls.view && *visit == controls.visit && ticket.session == session && ticket.call == call_scope(state))
-        && let Some(receipt) = s.readback.receipt.as_ref().filter(|r| r.ticket == ticket)
+        && let Some(receipt) = s.readback.receipt.as_ref().filter(|r| r.ticket == ticket
+            && !matches!(&r.change, VoiceSettingsChange::Input(_) | VoiceSettingsChange::Output(_)))
     {
         match receipt.outcome {
             VoiceSettingsOutcome::Unavailable => panel.text(ui, t!("Device or stream unavailable. Kept the previous setting."), false),
@@ -620,20 +886,16 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
     if panel.row(bp, ui, voice_id((session, "devices")), t!("Look for devices again"), None, None, false, enabled) {
         controls.choose(Intent::Devices);
     }
-    if let Some((inputs, outputs)) = state.voice_devices.as_ref() {
-        // Revoke first before changing input. Device preference itself grants nothing.
+    if let Some((inputs, outputs)) = state.voice_devices.as_ref()
+        && s.readback.inventory_revision.is_some() {
         let live = state.voice.call.as_ref().is_none_or(|call| call.phase == CallPhase::InCall);
         if inputs.is_empty() { panel.text(ui, t!("No microphone devices found"), false); }
         if outputs.is_empty() { panel.text(ui, t!("No output devices found"), false); }
-        if let Some(value) = settings_row(bp, ui, panel, session, "input", &s.input, inputs, enabled && live && scope_ready) {
-            controls.choose(Intent::Settings(VoiceSettingsChange::Input(value)));
-        }
+        device_row(bp, ui, panel, controls, state, true, inputs, enabled && live && scope_ready);
         if state.voice.call.as_ref().is_some_and(|c| !c.muted) {
             panel.text(ui, t!("Changing microphones revokes microphone permission for this call."), false);
         }
-        if let Some(value) = settings_row(bp, ui, panel, session, "output", &s.output, outputs, enabled && live && scope_ready) {
-            controls.choose(Intent::Settings(VoiceSettingsChange::Output(value)));
-        }
+        device_row(bp, ui, panel, controls, state, false, outputs, enabled && live && scope_ready);
     } else {
         panel.text(ui, t!("Device list unavailable. Select refresh to retry."), false);
         for (key, label, selected) in [("input", t!("Microphone"), &s.input),
@@ -698,6 +960,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, fr
 pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, view: View) -> f32 {
     let mut panel = Panel::new(bp, ui, f, top);
     let mut controls = Controls::new(bp, ui, f, view);
+    panel.input_blocked = controls.block_panel;
     let state = &f.app.state;
     panel.text(ui, match view { View::Friend(_) => t!("Voice chat"), View::Group(_) => t!("Voice channels") }, true);
     if session_scope(state).is_none() || f.app.demo {
@@ -789,6 +1052,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         }
     }
     settings(bp, ui, f, &mut panel, &mut controls);
+    draw_device_picker(bp, ui, f, &mut controls, panel.scale);
     controls.finish(ui, f);
     (panel.y - top + 24.0 * panel.scale).max(f.view.height())
 }
@@ -917,6 +1181,79 @@ mod tests {
             Some(Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings { ticket, .. }))
                 if ticket.session == session && ticket.call.is_none() && ticket.revision == 4 && ticket.request != 0));
     }
+    fn w17_state(target: CallTarget) -> (State, VoiceSessionScope, VoiceCallScope) {
+        let session = VoiceSessionScope { account: 7, epoch: 3 };
+        let call = VoiceCallScope { session, generation: 9, target };
+        let mut state = State::default();
+        state.link = client::Link::Online;
+        state.steam_id = 7;
+        state.voice_session_scope = Some(session);
+        state.voice_call_scope = Some(call);
+        state.voice.call = Some(Call { target, phase: CallPhase::InCall, people: Vec::new(), muted: true,
+            deaf: false, mic_problem: None, speaker_problem: None });
+        let endpoints = || ["a", "b", "c"].into_iter()
+            .map(|id| AudioDevice { id: id.into(), name: "Same name".into() }).collect();
+        state.voice_devices = Some((endpoints(), endpoints()));
+        state.voice_settings.input = Some("a".into());
+        state.voice_settings.output = Some("a".into());
+        state.voice_settings.readback.session = Some(session);
+        state.voice_settings.readback.revision = 5;
+        state.voice_settings.readback.inventory_revision = Some(5);
+        (state, session, call)
+    }
+
+    #[test]
+    fn ui_w17_picker_retries_same_preference_and_reaches_alternatives_in_both_call_views() {
+        for target in [CallTarget::Friend(9), CallTarget::Room { group: 11, room: 12 }] {
+            let (state, session, call) = w17_state(target);
+            for input in [true, false] {
+                for id in [Some("b"), Some("a"), Some("c"), None] {
+                    let selected = id.map(str::to_owned);
+                    let cmd = route(&state, session, Intent::Device { input, selected: selected.clone(),
+                        inventory: 5, call: Some(call) }, |_| false);
+                    let criterion = if input { VoiceSettingsChange::Input(selected) }
+                        else { VoiceSettingsChange::Output(selected) };
+                    assert!(matches!(cmd, Some(Command::VoiceSessionScoped(actual,
+                        VoiceOp::ChangeSettings { ticket, change }))
+                        if actual == session && ticket.session == session && ticket.call == Some(call)
+                            && ticket.revision == 5 && change == criterion));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ui_w17_picker_rejects_old_frame_list_hotplug_and_account_handoff() {
+        let (mut state, session, call) = w17_state(CallTarget::Friend(9));
+        let view = View::Friend(Some(9));
+        let picker = DevicePicker { view, visit: 2, session, call: Some(call), input: false, inventory: 5,
+            origin: voice_id("test-origin"), opened: 4, armed: 4, seen: 5, page: Some(0) };
+        let options = devices(&state.voice_devices.as_ref().unwrap().1);
+        assert_ne!(options[1].1, options[2].1);
+        assert!(!picker.can_apply(4, &state));
+        assert!(picker.can_apply(5, &state));
+        assert!(picker.same_visit(view, Some(session), 2, 6));
+        assert!(!picker.same_visit(view, Some(session), 2, 7));
+        assert!(!picker.same_visit(view, Some(session), 3, 5));
+
+        state.voice_devices.as_mut().unwrap().1[1].id = "replacement".into();
+        state.voice_settings.readback.revision = 6;
+        state.voice_settings.readback.inventory_revision = Some(6);
+        assert!(!picker.can_apply(5, &state));
+        let fresh = DevicePicker { inventory: 6, ..picker };
+        assert_ne!(picker.id(("endpoint", Some("a"))), fresh.id(("endpoint", Some("a"))));
+        let pick = |selected: &str, inventory| Intent::Device { input: false,
+            selected: Some(selected.into()), inventory, call: Some(call) };
+        assert!(route(&state, session, pick("replacement", 5), |_| false).is_none());
+        assert!(route(&state, session, pick("b", 6), |_| false).is_none());
+        assert!(route(&state, session, pick("replacement", 6), |_| false).is_some());
+        let newer = VoiceSessionScope { epoch: session.epoch + 1, ..session };
+        state.voice_session_scope = Some(newer);
+        assert!(!picker.same_visit(view, Some(newer), 2, 5));
+        assert!(!fresh.current(&state) && !fresh.can_apply(5, &state));
+        assert!(route(&state, session, pick("replacement", 6), |_| false).is_none());
+    }
+
     #[test]
     fn ui_w08_voice_no_fabricated_devices_and_bounded_volume() {
         let list = devices(&[
