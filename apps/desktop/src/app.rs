@@ -1937,6 +1937,15 @@ struct SteamHandoffNotice {
     by_preference: bool,
 }
 
+struct DrawnSteamHandoff {
+    exit: bool,
+    owner: model::SteamId,
+    app_id: model::AppId,
+    request_id: u64,
+    modal: egui::ModalResponse<(egui::Response, egui::Response)>,
+    focus_accent: egui::Color32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct ActiveSteamHandoff {
     owner: model::SteamId,
@@ -5615,12 +5624,14 @@ impl SteamApp {
         self.steam_handoffs = keep;
     }
 
-    fn steam_handoff_notice(&mut self, ctx: &egui::Context, input: handoff::Input) {
+    fn draw_steam_handoff_notice(
+        &self, ctx: &egui::Context, input: &mut handoff::Input,
+    ) -> Option<DrawnSteamHandoff> {
         use i18n::t;
         use ui::widgets as w;
         let steam_modal = use_steam_modal(self.bigpicture.active, ctx);
-        let Some(notice) = self.steam_handoffs.front_mut() else { return };
-        let SteamHandoffNotice { app_id, request_id, .. } = *notice;
+        let notice = self.steam_handoffs.front()?;
+        let SteamHandoffNotice { app_id, request_id, owner, .. } = *notice;
         let title = self.state.app_name(app_id).filter(|s| !s.is_empty()).map(|s| s.to_string())
             .unwrap_or_else(|| t!("App {id}", id = app_id));
         let exit = notice.exit;
@@ -5643,32 +5654,66 @@ impl SteamApp {
             let cancel = if exit { t!("Keep Steam open") } else { t!("Cancel") };
             let action = if exit { t!("Checked, exit Steam") } else { t!("Open Steam this time") };
             let detail = (!exit).then(|| t!("Steam may show its window and sync cloud saves. Approval applies only to this launch."));
-            let modal = draw_handoff_modal(ctx, modal_id, heading, &message, detail, cancel, action);
+            let modal = draw_handoff_modal(ctx, modal_id, heading, &message, detail, cancel, action, input);
             (modal, SpPalette::FOCUS_BG)
         } else {
             let theme = &self.prefs.theme;
+            let viewport = ctx.content_rect();
             let modal = w::modal(ctx, modal_id).show(ctx, |ui| {
-                ui.set_width(480.0);
+                // The themed desktop fallback uses the same bounded review
+                // model while keeping its own styles and button sizing.
+                let width = (viewport.width() - 72.0).clamp(1.0, 480.0);
+                ui.set_width(width);
+                let top = ui.cursor().top();
                 let heading = if exit { t!("Exit the official Steam client?") } else { t!("Open the official Steam client?") };
-                ui.label(w::text_bold(heading, 20.0, theme.text));
+                ui.add(egui::Label::new(w::text_bold(heading, 20.0, theme.text)).wrap());
                 ui.add_space(10.0);
-                ui.add(egui::Label::new(w::text(message, 16.0, theme.text_dim)).wrap());
-                if !exit {
-                    ui.add_space(8.0);
-                    ui.add(egui::Label::new(w::text(t!("Steam may show its window and sync cloud saves. Approval applies only to this launch."), 14.0, theme.text_dim)).wrap());
-                }
+                let cancel = if exit { t!("Keep Steam open") } else { t!("Cancel") };
+                let action = if exit { t!("Checked, exit Steam") } else { t!("Open Steam this time") };
+                let pad = theme.native_metrics.map_or(16.0, |m| m.padding[1].max(m.padding[3]));
+                let gap = ui.spacing().item_spacing;
+                let width_of = |label: &str| {
+                    ui.painter().layout_no_wrap(label.to_owned(), w::font_medium(13.5), theme.text).size().x + 2.0 * pad
+                };
+                let stacked = width_of(cancel) + width_of(action) + gap.x > width;
+                let row_h = theme.native_metrics.map_or(34.0, |m| m.min_height.max(34.0));
+                let footer_h = if stacked { 2.0 * row_h + gap.y } else { row_h };
+                let body_h = viewport.height() - 72.0 - (ui.cursor().top() - top) - footer_h - 14.0 - 3.0 * gap.y;
+                handoff::review_body(ui, body_h, input, |ui| {
+                    ui.add(egui::Label::new(w::text(message, 16.0, theme.text_dim)).wrap());
+                    if !exit {
+                        ui.add_space(8.0);
+                        ui.add(egui::Label::new(w::text(t!("Steam may show its window and sync cloud saves. Approval applies only to this launch."), 14.0, theme.text_dim)).wrap());
+                    }
+                });
                 ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    let cancel = if exit { t!("Keep Steam open") } else { t!("Cancel") };
-                    let action = if exit { t!("Checked, exit Steam") } else { t!("Open Steam this time") };
+                let can_review = ui.is_visible() && ui.opacity() >= 0.99 && body_h >= 16.0;
+                let buttons = |ui: &mut egui::Ui| {
                     let back = w::button(ui, theme, None, cancel, w::Kind::Secondary, w::Size::Md);
-                    let open = w::button(ui, theme, None, action, w::Kind::Primary, w::Size::Md);
+                    let open = ui.add_enabled_ui(can_review, |ui| {
+                        w::button(ui, theme, None, action, w::Kind::Primary, w::Size::Md)
+                    }).inner;
                     (back, open)
-                }).inner
+                };
+                if stacked { ui.vertical(buttons).inner } else { ui.horizontal(buttons).inner }
             });
             (modal, theme.accent)
         };
-        let Some(allow) = notice.consent.decide_for_request(request_id, input, &modal, focus_accent) else { return };
+        Some(DrawnSteamHandoff { exit, owner, app_id, request_id, modal, focus_accent })
+    }
+
+    fn decide_steam_handoff(
+        &mut self, ctx: &egui::Context, input: handoff::Input, drawn: DrawnSteamHandoff,
+    ) {
+        // Later UI can overlay this modal, and later actions can retire the
+        // notice. Resolve only after the root pass has registered its paint.
+        let Some(notice) = self.steam_handoffs.front_mut().filter(|notice| {
+            notice.exit == drawn.exit && notice.owner == drawn.owner
+                && notice.app_id == drawn.app_id && notice.request_id == drawn.request_id
+        }) else { return };
+        let Some(allow) = notice.consent.decide_for_request(
+            drawn.request_id, input, &drawn.modal, drawn.focus_accent,
+        ) else { return };
         let notice = self.steam_handoffs.pop_front().unwrap();
         self.resolve_steam_handoff(notice, allow);
         ctx.request_repaint();
@@ -8088,10 +8133,12 @@ impl eframe::App for SteamApp {
             client: &self.client,
             actions: &mut actions,
         };
+        let mut handoff = handoff;
+        let mut drawn_handoff = None;
         if signed_in {
             self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs_for(ui, cx, big_picture));
-            if let Some(input) = handoff {
-                self.steam_handoff_notice(&ctx, input);
+            if let Some(input) = handoff.as_mut() {
+                drawn_handoff = self.draw_steam_handoff_notice(&ctx, input);
             } else if !self.anti_cheat_notices.is_empty() {
                 self.anti_cheat_notice(&ctx);
             } else if bp_failure {
@@ -8145,6 +8192,9 @@ impl eframe::App for SteamApp {
                 crate::chrome::resize_grip(&ctx, &self.prefs.theme);
             }
             crate::chrome::border(&ctx, &self.prefs.theme);
+        }
+        if let Some((input, drawn)) = handoff.zip(drawn_handoff) {
+            self.decide_steam_handoff(&ctx, input, drawn);
         }
     }
 
