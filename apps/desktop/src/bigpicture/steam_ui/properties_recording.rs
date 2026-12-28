@@ -1,5 +1,5 @@
 {
-            use super::super::settings::game_input::recording_property_input::{
+            use super::super::settings::recording_property_input::{
                 RecordingPropertyInput, RecordingPropertyRow as Row, RecordingPropertyRows as Rows,
             };
             use super::super::system::recording::{RecordingManager, RecordingMode, RecordingState};
