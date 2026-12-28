@@ -15,7 +15,8 @@
 use super::super::perf_hud_layout::{HudLocale, PerfOverlayLevel};
 #[cfg(target_os = "linux")]
 use super::super::steam_skin::SpPalette;
-use super::super::steam_skin_panels::SteamSkinPalette;
+use super::super::steam_skin_panels::{QAM_CONTENT_PAD_X, SteamSkinPalette};
+use super::super::steam_ui::qam::performance::{DisabledToggleRow, PERFORMANCE_SETTINGS_SECTION_GAP};
 use super::super::system::armada_power::{
     self, ArmadaPowerError, ArmadaPowerProfile, ArmadaPowerTelemetry, ArgvCommand, GpuPolicyState,
 };
@@ -55,6 +56,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use ui::{icons, widgets as w};
+
+// Use distinct glyphs from the already bundled MIT Phosphor font. These
+// represent opposing passes, a shading grid, a clock, and thermal power,
+// rather than reusing the Performance tab's lightning mark.
+const FPS_TOGGLE_ICON: &str = icons::CHART_BAR;
+const TEARING_ICON: &str = icons::SWAP;
+const HALF_RATE_ICON: &str = icons::GRID;
+const GPU_CLOCK_ICON: &str = icons::CLOCK;
 
 fn telemetry_quantity(value: impl std::fmt::Display, unit: &str) -> String {
     format!("{value}\u{00A0}{unit}")
@@ -458,13 +467,13 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
 fn tearing_with_help(rows: &mut DrawerRows<'_>, step: Step, on: bool) -> Option<bool> {
     let item = qa_id("perf-profile-tearing");
     if !super::is_steam_skin(rows.ui.ctx()) {
-        return qa_toggle(rows, step, item, icons::LIGHTNING, t!("Allow tearing"), on);
+        return qa_toggle(rows, step, item, TEARING_ICON, t!("Allow tearing"), on);
     }
     rows.focus.mark_steppable(item);
     let rect = super::steam_qam_field_rect(rows, 48.0);
     let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
     let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
-    super::paint_steam_sp_toggle_row(rows.ui.painter(), rect, item, icons::LIGHTNING,
+    super::paint_steam_sp_toggle_row(rows.ui.painter(), rect, item, TEARING_ICON,
         t!("Allow tearing"), on, hit.focused, rows.s, &SteamSkinPalette::steam_deck_dark());
     let delta = super::qa_value_step(rows, step, item, rect, &hit);
     if let Some(response) = hit.response {
@@ -1659,7 +1668,7 @@ pub(super) fn native_phase_caption(phase: NativePerfPhase) -> &'static str {
         NativePerfPhase::Partial { .. } => t!("Only partly applied to this game"),
         NativePerfPhase::Rejected => t!("The current request was rejected"),
         NativePerfPhase::TimedOut => t!("The runtime response timed out"),
-        NativePerfPhase::Unavailable => t!("No verified provider for this game"),
+        NativePerfPhase::Unavailable => t!("Not available for this game"),
         NativePerfPhase::Delegated => t!("Managed by another renderer or launch option"),
         NativePerfPhase::Restored => t!("Original game settings restored"),
     }
@@ -1668,7 +1677,7 @@ pub(super) fn native_phase_caption(phase: NativePerfPhase) -> &'static str {
 // Paint the normal configuration shapes without claiming a stored value,
 // registering a mutation target, or talking to the runtime while loading.
 fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
-    reason: super::PerfUnavailableReason) -> bool {
+    native_system_power: bool, reason: super::PerfUnavailableReason) -> bool {
     use super::{qa_disabled_perf_choice, qa_disabled_perf_slider_with_reason, qa_unread_perf_toggle};
     qa_disabled_perf_slider_with_reason(rows, t!("Performance overlay level"),
         &[t!("Off"), "1", "2", "3", "4"], reason);
@@ -1683,15 +1692,17 @@ fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
 
     performance_settings_title(rows);
     qa_disabled_perf_slider_with_reason(rows, t!("FPS limit"), &["24", "120"], reason);
-    for (key, icon, label) in [
-        ("perf-profile-fps-disabled", icons::CHART_BAR, t!("Disable Frame Limit")),
-        ("perf-profile-tearing", icons::LIGHTNING, t!("Allow tearing")),
-        ("perf-profile-half-rate-shading", icons::SLIDERS, t!("Half-rate shading")),
-        ("perf-tdp-limit", icons::LIGHTNING, "TDP"),
-        ("perf-manual-gpu", icons::SLIDERS, t!("Manual GPU clock")),
+    for (icon, label) in [
+        (FPS_TOGGLE_ICON, t!("Disable Frame Limit")),
+        (TEARING_ICON, t!("Allow tearing")),
+        (HALF_RATE_ICON, t!("Half-rate shading")),
     ] {
-        qa_unread_perf_toggle(rows, qa_id(key), icon, label, reason);
+        disabled_native_toggle(rows, icon, label, None, reason.label());
     }
+    if native_system_power {
+        rows.note(native_tdp_note(false));
+    }
+    disabled_native_toggle(rows, GPU_CLOCK_ICON, t!("Manual GPU clock"), None, reason.label());
     qa_disabled_perf_choice(rows, icons::MONITOR, t!("Refresh rate"), reason);
     let modes = [ScalingMode::Auto, ScalingMode::Integer, ScalingMode::Fit,
         ScalingMode::Stretch, ScalingMode::Fill].map(scaling_mode_label);
@@ -1706,14 +1717,39 @@ fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
     basic
 }
 
-fn disabled_native_toggle(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str,
-    selected: bool, reason: &str) {
-    let rect = super::steam_qam_field_rect(rows, 48.0);
-    super::paint_steam_sp_toggle_row_with_reason(
-        &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
-        rect, qa_id(key), icon, label, selected, false, rows.s, &SteamSkinPalette::steam_deck_dark(),
-        Some(reason), rows.ui.opacity(),
-    );
+fn disabled_native_toggle(rows: &mut DrawerRows<'_>, icon: &str, label: &str,
+    selected: Option<bool>, reason: &str) {
+    let width = rows.span.span() + 2.0 * QAM_CONTENT_PAD_X * rows.s;
+    let body = DisabledToggleRow::measure(rows.ui.painter(), width, rows.s, icon, label, reason);
+    let rect = super::steam_qam_field_rect(rows, body.height());
+    let painter = rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect()
+        .intersect(rows.ui.clip_rect()).intersect(rows.clip));
+    body.paint(&painter, rect, icon, selected, rows.ui.opacity());
+}
+
+fn unavailable_half_rate_reason(native_build: bool, running: Option<AppId>,
+    selected: Option<AppId>, phase: NativePerfPhase) -> &'static str {
+    if !native_build {
+        t!("Unavailable on this platform")
+    } else if running.is_none() {
+        t!("Start a game first")
+    } else if running != selected {
+        t!("Return to game")
+    } else {
+        native_phase_caption(phase)
+    }
+}
+
+fn native_tdp_note(profile_available: bool) -> &'static str {
+    use armada_power::managed_limit::{power_limit_readout, PowerDomain, PowerLimitAvailability};
+    // An Odin system power limit is independent of GPU mode, battery draw,
+    // and the existing hardware presets. Never infer watts or an Off value.
+    match power_limit_readout(PowerDomain::System).availability {
+        PowerLimitAvailability::NoVerifiedProvider if profile_available =>
+            t!("Power limit unavailable. Try a performance profile instead."),
+        PowerLimitAvailability::NoVerifiedProvider =>
+            t!("System power limit unavailable"),
+    }
 }
 
 // ---- QAM Performance tab controller ----
@@ -3390,6 +3426,10 @@ impl Panel {
         });
         self.poll_background();
         self.ensure_loaded(isolated, f, rows.ui.ctx().clone());
+        // Only the native Odin Sway panel retains the device-specific system
+        // limit extension. This identifies the panel, not a writable mW provider.
+        let native_system_power = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && client::odin_sway_direct_resolution();
         let native_context = (!isolated && cfg!(target_os = "linux") && f.app.state.steam_id != 0)
             .then(|| f.app.state.playing.filter(|&app| app != 0).map(|app| NativePerfContext {
                 owner: f.app.state.steam_id,
@@ -3409,7 +3449,9 @@ impl Panel {
                 super::PerfUnavailableReason::ProfileLoading
             };
             if steam_skin {
-                let basic = unread_steam_profile(rows, active_app.is_some(), self.steam_basic_view, reason);
+                let basic = unread_steam_profile(
+                    rows, active_app.is_some(), self.steam_basic_view, native_system_power, reason,
+                );
                 if basic != self.steam_basic_view {
                     self.steam_basic_view = basic;
                     rows.ui.ctx().request_repaint();
@@ -3567,7 +3609,7 @@ impl Panel {
                         changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
                     }
                     if let Some(disabled) = qa_toggle(rows, step, qa_id("perf-profile-fps-disabled"),
-                        icons::CHART_BAR, t!("Disable Frame Limit"), current.is_none())
+                        FPS_TOGGLE_ICON, t!("Disable Frame Limit"), current.is_none())
                     {
                         if disabled {
                             self.last_limited_fps.insert(scope_key, chosen);
@@ -3606,33 +3648,38 @@ impl Panel {
                 else { !client::odin_sway_direct_resolution() && is_gamescope_session() };
             if half_rate_capable {
                 let edited = qa_toggle(rows, step, qa_id("perf-profile-half-rate-shading"),
-                    icons::SLIDERS, t!("Half-rate shading"), extra.half_rate_shading)
+                    HALF_RATE_ICON, t!("Half-rate shading"), extra.half_rate_shading)
                     .is_some_and(|next| self.update_active_extra(active_app, |e| e.half_rate_shading = next));
                 changed |= edited;
                 if steam_skin {
                     rows.note(native_phase_caption(if edited { NativePerfPhase::Selected } else { half_phase }));
                 }
             } else if steam_skin {
-                disabled_native_toggle(rows, "perf-profile-half-rate-shading", icons::SLIDERS,
-                    t!("Half-rate shading"), extra.half_rate_shading, native_phase_caption(half_phase));
-            } else if client::odin_sway_direct_resolution() {
-                rows.note(t!("Half-rate shading and scaling mode are unavailable in this session."));
+                let reason = unavailable_half_rate_reason(
+                    cfg!(target_os = "linux"), f.app.state.playing.filter(|&app| app != 0),
+                    active_app, half_phase,
+                );
+                // This is the saved choice, not a claim of active shading.
+                disabled_native_toggle(rows, HALF_RATE_ICON, t!("Half-rate shading"),
+                    Some(extra.half_rate_shading), reason);
             } else {
-                rows.note(t!("Half-rate shading and scaling mode require Gamescope (read-only on this session)."));
+                rows.note(t!("Half-rate shading and scaling mode are unavailable in this session."));
             }
 
             if steam_skin {
-                use armada_power::managed_limit::{power_limit_readout, PowerDomain, PowerLimitAvailability};
-                // The signed provider inquiry has no independent mW limit,
-                // hence no watt slider/lease even with live power telemetry.
-                let power = power_limit_readout(PowerDomain::System);
-                let reason = match power.availability {
-                    PowerLimitAvailability::NoVerifiedProvider => t!("No verified power-limit provider"),
-                };
-                disabled_native_toggle(rows, "perf-tdp-limit", icons::LIGHTNING, "TDP", false, reason);
                 use super::super::steam_ui::qam::performance::{gpu_exact_notch, gpu_notch_target, gpu_hz_label};
                 let view_owner = self.armada_owner(&f.app.state, active_app);
                 let sample = self.armada.current_for(view_owner, Instant::now());
+                let profile_available = !isolated
+                    && self.armada.apply.is_none()
+                    && !self.armada.apply_busy.load(Ordering::Acquire)
+                    && sample.and_then(ArmadaSample::preset).is_some();
+                if native_system_power {
+                    // Steam's conditional power-limit group belongs here,
+                    // before Manual GPU. Odin does not attest a limit provider,
+                    // so keep the native extension's status but no fake switch.
+                    rows.note(native_tdp_note(profile_available));
+                }
                 let observed_gpu = gpu_sample(sample.map(|sample| &sample.telemetry));
                 let capability = sample.and_then(|sample| sample.telemetry.gpu_capability.clone());
                 // A live read-only capability is still useful, but is not a
@@ -3663,7 +3710,7 @@ impl Panel {
                 self.gpu_target_picker.retain(picker_key.as_ref());
                 if can_write && !pending_gpu {
                     let targets = targets.expect("writable requires explicit exact set");
-                    let toggled = qa_toggle(rows, step, qa_id("perf-manual-gpu"), icons::SLIDERS,
+                    let toggled = qa_toggle(rows, step, qa_id("perf-manual-gpu"), GPU_CLOCK_ICON,
                         t!("Manual GPU clock"), configured.is_some() || self.gpu_target_picker.armed());
                     if let Some(on) = toggled {
                         if !on {
@@ -3739,47 +3786,42 @@ impl Panel {
                                 |cap| cap.generation == capability.generation && cap.writable_targets().is_some()))
                         && armada_power::retry_gpu_target(f.app.state.steam_id, app, f.app.state.playing_revision, capability)
                     { self.armada.invalidate_probe(); }
-                } else if pending_gpu {
-                    disabled_native_toggle(rows, "perf-manual-gpu", icons::SLIDERS, t!("Manual GPU clock"),
-                        configured.is_some(), t!("Waiting for hardware confirmation"));
-                    super::qa_disabled_perf_choice(rows, icons::SLIDERS, t!("GPU clock target"),
-                        super::PerfUnavailableReason::Busy);
-                } else if configured.is_some() {
-                    if qa_toggle(rows, step, qa_id("perf-manual-gpu"), icons::SLIDERS,
-                        t!("Manual GPU clock"), true) == Some(false) { configured = None; }
-                    rows.note(t!("You can remove the saved GPU override; removal does not claim a hardware change."));
+                } else if pending_gpu || configured.is_some() {
+                    release_only_gpu_rows(rows, step, &mut configured, pending_gpu);
                 } else {
-                    let id = qa_id("perf-manual-gpu");
-                    let rect = super::steam_qam_field_rect(rows, 48.0);
-                    let reason = if capability.is_none() { t!("GPU capabilities not confirmed") }
-                        else { t!("GPU write authorization not confirmed") };
-                    super::paint_steam_sp_toggle_row_with_reason(
-                        &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
-                        rect, id, icons::SLIDERS, t!("Manual GPU clock"),
-                        false, false, rows.s, &SteamSkinPalette::steam_deck_dark(), Some(reason), rows.ui.opacity());
+                    let reason = if capability.is_none() { t!("GPU settings unavailable") }
+                        else { t!("GPU write access unavailable") };
+                    // No observed target or write path does not mean
+                    // the GPU is in Auto; don't draw a selected Off end.
+                    disabled_native_toggle(rows, GPU_CLOCK_ICON, t!("Manual GPU clock"),
+                        None, reason);
                 }
-                // Report exact available kernel OPPs as read-only facts,
-                // not a promise the managed service can set every value.
-                if let Some(capability) = &capability {
-                    if let Some(legal_mhz) = capability.manual_targets_mhz() {
-                        rows.note(t!("Supported manual GPU targets"));
-                        for chunk in legal_mhz.chunks(6) {
-                            rows.note(&chunk.iter().map(|mhz| telemetry_quantity(mhz, "MHz"))
-                                .collect::<Vec<_>>().join(" · "));
+                // Exact OPPs, current Hz and service targets remain available
+                // as distinct diagnostic facts without displacing normal rows.
+                if self.diagnostics_open() {
+                    // Report exact available kernel OPPs as read-only facts,
+                    // not a promise the managed service can set every value.
+                    if let Some(capability) = &capability {
+                        if let Some(legal_mhz) = capability.manual_targets_mhz() {
+                            rows.note(t!("Supported manual GPU targets"));
+                            for chunk in legal_mhz.chunks(6) {
+                                rows.note(&chunk.iter().map(|mhz| telemetry_quantity(mhz, "MHz"))
+                                    .collect::<Vec<_>>().join(" · "));
+                            }
                         }
+                        if let Some(hz) = capability.current_hz {
+                            rows.note(&t!("Measured GPU frequency: {value}", value = gpu_hz_label(hz)));
+                        } else { rows.note(t!("Measured GPU frequency unavailable")); }
+                        if !can_write { rows.note(t!("Managed GPU clock write authorization unavailable")); }
+                    } else {
+                        rows.note(t!("GPU device frequencies not confirmed"));
                     }
-                    if let Some(hz) = capability.current_hz {
-                        rows.note(&t!("Measured GPU frequency: {value}", value = gpu_hz_label(hz)));
-                    } else { rows.note(t!("Measured GPU frequency unavailable")); }
-                    if !can_write { rows.note(t!("Managed GPU clock write authorization unavailable")); }
-                } else {
-                    rows.note(t!("GPU device frequencies not confirmed"));
-                }
-                if let Some((manual, target)) = observed_gpu {
-                    let value = telemetry_quantity(target, "MHz");
-                    rows.note(&if manual { t!("Provider GPU target: {value}", value = value) }
-                        else { t!("Stored auto-mode target (not the measured clock): {value}", value = value) });
-                    rows.note(if manual { t!("GPU: manual") } else { t!("GPU: auto") });
+                    if let Some((manual, target)) = observed_gpu {
+                        let value = telemetry_quantity(target, "MHz");
+                        rows.note(&if manual { t!("Provider GPU target: {value}", value = value) }
+                            else { t!("Stored auto-mode target (not the measured clock): {value}", value = value) });
+                        rows.note(if manual { t!("GPU: manual") } else { t!("GPU: auto") });
+                    }
                 }
                 if original != configured {
                     // An explicit clear may release the old preference. A
@@ -3805,7 +3847,7 @@ impl Panel {
                 } else if pending_gpu && can_write {
                     rows.note(t!("GPU clock request unresolved; no repeat write until confirmed."));
                 } else if configured.is_none() {
-                    if !self.gpu_target_picker.armed() {
+                    if self.diagnostics_open() && !self.gpu_target_picker.armed() {
                         rows.note(t!("No game GPU clock override; system mode is independent."));
                     }
                 } else if policy_state == Some(GpuPolicyState::ConfirmedTarget)
@@ -3819,7 +3861,7 @@ impl Panel {
                         Some(GpuPolicyState::DeviceChanged) => t!("GPU device changed; old request retired."),
                         Some(GpuPolicyState::ExternalChange) => t!("Existing GPU mode or target changed; review before taking over."),
                         Some(GpuPolicyState::Failed) => t!("GPU request not sent or failed; retry explicitly."),
-                        Some(GpuPolicyState::AuthorizationUnknown) => t!("GPU write authorization not confirmed"),
+                        Some(GpuPolicyState::AuthorizationUnknown) => t!("GPU write access unavailable"),
                         _ => t!("GPU target not confirmed"),
                     });
                 }
@@ -4871,6 +4913,26 @@ impl<K: Clone + Eq> GpuTargetPicker<K> {
 
 // These capabilities have different owners. A telemetry getter, an Odin power
 // preset, or a launch-env hint does not establish a live writable native path.
+// An unresolved Set forbids a new hardware target, not removal of a saved
+// game preference. Only the lease worker may restore its original pair after
+// observing the outstanding write; this row never issues a hardware command.
+fn release_only_gpu_rows(rows: &mut DrawerRows<'_>, step: Step, configured: &mut Option<u16>, pending: bool) {
+    if configured.is_some() {
+        if qa_toggle(rows, step, qa_id("perf-manual-gpu"), GPU_CLOCK_ICON,
+            t!("Manual GPU clock"), true) == Some(false) {
+            *configured = None;
+        }
+        rows.note(t!("You can remove the saved GPU override; removal does not claim a hardware change."));
+    } else {
+        disabled_native_toggle(rows, GPU_CLOCK_ICON, t!("Manual GPU clock"), None,
+            t!("Waiting for hardware confirmation"));
+    }
+    if pending {
+        super::qa_disabled_perf_choice(rows, icons::SLIDERS, t!("GPU clock target"),
+            super::PerfUnavailableReason::Busy);
+    }
+}
+
 fn gpu_sample(tel: Option<&ArmadaPowerTelemetry>) -> Option<(bool, u16)> {
     tel.and_then(|t| t.gpu_manual.zip(t.gpu_clock_mhz)).filter(|(_, mhz)| *mhz != 0)
 }
@@ -5887,12 +5949,56 @@ struct ProfileHeaderEdit {
 }
 
 fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut ProfileStore, active_app: Option<AppId>) -> bool {
+    use super::{steam_perf_track_pointer, visible_qam_tick};
+    use super::super::steam_ui::{primitives::SpSliderFocus, qam::performance::paint_hud_overlay_slider};
+
+    let item = qa_id("perf-profile-overlay");
     let overlay = store.active_profile(active_app).overlay_level;
-    let labels = [t!("Off"), "1", "2", "3", "4"];
-    if let Some(index) = qa_notch_slider(
-        rows, step, "perf-profile-overlay", icons::EYE, t!("Performance overlay level"),
-        overlay_level_label(overlay), OverlayLevel::ALL.len(), usize::from(overlay.as_u8()), Some(&labels),
-    ) && let Some(&next) = OverlayLevel::ALL.get(index) {
+    let selected = usize::from(overlay.as_u8());
+    let upper = OverlayLevel::ALL.len() - 1;
+    let fraction = |index: usize| index as f32 / upper as f32;
+    let rect = super::steam_qam_field_rect(rows, 76.0);
+    let clip = if rows.active { rows.clip } else { egui::Rect::NOTHING };
+    rows.focus.mark_steppable(item);
+    let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
+    let bar = paint_hud_overlay_slider(rows.ui.painter(), rect,
+        t!("Performance overlay level"), overlay_level_label(overlay), fraction(selected),
+        &[t!("Off"), "1", "2", "3", "4"], hit.focused, rows.s,
+        (rows.active && rows.ui.is_enabled()).then_some(SpSliderFocus { id: item, animate: rect.intersects(rows.clip) }));
+    let visible = rect.intersect(rows.clip).intersect(rows.ui.painter().clip_rect());
+    if !rows.active || !visible.is_positive() || !bar.is_positive()
+        || ![bar.min.x, bar.min.y, bar.max.x, bar.max.y].into_iter().all(f32::is_finite)
+    {
+        return false;
+    }
+
+    // Keep the existing full-row drag ownership, closest-notch quantization
+    // and clipping gate. Hit testing uses the painter's actual travel range.
+    let next = if let Some(pointer) = steam_perf_track_pointer(rows, visible, bar, true)
+        && rect.contains(pointer)
+    {
+        let f = ((pointer.x - bar.left()) / bar.width().max(1.0)).clamp(0.0, 1.0);
+        let next = (f * upper as f32).round() as usize;
+        if !visible_qam_tick(bar, visible, fraction(next)) {
+            return false;
+        }
+        rows.focus.current = Some(item);
+        rows.focus.by_pointer = true;
+        next
+    } else {
+        let pointer_activation = hit.response.as_ref().is_some_and(|response| response.clicked());
+        let delta = step.for_item(item, hit.activated && !pointer_activation);
+        if delta == 0 {
+            return false;
+        }
+        let next = if delta > 1 { (selected + 1) % (upper + 1) }
+            else { (selected as i32 + delta.signum()).clamp(0, upper as i32) as usize };
+        if !visible_qam_tick(bar, visible, fraction(next)) {
+            return false;
+        }
+        next
+    };
+    if next != selected && let Some(&next) = OverlayLevel::ALL.get(next) {
         return store.update_active(active_app, |p| p.overlay_level = next);
     }
     false
@@ -6156,6 +6262,7 @@ fn performance_launch_help_body(rows: &mut DrawerRows<'_>, live_scope: bool) {
 // visit retires the disclosure, without preference/runtime side-effects.
 fn performance_settings_info(rows: &mut DrawerRows<'_>, help: &mut PerfLaunchHelp,
     scope: PerfLaunchHelpScope, live_scope: bool) {
+    rows.gap(PERFORMANCE_SETTINGS_SECTION_GAP);
     let rect = rows.next_rect(26.0);
     let frame = rows.ui.ctx().cumulative_frame_nr();
     let active = rows.active && rows.ui.is_enabled() && rows.ui.is_visible() && !rows.ui.ctx().will_discard();
@@ -6187,6 +6294,7 @@ fn performance_settings_info(rows: &mut DrawerRows<'_>, help: &mut PerfLaunchHel
 
 /// Retain the passive reference heading for unread/profile-loading surfaces.
 fn performance_settings_title(rows: &mut DrawerRows<'_>) {
+    rows.gap(PERFORMANCE_SETTINGS_SECTION_GAP);
     let rect = rows.next_rect(26.0);
     super::super::steam_ui::qam::performance::draw_performance_settings_title(
         rows.ui, rect, rows.clip, rows.s, t!("Performance settings"));
@@ -6804,6 +6912,43 @@ mod tests {
     }
 
     #[test]
+    fn w40_gpu_pending_native_row_allows_only_removing_the_saved_override() {
+        use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
+        use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 640.0));
+        let item = qa_id("perf-manual-gpu");
+        let mut selected = Some(734);
+        let mut frame = |active, delta| {
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(item);
+                focus.begin(ui, None, false);
+                begin_qam_perf_edits(ui.ctx(), egui::Id::new("w40-gpu-pending"), screen,
+                    QamPerfEditInput { eligible: active, focus: Some(item), a: false, touch: false });
+                qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(42), false, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: egui::Rangef::new(40.0, 560.0), y: 150.0, s: 1.5,
+                    active, place: Place::Page, open_style: true,
+                };
+                release_only_gpu_rows(&mut rows, Step { item: Some(item), delta }, &mut selected, true);
+                let _ = end_qam_perf_edits(ui.ctx());
+            });
+            out.textures_delta.clear();
+            selected
+        };
+        assert_eq!(frame(false, -1), Some(734));
+        assert_eq!(frame(true, 0), Some(734));  // reveal/settle is not an edit
+        assert_eq!(frame(true, 1), Some(734));  // cannot select another target
+        assert_eq!(frame(true, -1), None);      // release preference only
+        assert_eq!(frame(true, 1), None);       // unresolved removal cannot re-arm
+    }
+
+    #[test]
     fn w40a_scrolling_game_power_confirm_steps_and_save_are_scoped() {
         use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
         use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
@@ -7345,7 +7490,8 @@ mod tests {
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 1250.0));
         let theme = ui::Theme::daylight();
-        for reason in [super::super::PerfUnavailableReason::ProfileLoading, super::super::PerfUnavailableReason::Unknown] {
+        use super::super::PerfUnavailableReason as Reason;
+        for (reason, native_power) in [(Reason::ProfileLoading, false), (Reason::Unknown, true)] {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let mut focus = Focus::default();
                 focus.current = Some(qa_id("perf-profile-fps-disabled"));
@@ -7355,7 +7501,7 @@ mod tests {
                     span: egui::Rangef::new(40.0, 540.0), y: 20.0, s: 1.0,
                     active: true, place: Place::Page, open_style: true,
                 };
-                assert!(!unread_steam_profile(&mut rows, true, false, reason));
+                assert!(!unread_steam_profile(&mut rows, true, false, native_power, reason));
                 assert!(rows.y > 780.0, "real control shapes must not collapse into one note");
                 for key in ["perf-profile-overlay", "perf-profile-per-game", "perf-armada-profile",
                     "perf-profile-fps-limit", "perf-profile-fps-disabled", "perf-profile-tearing",
@@ -7364,11 +7510,80 @@ mod tests {
                 }
             });
             out.textures_delta.clear();
+            let y = |caption: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == caption => Some(text.pos.y),
+                _ => None,
+            });
             for caption in [t!("FPS limit"), t!("Scaling mode"), t!("Performance profile"), reason.label()] {
-                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
-                    egui::Shape::Text(text) if text.galley.text() == caption)), "{caption} not painted");
+                assert!(y(caption).is_some(), "{caption} not painted");
+            }
+            let mut controls = vec![t!("Disable Frame Limit"), t!("Allow tearing"),
+                t!("Half-rate shading")];
+            if native_power { controls.push(native_tdp_note(false)); }
+            controls.extend([t!("Manual GPU clock"), t!("Refresh rate")]);
+            for pair in controls.windows(2) {
+                assert!(y(pair[0]).expect(pair[0]) < y(pair[1]).expect(pair[1]), "reordered: {pair:?}");
+            }
+            assert_eq!(y(native_tdp_note(false)).is_some(), native_power);
+            assert!(y("TDP").is_none(), "a missing power-limit provider never paints a disabled switch");
+            let glyphs = [FPS_TOGGLE_ICON, TEARING_ICON, HALF_RATE_ICON, GPU_CLOCK_ICON];
+            for (i, glyph) in glyphs.iter().enumerate() {
+                assert!(!glyphs[..i].contains(glyph), "repeated performance glyph");
+                assert!(y(glyph).is_some(), "performance glyph not painted");
             }
         }
+    }
+
+    #[test]
+    fn w40_qam_unavailable_readouts_use_current_game_and_never_infer_system_watts() {
+        use armada_power::managed_limit::{power_limit_readout, PowerDomain, PowerLimitAvailability};
+        let phase = NativePerfPhase::Unavailable;
+        assert_eq!(unavailable_half_rate_reason(false, Some(42), Some(42), phase), t!("Unavailable on this platform"));
+        assert_eq!(unavailable_half_rate_reason(true, None, Some(42), phase), t!("Start a game first"));
+        assert_eq!(unavailable_half_rate_reason(true, Some(42), Some(7), phase), t!("Return to game"));
+        assert_eq!(unavailable_half_rate_reason(true, Some(42), Some(42), phase), t!("Not available for this game"));
+        let power = power_limit_readout(PowerDomain::System);
+        assert_eq!(power.availability, PowerLimitAvailability::NoVerifiedProvider);
+        assert_eq!((power.writable, power.readback_mw, power.legal_range_mw), (false, None, None));
+        assert_eq!(native_tdp_note(false), t!("System power limit unavailable"));
+        assert_eq!(native_tdp_note(true), t!("Power limit unavailable. Try a performance profile instead."));
+    }
+
+    #[test]
+    fn w40_qam_overlay_leading_rail_preserves_scope_and_rejects_clipped_notch() {
+        use super::super::super::focus::Place;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut store = ProfileStore::default();
+        let app = Some(553420);
+        assert_eq!(edit_scope(&mut store, app, app, ScopeEdit::PerGame(true)), (true, None));
+        store.update_active(app, |p| p.overlay_level = OverlayLevel::ALL[0]);
+        let global = store.global.overlay_level;
+        let bounds = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(620.0, 250.0));
+        let theme = ui::Theme::daylight();
+        let mut focus = Focus::default();
+        let item = qa_id("perf-profile-overlay");
+        for (clip, changed) in [
+            (egui::Rect::from_min_max(pos2(0.0, 88.0), bounds.max), false),
+            (bounds, true),
+        ] {
+            let mut first = true;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), ..Default::default() }, |ui| {
+                focus.current = Some(item);
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip, span: egui::Rangef::new(36.0, 584.0),
+                    y: 30.0, s: 1.0, active: true, place: Place::Page, open_style: true,
+                };
+                let step = Step { item: Some(item), delta: if first { 1 } else { 0 } };
+                assert_eq!(steam_overlay_choice(&mut rows, step, &mut store, app), first && changed);
+                assert!((rows.y - 106.0).abs() < 0.01, "preserve the 76px profile slot");
+                first = false;
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(store.active_profile(app).overlay_level, OverlayLevel::ALL[1]);
+        assert_eq!(store.global.overlay_level, global);
     }
 
     #[test]

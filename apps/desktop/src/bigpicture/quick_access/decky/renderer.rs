@@ -187,6 +187,7 @@ pub(super) mod presentation {
     pub(in super::super) struct TextureHitMap {
         rect: Rect,
         visible: Rect,
+        cover: Option<Rect>,
         size: [u32; 2],
     }
 
@@ -196,14 +197,24 @@ pub(super) mod presentation {
                 return None;
             }
             let visible = rect.intersect(clip);
-            visible.is_positive().then_some(Self { rect, visible, size })
+            visible.is_positive().then_some(Self { rect, visible, cover: None, size })
+        }
+
+        /// Exclude the exact clipped native overlay without rescaling the CSS page.
+        pub(in super::super) fn excluding(mut self, cover: Option<Rect>) -> Self {
+            self.cover = cover
+                .filter(|r| r.is_finite())
+                .map(|r| r.intersect(self.visible))
+                .filter(|r| r.is_positive());
+            self
         }
 
         pub(in super::super) fn contains(self, pos: Pos2) -> bool {
-            self.visible.left() <= pos.x
-                && pos.x < self.visible.right()
-                && self.visible.top() <= pos.y
-                && pos.y < self.visible.bottom()
+            let in_rect = |rect: Rect| {
+                rect.left() <= pos.x && pos.x < rect.right()
+                    && rect.top() <= pos.y && pos.y < rect.bottom()
+            };
+            in_rect(self.visible) && !self.cover.is_some_and(in_rect)
         }
 
         pub(in super::super) fn page_pixel(self, pos: Pos2) -> Option<[i32; 2]> {

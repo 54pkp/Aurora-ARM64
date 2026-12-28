@@ -70,6 +70,14 @@ impl MenuPane {
     }
 }
 
+/// The two-pane drawer can allocate substantially less than the preferred
+/// 240 CSS px to a row at large accessibility scale. Collapse the decorative
+/// column geometry first, not the row/hit target or its requested font scale.
+/// At the reference width this returns exactly the original scale.
+fn menu_content_geometry_scale(width: f32, scale: f32) -> f32 {
+    scale.min(width.max(0.0) / 144.0)
+}
+
 pub(super) fn menu_trailing_inset(room: f32, measured: f32, preferred: f32, minimum: f32) -> f32 {
     (room - measured).clamp(minimum.min(preferred), preferred)
 }
@@ -148,6 +156,7 @@ pub(super) fn paint_main_menu_row_face(
     content_scale: f32,
     paint_icon: impl FnOnce(Rect) -> bool,
 ) {
+    if !primitives::rect_is_finite(rect) || !rect.is_positive() { return; }
     // Official SteamOS Left Main Menu rows are sharp full-width bands (border-radius: 0px).
     let focus_radius = match pane {
         MenuPane::Root => CornerRadius::ZERO,
@@ -247,7 +256,9 @@ pub(super) fn paint_main_menu_row_face(
         && running_title && end_mark.chars().count() == 1
         && end_mark.chars().all(|glyph| (0xe000..=0xf8ff).contains(&(glyph as u32)));
 
-    let (pad_left, pad_right) = pane.row_insets(rect.width(), s);
+    let geometry_s = menu_content_geometry_scale(rect.width(), s);
+    let compressed = geometry_s < s;
+    let (pad_left, pad_right) = pane.row_insets(rect.width(), geometry_s);
     let cy = rect.center().y;
 
     let focus_t = if matches!(pane, MenuPane::Root) {
@@ -257,8 +268,8 @@ pub(super) fn paint_main_menu_row_face(
     };
     // CSS `transform: scale(1.1); transform-origin: 12% 50%` shifts the icon center
     // by +0.5 CSS px (34.0 -> 34.5) and the label origin by +3.4 CSS px (60.0 -> 63.4).
-    let icon_cx = rect.left() + pad_left + 10.0 * s + 0.5 * s * focus_t;
-    let icon_size = SpMetrics::MAIN_MENU_ICON_SIZE * s * content_scale;
+    let icon_cx = rect.left() + pad_left + 10.0 * geometry_s + 0.5 * geometry_s * focus_t;
+    let icon_size = SpMetrics::MAIN_MENU_ICON_SIZE * geometry_s * content_scale;
     let icon_rect = Rect::from_center_size(pos2(icon_cx, optical_cy), Vec2::splat(icon_size));
     if !paint_icon(icon_rect) && !paint_steam_main_menu_icon(p, icon_rect, icon, fg) {
         p.text(
@@ -270,23 +281,23 @@ pub(super) fn paint_main_menu_row_face(
         );
     }
 
-    let mark_font = w::font_medium(SpTypography::ACTIVITY_META * s);
+    let mark_font = w::font_medium(SpTypography::ACTIVITY_META * geometry_s);
     let mark_w = if settings_mark {
-        (14.0 * s).min(rect.width() * 0.28)
+        (14.0 * geometry_s).min(rect.width() * 0.28)
     } else if disclosure {
         paint::text_width(p, end_mark, mark_font.clone()).min(rect.width() * 0.28)
     } else {
         0.0
     };
-    let mark_gap = if mark_w > 0.0 { 8.0 * s } else { 0.0 };
+    let mark_gap = if mark_w > 0.0 { 8.0 * geometry_s } else { 0.0 };
 
     // Keep a single icon/label column through the focus animation (x=60 idle, x=63.4 at 1.1x).
     let label_x = rect.left()
         + pad_left
         + if matches!(pane, MenuPane::Root) {
-            36.0 * s + 3.4 * s * focus_t
+            36.0 * geometry_s + 3.4 * geometry_s * focus_t
         } else {
-            30.0 * s
+            30.0 * geometry_s
         };
     // Official SteamOS Left Main Menu (`Heading-small`) uses Regular 400 weight (`18px/22px`),
     // while RunningControls keeps medium emphasis.
@@ -297,9 +308,15 @@ pub(super) fn paint_main_menu_row_face(
     let size = SpTypography::MENU_ITEM * s * content_scale;
     let measured = paint::text_width(p, label, label_font(size));
     let room = rect.right() - mark_w - mark_gap - label_x;
-    let pad_right = menu_trailing_inset(room, measured, pad_right, 6.0 * s);
+    let pad_right = menu_trailing_inset(room, measured, pad_right, 6.0 * geometry_s);
     let width = (room - pad_right).max(1.0);
     let fitted = size * (width / measured.max(1.0)).clamp(0.84, 1.0);
+    // A physically squeezed text column must fit at least an ordinary glyph
+    // plus the elision mark. Do not reduce typography in the normal case or
+    // merely because the full title is long.
+    let fitted = if compressed && running_title {
+        fitted.min((width / 1.5).max(1.0))
+    } else { fitted };
     let label_bounds = Rect::from_min_max(
         pos2(label_x, rect.top()),
         pos2(label_x + width, rect.bottom()),
@@ -308,7 +325,7 @@ pub(super) fn paint_main_menu_row_face(
     let label_cy = if matches!(pane, MenuPane::Root) {
         // Compensate for egui's font line-box descent bias at 1.0x vs 1.1x scale so
         // both idle and focused CJK/Latin visual ink centers sit on the exact row axis.
-        cy - (1.65 - 1.15 * focus_t) * s
+        cy - (1.65 - 1.15 * focus_t) * geometry_s
     } else {
         cy
     };
@@ -327,14 +344,21 @@ pub(super) fn paint_main_menu_row_face(
         // Center the actual wrapped galley rather than guessing two line heights.
         // The animated icon and caret keep their columns even for wider CJK labels.
         let mut text_size = fitted.min(rect.height() * 0.35);
-        let floor = (9.0 * s).min(text_size);
+        let floor = (9.0 * geometry_s).min(text_size);
         let galley = loop {
-            let job = egui::text::LayoutJob::simple(
+            let mut job = egui::text::LayoutJob::simple(
                 label.to_owned(),
                 label_font(text_size),
                 fg,
                 width,
             );
+            if compressed {
+                // Do not let an exceptionally long localized control label
+                // spill several rows behind the clip; bound it visibly.
+                job.wrap.max_rows = 2;
+                job.wrap.break_anywhere = true;
+                job.wrap.overflow_character = Some('…');
+            }
             let g = p.layout_job(job);
             if g.size().y <= rect.height() || text_size <= floor {
                 break g;
@@ -381,6 +405,69 @@ pub(super) fn paint_main_menu_bottom_shadow(p: &Painter, panel: Rect, s: f32) {
 #[cfg(test)]
 mod dark_tint_tests {
     use super::*;
+
+    #[test]
+    fn w41_squeezed_running_title_keeps_icon_visible_text_and_caret() {
+        let ctx=egui::Context::default();
+        let title="A very long synthetic running title ".repeat(32);
+        let scale=2.85; // 1.9 baseline times 150% accessibility
+        assert_eq!(menu_content_geometry_scale(240.0*scale,scale),scale);
+        for width in [120.0,160.0,240.0*scale] {
+            let rect=Rect::from_min_size(pos2(12.0,28.0),vec2(width,46.0*scale));
+            let mut icon=None;
+            let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+                paint_main_menu_row_face(&ui.painter().with_clip_rect(rect),rect,MenuPane::Root,scale,
+                    &title,icons::CARET_RIGHT,icons::PLAY,false,true,true,true,1.0,false,1.1,
+                    |r|{icon=Some(r);true});
+            });
+            out.textures_delta.clear();
+            let icon=icon.expect("running icon");
+            assert!(rect.contains_rect(icon));
+            let mut title_clip=None;
+            let mut caret_left=None;
+            for sh in &out.shapes {
+                if let Shape::Text(t)=&sh.shape {
+                    if t.galley.job.text==title {
+                        assert!(t.galley.elided && t.galley.rows.len()==1);
+                        assert!(t.galley.size().x>0.0);
+                        title_clip=Some(sh.clip_rect);
+                    } else if t.galley.job.text==icons::CARET_RIGHT {
+                        caret_left=Some(t.pos.x);
+                    }
+                }
+            }
+            let clip=title_clip.expect("one visible title galley");
+            assert!(clip.width()>10.0 && clip.left()>=icon.right());
+            assert!(rect.contains_rect(clip));
+            assert!(clip.right()<=caret_left.expect("caret") + 0.01);
+        }
+    }
+
+    #[test]
+    fn w41_squeezed_running_controls_wrap_within_the_actual_row() {
+        let ctx=egui::Context::default();
+        let title="Exceptionally long synthetic control label ".repeat(30);
+        let scale=2.85;
+        for width in [120.0,160.0] {
+            let rect=Rect::from_min_size(pos2(12.0,24.0),vec2(width,46.0*scale));
+            let mut icon=None;
+            let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+                paint_main_menu_row_face(&ui.painter().with_clip_rect(rect),rect,MenuPane::RunningControls,scale,
+                    &title,"",icons::GEAR,false,false,false,true,1.0,false,1.1,
+                    |r|{icon=Some(r);true});
+            });
+            out.textures_delta.clear();
+            let icon=icon.expect("control icon");
+            assert!(rect.contains_rect(icon));
+            let (text,clip)=out.shapes.iter().find_map(|sh|match &sh.shape {
+                Shape::Text(t) if t.galley.job.text==title=>Some((t,sh.clip_rect)),_=>None,
+            }).expect("real control label");
+            assert!(clip.width()>10.0 && clip.left()>=icon.right());
+            assert!(rect.contains_rect(clip));
+            assert!(text.galley.rows.len()<=2 && text.galley.elided);
+            assert!(text.pos.y>=rect.top()-0.01 && text.pos.y+text.galley.size().y<=rect.bottom()+0.01);
+        }
+    }
 
     #[test]
     fn official_main_menu_masks_are_nonempty_distinct_and_have_transparent_holes() {

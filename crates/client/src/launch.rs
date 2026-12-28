@@ -3358,6 +3358,19 @@ mod game_resolution {
         }
     }
 
+    // Read the same persisted per-title policy at the actual launch boundary.
+    // The native direct path treats historical Default as inheritance. The
+    // legacy non-direct path keeps its old explicit Default/no-wrapper meaning.
+    pub(super) fn policy_for_launch(
+        config: &super::runtime_config::AppRuntimeConfig,
+        odin_sway_direct: bool,
+        global: impl FnOnce() -> Option<(String, bool)>,
+    ) -> Option<(String, bool)> {
+        let selected = config.resolution_override.as_deref();
+        let selected = if odin_sway_direct && selected == Some("Default") { None } else { selected };
+        select_policy(selected, config.apply_resolution_to_internal, global)
+    }
+
     // Native/unset means no finite cap. On managed Odin Sway the game's
     // own panel permission accompanies even an inherited mode.
     pub(super) fn managed_limit(selection: Option<&str>, app_internal: bool)
@@ -3383,7 +3396,10 @@ mod game_resolution {
         if bytes.len() > 4096 { return None; }
         let cfg: DisplayPolicy = serde_json::from_slice(&bytes).ok()?;
         match cfg.resolution_override.as_str() {
-            "1280x720" | "1280x800" | "1920x1080" | "2560x1440" | "3840x2160" =>
+            // Only the exact finite display presets, never a raw numeric
+            // parser. Existing per-title custom policy is a separate path.
+            "640x360" | "800x450" | "1024x576" | "1280x720" | "1280x800" |
+            "1600x900" | "1920x1080" | "2560x1440" | "3840x2160" =>
                 Some((cfg.resolution_override, cfg.apply_resolution_to_internal)),
             _ => None,
         }
@@ -3629,7 +3645,8 @@ mod game_resolution {
         assert!(direct);
         let dir = tempfile::tempdir().unwrap();
         let global_path = dir.path().join("display_max_resolution.json");
-        for mode in ["Default", "Native", "1920x1080", "1280x720", "1280x800", "2560x1440", "3840x2160", "bad"] {
+        for mode in ["Default", "Native", "1920x1080", "1280x720", "1280x800", "2560x1440", "3840x2160",
+            "1600x900", "1024x576", "800x450", "640x360", "bad"] {
             for internal in [false, true] {
                 for global in [false, true] {
                     for compat in [false, true] {
@@ -3718,6 +3735,93 @@ mod game_resolution {
         std::fs::write(&path,r#"{"resolution_override":"1280x800","apply_resolution_to_internal":false}"#).unwrap();
         assert_eq!(select_policy(None, true, || global_policy_at(&path)), Some(("1280x800".into(),false)));
         assert_eq!(select_policy(Some("Native"), true, || panic!("must not read global")), Some(("Native".into(),true)));
+    }
+
+    #[test]
+    fn w40_global_exact_four_caps_reach_the_native_launch_request_without_physical_mode() {
+        use super::{ManagedResolutionLimit, managed_render_launch::CommandOrigin, runtime_config::AppRuntimeConfig};
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("display_max_resolution.json");
+        let direct=odin_sway_parent(|key| match key {
+            "AURORA_ODIN_SESSION"=>Some("1".into()),
+            "AURORA_COMPOSITOR"=>Some("sway-vk".into()),
+            _=>None,
+        });
+        assert!(direct);
+        for (mode,width,height) in [("1600x900",1600,900),("1024x576",1024,576),
+            ("800x450",800,450),("640x360",640,360),
+            ("1280x720",1280,720),("1280x800",1280,800),("1920x1080",1920,1080),
+            ("2560x1440",2560,1440),("3840x2160",3840,2160)] {
+            for global_internal in [false,true] {
+                std::fs::write(&path,serde_json::json!({
+                    "resolution_override":mode,"apply_resolution_to_internal":global_internal,
+                }).to_string()).unwrap();
+                assert_eq!(global_policy_at(&path),Some((mode.to_owned(),global_internal)));
+                for app_internal in [false,true] {
+                    for selection in [None,Some("Default")] {
+                        let cfg=AppRuntimeConfig { resolution_override:selection.map(str::to_owned),
+                            apply_resolution_to_internal:app_internal,..Default::default() };
+                        let policy=policy_for_launch(&cfg,direct,||global_policy_at(&path)).unwrap();
+                        assert_eq!(policy,(mode.to_owned(),global_internal));
+                        let limit=managed_limit(Some(&policy.0),cfg.apply_resolution_to_internal);
+                        let expected=ManagedResolutionLimit {width,height,allow_internal:app_internal};
+                        assert_eq!(limit,Some(expected),"global flag never grants internal output");
+                        let mut cmd=Command::new("fixture-game");
+                        cmd.arg("--arg").env("FIXTURE","1").current_dir("fixture-dir");
+                        let mut origin=CommandOrigin::of(&cmd,false);
+                        origin.freeze_resolution(limit);
+                        let prepared=prepare(cmd,Some(&policy.0),policy.1,&[],direct,
+                            ||panic!("managed direct launch must not inspect or change physical mode"),
+                            ||panic!("managed direct launch must not start another compositor"));
+                        assert_eq!(prepared.get_program(),"fixture-game");
+                        assert_eq!(prepared.get_args().collect::<Vec<_>>(),["--arg"]);
+                        assert_eq!(prepared.get_current_dir(),Some(Path::new("fixture-dir")));
+                        assert_eq!(origin.resolution(),Some(expected));
+                    }
+                    // Explicit same-title resolution wins independently of global config.
+                    let explicit=AppRuntimeConfig {resolution_override:Some(mode.into()),
+                        apply_resolution_to_internal:app_internal,..Default::default()};
+                    let selection=policy_for_launch(&explicit,direct,||panic!("explicit title must not read global")).unwrap();
+                    assert_eq!(managed_limit(Some(&selection.0),explicit.apply_resolution_to_internal),
+                        Some(ManagedResolutionLimit{width,height,allow_internal:app_internal}));
+                }
+            }
+        }
+        let explicit=AppRuntimeConfig{resolution_override:Some("Native".into()),..Default::default()};
+        let policy=policy_for_launch(&explicit,direct,||panic!("native explicitly bypasses global")).unwrap();
+        assert!(managed_limit(Some(&policy.0),true).is_none());
+        // Keep the existing per-title stored custom value, not a new global preset.
+        let legacy=AppRuntimeConfig{resolution_override:Some("1680x1050".into()),..Default::default()};
+        let policy=policy_for_launch(&legacy,direct,||panic!("existing explicit custom title wins")).unwrap();
+        assert_eq!(managed_limit(Some(&policy.0),false),
+            Some(ManagedResolutionLimit{width:1680,height:1050,allow_internal:false}));
+        let default=AppRuntimeConfig{resolution_override:Some("Default".into()),..Default::default()};
+        assert_eq!(policy_for_launch(&default,false,||panic!("legacy Default is explicit")),Some(("Default".to_owned(),false)));
+    }
+
+    #[test]
+    fn w40_global_resolution_whitelist_rejects_custom_dimensions_and_invalid_forms() {
+        use super::runtime_config::AppRuntimeConfig;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("display_max_resolution.json");
+        let cfg=AppRuntimeConfig::default();
+        assert!(policy_for_launch(&cfg,true,||global_policy_at(&path)).is_none());
+        for invalid in ["Default","Native","1680x1050","800x600","960x540","1600X900",
+            "1600x900 "," 1600x900","01600x900","1600x0900","1600x0","640x360x1",
+            "65535x65535","16385x900","0x900","1x1","800x450;bad","８００x４５０"] {
+            std::fs::write(&path,serde_json::json!({
+                "resolution_override":invalid,"apply_resolution_to_internal":true,
+            }).to_string()).unwrap();
+            assert!(global_policy_at(&path).is_none(),"{invalid:?} is not a global preset");
+            for app_internal in [false,true] {
+                let cfg=AppRuntimeConfig{apply_resolution_to_internal:app_internal,
+                    resolution_override:Some("Default".into()),..Default::default()};
+                assert!(policy_for_launch(&cfg,true,||global_policy_at(&path)).is_none());
+            }
+        }
+        for malformed in ["640X360","640x0360","640x360x1","65535x360","640x0","640x360;bad"] {
+            assert!(managed_limit(Some(malformed),true).is_none());
+        }
     }
 
     #[test]
@@ -3867,11 +3971,7 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_op
     let cmd = {
         let cfg = runtime_config::get(app.app_id);
         let direct = odin_sway_direct_resolution();
-        let selected = cfg.resolution_override.as_deref();
-        // Historical Default is the managed direct path's inherited option.
-        let selected = if direct && selected == Some("Default") { None } else { selected };
-        let policy = game_resolution::select_policy(
-            selected, cfg.apply_resolution_to_internal,
+        let policy = game_resolution::policy_for_launch(&cfg, direct,
             || game_resolution::global_policy_at(&crate::store::config_dir().join("display_max_resolution.json")),
         );
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

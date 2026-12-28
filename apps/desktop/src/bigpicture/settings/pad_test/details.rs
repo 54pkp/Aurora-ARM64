@@ -125,14 +125,16 @@ impl Tracking {
 
     pub(super) fn ingest(&mut self, live: &LiveInput, previous_buttons: Option<u16>, now: Instant,
                          motion_capable: bool) {
-        let fresh = self.sample(now).is_some();
-        let same_capability = self.motion_capable == motion_capable;
-        let previous_buttons = previous_buttons.filter(|_| fresh && same_capability);
-        let next = self.section.shoulder(previous_buttons, live.raw_buttons, motion_capable);
-        // A queued click belongs to the exact section/continuity generation,
-        // not just its visible name. Reject a shoulder round-trip or a lapse
-        // followed by identical values (ABA), even on the same device.
-        if !fresh || !same_capability || next != self.section {
+        let continuous = self.sample(now).is_some() && self.motion_capable == motion_capable;
+        // The root observer replaces Tracking on disconnect/rebind. In a
+        // silent sampling gap the same Tracking can survive, so also retire
+        // the old section and its shoulder/click state when freshness lapses.
+        let next = if continuous {
+            self.section.shoulder(previous_buttons, live.raw_buttons, motion_capable)
+        } else {
+            Section::General
+        };
+        if !continuous || next != self.section {
             self.invalidate_selection();
         }
         self.section = next;
@@ -274,6 +276,27 @@ mod tests {
         let live = tracking.revision();
         assert!(tracking.select_at(live, Section::Left, expired));
         assert!(!tracking.select_at(tracking.revision(), Section::Sensors, expired));
+    }
+
+    #[test]
+    fn w42_expired_input_snapshot_cannot_reapply_its_section_or_held_shoulder() {
+        let now = Instant::now();
+        let mut tracking = Tracking::default();
+        let old = LiveInput { raw_lx: 0.75, ..Default::default() };
+        tracking.ingest(&old, None, now, true);
+        assert!(tracking.select_at(tracking.revision(), Section::Sensors, now));
+        let stale = tracking.revision();
+        let reacquired = now + MAX_SAMPLE_AGE;
+        assert!(tracking.sample(reacquired).is_none());
+        let replacement = LiveInput { raw_lx: -0.5, raw_buttons: 0x0200, ..Default::default() };
+        tracking.ingest(&replacement, Some(0), reacquired, true);
+        assert_eq!(tracking.section, Section::General);
+        assert_eq!(tracking.sample(reacquired).unwrap().0.left.raw[0], Some(-0.5));
+        assert!(!tracking.select_at(stale, Section::Sensors, reacquired));
+        tracking.ingest(&replacement, Some(0x0200), reacquired + Duration::from_millis(20), true);
+        assert_eq!(tracking.section, Section::General);
+        tracking.ingest(&replacement, Some(0), reacquired + Duration::from_millis(40), true);
+        assert_eq!(tracking.section, Section::Left);
     }
 
     #[test]

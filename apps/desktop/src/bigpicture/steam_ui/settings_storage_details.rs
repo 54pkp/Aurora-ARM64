@@ -767,37 +767,38 @@ fn draw_detail(
     let crumb_layout = layout(t!("Storage"), "", Some(icons::CARET_LEFT));
     let crumb_height = crumb_layout.height(52.0, s);
     if view.is_none() {
-        // A stale scroller could place the entire error and its only Back
-        // outside the clip. Paint recovery from the visible pane, but report
-        // its real height relative to the incoming origin to let the host
-        // clamp the previous offset. Never carry an old row's A into Back.
+        // Recover from a stale offset by painting at the visible pane, but
+        // report content height from the incoming origin so the host can clamp.
         if active {
-            ui.ctx().data_mut(|d| { d.remove::<(u64, DetailOrder)>(scope(sort_id(requested_root)).with("order")); });
+            ui.ctx().data_mut(|d| {
+                d.remove::<(u64, DetailOrder)>(scope(sort_id(requested_root)).with("order"));
+            });
             if focus.current != Some(back_id()) {
                 focus.take_press();
                 focus.redirect_direction(back_id());
             }
         }
-        let crumb = row(clip.top(), crumb_height);
-        let whole = active && clip.contains_rect(crumb);
-        let back = crumb_layout.action(ui, focus, &painter, back_id(), crumb,
+        let recover = |rect: Rect| rect.translate(egui::vec2(0.0, clip.top()));
+        let crumb = row(0.0, crumb_height);
+        let painted_crumb = recover(crumb);
+        let whole = active && clip.contains_rect(painted_crumb);
+        let back = crumb_layout.action(ui, focus, &painter, back_id(), painted_crumb,
             if whole { hit_clip } else { Rect::NOTHING }, s);
         let reason = issue.map_or(t!("Unavailable"), storage_issue_label);
         let status = layout(t!("Library details"), reason, None);
         let status_rect = row(crumb.bottom(), status.height(60.0, s));
-        info(&status, status_rect);
-        // Read-only guidance. Back returns to the real Storage screen, whose
-        // Refresh action owns the existing rescan/reload; no fake retry here.
+        info(&status, recover(status_rect));
+        // Back returns to the real Storage screen, whose Refresh owns rescan.
         let next_y = if matches!(issue, Some(VolumeIssue::Scanning)) {
             status_rect.bottom()
         } else {
             let retry = layout(t!("Storage"), t!("Refresh storage info"), None);
             let rect = row(status_rect.bottom(), retry.height(43.0, s));
-            info(&retry, rect);
+            info(&retry, recover(rect));
             rect.bottom()
         };
         return BodyResult {
-            next_y: origin + (next_y - clip.top()), back: whole && back, manage: false, media: None,
+            next_y: origin + next_y, back: whole && back, manage: false, media: None,
         };
     }
     let crumb = row(y, crumb_height);
