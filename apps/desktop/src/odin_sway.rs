@@ -20,6 +20,7 @@ use tokio::time::timeout;
 pub(crate) mod ab_report;
 mod boot_guard;
 mod client_lifecycle;
+pub(crate) mod output_mode;
 pub(crate) mod color;
 pub(crate) mod drm_probe;
 pub(crate) mod feedback;
@@ -1222,7 +1223,21 @@ async fn run_drm_attempt(
             if let Some(req) = restart_request {
                 client.env(client_lifecycle::RESTART_ENV, req.id.to_string());
             }
+            let output_channel = match output_mode::prepare(
+                &mut client, !settings.headless && !settings.single_attempt,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    eprintln!("aurora-sway: output guardian channel unavailable: {err}");
+                    None
+                }
+            };
+            let (output_parent, output_child) = match output_channel {
+                Some((parent, child)) => (Some(parent), Some(child)),
+                None => (None, None),
+            };
             let child = spawn(&mut client, settings.single_attempt);
+            drop(output_child);
             drop(child_end); // no supervisor copy of the client's inherited descriptor
             let mut app = match child {
                 Ok(app) => app,
@@ -1242,6 +1257,9 @@ async fn run_drm_attempt(
             };
             started = true;
             let app_pid = app.id().ok_or("no Aurora pid")?;
+            let output_guardian = output_parent.and_then(|fd| output_mode::Guardian::start(
+                fd, app_pid, pid, runtime.join(&displays.wayland), displays.ipc.clone(),
+            ));
             let launched = Instant::now();
             if !managed_generation { *started_at = Some(launched); }
             let ready_deadline = restart_request.as_ref()
@@ -1296,6 +1314,10 @@ async fn run_drm_attempt(
                 _ = intr.recv() => End::Session(Ok(())),
                 _ = hup.recv() => End::Session(Ok(())),
             };
+            // Retire the private trial before replacing/closing this child.
+            // The guardian owns its independent deadline and original output,
+            // and joins after attempting exact rollback while Sway is still alive.
+            if let Some(guardian) = output_guardian { guardian.finish().await; }
             let mut restart_next = None;
             let outcome = match end {
                 End::App(Ok(status), Some(req)) if status.success() => {

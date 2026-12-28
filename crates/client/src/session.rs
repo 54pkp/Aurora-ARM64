@@ -1846,6 +1846,16 @@ type LaunchProbe = odin_observer::Probe;
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 type LaunchProbe = ();
 
+// Original private waiter identity and its post-admission launcher exit.
+// A reconnect can retain the running child but must not rebind this evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeLauncherTerminal {
+    owner: SteamId,
+    epoch: u64,
+    app_id: AppId,
+    reason: crate::NativeLauncherReason,
+}
+
 #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(dead_code))]
 enum LaunchUpdate {
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1864,6 +1874,8 @@ enum LaunchUpdate {
     OfficialExited(Option<(u32, u64)>),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CleanExit,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    NativeExited(NativeLauncherTerminal),
     Failed(std::borrow::Cow<'static, str>),
     Exited(Option<std::path::PathBuf>),
 }
@@ -6849,6 +6861,11 @@ async fn online(
     let mut abort: Option<odin_stop::PendingAbort> = None;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut stopping = HashMap::<AppId, u64>::new();
+    // Signal delivery can precede the blocking stop worker's flag write.
+    // Retain the exact accepted Stop/Abort intent until this run settles;
+    // do not alter the old abort-only `stopping` notification path.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut native_stop_intents = HashMap::<AppId, std::sync::Weak<std::sync::atomic::AtomicBool>>::new();
     // Installers, Workshop and shaders keep independent worker identities.
     let (launch_tx, mut launch_rx) = mpsc::unbounded_channel::<StepMessage<()>>();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8251,6 +8268,7 @@ async fn online(
                             }
                             odin_stop::Action::Run(job) => {
                                 let Some(flag) = st.stop_flags.get(&app_id).cloned() else { continue };
+                                native_stop_intents.insert(app_id, std::sync::Arc::downgrade(&flag));
                                 st.native_hdr = None;
                                 send_verified_stop(app_id, job, flag, exit_tx.clone());
                                 // Only the normal observer may declare the game closed.
@@ -9682,6 +9700,10 @@ async fn online(
             Some(call) = ipc_rx.recv() => st.ipc_call(call, sink, chat_sink, &mut achievement_reads),
             Some((app_id, update)) = exit_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let mut native_exit: Option<NativeLauncherTerminal> = None;
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let native_exit: Option<NativeLauncherTerminal> = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut review = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut clean_exit = false;
@@ -9775,6 +9797,7 @@ async fn online(
                                     st.stop_routes.get_mut(&app_id), st.stop_flags.get(&app_id))
                                     && let odin_stop::Action::Run(job) = gate.abort(intent, st.playing, first, std::time::Instant::now()) {
                                     stopping.insert(app_id, job.serial);
+                                    native_stop_intents.insert(app_id, std::sync::Arc::downgrade(flag));
                                     send_verified_stop(app_id, job, flag.clone(), exit_tx.clone());
                                 } else {
                                     sink(Event::LaunchAbortStatus { app_id, status: crate::LaunchAbortStatus::Unavailable });
@@ -9798,6 +9821,11 @@ async fn online(
                         review = owner;
                         (None, None)
                     }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    LaunchUpdate::NativeExited(terminal) => {
+                        native_exit = Some(terminal);
+                        (None, None)
+                    }
                     LaunchUpdate::Exited(dir) => (dir, None),
                 };
                 if st.running.remove(&app_id).is_none() {
@@ -9809,6 +9837,12 @@ async fn online(
                         .filter(|a| a.current(app_id, st.me, st.cloud_turn, st.stop_flags.get(&app_id)));
                     let observed = stopping.remove(&app_id)
                         .is_some_and(|serial| st.stop_routes.get(&app_id).is_some_and(|gate| gate.current(serial)));
+                    let stop_intent = native_stop_intents.remove(&app_id).is_some_and(|worker|
+                        st.stop_flags.get(&app_id).is_some_and(|current| worker.ptr_eq(&std::sync::Arc::downgrade(current))));
+                    if stop_intent || observed || requested.is_some() || st.stop_flags.get(&app_id)
+                        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                        native_exit = None;
+                    }
                     if observed || requested.is_some() {
                         sink(Event::LaunchAbortStatus { app_id, status: crate::LaunchAbortStatus::Stopped });
                     }
@@ -9917,6 +9951,7 @@ async fn online(
                         st.send_offline_lists(sink);
                     }
                 }
+                let playing_before_stop = st.playing;
                 if st.playing == Some(app_id) {
                     st.playing = None;
                     let _ = games_played(&conn, None);
@@ -9924,7 +9959,7 @@ async fn online(
                 st.download_games.remove(&app_id);
                 st.refresh_active_throttle(sink);
                 if !offline_stop_published {
-                    sink(Event::GameStopped { app_id });
+                    publish_game_stopped(app_id, native_exit, st.me, st.launch_epoch, playing_before_stop, |event| sink(event));
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if let Some(owner) = review
@@ -12626,7 +12661,8 @@ impl Online {
                 app: app_id, owner: self.me, run: std::sync::Arc::downgrade(&stop_flag),
                 claimed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             }));
-            tokio::task::spawn_blocking(move || probe.wait(child, &stop_flag, &tx));
+            let (owner, epoch) = (self.me, self.launch_epoch);
+            tokio::task::spawn_blocking(move || probe.wait(child, &stop_flag, &tx, owner, epoch));
             return Ok(());
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -14480,6 +14516,55 @@ fn emit_stored_achievements(sink: &Sink, app_id: AppId, unlocks: Vec<crate::ipc:
     }).collect();
     if !achievements.is_empty() {
         sink(Event::GameAchievementsUnlocked { app_id, achievements });
+    }
+}
+
+// The optional fact is not a game crash diagnosis. Deliver it immediately
+// before the existing GameStopped on the same sink, and only for the original
+// accepted run's still-current owner/login/foreground. Offline stop retains
+// its existing independent pair and never goes through this publisher.
+fn publish_game_stopped(app_id: AppId, native: Option<NativeLauncherTerminal>,
+    owner: SteamId, epoch: u64, playing: Option<AppId>, mut emit: impl FnMut(Event)) {
+    if let Some(terminal) = native.filter(|terminal| owner != 0 && epoch != 0 && app_id != 0
+        && terminal.owner == owner && terminal.epoch == epoch && terminal.app_id == app_id
+        && playing == Some(app_id) && match terminal.reason {
+            crate::NativeLauncherReason::Code(code) => code != 0,
+            crate::NativeLauncherReason::Signal(signal) => signal > 0,
+        }) {
+        emit(Event::NativeLauncherExit { owner, epoch, app_id, reason: terminal.reason });
+    }
+    emit(Event::GameStopped { app_id });
+}
+
+#[test]
+fn w24_native_launcher_terminal_is_adjacent_and_rejects_retired_scope() {
+    use crate::NativeLauncherReason::{Code, Signal};
+    let terminal = NativeLauncherTerminal { owner: 7, epoch: 19, app_id: 41, reason: Code(137) };
+    let mut events = Vec::new();
+    publish_game_stopped(41, Some(terminal), 7, 19, Some(41), |event| events.push(event));
+    assert!(matches!(events.as_slice(), [
+        Event::NativeLauncherExit { owner: 7, epoch: 19, app_id: 41, reason: Code(137) },
+        Event::GameStopped { app_id: 41 },
+    ]));
+    events.clear();
+    publish_game_stopped(41, Some(NativeLauncherTerminal { reason: Signal(15), ..terminal }), 7, 19, Some(41), |event| events.push(event));
+    assert!(matches!(events.as_slice(), [
+        Event::NativeLauncherExit { owner: 7, epoch: 19, app_id: 41, reason: Signal(15) },
+        Event::GameStopped { app_id: 41 },
+    ]));
+    for (fact, owner, epoch, app, playing) in [
+        (None, 7, 19, 41, Some(41)), // intentional/unknown/ordinary exit
+        (Some(terminal), 8, 19, 41, Some(41)),
+        (Some(terminal), 7, 20, 41, Some(41)),
+        (Some(terminal), 7, 19, 41, None),
+        (Some(terminal), 7, 19, 41, Some(42)),
+        (Some(terminal), 7, 19, 42, Some(42)),
+        (Some(NativeLauncherTerminal { reason: Code(0), ..terminal }), 7, 19, 41, Some(41)),
+        (Some(NativeLauncherTerminal { reason: Signal(0), ..terminal }), 7, 19, 41, Some(41)),
+    ] {
+        events.clear();
+        publish_game_stopped(app, fact, owner, epoch, playing, |event| events.push(event));
+        assert!(matches!(events.as_slice(), [Event::GameStopped { app_id }] if *app_id == app));
     }
 }
 
