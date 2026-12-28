@@ -760,7 +760,14 @@ mod native {
             return Ok(());
         }
         const FAILURE: &str = "WebM audio output unavailable";
-        let mut out = Output::new(codec::RATE as u32, 2).map_err(|_| FAILURE)?;
+        struct FlushOnDrop(Output);
+        impl Drop for FlushOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.reset();
+            }
+        }
+        let mut sink = FlushOnDrop(Output::new(codec::RATE as u32, 2).map_err(|_| FAILURE)?);
+        let out = &mut sink.0;
         let mut epoch = u64::MAX;
         let mut at = 0usize;
         let mut base = 0.0;
@@ -801,6 +808,9 @@ mod native {
                 let n = (out.free().map_err(|_| FAILURE)? as usize * 2)
                     .min(1920)
                     .min(pcm.len() - at);
+                if sh.stopped() || sh.epoch() != epoch {
+                    continue;
+                }
                 if n > 0 {
                     out.write(&pcm[at..at + n]).map_err(|_| FAILURE)?;
                     at += n;
