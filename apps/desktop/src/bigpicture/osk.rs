@@ -9548,6 +9548,30 @@ mod tests {
     }
 
     #[test]
+    fn w38_launcher_x_repeat_cannot_cross_from_pinyin_into_the_committed_draft() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        state.sync_target(Id::unique("w38-x-with-pinyin"), "keep suffix");
+        state.allow_pinyin(true);
+        let mut composed = Vec::new();
+        compose(&mut state, OverlayAction::Char('d'), &mut composed);
+        compose(&mut state, OverlayAction::Char('a'), &mut composed);
+        assert!(composed.is_empty() && state.composing());
+        let frame = |state: &mut OskState, now, x| {
+            w112_tail_frame(&ctx, state, now, OskInput { x, ..Default::default() }, vec![], true)
+        };
+        assert!(frame(&mut state, 1.0, false).is_empty());
+        assert!(frame(&mut state, 1.1, false).is_empty());
+        state.set_launcher_osk_x_down(true);
+        assert!(frame(&mut state, 2.0, true).is_empty(), "the first delete did not reach the draft");
+        assert!(state.composing());
+        assert!(frame(&mut state, 2.45, false).is_empty(), "the repeat only deletes the last preedit letter");
+        assert!(!state.composing());
+        assert!(frame(&mut state, 2.65, false).is_empty(), "preedit end must retire the hold");
+        assert!(state.backspace_repeat.is_none());
+    }
+
+    #[test]
     fn w38_backspace_pointer_repeats_only_in_captured_rectangle_and_never_on_release() {
         let ctx = m5_steam_context();
         let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
