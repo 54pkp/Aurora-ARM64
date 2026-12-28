@@ -116,30 +116,35 @@ fn paint_bounded_label(
     ink: Color32,
 ) {
     let clip = cell.intersect(p.clip_rect());
-    if !clip.is_positive() || label.is_empty() {
+    if !clip.is_positive() || label.is_empty() || !font.size.is_finite() || font.size <= 0.0 {
         return;
     }
 
-    let layout = |size, rows| {
+    let layout = |size| {
         let mut font = font.clone();
         font.size = size;
         let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, ink, cell.width());
-        job.wrap.max_rows = rows;
+        job.wrap.max_rows = 2;
         job.wrap.break_anywhere = true;
-        job.wrap.overflow_character = Some('\u{2026}');
+        job.wrap.overflow_character = None;
         p.layout_job(job)
     };
-    let fits = |galley: &egui::Galley| !galley.elided && galley.size().y <= cell.height();
-    let mut galley = layout(font.size, 2);
+    let fits = |galley: &egui::Galley| {
+        !galley.elided && (1..=2).contains(&galley.rows.len())
+            && galley.size().x <= cell.width() && galley.size().y <= cell.height()
+    };
+    let mut galley = layout(font.size);
     if !fits(&galley) {
-        // Keep two lines legible, then ellipsize only if the bounded cell
-        // cannot hold the translation at a modestly smaller text size.
-        let (mut lo, mut hi) = (font.size * 0.8, font.size);
-        galley = layout(lo, 2);
-        if fits(&galley) {
-            for _ in 0..6 {
+        // The actual reserved cell (including the Local only 28% cap) may
+        // need more than a 20% font reduction. Search the largest measured
+        // complete two-line fit instead of painting the elided lower bound.
+        let (mut lo, mut hi) = (0.5_f32.min(font.size), font.size);
+        let lower = layout(lo);
+        if fits(&lower) {
+            galley = lower;
+            for _ in 0..10 {
                 let mid = (lo + hi) * 0.5;
-                let candidate = layout(mid, 2);
+                let candidate = layout(mid);
                 if fits(&candidate) {
                     lo = mid;
                     galley = candidate;
@@ -147,8 +152,20 @@ fn paint_bounded_label(
                     hi = mid;
                 }
             }
-        } else if galley.size().y > cell.height() {
-            galley = layout(lo, 1);
+        } else {
+            // Extremely narrow but positive geometry can be smaller than a
+            // rasterizable glyph even at the minimum size. Preserve the full
+            // single-line galley and scale its actual mesh uniformly into the
+            // reserved cell. Ordinary rows use the re-rasterized fit above.
+            let full = p.layout_job(egui::text::LayoutJob::simple_singleline(
+                label.to_owned(), font.clone(), ink,
+            ));
+            let size = full.size();
+            let factor = (cell.width() / size.x.max(f32::MIN_POSITIVE))
+                .min(cell.height() / size.y.max(f32::MIN_POSITIVE)).min(1.0);
+            let mut shape = egui::epaint::TextShape::new(pos2(0.0, 0.0), full, ink);
+            shape.transform(egui::emath::TSTransform::from_scaling(factor * 0.9999));
+            galley = shape.galley;
         }
     }
 
@@ -235,6 +252,10 @@ fn manage_long_parent_labels_and_local_scope_stay_in_their_columns() {
             }
         },
     );
+    // Consume this synthetic frame's atlas delta before assertions: if an
+    // assertion fails, unwinding must report it rather than panic again in
+    // TexturesDelta::drop and abort the entire shared harness.
+    frame.textures_delta.clear();
     for label in [PARENT, SCOPE] {
         let mut seen = 0;
         for item in &frame.shapes {
@@ -250,5 +271,4 @@ fn manage_long_parent_labels_and_local_scope_stay_in_their_columns() {
         }
         assert_eq!(seen, 3);
     }
-    frame.textures_delta.clear();
 }
