@@ -1342,12 +1342,19 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 }
             }
             partial=false;
-            input_current(&game,grant,&stop,frame.pts_ns)?;
+            // An explicitly fenced manual stop/ordinary cover may drain
+            // this already admitted private packet, including its final
+            // complete PTS. Do not query/acquire another source frame, or
+            // credit a stopped background replay's ledger.
+            let manual_tail=target.replay().is_none() && accepted
+                && grant.ordinary_cover.load(Ordering::Acquire);
+            if !manual_tail {input_current(&game,grant,&stop,frame.pts_ns)?;}
             if let Some(ledger)=target.replay(){ledger.note_source_frame(captured_at,frame.pts_ns).map_err(io::Error::other)?;}
             clock.complete(frame.pts_ns);
             prior_ms=Some(ms);
             drop(frame);
             frames=frames.saturating_add(1);last_frame=Instant::now();
+            if manual_tail {break;}
             let admitted=encoder.as_mut().ok_or_else(||io::Error::other("missing video encoder"))?
                 .live_ready()?;
             if admitted&&audio.as_ref().is_none_or(PcmFeed::ready){ready.store(true,Ordering::Release);}

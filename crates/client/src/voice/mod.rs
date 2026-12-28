@@ -57,7 +57,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use voice::ring::Ringer;
 use voice::{Description, Engine, EngineConfig, Link};
-use voice::engine::{InputCaptureContext, InputCaptureProof};
+use voice::engine::{InputCaptureContext, InputCaptureProof, TalkingGeneration};
 
 const RING_TIMEOUT: Duration = Duration::from_secs(300);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
@@ -2139,6 +2139,33 @@ impl Runner {
         } else { apply() }
     }
 
+    // A queued talking sample must still belong to the current engine AND
+    // media gates. Use the established room -> capture registration -> engine
+    // lock ordering, and mutate only the pure reducer under those guards.
+    fn with_live_talking<R>(
+        &self, call: VoiceCallScope, sampled: TalkingGeneration,
+        accept: impl FnOnce(TalkingGeneration) -> R,
+    ) -> Option<R> {
+        let (owner, engine) = self.engine.as_ref()?;
+        if *owner != call { return None; }
+        let apply = || {
+            let slot = self.capture.current.lock().unwrap();
+            if !slot.as_ref().is_some_and(|(registered, weak)|
+                *registered == call && weak.ptr_eq(&Arc::downgrade(engine))) { return None; }
+            engine.with_current_talking(Self::pad_call(call), sampled, |current| {
+                (self.epoch.load(Ordering::Acquire) == call.session.epoch).then(|| accept(current))
+            }).flatten()
+        };
+        if let CallTarget::Room { group, room } = call.target {
+            let mut result = None;
+            if self.room_lease.is_some_and(|(g, r, lease)| g == group && r == room
+                && self.groups.as_ref().is_some_and(|registry|
+                    registry.with_voice_lease(g, r, lease, || { result = apply(); }))) {
+                result
+            } else { None }
+        } else { apply() }
+    }
+
     // Called only under the current engine's exact active route gate. Does not
     // touch the preference, pending request, receipt, revision, or save state.
     fn observe_active_output(machine: &mut Machine, call: VoiceCallScope, route: &voice::audio::DeviceRoute) -> Option<bool> {
@@ -2722,6 +2749,14 @@ impl Runner {
             }
         }
         match &input {
+            Input::Engine(voice::EngineEvent::TalkingScoped { generation, .. }) => {
+                let sampled = *generation;
+                let Input::Engine(event) = input else { unreachable!() };
+                let _ = self.with_live_talking(call, sampled, |current| {
+                    machine.apply_current_talking(call, event, current)
+                });
+                return;
+            }
             Input::Engine(voice::EngineEvent::Connected) => {
                 if let Some(t) = self.transport.as_mut().filter(|t| t.scope == call) {
                     t.engine_connected = true;
