@@ -6,7 +6,17 @@ use crate::builtin::downloads::held_ui;
 use crate::odin_resume::{Input, InputStamp};
 use model::{DownloadStatus, SteamId};
 
-use client::download::held::CancelTarget as Target;
+use client::download::held::{CancelTarget as Target, Queue as HeldQueue};
+use client::download::{TransferActivity, TransferPause, TransferReadback};
+
+fn held_pause(held: &HeldQueue, id: AppId) -> Option<TransferPause> {
+    match (held.paused_for_game(id), held.paused.as_ref().is_some_and(|(app, _)| *app == id)) {
+        (true, false) => Some(TransferPause::Gameplay),
+        (false, true) => Some(TransferPause::Storage),
+        (true, true) => Some(TransferPause::Unspecified),
+        (false, false) => None,
+    }
+}
 
 fn active_target(id: AppId, worker: Option<(AppId, u64)>, status: Option<&DownloadStatus>) -> Option<Target> {
     let (worker_app, job) = worker?;
@@ -22,6 +32,7 @@ pub(crate) struct Review {
     login_epoch: u64,
     id: AppId,
     target: Target,
+    held_pause: Option<TransferPause>,
     online: bool,
     stamp: Option<InputStamp>,
     expired: bool,
@@ -34,16 +45,18 @@ impl Review {
         {
             return None;
         }
+        let target = if state.download_queue.contains(&id) {
+            if held_ui::worker_active(state, id) { return None; }
+            state.held.queued_target()?
+        } else {
+            active_target(id, state.held.worker(), state.downloads.get(&id))?
+        };
         Some(Self {
             owner: state.steam_id,
             login_epoch: state.launch_epoch,
             id,
-            target: if state.download_queue.contains(&id) {
-                if held_ui::worker_active(state, id) { return None; }
-                state.held.queued_target()?
-            } else {
-                active_target(id, state.held.worker(), state.downloads.get(&id))?
-            },
+            target,
+            held_pause: if matches!(target, Target::Active { .. }) { held_pause(&state.held, id) } else { None },
             online: state.online(),
             stamp: input.map(Input::stamp),
             expired: false,
@@ -64,14 +77,23 @@ impl Review {
             },
             Event::DownloadFinished { app_id, .. } => *app_id == self.id,
             Event::HeldDownloads { owner, state } if *owner == self.owner => match self.target {
-                Target::Active { job, .. } => state.worker() != Some((self.id, job)),
+                Target::Active { job, .. } => state.worker() != Some((self.id, job))
+                    || state.has(self.id) || held_pause(state, self.id) != self.held_pause,
                 Target::Queued { .. } => state.queued_target() != Some(self.target),
             },
+            Event::LaunchEpoch { owner, epoch } => *owner == self.owner && *epoch > self.login_epoch,
             Event::Link(link) => (*link == client::Link::Online) != self.online,
             Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::ConnectionError { .. }
                 | Event::LoginFailed(_) | Event::LoginCancelled => true,
             _ => false,
         };
+    }
+
+    fn control_key(self) -> (bool, u64, bool) {
+        match self.target {
+            Target::Queued { revision } => (false, revision, false),
+            Target::Active { job, paused } => (true, job, paused),
+        }
     }
 
     fn send(self, input: Option<&Input>, enqueue: impl FnOnce(Command)) {
@@ -313,6 +335,26 @@ fn transfer_sample(status: &DownloadStatus, online: bool, state: QueueVisualStat
 
 fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualState) -> TransferMetrics {
     let (done, total, net, disk) = transfer_sample(status, online, state);
+    let eta = (net > 0 && status.download_total > status.downloaded)
+        .then(|| (status.download_total - status.downloaded).div_ceil(net));
+    render_transfer_metrics(done, total, net, disk, eta, state)
+}
+
+fn reviewed_transfer_metrics(sample: TransferReadback, state: QueueVisualState) -> TransferMetrics {
+    // Only the reviewed worker owns these amounts and rate windows. A positive
+    // disk denominator is not a wire denominator; choose one whole axis.
+    let amount = if sample.network.total.is_some()
+        || (sample.disk.total.is_none() && sample.network.done > 0)
+    { sample.network } else { sample.disk };
+    let (net, disk, eta) = if matches!(state, QueueVisualState::Active | QueueVisualState::OfflineRetry) {
+        (sample.network_bps, sample.disk_bps, sample.eta_seconds)
+    } else { (0, 0, None) };
+    render_transfer_metrics(amount.done, amount.total.unwrap_or(0), net, disk, eta, state)
+}
+
+fn render_transfer_metrics(
+    done: u64, total: u64, net: u64, disk: u64, eta: Option<u64>, state: QueueVisualState,
+) -> TransferMetrics {
     let fraction = if total == 0 { 0.0 } else { (done as f32 / total as f32).clamp(0.0, 1.0) };
     let percent = (fraction * 100.0).round().clamp(0.0, 100.0) as u8;
     let bytes_line = if total > 0 {
@@ -337,9 +379,8 @@ fn transfer_metrics(status: &DownloadStatus, online: bool, state: QueueVisualSta
         if disk > 0 {
             fields.push(t!("disk {rate}", rate = format!("{}/s", ui::bytes(disk))).to_owned());
         }
-        if net > 0 && status.download_total > status.downloaded {
-            let eta_mins = (status.download_total - status.downloaded).div_ceil(net).div_ceil(60);
-            fields.push(t!("{time} left", time = ui::playtime(eta_mins)).to_owned());
+        if let Some(seconds) = eta.filter(|_| net > 0) {
+            fields.push(t!("{time} left", time = ui::playtime(seconds.div_ceil(60))).to_owned());
         }
         fields.join("  ·  ")
     };
@@ -463,16 +504,52 @@ fn cancel_buttons_visible(keep: egui::Rect, stop: egui::Rect, clip: egui::Rect) 
 
 // The raw State map is keyed by AppId. A fresh worker id can arrive before
 // its first progress sample, including a restart of the same AppId.
+fn active_review_sample(
+    review: Review, frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
+) -> Option<TransferReadback> {
+    let Target::Active { job, paused } = review.target else { return None; };
+    if review.expired { return None; }
+    let frame = frame.filter(|frame| frame.worker == Some((review.id, job)))?;
+    let live = frame.current.filter(|live| live.cancellable
+        && (live.owner, live.login_epoch, live.app, live.job)
+            == (review.owner, review.login_epoch, review.id, job))?;
+    let observed_pause = match live.metrics.phase {
+        TransferActivity::Paused(reason) => Some(reason),
+        _ => None,
+    };
+    let expected_pause = review.held_pause.or(paused.then_some(TransferPause::Unspecified));
+    // An automatically held pause can be published before the raw status bit.
+    // It is part of the decision just as the raw target's pause bit is.
+    (expected_pause == observed_pause).then_some(live.metrics)
+}
+
+#[cfg(test)]
 fn active_review_is_sampled(
     review: Review, frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
 ) -> bool {
-    let Target::Active { job, .. } = review.target else { return true; };
-    frame.is_some_and(|frame| {
-        frame.worker == Some((review.id, job)) && frame.current.is_some_and(|live| {
-            live.cancellable && (live.owner, live.login_epoch, live.app, live.job)
-                == (review.owner, review.login_epoch, review.id, job)
-        })
-    })
+    matches!(review.target, Target::Queued { .. }) || active_review_sample(review, frame).is_some()
+}
+
+fn review_visual_state(
+    base: QueueVisualState, observed: Option<TransferReadback>,
+) -> QueueVisualState {
+    match observed.map(|sample| sample.phase) {
+        Some(TransferActivity::Paused(TransferPause::Gameplay)) => QueueVisualState::AutoPausedForGameplay,
+        Some(TransferActivity::Paused(_)) => QueueVisualState::Paused,
+        _ => base,
+    }
+}
+
+fn review_activity(observed: Option<TransferReadback>) -> &'static str {
+    use TransferActivity::*;
+    match observed.map(|sample| sample.phase) {
+        Some(Preparing) => t!("Preparing…"),
+        Some(Checking) => t!("Checking existing files…"),
+        Some(Downloading) => t!("Downloading"),
+        Some(DiskWrite | DiskReuse) => t!("Writing to disk"),
+        Some(Waiting) => t!("Waiting for content servers…"),
+        _ => "",
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -594,7 +671,8 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     } else {
         None
     };
-    if !active_review_is_sampled(review, live.as_ref()) {
+    let observed = active_review_sample(review, live.as_ref());
+    if matches!(review.target, Target::Active { .. }) && observed.is_none() {
         // Lost proof retires the review itself (including any held press).
         // Never rebind an open confirmation to a new worker or show its bytes.
         if ui.ctx().current_pass_index() == 0 {
@@ -608,10 +686,12 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         Target::Active { .. } => f.app.state.downloads.get(&review.id),
         Target::Queued { .. } => None,
     };
-    let state = transfer_state_for_app(&f.app.state, review.id, review.target, status);
+    let state = review_visual_state(
+        transfer_state_for_app(&f.app.state, review.id, review.target, status), observed,
+    );
 
     let key = Id::unique(("bp-download-review", ui.ctx().viewport_id(), review.owner,
-        review.login_epoch, review.id, bp.page_focus_epoch, bp.page_since.to_bits()));
+        review.login_epoch, review.id, review.control_key(), bp.page_focus_epoch, bp.page_since.to_bits()));
     let back = key.with("back");
     let accept = key.with("accept");
     bp.preferred = Some(back);
@@ -697,7 +777,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
                 away_color,
             ),
             QueueVisualState::Active => (
-                status.map(|d| i18n::tr_dyn(held_ui::activity(d))).unwrap_or_default(),
+                review_activity(observed).to_owned(),
                 SpPalette::BLUE_8,
             ),
             QueueVisualState::Error => (t!("Failed").to_owned(), away_color),
@@ -706,8 +786,8 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         if !badge.is_empty() {
             paint::line(&p, layout.badge_pos, egui::Align2::LEFT_TOP, &badge, w::font_medium(16.0 * s), badge_color, layout.text_w);
         }
-        if let (Some(bar), Some(d)) = (layout.bar, status) {
-            let metrics = transfer_metrics(d, f.app.state.online(), state);
+        if let (Some(bar), Some(observed)) = (layout.bar, observed) {
+            let metrics = reviewed_transfer_metrics(observed, state);
             if metrics.known_total {
                 let steam_t = super::super::steam_skin_modals::steam_surface_theme(&f.t);
                 paint::bar(ui, &steam_t, bar, metrics.fraction, state == QueueVisualState::Active);
@@ -791,7 +871,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
             away_color,
         ),
         QueueVisualState::Active => (
-            status.map(|d| i18n::tr_dyn(held_ui::activity(d))).unwrap_or_default(),
+            review_activity(observed).to_owned(),
             f.t.accent,
         ),
         QueueVisualState::Error => (t!("Failed").to_owned(), away_color),
@@ -800,8 +880,8 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     if !badge.is_empty() {
         paint::line(p, layout.badge_pos, egui::Align2::LEFT_TOP, &badge, w::font_medium(20.0 * s), badge_color, layout.text_w);
     }
-    if let (Some(bar), Some(d)) = (layout.bar, status) {
-        let metrics = transfer_metrics(d, f.app.state.online(), state);
+    if let (Some(bar), Some(observed)) = (layout.bar, observed) {
+        let metrics = reviewed_transfer_metrics(observed, state);
         if metrics.known_total {
             paint::bar(ui, &f.t, bar, metrics.fraction, state == QueueVisualState::Active);
         }
@@ -1076,6 +1156,7 @@ mod tests {
             login_epoch: 3,
             id: 42,
             target: Target::Active { job: 12, paused: false },
+            held_pause: None,
             online: true,
             stamp: None,
             expired: false,
@@ -1119,6 +1200,58 @@ mod tests {
         assert!(!active_review_is_sampled(review, Some(&frame)));
         assert!(!active_review_is_sampled(review, None));
         assert!(active_review_is_sampled(Review { target: Target::Queued { revision: 8 }, ..review }, None));
+    }
+
+    #[test]
+    fn w41_cancel_uses_one_native_sample_and_requires_new_intent_after_held_pause() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+        let first = active_review_fixture();
+        let mut raw = DownloadStatus { app_id: first.id, phase: Phase::Downloading,
+            downloaded: 30, download_total: 100, speed: 9000, disk_speed: 400,
+            ..Default::default() };
+        let live = NativeTransfer {
+            owner: first.owner, login_epoch: first.login_epoch, app: first.id, job: 12,
+            metrics: client::download::transfer_readback(&raw, true, None),
+            cancellable: true, pausable: true, resumable: false,
+        };
+        let mut frame = NativeQueueFrame { worker: Some((first.id, live.job)),
+            current: Some(live), upcoming: vec![], queue_published: true, catalog_ready: true,
+            last_result: None };
+        let before = active_review_sample(first, Some(&frame)).unwrap();
+        assert_eq!((before.network_bps, before.disk_bps, before.eta_seconds), (9000, 400, Some(1)));
+        assert_eq!(reviewed_transfer_metrics(before, QueueVisualState::Active).fraction, 0.3);
+
+        let paused = client::download::transfer_readback(&raw, true, Some(TransferPause::Gameplay));
+        assert!(!raw.paused); // native held pause precedes the status bit
+        frame.current = Some(NativeTransfer { metrics: paused, ..live });
+        assert!(active_review_sample(first, Some(&frame)).is_none());
+        let fresh = Review { held_pause: Some(TransferPause::Gameplay), ..first };
+        let sample = active_review_sample(fresh, Some(&frame)).unwrap();
+        let state = review_visual_state(QueueVisualState::Active, Some(sample));
+        assert_eq!(state, QueueVisualState::AutoPausedForGameplay);
+        assert!(reviewed_transfer_metrics(sample, state).rate_eta_line.is_empty());
+
+        raw.speed = 100;
+        let resumed = client::download::transfer_readback(&raw, true, None);
+        frame.current = Some(NativeTransfer { metrics: resumed, ..live });
+        assert!(active_review_sample(fresh, Some(&frame)).is_none());
+        let mut retired = first;
+        retired.observe(&client::Event::Download(DownloadStatus { paused: true, ..raw.clone() }));
+        assert!(active_review_sample(retired, Some(&frame)).is_none());
+        // A fresh review after resume sees only this job's new current sample.
+        assert_eq!(active_review_sample(first, Some(&frame)).unwrap().network_bps, 100);
+
+        let different_job = Review { target: Target::Active { job: 13, paused: false }, ..first };
+        assert_ne!(first.control_key(), different_job.control_key());
+        frame.worker = Some((first.id, 13));
+        frame.current = None;
+        assert!(active_review_sample(first, Some(&frame)).is_none());
+        assert!(active_review_sample(different_job, Some(&frame)).is_none());
+
+        let mut expired = first;
+        expired.observe(&client::Event::LaunchEpoch { owner: first.owner, epoch: first.login_epoch + 1 });
+        assert!(expired.expired);
+        expired.send(None, |_| panic!("old login must not cancel"));
     }
 
     #[test]
@@ -1191,7 +1324,7 @@ mod tests {
         use crate::odin_resume::Action;
         let (input, change) = Input::test_pair();
         let target = Target::Queued { revision: 91 };
-        let review = Review { owner: 9, login_epoch: 1, id: 17, target, online: true, stamp: Some(input.stamp()), expired: false };
+        let review = Review { owner: 9, login_epoch: 1, id: 17, target, held_pause: None, online: true, stamp: Some(input.stamp()), expired: false };
         let mut sent = Vec::new();
         let mut enqueue = |cmd| sent.push(cmd);
         let mut disconnected = review;

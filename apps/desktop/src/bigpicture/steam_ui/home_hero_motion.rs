@@ -78,7 +78,7 @@ struct Scene {
     transition_at: f64,
     // Already-visible swaps own their geometry; pending focus moves must not
     // rewrite the outgoing layer's zoom or reverse its direction mid-flight.
-    outgoing_zoom: f32,
+    outgoing_elapsed: f64,
     transition_direction: i8,
     preloaded: Option<String>,
     held_upgrade: Option<HeldUpgrade>,
@@ -309,6 +309,34 @@ impl Scene {
         if self.sampled_motion { zoom(self.active_elapsed(now)) } else { 1.0 }
     }
 
+    fn outgoing_zoom(&self) -> f32 {
+        zoom(self.outgoing_elapsed)
+    }
+
+    fn retain_visible_layers(&mut self, ctx: &Context, app: AppId, animate: bool, now: f64) {
+        if self.active.as_ref().is_some_and(|art| {
+            (animate || art.app == app) && !art.retain_for_pass(ctx)
+        }) {
+            self.active = None;
+        }
+        if self.inactive.as_ref().is_some_and(|art| {
+            !animate
+                || (self.active.is_some() && now >= self.transition_at + FADE)
+                || !art.retain_for_pass(ctx)
+        }) {
+            self.inactive = None;
+        }
+        if self.active.is_none() && let Some(old) = self.inactive.take() {
+            // The incoming ID can be invalidated while away. The old fade's
+            // deadline only applies if it still has a live incoming layer.
+            // Restore the exact leased fallback at its frozen slow-push phase;
+            // the currently selected AppID must supply a fresh ready texture.
+            self.focused_at = now - self.outgoing_elapsed;
+            self.focus_away_at = (old.app != app).then_some(now);
+            self.active = Some(old);
+        }
+    }
+
     fn custom_paint(&self, app: AppId, now: f64, moving: bool) -> custom::Paint {
         if !moving {
             return custom::Paint::Still;
@@ -423,7 +451,7 @@ impl Scene {
         if let Some(next) = next {
             if self.active.as_ref().is_none_or(|old| old.app != next.app) {
                 if self.active.is_some() && moving {
-                    self.outgoing_zoom = self.active_zoom(now);
+                    self.outgoing_elapsed = if self.sampled_motion { self.active_elapsed(now) } else { 0.0 };
                     self.inactive = self.active.take();
                     self.transition_at = now;
                     self.transition_direction = self.direction;
@@ -615,16 +643,7 @@ pub(super) fn paint(
     let moving = animate && !hold;
     // Pin the exact visible IDs *before* a ready decode can allocate and
     // trim this pass's cache. Reject invalidated IDs, not just changed URIs.
-    if scene.active.as_ref().is_some_and(|a| {
-        (animate || a.app == app) && !a.retain_for_pass(ctx)
-    }) {
-        scene.active = None;
-    }
-    if scene.inactive.as_ref().is_some_and(|a| {
-        !animate || now >= scene.transition_at + FADE || !a.retain_for_pass(ctx)
-    }) {
-        scene.inactive = None;
-    }
+    scene.retain_visible_layers(ctx, app, animate, now);
     // Non-card focus freezes the actually painted composition, even if the
     // last selected app is still pending behind a resident Hero.
     let selected_resident = scene.active.as_ref().is_some_and(|a| a.app == app);
@@ -669,16 +688,7 @@ pub(super) fn paint(
     if !hold {
         scene.sampled_motion = moving;
     }
-    if scene.active.as_ref().is_some_and(|a| {
-        (animate || a.app == app) && !a.retain_for_pass(ctx)
-    }) {
-        scene.active = None;
-    }
-    if scene.inactive.as_ref().is_some_and(|a| {
-        !animate || now >= scene.transition_at + FADE || !a.retain_for_pass(ctx)
-    }) {
-        scene.inactive = None;
-    }
+    scene.retain_visible_layers(ctx, app, animate, now);
 
     let active = scene.visible_active(app, animate);
     let mut incoming = SwitchLayer::SETTLED;
@@ -694,7 +704,7 @@ pub(super) fn paint(
             (SwitchLayer::SETTLED, SwitchLayer::SETTLED)
         };
         incoming = enter;
-        if let Some(mesh) = art_mesh(old, rect, clip, scene.outgoing_zoom, css, exit) {
+        if let Some(mesh) = art_mesh(old, rect, clip, scene.outgoing_zoom(), css, exit) {
             shapes.push(egui::Shape::mesh(mesh));
             // At the first switch sample only the outgoing mesh may exist.
             if crate::bigpicture::paint::qa_paint_enabled() && css.is_finite() && css > 0.0 {
@@ -869,6 +879,54 @@ mod tests {
         else { panic!("expected real synthetic cache replacement") };
         assert_ne!(replacement.id, aid);
         assert_eq!(w28_paint_stills(&ctx, &cards, size, Some(2), 1.46).1, vec![(cid, 255)]);
+    }
+
+    #[test]
+    fn w41_home_resume_holds_valid_exit_when_incoming_texture_lease_is_lost() {
+        let (ctx, fixture, mut cards, urls) = w28_still_fixture();
+        for card in &mut cards {
+            card.title = "Same title".to_owned();
+        }
+        let size = vec2(640.0, 320.0);
+        let [a, b, c] = urls.map(|url| home_hero_uri(&url, size, ctx.pixels_per_point()));
+        fixture.set(&a, true);
+        fixture.set(&b, true);
+        fixture.set(&c, false);
+        let draw = |focus, at| w28_paint_stills(&ctx, &cards, size, focus, at);
+        let aid = draw(Some(0), 1.0).1[0].0;
+        assert_eq!(draw(Some(1), 26.0).1, vec![(aid, 255)]);
+        let in_flight = draw(Some(1), 26.1).1;
+        assert_eq!(in_flight.len(), 2);
+        let bid = in_flight[1].0;
+        assert_ne!(aid, bid);
+        assert_eq!(draw(None, 26.2).1, in_flight, "off-card focus freezes the composition");
+
+        // Invalidate B's actual cache lease while A remains owned. On return,
+        // the replacement B is temporarily pending past the aborted fade.
+        ctx.forget_image(&b);
+        fixture.set(&b, false);
+        assert!(ctx.tex_manager().read().meta(bid).is_none());
+        for at in [3600.0, 3600.5] {
+            let (uri, painted) = draw(Some(1), at);
+            assert_eq!(uri.as_deref(), Some(a.as_str()));
+            assert_eq!(painted, vec![(aid, 255)]);
+            let scene = ctx.data(|d| d.get_temp::<Scene>(key())).unwrap();
+            assert!((scene.active_zoom(at) - zoom(25.0)).abs() < 0.00001);
+        }
+
+        // B becoming ready late cannot displace the still-pending successor C.
+        fixture.set(&b, true);
+        assert_eq!(draw(Some(2), 3600.6).1, vec![(aid, 255)]);
+        fixture.set(&c, true);
+        assert_eq!(draw(Some(2), 3600.7).1, vec![(aid, 255)], "fresh fade starts on A");
+        let ac = draw(Some(2), 3600.85).1;
+        assert_eq!(ac.len(), 2);
+        assert_eq!(ac[0].0, aid);
+        let cid = ac[1].0;
+        assert_ne!(cid, bid);
+        let (uri, painted) = draw(Some(2), 3601.1);
+        assert_eq!(uri.as_deref(), Some(c.as_str()));
+        assert_eq!(painted, vec![(cid, 255)]);
     }
 
     #[test]
@@ -1166,18 +1224,18 @@ mod tests {
         let sample = 25.15;
         let outgoing = |scene: &Scene| {
             let (_, layer) = switch_layers(sample - scene.transition_at, scene.transition_direction);
-            art_mesh(scene.inactive.as_ref().unwrap(), rect, rect, scene.outgoing_zoom, 1.0, layer).unwrap()
+            art_mesh(scene.inactive.as_ref().unwrap(), rect, rect, scene.outgoing_zoom(), 1.0, layer).unwrap()
         };
         let before = outgoing(&scene);
         assert_eq!(scene.transition_direction, 1);
-        assert!((scene.outgoing_zoom - 1.1).abs() < 0.00001);
+        assert!((scene.outgoing_zoom() - 1.1).abs() < 0.00001);
         // Reverse the focus direction while its new art is still pending.
         scene.select(33, 0, sample);
         scene.present(None, true, sample, true);
         assert_eq!(scene.direction, -1);
         assert_eq!(scene.transition_direction, 1);
         assert_eq!(outgoing(&scene).vertices, before.vertices);
-        assert!((scene.outgoing_zoom - 1.1).abs() < 0.00001);
+        assert!((scene.outgoing_zoom() - 1.1).abs() < 0.00001);
         // A ready reverse still cannot erase A while B is translucent.
         scene.present(Some(art(33)), false, 25.2, true);
         assert_eq!(scene.transition_direction, 1);
@@ -1187,14 +1245,14 @@ mod tests {
         scene.present(Some(art(33)), false, 25.31, true);
         assert_eq!(scene.transition_direction, -1);
         assert_eq!(scene.inactive.as_ref().unwrap().app, 22);
-        assert_eq!(scene.outgoing_zoom, settled_b_zoom);
+        assert_eq!(scene.outgoing_zoom(), settled_b_zoom);
 
         let mut static_scene = Scene::default();
         static_scene.select(11, 0, 0.0);
         static_scene.present(Some(art(11)), false, 0.0, false);
         static_scene.select(22, 1, 25.0);
         static_scene.present(Some(art(22)), false, 25.0, true);
-        assert_eq!(static_scene.outgoing_zoom, 1.0, "the last rendered frame was static");
+        assert_eq!(static_scene.outgoing_zoom(), 1.0, "the last rendered frame was static");
     }
 
     #[test]
@@ -1225,7 +1283,7 @@ mod tests {
         scene.present(Some(art(43)), false, ready, true);
         assert_eq!(scene.visible_active(43, true).unwrap().app, 43);
         assert_eq!(scene.inactive.as_ref().unwrap().app, 41);
-        assert!((scene.outgoing_zoom - 1.1).abs() < 0.00001);
+        assert!((scene.outgoing_zoom() - 1.1).abs() < 0.00001);
         let (new, old) = switch_layers(ready - scene.transition_at, scene.transition_direction);
         assert_eq!(
             (new.alpha, old.alpha),
