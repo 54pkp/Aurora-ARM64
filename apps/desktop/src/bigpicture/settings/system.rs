@@ -3248,6 +3248,50 @@ fn recording_storage_row(saved: &recording::RecordingConfig) -> Row {
     )
 }
 
+/// Read only the closed live replay window for the current scope. The saved
+/// minute setting, wall time and earlier tickets are not retention witnesses.
+pub(super) fn recording_retained_replay_row(
+    target: Option<&recording::RecordingScope>,
+    readback: impl FnOnce(&recording::RecordingScope) -> Option<recording::RecordingCapabilityReadback>,
+) -> Row {
+    use recording::{RecordingCapabilityReadback, RecordingReadbackPhase};
+
+    let value = match target.map(readback) {
+        None => t!("No authorized game recording session").into(),
+        Some(None) => t!("Unknown").into(),
+        Some(Some(RecordingCapabilityReadback {
+            phase: RecordingReadbackPhase::Healthy { .. },
+            sealed_replay_ms: Some(ms),
+        })) => {
+            if let Ok(seconds) = u32::try_from(ms / 1000) {
+                let time = recording::format_duration_secs(seconds);
+                if ms % 1000 == 0 { time } else { format!("{time}.{:03}", ms % 1000) }
+            } else {
+                t!("Unknown").into()
+            }
+        }
+        Some(Some(RecordingCapabilityReadback {
+            phase: RecordingReadbackPhase::Failed { reason },
+            ..
+        })) => i18n::tr(reason).into(),
+        Some(Some(_)) => t!("Unavailable").into(),
+    };
+    Row::Info { label: t!("Current retained replay").into(), value }
+}
+
+fn change_recording_buffer_preference(
+    saved: &recording::RecordingConfig,
+    delta: i32,
+    write: impl FnOnce(recording::RecordingConfig) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut next = saved.clone();
+    next.buffer_minutes = step_recording_buffer_minutes(saved.buffer_minutes, delta);
+    if next.buffer_minutes == saved.buffer_minutes {
+        return Ok(());
+    }
+    write(next)
+}
+
 pub(super) fn game_recording_rows() -> Vec<Row> {
     let (cfg, recording_status) = {
         let mut mgr = recording::RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
@@ -3292,8 +3336,8 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
         ),
         slider_choice(
             "rec-buffer-min",
-            &t!("Ring buffer duration ({min} min)", min = buf_min),
-            t!("Rolling background capture length (5–120 min)."),
+            &t!("Background retention preference ({min} min)", min = buf_min),
+            t!("Applies to the next authorization. It can shorten but cannot extend the current authorization."),
             t!("{n} min", n = buf_min),
             buf_min <= 5,
             buf_min >= 120,
@@ -3302,10 +3346,12 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                 let mut mgr = recording::RecordingManager::global()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let mut next_cfg = mgr.config().clone();
-                next_cfg.buffer_minutes =
-                    super::step_recording_buffer_minutes(next_cfg.buffer_minutes, delta);
-                if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
+                let saved = mgr.config().clone();
+                if let Err(error) = change_recording_buffer_preference(&saved, delta, |next| {
+                    mgr.update_config(next)
+                }) {
+                    f.actions.push(Action::Toast(error.to_string()));
+                }
             }),
         ),
         choice(
@@ -3330,6 +3376,87 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
         recording_storage_row(&cfg),
     ]);
     out
+}
+
+#[cfg(test)]
+mod w40_recording_retention_tests {
+    use super::*;
+    use recording::{RecordingCapabilityReadback, RecordingReadbackPhase, RecordingScope};
+    use std::cell::Cell;
+
+    fn scope() -> RecordingScope {
+        RecordingScope { account: 42, app_id: 7, session: 3, output: "Synthetic-1".into() }
+    }
+
+    fn readback(ms: u64) -> RecordingCapabilityReadback {
+        RecordingCapabilityReadback {
+            phase: RecordingReadbackPhase::Healthy { started_unix_secs: 123 },
+            sealed_replay_ms: Some(ms),
+        }
+    }
+
+    fn value(row: Row) -> String {
+        match row {
+            Row::Info { value, .. } => value,
+            _ => panic!("retention readback must be informational"),
+        }
+    }
+
+    #[test]
+    fn preference_edits_do_not_stand_in_for_current_retention() {
+        let mut saved = recording::RecordingConfig { buffer_minutes: 30, ..Default::default() };
+        let target = scope();
+        let retained = Cell::new(1_800_000);
+        let observe = || value(recording_retained_replay_row(Some(&target), |asked| {
+            assert_eq!(asked, &target);
+            Some(readback(retained.get()))
+        }));
+        for expected in [45, 60] {
+            change_recording_buffer_preference(&saved.clone(), 1, |next| {
+                saved = next;
+                Ok(())
+            }).unwrap();
+            assert_eq!(saved.buffer_minutes, expected);
+            assert_eq!(observe(), "30:00");
+        }
+
+        let err = change_recording_buffer_preference(&saved, -1, |_| {
+            Err(std::io::Error::other("synthetic write failed"))
+        }).unwrap_err();
+        assert_eq!(err.to_string(), "synthetic write failed");
+        assert_eq!(saved.buffer_minutes, 60);
+        assert_eq!(observe(), "30:00");
+
+        for expected in [45, 30, 15] {
+            change_recording_buffer_preference(&saved.clone(), -1, |next| {
+                saved = next;
+                Ok(())
+            }).unwrap();
+            assert_eq!(saved.buffer_minutes, expected);
+        }
+        assert_eq!(observe(), "30:00", "no new backend evidence yet");
+        retained.set(899_250);
+        assert_eq!(observe(), "14:59.250");
+    }
+
+    #[test]
+    fn current_retention_distinguishes_zero_unknown_and_no_authorization() {
+        let target = scope();
+        let old = RecordingScope { session: target.session - 1, ..target.clone() };
+        assert_eq!(value(recording_retained_replay_row(Some(&target), |asked| {
+            (asked == &old).then(|| readback(1_800_000))
+        })), t!("Unknown"));
+        assert_eq!(value(recording_retained_replay_row(None, |_| {
+            panic!("no current scope must not query the backend")
+        })), t!("No authorized game recording session"));
+        assert_eq!(value(recording_retained_replay_row(Some(&target), |_| Some(readback(0)))), "00:00");
+        assert_eq!(value(recording_retained_replay_row(Some(&target), |_| {
+            Some(RecordingCapabilityReadback {
+                phase: RecordingReadbackPhase::Idle,
+                sealed_replay_ms: Some(0),
+            })
+        })), t!("Unavailable"));
+    }
 }
 
 pub(super) fn load_audio_prefs_from_disk() -> audio_mixer::AudioUiPrefs {

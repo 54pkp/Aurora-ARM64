@@ -285,6 +285,38 @@ fn global_recording_mode_index(mode: crate::bigpicture::system::recording::Recor
     GLOBAL_RECORDING_MODES.iter().position(|&item| item == mode).expect("all recording modes")
 }
 
+/// A mode choice first commits the global preference. Selecting the same
+/// value does not touch persistence, capture or the current review.
+fn persist_recording_mode_choice(
+    change: host::ChoiceChange,
+    current: crate::bigpicture::system::recording::RecordingMode,
+    persist: impl FnOnce(crate::bigpicture::system::recording::RecordingMode)
+        -> std::io::Result<crate::bigpicture::system::recording::RecordingMode>,
+) -> std::io::Result<bool> {
+    let next = change.item(&GLOBAL_RECORDING_MODES, current);
+    if next == current {
+        return Ok(false);
+    }
+    if persist(next)? != next {
+        return Err(std::io::Error::other(t!("Recording state changed")));
+    }
+    Ok(true)
+}
+
+fn finish_recording_mode_choice(
+    result: std::io::Result<bool>,
+    revoke: impl FnOnce(),
+) -> Option<String> {
+    match result {
+        Ok(true) => {
+            revoke();
+            None
+        }
+        Ok(false) => None,
+        Err(error) => Some(error.to_string()),
+    }
+}
+
 fn steam_recording_session_row(row: &Row) -> bool {
     matches!(row, Row::Info { .. })
         || matches!(row, Row::Button { key, .. } if recording_button_for_key(key)
@@ -819,6 +851,57 @@ mod tests {
         assert!(steam_recording_parameter_visible(Manual,Some("rec-max-storage")));
         assert!(!steam_recording_parameter_visible(Manual,Some("rec-buffer-min")));
         assert!(steam_recording_parameter_visible(Manual,None));
+    }
+
+    #[test]
+    fn w40_recording_mode_write_failure_and_unchanged_do_not_revoke() {
+        use crate::bigpicture::system::recording::RecordingMode::*;
+        use std::cell::Cell;
+
+        let saved = Cell::new(Background);
+        let ticket = Cell::new(Some(47));
+        for pick in [host::ChoiceChange::Pick(0), host::ChoiceChange::Pick(1)] {
+            let result = persist_recording_mode_choice(pick, saved.get(), |next| {
+                assert_ne!(next, saved.get());
+                Err(std::io::Error::other("synthetic write failed"))
+            });
+            let feedback = finish_recording_mode_choice(result, || ticket.set(None));
+            assert_eq!(feedback.as_deref(), Some("synthetic write failed"));
+            assert_eq!(saved.get(), Background);
+            assert_eq!(ticket.get(), Some(47));
+        }
+        let result = persist_recording_mode_choice(host::ChoiceChange::Pick(2), saved.get(), |_| {
+            panic!("the current choice must not write")
+        });
+        assert_eq!(finish_recording_mode_choice(result, || ticket.set(None)), None);
+        assert_eq!(ticket.get(), Some(47));
+    }
+
+    #[test]
+    fn w40_recording_mode_success_revokes_once_after_readback() {
+        use crate::bigpicture::system::recording::RecordingMode::*;
+        use std::cell::Cell;
+
+        let saved = Cell::new(Background);
+        let revokes = Cell::new(0);
+        // A writer reporting a stale value does not authorize cleanup.
+        let stale = persist_recording_mode_choice(host::ChoiceChange::Pick(1), saved.get(), |_| Ok(saved.get()));
+        assert!(finish_recording_mode_choice(stale, || revokes.set(1)).is_some());
+        assert_eq!(revokes.get(), 0);
+
+        for index in [0, 0] {
+            let result = persist_recording_mode_choice(host::ChoiceChange::Pick(index), saved.get(), |next| {
+                assert_eq!(next, Off);
+                assert_eq!(revokes.get(), 0);
+                saved.set(next);
+                Ok(saved.get())
+            });
+            assert_eq!(finish_recording_mode_choice(result, || {
+                assert_eq!(saved.get(), Off);
+                revokes.set(revokes.get() + 1);
+            }), None);
+        }
+        assert_eq!((saved.get(), revokes.get()), (Off, 1));
     }
 
     #[test]
@@ -3281,11 +3364,19 @@ mod categories {
             let mut visit = ctx.data(|data| data.get_temp::<super::SettingsRecordingVisit>(visit_key))
                 .unwrap_or_else(|| super::SettingsRecordingVisit::new(frame, bp.page_focus_epoch, authority.clone()));
             let on_rail = (0..Self::sections().len()).any(|section| bp.focus.current == Some(nav_id(section)));
+            let retained_target = authority.target.clone();
             visit.observe(frame, bp.page_focus_epoch, authority, on_rail);
             ctx.data_mut(|data| data.insert_temp(visit_key, visit.clone()));
             let mode = control.mode;
-            let global_mode = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner()).config().mode;
             let mut rows = system::game_recording_rows();
+            let (global_mode, retained_replay) = {
+                let manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
+                // The authority already binds the viewer/login and launch. The
+                // manager additionally certifies the exact scope and live grant.
+                (manager.config().mode, system::recording_retained_replay_row(
+                    retained_target.as_ref(), |scope| manager.scope_capability_readback(scope),
+                ))
+            };
             let status = if control.awaiting_return {
                 t!("Return to the game to start recording")
             } else if control.reviewing {
@@ -3316,15 +3407,18 @@ mod categories {
                         let result = {
                             let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
                             let mut config = manager.config().clone();
-                            let next = change.item(&modes, config.mode);
-                            if next == config.mode { return; }
-                            config.mode = next;
-                            manager.update_config(config)
+                            super::persist_recording_mode_choice(change, config.mode, |next| {
+                                config.mode = next;
+                                manager.update_config(config)?;
+                                Ok(manager.config().mode)
+                            })
                         };
-                        // Configuration can revoke permission; it can never arm capture.
-                        crate::bigpicture::revoke_capture_for_mode_change(f.app);
-                        if let Err(err) = result {
-                            f.actions.push(Action::Toast(err.to_string()));
+                        // Only a saved, changed preference revokes the review
+                        // here. Explicit Stop/Revoke remains a separate action.
+                        if let Some(reason) = super::finish_recording_mode_choice(result, || {
+                            crate::bigpicture::revoke_capture_for_mode_change(f.app)
+                        }) {
+                            f.actions.push(Action::Toast(reason));
                         }
                     });
                 }
@@ -3358,6 +3452,7 @@ mod categories {
                 // by the existing scoped control.
                 rows.push(Row::Info { label: t!("Game").into(), value: name.into() });
             }
+            rows.push(retained_replay);
             if let Some(recent) = &control.recent {
                 let value = match recent {
                     RecentRecordingState::Saving => t!("Saving recording clip…").into(),
