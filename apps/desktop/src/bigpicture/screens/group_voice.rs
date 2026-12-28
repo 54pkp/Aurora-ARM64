@@ -33,11 +33,15 @@ pub(super) fn rooms(state: &State, group: u64) -> Vec<Room> {
 
 // Naming a live room uses the very same membership/ambiguity check as
 // granting an action. Display names (even identical ones) never select a room.
-pub(super) fn current_room(state: &State, group: u64, room: u64) -> Option<&model::ChatRoomChannel> {
+pub(super) fn unique_channel(group: &model::ChatGroup, room: u64) -> Option<&model::ChatRoomChannel> {
     if room == 0 { return None; }
-    let mut matches = current_group(state, group)?.rooms.iter().filter(|r| r.id == room);
+    let mut matches = group.rooms.iter().filter(|r| r.id == room);
     let candidate = matches.next()?;
-    (candidate.voice_allowed && matches.next().is_none()).then_some(candidate)
+    matches.next().is_none().then_some(candidate)
+}
+
+pub(super) fn current_room(state: &State, group: u64, room: u64) -> Option<&model::ChatRoomChannel> {
+    unique_channel(current_group(state, group)?, room).filter(|channel| channel.voice_allowed)
 }
 
 pub(super) fn has_unique_room(state: &State, group: u64, room: u64) -> bool {
