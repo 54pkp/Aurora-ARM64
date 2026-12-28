@@ -1390,6 +1390,7 @@ struct LibraryDrawInput<'a> {
     sort_backdrop_contrast: Option<bool>,
     family_state: Option<&'a client::state::State>,
     remote_active_count: Option<usize>,
+    caret_scope: Option<osk::LauncherCaretScope>,
     // Production-only MT-14 owner proof plus non-consuming interruption flag.
     motion: Option<(Id, bool)>,
 }
@@ -1768,6 +1769,14 @@ pub(crate) fn draw(
                 || f.x || f.y || f.lt || f.rt || f.start || f.stick_scroll.abs() > 0.0;
             (scope, interrupt)
         });
+    let caret_scope = (steam_layout && bp.active && !bp.in_game() && bp.library_search_open
+        && bp.page() == super::super::Page::Tab(super::super::Tab::Library))
+        .then_some(osk::LauncherCaretScope {
+            field: osk::LauncherCaretField::Library,
+            owner: f.app.state.steam_id,
+            login_epoch: f.app.state.launch_epoch,
+            visit: bp.page_focus_epoch,
+        });
     let (height, action) = draw_inner(
         bp,
         ui,
@@ -1799,6 +1808,7 @@ pub(crate) fn draw(
             sort_backdrop_contrast,
             family_state: (!covered && !f.app.demo).then_some(&f.app.state),
             remote_active_count: Some(remote_count),
+            caret_scope,
             motion,
         },
         model,
@@ -2471,12 +2481,27 @@ fn draw_inline_search_bar(
         pos2(field_rect.left() + 44.0 * s, field_rect.top() + 8.0 * s),
         pos2(field_rect.right() - 14.0 * s, field_rect.bottom() - 8.0 * s),
     );
+    let font = w::font_medium(SpTypography::HEADER_SEARCH * s);
+    let field_painter = p.with_clip_rect(clip.intersect(field_rect));
+    if model.search_open && bp.library_search_open
+        && bp.library_query == model.search_query
+        && inner.width() >= 4.0 && inner.height() >= 4.0
+        && let Some(scope) = input.caret_scope
+        && let Some(at) = bp.osk.launcher_caret_release(
+            ui, scope, &model.search_query, inner.intersect(field_painter.clip_rect()), s, input.now,
+        )
+    {
+        let caret = osk::library_launcher_caret_at(
+            &field_painter, inner, &model.search_query, font.clone(), input.theme.text, bp.osk.caret, at,
+        );
+        bp.osk.apply_launcher_caret(ui.ctx(), caret);
+    }
     osk::paint_single_line_field(
-        p,
+        &field_painter,
         inner,
         &model.search_query,
         t!("Filter your library…"),
-        w::font_medium(SpTypography::HEADER_SEARCH * s),
+        font,
         input.theme,
         input.now,
         model.search_open,
@@ -8171,8 +8196,75 @@ mod tests {
             sort_backdrop_contrast: None,
             family_state: None,
             remote_active_count: None,
+            caret_scope: None,
             motion: None,
         }
+    }
+
+    #[test]
+    fn w33_library_inline_caret_remains_separate_from_clear_close_and_background() {
+        let ctx = egui::Context::default();
+        crate::bigpicture::steam_skin_switch::publish_active_skin(
+            &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+        );
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let scope = osk::LauncherCaretScope {
+            field: osk::LauncherCaretField::Library,
+            owner: 7,
+            login_epoch: 2,
+            visit: 3,
+        };
+        let mut bp = BigPicture::default();
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.search_open = true;
+        model.search_query = "abcd".to_owned();
+        bp.library_search_open = true;
+        bp.library_query.clone_from(&model.search_query);
+        bp.osk.sync_target(Id::unique("bp-osk-lib"), &model.search_query);
+        assert_eq!(bp.osk.caret, 4);
+        let raw = |events| egui::RawInput {
+            screen_rect: Some(screen),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        // Use the real overlay to open its existing ownership clock.
+        let _ = ctx.run_ui(raw(vec![]), |ui| {
+            let _ = osk::draw_overlay(&mut bp.osk, ui, &theme, 1.0, screen, 1.0, "Done",
+                osk::OskInput::default());
+        });
+        let mut tick = |permit, events| {
+            let mut action = None;
+            let _ = ctx.run_ui(raw(events), |ui| {
+                ui.disable();
+                osk::set_launcher_caret_scope(ui.ctx(), if permit { Some(scope) } else { None }, screen, 1.0);
+                let mut input = base_draw_input(screen, &theme);
+                input.caret_scope = Some(scope);
+                (_, action) = draw_inline_search_bar(&mut bp, ui, 30.0, 80.0, 480.0, screen,
+                    &input, &model, 1.0);
+                assert!(!ui.is_enabled());
+            });
+            assert_eq!(action, None);
+            assert_eq!(bp.library_query, "abcd");
+            assert!(bp.library_search_open);
+            bp.osk.caret
+        };
+        let y = 80.0 + paint::row_height(INLINE_SEARCH_HEIGHT_PX, 1.0) * 0.5;
+        let click = |x, pressed| egui::Event::PointerButton {
+            pos: pos2(x, y),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(tick(true, vec![]), 4);
+        assert_eq!(tick(true, vec![click(74.5, true)]), 4);
+        assert_eq!(tick(false, vec![click(74.5, false)]), 4);
+        assert_eq!(tick(true, vec![]), 4);
+        assert_eq!(tick(true, vec![click(470.0, true)]), 4);
+        assert_eq!(tick(true, vec![click(470.0, false)]), 4);
+        assert_eq!(tick(true, vec![click(74.5, true)]), 4);
+        assert_eq!(tick(true, vec![click(74.5, false)]), 0);
     }
 
     fn shortcut_frame(ctx: &egui::Context, bp: &mut BigPicture, model: &LibraryModel,

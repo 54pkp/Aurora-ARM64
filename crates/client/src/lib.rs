@@ -1072,7 +1072,7 @@ pub enum Command {
     PostReview { app_id: AppId, ticket: Arc<()>, request: Arc<()>, text: String, recommended: bool, public: bool, allow_comments: bool, language: String },
     DeleteReview { app_id: AppId, ticket: Arc<()>, request: Arc<()> },
     /// The store's personal picks (discovery queues, friends, tags).
-    LoadStoreRecommendations { language: String },
+    LoadStoreRecommendations { ticket: store_recs::StoreRecsTicket },
     /// The groups a profile belongs to.
     LoadGroups { steam_id: SteamId },
     /// A game's trading-card collection on a profile (`foil`: the foil set).
@@ -1509,7 +1509,7 @@ impl std::fmt::Debug for Command {
             Command::LoadMyReview { app_id } => f.debug_struct("LoadMyReview").field("app_id", app_id).finish(),
             Command::PostReview { app_id, .. } => f.debug_struct("PostReview").field("app_id", app_id).finish_non_exhaustive(),
             Command::DeleteReview { app_id, .. } => f.debug_struct("DeleteReview").field("app_id", app_id).finish(),
-            Command::LoadStoreRecommendations { language } => f.debug_struct("LoadStoreRecommendations").field("language", language).finish(),
+            Command::LoadStoreRecommendations { ticket } => f.debug_struct("LoadStoreRecommendations").field("ticket", ticket).finish(),
             Command::LoadGroups { steam_id } => f.debug_struct("LoadGroups").field("steam_id", steam_id).finish(),
             Command::LoadCardSet { steam_id, app_id, foil } => f.debug_struct("LoadCardSet").field("steam_id", steam_id).field("app_id", app_id).field("foil", foil).finish(),
             Command::LoadNotifications => f.write_str("LoadNotifications"),
@@ -2214,7 +2214,12 @@ pub enum Event {
     MyReview { app_id: AppId, ticket: Arc<()>, result: Result<Option<model::UserReview>, String> },
     /// A review was posted (`deleted`: removed) or failed.
     ReviewSaved { app_id: AppId, request: Arc<()>, deleted: bool, result: Result<(), String> },
-    StoreRecommendations(model::StoreRecommendations),
+    /// Real worker admission of the exact scoped recommendation read.
+    StoreRecsStarted(store_recs::StoreRecsTicket),
+    StoreRecommendations {
+        ticket: store_recs::StoreRecsTicket,
+        result: store_recs::StoreRecsResult,
+    },
     TradeOfferSent { partner: SteamId, result: Result<model::TradeOfferSent, String> },
     Groups { steam_id: SteamId, result: Result<Vec<model::UserGroup>, String> },
     /// Local demo fixture only. Live network reads must publish a viewer-bound snapshot.
@@ -2804,7 +2809,25 @@ impl Client {
         }
     }
 
+    /// True only when this exact read entered the real engine command channel.
+    /// It does not imply actor admission; await the matching StoreRecsStarted.
+    pub fn try_store_recs(&self, ticket: store_recs::StoreRecsTicket) -> bool {
+        ticket.owner != 0
+            && ticket.launch_epoch != 0
+            && ticket.attempt != 0
+            && !ticket.language.is_empty()
+            && matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::LoadStoreRecommendations { ticket }, None)
+    }
+
     pub fn send(&self, cmd: Command) {
+        let cmd = match cmd {
+            Command::LoadStoreRecommendations { ticket } => {
+                let _ = self.try_store_recs(ticket);
+                return;
+            }
+            cmd => cmd,
+        };
         if let Command::VoiceRoomJoinScoped(ticket) = &cmd {
             let _ = self.try_join_voice_room(*ticket);
             return;
@@ -2970,6 +2993,29 @@ mod detail_social;
 #[cfg(test)]
 mod w13_explicit_admission_tests {
     use super::*;
+
+    #[test]
+    fn w33_store_recs_admission_reports_only_real_channel_enqueue() {
+        let (custom_tx, mut custom_rx) = mpsc::unbounded_channel();
+        let custom = Client::from_sender(custom_tx);
+        let ticket = store_recs::StoreRecsTicket::new(41, 2, "french");
+        assert!(!custom.try_store_recs(ticket.clone()));
+        custom.send(Command::LoadStoreRecommendations { ticket: ticket.clone() });
+        assert!(custom_rx.try_recv().is_err());
+
+        // In-memory engine channel, not a spawned worker. No external request.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let real = Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()), ..custom };
+        let bad = store_recs::StoreRecsTicket { attempt: 0, ..ticket.clone() };
+        assert!(!real.try_store_recs(bad));
+        assert!(rx.try_recv().is_err());
+        assert!(real.try_store_recs(ticket.clone()));
+        assert!(rx.try_recv().is_ok());
+        real.send(Command::LoadStoreRecommendations { ticket: ticket.clone() });
+        assert!(rx.try_recv().is_ok());
+        drop(rx);
+        assert!(!real.try_store_recs(ticket));
+    }
     #[test]
     fn w13_beta_and_room_admission_reject_custom_channels_without_dispatch() {
         let (tx, mut rx) = mpsc::unbounded_channel();

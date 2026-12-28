@@ -830,9 +830,80 @@ pub(crate) struct RunningShortcut {
     pub(crate) app_id: Option<u32>,
 }
 
+/// A revocable identity for the one direct non-Steam child we launched.
+/// It conveys neither Steam-input/recording nor process-stop authority.
+#[derive(Clone, Debug)]
+pub(crate) struct ShortcutRunLease {
+    pub(crate) owner: u64,
+    pub(crate) launch_epoch: u64,
+    pub(crate) key: egui::Id,
+    pub(crate) serial: u64,
+    pub(crate) pid: u32,
+    pub(crate) start_ticks: u64,
+    live: Arc<std::sync::atomic::AtomicBool>,
+    library_lifetime: std::sync::Weak<()>,
+}
+
+impl ShortcutRunLease {
+    fn new(owner: u64, launch_epoch: u64, key: egui::Id, launch: RunningShortcut,
+        start_ticks: u64, library_lifetime: &Arc<()>) -> Option<Self> {
+        if owner == 0 || launch_epoch == 0 || launch.launch_id == 0
+            || launch.pid <= 1 || launch.pid > i32::MAX as u32 || start_ticks == 0 { return None; }
+        Some(Self { owner, launch_epoch, key, serial: launch.launch_id, pid: launch.pid,
+            start_ticks, live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            library_lifetime: Arc::downgrade(library_lifetime) })
+    }
+
+    fn revoke(&self) { self.live.store(false,std::sync::atomic::Ordering::Release); }
+
+    fn alive_flag(&self) -> bool {
+        self.live.load(std::sync::atomic::Ordering::Acquire) && self.library_lifetime.strong_count()!=0
+    }
+
+    fn live_with(&self, birth: impl FnOnce(u32)->Option<u64>) -> bool {
+        if !self.alive_flag() { return false; }
+        if birth(self.pid)!=Some(self.start_ticks) { self.revoke(); return false; }
+        self.alive_flag()
+    }
+
+    /// Recheck on the consuming worker, not merely when a view is painted.
+    /// No permission can be recovered from a stale clone after revocation.
+    pub(crate) fn is_live(&self) -> bool {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        { self.live_with(shortcut_direct_child_birth) }
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        { false }
+    }
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn shortcut_direct_child_stat(stat: &str, pid: u32, parent: u32) -> Option<u64> {
+    let (head,tail)=stat.rsplit_once(") ")?;
+    if head.split_once(" (")?.0.parse::<u32>().ok()? != pid { return None; }
+    let mut f=tail.split_ascii_whitespace();
+    let state=f.next()?;
+    if !matches!(state,"R"|"S"|"D"|"T"|"t"|"I"|"W"|"P") { return None; }
+    if f.next()?.parse::<u32>().ok()? != parent { return None; }
+    // After state(3) and parent(4), field 22 is starttime.
+    f.nth(17)?.parse::<u64>().ok().filter(|ticks|*ticks!=0)
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn shortcut_direct_child_birth(pid: u32) -> Option<u64> {
+    let stat=||std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+        .and_then(|s|shortcut_direct_child_stat(&s,pid,std::process::id()));
+    let birth=stat()?;
+    let status=std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let effective=unsafe{libc::geteuid()};
+    let uid=status.lines().find_map(|line|line.strip_prefix("Uid:"))?;
+    if effective==0 || uid.split_ascii_whitespace().nth(1)?.parse::<u32>().ok()?!=effective { return None; }
+    (stat()==Some(birth)).then_some(birth)
+}
+
 #[derive(Default)]
 struct ShortcutLaunches {
     entries: HashMap<egui::Id, RunningShortcut>,
+    lease: Option<ShortcutRunLease>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     lepton_stop: Option<lepton_stop::Managed>,
     // Anonymous, process-derived, single-use receipt. Never infer exit from
@@ -841,9 +912,36 @@ struct ShortcutLaunches {
 }
 
 impl ShortcutLaunches {
+    fn revoke_lease(&mut self) {
+        if let Some(lease)=self.lease.take(){lease.revoke();}
+    }
+
+    fn keep_only_context(&mut self, owner:u64, epoch:u64, sole_foreground:bool) {
+        if self.lease.as_ref().is_some_and(|l| !sole_foreground || l.owner!=owner || l.launch_epoch!=epoch) {
+            self.revoke_lease();
+        }
+    }
+
     fn started(&mut self, key: egui::Id, launch: RunningShortcut) {
+        self.revoke_lease();
         self.exited = None;
         self.entries.insert(key, launch);
+    }
+
+    fn started_with_lease(&mut self,key:egui::Id,launch:RunningShortcut,lease:Option<ShortcutRunLease>) {
+        self.started(key,launch);
+        if let Some(lease)=lease {
+            if self.entries.len()==1 && lease.key==key && lease.serial==launch.launch_id && lease.pid==launch.pid {
+                self.lease=Some(lease);
+            } else { lease.revoke(); }
+        }
+    }
+
+    fn matching_lease(&self, owner:u64,epoch:u64,serial:u64)->Option<&ShortcutRunLease>{
+        let lease=self.lease.as_ref()?;
+        (self.entries.len()==1 && lease.owner==owner && lease.launch_epoch==epoch
+            && lease.serial==serial && self.entries.get(&lease.key).is_some_and(|entry|
+                entry.launch_id==serial && entry.pid==lease.pid)).then_some(lease)
     }
 
     fn finished(&mut self, key: egui::Id, serial: u64, confirmed: bool) {
@@ -854,6 +952,9 @@ impl ShortcutLaunches {
         if self.lepton_stop.as_ref().is_some_and(|target| target.serial() == serial) {
             self.lepton_stop = None;
         }
+        if self.lease.as_ref().is_some_and(|lease|lease.key==key && lease.serial==serial) {
+            self.revoke_lease();
+        }
         self.entries.remove(&key);
         self.exited = (confirmed && self.entries.is_empty()).then_some(serial);
     }
@@ -863,6 +964,62 @@ impl ShortcutLaunches {
         launches.sort_by_key(|launch| (launch.launch_id, launch.pid));
         launches
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w33_shortcut_run_lease_is_exact_revocable_and_not_resurrected() {
+    let key=egui::Id::new("fixture-a");let other=egui::Id::new("fixture-b");
+    let life=Arc::new(());
+    let entry=|serial,pid|RunningShortcut{launch_id:serial,pid,app_id:None};
+    let lease=ShortcutRunLease::new(7,9,key,entry(11,123),456,&life).unwrap();
+    fn send_sync<T:Send+Sync>(){}
+    send_sync::<ShortcutRunLease>();
+    let mut launches=ShortcutLaunches::default();
+    launches.started_with_lease(key,entry(11,123),Some(lease.clone()));
+    assert!(launches.matching_lease(7,9,11).unwrap().live_with(|pid|(pid==123).then_some(456)));
+    assert!(launches.matching_lease(7,10,11).is_none()&&launches.matching_lease(8,9,11).is_none());
+    launches.finished(key,10,true);
+    assert!(lease.live_with(|_|Some(456)));
+    launches.keep_only_context(7,10,true);
+    assert!(!lease.live_with(|_|Some(456)));
+    launches.finished(key,11,true);
+
+    let second=ShortcutRunLease::new(7,10,key,entry(12,123),789,&life).unwrap();
+    launches.started_with_lease(key,entry(12,123),Some(second.clone()));
+    assert!(!second.live_with(|_|Some(456))); // reused PID: old birth irrevocably fails
+    assert!(!second.live_with(|_|Some(789)));
+    launches.finished(key,12,true);
+    let third=ShortcutRunLease::new(7,10,key,entry(13,123),789,&life).unwrap();
+    launches.started_with_lease(key,entry(13,123),Some(third.clone()));
+    let concurrent=ShortcutRunLease::new(7,10,other,entry(14,124),790,&life).unwrap();
+    launches.started_with_lease(other,entry(14,124),Some(concurrent.clone()));
+    assert!(!third.live_with(|_|Some(789))&&!concurrent.live_with(|_|Some(790)));
+    launches.finished(key,13,true);
+    assert!(launches.matching_lease(7,10,14).is_none()); // no reconstructed authority
+    launches.finished(other,14,true);
+    let last=ShortcutRunLease::new(7,10,key,entry(15,123),791,&life).unwrap();
+    launches.started_with_lease(key,entry(15,123),Some(last.clone()));
+    launches.finished(key,15,false);
+    assert!(!last.live_with(|_|Some(791)));
+    let orphan=ShortcutRunLease::new(7,10,key,entry(16,123),792,&life).unwrap();
+    drop(life);
+    assert!(!orphan.live_with(|_|Some(792)));
+}
+
+#[cfg(test)]
+#[test]
+fn w33_direct_child_stat_requires_pid_parent_birth_and_live_state() {
+    let fixture=|pid:u32,parent:u32,state:&str,ticks:u64|{
+        let mut f=vec![state.to_owned(),parent.to_string()];
+        f.extend((5..22).map(|_|"0".to_owned()));f.push(ticks.to_string());
+        format!("{pid} (name with ) chars) {}",f.join(" "))
+    };
+    assert_eq!(shortcut_direct_child_stat(&fixture(123,42,"S",456),123,42),Some(456));
+    assert_eq!(shortcut_direct_child_stat(&fixture(123,42,"Z",456),123,42),None);
+    assert_eq!(shortcut_direct_child_stat(&fixture(123,99,"S",456),123,42),None);
+    assert_eq!(shortcut_direct_child_stat(&fixture(124,42,"S",456),123,42),None);
+    assert_eq!(shortcut_direct_child_stat(&fixture(123,42,"S",0),123,42),None);
 }
 
 #[cfg(test)]
@@ -1098,12 +1255,14 @@ fn shortcut_group_end_confirmed(errno: Option<i32>) -> bool {
     errno == Some(libc::ESRCH)
 }
 
-fn wait_for_shortcut(mut child: std::process::Child) -> bool {
+fn wait_for_shortcut(mut child: std::process::Child, lease: Option<ShortcutRunLease>) -> bool {
     #[cfg(target_os = "linux")]
     let pgid = child.id() as i32;
-    if child.wait().is_err() {
-        return false;
-    }
+    let waited=child.wait();
+    // Direct child authority expires now, not when a wrapper's process group
+    // eventually disappears. Keep the old exit/stop path independent.
+    if let Some(lease)=lease { lease.revoke(); }
+    if waited.is_err() { return false; }
     // The launcher can exit before the game. Linux launches this command in
     // its own process group. Signal 0 checks membership without sending input.
     #[cfg(target_os = "linux")]
@@ -1744,8 +1903,22 @@ pub(crate) fn family_launch_block(state: &client::State, id: AppId) -> Option<Fa
     }
 }
 
+/// A held cloud continuation must use the same currently known family-copy
+/// negative gate as a fresh launch. Missing family observations do not choose
+/// another lender, and a manual save review is not a game launch.
+pub(crate) fn family_cloud_resume_block(state: &client::State, scope: Option<client::LaunchScope>) -> Option<FamilyLaunchBlock> {
+    let scope = scope?;
+    if scope.owner != state.steam_id || scope.login_epoch != state.launch_epoch
+        || scope.phase != client::LaunchPhase::Cloud
+        || !state.matches_applied_launch_outcome(&scope, &client::LaunchOutcome::HeldCloudReview)
+    {
+        return None;
+    }
+    family_launch_block(state, scope.app_id)
+}
+
 impl FamilyLaunchBlock {
-    fn notice(self) -> String {
+    pub(crate) fn notice(self) -> String {
         match self {
             Self::AllCopiesInUse => t!("All family copies in use").into(),
             Self::PreferredLenderBusy => format!("{} · {}", t!("Preferred copy in use"), t!("View copies")),
@@ -1954,12 +2127,13 @@ pub struct Library {
     shortcut_property_book: ShortcutPropertyBook,
     plugin_shortcuts: PluginShortcutCache,
     running_shortcuts: Arc<Mutex<ShortcutLaunches>>,
+    shortcut_lease_lifetime: Arc<()>,
     /// Index into `custom` when a non-Steam game is open.
     custom_selected: Option<usize>,
     /// Key of the selected Decky plugin shortcut in desktop library view.
     plugin_selected: Option<egui::Id>,
     adding: Option<CustomGame>,
-    prefix_choice: Option<(SteamId, egui::Id)>,
+    prefix_choice: Option<(SteamId, u64, egui::Id)>,
     /// Steam's non-Steam games being picked for import (shortcut, ticked).
     importing: Option<(SteamId, Vec<(local::shortcuts::Shortcut, bool)>)>,
     /// In-flight background read of Steam's `shortcuts.vdf`.
@@ -1977,6 +2151,8 @@ pub struct Library {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     wrappers_dirty: std::sync::atomic::AtomicBool,
     dialog: Option<Dialog>,
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    classic_uninstall: Option<ClassicUninstallReview>,
     /// Games being uninstalled in the background: (name, progress, result).
     uninstalling: HashMap<AppId, Uninstalling>,
     /// Installed build and branch per game, read from disk now and then.
@@ -2152,6 +2328,35 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {
+            let context=if let client::Event::LaunchEpoch{owner,epoch}=event {
+                (*owner,*epoch)
+            } else { (ctx.state.steam_id,ctx.state.launch_epoch) };
+            let retire=matches!(event,client::Event::LoggedIn{..}|client::Event::LoggedOut{..}
+                |client::Event::LoginFailed(_)|client::Event::ConnectionError{..})
+                || crate::offline_ui::session_owner(ctx.state)!=Some(context.0);
+            if self.classic_uninstall.as_ref().is_some_and(|r|retire||r.scope!=context) {
+                self.classic_uninstall=None;
+                if matches!(self.dialog,Some(Dialog::Uninstall)){self.dialog=None;}
+            }
+            for job in self.uninstalling.values() {
+                job.admission.retire_for_context(context, retire, || job.review.revoke());
+            }
+        }
+        {
+            let mut launches=self.running_shortcuts.lock().unwrap();
+            match event {
+                client::Event::LoggedIn{..}|client::Event::LoggedOut{..}|client::Event::LoginFailed(_)
+                |client::Event::ConnectionError{..}|client::Event::GameLaunching{..}|client::Event::GameStarted{..}
+                    => launches.revoke_lease(),
+                client::Event::LaunchEpoch{owner,epoch}=>launches.keep_only_context(*owner,*epoch,
+                    ctx.state.playing.is_none()&&ctx.state.launching.is_none()),
+                _ => launches.keep_only_context(ctx.state.steam_id,ctx.state.launch_epoch,
+                    ctx.state.playing.is_none()&&ctx.state.launching.is_none()
+                        && matches!(ctx.state.phase,client::state::Phase::LoggedIn)),
+            }
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.pending_integrity_verify.retain(|_, request|
@@ -2822,7 +3027,7 @@ impl Library {
         }
         match (action.as_str(), installed) {
             ("install", None) => self.open_install_dialog(ctx, id),
-            ("uninstall", Some(_)) => self.dialog = Some(Dialog::Uninstall),
+            ("uninstall", Some(g)) => self.open_classic_uninstall(ctx,&g),
             ("verify", Some(g)) => self.start_verify(ctx, &g),
             ("update", Some(g)) => self.queue_install(ctx, id, Some(g.library.clone())),
             ("props", _) => self.props = Some(props::Props { app: id, tab: props::PropTab::General, ..Default::default() }),
@@ -3281,6 +3486,11 @@ impl Library {
         }
         let Some((action, chosen_frame)) = hold.draft else { return };
         if frame <= chosen_frame { return; }
+        if let Some(block) = family_cloud_resume_block(ctx.state, Some(scope)) {
+            hold.draft = None;
+            ctx.toast(block.notice());
+            return;
+        }
         let decision = match action {
             ConflictAction::KeepLocalUpload => client::cloud::ConflictChoice::PerFile { keep_local: names, keep_cloud: vec![] },
             ConflictAction::UseCloudWithBackup => cloud_restore_choice(&hold.report),
@@ -3595,7 +3805,7 @@ impl Library {
                     self.selected = Some(id);
                     self.custom_selected = None;
                     self.plugin_selected = None;
-                    self.dialog = Some(Dialog::Uninstall);
+                    if let Some(g)=local.as_ref(){self.open_classic_uninstall(ctx,g);}
                 }
             }
             MenuAct::Store => ctx.navigate("store", Some(format!("app:{id}"))),
@@ -5853,6 +6063,19 @@ impl Library {
         self.running_shortcuts.lock().unwrap().running()
     }
 
+    pub(crate) fn shortcut_run_lease(&self,owner:u64,launch_epoch:u64,serial:u64)->Option<ShortcutRunLease>{
+        if self.account!=Some(owner) {return None;}
+        let lease=self.running_shortcuts.lock().ok()?.matching_lease(owner,launch_epoch,serial)?.clone();
+        lease.is_live().then_some(lease)
+    }
+
+    fn shortcut_lease_scope(&self,state:&client::State)->Option<(u64,u64)>{
+        (self.account==Some(state.steam_id) && state.steam_id!=0 && state.launch_epoch!=0
+            && matches!(state.phase,client::state::Phase::LoggedIn)
+            && state.playing.is_none()&&state.launching.is_none()&&state.account!="demo")
+            .then_some((state.steam_id,state.launch_epoch))
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn take_shortcut_playback_snapshot(&self) -> (Vec<RunningShortcut>, Option<u64>) {
         let mut state = self.running_shortcuts.lock().unwrap();
@@ -5884,21 +6107,21 @@ impl Library {
             && let Some((exe, id)) = self.prefix_entry(key, cx.state.steam_id)
             && client::previous_shortcut_prefix(exe, id)
         {
-            self.prefix_choice = Some((cx.state.steam_id, key));
+            self.prefix_choice = Some((cx.state.steam_id, cx.state.launch_epoch, key));
             ctx.request_repaint();
             return Ok(());
         }
-        self.launch_shortcut(key, ctx)
+        self.launch_shortcut(key, ctx, self.shortcut_lease_scope(cx.state))
     }
 
-    fn take_prefix_choice(&mut self, owner: SteamId, proceed: bool) -> Option<egui::Id> {
-        let (expected, key) = self.prefix_choice.take()?;
-        (proceed && expected == owner && self.prefix_entry(key, owner).is_some()).then_some(key)
+    fn take_prefix_choice(&mut self, owner: SteamId, epoch:u64, proceed: bool) -> Option<egui::Id> {
+        let (expected, expected_epoch, key) = self.prefix_choice.take()?;
+        (proceed && expected == owner && expected_epoch==epoch && self.prefix_entry(key, owner).is_some()).then_some(key)
     }
 
     fn prefix_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
-        let Some((owner, key)) = self.prefix_choice else { return };
-        if !self.can_import_shortcuts(ctx) || owner != ctx.state.steam_id || self.prefix_entry(key, owner).is_none() {
+        let Some((owner, epoch, key)) = self.prefix_choice else { return };
+        if !self.can_import_shortcuts(ctx) || owner != ctx.state.steam_id ||epoch!=ctx.state.launch_epoch|| self.prefix_entry(key, owner).is_none() {
             self.prefix_choice = None;
             return;
         }
@@ -5921,21 +6144,25 @@ impl Library {
         });
         cancel |= modal.should_close();
         if (cancel || proceed)
-            && let Some(key) = self.take_prefix_choice(ctx.state.steam_id, proceed && !cancel)
-            && let Err(error) = self.launch_shortcut(key, ui.ctx())
+            && let Some(key) = self.take_prefix_choice(ctx.state.steam_id,ctx.state.launch_epoch, proceed && !cancel)
+            && let Err(error) = self.launch_shortcut(key, ui.ctx(),self.shortcut_lease_scope(ctx.state))
         {
             ctx.toast(format_shortcut_error(&error));
         }
     }
 
-    fn launch_shortcut(&mut self, key: egui::Id, ctx: &egui::Context) -> Result<(), String> {
+    fn launch_shortcut(&mut self, key: egui::Id, ctx: &egui::Context,scope:Option<(u64,u64)>) -> Result<(), String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(1);
         let resolved = self
             .resolve_shortcut_launch_by_key(key)
             .ok_or_else(|| t!("No matching games").to_string())?;
-        if self.running_shortcuts.lock().unwrap().entries.contains_key(&key) {
-            return Err(t!("Running").to_string());
+        {
+            let mut running=self.running_shortcuts.lock().unwrap();
+            if running.entries.contains_key(&key) { return Err(t!("Running").to_string()); }
+            // Close the old lease before attempting a concurrent foreground
+            // launch; a consumer must not borrow its previous sole authority.
+            if !running.entries.is_empty(){running.revoke_lease();}
         }
         tracing::debug!(
             app_id = ?resolved.steam_app_id,
@@ -5961,14 +6188,21 @@ impl Library {
             pid: child.id(),
             app_id: resolved.steam_app_id.filter(|&id| id != 0),
         };
-        // Bind the direct child before it can be reaped. A later PID lookup
-        // or a restored shortcut alone cannot authorize a stop.
+        // Seal the child identity before handing its unique Child to the waiter.
+        #[cfg(all(target_os = "linux",target_arch = "aarch64"))]
+        let lease=scope.and_then(|(owner,epoch)|{
+            let ticks=shortcut_direct_child_birth(child.id())?;
+            ShortcutRunLease::new(owner,epoch,key,launch,ticks,&self.shortcut_lease_lifetime)
+        });
+        #[cfg(not(all(target_os = "linux",target_arch = "aarch64")))]
+        let lease:Option<ShortcutRunLease>={let _=scope;None};
+        // Existing stop authorization is independent of the new read/route lease.
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let lepton_stop = lepton_stop::Managed::register(&child, self.active_shortcut_owner(), &resolved, launch);
         let running = self.running_shortcuts.clone();
         {
             let mut state = running.lock().unwrap();
-            state.started(key, launch);
+            state.started_with_lease(key, launch,lease.clone());
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 if let Some(stop) = lepton_stop {
@@ -5983,7 +6217,7 @@ impl Library {
         let ctx = ctx.clone();
         ctx.request_repaint();
         std::thread::spawn(move || {
-            let confirmed = wait_for_shortcut(child);
+            let confirmed = wait_for_shortcut(child,lease);
             running.lock().unwrap().finished(key, launch.launch_id, confirmed);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             wake.request();
@@ -6659,10 +6893,10 @@ impl Library {
         if item(ui, icons::INFO, t!("Get help with this game"), t.text) {
             ctx.navigate("support", Some(format!("game:{id}")));
         }
-        if installed.is_some() && !music {
+        if let Some(game)=installed.filter(|_|!music) {
             w::menu_separator(ui, t);
             if item(ui, icons::TRASH, t!("Uninstall…"), t.danger) {
-                self.dialog = Some(Dialog::Uninstall);
+                self.open_classic_uninstall(ctx,game);
             }
         }
     }
@@ -7871,12 +8105,13 @@ impl Library {
         let terminal=state.matches_applied_launch_outcome(&scope,&client::LaunchOutcome::Started)
             ||state.matches_applied_launch_outcome(&scope,&client::LaunchOutcome::Cancelled);
         let expected=self.cloud_hold.as_ref().filter(|hold|hold.scope==scope)
-            .and_then(|hold|hold.watch.as_ref()).map(|watch|&watch.ticket);
+            .and_then(|hold|hold.watch.as_ref());
         let actor_admitted=state.cloud_choice_receipts.values().any(|(ticket,status)|{
-            expected==Some(ticket)&&ticket.owner()==scope.owner&&ticket.epoch()==scope.login_epoch&&ticket.app_id()==scope.app_id
+            expected.is_some_and(|watch|&watch.ticket==ticket)&&ticket.owner()==scope.owner&&ticket.epoch()==scope.login_epoch&&ticket.app_id()==scope.app_id
                 &&ticket.origin()==Some(scope)&&ticket.matches_review_report(report)
                 &&match status{
-                    client::CloudChoiceStatus::Accepted{scope:accepted}=>*accepted==Some(scope),
+                    client::CloudChoiceStatus::Accepted{scope:accepted}=>expected.is_some_and(|watch|
+                        watch.bypass_mode() && state.cloud_choice_accepted(ticket,*accepted,true)),
                     client::CloudChoiceStatus::Irrevocable|client::CloudChoiceStatus::Completed{..}|client::CloudChoiceStatus::Cancelled=>true,
                     _=>false,
                 }
@@ -8137,24 +8372,60 @@ impl Library {
         }
     }
 
+    fn open_classic_uninstall(&mut self, ctx:&Ctx, game:&InstalledGame) {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {
+            let scope=(ctx.state.steam_id,ctx.state.launch_epoch);
+            let review=(||{
+                if !reviewed_uninstall_target(ctx,game) {return Err(t!("Game is unavailable").to_owned());}
+                let volume=local::odin_storage::scanned_library(&game.library)
+                    .map_err(|_|t!("Game is unavailable").to_owned())?;
+                local::manage::UninstallReview::capture(scope.0,scope.1,game,&volume)
+            })();
+            // Capture once at the intent to review; never adopt a new mount
+            // or installation from a later confirmation frame.
+            self.classic_uninstall=Some(ClassicUninstallReview{scope,game:game.clone(),review});
+        }
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        let _=(ctx,game);
+        self.dialog=Some(Dialog::Uninstall);
+    }
+
     fn dialogs(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId, name: &str, installed: Option<&InstalledGame>) {
         if !matches!(self.dialog, Some(Dialog::Uninstall)) {
             return;
         }
         let mut close = false;
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let Some(captured)=self.classic_uninstall.clone() else { self.dialog=None;return; };
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let g=&captured.game;
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
         let Some(g) = installed else {
             self.dialog = None;
             return;
         };
-        if self.uninstalling.contains_key(&id) {
+        if self.uninstalling.contains_key(&g.app_id) {
             self.dialog = None;
             return;
         }
-        let blocked = uninstall_block(ctx.state, self.uninstalling.contains_key(&id), id);
-        ui::widgets::modal(ui.ctx(), egui::Id::unique(("uninstall", id))).show(ui.ctx(), |ui| {
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let review_reason=match &captured.review {
+            Err(reason)=>Some(reason.as_str()),
+            Ok(review) if id!=g.app_id || captured.scope!=(ctx.state.steam_id,ctx.state.launch_epoch)
+                || !reviewed_uninstall_target(ctx,g)
+                || !installed.is_some_and(|current|review.matches(captured.scope.0,captured.scope.1,current))
+                =>Some(t!("The game or its installation has changed. Return to the game and try again.")),
+            Ok(_)=>None,
+        };
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        let review_reason:Option<&str>=None;
+        let blocked = review_reason.or_else(||uninstall_block(ctx.state, self.uninstalling.contains_key(&g.app_id), g.app_id));
+        let shown_name=if id==g.app_id{name}else{g.name.as_str()};
+        ui::widgets::modal(ui.ctx(), egui::Id::unique(("uninstall", g.app_id))).show(ui.ctx(), |ui| {
             ui.set_width(460.0);
             ui.label(w::text(icons::TRASH, 28.0, t.danger));
-            ui.label(w::text_bold(t!("Uninstall {name}?", name = name), 20.0, t.text));
+            ui.label(w::text_bold(t!("Uninstall {name}?", name = shown_name), 20.0, t.text));
             ui.add_space(4.0);
             ui.add(egui::Label::new(w::text(t!("This deletes {size} from:", size = ui::bytes(g.size_on_disk)), 14.0, t.text_dim)).wrap());
             ui.label(w::text(g.install_dir.display().to_string(), 13.0, t.text).monospace());
@@ -8166,18 +8437,17 @@ impl Library {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let go = ui.add_enabled_ui(blocked.is_none(), |ui| w::button(ui, t, Some(icons::TRASH), t!("Uninstall"), w::Kind::Danger, w::Size::Md)).inner.clicked();
-                if go {
-                    // Deleting a big game takes a while: do it in the
-                    // background, with progress on the game's button.
-                    let job = Uninstalling { name: name.to_string(), progress: Arc::new(Progress::default()), result: Arc::new(Mutex::new(None)) };
-                    let (game, progress, result, egui_ctx) = (g.clone(), job.progress.clone(), job.result.clone(), ui.ctx().clone());
-                    std::thread::spawn(move || {
-                        let r = local::manage::uninstall_with(&game, &progress);
-                        *result.lock().unwrap() = Some(r);
-                        egui_ctx.request_repaint();
-                    });
-                    self.uninstalling.insert(id, job);
-                    close = true;
+                if go && blocked.is_none() {
+                    // The exact review goes through the same admission as the
+                    // native menu. No capture, lookup or mount adoption here.
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                    if let Ok(review)=captured.review.clone(){
+                        close=self.start_uninstall_bg(ctx,ui.ctx().clone(),g.clone(),shown_name.to_owned(),review);
+                    }
+                    #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+                    {
+                        close=self.start_uninstall_bg(ctx,ui.ctx().clone(),g.clone(),shown_name.to_owned());
+                    }
                 }
                 if w::button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked() {
                     close = true;
@@ -8186,13 +8456,87 @@ impl Library {
         });
         if close {
             self.dialog = None;
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            { self.classic_uninstall=None; }
         }
     }
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[derive(Clone)]
+struct ClassicUninstallReview {
+    scope:(u64,u64),
+    game:InstalledGame,
+    review:Result<local::manage::UninstallReview,String>,
+}
+
+/// One queued job can consume admission once. Retiring a scope also revokes
+/// the exact transferred review, because admission is only a dispatch gate,
+/// not permission to bypass the worker's later stage and apply guards.
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+#[derive(Clone)]
+struct UninstallAdmission {
+    scope:(u64,u64),
+    state:Arc<std::sync::atomic::AtomicU8>,
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+impl UninstallAdmission {
+    fn new(scope:(u64,u64))->Option<Self>{
+        (scope.0!=0&&scope.1!=0).then(||Self{scope,state:Arc::new(std::sync::atomic::AtomicU8::new(0))})
+    }
+    fn revoke(&self){
+        let _=self.state.compare_exchange(0,2,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire);
+    }
+    fn admit(&self)->bool{
+        self.state.compare_exchange(0,1,std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire).is_ok()
+    }
+
+    fn retire_for_context(
+        &self,
+        context: (u64, u64),
+        session_retired: bool,
+        revoke_review: impl FnOnce(),
+    ) {
+        if session_retired || self.scope != context {
+            // Revoke the shared worker grant first. A worker racing to admit
+            // cannot carry a still-live review past this retirement.
+            revoke_review();
+            self.revoke();
+        }
+    }
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn exact_uninstall_copy<'a>(game:&InstalledGame,rows:impl Iterator<Item=&'a InstalledGame>)->bool{
+    let mut relevant=rows.filter(|row|row.app_id==game.app_id &&
+        (row.library==game.library||row.install_dir==game.install_dir));
+    relevant.next().is_some_and(|row| row.state==model::InstallState::Installed
+        && row.library==game.library && row.install_dir==game.install_dir) && relevant.next().is_none()
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn reviewed_uninstall_target(ctx:&Ctx,game:&InstalledGame)->bool{
+    crate::offline_ui::session_owner(ctx.state)==Some(ctx.state.steam_id)
+        &&ctx.state.launch_epoch!=0&&ctx.local.incomplete_scans.is_empty()
+        &&game.state==model::InstallState::Installed
+        &&exact_uninstall_copy(game,ctx.local.installations.iter())
+}
+
+/// An optional list is supplied only by a trusted full all-volume rescan;
+/// same_scope and own_authorization are separate positive witnesses.
+fn app_shortcut_cleanup_allowed(app:AppId,complete_scan:Option<&[InstalledGame]>,
+    same_scope:bool,own_authorization:bool)->bool {
+    app!=0&&same_scope&&own_authorization&&complete_scan.is_some_and(|rows|rows.iter().all(|row|row.app_id!=app))
 }
 
 /// A game being uninstalled in the background.
 struct Uninstalling {
     name: String,
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    admission:UninstallAdmission,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    review: local::manage::UninstallReview,
     progress: Arc<Progress>,
     result: Arc<Mutex<Option<Result<(), String>>>>,
 }
@@ -8208,12 +8552,15 @@ impl Library {
             let name = job.name;
             match job.result.lock().unwrap().take() {
                 Some(Ok(())) => {
-                    // Its desktop shortcut would only lead nowhere now.
-                    if crate::links::remove_desktop_shortcuts(id) > 0 {
+                    // An AppID shortcut belongs to the app, not to the one
+                    // uninstalled copy. This completion has no trusted,
+                    // same-generation complete all-volume rescan receipt.
+                    // Retain the shortcut; ReloadLocal below is asynchronous.
+                    // No unverified snapshot is passed as a complete scan.
+                    if app_shortcut_cleanup_allowed(id,None,false,false)
+                        && crate::links::remove_desktop_shortcuts(id)>0 {
                         ctx.toast(t!("{name} was uninstalled and its desktop shortcut removed", name = name));
-                    } else {
-                        ctx.toast(t!("{name} was uninstalled", name = name));
-                    }
+                    }else{ctx.toast(t!("{name} was uninstalled", name = name));}
                 }
                 Some(Err(e)) => {
                     tracing::warn!(app_id = id, error = %e, "Game uninstall failed");
@@ -10495,23 +10842,23 @@ mod themed_library_tests {
         assert!(lib.prefix_entry(key, 42).is_none());
         lib.custom[0].visible_import_owner = Some(42);
         assert_eq!(lib.prefix_entry(key, 42), Some(("/games/a.exe", 100)));
-        lib.prefix_choice = Some((42, key));
+        lib.prefix_choice = Some((42,9,key));
         assert!(lib.launch_dialog_pending());
-        assert_eq!(lib.take_prefix_choice(42, false), None);
+        assert_eq!(lib.take_prefix_choice(42,9,false), None);
         assert!(!lib.launch_dialog_pending());
-        lib.prefix_choice = Some((42, key));
-        assert_eq!(lib.take_prefix_choice(7, true), None);
-        lib.prefix_choice = Some((42, key));
+        lib.prefix_choice = Some((42,9,key));
+        assert_eq!(lib.take_prefix_choice(7,9,true), None);
+        lib.prefix_choice = Some((42,9,key));
         lib.cancel_shortcut_dialogs();
-        assert_eq!(lib.take_prefix_choice(42, true), None);
+        assert_eq!(lib.take_prefix_choice(42,9,true), None);
         lib.custom[0].visible_import_owner = None;
         lib.custom[0].prefix_owner = Some(42);
-        lib.prefix_choice = Some((42, key));
-        assert_eq!(lib.take_prefix_choice(42, true), Some(key));
-        assert_eq!(lib.take_prefix_choice(42, true), None);
-        lib.prefix_choice = Some((42, key));
+        lib.prefix_choice = Some((42,9,key));
+        assert_eq!(lib.take_prefix_choice(42,9,true), Some(key));
+        assert_eq!(lib.take_prefix_choice(42,9,true), None);
+        lib.prefix_choice = Some((42,9,key));
         lib.custom[0].args = "--changed".into();
-        assert_eq!(lib.take_prefix_choice(42, true), None);
+        assert_eq!(lib.take_prefix_choice(42,9,true), None);
     }
 
     #[test]
@@ -10546,12 +10893,12 @@ mod themed_library_tests {
             exe: "/bin/sleep".into(), args: "1".into(), steam_app_id: Some(0x9000_1234), ..Default::default()
         });
         let key = library.custom[0].key();
-        library.launch_shortcut(key, &ctx).unwrap();
+        library.launch_shortcut(key, &ctx,None).unwrap();
         let launches = library.running_shortcuts();
         assert_eq!(launches.len(), 1);
         assert_eq!(launches[0].app_id, Some(0x9000_1234));
         assert!(launches[0].pid > 1 && launches[0].launch_id > 0);
-        assert!(library.launch_shortcut(key, &ctx).is_err());
+        assert!(library.launch_shortcut(key, &ctx,None).is_err());
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !library.running_shortcuts().is_empty() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -10763,7 +11110,7 @@ mod themed_library_tests {
             assert_eq!(library.shortcut_count(), 0);
             assert!(library.shortcut_rows(&ctx).is_empty());
             assert!(library.matching_shortcuts().is_empty());
-            assert!(library.launch_shortcut(key_a_added, &egui).is_err());
+            assert!(library.launch_shortcut(key_a_added, &egui,None).is_err());
             assert!(library.request_shortcut(key_a_added, &egui, &ctx).is_err());
             assert!(library.set_shortcut_cover(key_a_added, None).is_err());
 
@@ -12340,7 +12687,8 @@ impl Library {
             })
     }
 
-    pub(crate) fn start_uninstall_bg(&mut self, ctx: &mut Ctx, egui_ctx: egui::Context, g: InstalledGame, name: String) -> bool {
+    pub(crate) fn start_uninstall_bg(&mut self, ctx: &mut Ctx, egui_ctx: egui::Context, g: InstalledGame, name: String,
+        #[cfg(all(target_os="linux",target_arch="aarch64"))] review:local::manage::UninstallReview) -> bool {
         let id = g.app_id;
         if is_soundtrack_app(ctx, id) {
             ctx.toast(soundtrack_notice());
@@ -12349,13 +12697,31 @@ impl Library {
         if self.is_app_busy(ctx, id) {
             return false;
         }
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let admission={
+            let scope=(ctx.state.steam_id,ctx.state.launch_epoch);
+            if !reviewed_uninstall_target(ctx,&g)||!review.matches(scope.0,scope.1,&g) {
+                ctx.toast(t!("The game or its installation has changed. Return to the game and try again."));
+                return false;
+            }
+            let Some(admission)=UninstallAdmission::new(scope) else{return false;};
+            admission
+        };
         let job = Uninstalling {
             name: name.clone(),
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            admission:admission.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            review: review.clone(),
             progress: Arc::new(Progress::default()),
             result: Arc::new(Mutex::new(None)),
         };
         let (progress, result) = (job.progress.clone(), job.result.clone());
         std::thread::spawn(move || {
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            let r=if admission.admit(){local::manage::uninstall_reviewed(&g,&progress,&review)}
+                else{Err(t!("The game or its installation has changed. Return to the game and try again.").to_owned())};
+            #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
             let r = local::manage::uninstall_with(&g, &progress);
             *result.lock().unwrap() = Some(r);
             egui_ctx.request_repaint_of(egui::ViewportId::ROOT);
@@ -12434,6 +12800,60 @@ fn uninstall_block(state: &client::State, uninstalling: bool, id: AppId) -> Opti
         return Some(t!("Busy"));
     }
     None
+}
+
+#[cfg(test)]
+#[test]
+fn w33_uninstall_admission_is_once_and_revocable_before_worker() {
+    assert!(UninstallAdmission::new((0,9)).is_none());
+    assert!(UninstallAdmission::new((7,0)).is_none());
+    let ticket=UninstallAdmission::new((7,9)).unwrap();
+    let worker=ticket.clone();ticket.revoke();assert!(!worker.admit());
+    let fresh=UninstallAdmission::new((7,10)).unwrap();
+    assert!(fresh.admit());assert!(!fresh.admit());
+    fresh.revoke();assert!(!fresh.admit());
+}
+
+#[cfg(test)]
+#[test]
+fn w33_m409_same_review_is_revoked_after_admission_on_scope_retirement() {
+    use std::cell::Cell;
+
+    let original = (7, 9);
+    for (context, session_retired) in [(original, false), ((8, 9), false), ((7, 10), false), (original, true)] {
+        let ticket = UninstallAdmission::new(original).unwrap();
+        let worker = ticket.clone();
+        assert!(worker.admit());
+        let review_revoked = Cell::new(false);
+        ticket.retire_for_context(context, session_retired, || review_revoked.set(true));
+        assert_eq!(review_revoked.get(), context != original || session_retired);
+        assert!(!worker.admit());
+    }
+
+    let queued = UninstallAdmission::new(original).unwrap();
+    let review_revoked = Cell::new(false);
+    queued.retire_for_context((7, 10), false, || review_revoked.set(true));
+    assert!(review_revoked.get());
+    assert!(!queued.admit());
+}
+
+#[cfg(test)]
+#[test]
+fn w33_uninstall_copy_never_adopts_same_app_on_another_library_or_directory() {
+    let row=|library:&str,dir:&str|InstalledGame{app_id:42,name:"fixture".into(),library:PathBuf::from(library),
+        install_dir:PathBuf::from(dir),state:model::InstallState::Installed,size_on_disk:0,last_updated:None,
+        last_update_bytes:None,last_played:None,playtime_minutes:None};
+    let original=row("A","A/game");let other=row("B","B/game");
+    assert!(exact_uninstall_copy(&original,[&original,&other].into_iter()));
+    assert!(!exact_uninstall_copy(&original,[&other].into_iter()));
+    assert!(!exact_uninstall_copy(&original,[&original,&original].into_iter()));
+    let changed=row("A","A/replacement");assert!(!exact_uninstall_copy(&original,[&changed].into_iter()));
+    // Multiple copies do not become absence proof just because one was removed.
+    assert!(!app_shortcut_cleanup_allowed(42,Some(std::slice::from_ref(&other)),true,true));
+    assert!(!app_shortcut_cleanup_allowed(42,None,true,true));
+    assert!(!app_shortcut_cleanup_allowed(42,Some(&[]),false,true));
+    assert!(!app_shortcut_cleanup_allowed(42,Some(&[]),true,false));
+    assert!(app_shortcut_cleanup_allowed(42,Some(&[]),true,true));
 }
 
 #[cfg(test)]
@@ -12540,6 +12960,28 @@ fn w24_family_launch_gate_rechecks_sole_occupancy_and_generation() {
     assert_eq!(family_launch_block(&state, 999), None);
     state.apply(&client::Event::LoggedIn { steam_id: 11, account: "other-fixture".into() });
     assert_eq!(family_launch_block(&state, 200), None);
+}
+
+#[cfg(test)]
+#[test]
+fn w33_held_cloud_continuation_rechecks_preferred_and_all_busy_without_touching_manual_review() {
+    use FamilyLaunchBlock::*;
+    let mut state=w24_family_test_state();
+    state.apply(&client::Event::LaunchEpoch{owner:7,epoch:9});
+    let scope=client::LaunchScope{owner:state.steam_id,login_epoch:state.launch_epoch,
+        app_id:201,turn:71,phase:client::LaunchPhase::Cloud};
+    state.apply(&client::Event::LaunchScoped{scope,outcome:client::LaunchOutcome::Begun});
+    state.apply(&client::Event::LaunchScoped{scope,outcome:client::LaunchOutcome::HeldCloudReview});
+    w24_family_report(&mut state,201,&[]);
+    assert_eq!(family_cloud_resume_block(&state,Some(scope)),None);
+    w24_family_report(&mut state,201,&[(10,8)]);
+    assert_eq!(family_cloud_resume_block(&state,Some(scope)),Some(PreferredLenderBusy));
+    assert_eq!(family_cloud_resume_block(&state,None),None);
+    assert_eq!(family_cloud_resume_block(&state,Some(client::LaunchScope{turn:70,..scope})),None);
+    w24_family_report(&mut state,201,&[(10,8),(9,9)]);
+    assert_eq!(family_cloud_resume_block(&state,Some(scope)),Some(AllCopiesInUse));
+    w24_family_report(&mut state,201,&[(9,9)]);
+    assert_eq!(family_cloud_resume_block(&state,Some(scope)),None);
 }
 
 #[cfg(test)]
@@ -13169,7 +13611,7 @@ mod w93_a2_plugin_shortcut_tests {
         assert!(library.plugin_selected.is_none(), "removed plugin shortcut must clear selection");
         assert!(library.resolve_shortcut_launch_by_app_id(EMU_A).is_none());
         assert!(library.resolve_shortcut_launch_by_key(key_a).is_none());
-        assert!(library.launch_shortcut(key_a, &egui).is_err());
+        assert!(library.launch_shortcut(key_a, &egui,None).is_err());
         assert!(library.resolve_shortcut_launch_by_app_id(STORE_B).is_some());
         assert!(!library.imported_shortcut_names(ACCT_A).any(|(id, _)| id == EMU_A));
         assert!(library.imported_shortcut_names(ACCT_A).any(|(id, _)| id == STORE_B));
@@ -13189,7 +13631,7 @@ mod w93_a2_plugin_shortcut_tests {
             assert_eq!(library.shortcut_count(), 0);
             assert!(library.shortcut_rows(&ctx).is_empty());
             assert!(library.resolve_shortcut_launch_by_app_id(STORE_B).is_none());
-            assert!(library.launch_shortcut(key_b, &egui).is_err());
+            assert!(library.launch_shortcut(key_b, &egui,None).is_err());
         }
 
         // VDF untouched.

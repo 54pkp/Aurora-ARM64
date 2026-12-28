@@ -1111,6 +1111,42 @@ fn paint_steam_search_placeholder(p: &Painter, rect: Rect, x: f32, text: &str, c
     p.with_clip_rect(rect.intersect(p.clip_rect())).galley(pos, galley, ink);
 }
 
+fn search_text_clip(p: &Painter, rect: Rect, text_x: f32, s: f32) -> Rect {
+    Rect::from_min_max(
+        pos2(text_x, rect.top()),
+        pos2((rect.right() - 8.0 * s).max(text_x + 1.0), rect.bottom()),
+    )
+    .intersect(rect)
+    .intersect(p.clip_rect())
+}
+
+fn search_query_ink(
+    p: &Painter, rect: Rect, text_x: f32, s: f32, query: &str, caret: usize,
+) -> (std::sync::Arc<egui::Galley>, Pos2, f32) {
+    let galley = p.layout_no_wrap(query.to_owned(), w::font_medium(SpTypography::HEADER_SEARCH * s),
+        SpPalette::FOCUS_INK);
+    let cursor = egui::text::CCursor::new(caret.min(query.chars().count()));
+    let prefix_w = galley.pos_from_cursor(cursor).min.x;
+    let max_w = (rect.right() - text_x - 10.0 * s).max(1.0);
+    let scroll_x = (prefix_w - max_w + 4.0 * s).max(0.0);
+    let origin = pos2(text_x - scroll_x, rect.center().y - galley.size().y * 0.5);
+    (galley, origin, prefix_w)
+}
+
+// The native Expanded Search renderer uses the same inset, visible clip,
+// font, shaping and scroll origin for both drawing and tap-to-caret.
+fn expanded_search_editor_clip(p: &Painter, rect: Rect, s: f32) -> Rect {
+    search_text_clip(p, rect, rect.left() + 40.0 * home_css_unit(s), s)
+}
+
+fn expanded_search_editor_caret(
+    p: &Painter, rect: Rect, s: f32, query: &str, caret: usize, at: Pos2,
+) -> usize {
+    if query.is_empty() { return 0; }
+    let (galley, origin, _) = search_query_ink(p, rect, rect.left() + 40.0 * home_css_unit(s), s, query, caret);
+    super::super::osk::launcher_caret_from_paint(query, &galley, origin, at)
+}
+
 fn paint_search_bar(
     p: &Painter,
     rect: Rect,
@@ -1156,25 +1192,12 @@ fn paint_search_bar(
         let font_size = SpTypography::HEADER_SEARCH * s;
         let font = w::font_medium(font_size);
         if appearance.search_page_input {
-            let text_clip = Rect::from_min_max(
-                pos2(text_x, rect.top()),
-                pos2((rect.right() - 8.0 * s).max(text_x + 1.0), rect.bottom()),
-            )
-            .intersect(p.clip_rect());
+            let text_clip = search_text_clip(p, rect, text_x, s);
             if !text_clip.is_positive() || text_clip.right() <= text_x { return; }
             let tp = p.with_clip_rect(text_clip);
             if appearance.search_has_query {
-                let byte_idx = placeholder
-                    .char_indices()
-                    .nth(appearance.search_caret)
-                    .map_or(placeholder.len(), |(idx, _)| idx);
-                let prefix_w = tp
-                    .layout_no_wrap(placeholder[..byte_idx].to_owned(), font.clone(), SpPalette::FOCUS_INK)
-                    .size()
-                    .x;
-                let scroll_x = (prefix_w - max_w + 4.0 * s).max(0.0);
-                let galley = tp.layout_no_wrap(placeholder.to_owned(), font, SpPalette::FOCUS_INK);
-                let text_pos = pos2(text_x - scroll_x, cy - galley.size().y * 0.5);
+                let (galley, text_pos, prefix_w) =
+                    search_query_ink(&tp, rect, text_x, s, placeholder, appearance.search_caret);
                 if appearance.search_selected_all && galley.size().x > 0.0 {
                     let sel = Rect::from_min_size(
                         pos2(text_pos.x, cy - font_size * 0.68),
@@ -1184,7 +1207,7 @@ fn paint_search_bar(
                 }
                 tp.galley(text_pos, galley, SpPalette::FOCUS_INK);
                 if appearance.search_show_caret && !appearance.search_selected_all {
-                    let cx = (text_x + prefix_w - scroll_x).clamp(text_x, (text_clip.right() - 1.0).max(text_x));
+                    let cx = (text_pos.x + prefix_w).clamp(text_x, (text_clip.right() - 1.0).max(text_x));
                     tp.vline(
                         cx,
                         (cy - font_size * 0.65)..=(cy + font_size * 0.65),

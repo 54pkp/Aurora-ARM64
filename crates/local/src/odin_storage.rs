@@ -288,6 +288,30 @@ pub fn uninstall_residue(library: &Path, app_id: u32, game: &Path) -> Result<Uni
     residue_at(&apps, &common, app_id, folder)
 }
 
+/// Reopening a display path can check liveness, but may never furnish the
+/// directory used for a mutation. Keep the first pin for the whole transaction.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl LibraryId {
+    pub(crate) fn uninstall_pin(&self, original: Option<&CheckedLibrary>) -> Result<CheckedLibrary, StorageError> {
+        use std::os::unix::fs::MetadataExt;
+        if self.boot.is_empty() || self.mount == 0 || self.root_inode == 0 || self.apps_inode == 0 {
+            return Err(StorageError::IdentityUnknown);
+        }
+        self.check(self.root(), &scanned_library(self.root())?)?;
+        let live = recheck(self.root(), Some(self))?;
+        let common = live.common().ok_or(StorageError::GameMissing)?;
+        if let Some(original) = original {
+            let identity = |f: &std::fs::File| f.metadata().map(|m| (m.dev(), m.ino()))
+                .map_err(|_| StorageError::IdentityUnknown);
+            if identity(original.steamapps())? != identity(live.steamapps())?
+                || identity(original.common().ok_or(StorageError::GameMissing)?)? != identity(common)? {
+                return Err(StorageError::LibraryChanged);
+            }
+        }
+        Ok(live)
+    }
+}
+
 /// Check the manifest and folder relative to the exact reviewed directories, not
 /// names that could temporarily resolve on a different card between rechecks.
 #[cfg(target_os = "linux")]

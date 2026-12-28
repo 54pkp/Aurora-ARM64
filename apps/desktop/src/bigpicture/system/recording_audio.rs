@@ -1260,13 +1260,15 @@ mod tests {
             app_name: "fixture-game".into(),
             binary_name: "fixture".into(),
             app_id: Some(7),
+            secure_pid: None,
             pulse_receipt: Some(PulseStreamReceipt {
                 sink: 99,
                 serial: 110,
                 game: Some(7),
                 process_pid: None,
+                secure_pid: None,
                 observed_gain: true,
-                observed_mute: None,
+                observed_mute: Some(false),
                 track_owner: None,
             }),
             volume_pct: 100,
@@ -1274,6 +1276,11 @@ mod tests {
         };
         let hint = unique_game_playback_hint(std::slice::from_ref(&stream), 7).unwrap();
         assert_eq!((hint.stream, hint.sink, hint.serial), (91, 99, 110));
+        assert_eq!(stream.observed_pulse_mute(), Some(false));
+        let mut unobserved_mute = stream.clone();
+        unobserved_mute.pulse_receipt.as_mut().unwrap().observed_mute = None;
+        assert_eq!(unobserved_mute.observed_pulse_mute(), None);
+        assert_eq!(unique_game_playback_hint(&[unobserved_mute], 7), Some(hint));
         let mut unobserved_gain = stream.clone();
         unobserved_gain.pulse_receipt.as_mut().unwrap().observed_gain = false;
         assert!(unique_game_playback_hint(&[unobserved_gain], 7).is_none());

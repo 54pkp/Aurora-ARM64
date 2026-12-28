@@ -22,7 +22,7 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use model::{AppId, Persona, PersonaState, SteamId, art};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use ui::{Theme, icons, widgets as w};
 
 mod achievement_notifications;
@@ -580,6 +580,49 @@ pub(crate) struct ManagedGameHudKey {
     pub output_generation: u64,
 }
 
+/// Independent actual shortcut launch identity. A stored performance profile
+/// is never part of the window, process or output identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ManagedShortcutHudKey {
+    pub owner: u64,
+    pub launch_epoch: u64,
+    pub shortcut: egui::Id,
+    pub serial: u64,
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub window: u64,
+    pub workspace: u64,
+    pub compositor_pid: u32,
+    pub compositor_birth: u64,
+    pub output_activation: u64,
+    pub output_generation: u64,
+}
+impl ManagedShortcutHudKey {
+    pub(crate) fn valid(self) -> bool {
+        self.owner != 0 && self.launch_epoch != 0 && self.serial != 0
+            && self.pid > 1 && self.start_ticks != 0 && self.window != 0
+            && self.workspace != 0 && self.compositor_pid > 1 && self.compositor_birth != 0
+            && self.output_activation != 0 && self.output_generation != 0
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn matches_lease(self, lease: &crate::builtin::library::ShortcutRunLease) -> bool {
+        self.valid() && self.owner == lease.owner && self.launch_epoch == lease.launch_epoch
+            && self.shortcut == lease.key && self.serial == lease.serial && self.pid == lease.pid
+            && self.start_ticks == lease.start_ticks && lease.is_live()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManagedHudTarget {
+    Steam(ManagedGameHudKey),
+    Shortcut(ManagedShortcutHudKey),
+}
+impl ManagedHudTarget {
+    pub(crate) fn output_generation(self) -> u64 {
+        match self { Self::Steam(key) => key.output_generation, Self::Shortcut(key) => key.output_generation }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ManagedGameHudPath {
     Hook,
@@ -1062,6 +1105,94 @@ impl ManagedGameHud {
     }
 }
 
+// An application-owned non-Steam HUD can only use the native passive
+// surface. No ingame Steam hook, FPS sample, synthetic AppID or capture
+// authority is borrowed. Its own generation/first-frame receipt is separate.
+const SHORTCUT_HUD_FRESH: Duration = Duration::from_millis(600);
+#[derive(Default)]
+struct ManagedShortcutHud {
+    key: Option<ManagedShortcutHudKey>,
+    level: Option<PerfOverlayLevel>,
+    checked_at: Option<Instant>,
+    presented: Option<(ManagedShortcutHudKey, PerfOverlayLevel, u64)>,
+}
+impl ManagedShortcutHud {
+    fn sync(&mut self, key: Option<ManagedShortcutHudKey>, level: Option<PerfOverlayLevel>,
+        permitted: bool, now: Instant) -> bool {
+        let key = key.filter(|key| permitted && key.valid());
+        let level = level.filter(|level| key.is_some() && level.is_visible());
+        let key = key.filter(|_| level.is_some());
+        let changed = (self.key, self.level) != (key, level)
+            || (self.key.is_some() && self.checked_at.is_none_or(|at| now.checked_duration_since(at).is_none_or(|age| age > SHORTCUT_HUD_FRESH)));
+        if changed { self.presented = None; }
+        self.key = key;
+        self.level = level;
+        self.checked_at = key.map(|_| now);
+        changed
+    }
+    fn selection(&self, key: ManagedShortcutHudKey, now: Instant) -> Option<PerfOverlayLevel> {
+        let age = now.checked_duration_since(self.checked_at?)?;
+        (self.key == Some(key) && key.valid() && age <= SHORTCUT_HUD_FRESH).then_some(self.level?).filter(|level| level.is_visible())
+    }
+    fn note(&mut self, key: ManagedShortcutHudKey, level: PerfOverlayLevel, seq: u64, now: Instant) {
+        if seq != 0 && self.selection(key, now) == Some(level)
+            && self.presented.is_none_or(|(_, _, old)| seq > old) {
+            self.presented = Some((key, level, seq));
+        }
+    }
+    fn receipt(&self, key: ManagedShortcutHudKey, now: Instant) -> Option<ManagedGameHudReceipt> {
+        let level = self.selection(key, now)?;
+        Some(ManagedGameHudReceipt { path: ManagedGameHudPath::NativeLayer, effective_level: level,
+            presented_sequence: self.presented.filter(|(k, l, _)| *k == key && *l == level).map(|(_, _, seq)| seq),
+            sample_age: None })
+    }
+}
+
+#[cfg(test)]
+mod w33_shortcut_hud_receipt_tests {
+    use super::*;
+    fn key() -> ManagedShortcutHudKey {
+        ManagedShortcutHudKey { owner: 7, launch_epoch: 8, shortcut: egui::Id::new("synthetic"),
+            serial: 9, pid: 500, start_ticks: 11, window: 12, workspace: 13,
+            compositor_pid: 600, compositor_birth: 14, output_activation: 15, output_generation: 16 }
+    }
+    #[test]
+    fn w33_shortcut_hud_exact_level_output_launch_and_presentation_only() {
+        let mut hud = ManagedShortcutHud::default();
+        let k = key();
+        let l = PerfOverlayLevel::HorizontalBar;
+        let now = Instant::now();
+        assert!(hud.sync(Some(k), Some(l), true, now));
+        assert!(hud.receipt(k, now).unwrap().presented_sequence.is_none());
+        for wrong in [ManagedShortcutHudKey { serial: 10, ..k },
+            ManagedShortcutHudKey { start_ticks: 12, ..k },
+            ManagedShortcutHudKey { window: 99, ..k },
+            ManagedShortcutHudKey { output_activation: 18, ..k },
+            ManagedShortcutHudKey { output_generation: 19, ..k }] {
+            hud.note(wrong, l, 4, now);
+            assert!(hud.receipt(wrong, now).is_none());
+        }
+        hud.note(k, l, 0, now);
+        assert!(hud.receipt(k, now).unwrap().presented_sequence.is_none());
+        hud.note(k, l, 5, now);
+        hud.note(k, l, 4, now);
+        assert_eq!(hud.receipt(k, now).unwrap().presented_sequence, Some(5));
+        let late = now + Duration::from_secs(1);
+        assert!(hud.receipt(k, late).is_none());
+        hud.sync(Some(k), Some(l), true, late);
+        assert!(hud.receipt(k, late).unwrap().presented_sequence.is_none());
+        hud.sync(Some(k), Some(l), false, late);
+        hud.note(k, l, 6, now);
+        assert!(hud.receipt(k, now).is_none());
+        let next = ManagedShortcutHudKey { serial: 10, ..k };
+        hud.sync(Some(next), Some(l), true, now);
+        hud.note(k, l, 7, now);
+        assert!(hud.receipt(next, now).unwrap().presented_sequence.is_none());
+        hud.sync(Some(next), None, true, now);
+        assert!(hud.receipt(next, now).is_none());
+    }
+}
+
 #[cfg(test)]
 mod w15_managed_game_hud_tests {
     use super::*;
@@ -1198,6 +1329,7 @@ pub struct Overlay {
     frametime_history: crate::bigpicture::perf_hud_layout::FrametimeRing,
     standalone_sample: crate::bigpicture::quick_access::framegen_status::StandaloneHudSampler,
     managed_game_hud: ManagedGameHud,
+    managed_shortcut_hud: ManagedShortcutHud,
     /// Whether the Steam hold-Guide chord cheat-sheet overlay is currently shown.
     show_chord_sheet: bool,
     /// Focused item in the Steam in-game left overlay drawer.
@@ -1359,6 +1491,7 @@ impl Overlay {
             frametime_history: crate::bigpicture::perf_hud_layout::FrametimeRing::default(),
             standalone_sample: Default::default(),
             managed_game_hud: ManagedGameHud::default(),
+            managed_shortcut_hud: ManagedShortcutHud::default(),
             show_chord_sheet: false,
             steam_drawer_focus: crate::bigpicture::steam_skin_overlay::OverlayFocusTarget::ResumeGame,
             confirm_stop: None,
@@ -1494,6 +1627,7 @@ impl Overlay {
     /// and the overlay never pops up over other apps.
     pub fn game_started(&mut self, app_id: AppId, enabled: bool) {
         self.managed_game_hud = ManagedGameHud::default();
+        self.managed_shortcut_hud = Default::default();
         self.standalone_sample.hide();
         self.confirm_stop = None;
         self.flush_notes();
@@ -1648,6 +1782,7 @@ impl Overlay {
 
     pub fn game_stopped(&mut self, ctx: &egui::Context) {
         self.managed_game_hud = ManagedGameHud::default();
+        self.managed_shortcut_hud = Default::default();
         self.standalone_sample.hide();
         self.confirm_stop = None;
         if self.ingame.is_none() && (self.open || self.passthrough.is_some()) {
@@ -2087,6 +2222,7 @@ impl Overlay {
             && key.launch_revision != 0 && key.output_generation != 0
             && self.game.is_some_and(|(app, _)| app == key.app_id));
         let permitted = permitted && key.is_some();
+        if key.is_some() { self.managed_shortcut_hud = Default::default(); }
         if (self.managed_game_hud.key, self.managed_game_hud.level, self.managed_game_hud.permitted)
             == (key, level, permitted)
         {
@@ -2162,7 +2298,46 @@ impl Overlay {
         Some(ManagedGameHudReceipt { path, effective_level, presented_sequence, sample_age })
     }
 
+    /// Only the private native host may display this scope. A level is a
+    /// saved request, not an acknowledgement. Steam and shortcut lanes are
+    /// mutually exclusive without borrowing an AppId.
+    pub(crate) fn sync_managed_shortcut_hud(&mut self, ctx: &egui::Context,
+        key: Option<ManagedShortcutHudKey>, level: Option<PerfOverlayLevel>, permitted: bool) {
+        let permitted = permitted && self.enabled && !self.suspended && self.game.is_none() && self.ingame.is_none();
+        if self.managed_shortcut_hud.sync(key, level, permitted, Instant::now()) {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+    pub(crate) fn managed_shortcut_hud_layer(&self, key: ManagedShortcutHudKey) -> Option<PerfOverlayLevel> {
+        if !self.enabled || self.suspended || self.game.is_some() || self.ingame.is_some() { return None; }
+        self.managed_shortcut_hud.selection(key, Instant::now())
+    }
+    pub(crate) fn paint_managed_shortcut_hud_layer(&mut self, key: ManagedShortcutHudKey,
+        ctx: &egui::Context, battery_percent: Option<f32>) -> bool {
+        use crate::bigpicture::{perf_hud_layout, quick_access::framegen_status};
+        let Some(level) = self.managed_shortcut_hud_layer(key) else { return false; };
+        // No per-game telemetry is inferred from this window or profile. The
+        // stock HUD keeps its honest unavailable fields, and the real battery
+        // value remains device-wide. No Steam sample or capture API is used.
+        let snapshot = perf_hud_snapshot_for_overlay(None, &Default::default(), battery_percent,
+            false, Default::default());
+        framegen_status::with_standalone_snapshot(ctx, || {
+            perf_hud_layout::paint_perf_hud_current_locale(ctx, level, &snapshot, perf_hud_layout::HudCorner::TopLeft).is_some()
+        })
+    }
+    pub(crate) fn note_managed_shortcut_hud_layer_presented(&mut self, key: ManagedShortcutHudKey,
+        level: PerfOverlayLevel, seq: u64) {
+        if self.managed_shortcut_hud_layer(key) == Some(level) {
+            self.managed_shortcut_hud.note(key, level, seq, Instant::now());
+        }
+    }
+    pub(crate) fn managed_shortcut_hud_receipt(&self, key: ManagedShortcutHudKey) -> Option<ManagedGameHudReceipt> {
+        self.managed_shortcut_hud_layer(key)?;
+        self.managed_shortcut_hud.receipt(key, Instant::now())
+    }
+
     fn renderer_boundary(&mut self) {
+        self.managed_shortcut_hud = Default::default();
         self.managed_game_hud.retire_evidence();
         self.standalone_sample.hide();
         self.fps = None;

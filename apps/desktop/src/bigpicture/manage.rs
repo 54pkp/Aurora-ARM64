@@ -468,7 +468,44 @@ pub(crate) struct GearUninstallRequest {
     volume: Option<local::odin_storage::LibraryId>,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn consume_disclosed<T>(slot: &mut Option<T>, eligible: impl FnOnce(&T) -> bool,
+    revoke: impl FnOnce(&T)) -> Option<T> {
+    let original = slot.take()?;
+    if eligible(&original) { Some(original) } else { revoke(&original); None }
+}
+#[cfg(test)]
+#[test]
+fn w33_uninstall_confirm_consumes_or_revokes_only_the_displayed_grant() {
+    // Same AppID/path across account/login/volume changes; no file or real job.
+    let original = (7u64,1u64,91u32,"library/game","A");
+    let mut denied = 0;
+    let mut pending = None;
+    assert!(consume_disclosed(&mut pending, |v| *v == original, |_| denied+=1).is_none());
+    for current in [(8,1,91,"library/game","A"),(7,2,91,"library/game","A"),
+            (7,1,91,"library/game","B")] {
+        let mut shown = Some(original);
+        assert!(consume_disclosed(&mut shown, |v| *v == current, |_| denied+=1).is_none());
+        assert!(consume_disclosed(&mut shown, |v| *v == original, |_| denied+=1).is_none());
+    }
+    let mut shown = Some(original);
+    assert_eq!(consume_disclosed(&mut shown, |v| *v == original, |_| denied+=1),Some(original));
+    assert!(shown.is_none());
+    assert_eq!(denied,3);
+}
+
 impl GearUninstallRequest {
+    fn still_this_copy(&self, owner: model::SteamId, game: &model::InstalledGame) -> bool {
+        if self.owner != owner || self.app_id != game.app_id || self.library != game.library
+            || self.install_dir != game.install_dir {return false;}
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // An unavailable discovery receipt is never a matching volume.
+            self.volume.as_ref().is_some_and(|id| local::odin_storage::scanned_library(&self.library).as_ref() == Ok(id))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { true }
+    }
     pub(crate) fn for_copy(owner: model::SteamId, game: &model::InstalledGame) -> Self {
         Self {
             owner,
@@ -807,6 +844,8 @@ pub struct ManageState {
     pub confirm_uninstall: bool,
     gear_uninstall_request: Option<GearUninstallRequest>,
     native_review: Option<GearUninstallRequest>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    uninstall_grant: Option<local::manage::UninstallReview>,
     pub(crate) gear_origin: Option<super::steam_ui::game_menus::GearReturn>,
     gear_back: Option<super::steam_ui::game_menus::GearReturn>,
     review_text_offset: f32,
@@ -884,7 +923,36 @@ impl ManageState {
         self.gear_uninstall_request = Some(request);
     }
 
+    fn revoke_uninstall_grant(&mut self) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(review) = self.uninstall_grant.take() { review.revoke(); }
+    }
+
+    // Called only by the action which opened the review (or the fresh Gear
+    // handoff). A missing grant cannot be filled in by a later confirm.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn bind_disclosed_uninstall(&mut self, f: &Frame, game: &model::InstalledGame) {
+        self.revoke_uninstall_grant();
+        if f.app.demo || f.app.exiting || f.app.state.phase != client::state::Phase::LoggedIn
+            || !f.app.local.incomplete_scans.is_empty() { return; }
+        let Some(request) = self.native_review.as_ref() else {return;};
+        if !request.still_this_copy(f.app.state.steam_id, game) {return;}
+        let Some(volume) = request.volume.as_ref() else {return;};
+        self.uninstall_grant = local::manage::UninstallReview::capture(
+            f.app.state.steam_id,f.app.state.launch_epoch,game,volume).ok();
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn take_disclosed_uninstall(&mut self, f: &Frame, game: &model::InstalledGame)
+        -> Option<local::manage::UninstallReview> {
+        consume_disclosed(&mut self.uninstall_grant, |review|
+            !f.app.demo && !f.app.exiting && f.app.state.phase == client::state::Phase::LoggedIn
+                && f.app.local.incomplete_scans.is_empty()
+                && review.matches(f.app.state.steam_id, f.app.state.launch_epoch, game),
+            local::manage::UninstallReview::revoke)
+    }
     pub(crate) fn clear_uninstall_review(&mut self) {
+        self.revoke_uninstall_grant();
         self.confirm_uninstall = false;
         self.gear_uninstall_request = None;
         self.native_review = None;
@@ -900,15 +968,8 @@ impl ManageState {
         &mut self, owner: model::SteamId, id: AppId, primary_copy: Option<&model::InstalledGame>,
     ) -> bool {
         let Some(request) = self.gear_uninstall_request.take() else { return false; };
-        if self.app_id != Some(id) || request.app_id != id || request.owner != owner
-            || !primary_copy.is_some_and(|game| {
-                game.app_id == id && game.library == request.library && game.install_dir == request.install_dir
-            })
-        {
-            return false;
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if request.volume != local::odin_storage::scanned_library(&request.library).ok() {return false;}
+        if self.app_id != Some(id) || request.app_id != id
+            || !primary_copy.is_some_and(|game| request.still_this_copy(owner,game)) { return false; }
         self.native_review = Some(request);
         self.property_tab = GamePropertiesTab::InstalledFiles;
         self.confirm_uninstall = true;
@@ -945,6 +1006,7 @@ impl ManageState {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { self.review = None; self.next_focus = None; self.repair = None; }
             self.app_id = Some(app_id);
+            self.revoke_uninstall_grant();
             self.confirm_uninstall = false;
             self.uninstall_focus = None;
             self.native_review = None;
@@ -1025,6 +1087,7 @@ impl ManageState {
             return true;
         }
         if self.confirm_uninstall {
+            self.revoke_uninstall_grant();
             self.confirm_uninstall = false;
             self.native_review = None;
             self.gear_back = self.gear_origin.take();
@@ -1389,7 +1452,20 @@ pub fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId
     if bp.manage.confirm_uninstall {
         // Capture before a subsequent scan can nominate a different primary.
         // The original skin only opened its Cancel-default sheet in this pass.
+        // The Steam Installed Files row captures its originally presented
+        // copy in this same activation pass (not on the next confirmation).
+        if bp.manage.native_review.is_none()
+            && let Some((game, Some(volume))) = opened_copy.as_ref() {
+            bp.manage.native_review = Some(GearUninstallRequest {
+                owner:f.app.state.steam_id, app_id:game.app_id, install_dir:game.install_dir.clone(),
+                library:game.library.clone(), volume:Some(volume.clone()),
+            });
+            bp.manage.bind_disclosed_uninstall(f,game);
+        }
         bp.manage.retire=install::RetirePanel::open(bp,f,id,opened_copy,ui.ctx());
+        // Retain/unregister has its own read-only preview and separate grant.
+        // It must not inherit a destructive worker grant.
+        bp.manage.revoke_uninstall_grant();
         if bp.manage.retire.is_none() {
             bp.manage.cancel_inline_confirm(&mut bp.focus);
             f.actions.push(extensions::Action::Toast(t!("The original game library is unavailable. Reconnect its drive or mount the microSD card, then rescan libraries.").into()));
@@ -1474,8 +1550,7 @@ fn draw_aurora_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, game: &mo
     let confirm = Id::unique(("bp-manage-uninst-go", id));
     let fresh = bp.manage.uninstall_focus.take() == Some(cancel);
     let escaped = !matches!(bp.focus.current, Some(row) if row == cancel || row == confirm);
-    let copy = GearUninstallRequest::for_copy(f.app.state.steam_id, game);
-    if bp.manage.native_review.as_ref() != Some(&copy) {
+    if !bp.manage.native_review.as_ref().is_some_and(|r| r.still_this_copy(f.app.state.steam_id,game)) {
         bp.manage.cancel_inline_confirm(&mut bp.focus);
         ui.ctx().request_repaint();
         return f.view.height();
@@ -1570,6 +1645,11 @@ fn draw_aurora_review(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, game: &mo
         if let Some(reason) = locked { notify_locked(bp, f, reason); }
         else {
             let ctx = ui.ctx().clone();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let started = bp.manage.take_disclosed_uninstall(f,game).is_some_and(|review|
+                with_library(f.app, f.actions, |lib,cx| lib.start_uninstall_bg(cx,ctx,game.clone(),name.to_owned(),review))
+                    .unwrap_or(false));
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let started = with_library(f.app, f.actions, |lib, cx|
                 lib.start_uninstall_bg(cx, ctx, game.clone(), name.to_owned())).unwrap_or(false);
             if started { bp.manage.clear_uninstall_review(); bp.back(f.now); }
@@ -1661,6 +1741,8 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     if bp.manage.arm_gear_uninstall_review(f.app.state.steam_id, id, installed.as_ref().filter(|_| !secondary)) {
         bp.manage.uninstall_focus = Some(Id::unique(("bp-manage-uninst-cancel", id)));
         bp.manage.gear_origin = super::steam_ui::game_menus::GearReturn::take(ui.ctx(), f.app.state.steam_id, id);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some(game) = installed.as_ref() { bp.manage.bind_disclosed_uninstall(f,game); }
     }
 
     if bp.manage.confirm_uninstall {
@@ -3147,6 +3229,8 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             } else {
                 remember_review_row(bp, f.app.state.steam_id, id, uninst_id);
                 bp.manage.native_review = Some(GearUninstallRequest::for_copy(f.app.state.steam_id, &g));
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                bp.manage.bind_disclosed_uninstall(f,&g);
                 bp.manage.confirm_uninstall = true;
                 bp.manage.uninstall_focus = Some(cancel_id);
                 ui.ctx().request_repaint();

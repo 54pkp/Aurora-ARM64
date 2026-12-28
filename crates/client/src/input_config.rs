@@ -267,7 +267,20 @@ impl InspectionTicket {
     }
 }
 // Inspection UI snapshot; never creates runtime launch proof.
-struct InspectedDocument { ticket: InspectionTicket, document: LayoutDocument, digest: String }
+struct InspectedDocument {
+    ticket: InspectionTicket,
+    document: LayoutDocument,
+    digest: String,
+    sets: Vec<ActionSetSummary>,
+}
+
+impl InspectedDocument {
+    fn display(&self) -> (LayoutDocument, Vec<ActionSetSummary>, String) {
+        // These owned fields are assembled together at publication and never
+        // changed in production. The returned document is only a display copy.
+        (self.document.clone(), self.sets.clone(), self.digest.clone())
+    }
+}
 #[derive(Default)]
 struct InspectionBook {
     latest: Option<InspectionTicket>,
@@ -303,19 +316,32 @@ impl InspectionBook {
     fn finish(&mut self, ticket: &InspectionTicket, document: Option<LayoutDocument>) -> bool {
         if !self.current(ticket) || self.completed { return false; }
         self.completed = true;
-        self.document = document.map(|document| InspectedDocument {
-            ticket: ticket.clone(), digest: layout_sha256(&document), document,
+        self.document = document.map(|document| {
+            let (document, sets, digest) = selected_display_document(document);
+            InspectedDocument { ticket: ticket.clone(), document, digest, sets }
         });
         true
     }
-    fn read(&self, choice: &BindingChoice, root: &Path, owner: u64, login: u64,
-        app: AppId, install: &Path, revision: u64, preferences: u64) -> Option<LayoutDocument> {
+    // Reject a session that the existing actor book knows was retired or
+    // superseded. An unobserved session still needs the caller's actor scope.
+    fn display_session_not_retired(&self, owner: u64, login: u64) -> bool {
+        login > self.retired_through && self.latest.as_ref().is_none_or(|ticket|
+            ticket.login < login || (ticket.login == login && ticket.owner == owner))
+    }
+
+    fn scoped_document(&self, choice: &BindingChoice, root: &Path, owner: u64, login: u64,
+        app: AppId, install: &Path, revision: u64, preferences: u64) -> Option<&InspectedDocument> {
         let snapshot = self.document.as_ref()?;
         let t = &snapshot.ticket;
         (self.current(t) && t.owner == owner && t.login == login && t.app == app
             && t.revision == revision && &t.choice == choice && t.preferences == preferences
-            && t.steam_root == root && t.install_dir == install
-            && snapshot.digest == layout_sha256(&snapshot.document)).then(|| snapshot.document.clone())
+            && t.steam_root == root && t.install_dir == install).then_some(snapshot)
+    }
+
+    fn read(&self, choice: &BindingChoice, root: &Path, owner: u64, login: u64,
+        app: AppId, install: &Path, revision: u64, preferences: u64) -> Option<LayoutDocument> {
+        let snapshot = self.scoped_document(choice, root, owner, login, app, install, revision, preferences)?;
+        (snapshot.digest == layout_sha256(&snapshot.document)).then(|| snapshot.document.clone())
     }
 }
 static INSPECTED_DOCUMENT: OnceLock<Mutex<InspectionBook>> = OnceLock::new();
@@ -420,6 +446,16 @@ fn current_action_publication(app:AppId)->Option<CurrentAction>{
 }
 fn same_publication(a:&CurrentAction,b:&CurrentAction)->bool{
     a.active_epoch==b.active_epoch && Arc::ptr_eq(&a.launch,&b.launch) && Arc::ptr_eq(&a.proof,&b.proof)
+}
+
+fn display_publication_matches(current: &CurrentAction, choice: &BindingChoice, steam_root: &Path,
+    owner: u64, login: u64, app_id: AppId, install_dir: &Path, revision: u64) -> bool {
+    let key = &current.launch.key;
+    let proof = &current.proof;
+    key.owner == owner && key.login_epoch == login && key.app == app_id
+        && proof.account == model::account_id(owner) && proof.app == app_id
+        && &proof.choice == choice && proof.revision == revision
+        && proof.steam_root == steam_root && proof.install_dir == install_dir
 }
 fn clear_sdl_receipt(app:AppId){
     let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
@@ -539,6 +575,81 @@ impl ActionSetSummary {
             (login != 0).then_some((owner,login)), app_id, install_dir)
     }
 
+    /// Snapshot for the bounded controller-editor display worker only.
+    /// It conveys neither permission to write nor evidence of an applied layout.
+    /// Retries, view generations and delivery of this result belong to the caller.
+    pub fn selected_display_scoped(choice: &BindingChoice, steam_root: &Path, owner: u64, login: u64,
+        app_id: AppId, install_dir: &Path) -> Result<Option<(LayoutDocument, Vec<ActionSetSummary>, String)>, String> {
+        let account = model::account_id(owner);
+        if owner == 0 || account == 0 || login == 0 || app_id == 0 {
+            return Err("controller display scope unavailable".into());
+        }
+        let selected = selection(app_id);
+        let preferences = crate::preferences_revision();
+        let selection_current = || selection(app_id) == selected && crate::preferences_revision() == preferences;
+        let session_not_retired = || inspection_book().lock().unwrap_or_else(|e| e.into_inner())
+            .display_session_not_retired(owner, login);
+        if &selected.1 != choice || !session_not_retired() {
+            return Err("controller display scope changed".into());
+        }
+
+        // The published proof is an immutable Arc with a canonical digest
+        // and summaries from the same validated document. Recheck the live
+        // publication, not its serialization, before returning those copies.
+        if let Some(current) = current_action_publication(app_id)
+            && display_publication_matches(&current, choice, steam_root, owner, login, app_id, install_dir, selected.0)
+        {
+            let proof = &current.proof;
+            let display = (proof.document.clone(), proof.sets.clone(), proof.digest.clone());
+            if selection_current() && session_not_retired()
+                && current_action_publication(app_id).is_some_and(|next| same_publication(&current, &next))
+            {
+                return Ok(Some(display));
+            }
+            return Err("controller display publication changed".into());
+        }
+
+        // Explicit local choices cannot be Workshop choices. For Workshop,
+        // only the exact actor-inspected snapshot is eligible; never pretend
+        // a pending, unreadable or other copy's remote source was absent.
+        if matches!(choice, BindingChoice::Workshop(_)) {
+            let book = inspection_book().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(snapshot) = book.scoped_document(choice, steam_root, owner, login,
+                app_id, install_dir, selected.0, preferences)
+            {
+                let display = snapshot.display();
+                if selection_current() {
+                    return Ok(Some(display));
+                }
+                return Err("controller display selection changed".into());
+            }
+            return Err("selected Workshop layout has no current scoped readback".into());
+        }
+
+        let document = if matches!(choice, BindingChoice::Auto) {
+            if steam_root.as_os_str().is_empty() {
+                None
+            } else {
+                cold_auto_document(
+                    cold_mapping(&player_config_dir(steam_root, account, app_id), 1),
+                    || cold_workshop(steam_root, account, app_id),
+                    || if install_dir.as_os_str().is_empty() { ColdRead::Absent }
+                       else { cold_mapping(install_dir, 3) },
+                )?
+            }
+        } else {
+            let source = display_explicit_read(read_explicit_layout(choice, steam_root, account, app_id))?;
+            source.map(|source| LayoutDocument::parse(&source.text)
+                .map_err(|_| String::from("selected controller layout is invalid"))).transpose()?
+        };
+        let display = document.map(selected_display_document);
+        if selection_current() && session_not_retired() {
+            Ok(display)
+        } else {
+            Err("controller display scope changed".into())
+        }
+    }
+
     fn selected_document_inner(choice: &BindingChoice, steam_root: &Path, account: u32, scope: Option<(u64,u64)>,
         app_id: AppId, install_dir: &Path) -> Option<LayoutDocument> {
         if account == 0 || app_id == 0 || app_binding(app_id) != *choice { return None; }
@@ -567,19 +678,12 @@ impl ActionSetSummary {
         // use a game file when no higher-priority user Workshop could win.
         // Cold reads do not inherit the launch resolver's permissive search.
         // A capped, corrupt or unreadable source is not authoritative absence.
-        let local = cold_mapping(&player_config_dir(steam_root, account, app_id), 1);
-        let candidate = match local {
-            ColdRead::Present(doc) => Some(doc),
-            ColdRead::Incomplete => None,
-            ColdRead::Absent => match cold_workshop(steam_root, account, app_id) {
-                ColdRead::Present(_) | ColdRead::Incomplete => None,
-                ColdRead::Absent if !install_dir.as_os_str().is_empty() => match cold_mapping(install_dir, 3) {
-                    ColdRead::Present(doc) => Some(doc),
-                    ColdRead::Absent | ColdRead::Incomplete => None,
-                },
-                ColdRead::Absent => None,
-            },
-        };
+        let candidate = cold_auto_document(
+            cold_mapping(&player_config_dir(steam_root, account, app_id), 1),
+            || cold_workshop(steam_root, account, app_id),
+            || if install_dir.as_os_str().is_empty() { ColdRead::Absent }
+               else { cold_mapping(install_dir, 3) },
+        ).ok().flatten();
         (selection(app_id) == (revision, choice.clone())).then_some(candidate).flatten()
     }
 
@@ -994,6 +1098,28 @@ fn all_in(dir: &Path, depth: u32) -> Vec<(usize, String, PathBuf)> {
 enum ColdRead<T> { Present(T), Absent, Incomplete }
 const COLD_SOURCE_LIMIT: usize = 256;
 
+fn cold_auto_document(
+    local: ColdRead<LayoutDocument>,
+    workshop: impl FnOnce() -> ColdRead<Vec<u64>>,
+    game: impl FnOnce() -> ColdRead<LayoutDocument>,
+) -> Result<Option<LayoutDocument>, &'static str> {
+    match local {
+        ColdRead::Present(document) => return Ok(Some(document)),
+        ColdRead::Incomplete => return Err("user controller layout could not be read completely"),
+        ColdRead::Absent => {}
+    }
+    match workshop() {
+        ColdRead::Present(_) => return Err("user Workshop layout has no current scoped readback"),
+        ColdRead::Incomplete => return Err("user Workshop selection could not be read completely"),
+        ColdRead::Absent => {}
+    }
+    match game() {
+        ColdRead::Present(document) => Ok(Some(document)),
+        ColdRead::Absent => Ok(None),
+        ColdRead::Incomplete => Err("game controller layout could not be read completely"),
+    }
+}
+
 fn cold_directory(dir: &Path) -> Result<Option<std::fs::ReadDir>, ()> {
     // A link or inaccessible ancestor is not evidence of a missing source.
     for ancestor in dir.ancestors().skip(1).filter(|p|!p.as_os_str().is_empty()) {
@@ -1186,29 +1312,48 @@ impl ResolvedLayout {
     }
 }
 
-fn explicit_local(choice: &BindingChoice, steam_root: &Path, account: u32, app_id: AppId) -> Option<ResolvedLayout> {
+struct ExplicitLayoutSource {
+    text: String,
+    path: Option<PathBuf>,
+    workshop_id: Option<u64>,
+}
+
+fn read_explicit_layout(choice: &BindingChoice, steam_root: &Path, account: u32, app_id: AppId)
+    -> std::io::Result<Option<ExplicitLayoutSource>> {
     let (text, path, workshop_id) = match choice {
-        BindingChoice::LocalFile(path) => {
-            let text = storage::read_file(path).ok()?;
-            (text, Some(path.clone()), None)
-        }
+        BindingChoice::LocalFile(path) => (storage::read_file(path)?, Some(path.clone()), None),
         BindingChoice::Template(TemplateChoice::BuiltIn(template)) => (template.text().into(), None, None),
         BindingChoice::Template(TemplateChoice::Installed(name)) => {
-            let dir = templates(steam_root).ok()?;
-            (dir.read(&name.0).ok()?, Some(dir.path.join(&name.0)), None)
+            let dir = templates(steam_root)?;
+            (dir.read(&name.0)?, Some(dir.path.join(&name.0)), None)
         }
         BindingChoice::Community(id) => {
-            let dir = managed(account, app_id, "community", false).ok()?;
+            let dir = managed(account, app_id, "community", false)?;
             let name = format!("{id}.vdf");
-            (dir.read(&name).ok()?, Some(dir.path.join(name)), Some(*id))
+            (dir.read(&name)?, Some(dir.path.join(name)), Some(*id))
         }
         BindingChoice::Custom(id) => {
-            let dir = managed(account, app_id, "custom", false).ok()?;
+            let dir = managed(account, app_id, "custom", false)?;
             let name = format!("{}.vdf", id.0);
-            (dir.read(&name).ok()?, Some(dir.path.join(name)), None)
+            (dir.read(&name)?, Some(dir.path.join(name)), None)
         }
-        BindingChoice::Auto | BindingChoice::Workshop(_) => return None,
+        BindingChoice::Auto | BindingChoice::Workshop(_) => return Ok(None),
     };
+    Ok(Some(ExplicitLayoutSource { text, path, workshop_id }))
+}
+
+fn display_explicit_read(source: std::io::Result<Option<ExplicitLayoutSource>>)
+    -> Result<Option<ExplicitLayoutSource>, String> {
+    match source {
+        Ok(source) => Ok(source),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("selected controller layout is unreadable".into()),
+    }
+}
+
+fn explicit_local(choice: &BindingChoice, steam_root: &Path, account: u32, app_id: AppId) -> Option<ResolvedLayout> {
+    let ExplicitLayoutSource { text, path, workshop_id } =
+        read_explicit_layout(choice, steam_root, account, app_id).ok()??;
     let doc = LayoutDocument::parse(&text).ok()?;
     let source = doc.title().map(str::to_owned).or_else(|| {
         path.as_ref()?.file_name()?.to_str().map(str::to_owned)
@@ -1342,6 +1487,16 @@ pub fn parse_vdf_summary(text: &str) -> (String, Vec<ActionSetSummary>) {
     let Ok(doc) = LayoutDocument::parse(text) else {
         return (String::new(), Vec::new());
     };
+    summarize_layout_document(&doc)
+}
+
+fn selected_display_document(document: LayoutDocument) -> (LayoutDocument, Vec<ActionSetSummary>, String) {
+    let (_, sets) = summarize_layout_document(&document);
+    let digest = layout_sha256(&document);
+    (document, sets, digest)
+}
+
+fn summarize_layout_document(doc: &LayoutDocument) -> (String, Vec<ActionSetSummary>) {
     let m = doc.mappings();
     let ctrl_type = m.str("controller_type").unwrap_or_default().to_string();
 
@@ -2836,6 +2991,130 @@ mod tests {
         assert_eq!(inspect_doc_for(&book,&b),Some(doc));
         book.document.as_mut().unwrap().digest="wrong".into();
         assert!(inspect_doc_for(&book,&b).is_none());
+    }
+
+
+    #[test]
+    fn w33_display_document_preserves_complex_tree_and_canonical_identity() {
+        let input = SAMPLE_VDF.replacen(
+            "\"version\"",
+            "\"vendor_unknown\" { \"keep\" \"one\" \"keep\" \"two\" }\n    \"version\"",
+            1,
+        );
+        let original = LayoutDocument::parse(&input).unwrap();
+        let canonical = original.write();
+        let (document, sets, digest) = selected_display_document(original);
+        assert_eq!(document.write(), canonical);
+        assert!(canonical.contains("\"vendor_unknown\""));
+        let retained: Vec<_> = document.mappings().obj("vendor_unknown").unwrap()
+            .iter().map(|(key, value)| (key, value.as_str().unwrap())).collect();
+        assert_eq!(retained, vec![("keep", "one"), ("keep", "two")]);
+        assert_eq!(sets, parse_vdf_summary(&canonical).1);
+        assert_eq!(sets.iter().map(|set| set.name.as_str()).collect::<Vec<_>>(), vec!["InGame", "Menu", "Aim"]);
+        assert_eq!(sets[0].bindings.len(), 2);
+        assert!(sets[2].is_layer);
+        assert_eq!(digest, sha256_hex(canonical.as_bytes()));
+    }
+
+    #[test]
+    fn w33_display_inspection_snapshot_is_scope_exact_and_detached() {
+        let mut book = InspectionBook::default();
+        let a = inspect_ticket_fixture(10, 1);
+        let document = LayoutDocument::parse(SAMPLE_VDF).unwrap();
+        assert!(book.register(a.clone()));
+        let read = |book: &InspectionBook, ticket: &InspectionTicket| {
+            book.scoped_document(&ticket.choice, &ticket.steam_root, ticket.owner, ticket.login,
+                ticket.app, &ticket.install_dir, ticket.revision, ticket.preferences)
+                .map(InspectedDocument::display)
+        };
+        assert!(read(&book, &a).is_none());
+        assert!(book.finish(&a, Some(document.clone())));
+        let (mut owned, mut sets, mut digest) = read(&book, &a).unwrap();
+        owned.set_title("detached draft");
+        sets.clear();
+        digest.clear();
+        assert_eq!(read(&book, &a), Some(selected_display_document(document.clone())));
+        for wrong in [
+            InspectionTicket { owner: a.owner + 1, ..a.clone() },
+            InspectionTicket { login: a.login + 1, ..a.clone() },
+            InspectionTicket { app: a.app + 1, ..a.clone() },
+            InspectionTicket { steam_root: "other-root".into(), ..a.clone() },
+            InspectionTicket { install_dir: "another-copy".into(), ..a.clone() },
+            InspectionTicket { choice: BindingChoice::Workshop(78), ..a.clone() },
+            InspectionTicket { revision: a.revision + 1, ..a.clone() },
+            InspectionTicket { preferences: a.preferences + 1, ..a.clone() },
+        ] {
+            assert!(read(&book, &wrong).is_none());
+        }
+        let b = InspectionTicket { request: a.request + 1, ..a.clone() };
+        assert!(book.register(b.clone()));
+        assert!(read(&book, &a).is_none() && read(&book, &b).is_none());
+        assert!(!book.finish(&a, Some(document.clone())));
+        assert!(book.finish(&b, Some(document)));
+        assert!(book.display_session_not_retired(b.owner, b.login));
+        assert!(!book.display_session_not_retired(b.owner + 1, b.login));
+        book.retire(b.owner, b.login);
+        assert!(!book.display_session_not_retired(b.owner, b.login));
+        assert!(read(&book, &b).is_none());
+    }
+
+    #[test]
+    fn w33_display_current_proof_rejects_scope_and_same_app_replacement() {
+        let a = w30_merge_fixture_current("fixture-volume-a", 1);
+        let b = w30_merge_fixture_current("fixture-volume-a", 2);
+        let owner = a.launch.key.owner;
+        let root = Path::new("fixture-steam");
+        let copy = Path::new("fixture-volume-a");
+        let choice = BindingChoice::Auto;
+        assert!(display_publication_matches(&a, &choice, root, owner, 1, 42, copy, 5));
+        assert!(!display_publication_matches(&a, &choice, root, owner + 1, 1, 42, copy, 5));
+        assert!(!display_publication_matches(&a, &choice, root, owner, 2, 42, copy, 5));
+        assert!(!display_publication_matches(&a, &choice, root, owner, 1, 43, copy, 5));
+        assert!(!display_publication_matches(&a, &choice, root, owner, 1, 42, Path::new("other-copy"), 5));
+        assert!(!display_publication_matches(&a, &choice, root, owner, 1, 42, copy, 6));
+        assert!(!display_publication_matches(&a, &BindingChoice::Workshop(9), root, owner, 1, 42, copy, 5));
+        assert!(display_publication_matches(&b, &choice, root, owner, 1, 42, copy, 5));
+        assert!(!same_publication(&a, &b));
+        assert!(same_publication(&a, &a.clone()));
+    }
+
+    #[test]
+    fn w33_display_auto_obeys_precedence_and_distinguishes_absence() {
+        let doc = LayoutDocument::parse(SAMPLE_VDF).unwrap();
+        let not_workshop = || -> ColdRead<Vec<u64>> { panic!("higher-priority local source stopped Workshop lookup") };
+        let not_game = || -> ColdRead<LayoutDocument> { panic!("higher-priority unresolved source stopped game lookup") };
+        assert_eq!(cold_auto_document(ColdRead::Present(doc.clone()), not_workshop, not_game),
+            Ok(Some(doc.clone())));
+        assert!(cold_auto_document(ColdRead::Incomplete, not_workshop, not_game).is_err());
+        assert!(cold_auto_document(ColdRead::Absent, || ColdRead::Present(vec![77]), not_game).is_err());
+        assert!(cold_auto_document(ColdRead::Absent, || ColdRead::Incomplete, not_game).is_err());
+        assert_eq!(cold_auto_document(ColdRead::Absent, || ColdRead::Absent, || ColdRead::Present(doc.clone())),
+            Ok(Some(doc)));
+        assert_eq!(cold_auto_document(ColdRead::Absent, || ColdRead::Absent, || ColdRead::Absent), Ok(None));
+        assert!(cold_auto_document(ColdRead::Absent, || ColdRead::Absent, || ColdRead::Incomplete).is_err());
+    }
+
+    #[test]
+    fn w33_display_explicit_absent_errors_and_builtin_are_separate() {
+        use std::io::ErrorKind;
+        assert!(display_explicit_read(Err(ErrorKind::NotFound.into())).unwrap().is_none());
+        assert!(display_explicit_read(Err(ErrorKind::PermissionDenied.into())).is_err());
+        assert!(display_explicit_read(Err(ErrorKind::InvalidData.into())).is_err());
+        let builtin = BindingChoice::Template(TemplateChoice::BuiltIn(BuiltInTemplate::Gamepad));
+        let source = display_explicit_read(read_explicit_layout(&builtin, Path::new(""), 10, 42))
+            .unwrap().unwrap();
+        assert!(source.path.is_none());
+        assert!(LayoutDocument::parse(&source.text).is_ok());
+    }
+
+    #[test]
+    fn w33_display_rejects_unknown_owner_login_or_game_before_source_access() {
+        let never_read = BindingChoice::LocalFile("not-a-user-path".into());
+        let path = Path::new("unused");
+        let owner = inspect_ticket_fixture(10, 1).owner;
+        for (owner, login, app) in [(0, 10, 42), (owner, 0, 42), (owner, 10, 0)] {
+            assert!(ActionSetSummary::selected_display_scoped(&never_read, path, owner, login, app, path).is_err());
+        }
     }
 
     #[test]

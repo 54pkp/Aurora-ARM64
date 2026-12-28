@@ -19,8 +19,6 @@ use super::system::display_ergonomics::NightModeConfig;
 use super::system::recording::{RecordingMode, RecordingState};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::system::recording::RecordingScope;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-use super::system::recording::RecordingManager;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::system::panel_refresh::{self, OdinRefreshRate};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1095,6 +1093,15 @@ fn perf_profile_app(playing: Option<AppId>, page: &Page) -> Option<AppId> {
         Page::Game(id) | Page::GameManage(id) => Some(id),
         _ => None,
     })
+}
+
+/// The sole running shortcut owns its real profile, including the global
+/// profile when it has no AppId. Do not borrow the displayed Steam detail.
+fn perf_profile_app_for_playback(playing: Option<AppId>, page: &Page, playback: super::Playback) -> Option<AppId> {
+    if playing.is_none() {
+        if let super::Playback::Shortcut { profile, .. } = playback { return profile; }
+    }
+    perf_profile_app(playing, page)
 }
 
 fn toggle_night_mode(cfg: &mut NightModeConfig) {
@@ -4165,7 +4172,13 @@ pub(super) fn show_with_native_paint(
                 }
             }
             Section::Performance => {
-                let perf_app = perf_profile_app(playing, &bp.page());
+                let perf_app = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+                    perf_profile_app_for_playback(playing, &bp.page(), bp.playback)
+                } else { perf_profile_app(playing, &bp.page()) };
+                // A visible QAM covers the actual game: an old presented
+                // receipt cannot remain a current success under that cover.
+                let shortcut_hud = bp.managed_shortcut_hud_observation(f.app,
+                    drawer_surface || bp.in_game() || rows.ui.is_visible());
                 let early_profile = steam_skin && !f.app.demo;
                 if steam_skin {
                     let owner = Id::new((
@@ -4219,7 +4232,7 @@ pub(super) fn show_with_native_paint(
                     let profile = &mut drawer.perf_profile;
                     drawer.perf_status.show(&mut rows, bp, f, live, |rows| {
                         if early_profile {
-                            profile.show(rows, f, perf_app, step);
+                            profile.show(rows, f, perf_app, step, shortcut_hud);
                         }
                         !early_profile || profile.diagnostics_open()
                     });
@@ -4240,7 +4253,7 @@ pub(super) fn show_with_native_paint(
                     );
                 }
                 if !early_profile {
-                    drawer.perf_profile.show(&mut rows, f, perf_app, step);
+                    drawer.perf_profile.show(&mut rows, f, perf_app, step, shortcut_hud);
                 }
                 let close_performance = if steam_skin && drawer.perf_profile.steam_basic_view() {
                     false
@@ -4261,19 +4274,13 @@ pub(super) fn show_with_native_paint(
                 let browse = t!("Browse soundtracks");
                 let browse_id = qa_id("browse-soundtracks");
                 let open = help_action(&mut rows, browse_id, browse, true, gap12).0;
-                if open {
+                if open && bp.browse_soundtracks_from_qam(f.now) {
                     play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-                    bp.switch_tab(Tab::Library, f.now, true);
-                    bp.steam_library_tab = super::steam_ui::library::LibraryTab::Soundtracks;
-                    bp.steam_library_collection = None;
-                    bp.library_search_open = false;
-                    bp.library_query.clear();
-                    let scroll = bp.scroller("page");
-                    scroll.pos = 0.0;
-                    scroll.target = 0.0;
-                    bp.focus.current = Some(bp.steam_library_tab.id());
                     true
-                } else { false }
+                } else {
+                    if open { rows.ui.ctx().request_repaint(); }
+                    false
+                }
             }
             Section::Friends => {
                 if steam_skin && !f.app.demo && !f.app.exiting && !close && !animating && modal_clear
@@ -8481,7 +8488,7 @@ impl SteamQamRecording {
     fn show(&mut self, rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>,
         action_free: bool, drawer: u64, visit: u64) -> bool {
         use crate::app::client_lifecycle::{RecordingSurface, RecentRecordingState};
-        use super::{RecordingUiAction, recording_controls, request_recording_control};
+        use super::{RecordingUiAction, qam_recording_controls_or_unknown, request_recording_control};
 
         let surface = RecordingSurface::QuickAccess;
         let ctx = rows.ui.ctx().clone();
@@ -8498,7 +8505,7 @@ impl SteamQamRecording {
         }) {
             self.cancel_review(f.app);
         }
-        let control = recording_controls(f.app, surface);
+        let (control, readback) = qam_recording_controls_or_unknown(f.app);
         let info = qam_recording_info(&control, session.is_some());
         if self.notice.as_ref().is_some_and(|(scope, login, prior, _)| target.as_ref() != Some(scope)
             || *login != f.app.state.launch_epoch || *prior != info.recent) {
@@ -8514,15 +8521,16 @@ impl SteamQamRecording {
             Some(t!("Recording scope changed or expired"))
         } else if saving {
             Some(t!("Saving recording clip…"))
+        } else if control.manual_ticket.is_some() {
+            None // a sealed tail is independent of a new capture observation
+        } else if readback.is_none() || target.is_none() {
+            Some(t!("Checking recording support"))
         } else if control.mode == RecordingMode::Off {
             Some(t!("Enable recording in Settings first"))
-        } else if target.is_none() {
-            Some(t!("Checking recording support"))
-        } else if control.manual_ticket.is_some() {
-            None // a sealed tail does not need a new capture provider
+        } else if let Some(RecordingState::Unavailable { reason }) = &control.state {
+            Some(*reason)
         } else if !recording {
-            RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner())
-                .recording_backend_ready().err()
+            readback.and_then(Result::err)
         } else {
             None
         };
@@ -8561,7 +8569,9 @@ impl SteamQamRecording {
             }
             let cancelled = draw(rows, "recording-cancel", icons::X, t!("Cancel"), "", eligible);
             let confirmed = control.reviewing && draw(rows, "recording-confirm", icons::CHECK,
-                t!("Allow video recording for this game"), "", eligible && ready_to_confirm && !cancelled);
+                t!("Allow video recording for this game"), "", eligible && ready_to_confirm
+                    && readback.is_some_and(|ready| ready.is_ok())
+                    && matches!(&control.state, Some(RecordingState::Idle)) && !cancelled);
             if cancelled { intent = Some(RecordingUiAction::Cancel); }
             else if confirmed { intent = Some(RecordingUiAction::Confirm); }
         } else if let Some(manual) = manual_current.as_ref() {
@@ -8929,9 +8939,9 @@ fn recording_rows(
     recording_notice: &mut Option<QamRecordingNotice>,
 ) -> bool {
     use crate::app::client_lifecycle::RecordingSurface;
-    use super::{RecordingUiAction, recording_controls, request_recording_control};
+    use super::{RecordingUiAction, qam_recording_controls_or_unknown, request_recording_control};
     let surface = RecordingSurface::QuickAccess;
-    let control = recording_controls(f.app, surface);
+    let (control, readback) = qam_recording_controls_or_unknown(f.app);
     let session = qam_recording_session(f.app);
     let info = qam_recording_info(&control, session.is_some());
     if recording_notice.as_ref().is_some_and(|(scope, prior, _)| Some(*scope) != session
@@ -8946,6 +8956,11 @@ fn recording_rows(
     rows.separator();
     section_caption(rows, steam_skin, palette, t!("Game Recording"));
     draw_qam_recording_receipt(rows, info);
+    if readback.is_none() && control.manual_ticket.is_none() {
+        rows.note(t!("Checking recording support"));
+    } else if let Some(Err(reason)) = readback {
+        if control.manual_ticket.is_none() { rows.note(i18n::tr(reason)); }
+    }
     let intent = if control.awaiting_return || control.review_elsewhere || control.reviewing {
         if control.awaiting_return {
             rows.note(t!("Return to the game to start recording"));
@@ -8954,7 +8969,8 @@ fn recording_rows(
             if let Some(name) = control.app_id.and_then(|id| f.app.state.app_name(id)) { rows.note(name); }
         }
         let cancelled = qa_button(rows, qa_id("recording-consent-cancel"), icons::X, t!("Cancel"), "", false);
-        let confirmed = control.reviewing
+        let confirmed = control.reviewing && readback.is_some_and(|ready| ready.is_ok())
+            && matches!(&control.state, Some(RecordingState::Idle))
             && qa_button(rows, qa_id("recording-consent-confirm"), icons::CHECK,
                 t!("Allow video recording for this game"), "", false);
         if cancelled { Some(RecordingUiAction::Cancel) }
@@ -11531,6 +11547,17 @@ fn friend_rows_cache_sorts_in_game_and_unread_without_rebuilding_on_unchanged_st
 }
 
 #[cfg(test)]
+#[test]
+fn w33_shortcut_hud_profile_uses_actual_optional_profile_not_displayed_steam_game() {
+    let p = Page::Game(884);
+    assert_eq!(perf_profile_app_for_playback(None, &p,
+        super::Playback::Shortcut { serial: 1, profile: None }), None);
+    assert_eq!(perf_profile_app_for_playback(None, &p,
+        super::Playback::Shortcut { serial: 1, profile: Some(19) }), Some(19));
+    assert_eq!(perf_profile_app_for_playback(Some(8), &p, super::Playback::Steam(8)), Some(8));
+    assert_eq!(perf_profile_app_for_playback(None, &p, super::Playback::Idle), Some(884));
+}
+
 #[test]
 fn s04_10_perf_profile_app_falls_back_to_game_detail_and_manage_pages() {
     // Running game takes priority over any viewed page.

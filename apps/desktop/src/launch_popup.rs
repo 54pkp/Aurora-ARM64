@@ -708,37 +708,52 @@ fn admits_scoped_outcome(
 }
 
 fn scoped_failure_copy(outcome: &client::LaunchOutcome) -> Option<&'static str> {
+    scoped_failure_copy_for_target(
+        outcome,
+        cfg!(all(target_os = "linux", target_arch = "aarch64")),
+        i18n::language() == i18n::Lang::SimplifiedChinese,
+    )
+}
+
+fn scoped_failure_copy_for_target(
+    outcome: &client::LaunchOutcome, native: bool, zh_cn: bool,
+) -> Option<&'static str> {
     use client::LaunchOutcome::*;
     match outcome {
         CloudFailed(reason) => Some(crate::bigpicture::cloud_conflict::issue_reason(
             client::cloud::CloudIssue::from_choice_failure(reason),
         )),
-        Failed(reason) => Some(match reason.as_str() {
-            "The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry." =>
-                t!("Not enough space to prepare the game. Free space on the selected library and retry."),
-            "The system reported insufficient memory while preparing the game. Close other apps and retry." =>
-                t!("Not enough memory to prepare the game. Close other apps and retry."),
-            "The system denied access to Proton preparation. Check the selected library or runtime permissions." =>
-                t!("Proton preparation was denied. Check the selected library or compatibility tool permissions."),
-            "Proton preparation timed out. The game was not started." =>
-                t!("Proton preparation timed out. The game was not started."),
-            "The selected game copy or compatibility tool is unavailable. Reconnect its library or check Compatibility." =>
-                t!("The selected game copy or compatibility tool is unavailable."),
-            "The game copy, compatibility tool or prefix changed during preparation. Press Play again." =>
-                t!("The launch target changed during preparation. Press Play again."),
-            "Proton finished without a verified registration in this prefix. The game was not started." =>
-                t!("Proton registration could not be verified. The game was not started."),
-            "Proton preparation exited unsuccessfully. Check the compatibility tool and try again." |
-            "A system signal interrupted Proton preparation. The game was not started." =>
-                t!("Proton preparation stopped before the game started."),
-            "Proton preparation stopped, but cleanup could not be verified. Check for remaining setup processes before retrying." =>
-                t!("Proton preparation stopped. Cleanup is unconfirmed; check before retrying."),
-            "This Steam account is playing on another device." =>
-                t!("This Steam account is playing on another device."),
-            "Offline" => t!("The game could not start offline."),
-            // Do not include game save, library, tool, account, or raw error text.
-            _ => t!("Launch failed. The game was not started."),
-        }),
+        Failed(reason) => {
+            if native && let Some(copy) = exact_launch_dependency_copy(reason, zh_cn, true) {
+                return Some(copy);
+            }
+            Some(match reason.as_str() {
+                "The prefix filesystem is full or its quota is exhausted. Free space on the game library and retry." =>
+                    t!("Not enough space to prepare the game. Free space on the selected library and retry."),
+                "The system reported insufficient memory while preparing the game. Close other apps and retry." =>
+                    t!("Not enough memory to prepare the game. Close other apps and retry."),
+                "The system denied access to Proton preparation. Check the selected library or runtime permissions." =>
+                    t!("Proton preparation was denied. Check the selected library or compatibility tool permissions."),
+                "Proton preparation timed out. The game was not started." =>
+                    t!("Proton preparation timed out. The game was not started."),
+                "The selected game copy or compatibility tool is unavailable. Reconnect its library or check Compatibility." =>
+                    t!("The selected game copy or compatibility tool is unavailable."),
+                "The game copy, compatibility tool or prefix changed during preparation. Press Play again." =>
+                    t!("The launch target changed during preparation. Press Play again."),
+                "Proton finished without a verified registration in this prefix. The game was not started." =>
+                    t!("Proton registration could not be verified. The game was not started."),
+                "Proton preparation exited unsuccessfully. Check the compatibility tool and try again." |
+                "A system signal interrupted Proton preparation. The game was not started." =>
+                    t!("Proton preparation stopped before the game started."),
+                "Proton preparation stopped, but cleanup could not be verified. Check for remaining setup processes before retrying." =>
+                    t!("Proton preparation stopped. Cleanup is unconfirmed; check before retrying."),
+                "This Steam account is playing on another device." =>
+                    t!("This Steam account is playing on another device."),
+                "Offline" => t!("The game could not start offline."),
+                // Do not include game save, library, tool, account, or raw error text.
+                _ => t!("Launch failed. The game was not started."),
+            })
+        }
         _ => None,
     }
 }
@@ -783,6 +798,120 @@ fn scoped_launch_failure_does_not_relabel_another_turn_or_leak_raw_detail() {
     s.apply(&Event::LaunchScoped { scope, outcome: outcome.clone() });
     assert!(!admits_scoped_outcome(&s, &scope, &outcome));
     assert!(scoped_failure_copy(&O::Started).is_none());
+}
+
+#[test]
+fn w33_scoped_launch_dependency_copy_uses_only_exact_backend_faults() {
+    use client::LaunchOutcome as O;
+    // Exact keys emitted by proton_preflight.rs and odin_launch.rs.
+    for reason in [
+        "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.",
+        "The Steam Linux Runtime entry point is not executable. Check its permissions or choose another Proton version.",
+        "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.",
+        "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game.",
+        "No compatible Proton installation was found. Check the library drive and installed tools.",
+        "The saved compatibility preference is invalid or stale. Open Compatibility and choose a valid tool.",
+        "Cannot read the compatibility tool or its runtime. Check library permissions and refresh.",
+        "The selected Proton launcher is not executable. Check its permissions or select another version in Compatibility.",
+        "Cannot access the selected Proton launcher. Check library drive permissions or select another version in Compatibility.",
+        "The compatibility tool cannot be executed. Check the library mount and file permissions, or reinstall the selected tool.",
+        "This compatibility tool needs x86 translation on ARM64. Enable FEX/binfmt or select an installed ARM64-native tool.",
+        "The Proton prefix contains an invalid registry file or drive_c directory. Back up this game's prefix and repair it before retrying.",
+        "Cannot inspect the Proton prefix. Check access to this game's compatdata directory.",
+        "The Proton prefix is unavailable. Check free space and write access to the game library.",
+    ] {
+        let failed = O::Failed(reason.to_owned());
+        assert_eq!(scoped_failure_copy_for_target(&failed, true, false), Some(i18n::tr(reason)));
+        assert_eq!(scoped_failure_copy_for_target(&failed, false, false),
+            Some(t!("Launch failed. The game was not started.")));
+        let cloud = O::CloudFailed(reason.to_owned());
+        assert_eq!(scoped_failure_copy_for_target(&cloud, true, false),
+            scoped_failure_copy_for_target(&cloud, false, false));
+        assert_ne!(scoped_failure_copy_for_target(&cloud, true, false), Some(i18n::tr(reason)));
+    }
+
+    let safe = "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.";
+    for raw in [
+        format!("{safe} C:\\FixturePrivate\\params --secret=fake"),
+        format!("account=fixture-user; {safe}"),
+        "Selected compatibility tool 'fixture-user' is unavailable. Reset to Automatic or choose an installed tool.".to_owned(),
+        "This compatibility tool needs x86 translation on ARM64. /fixture/private".to_owned(),
+        "Cannot inspect the Proton prefix. user=fixture".to_owned(),
+    ] {
+        assert_eq!(scoped_failure_copy_for_target(&O::Failed(raw), true, false),
+            Some(t!("Launch failed. The game was not started.")));
+    }
+
+    let other_host = "This ARM64 compatibility tool cannot run on this x86-64 Linux host. Select an installed x86-64 tool in the game's Compatibility settings.";
+    assert_eq!(scoped_failure_copy_for_target(&O::Failed(other_host.into()), true, false),
+        Some(t!("Launch failed. The game was not started.")));
+    assert_eq!(exact_launch_fault_copy(other_host, false),
+        Some((i18n::tr(other_host).to_owned(), None)));
+
+    let cleanup = O::Failed("Proton preparation stopped, but cleanup could not be verified. Check for remaining setup processes before retrying.".into());
+    assert_eq!(scoped_failure_copy_for_target(&cleanup, true, false),
+        Some(t!("Proton preparation stopped. Cleanup is unconfirmed; check before retrying.")));
+    let arch = O::Failed("This compatibility tool needs x86 translation on ARM64. Enable FEX/binfmt or select an installed ARM64-native tool.".into());
+    let copy = scoped_failure_copy_for_target(&arch, true, true).unwrap();
+    assert!(copy.contains("FEX/binfmt") && copy.contains("原生 ARM64"));
+}
+
+#[test]
+fn w33_scoped_launch_dependency_copy_does_not_relax_turn_or_retry_input() {
+    use client::{Event, LaunchOutcome as O, LaunchPhase, LaunchScope, State};
+    let mut state = State::default();
+    state.steam_id = 7;
+    state.launch_epoch = 4;
+    state.phase = client::state::Phase::LoggedIn;
+    let scope = LaunchScope { owner: 7, login_epoch: 4, app_id: 9, turn: 5, phase: LaunchPhase::Prepare };
+    state.apply(&Event::LaunchScoped { scope, outcome: O::Begun });
+    let outcome = O::Failed("The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.".into());
+    assert!(admits_scoped_outcome(&state, &scope, &outcome));
+    for stale in [
+        LaunchScope { owner: 8, ..scope },
+        LaunchScope { login_epoch: 3, ..scope },
+        LaunchScope { app_id: 10, ..scope },
+        LaunchScope { turn: 4, ..scope },
+    ] {
+        assert!(!admits_scoped_outcome(&state, &stale, &outcome));
+    }
+    state.apply(&Event::LaunchScoped { scope, outcome: outcome.clone() });
+    assert!(!admits_scoped_outcome(&state, &scope, &outcome));
+
+    let mut focus = FailureFocus::default();
+    assert_eq!(focus.step(1, true, 0, true, false), None);
+    assert_eq!(focus.step(2, true, -1, false, false), None);
+    assert_eq!(focus.step(3, true, 0, true, false), Some(FailureAction::Retry));
+    let mut dispatches = 0;
+    use crate::builtin::library::MainAction::Play;
+    assert!(run_retry_if_playable(true, Play, || dispatches += 1));
+    assert_eq!(focus.step(4, true, 0, false, false), None);
+    assert_eq!(dispatches, 1);
+}
+
+#[test]
+fn w33_scoped_launch_dependency_long_copy_reserves_visible_footer() {
+    let ctx = egui::Context::default();
+    let pal = SteamModalPalette::steam_deck();
+    let cause = client::LaunchOutcome::Failed("The Proton prefix contains an invalid registry file or drive_c directory. Back up this game's prefix and repair it before retrying.".into());
+    let known = scoped_failure_copy_for_target(&cause, true, false).unwrap();
+    // Stress the measured localized body with no real title, account or path.
+    let long = [known; 10].join(" ");
+    for (size, scale) in [(vec2(360.0, 300.0), 1.5_f32), (vec2(520.0, 360.0), 1.42), (vec2(1280.0, 720.0), 1.0)] {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
+            let layout = steam_failure_layout(
+                &ctx, screen, (540.0 * scale).min(size.x - 64.0 * scale),
+                scale, scale, true, t!("Close"), "Synthetic game", &long, None, &pal,
+            );
+            let inner = layout.card.shrink(layout.pad);
+            let footer_top = inner.bottom() - layout.footer_h;
+            assert!(screen.contains_rect(layout.card));
+            assert!(layout.footer_h >= 48.0 * scale);
+            assert!(footer_top - layout.gap > inner.top());
+        });
+        out.textures_delta.clear();
+    }
 }
 
 pub enum Stage {
@@ -1278,30 +1407,65 @@ fn is_preformatted_offline_prompt(error: &str) -> bool {
         && trimmed.contains("普通本地启动不会切到官方 Steam。")
 }
 
+// Only whole backend messages from proton_preflight.rs and odin_launch.rs
+// carry a dependency diagnosis here. A formatted tool name or a diagnostic
+// containing a path/argument is not a typed receipt; do not parse or echo it.
+fn exact_launch_dependency_copy(error: &str, zh_cn: bool, native_scoped: bool) -> Option<&'static str> {
+    if native_scoped {
+        const NATIVE_EXACT: &[&str] = &[
+            "The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.",
+            "Cannot read the compatibility tool or its runtime. Check library permissions and refresh.",
+            "The selected Proton launcher is not executable. Check its permissions or select another version in Compatibility.",
+            "Cannot access the selected Proton launcher. Check library drive permissions or select another version in Compatibility.",
+            "The Steam Linux Runtime entry point is not executable. Check its permissions or choose another Proton version.",
+            "The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.",
+            "The Proton version selected in Settings is unavailable. Check Settings or choose a version for this game.",
+            "No compatible Proton installation was found. Check the library drive and installed tools.",
+            "The saved compatibility preference is invalid or stale. Open Compatibility and choose a valid tool.",
+        ];
+        if let Some(key) = NATIVE_EXACT.iter().copied().find(|key| *key == error) {
+            return Some(i18n::tr(key));
+        }
+    }
+    let copy = match error {
+        "The compatibility tool cannot be executed. Check the library mount and file permissions, or reinstall the selected tool." =>
+            if zh_cn { "兼容工具无法执行。请检查库挂载和文件执行权限，或重新安装所选工具。" }
+            else { t!("The compatibility tool cannot be executed. Check the library mount and file permissions, or reinstall the selected tool.") },
+        "This compatibility tool needs x86 translation on ARM64. Enable FEX/binfmt or select an installed ARM64-native tool." =>
+            if zh_cn { "此兼容工具在 ARM64 上需要 x86 转译。请核对 FEX/binfmt，或选择已安装的原生 ARM64 工具。" }
+            else { t!("This compatibility tool needs x86 translation on ARM64. Enable FEX/binfmt or select an installed ARM64-native tool.") },
+        // The x86-64 host diagnosis is only possible on the ordinary route.
+        "This ARM64 compatibility tool cannot run on this x86-64 Linux host. Select an installed x86-64 tool in the game's Compatibility settings." if !native_scoped =>
+            if zh_cn { "此 ARM64 兼容工具无法在 x86-64 主机运行。请在属性的兼容性中选择已安装的 x86-64 工具。" }
+            else { t!("This ARM64 compatibility tool cannot run on this x86-64 Linux host. Select an installed x86-64 tool in the game's Compatibility settings.") },
+        "The Proton prefix contains an invalid registry file or drive_c directory. Back up this game's prefix and repair it before retrying." =>
+            if zh_cn { "Proton 前缀中的注册表文件或 drive_c 目录无效。请先备份本游戏前缀，再修复并重试。" }
+            else { t!("The Proton prefix contains an invalid registry file or drive_c directory. Back up this game's prefix and repair it before retrying.") },
+        "Cannot inspect the Proton prefix. Check access to this game's compatdata directory." =>
+            if zh_cn { "无法检查 Proton 前缀。请核对本游戏 compatdata 目录的访问权限。" }
+            else { t!("Cannot inspect the Proton prefix. Check access to this game's compatdata directory.") },
+        "The Proton prefix is unavailable. Check free space and write access to the game library." =>
+            if zh_cn { "Proton 前缀不可用。请检查库的剩余空间和写入权限；尚不能确定具体原因。" }
+            else { t!("The Proton prefix is unavailable. Check free space and write access to the game library.") },
+        _ => return None,
+    };
+    Some(copy)
+}
+
 /// Format a launch failure error into `(translated_raw_error, optional_localized_guidance)`.
 /// Ordinary local/environment faults never request an official Steam handoff.
 fn exact_launch_fault_copy(error: &str, zh_cn: bool) -> Option<(String, Option<String>)> {
-    // Exact backend-known messages only; never classify arbitrary paths or
-    // user launch text as a proven dependency or rewrite their settings.
+    if let Some(zh) = exact_launch_dependency_copy(error.trim(), true, false) {
+        return Some((if zh_cn { zh.to_owned() } else { i18n::tr_dyn(error).trim().to_owned() }, None));
+    }
+    // These ordinary-path diagnoses are not used for scoped dependency copy.
     let zh = match error.trim() {
-        "The compatibility tool cannot be executed. Check the library mount and file permissions, or reinstall the selected tool." =>
-            "兼容工具无法执行。请检查库挂载和文件执行权限，或重新安装所选工具。",
-        "This compatibility tool needs x86 translation on ARM64. Enable FEX/binfmt or select an installed ARM64-native tool." =>
-            "此兼容工具在 ARM64 上需要 x86 转译。请核对 FEX/binfmt，或选择已安装的原生 ARM64 工具。",
-        "This ARM64 compatibility tool cannot run on this x86-64 Linux host. Select an installed x86-64 tool in the game's Compatibility settings." =>
-            "此 ARM64 兼容工具无法在 x86-64 主机运行。请在属性的兼容性中选择已安装的 x86-64 工具。",
         "Invalid launch options. Remove control characters and check paired quotes, or clear the game's custom launch options and retry." =>
             "启动选项无效。请检查控制字符和成对引号，或自行清除游戏自定义启动项后重试。",
         "Selected Wine version is unavailable or conflicts with the per-game ARM64 Proton. Refresh the Wine selection or clear it." =>
             "所选 Wine 版本不可用或与本游戏的 ARM64 Proton 冲突。请刷新或清除 Wine 选择；原设置未自动修改。",
         "Conflicting frame-generation or launch wrappers were requested. Review Launch Options and plugin settings. Your settings were kept." =>
             "请求的帧生成或启动包装器存在冲突。请检查启动选项和插件设置；原设置已保留。",
-        "The Proton prefix contains an invalid registry file or drive_c directory. Back up this game's prefix and repair it before retrying." =>
-            "Proton 前缀中的注册表文件或 drive_c 目录无效。请先备份本游戏前缀，再修复并重试。",
-        "Cannot inspect the Proton prefix. Check access to this game's compatdata directory." =>
-            "无法检查 Proton 前缀。请核对本游戏 compatdata 目录的访问权限。",
-        "The Proton prefix is unavailable. Check free space and write access to the game library." =>
-            "Proton 前缀不可用。请检查库的剩余空间和写入权限；尚不能确定具体原因。",
         _ => return None,
     };
     Some((if zh_cn { zh.to_owned() } else { i18n::tr_dyn(error).trim().to_owned() }, None))

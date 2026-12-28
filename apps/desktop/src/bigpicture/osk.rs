@@ -248,6 +248,316 @@ pub(crate) struct ExtendedKeysPopup {
     pointer_origin: Option<Pos2>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LauncherCaretField {
+    Search,
+    Library,
+}
+
+impl LauncherCaretField {
+    fn target(self) -> Id {
+        Id::unique(match self {
+            Self::Search => "bp-osk-search",
+            Self::Library => "bp-osk-lib",
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LauncherCaretScope {
+    pub(super) field: LauncherCaretField,
+    pub(super) owner: u64,
+    pub(super) login_epoch: u64,
+    pub(super) visit: u64,
+}
+
+/// Root may allow just one already-open ordinary field while its parent Ui
+/// stays disabled. This token expires at the end of the current egui pass.
+pub(super) fn set_launcher_caret_scope(
+    ctx: &egui::Context,
+    scope: Option<LauncherCaretScope>,
+    screen: Rect,
+    host_scale: f32,
+) {
+    let pass = ctx.cumulative_pass_nr();
+    let key = launcher_caret_key(ctx);
+    ctx.data_mut(|data| data.insert_temp(key, (pass, scope, screen, host_scale)));
+}
+
+fn launcher_caret_key(ctx: &egui::Context) -> Id {
+    Id::new(("launcher-osk-caret-scope", ctx.viewport_id()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LauncherCaretContact {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LauncherCaretWitness {
+    scope: LauncherCaretScope,
+    opened_at: u64,
+    clip: Rect,
+    dock: Rect,
+    // The live regular field can be edited before paint. This transient
+    // identity retains no draft text and never crosses an owner/visit.
+    draft: Id,
+    paint_scale: f32,
+    pixels_per_point: f32,
+}
+
+#[derive(Default)]
+struct LauncherCaretTap {
+    presented: Option<(u64, LauncherCaretWitness)>,
+    down: Option<(LauncherCaretContact, Pos2)>,
+}
+
+impl LauncherCaretTap {
+    fn release(
+        &mut self,
+        frame: u64,
+        witness: LauncherCaretWitness,
+        events: &[egui::Event],
+    ) -> Option<Pos2> {
+        use egui::{Event, PointerButton, TouchPhase};
+
+        let previous = self.presented.replace((frame, witness));
+        if let Some((f, old)) = previous
+            && f == frame
+        {
+            if old != witness {
+                // An additional layout pass changed what had been presented.
+                *self = Self::default();
+            }
+            return None;
+        }
+        if !previous.is_some_and(|(f, old)| f.checked_add(1) == Some(frame) && old == witness) {
+            self.down = None;
+            return None;
+        }
+        let rect = witness.clip;
+        let has_touch = self.down.is_some_and(|(kind, _)| matches!(kind, LauncherCaretContact::Touch(..)))
+            || events.iter().any(|event| matches!(event, Event::Touch { .. }));
+        let valid = |(pressed, origin): (LauncherCaretContact, Pos2), kind, at: Pos2| {
+            pressed == kind && rect.contains(at) && origin.distance(at) < 8.0
+        };
+        let mut released = None;
+        for event in events {
+            let edge = match *event {
+                Event::WindowFocused(false) | Event::MouseWheel { .. } | Event::Zoom(_)
+                | Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_) | Event::Ime(_) => {
+                    self.down = None;
+                    return None;
+                }
+                // Consume the native contact identity, not its projected
+                // duplicate mouse events. A second contact cancels the tap.
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    Some((LauncherCaretContact::Touch(device_id, id), phase, pos))
+                }
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } if !has_touch => {
+                    Some((LauncherCaretContact::Mouse,
+                        if pressed { TouchPhase::Start } else { TouchPhase::End }, pos))
+                }
+                Event::PointerMoved(pos) if !has_touch && self.down.is_some() => {
+                    Some((LauncherCaretContact::Mouse, TouchPhase::Move, pos))
+                }
+                Event::PointerGone if !has_touch && self.down.is_some() => {
+                    self.down = None;
+                    return None;
+                }
+                _ => None,
+            };
+            let Some((kind, phase, at)) = edge else { continue };
+            match phase {
+                TouchPhase::Start if self.down.is_none() && released.is_none() && rect.contains(at) => {
+                    self.down = Some((kind, at));
+                }
+                TouchPhase::Move if self.down.is_some_and(|d| valid(d, kind, at)) => {}
+                TouchPhase::End if released.is_none() && self.down.is_some_and(|d| valid(d, kind, at)) => {
+                    released = Some(at);
+                    self.down = None;
+                }
+                _ => {
+                    self.down = None;
+                    return None;
+                }
+            }
+        }
+        released
+    }
+}
+
+#[cfg(test)]
+mod w33_launcher_caret_tests {
+    use super::*;
+    use egui::{Event, PointerButton, TouchPhase};
+
+    fn witness() -> LauncherCaretWitness {
+        LauncherCaretWitness {
+            scope: LauncherCaretScope {
+                field: LauncherCaretField::Search,
+                owner: 7, login_epoch: 9, visit: 11,
+            },
+            opened_at: 2.0_f64.to_bits(),
+            clip: Rect::from_min_max(pos2(20.0, 20.0), pos2(100.0, 50.0)),
+            dock: Rect::from_min_size(pos2(0.0, 200.0), vec2(400.0, 180.0)),
+            draft: Id::new("synthetic-draft"),
+            paint_scale: 1.0,
+            pixels_per_point: 1.0,
+        }
+    }
+
+    fn touch(id: u64, phase: TouchPhase, pos: Pos2) -> Event {
+        Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        }
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn w33_launcher_caret_one_real_contact_is_not_projected_twice() {
+        let w = witness();
+        let at = w.clip.center();
+        let mut gate = LauncherCaretTap::default();
+        assert_eq!(gate.release(1, w, &[]), None);
+        assert_eq!(gate.release(2, w, &[button(at, true), touch(7, TouchPhase::Start, at)]), None);
+        assert_eq!(gate.release(3, w, &[
+            button(at, false), Event::PointerGone, touch(7, TouchPhase::End, at),
+        ]), Some(at));
+        assert_eq!(gate.release(3, w, &[touch(7, TouchPhase::End, at)]), None);
+        assert_eq!(gate.release(4, w, &[button(at, false)]), None);
+        assert_eq!(gate.release(5, w, &[button(at, true)]), None);
+        assert_eq!(gate.release(6, w, &[button(at, false), Event::PointerGone]), Some(at));
+    }
+
+    #[test]
+    fn w33_launcher_caret_invalidates_drag_hide_reflow_owner_or_old_release() {
+        let w = witness();
+        let at = w.clip.center();
+        for changed in [
+            LauncherCaretWitness { scope: LauncherCaretScope { owner: 8, ..w.scope }, ..w },
+            LauncherCaretWitness { scope: LauncherCaretScope { visit: 12, ..w.scope }, ..w },
+            LauncherCaretWitness { scope: LauncherCaretScope { login_epoch: 10, ..w.scope }, ..w },
+            LauncherCaretWitness { scope: LauncherCaretScope { field: LauncherCaretField::Library, ..w.scope }, ..w },
+            LauncherCaretWitness { opened_at: 3.0_f64.to_bits(), ..w },
+            LauncherCaretWitness { clip: w.clip.translate(vec2(1.0, 0.0)), ..w },
+            LauncherCaretWitness { dock: w.dock.translate(vec2(0.0, -200.0)), ..w },
+            LauncherCaretWitness { paint_scale: 1.25, ..w },
+            LauncherCaretWitness { draft: Id::new("changed"), ..w },
+        ] {
+            let mut gate = LauncherCaretTap::default();
+            assert_eq!(gate.release(1, w, &[]), None);
+            assert_eq!(gate.release(2, w, &[button(at, true)]), None);
+            assert_eq!(gate.release(3, changed, &[button(at, false)]), None);
+        }
+        for events in [
+            vec![Event::PointerMoved(at + vec2(30.0, 0.0)), button(at, false)],
+            vec![Event::WindowFocused(false), button(at, false)],
+            vec![Event::PointerGone, button(at, false)],
+            vec![touch(7, TouchPhase::End, at), button(at, false)],
+            vec![button(w.clip.right_bottom() + vec2(1.0, 1.0), false)],
+        ] {
+            let mut gate = LauncherCaretTap::default();
+            gate.release(1, w, &[]);
+            gate.release(2, w, &[button(at, true)]);
+            assert_eq!(gate.release(3, w, &events), None);
+        }
+        let mut gate = LauncherCaretTap::default();
+        gate.release(1, w, &[]);
+        gate.release(2, w, &[touch(7, TouchPhase::Start, at)]);
+        assert_eq!(gate.release(3, w, &[
+            touch(7, TouchPhase::Cancel, at), touch(7, TouchPhase::End, at),
+        ]), None);
+        gate.release(4, w, &[button(at, true)]);
+        assert_eq!(gate.release(6, w, &[button(at, false)]), None);
+    }
+
+    #[test]
+    fn w33_launcher_caret_needs_a_fresh_root_permit_without_enabling_the_ui() {
+        let ctx = egui::Context::default();
+        crate::bigpicture::steam_skin_switch::publish_active_skin(
+            &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+        );
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let field = Rect::from_min_size(pos2(60.0, 65.0), vec2(240.0, 36.0));
+        let pos = field.center();
+        let scope = LauncherCaretScope { field: LauncherCaretField::Library, ..witness().scope };
+        let mut state = OskState::default();
+        state.sync_target(scope.field.target(), "abc");
+        state.field_rect = Some(field);
+        state.opened_at = Some(0.0);
+        let mut tick = |grant, events| {
+            let mut result = None;
+            let _ = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), events, focused: true, ..Default::default() },
+                |ui| {
+                    ui.disable();
+                    if grant {
+                        set_launcher_caret_scope(ui.ctx(), Some(scope), screen, 1.0);
+                    }
+                    assert!(!ui.is_enabled());
+                    result = state.launcher_caret_release(ui, scope, "abc", field, 1.0, 1.0);
+                },
+            );
+            result
+        };
+        assert_eq!(tick(true, vec![]), None);
+        assert_eq!(tick(true, vec![button(pos, true)]), None);
+        assert_eq!(tick(false, vec![button(pos, false)]), None);
+        assert_eq!(tick(true, vec![]), None);
+        assert_eq!(tick(true, vec![button(pos, true)]), None);
+        assert_eq!(tick(true, vec![button(pos, false)]), Some(pos));
+    }
+
+    #[test]
+    fn w33_launcher_caret_uses_shaped_scrolled_text_and_keeps_preedit() {
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        state.allow_pinyin(true);
+        let mut actions = Vec::new();
+        for ch in "ni".chars() {
+            compose(&mut state, OverlayAction::Char(ch), &mut actions);
+        }
+        assert!(actions.is_empty());
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let text = "long synthetic launcher field repeated twice long synthetic launcher field e\u{301}XY";
+            let end = text.chars().count();
+            for scale in [1.0, 1.25, 1.42, 1.5] {
+                let inner = Rect::from_min_size(pos2(80.0, 80.0), vec2(180.0, 32.0) * scale);
+                let font = FontId::proportional(18.0 * scale);
+                let (galley, origin, _) = single_line_ink(
+                    ui.painter(), inner, text, font.clone(), Color32::WHITE, end,
+                );
+                assert!(origin.x < inner.left(), "fixture must exercise horizontal scroll");
+                let column = |index| origin.x + galley.pos_from_cursor(egui::text::CCursor::new(index)).min.x;
+                let x = column(end - 2);
+                assert!(inner.contains(pos2(x, inner.center().y)));
+                assert_eq!(library_launcher_caret_at(ui.painter(), inner, text, font, Color32::WHITE,
+                    end, pos2(x + 0.1, inner.center().y)), end - 2);
+                let inside_combining = end - 3;
+                let snapped = launcher_caret_from_paint(
+                    text, &galley, origin, pos2(column(inside_combining), inner.center().y),
+                );
+                assert!(snapped == inside_combining - 1 || snapped == inside_combining + 1);
+            }
+            state.selected_all = true;
+            state.apply_launcher_caret(ui.ctx(), 2);
+            assert_eq!(state.caret, 2);
+            assert!(!state.selected_all);
+            assert_eq!(state.pinyin.preedit(), "ni");
+            assert!(state.composing());
+        });
+    }
+}
+
 /// Keyboard mode, caret, focus, and touchpad state shared across Big Picture screens.
 pub struct OskState {
     pub cyrillic: bool,
@@ -293,6 +603,7 @@ pub struct OskState {
     pub caret: usize,
     pub selected_all: bool,
     active_target: Option<Id>,
+    launcher_caret: LauncherCaretTap,
     pub focus: Focus,
     touchpads: [client::TouchpadFinger; 2],
     pad_clicks: Vec<(usize, client::TouchpadFinger)>,
@@ -371,6 +682,7 @@ impl Default for OskState {
             caret: 0,
             selected_all: false,
             active_target: None,
+            launcher_caret: LauncherCaretTap::default(),
             focus: Focus::default(),
             touchpads: [client::TouchpadFinger::default(); 2],
             pad_clicks: Vec::new(),
@@ -435,6 +747,7 @@ impl OskState {
     /// A key can be committed on release. A release from the previous field,
     /// layout or composition must never type into a new one.
     pub(super) fn discard_presses(&mut self) {
+        self.launcher_caret = LauncherCaretTap::default();
         self.pending_emoji_edit = None;
         self.function_key = None;
         self.pad_clicks.clear();
@@ -1042,6 +1355,7 @@ impl OskState {
 
     /// Clear transient focus so opening the overlay starts at the center home key.
     pub fn reset_focus(&mut self) {
+        self.launcher_caret = LauncherCaretTap::default();
         self.clear_emoji_recent();
         self.emoji_learning = false;
         self.reset_edit_state();
@@ -1999,6 +2313,43 @@ pub fn paint_single_line_field(
     paint_single_line_selection(p, inner, text, placeholder, font, t, now, active, caret, selection);
 }
 
+/// Invert the live galley positions in the same Unicode scalar coordinate
+/// space as the existing OSK editor. A combining/emoji cluster is one stop.
+pub(super) fn launcher_caret_from_paint(
+    text: &str, galley: &egui::Galley, origin: Pos2, at: Pos2,
+) -> usize {
+    let rel = at - origin;
+    let scalar = galley.cursor_from_pos(rel).index.min(text.chars().count());
+    if let Some((start, end)) = osk_cluster(text, scalar, false)
+        && start < scalar
+    {
+        let x = |index| galley.pos_from_cursor(egui::text::CCursor::new(index)).min.x;
+        if (rel.x - x(start)).abs() <= (rel.x - x(end)).abs() { start } else { end }
+    } else {
+        scalar
+    }
+}
+
+fn single_line_ink(
+    p: &Painter, inner: Rect, text: &str, font: FontId, color: Color32, caret: usize,
+) -> (std::sync::Arc<egui::Galley>, Pos2, f32) {
+    let galley = p.layout_no_wrap(text.to_owned(), font, color);
+    let caret = egui::text::CCursor::new(caret.min(text.chars().count()));
+    let local_x = galley.pos_from_cursor(caret).min.x.max(0.0);
+    let overflow = (galley.size().x - inner.width() + 6.0).max(0.0);
+    let scroll_x = (local_x - inner.width() * 0.7).clamp(0.0, overflow);
+    let origin = pos2(inner.left() - scroll_x, inner.center().y - galley.size().y * 0.5);
+    (galley, origin, local_x)
+}
+
+pub(super) fn library_launcher_caret_at(
+    p: &Painter, inner: Rect, text: &str, font: FontId, color: Color32, caret: usize, at: Pos2,
+) -> usize {
+    if text.is_empty() { return 0; }
+    let (galley, origin, _) = single_line_ink(p, inner, text, font, color, caret);
+    launcher_caret_from_paint(text, &galley, origin, at)
+}
+
 /// The caret and selection use Unicode scalar offsets, as in the OSK editor.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_single_line_selection(
@@ -2021,17 +2372,7 @@ pub(super) fn paint_single_line_selection(
         clip.text(pos2(inner.left(), inner.center().y), Align2::LEFT_CENTER, placeholder, font.clone(), t.text_faint);
         inner.left()
     } else {
-        let char_len = text.chars().count();
-        let caret = caret.min(char_len);
-        let galley = p.layout_no_wrap(text.to_string(), font.clone(), t.text);
-        let local_x = galley.pos_from_cursor(egui::text::CCursor::new(caret)).min.x.max(0.0);
-        let overflow = (galley.size().x - inner.width() + 6.0).max(0.0);
-        let scroll_x = if overflow <= 0.0 {
-            0.0
-        } else {
-            (local_x - inner.width() * 0.7).clamp(0.0, overflow)
-        };
-        let pos = pos2(inner.left() - scroll_x, inner.center().y - galley.size().y * 0.5);
+        let (galley, pos, local_x) = single_line_ink(p, inner, text, font, t.text, caret);
         if let Some(range) = selection {
             let x = |i| pos.x + galley.pos_from_cursor(egui::text::CCursor::new(i)).min.x;
             let sel = Rect::from_min_max(pos2(x(range.start), pos.y - 2.0), pos2(x(range.end), pos.y + galley.size().y + 2.0));
@@ -2591,6 +2932,92 @@ impl OskState {
             frame: ctx.cumulative_frame_nr(), viewport: ctx.viewport_id(), screen, field, top,
         });
         field
+    }
+
+    /// Only the renderer's already-visible text clip can accept this release.
+    /// No focus/button registration and no keyboard reopen, submit or draft change.
+    pub(super) fn launcher_caret_release(
+        &mut self,
+        ui: &Ui,
+        expected: LauncherCaretScope,
+        text: &str,
+        clip: Rect,
+        paint_scale: f32,
+        now: f64,
+    ) -> Option<Pos2> {
+        let ctx = ui.ctx();
+        let key = launcher_caret_key(ctx);
+        let permit = ctx.data(|data| {
+            data.get_temp::<(u64, Option<LauncherCaretScope>, Rect, f32)>(key)
+        });
+        let witness = permit.and_then(|(pass, scope, screen, host_scale)| {
+            let opened_at = self.opened_at?;
+            let clip = clip.intersect(ui.clip_rect()).intersect(screen);
+            if pass != ctx.cumulative_pass_nr() || scope != Some(expected)
+                || self.active_target != Some(expected.field.target())
+                || !ui.is_visible() || !super::handoff::focused(ctx) || ctx.will_discard()
+                || !is_steam_skin(ctx) || self.cancel_owner || self.local_draft || self.game_layer_back
+                || self.extended_popup.is_some() || self.extended_release_fence
+                || self.ignore_pointer_release || self.physical_draft_frame(ctx)
+                || self.preedit_edit_frame == Some(ctx.cumulative_frame_nr())
+                || !clip.is_finite() || !clip.is_positive()
+                || !screen.is_finite() || !screen.is_positive() || !host_scale.is_finite()
+                || host_scale <= 0.0 || !paint_scale.is_finite() || paint_scale <= 0.0
+                || !opened_at.is_finite() || !now.is_finite() || now < opened_at
+                || (!is_reduced_motion(ctx, self) && now - opened_at < 0.16)
+            {
+                return None;
+            }
+            let pixels_per_point = ctx.pixels_per_point();
+            if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+                return None;
+            }
+            let metrics = SteamOskGeometry::measure(
+                effective_steam_osk_scale(ctx, screen, host_scale, self), self,
+            );
+            let top = match expected.field {
+                LauncherCaretField::Search => {
+                    let frame = self.search_dock_frame.as_ref()?;
+                    if frame.frame != ctx.cumulative_frame_nr() || frame.viewport != ctx.viewport_id()
+                        || frame.screen != screen || frame.field != self.field_rect
+                        || !frame.field.is_some_and(|field| field.contains_rect(clip))
+                    {
+                        return None;
+                    }
+                    frame.top
+                }
+                LauncherCaretField::Library => metrics.dock_top(screen, self),
+            };
+            let dock = metrics.panel(screen, top);
+            if !dock.is_finite() || !dock.is_positive() || clip.intersect(dock).is_positive() {
+                return None;
+            }
+            Some(LauncherCaretWitness {
+                scope: expected,
+                opened_at: opened_at.to_bits(),
+                clip,
+                dock,
+                draft: Id::new((text, self.caret, self.selected_all)),
+                paint_scale,
+                pixels_per_point,
+            })
+        });
+        let Some(witness) = witness else {
+            self.launcher_caret = LauncherCaretTap::default();
+            return None;
+        };
+        let frame = ctx.cumulative_frame_nr();
+        ctx.input(|input| self.launcher_caret.release(frame, witness, &input.events))
+    }
+
+    pub(super) fn apply_launcher_caret(&mut self, ctx: &egui::Context, caret: usize) {
+        // An existing preedit and its candidate page still belong to this
+        // editor. Moving the insertion point does not clear or confirm them.
+        if self.caret != caret || self.selected_all {
+            self.caret = caret;
+            self.selected_all = false;
+            ctx.request_repaint();
+        }
     }
 
     fn take_current_search_dock(&mut self, ctx: &egui::Context, screen: Rect) -> Option<bool> {

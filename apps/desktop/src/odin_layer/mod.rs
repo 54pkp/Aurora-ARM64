@@ -54,7 +54,7 @@ impl Wake {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ManagedHudDraw {
-    pub key: crate::overlay::ManagedGameHudKey,
+    pub key: crate::overlay::ManagedHudTarget,
     pub level: crate::bigpicture::perf_hud_layout::PerfOverlayLevel,
     pub sequence: u64,
 }
@@ -216,6 +216,7 @@ pub(crate) enum Message {
     InputStamped(u64,egui::Event),
     ManagedHudPresented(ManagedHudDraw),
     ManagedOutput {generation:u64,selected:bool},
+    ShortcutHudObserved { request: u64, key: Option<crate::overlay::ManagedShortcutHudKey> },
     /// None restores virtual controller focus when there is no keyboard.
     KeyboardFocus(Option<bool>),
     Text(text::Status),
@@ -233,6 +234,7 @@ enum Work {
     WakeAt(Instant),
     Render(Frame),
     ShortcutBatteryCheck(ShortcutBatteryTicket, u64),
+    ShortcutHudProbe { request: u64, lease: crate::builtin::library::ShortcutRunLease, live: Arc<AtomicBool> },
     Commit(String),
     CommitFallback(String),
     Hide,
@@ -317,6 +319,8 @@ impl Host {
             placement_outputs: Vec::new(),
             output_epoch: 0,
             clock_id: None,
+            shortcut_hud: None,
+            shortcut_hud_drawn: false,
             seat: Default::default(),
             text: None,
             clipboard: Default::default(),
@@ -392,6 +396,13 @@ impl Host {
         true
     }
 
+    /// Read-only foreground/output proof on the actual passive Wayland host.
+    pub(crate) fn probe_shortcut_hud(&mut self, request: u64,
+        lease: crate::builtin::library::ShortcutRunLease, live: Arc<AtomicBool>) -> bool {
+        request != 0 && live.load(Ordering::Acquire) && lease.is_live()
+            && self.enqueue(Work::ShortcutHudProbe { request, lease, live })
+    }
+
     fn enqueue_commit(&mut self, work: Work) -> bool {
         if !self.commit_latch.begin() { return false; }
         if self.frames.try_send(work).is_err() {
@@ -456,6 +467,8 @@ struct State {
     placement_outputs: Vec<PlacementOutput>,
     output_epoch: u64,
     clock_id: Option<u32>,
+    shortcut_hud: Option<ShortcutHudWitness>,
+    shortcut_hud_drawn: bool,
     seat: seat::Input,
     text: Option<text::Session>,
     clipboard: text::ClipboardState,
@@ -483,6 +496,22 @@ impl State {
     }
 }
 
+struct ShortcutHudWitness {
+    request: u64,
+    lease: crate::builtin::library::ShortcutRunLease,
+    live: Arc<AtomicBool>,
+    key: crate::overlay::ManagedShortcutHudKey,
+}
+impl ShortcutHudWitness {
+    fn verify(&self, conn: &Connection, generation: u64, output: Option<&str>,
+        key: crate::overlay::ManagedShortcutHudKey) -> bool {
+        self.live.load(Ordering::Acquire) && self.key == key && key.matches_lease(&self.lease)
+            && output.is_some_and(|name| crate::odin_sway::text_target::observe_shortcut_hud(
+                &self.lease, conn.as_fd().as_raw_fd(), generation, name) == Some(key))
+            && self.live.load(Ordering::Acquire)
+    }
+}
+
 struct PlacementOutput {
     global: u32,
     output: wl_output::WlOutput,
@@ -505,6 +534,12 @@ impl State {
     // absent unless the private compositor exposes exactly one entered output.
     fn report_output(&mut self) {
         self.output_epoch=next_input_epoch();
+        if let Some(witness) = self.shortcut_hud.take() {
+            self.send(Message::ShortcutHudObserved { request: witness.request, key: None });
+            // This surface may still show the old buffer. Retire it rather
+            // than displaying a previous output's HUD during a hotplug/mode.
+            if self.shortcut_hud_drawn { self.closed = true; }
+        }
         if self.watch_managed_output {
             self.send(Message::ManagedOutput {generation:self.output_epoch,
                 selected:self.output_epoch!=0 && self.placement_outputs.len()==1
@@ -721,20 +756,41 @@ struct ManagedHudFeedback {
 }
 impl Dispatch<wp_presentation_feedback::WpPresentationFeedback,ManagedHudFeedback> for State {
     fn event(s:&mut Self,_:&wp_presentation_feedback::WpPresentationFeedback,
-        event:wp_presentation_feedback::Event,ticket:&ManagedHudFeedback,_:&Connection,_:&QueueHandle<Self>) {
+        event:wp_presentation_feedback::Event,ticket:&ManagedHudFeedback,conn:&Connection,_:&QueueHandle<Self>) {
         if s.phase!=WorkerPhase::Active || s.closed || s.surface_epoch!=ticket.surface
             || s.input_epoch!=ticket.input || s.output_epoch!=ticket.output
             || s.placement_outputs.len()!=1 || s.entered_output_name().is_none()
-            || ticket.draw.key.output_generation!=ticket.output {return;}
+            || ticket.draw.key.output_generation()!=ticket.output {return;}
         match event {
             wp_presentation_feedback::Event::SyncOutput{output} => {
                 let exact=s.placement_outputs.iter().any(|o|o.entered && o.output.id()==output.id());
                 if exact {ticket.synced.store(true,Ordering::Release);}
                 else {ticket.invalid.store(true,Ordering::Release);}
             }
-            wp_presentation_feedback::Event::Presented{..} if ticket.synced.load(Ordering::Acquire)
-                && !ticket.invalid.load(Ordering::Acquire) =>
-                s.send(Message::ManagedHudPresented(ticket.draw)),
+            wp_presentation_feedback::Event::Presented{tv_sec_hi,tv_sec_lo,tv_nsec,flags,..}
+                if ticket.synced.load(Ordering::Acquire) && !ticket.invalid.load(Ordering::Acquire) => {
+                match ticket.draw.key {
+                    crate::overlay::ManagedHudTarget::Steam(_) => s.send(Message::ManagedHudPresented(ticket.draw)),
+                    crate::overlay::ManagedHudTarget::Shortcut(key) => {
+                        // Real presentation on the same physical output, not a
+                        // Wayland frame callback or an EGL buffer swap.
+                        let hw = matches!(flags, wayland_client::WEnum::Value(f)
+                            if f.contains(wp_presentation_feedback::Kind::HwClock | wp_presentation_feedback::Kind::HwCompletion));
+                        let timestamp = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                        let valid = hw && s.clock_id == Some(libc::CLOCK_MONOTONIC as u32)
+                            && tv_nsec < 1_000_000_000 && (timestamp != 0 || tv_nsec != 0)
+                            && s.shortcut_hud.as_ref().is_some_and(|w| w.verify(conn, s.output_epoch, s.entered_output_name(), key));
+                        if valid { s.send(Message::ManagedHudPresented(ticket.draw)); }
+                        else {
+                            if let Some(w) = s.shortcut_hud.take() {
+                                s.send(Message::ShortcutHudObserved { request: w.request, key: None });
+                            }
+                            // No stale physical HUD on a retired/lost scope.
+                            s.closed = true;
+                        }
+                    }
+                }
+            }
             _=>{}
         }
     }
@@ -879,6 +935,8 @@ fn worker(
         state.closed = false;
         state.size = None;
         state.exact_size = None;
+        state.shortcut_hud = None;
+        state.shortcut_hud_drawn = false;
         let mut placement = floating.cloned().map(FloatingRefresh::new);
         let mut placement_epoch = state.output_epoch;
         for output in &mut state.placement_outputs { output.entered = false; }
@@ -1071,6 +1129,22 @@ fn worker(
                             continue;
                         }
                         Work::Render(frame) => frame,
+                        Work::ShortcutHudProbe { request, lease, live } => {
+                            let key = if passive && has_buffer && !state.closed && live.load(Ordering::Acquire)
+                                && state.placement_outputs.len() == 1 {
+                                state.entered_output_name().and_then(|name|
+                                    crate::odin_sway::text_target::observe_shortcut_hud(&lease,
+                                        conn.as_fd().as_raw_fd(), state.output_epoch, name))
+                            } else { None };
+                            let key = key.filter(|k| live.load(Ordering::Acquire) && k.matches_lease(&lease));
+                            let changed = state.shortcut_hud.as_ref().is_some_and(|w| Some(w.key) != key);
+                            state.shortcut_hud = key.map(|key| ShortcutHudWitness { request, lease, live, key });
+                            state.send(Message::ShortcutHudObserved { request, key });
+                            if state.shortcut_hud_drawn && (changed || key.is_none()) {
+                                shutdown = true; break 'active Ok(());
+                            }
+                            continue;
+                        }
                         Work::ShortcutBatteryCheck(ticket, seq) => {
                             let proven = has_buffer && namespace == "aurora-game-menu"
                                 && state.input_epoch == ticket.input && ticket.ready()
@@ -1201,6 +1275,23 @@ fn worker(
                         shutdown = true;
                         break 'active Ok(());
                     }
+                    // The queued egui meshes may already contain a shortcut
+                    // HUD. If its lease/window/output changed, discard before
+                    // swap (do not merely suppress the receipt).
+                    if let Some(draw) = frame.managed_hud
+                        && let crate::overlay::ManagedHudTarget::Shortcut(key) = draw.key
+                    {
+                        let valid = passive && state.shortcut_hud.as_ref().is_some_and(|w|
+                            w.verify(&conn, state.output_epoch, state.entered_output_name(), key));
+                        if !valid {
+                            renderer.as_mut().unwrap().update_textures_only(frame);
+                            if let Some(w) = state.shortcut_hud.take() {
+                                state.send(Message::ShortcutHudObserved { request: w.request, key: None });
+                            }
+                            shutdown = true; break 'active Ok(());
+                        }
+                        state.shortcut_hud_drawn = true;
+                    }
                     surface.frame(&q, state.surface_epoch);
                     // Only the isolated test drawer supplies a label. Normal sessions
                     // incur no feedback objects, per-frame logging or capture.
@@ -1212,7 +1303,7 @@ fn worker(
                         }
                     }
                     if let Some(draw)=frame.managed_hud.filter(|d|d.sequence!=0)
-                        && passive && draw.key.output_generation==state.output_epoch
+                        && passive && draw.key.output_generation()==state.output_epoch
                         && state.placement_outputs.len()==1 && state.entered_output_name().is_some()
                     {
                         let feedback=presentation.get_or_insert_with(||globals.bind(&q,1..=1,()).ok());
@@ -1517,7 +1608,7 @@ fn fold_parked_work(current: ParkedOutcome, item: Option<&Work>) -> ParkedOutcom
         (_, Some(Work::Hide)) => ParkedOutcome::StayParked { ack_hidden: true },
         // W15.03/W15.04: Drop stale renders/commits while parked without
         // recreating wl_surface / zwlr_layer_surface_v1.
-        (other, Some(Work::WakeAt(_) | Work::Render(_) | Work::Commit(_) | Work::CommitFallback(_) | Work::ShortcutBatteryCheck(..))) => other,
+        (other, Some(Work::WakeAt(_) | Work::Render(_) | Work::Commit(_) | Work::CommitFallback(_) | Work::ShortcutBatteryCheck(..) | Work::ShortcutHudProbe { .. })) => other,
     }
 }
 

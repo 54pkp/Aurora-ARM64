@@ -15,49 +15,119 @@ pub const QUEUES: [(i32, &str); 4] = [
     (9, "coming_soon"), // RecommendedComingSoon
 ];
 
-async fn queue(conn: &Connection, kind: i32) -> Vec<AppId> {
+/// Scope of one recommendation read, not a cache key or an admission receipt.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StoreRecsTicket {
+    pub owner: u64,
+    pub launch_epoch: u64,
+    pub language: String,
+    pub attempt: u64,
+}
+
+impl std::fmt::Debug for StoreRecsTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreRecsTicket")
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StoreRecsTicket {
+    pub fn new(owner: u64, launch_epoch: u64, language: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let attempt = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1))
+            .expect("store recommendation attempt counter exhausted");
+        Self { owner, launch_epoch, language: language.to_owned(), attempt }
+    }
+}
+
+/// A successful empty source has its bit clear. Failed sources have no data.
+/// Bits 0..=3 correspond to QUEUES in order, then friends (4) and tags (5).
+#[derive(Clone)]
+pub struct StoreRecsResult {
+    pub data: StoreRecommendations,
+    pub failed: u8,
+}
+
+impl std::fmt::Debug for StoreRecsResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreRecsResult")
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+pub const STORE_RECS_ALL_FAILED: u8 = 0b11_1111;
+const FRIENDS_FAILED: u8 = 1 << 4;
+const TAGS_FAILED: u8 = 1 << 5;
+const SOURCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn scoped_source<T>(
+    conn: &Connection,
+    request: impl std::future::Future<Output = net::Result<T>>,
+) -> net::Result<T> {
+    if !conn.is_logged_on() {
+        return Err(net::Error::Disconnected);
+    }
+    tokio::time::timeout(SOURCE_TIMEOUT, request)
+        .await
+        .map_err(|_| net::Error::Timeout)?
+}
+
+async fn queue(conn: &Connection, kind: i32) -> net::Result<Vec<AppId>> {
     let req = CStoreGetDiscoveryQueueRequest {
         queue_type: Some(kind),
         rebuild_queue_if_stale: Some(true),
-        settings: Some(CStoreDiscoveryQueueSettings { exclude_soundtracks: Some(true), exclude_videos: Some(true), exclude_software: Some(true), exclude_dlc: Some(true), ..Default::default() }),
+        settings: Some(CStoreDiscoveryQueueSettings {
+            exclude_soundtracks: Some(true),
+            exclude_videos: Some(true),
+            exclude_software: Some(true),
+            exclude_dlc: Some(true),
+            ..Default::default()
+        }),
         ..Default::default()
     };
-    match conn.call::<_, CStoreGetDiscoveryQueueResponse>("Store.GetDiscoveryQueue#1", &req).await {
-        Ok(r) => r.appids,
-        Err(e) => {
-            tracing::warn!("store: discovery queue {kind} failed: {e}");
-            Vec::new()
+    scoped_source(conn, conn.call::<_, CStoreGetDiscoveryQueueResponse>("Store.GetDiscoveryQueue#1", &req))
+        .await
+        .map(|r| r.appids)
+}
+
+fn source_or_empty<T: Default>(failed: &mut u8, bit: u8, result: net::Result<T>) -> T {
+    match result {
+        Ok(data) => data,
+        Err(_) => {
+            *failed |= bit;
+            T::default()
         }
     }
 }
 
-/// Everything at once; a source that fails is left empty.
-pub async fn load(conn: &Connection, language: &str) -> StoreRecommendations {
-    let queues = queues(conn).await;
-    let friends = conn
-        .call::<_, CStoreGetTrendingAppsAmongFriendsResponse>("Store.GetTrendingAppsAmongFriends#1", &CStoreGetTrendingAppsAmongFriendsRequest { num_apps: Some(24), num_top_friends: Some(3) })
-        .await
-        .map(|r| r.trending_apps.iter().map(|a| (a.appid(), a.total_friends())).collect())
-        .unwrap_or_default();
-    let tags = conn
-        .call::<_, CStoreGetRecommendedTagsForUserResponse>(
-            "Store.GetRecommendedTagsForUser#1",
-            &CStoreGetRecommendedTagsForUserRequest { language: Some(language.to_string()), country_code: None, favor_rarer_tags: Some(false) },
-        )
-        .await
-        .map(|r| r.tags.iter().map(|t| (t.tagid(), t.name().to_string())).collect())
-        .unwrap_or_default();
-    StoreRecommendations { queues, friends, tags }
-}
-
-async fn queues(conn: &Connection) -> Vec<(String, Vec<AppId>)> {
-    let mut out = Vec::new();
-    // Steam builds each queue on its side; asking one after another keeps
-    // the connection's request queue short.
-    for (kind, id) in QUEUES {
-        out.push((id.to_string(), queue(conn, kind).await));
+/// Preserve the existing queue order. Each sequential source receives an
+/// independent deadline, so a stalled queue cannot discard the other sources.
+pub async fn load(conn: &Connection, language: &str) -> StoreRecsResult {
+    let mut failed = 0;
+    let mut queues = Vec::with_capacity(QUEUES.len());
+    for (i, (kind, id)) in QUEUES.into_iter().enumerate() {
+        queues.push((id.to_owned(), source_or_empty(&mut failed, 1 << i, queue(conn, kind).await)));
     }
-    out
+    let friends_req = CStoreGetTrendingAppsAmongFriendsRequest {
+        num_apps: Some(24), num_top_friends: Some(3),
+    };
+    let friends = scoped_source(conn, conn.call::<_, CStoreGetTrendingAppsAmongFriendsResponse>(
+        "Store.GetTrendingAppsAmongFriends#1", &friends_req,
+    )).await.map(|r| r.trending_apps.iter().map(|a| (a.appid(), a.total_friends())).collect());
+    let friends = source_or_empty(&mut failed, FRIENDS_FAILED, friends);
+
+    let tags_req = CStoreGetRecommendedTagsForUserRequest {
+        language: Some(language.to_owned()), country_code: None, favor_rarer_tags: Some(false),
+    };
+    let tags = scoped_source(conn, conn.call::<_, CStoreGetRecommendedTagsForUserResponse>(
+        "Store.GetRecommendedTagsForUser#1", &tags_req,
+    )).await.map(|r| r.tags.iter().map(|t| (t.tagid(), t.name().to_owned())).collect());
+    let tags = source_or_empty(&mut failed, TAGS_FAILED, tags);
+    StoreRecsResult { data: StoreRecommendations { queues, friends, tags }, failed }
 }
 
 /// Fetch the account's Play Next order, using Steam's one-day freshness limit.
@@ -175,6 +245,41 @@ pub fn build_play_next_candidates_scoped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w33_store_recs_ticket_same_account_relogin_and_language_have_distinct_attempts() {
+        let a = StoreRecsTicket::new(41, 1, "english");
+        let b = StoreRecsTicket::new(41, 2, "english");
+        let c = StoreRecsTicket::new(41, 2, "french");
+        assert!(a.attempt > 0 && a.attempt < b.attempt && b.attempt < c.attempt);
+        assert_eq!(a.clone(), a);
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_eq!((c.owner, c.launch_epoch, c.language.as_str()), (41, 2, "french"));
+    }
+
+    #[test]
+    fn w33_store_recs_source_failures_preserve_successful_empty_and_order() {
+        assert_eq!(QUEUES.map(|(_, id)| id), ["ml", "on_sale", "free", "coming_soon"]);
+        let mut mask = 0;
+        let source_outcomes = [Ok(vec![42, 11]), Err(net::Error::Timeout), Ok(vec![]), Ok(vec![33])];
+        let queues: Vec<_> = QUEUES.into_iter().zip(source_outcomes).enumerate()
+            .map(|(i, ((_, id), outcome))| (id, source_or_empty(&mut mask, 1 << i, outcome)))
+            .collect();
+        let friends: Vec<(AppId, u32)> =
+            source_or_empty(&mut mask, FRIENDS_FAILED, Err(net::Error::Disconnected));
+        let tags = source_or_empty(&mut mask, TAGS_FAILED, Ok(vec![(7, String::from("synthetic"))]));
+        assert_eq!(queues, [("ml", vec![42, 11]), ("on_sale", vec![]), ("free", vec![]), ("coming_soon", vec![33])]);
+        assert!(friends.is_empty());
+        assert_eq!(tags, [(7, String::from("synthetic"))]);
+        assert_eq!(mask, (1 << 1) | FRIENDS_FAILED);
+        let mut mask = 0;
+        for i in 0..6 {
+            let out: Vec<AppId> = source_or_empty(&mut mask, 1 << i, Err(net::Error::Timeout));
+            assert!(out.is_empty());
+        }
+        assert_eq!(mask, STORE_RECS_ALL_FAILED);
+    }
 
     #[test]
     fn ui_w14_play_next_uses_only_observed_novelty_and_install_evidence() {
