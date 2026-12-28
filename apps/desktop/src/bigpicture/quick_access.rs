@@ -8891,6 +8891,84 @@ fn w28_qam_output_requires_pair_of_visible_frames_separate_confirm_and_b_cancels
     assert!(!qam.observe(None), "offscreen/covered row cannot retain proof");
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn qam_output_geometry(rows: &mut DrawerRows<'_>) -> (Rect, Option<Rect>) {
+    let viewport = rows.clip.intersect(rows.ui.clip_rect());
+    let nominal = paint::row_height(OUTPUT_CHOICE_HEIGHT, rows.s);
+    let height = super::steam_ui::qam::rail::adaptive_activity_height(nominal, viewport.height());
+    let row = rows.next_rect(height / rows.s);
+    (row, super::steam_ui::qam::rail::complete_activity_row(row, viewport))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn qam_output_contact(
+    rows: &mut DrawerRows<'_>, item: Id, rect: Rect, whole: Option<Rect>,
+    focusable: bool, busy: bool,
+) -> Option<Hit> {
+    if whole.is_some() && focusable && !busy {
+        return Some(qa_tile(rows, item, rect).0);
+    }
+    let hit = focusable.then(|| rows.focus.item(rows.ui, item, rect, Rect::NOTHING, rows.place));
+    let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+    if let Some(visible) = whole {
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let bg = if focused { palette.focus_fill } else { palette.value_pill_bg };
+        rows.ui.painter().with_clip_rect(visible).rect_filled(rect, paint::radius(4.0 * rows.s), bg);
+    } else if focused {
+        // Offscreen registration supplies scroll/focus, never a partial visual
+        // or a pointer hit. Focus consumes a hidden A as reveal, not a command.
+        rows.focus.hide_ring();
+    }
+    hit
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn qam_output_side_width(row: Rect, scale: f32) -> f32 {
+    (52.0 * scale).min(row.width() * 0.25)
+}
+
+#[test]
+fn w49_output_card_requires_a_whole_row_but_refocuses_exactly() {
+    use super::steam_skin_switch::ActiveSkin;
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 420.0));
+    let pane = Rect::from_min_max(pos2(150.0, 100.0), pos2(236.0, 155.0));
+    let theme = Theme::daylight();
+    let item = qa_id("system-output");
+    let s = 1.5;
+    let mut focus = Focus::default();
+    focus.current = Some(item);
+    // Normal 88 CSS cannot fit. Fit the whole row, not a partial hit over it.
+    for (y, visible) in [(99.0, false), (100.0, true), (101.0, false), (100.0, true)] {
+        let mut row = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            super::steam_skin_switch::publish_active_skin(ui.ctx(), ActiveSkin::SteamGameMode);
+            let body = clipped_child(ui, pane, pane);
+            focus.begin(&body, None, false);
+            let mut rows = DrawerRows {
+                ui: &body, theme: &theme, focus: &mut focus, clip: pane,
+                span: Rangef::new(pane.left(), pane.right()), y, s, active: true,
+                place: Place::Page, open_style: true,
+            };
+            let (rect, whole) = qam_output_geometry(&mut rows);
+            row = rect;
+            assert!(rect.height() >= paint::MIN_HIT_TARGET_PX && rect.height() < pane.height());
+            assert!(2.0 * qam_output_side_width(rect, s) < rect.width());
+            assert_eq!(whole.is_some(), visible);
+            let hit = qam_output_contact(&mut rows, item, rect, whole, true, false).unwrap();
+            assert_eq!(hit.response.is_some(), visible);
+            assert!(!hit.activated);
+            assert_eq!(rows.focus.current, Some(item));
+            assert_eq!(rows.focus.focused().map(|(r, _)| r), Some(rect));
+        });
+        out.textures_delta.clear();
+        let painted = out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r) if r.rect == row)
+        });
+        assert_eq!(painted, visible);
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn steam_qam_output_row(
     rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, step: Step,
@@ -8900,7 +8978,7 @@ fn steam_qam_output_row(
     let c = &bp.sys_status.controls;
     let current = c.current.as_ref().filter(|_| !f.app.demo && !c.loading && !c.unavailable).cloned();
     let route = c.qam_output_generation();
-    let rect = rows.next_rect(OUTPUT_CHOICE_HEIGHT);
+    let (rect, whole) = qam_output_geometry(rows);
     let item = qa_id("system-output");
     let focused_before = rows.focus.current == Some(item);
     let candidates = c.outputs.len() > 1
@@ -8909,31 +8987,27 @@ fn steam_qam_output_row(
     let busy = c.pending_audio || c.switching;
     // Keep scroll/focus registration through readback, but only complete,
     // visible, idle frames can grant direction, preview, or confirmation.
-    let ready = focusable && !busy
-        && rows.clip.contains_rect(rect) && rows.ui.clip_rect().contains_rect(rect);
+    let ready = focusable && !busy && whole.is_some() && !ctx.will_discard();
     let palette = SteamSkinPalette::steam_deck_dark();
-    let hit = if focusable && !busy {
-        Some(qa_tile(rows, item, rect).0)
-    } else {
-        let hit = focusable.then(|| rows.focus.item(rows.ui, item, rect, rows.clip, rows.place));
-        let bg = if hit.as_ref().is_some_and(|hit| hit.focused) { palette.focus_fill }
-            else { palette.value_pill_bg };
-        rows.ui.painter().rect_filled(rect, paint::radius(4.0 * rows.s), bg);
-        hit
-    };
+    let hit = qam_output_contact(rows, item, rect, whole, focusable, busy || ctx.will_discard());
     let focused = hit.as_ref().is_some_and(|h| h.focused);
     let stable = qam.observe(scope.filter(|_| ready && focused).map(|s| {
         (s, route, rect, ctx.cumulative_frame_nr())
     }));
+    let pointer_ok = super::steam_ui::qam::activity::audio_output_pointer_allows(
+        rows.ui, item, whole.unwrap_or(Rect::NOTHING), ready,
+        hit.as_ref().and_then(|hit| hit.response.as_ref()),
+    );
     let mut consumed = false;
     let mut command = None;
-    if stable && let (Some(hit), Some(current)) = (&hit, &current) {
+    if stable && pointer_ok && let (Some(hit), Some(current)) = (&hit, &current) {
         let pointer_owns_frame = ctx.input(|i| i.pointer.primary_clicked() || i.pointer.primary_down());
         let click = hit.response.as_ref().filter(|r| r.clicked_by(egui::PointerButton::Primary))
             .and_then(|r| r.interact_pointer_pos()).filter(|pos| rect.contains(*pos));
         let (delta, confirm) = if let Some(pos) = click {
-            if pos.x < rect.left() + 52.0 * rows.s { (-1, false) }
-            else if pos.x > rect.right() - 52.0 * rows.s { (1, false) }
+            let side = qam_output_side_width(rect, rows.s);
+            if pos.x < rect.left() + side { (-1, false) }
+            else if pos.x > rect.right() - side { (1, false) }
             else { (0, true) }
         } else if !pointer_owns_frame && focused_before && rows.focus.current == Some(item) {
             (if step.item == Some(item) { step.delta } else { 0 }, hit.activated)
@@ -8946,26 +9020,32 @@ fn steam_qam_output_row(
     }
     // Render the real last-observed default separately from the selected
     // review candidate. A pending or failed command cannot publish that candidate.
-    let selected = qam.preview.as_ref().or(current.as_ref());
-    let name = selected.map_or(t!("Unknown"), |output| output.label.as_str());
-    let title = if qam.preview.is_some() { t!("Apply output") } else { t!("Default output") };
-    let y = rect.top() + 26.0 * rows.s;
-    let p = rows.ui.painter();
-    let width = (rect.width() - 112.0 * rows.s).max(1.0);
-    let fg = if focused { palette.focus_text } else { rows.theme.text };
-    let sub = if focused { palette.focus_subtext } else { rows.theme.text_dim };
-    if ready {
-        for (icon, x) in [(icons::CARET_LEFT, rect.left() + 26.0 * rows.s),
-            (icons::CARET_RIGHT, rect.right() - 26.0 * rows.s)]
-        {
-            p.text(pos2(x, y), Align2::CENTER_CENTER, icon, w::font(21.0 * rows.s), fg);
+    if let Some(visible) = whole {
+        let selected = qam.preview.as_ref().or(current.as_ref());
+        let name = selected.map_or(t!("Unknown"), |output| output.label.as_str());
+        let title = if qam.preview.is_some() { t!("Apply output") } else { t!("Default output") };
+        let inset = (26.0 * rows.s).min(rect.height() * 0.33);
+        let y = rect.top() + inset;
+        let p = rows.ui.painter().with_clip_rect(visible);
+        let side = qam_output_side_width(rect, rows.s);
+        let width = (rect.width() - 2.0 * side - 8.0 * rows.s).max(1.0);
+        let fg = if focused { palette.focus_text } else { rows.theme.text };
+        let sub = if focused { palette.focus_subtext } else { rows.theme.text_dim };
+        if ready {
+            let icon_font = (21.0 * rows.s).min(side * 0.85).min(rect.height() * 0.35);
+            for (icon, x) in [(icons::CARET_LEFT, rect.left() + side * 0.5),
+                (icons::CARET_RIGHT, rect.right() - side * 0.5)]
+            {
+                p.text(pos2(x, y), Align2::CENTER_CENTER, icon, w::font(icon_font), fg);
+            }
         }
+        paint::line(&p, pos2(rect.center().x, y), Align2::CENTER_CENTER, title,
+            w::font_semibold((20.0 * rows.s).min(rect.height() * 0.29)), fg, width);
+        paint::line(&p, pos2(rect.center().x, rect.bottom() - inset), Align2::CENTER_CENTER,
+            name, w::font((16.0 * rows.s).min(rect.height() * 0.26)), sub,
+            (rect.width() - 20.0 * rows.s).max(1.0));
+        if qam.preview.is_some() { rows.note(t!("Confirm to switch. Back cancels.")); }
     }
-    paint::line(p, pos2(rect.center().x, y), Align2::CENTER_CENTER, title,
-        w::font_semibold(20.0 * rows.s), fg, width);
-    paint::line(p, pos2(rect.center().x, rect.bottom() - 26.0 * rows.s), Align2::CENTER_CENTER,
-        name, w::font(16.0 * rows.s), sub, (rect.width() - 20.0 * rows.s).max(1.0));
-    if qam.preview.is_some() { rows.note(t!("Confirm to switch. Back cancels.")); }
 
     if let Some(outcome) = qam.receipt.as_ref().and_then(|key| c.qam_output_outcome(key)) {
         match outcome {
@@ -11754,12 +11834,18 @@ fn steam_friend_rows(
     use super::steam_ui::qam::activity::{self, FriendRowItem, FriendsModel};
     let state = &f.app.state;
     let actor = state.steam_id;
+    let prefs = &f.app.prefs;
     let model = FriendsModel {
+        compact: prefs.qam_friends_compact,
         friends: cache.sync(state).iter().filter_map(|&steam_id| {
+            let is_friend = state.friends.get(&steam_id) == Some(&model::Relationship::Friend);
+            if !is_friend { return None; }
             let persona = state.personas.get(&steam_id)?;
             Some(FriendRowItem {
                 steam_id,
-                display_name: persona.display_name(),
+                display_name: super::steam_skin_views::friend_display_name(
+                    persona, is_friend, prefs.friends_nickname_parens,
+                ),
                 status_text: crate::shell::status_text(state, persona),
                 status_color: crate::shell::status_color(rows.theme, persona),
                 unread: friend_unread(state, steam_id),
@@ -14219,8 +14305,8 @@ fn last_output_and_scheduler_controls_clear_the_steam_drawer_fade() {
                         y: origin + view.height() + 120.0 * s, s, active: true, place: Place::Page, open_style: true,
                     };
                     if key == "system-output" {
-                        let tile = rows.next_rect(OUTPUT_CHOICE_HEIGHT);
-                        let _ = qa_tile(&mut rows, id, tile);
+                        let (tile, whole) = qam_output_geometry(&mut rows);
+                        let _ = qam_output_contact(&mut rows, id, tile, whole, true, false);
                     } else {
                         assert_eq!(qa_toggle(&mut rows, Step { item: None, delta: 0 }, id, icons::SLIDERS,
                             t!("LAVD CPU scheduler"), false), None);
