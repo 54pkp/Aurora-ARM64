@@ -765,6 +765,8 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
         || navigate_controller_panel(bp, false) || back_hub(bp) || gap18_inventory::back(bp) || consume_themes_back(bp)
         || (matches!(bp.page(), Page::Settings)
             && super::quick_access::steam_offline_switch::cancel_settings_review(bp))
+        || (matches!(bp.page(), Page::Settings) && bp.settings.section == STORE_SETTINGS
+            && account::consume_store_preferences_back(bp))
         || back_from_root_body(bp)
 }
 

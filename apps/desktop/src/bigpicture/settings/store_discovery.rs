@@ -99,7 +99,39 @@ struct Active {
     viewport: egui::ViewportId, ctx: egui::Context, frame: u64, pass: u64,
     opener: Id, old_scroll: (f32,f32), values: Option<Values>, pending: Option<Pending>, notice: Notice,
 }
-thread_local! { static NAV: RefCell<Option<Active>> = const { RefCell::new(None) }; }
+struct BackFence {
+    scope: Scope, ctx: egui::Context, viewport: egui::ViewportId,
+    frame: u64, opener: Id,
+}
+thread_local! {
+    static NAV: RefCell<Option<Active>> = const { RefCell::new(None) };
+    static BACK_FENCE: RefCell<Option<BackFence>> = const { RefCell::new(None) };
+}
+
+fn same_back_visit(scope: Scope, bp: &BigPicture) -> bool {
+    bp.active && bp.is_steam_skin() && !bp.in_game()
+        && bp.page() == Page::Settings && bp.settings.section == STORE_SETTINGS
+        && listed_dropdown_root(bp) && !settings_dropdown_open(bp)
+        && bp.page_focus_epoch == scope.visit && bp.page_since.to_bits() == scope.since
+        && scope.generation != u64::MAX
+        && super::security::personal_action_generation() == scope.generation
+        && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+        && !bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Store)
+}
+
+fn back_consumed(bp: &BigPicture) -> bool {
+    BACK_FENCE.with(|slot| {
+        let mut fence = slot.borrow_mut();
+        let current = fence.as_ref().is_some_and(|v| {
+            same_back_visit(v.scope, bp)
+                && v.viewport == v.ctx.viewport_id()
+                && v.frame == v.ctx.cumulative_frame_nr()
+                && bp.focus.current == Some(v.opener)
+        });
+        if !current { fence.take(); }
+        current
+    })
+}
 
 fn field_label(index:usize)->String {
     // The wire contract is a six-entry optional array in this exact order.
@@ -161,7 +193,10 @@ fn poll(view:&mut Active){
     view.ctx.request_repaint();
 }
 
-pub(super) fn retire(){NAV.with(|slot|{slot.borrow_mut().take();});}
+pub(super) fn retire(){
+    NAV.with(|slot|{slot.borrow_mut().take();});
+    BACK_FENCE.with(|slot|{slot.borrow_mut().take();});
+}
 
 // Like the native notification preference view, do not retain a weak request
 // capability on a frame where this owning surface was not painted.
@@ -182,6 +217,11 @@ fn register_retirement(ctx:&egui::Context){
                     state.take();
                 }
             });
+            BACK_FENCE.with(|slot| {
+                let mut fence=slot.borrow_mut();
+                if fence.as_ref().is_some_and(|v|v.viewport==ctx.viewport_id()
+                    &&v.frame!=ctx.cumulative_frame_nr()){fence.take();}
+            });
         }));
     }
 }
@@ -191,7 +231,7 @@ fn child_key(serial:u64,revision:u64,control:&str)->String{
     format!("store-preference-{serial}-{revision}-{control}")
 }
 fn open(pane:Pane,scope:Scope,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context){
-    if !scope.action_current(bp,f,ctx){return;}
+    if !scope.action_current(bp,f,ctx) || back_consumed(bp){return;}
     let serial=NEXT_VISIT.fetch_add(1,Ordering::Relaxed);
     let opener=row_id(&scope.root_key(pane));
     let scroll=bp.scroller("rows");
@@ -233,16 +273,25 @@ fn info(label:impl Into<String>,value:impl Into<String>)->Row{
 /// Close precisely this visit and restore its original parent anchor.
 pub(super) fn consume_back(bp:&mut BigPicture)->bool{
     let view=NAV.with(|slot|slot.borrow_mut().take());
-    let Some(view)=view else{return false;};
-    if bp.page()!=Page::Settings || bp.settings.section!=STORE_SETTINGS
-        || !listed_dropdown_root(bp)
-        || bp.page_focus_epoch!=view.scope.visit || bp.page_since.to_bits()!=view.scope.since {
+    let Some(view)=view else {
+        // The explicit row Back, the queued controller B and the existing
+        // parent rail observation share this one visit. A duplicate edge
+        // in this same frame must not close the newly restored root as well.
+        if back_consumed(bp) { bp.focus.take_press(); return true; }
+        return false;
+    };
+    if !same_back_visit(view.scope, bp) || view.viewport!=view.ctx.viewport_id() {
+        // Retire the stale receiver, never restore another login's opener.
         return false;
     }
     let scroll=bp.scroller("rows");scroll.pos=view.old_scroll.0;scroll.target=view.old_scroll.1;
     bp.focus.take_press();bp.focus.redirect_direction(view.opener);
     bp.settings.last_focus=Some(view.opener);bp.settings.last_row_index=None;
     bp.settings.rows_paused=None;bp.settings.pending_step=None;
+    let frame=view.ctx.cumulative_frame_nr();
+    BACK_FENCE.with(|slot|*slot.borrow_mut()=Some(BackFence{
+        scope:view.scope,ctx:view.ctx.clone(),viewport:view.viewport,frame,opener:view.opener,
+    }));
     view.ctx.request_repaint();true
 }
 pub(super) fn panel_current(serial:u64,bp:&BigPicture,f:&Frame<'_>,ctx:&egui::Context)->bool{
@@ -338,6 +387,53 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w50_store_physical_back_restores_once_and_retires_request() {
+        retire();
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture::default();
+        bp.active=true;
+        bp.open_settings_at(STORE_SETTINGS,1.0);
+        apply_live_skin_with_path(&ctx,&mut bp.settings,ActiveSkin::SteamGameMode,None);
+        bp.sync_skin_with_ctx(&ctx);
+        let owner=Scope{owner:Some(7),epoch:1,connection:Some(2),
+            generation:super::super::security::personal_action_generation(),
+            visit:bp.page_focus_epoch,since:bp.page_since.to_bits(),online:true,demo:false};
+        let opener=row_id(&owner.root_key(Pane::Discovery));
+        let child=row_id(&child_key(7,0,"back"));
+        let (reply,rx)=oneshot::channel();
+        let lease=Arc::new(());
+        let weak=Arc::downgrade(&lease);
+        let mut pending=Some(Pending{_lease:lease,reply:rx,change:None,
+            deadline:Instant::now()+MAX_REQUEST});
+        let mut result=ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui|{
+            if pending.is_none(){return;}
+            let c=ui.ctx();
+            NAV.with(|slot|*slot.borrow_mut()=Some(Active{
+                scope:owner,pane:Pane::Discovery,serial:7,revision:0,viewport:c.viewport_id(),ctx:c.clone(),
+                frame:c.cumulative_frame_nr(),pass:c.cumulative_pass_nr(),opener,
+                old_scroll:(32.0,49.0),values:None,pending:pending.take(),notice:Notice::Checking,
+            }));
+            let scroll=bp.scroller("rows");scroll.pos=0.0;scroll.target=0.0;
+            bp.focus.current=Some(child);
+            assert!(consume_active_settings_back(&mut bp));
+            assert_eq!(bp.focus.current,Some(opener));
+            assert_eq!(bp.settings.last_focus,Some(opener));
+            let scroll=bp.scroller("rows");assert_eq!((scroll.pos,scroll.target),(32.0,49.0));
+            assert!(weak.upgrade().is_none());
+            assert!(reply.is_closed());
+            assert!(consume_active_settings_back(&mut bp),"same-frame physical/explicit duplicate cannot close root");
+            assert_eq!(bp.focus.current,Some(opener));
+            assert!(NAV.with(|slot|slot.borrow().is_none()));
+        });
+        result.textures_delta.clear();
+        let mut result=ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|_| {
+            assert!(!consume_back(&mut bp),"a later fresh B is no longer owned by the closed child");
+        });
+        result.textures_delta.clear();
+        retire();
+    }
+
     #[test]
     fn w50_store_queue_kind_and_six_optional_flags_are_exact() {
         assert_eq!(Pane::Discovery.queue(),Some(0));assert_eq!(Pane::NewOnSteam.queue(),Some(3));
