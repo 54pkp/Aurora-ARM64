@@ -5,14 +5,44 @@ use super::*;
 use std::os::unix::fs::MetadataExt;
 use std::time::Instant;
 
+use crate::bigpicture::focus::Dir;
+use crate::bigpicture::steam_ui::primitives::{compute_sp_slider_geometry, paint_sp_slider_track};
+
+use super::recording::RecordingAssetContainer;
+
+fn preview_container(path: &Path) -> Option<RecordingAssetContainer> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("mp4") {
+        Some(RecordingAssetContainer::Mp4)
+    } else if ext.eq_ignore_ascii_case("mkv") {
+        Some(RecordingAssetContainer::Matroska)
+    } else {
+        None
+    }
+}
+
+fn receipt_matches(
+    asset: &recording::RecordingAssetReceipt,
+    owner: u64,
+    app: AppId,
+    path: &Path,
+) -> bool {
+    owner != 0
+        && asset.scope.account == owner
+        && (app == 0 || asset.scope.app_id == app)
+        && asset.path.as_path() == path
+        && preview_container(path) == Some(asset.container)
+}
+
 fn admitted(provider: bool, consumer: bool, owned: bool) -> bool {provider && consumer && owned}
 
 pub(super) fn can_offer(album: Option<&Album>, shared: bool) -> bool {
     let owned=!shared && album.is_some_and(|a|a.current_kind()==Some(MediaKind::Clip)
         && a.sources.get(a.at)==Some(&EntrySource::Recordings)
         && a.selected_id.is_some() && a.inspected.is_some()
-        && a.names.get(a.at).is_some_and(|p|Path::new(p).extension()
-            .and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("mp4")))
+        // A production Recordings entry already comes from the owner's index.
+        // Session::open still verifies the unique current receipt and held FD.
+        && a.names.get(a.at).is_some_and(|name| preview_container(Path::new(name)).is_some())
         && a.current_size_bytes().is_some_and(|n| n>0 && n<=video::LOCAL_MAX_BYTES));
     admitted(video::local_decode_available(),true,owned)
 }
@@ -198,8 +228,112 @@ struct InitialCheck {
     receipt: std::sync::mpsc::Receiver<Version>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Authorization { Pending, Ready, Revoked }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackNotice {
+    CheckTimedOut,
+    SourceChanged,
+    CheckUnavailable,
+    DecodeFailed,
+}
+
+impl PlaybackNotice {
+    fn description(self) -> &'static str {
+        match self {
+            Self::CheckTimedOut => t!("request timed out"),
+            Self::SourceChanged => t!("Recording scope changed or expired"),
+            Self::CheckUnavailable => t!("Clip playback worker stopped unexpectedly"),
+            Self::DecodeFailed => "",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Authorization {
+    Pending,
+    Ready,
+    Revoked(PlaybackNotice),
+}
+
+fn proof_before_deadline(now: Instant, deadline: Instant) -> Result<(), PlaybackNotice> {
+    if now < deadline { Ok(()) } else { Err(PlaybackNotice::CheckTimedOut) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameProof {
+    ticket: u64,
+    decode_epoch: u64,
+    verified: Version,
+}
+
+impl FrameProof {
+    fn from_frame(frame: &video::LocalDecodedFrame, verified: Version) -> Self {
+        Self { ticket: frame.ticket, decode_epoch: frame.decode_epoch, verified }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RailInput {
+    Pointer,
+    Keys,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RailDraft {
+    proof: FrameProof,
+    input: RailInput,
+    target: f64,
+}
+
+impl RailDraft {
+    fn current(self, proof: Option<FrameProof>) -> Option<Self> {
+        (proof == Some(self.proof)).then_some(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RailRange {
+    position: f64,
+    duration: f64,
+}
+
+impl RailRange {
+    fn from_readback(position: f64, duration: f64) -> Option<Self> {
+        if !duration.is_finite() || duration <= 0.0 || !position.is_finite() {
+            return None;
+        }
+        Some(Self { position: position.clamp(0.0, duration), duration })
+    }
+
+    fn pointer_target(self, axis: Rect, x: f32) -> Option<f64> {
+        if !x.is_finite() || !axis.is_finite() || axis.width() <= 0.0 {
+            return None;
+        }
+        let fraction = (f64::from(x) - f64::from(axis.left())) / f64::from(axis.width());
+        Some(fraction.clamp(0.0, 1.0) * self.duration)
+    }
+
+    fn shifted(self, base: f64, seconds: f64) -> f64 {
+        (base + seconds).clamp(0.0, self.duration)
+    }
+}
+
+fn playback_time(seconds: f64) -> String {
+    let seconds = seconds.floor() as u64;
+    if seconds >= 3600 {
+        format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    } else {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PlaybackAction {
+    Toggle,
+    Seek(f64),
+    Volume(f32),
+    Mute,
+    Back,
+}
 
 pub(super) struct Session {
     player: video::Player,
@@ -218,7 +352,9 @@ pub(super) struct Session {
     recheck: Option<Recheck>,
     play_on_frame: bool,
     closing: Option<Instant>,
-    failed: bool,
+    notice: Option<PlaybackNotice>,
+    seek_draft: Option<RailDraft>,
+    volume_draft: Option<RailDraft>,
     preferred: bool,
 }
 
@@ -267,9 +403,7 @@ impl Session {
             return None;
         }
         let asset = recording::owned_recording_assets(root, scope.0).remove(&source)?;
-        if asset.container != recording::RecordingAssetContainer::Mp4 || asset.scope.account != scope.0
-            || (scope.1 != 0 && asset.scope.app_id != scope.1)
-        {
+        if !receipt_matches(&asset, scope.0, scope.1, &source) {
             return None;
         }
         let name = a.names.get(a.at)?;
@@ -304,7 +438,8 @@ impl Session {
             player, lease, origin, scope, view_epoch, uid: recording_trim_uid(),
             login: Login::capture(&app.state), stamp, identity: identity_expected,
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
-            recheck: None, play_on_frame: true, closing: None, failed: false, preferred: true,
+            recheck: None, play_on_frame: true, closing: None, notice: None,
+            seek_draft: None, volume_draft: None, preferred: true,
         })
     }
 
@@ -330,40 +465,48 @@ impl Session {
 
     fn check_publication(&mut self, ctx: &egui::Context, now: Instant) -> Authorization {
         use std::sync::mpsc::TryRecvError;
-        let Some(current) = self.publication.current_version() else { return Authorization::Revoked };
+        use Authorization::{Pending, Ready, Revoked};
+        use PlaybackNotice::{CheckUnavailable, SourceChanged};
+
+        let Some(current) = self.publication.current_version() else {
+            return Revoked(SourceChanged);
+        };
         if let Some(initial) = &self.initial {
-            if now >= initial.deadline {
-                return Authorization::Revoked;
+            if let Err(reason) = proof_before_deadline(now, initial.deadline) {
+                return Revoked(reason);
             }
             match initial.receipt.try_recv() {
                 Ok(version) => { self.initial = None; self.verified = Some(version); }
-                Err(TryRecvError::Empty) => return Authorization::Pending,
-                Err(TryRecvError::Disconnected) => return Authorization::Revoked,
+                Err(TryRecvError::Empty) => return Pending,
+                Err(TryRecvError::Disconnected) => return Revoked(SourceChanged),
             }
         }
         let deadline = if let Some(active) = &self.recheck {
-            if now >= active.deadline {
-                return Authorization::Revoked;
+            if let Err(reason) = proof_before_deadline(now, active.deadline) {
+                return Revoked(reason);
             }
             if !active.job.is_finished() {
-                return Authorization::Pending;
+                return Pending;
             }
             let active = self.recheck.take().expect("finished recheck");
-            let Some(version) = active.job.join().ok().flatten() else { return Authorization::Revoked };
+            let version = match active.job.join() {
+                Ok(Some(version)) => version,
+                Ok(None) => return Revoked(SourceChanged),
+                Err(_) => return Revoked(CheckUnavailable),
+            };
             if self.publication.current_version() == Some(version) {
                 self.verified = Some(version);
-                return Authorization::Ready;
+                return Ready;
             }
             // The evidence raced another index version before the UI consumed
             // it. Keep audio/frame gated; reuse the deadline, never the proof.
             active.deadline
         } else {
             if self.verified == Some(current) {
-                return Authorization::Ready;
+                return Ready;
             }
-            // Old PCM is invalidated by a seek epoch; a pause alone can keep
-            // buffered audio. Paused/ended playback keeps its existing frame
-            // and position, but that frame is not submitted while pending.
+            // A pause alone can keep buffered audio from the retired proof.
+            // Advance the decode epoch on active playback so no old PCM plays.
             if !self.player.is_paused() && self.player.status() != video::Status::Ended {
                 let pos = self.player.position();
                 self.player.pause();
@@ -372,14 +515,49 @@ impl Session {
             }
             now + RECHECK_LIMIT
         };
+        if let Err(reason) = proof_before_deadline(Instant::now(), deadline) {
+            return Revoked(reason);
+        }
         self.recheck = Recheck::start(Arc::clone(&self.publication), Arc::clone(&self.cancelled), deadline, ctx);
-        if self.recheck.is_some() { Authorization::Pending } else { Authorization::Revoked }
+        if self.recheck.is_some() { Pending } else { Revoked(CheckUnavailable) }
+    }
+
+    fn stop(&mut self, notice: Option<PlaybackNotice>) {
+        self.seek_draft = None;
+        self.volume_draft = None;
+        self.cancelled.store(true, Ordering::Release);
+        self.lease.cancel();
+        if self.closing.is_none() {
+            self.closing = Some(Instant::now());
+            self.notice = notice;
+        }
     }
 
     pub(super) fn close(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.lease.cancel();
-        self.closing.get_or_insert_with(Instant::now);
+        // Explicit Back takes precedence over a pending error, including the
+        // interval while we wait for the revoked session's workers to join.
+        self.notice = None;
+        self.stop(None);
+    }
+
+    fn playback_action(&mut self, action: PlaybackAction) {
+        match action {
+            PlaybackAction::Toggle if self.player.is_paused() || self.player.status() == video::Status::Ended => {
+                self.player.play();
+            }
+            PlaybackAction::Toggle => {
+                let position = self.player.position();
+                self.player.pause();
+                self.player.seek(position);
+            }
+            PlaybackAction::Seek(position) => self.player.seek(position),
+            PlaybackAction::Volume(volume) if self.player.has_audio() => {
+                self.player.set_volume(volume);
+            }
+            PlaybackAction::Mute if self.player.has_audio() => self.player.set_muted(!self.player.muted()),
+            PlaybackAction::Back => self.close(),
+            _ => {}
+        }
     }
 
     fn is_quiescent(&mut self) -> bool {
@@ -396,10 +574,122 @@ impl Session {
     }
 }
 
-pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,area:Rect)->bool{
-    let Some(mut s)=bp.media.local_player.take() else{return false;};
-    let visible=ui.is_enabled() && ui.is_visible() && area.intersect(ui.clip_rect()).is_positive()
-        && ui.ctx().input(|i|i.viewport().focused!=Some(false) && i.viewport().minimized!=Some(true));
+fn edit_rail(
+    draft: &mut Option<RailDraft>,
+    focus: &mut crate::bigpicture::focus::Focus,
+    ui: &Ui,
+    id: Id,
+    rail: Rect,
+    axis: Rect,
+    clip: Rect,
+    proof: Option<FrameProof>,
+    timeline: Option<RailRange>,
+) -> (bool, bool, Option<f64>) {
+    let Some((proof, timeline)) = proof.zip(timeline)
+        .filter(|_| axis.width() > 0.0 && media_d01_visible(ui, rail, clip)) else {
+        *draft = None;
+        return (false, false, None);
+    };
+    *draft = draft.and_then(|draft| draft.current(Some(proof)));
+
+    // The focus owner handles keyboard/controller activation. The separate
+    // widget owns pointer capture. Neither may consume the other's gesture.
+    let response = ui.interact(
+        rail, id.with(("pointer", proof.decode_epoch)), egui::Sense::click_and_drag(),
+    );
+    let primary = egui::PointerButton::Primary;
+    let (pressed, down, released) = ui.input(|i| (
+        i.pointer.button_pressed(primary), i.pointer.primary_down(),
+        i.pointer.button_released(primary),
+    ));
+    let clicked = response.clicked_by(primary);
+    let point = response.interact_pointer_pos();
+    if pressed && (response.is_pointer_button_down_on() || clicked)
+        && let Some(point) = point.filter(|p| rail.contains(*p))
+        && let Some(target) = timeline.pointer_target(axis, point.x)
+    {
+        restore_focus(focus, id);
+        *draft = Some(RailDraft { proof, input: RailInput::Pointer, target });
+    }
+
+    let mut target = None;
+    let pointer_active = draft.is_some_and(|draft| draft.input == RailInput::Pointer);
+    if pointer_active {
+        if let Some(draft) = draft
+            && let Some(target) = point.and_then(|p| timeline.pointer_target(axis, p.x))
+        {
+            draft.target = target;
+        }
+        if released || !down {
+            let finished = draft.take();
+            // A cancelled / hidden touch with no real release event never
+            // causes playback to jump, even if its last target was valid.
+            if released && !down && point.is_some() && (clicked || response.drag_stopped()) {
+                target = finished.map(|draft| draft.target);
+            }
+        }
+    } else {
+        let from_rail = focus.direction_source_id() == Some(id);
+        if let Some(draft) = draft.as_mut()
+            && from_rail
+            && let Some(dir @ (Dir::Left | Dir::Right)) = focus.last_dir
+        {
+            let step = (timeline.duration / 40.0).clamp(0.1, 30.0);
+            draft.target = timeline.shifted(draft.target, if dir == Dir::Left { -step } else { step });
+            focus.redirect_direction(id);
+        }
+        if focus.current != Some(id) {
+            *draft = None;
+        }
+        if focus.controller_press_on(id) && !focus.moved {
+            focus.take_press();
+            if let Some(draft) = draft.take() {
+                target = Some(draft.target);
+            } else {
+                *draft = Some(RailDraft { proof, input: RailInput::Keys, target: timeline.position });
+            }
+        }
+    }
+    // Rect::NOTHING prevents a second egui click widget over the same rail.
+    let hit = focus.item(ui, id, rail, Rect::NOTHING, Place::Page);
+    (hit.focused, pointer_active, target)
+}
+
+fn rail_art(rail: Rect) -> Rect {
+    Rect::from_min_max(pos2(rail.left(), rail.top() + rail.height() * 0.44), rail.max)
+}
+
+fn draw_rail(
+    p: &egui::Painter,
+    rail: Rect,
+    scale: f32,
+    label: &str,
+    range: Option<RailRange>,
+    draft: Option<RailDraft>,
+    focused: bool,
+    color: Color32,
+) {
+    if !rail.is_positive() { return; }
+    let line_y = rail.top() + rail.height() * 0.23;
+    paint::line(p, pos2(rail.left(), line_y), Align2::LEFT_CENTER, label,
+        w::font(14.0 * scale), color, rail.width());
+    let art = rail_art(rail);
+    if let Some(range) = range {
+        let target = draft.map_or(range.position, |d| d.target);
+        let fraction = (target / range.duration).clamp(0.0, 1.0) as f32;
+        paint_sp_slider_track(p, art, fraction, None, focused, false, scale);
+    } else {
+        let axis = compute_sp_slider_geometry(art, 0.0, scale).track;
+        if axis.is_positive() {
+            p.rect_filled(axis, paint::radius(3.0 * scale), color.gamma_multiply(0.45));
+        }
+    }
+}
+
+pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) -> bool {
+    let Some(mut s) = bp.media.local_player.take() else { return false; };
+    let visible = ui.is_enabled() && ui.is_visible() && area.intersect(ui.clip_rect()).is_positive()
+        && ui.ctx().input(|i| i.viewport().focused != Some(false) && i.viewport().minimized != Some(true));
     let valid = visible && s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx());
     if !valid || (s.closing.is_none() && !s.lease.renew_visible()) {
         s.close();
@@ -407,85 +697,191 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,area:Rect)->bool{
     let mut authorized = false;
     if s.closing.is_none() {
         let verdict = s.check_publication(ui.ctx(), Instant::now());
-        // Poll status even on a rejected initial receipt so existing decode
-        // failure feedback is retained. Pending frames are never submitted.
         s.player.poll(ui.ctx());
-        if s.player.status() == video::Status::Failed {
-            s.failed = true;
-            s.close();
-        } else if verdict == Authorization::Revoked {
-            s.close();
-        } else if verdict == Authorization::Ready {
-            // The decoder poll is not part of the authorization snapshot.
-            // Recheck right before submitting a frame or routing controls.
-            match s.check_publication(ui.ctx(), Instant::now()) {
-                Authorization::Ready => authorized = true,
-                Authorization::Pending => {}
-                Authorization::Revoked => s.close(),
+        match verdict {
+            Authorization::Revoked(reason) => s.stop(Some(reason)),
+            _ if s.player.status() == video::Status::Failed => s.stop(Some(PlaybackNotice::DecodeFailed)),
+            Authorization::Ready => {
+                // The decoder poll is not part of the authorization snapshot.
+                match s.check_publication(ui.ctx(), Instant::now()) {
+                    Authorization::Ready => authorized = true,
+                    Authorization::Pending => {}
+                    Authorization::Revoked(reason) => s.stop(Some(reason)),
+                }
             }
+            Authorization::Pending => {}
         }
     }
-    if s.closing.is_some(){
-        if s.is_quiescent(){
+    if s.closing.is_some() {
+        if s.is_quiescent() {
             if valid {
-                let target=s.origin;bp.media.pending_focus=Some(target);restore_focus(&mut bp.focus,target);
-                if s.failed{f.app.toast(f.now,t!("This video can't be played"),"");}
+                let target = s.origin;
+                bp.media.pending_focus = Some(target);
+                restore_focus(&mut bp.focus, target);
+                if let Some(notice) = s.notice.take() {
+                    f.app.toast(f.now, t!("This video can't be played"), notice.description());
+                }
             }
             ui.ctx().request_repaint();
-        }else{
-            // Closing/timeout is not a successful release. Keep the lease
-            // and keep other launches excluded until the native workers join.
-            if visible {paint::line(ui.painter(),area.center(),Align2::CENTER_CENTER,
-                t!("Stopping playback…"),w::font(18.0*f.s),f.t.text_dim,area.width());}
-            bp.media.local_player=Some(s);ui.ctx().request_repaint_after(Duration::from_millis(35));
+        } else {
+            // Cancellation is not a successful release. Keep other launches
+            // excluded until both top-level workers, including audio, join.
+            if visible {
+                paint::line(ui.painter(), area.center(), Align2::CENTER_CENTER,
+                    t!("Stopping playback…"), w::font(18.0 * f.s), f.t.text_dim, area.width());
+                if let Some(description) = s.notice.map(PlaybackNotice::description).filter(|text| valid && !text.is_empty()) {
+                    paint::line(ui.painter(), pos2(area.center().x, area.center().y + 24.0 * f.s),
+                        Align2::CENTER_CENTER, description, w::font(14.0 * f.s), f.t.text_dim, area.width());
+                }
+            }
+            bp.media.local_player = Some(s);
+            ui.ctx().request_repaint_after(Duration::from_millis(35));
         }
         return true;
     }
-    let scale=f.s.max(0.1);
-    let bar=(54.0*scale).min(area.height()*0.35);
-    let stage=Rect::from_min_max(area.min,pos2(area.right(),area.bottom()-bar));
-    let clip=ui.clip_rect().intersect(area);
-    let painter=ui.painter().with_clip_rect(clip);
-    painter.rect_filled(area,0.0,Color32::BLACK);
-    let mut frame_ready=false;
-    if let Some(frame)=authorized.then(|| s.player.local_decoded_frame()).flatten().filter(|f|f.ticket==s.lease.ticket()){
-        let ratio=(stage.width()/frame.size.x).min(stage.height()/frame.size.y);
-        let dest=Rect::from_center_size(stage.center(),frame.size*ratio);
-        if dest.intersect(clip).is_positive(){
-            painter.image(frame.texture,dest,Rect::from_min_max(pos2(0.0,0.0),pos2(1.0,1.0)),Color32::WHITE);
-            frame_ready=s.lease.mark_view_frame(&frame);
-            if frame_ready && s.play_on_frame {
-                s.play_on_frame=false;
-                if s.player.status()!=video::Status::Ended{s.player.play();}
+
+    let scale = f.s.max(0.1);
+    let bar = (108.0 * scale).max(88.0).min(area.height() * 0.42);
+    let stage = Rect::from_min_max(area.min, pos2(area.right(), area.bottom() - bar));
+    let clip = ui.clip_rect().intersect(area);
+    let painter = ui.painter().with_clip_rect(clip);
+    painter.rect_filled(area, 0.0, Color32::BLACK);
+    let mut proof = None;
+    if let Some(frame) = authorized.then(|| s.player.local_decoded_frame()).flatten()
+        .filter(|frame| frame.ticket == s.lease.ticket())
+        && let Some(verified) = s.verified
+    {
+        let ratio = (stage.width() / frame.size.x).min(stage.height() / frame.size.y);
+        let dest = Rect::from_center_size(stage.center(), frame.size * ratio);
+        if dest.intersect(clip).is_positive() {
+            painter.image(frame.texture, dest,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            if s.lease.mark_view_frame(&frame) {
+                proof = Some(FrameProof::from_frame(&frame, verified));
+                if s.play_on_frame {
+                    s.play_on_frame = false;
+                    if s.player.status() != video::Status::Ended { s.player.play(); }
+                }
             }
         }
     }
-    if !frame_ready {paint::line(&painter,stage.center(),Align2::CENTER_CENTER,
-        t!("Loading…"),w::font(20.0*scale),f.t.text_dim,stage.width());}
-    let play=if s.player.is_paused()||s.player.status()==video::Status::Ended{t!("Play")}else{t!("Pause")};
-    let labels=[play,"−5 s","+5 s",t!("Back")];
-    bp.preferred=Some(s.control(0));
-    if s.preferred{restore_focus(&mut bp.focus,s.control(0));s.preferred=false;}
-    let mut action=None;
-    for (i,label) in labels.iter().enumerate(){
-        let x=area.left()+i as f32*area.width()/4.0;
-        let rect=Rect::from_min_max(pos2(x,stage.bottom()),pos2(x+area.width()/4.0,area.bottom())).shrink(2.0*scale);
-        let active=i==3||frame_ready;
-        let hit=if active{bp.focus.item(ui,s.control(i),rect,clip,Place::Page)}
-            else{shelf_hit(false,||unreachable!())};
-        if active && hit.activated && !bp.focus.moved{action=Some(i);}
-        paint::pill(ui,&f.t,rect,None,label,Kind::Secondary,&hit,scale,None);
+    if proof.is_none() {
+        paint::line(&painter, stage.center(), Align2::CENTER_CENTER,
+            t!("Loading…"), w::font(20.0 * scale), f.t.text_dim, stage.width());
     }
+
+    // Read the media clock only in a frame that could actually be submitted.
+    // After a seek, the new requested position isn't verified until then.
+    let timeline = proof.and_then(|_| RailRange::from_readback(s.player.position(), s.player.duration()));
+    let audio = proof.is_some() && s.player.has_audio();
+    let center_y = stage.bottom() + bar * 0.55;
+    let rails = Rect::from_min_max(pos2(area.left(), stage.bottom()), pos2(area.right(), center_y))
+        .shrink2(vec2(10.0 * scale, 2.0 * scale));
+    let split = rails.left() + rails.width() * 0.72;
+    let gutter = (12.0 * scale).min(rails.width() * 0.05);
+    let seek_rail = Rect::from_min_max(rails.min, pos2(split - gutter, rails.bottom()));
+    let volume_rail = Rect::from_min_max(pos2(split + gutter, rails.top()), rails.max);
+    let axis = |rail| compute_sp_slider_geometry(rail_art(rail), 0.0, scale).track;
+    let volume = audio.then(|| RailRange::from_readback(f64::from(s.player.volume()), 1.0)).flatten();
+    let seek_id = s.control(7);
+    let volume_id = s.control(8);
+    let (seek_focus, seek_pointer, seek) = edit_rail(
+        &mut s.seek_draft, &mut bp.focus, ui, seek_id, seek_rail, axis(seek_rail), clip, proof, timeline,
+    );
+    let (volume_focus, volume_pointer, changed_volume) = edit_rail(
+        &mut s.volume_draft, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, proof, volume,
+    );
+    if volume_pointer { s.seek_draft = None; }
+    let timestamp = if let Some(timeline) = timeline {
+        let shown = format!("{} / {}", playback_time(timeline.position), playback_time(timeline.duration));
+        if let Some(draft) = s.seek_draft {
+            let keys = if draft.input == RailInput::Keys { "  ← → · A" } else { "" };
+            format!("{shown}  →  {}{keys}", playback_time(draft.target))
+        } else {
+            shown
+        }
+    } else {
+        "–:– / –:–".into()
+    };
+    let audio_text = if let Some(volume) = volume {
+        let shown = format!("{} {}%", t!("Volume"), (volume.position * 100.0).round() as u32);
+        if let Some(draft) = s.volume_draft {
+            let keys = if draft.input == RailInput::Keys { "  ← → · A" } else { "" };
+            format!("{shown}  →  {}%{keys}", (draft.target * 100.0).round() as u32)
+        } else {
+            shown
+        }
+    } else if proof.is_some() {
+        format!("{} · {}", t!("Volume"), t!("Unavailable"))
+    } else {
+        t!("Volume").into()
+    };
+    draw_rail(&painter, seek_rail, scale, &timestamp, timeline, s.seek_draft, seek_focus, f.t.text);
+    draw_rail(&painter, volume_rail, scale, &audio_text, volume, s.volume_draft, volume_focus, f.t.text);
+
+    let play = if s.player.is_paused() || s.player.status() == video::Status::Ended { t!("Play") } else { t!("Pause") };
+    let mute = if s.player.muted() { t!("Unmute") } else { t!("Mute") };
+    let controls = [
+        (0, play, proof.is_some(), PlaybackAction::Toggle),
+        (1, "−5 s", timeline.is_some(), PlaybackAction::Seek(timeline.map_or(0.0, |t| t.shifted(t.position, -5.0)))),
+        (2, "+5 s", timeline.is_some(), PlaybackAction::Seek(timeline.map_or(0.0, |t| t.shifted(t.position, 5.0)))),
+        (5, mute, audio, PlaybackAction::Mute),
+        (3, t!("Back"), true, PlaybackAction::Back),
+    ];
+    bp.preferred = Some(s.control(0));
+    if s.preferred && proof.is_some() {
+        if !matches!(bp.focus.current, Some(id) if id == seek_id || id == volume_id) { restore_focus(&mut bp.focus, s.control(0)); }
+        s.preferred = false;
+    }
+    let mut action = if volume_pointer {
+        changed_volume.map(|v| PlaybackAction::Volume(v as f32))
+    } else if seek_pointer {
+        seek.map(PlaybackAction::Seek)
+    } else {
+        seek.map(PlaybackAction::Seek).or_else(|| changed_volume.map(|v| PlaybackAction::Volume(v as f32)))
+    };
+    let width = area.width() / controls.len() as f32;
+    for (i, (slot, label, enabled, command)) in controls.into_iter().enumerate() {
+        let left = area.left() + i as f32 * width;
+        let rect = Rect::from_min_max(pos2(left, center_y), pos2(left + width, area.bottom())).shrink(2.0 * scale);
+        let active = enabled && media_d01_visible(ui, rect, clip)
+            && (!seek_pointer && !volume_pointer && s.seek_draft.is_none() && s.volume_draft.is_none() || slot == 3);
+        let hit = shelf_hit(active, || bp.focus.item(ui, s.control(slot), rect, clip, Place::Page));
+        if active && hit.activated && !bp.focus.moved && (action.is_none() || slot == 3) {
+            action = Some(command);
+        }
+        if rect.is_positive() {
+            let kind = if active { Kind::Secondary } else { Kind::Muted };
+            paint::pill(ui, &f.t, rect, None, label, kind, &hit, scale, None);
+        }
+    }
+
     match action {
-        Some(0) if s.player.is_paused()||s.player.status()==video::Status::Ended=>s.player.play(),
-        Some(0)=>{let pos=s.player.position();s.player.pause();s.player.seek(pos);}
-        Some(1)|Some(2)=>{let delta=if action==Some(1){-5.0}else{5.0};
-            s.player.seek((s.player.position()+delta).clamp(0.0,s.player.duration()));}
-        Some(3)=>s.close(),
-        _=>{}
+        Some(PlaybackAction::Back) => s.close(),
+        Some(action) => {
+            // Do not commit a gesture after selection, owner, index proof
+            // or decode generation changed, even in the release frame.
+            if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
+                s.close();
+            } else {
+                match s.check_publication(ui.ctx(), Instant::now()) {
+                    Authorization::Ready => {
+                        let latest = s.player.local_decoded_frame().zip(s.verified)
+                            .map(|(frame, version)| FrameProof::from_frame(&frame, version));
+                        if proof.is_some() && latest == proof {
+                            s.playback_action(action);
+                        }
+                    }
+                    Authorization::Pending => { s.seek_draft = None; s.volume_draft = None; }
+                    Authorization::Revoked(reason) => s.stop(Some(reason)),
+                }
+            }
+        }
+        None => {}
     }
+
     // Renew even while paused, with no unbounded queue or hidden audio.
-    bp.media.local_player=Some(s);
+    bp.media.local_player = Some(s);
     ui.ctx().request_repaint_after(if authorized { Duration::from_millis(120) } else { SETTLE });
     true
 }
@@ -499,6 +895,68 @@ mod tests{
         }}}
         assert!(!can_offer(None,false));assert!(!can_offer(None,true));
     }
+    #[test]
+    fn w25_coder10_scrub_clamps_to_real_clock_and_rejects_unknown_or_invalid_bounds() {
+        let axis = Rect::from_min_max(pos2(10.0, 0.0), pos2(110.0, 4.0));
+        let t = RailRange::from_readback(18.0, 40.0).unwrap();
+        assert_eq!(t.position, 18.0);
+        assert_eq!(t.pointer_target(axis, 0.0), Some(0.0));
+        assert_eq!(t.pointer_target(axis, 60.0), Some(20.0));
+        assert_eq!(t.pointer_target(axis, 200.0), Some(40.0));
+        assert_eq!(t.pointer_target(axis, f32::NAN), None);
+        assert_eq!(t.pointer_target(Rect::ZERO, 0.0), None);
+        assert_eq!(t.shifted(2.0, -5.0), 0.0);
+        assert_eq!(t.shifted(38.0, 5.0), 40.0);
+        assert!(RailRange::from_readback(1.0, 0.0).is_none());
+        assert!(RailRange::from_readback(1.0, f64::INFINITY).is_none());
+        assert!(RailRange::from_readback(f64::NAN, 30.0).is_none());
+        assert_eq!(playback_time(3661.9), "01:01:01");
+    }
+
+    #[test]
+    fn w25_coder10_pointer_and_key_drafts_expire_on_ticket_epoch_or_index_change() {
+        let proof = FrameProof {
+            ticket: 11, decode_epoch: 3, verified: Version(1, 2, 3, 4, 5),
+        };
+        for input in [RailInput::Pointer, RailInput::Keys] {
+            let draft = RailDraft { proof, input, target: 15.0 };
+            assert_eq!(draft.current(Some(proof)).unwrap().target, 15.0);
+            assert!(draft.current(None).is_none());
+            assert!(draft.current(Some(FrameProof { ticket: 12, ..proof })).is_none());
+            assert!(draft.current(Some(FrameProof { decode_epoch: 4, ..proof })).is_none());
+            assert!(draft.current(Some(FrameProof { verified: Version(1, 2, 3, 4, 6), ..proof })).is_none());
+        }
+    }
+
+    #[test]
+    fn w25_coder10_deadline_rejects_even_an_otherwise_current_receipt() {
+        let before = Instant::now();
+        for limit in [INITIAL_CHECK_LIMIT, RECHECK_LIMIT] {
+            let deadline = before + limit;
+            assert_eq!(proof_before_deadline(before, deadline), Ok(()));
+            assert_eq!(proof_before_deadline(deadline, deadline), Err(PlaybackNotice::CheckTimedOut));
+            assert_eq!(proof_before_deadline(deadline + SETTLE, deadline), Err(PlaybackNotice::CheckTimedOut));
+        }
+    }
+
+    #[test]
+    fn w25_coder10_mkv_admission_requires_same_owner_app_path_and_manifest_container() {
+        let fixture = Fixture::new();
+        let mut asset = fixture.publication.asset.clone();
+        assert!(receipt_matches(&asset, 7, 11, &fixture.a));
+        let mkv = fixture.root.join("fixture.MKV");
+        asset.path = mkv.clone();
+        assert!(!receipt_matches(&asset, 7, 11, &mkv));
+        asset.container = RecordingAssetContainer::Matroska;
+        assert!(receipt_matches(&asset, 7, 11, &mkv));
+        assert!(receipt_matches(&asset, 7, 0, &mkv)); // Account-wide private gallery.
+        assert!(!receipt_matches(&asset, 8, 11, &mkv));
+        assert!(!receipt_matches(&asset, 7, 12, &mkv));
+        assert!(!receipt_matches(&asset, 0, 11, &mkv));
+        assert!(!receipt_matches(&asset, 7, 11, &fixture.root.join("other.mkv")));
+        assert!(preview_container(Path::new("external.webm")).is_none());
+    }
+
     // These fixtures are synthetic byte strings, not playable media. The
     // signed authority still reads real private manifests and hashes the FD.
     fn private_bytes(path: &Path, bytes: &[u8]) {

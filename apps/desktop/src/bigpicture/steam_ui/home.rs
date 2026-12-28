@@ -427,6 +427,113 @@ fn news_gesture(ui: &Ui, key: &str, clip: Rect, scale: f32) -> (bool, f32) {
     })
 }
 
+#[derive(Clone, Copy)]
+struct HomeRailInput {
+    key: &'static str,
+    row: Rect,
+    clip: Rect,
+    scroll: f32,
+    manual: bool,
+    moving: bool,
+    press_at: Option<Pos2>,
+    released: bool,
+    released_card: Option<Id>,
+}
+
+impl HomeRailInput {
+    #[allow(clippy::too_many_arguments)]
+    fn begin(
+        bp: &mut BigPicture, ui: &Ui, key: &'static str, row: Rect, clip: Rect,
+        content_w: f32, scale: f32, drag_scroll: bool,
+    ) -> Self {
+        let clip = row.intersect(clip).intersect(ui.clip_rect());
+        let (manual, delta) = news_gesture(ui, key, clip, scale);
+        let sc = bp.scroller(key);
+        if drag_scroll {
+            sc.target += delta;
+        }
+        sc.clamp(content_w, row.width());
+        let scroll = sc.pos;
+        let moving = sc.pos != sc.target;
+        let pointer_ok = !manual && !moving && ui.is_enabled() && ui.is_visible();
+        let (down, released, pressed) = ui.input(|i| {
+            let pressed = i.raw.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+                _ => None,
+            });
+            (i.pointer.primary_down(), i.pointer.primary_released(), pressed)
+        });
+        let frame = ui.ctx().cumulative_frame_nr();
+        let state_id = Self::pointer_id(ui, key);
+        let released_card = ui.ctx().data_mut(|d| {
+            let previous = d.get_temp::<(Id, u64)>(state_id)
+                .filter(|(_, last)| last.saturating_add(1) >= frame)
+                .map(|(id, _)| id);
+            if !pointer_ok || pressed.is_some() || released || !down {
+                d.remove::<(Id, u64)>(state_id);
+            } else if let Some(id) = previous {
+                d.insert_temp(state_id, (id, frame));
+            }
+            if pointer_ok && released && pressed.is_none() { previous } else { None }
+        });
+        Self {
+            key, row, clip, scroll, manual, moving,
+            press_at: pressed.filter(|_| pointer_ok), released, released_card,
+        }
+    }
+
+    fn pointer_id(ui: &Ui, key: &str) -> Id {
+        Id::unique(("bp-home-rail-press", ui.ctx().viewport_id(), key))
+    }
+
+    fn item(
+        self, bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect, margin: f32,
+    ) -> (super::super::focus::Hit, bool) {
+        let visible = rect.intersect(self.clip);
+        let offscreen_x = self.clip.width() > 0.0
+            && (rect.right() <= self.clip.left() || rect.left() >= self.clip.right());
+        let blocked = self.manual || self.moving;
+        let controller = bp.focus.controller_press_on(id);
+        let reveal_only = controller && (blocked || offscreen_x);
+        // Keep the existing focus registration, but consume a guarded A here:
+        // Focus::item otherwise turns an invisible press into a page move.
+        if reveal_only {
+            bp.focus.take_press();
+        }
+        let hit = bp.focus.item(ui, id, rect, if blocked { Rect::NOTHING } else { self.clip }, Place::Page);
+        if ui.is_enabled() && !self.manual
+            && (hit.focused && bp.focus.moved || reveal_only && offscreen_x)
+        {
+            let (left, width) = if self.clip.width() > 0.0 {
+                (self.clip.left(), self.clip.width())
+            } else {
+                (self.row.left(), self.row.width())
+            };
+            bp.scroller(self.key).reveal(rect.left() - left + self.scroll,
+                rect.right() - left + self.scroll, width, margin);
+        }
+        let press_inside = visible.is_positive()
+            && self.press_at.is_some_and(|pos| visible.contains(pos));
+        let pointer = hit.response.as_ref().is_some_and(|response| {
+            if !self.released && press_inside && response.is_pointer_button_down_on() {
+                let frame = ui.ctx().cumulative_frame_nr();
+                let state_id = Self::pointer_id(ui, self.key);
+                ui.ctx().data_mut(|d| d.insert_temp(state_id, (id, frame)));
+            }
+            response.clicked_by(egui::PointerButton::Primary)
+                && (self.released_card == Some(id) || self.released && press_inside)
+                && response.interact_pointer_pos().is_some_and(|pos| visible.contains(pos))
+        });
+        let open = ui.is_enabled() && ui.is_visible() && !blocked && visible.is_positive()
+            && hit.activated && (controller || pointer);
+        (hit, open)
+    }
+
+    fn finish(self, bp: &mut BigPicture, ui: &Ui, content_w: f32) {
+        advance_horizontal_scroller(bp.scroller(self.key), ui, self.clip, content_w, self.row.width());
+    }
+}
+
 fn home_touch_slop(scale: f32) -> f32 {
     8.0 * scale.max(0.5)
 }
@@ -3565,22 +3672,18 @@ fn news_continuation(
     } else {
         (rail.card_w, 138.0 * s, rail.gap)
     };
-    let row_clip = Rect::from_min_size(pos2(rail.left, top + heading_h), vec2(rail.width, ch)).intersect(clip);
-    let (dragged, delta) = news_gesture(ui, key, row_clip, s);
-    bp.scroller(key).target += delta;
-    let scroll = bp.scroller(key).pos;
+    let row = Rect::from_min_size(pos2(rail.left, top + heading_h), vec2(rail.width, ch));
+    let content_w = (cards.len() as f32 * (cw + card_gap) - card_gap).max(0.0);
+    let input = HomeRailInput::begin(bp, ui, key, row, clip, content_w, s, true);
     let mut action = None;
     for (i, card) in cards.iter().enumerate() {
         let offset = i as f32 * (cw + card_gap);
-        let rect = Rect::from_min_size(pos2(rail.left + offset - scroll, top + heading_h), vec2(cw, ch));
-        let hit = bp.focus.item(ui, Id::unique((key, card.app_id)), rect, if dragged { Rect::NOTHING } else { clip }, Place::Page);
+        let rect = Rect::from_min_size(pos2(rail.left + offset - input.scroll, top + heading_h), vec2(cw, ch));
+        let (hit, open) = input.item(bp, ui, Id::unique((key, card.app_id)), rect, 16.0 * s);
         if let Some(r) = &hit.response {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &card.title));
         }
-        if hit.focused && bp.focus.moved {
-            bp.scroller(key).reveal(offset, offset + cw, rail.width, 16.0 * s);
-        }
-        if ui.is_enabled() && hit.activated && action.is_none() {
+        if open && action.is_none() {
             action = Some(if card.owned_play_next { HomeAction::OpenGame(card.app_id) }
                 else { HomeAction::OpenStoreApp(card.app_id) });
         }
@@ -3654,9 +3757,7 @@ fn news_continuation(
                 SpPalette::LABEL_SUBTEXT, cw - 2.0 * inset);
         }
     }
-    let content_w = (cards.len() as f32 * (cw + card_gap) - card_gap).max(0.0);
-    let row = Rect::from_min_size(pos2(rail.left, top + heading_h), vec2(rail.width, ch)).intersect(clip);
-    advance_horizontal_scroller(bp.scroller(key), ui, row, content_w, rail.width);
+    input.finish(bp, ui, content_w);
     (heading_h + ch, action)
 }
 
@@ -3714,29 +3815,22 @@ fn draw_whats_new_panel(
     } else {
         None
     };
-    let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
-    let (dragged, delta) = news_gesture(ui, "articles", row_rect.intersect(clip), s);
-    bp.scroller("steam-home-news").target += delta;
-    let scroll_x = bp.scroller("steam-home-news").pos;
+    let row = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
+    let content_w = (model.news.len() as f32 * (card_w + gap) - gap).max(0.0);
+    let input = HomeRailInput::begin(bp, ui, "steam-home-news", row, clip, content_w, s, true);
     let mut action = None;
     for (i, item) in model.news.iter().enumerate() {
         let local_x = i as f32 * (card_w + gap);
-        let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, top), vec2(card_w, card_h));
+        let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, top), vec2(card_w, card_h));
         let id = news_card_id(live.as_ref(), item);
-        let hit = bp.focus.item(ui, id, rect, if dragged { Rect::NOTHING } else { clip }, Place::Page);
+        let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
         if odin && let Some(r) = &hit.response {
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &item.title));
         }
-        if hit.focused {
-            if bp.focus.moved {
-                bp.scroller("steam-home-news")
-                    .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
-            }
-        }
-        if ui.is_enabled() && hit.activated && action.is_none() {
-            if let Some(gid) = live.as_ref().and_then(|observation| verified_news_gid(observation, item)) {
-                super::super::screens::record_home_news_intent(ui.ctx(), item.app_id, item.post_index, gid);
-            }
+        if open && action.is_none()
+            && let Some(gid) = live.as_ref().and_then(|observation| verified_news_gid(observation, item))
+        {
+            super::super::screens::record_home_news_intent(ui.ctx(), item.app_id, item.post_index, gid);
             action = Some(HomeAction::OpenNews(item.app_id, item.post_index));
         }
 
@@ -3890,8 +3984,7 @@ fn draw_whats_new_panel(
         }
     }
 
-    let content_w = (model.news.len() as f32 * (card_w + gap) - gap).max(0.0);
-    advance_horizontal_scroller(bp.scroller("steam-home-news"), ui, row_rect.intersect(clip), content_w, width);
+    input.finish(bp, ui, content_w);
     let error_h = live.as_ref().filter(|v| v.failed || !v.online && model.news_loading).map_or(0.0, |v|
         paint_news_status(bp, ui, left, top + card_h + 8.0 * s, width, clip, v, s) + 8.0 * s);
     (card_h + date_h + error_h, action)
@@ -3938,18 +4031,16 @@ fn draw_home_friend_favorites(
     let card_w = (206.0 * s).min(width);
     let card_h = 62.0 * s;
     let gap = 10.0 * s;
-    let scroller = "steam-home-friends-favorites";
-    let scroll = bp.scroller(scroller).pos;
+    let row = Rect::from_min_size(pos2(left,y), vec2(width,card_h));
+    let content_w = favorites.len() as f32 * (card_w + gap) - gap;
+    let input = HomeRailInput::begin(bp, ui, "steam-home-friends-favorites", row, clip, content_w, s, false);
     let mut action = None;
     for (i, favorite) in favorites.iter().enumerate() {
         let local_x = i as f32 * (card_w + gap);
-        let rect = Rect::from_min_size(pos2(left+local_x-scroll, y), vec2(card_w, card_h));
+        let rect = Rect::from_min_size(pos2(left+local_x-input.scroll, y), vec2(card_w, card_h));
         let id = favorite.id();
-        let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
-        if hit.focused && bp.focus.moved {
-            bp.scroller(scroller).reveal(local_x, local_x+card_w, width, gap);
-        }
-        if hit.activated && action.is_none() {
+        let (hit, open) = input.item(bp, ui, id, rect, gap);
+        if open && action.is_none() {
             bp.focus.current = Some(id);
             action = Some(HomeAction::OpenFriend(favorite.card.steam_id));
         }
@@ -3978,9 +4069,7 @@ fn draw_home_friend_favorites(
             paint_news_entry_border(&p, rect, clip, s, true);
         }
     }
-    let row = Rect::from_min_size(pos2(left,y), vec2(width,card_h));
-    let content_w = favorites.len() as f32 * (card_w + gap) - gap;
-    advance_horizontal_scroller(bp.scroller(scroller), ui, row.intersect(clip), content_w, width);
+    input.finish(bp, ui, content_w);
     (32.0*s + card_h + 24.0*s, action)
 }
 
@@ -4106,17 +4195,15 @@ fn draw_friends_panel_calibrated(
         let card_w = 206.0 * css;
         let card_h = 62.0 * css;
         let gap = 10.0 * css;
-        let scroll_x = bp.scroller("steam-home-friends-online").pos;
+        let row = Rect::from_min_size(pos2(left, cursor_y), vec2(width, card_h));
+        let content_w = (online_only.len() as f32 * (card_w + gap) - gap).max(0.0);
+        let input = HomeRailInput::begin(bp, ui, "steam-home-friends-online", row, clip, content_w, css, false);
         for (i, friend) in online_only.iter().enumerate() {
             let local_x = i as f32 * (card_w + gap);
-            let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, cursor_y), vec2(card_w, card_h));
+            let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, cursor_y), vec2(card_w, card_h));
             let id = home_friend_row_id(friend);
-            let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
-            if hit.focused && bp.focus.moved {
-                bp.scroller("steam-home-friends-online")
-                    .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
-            }
-            if hit.activated && action.is_none() {
+            let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
+            if open && action.is_none() {
                 bp.focus.current = Some(id);
                 action = Some(HomeAction::OpenFriend(friend.steam_id));
             }
@@ -4162,15 +4249,7 @@ fn draw_friends_panel_calibrated(
                 paint_news_entry_border(p, rect, clip, css, true);
             }
         }
-        let content_w = (online_only.len() as f32 * (card_w + gap) - gap).max(0.0);
-        let row_rect = Rect::from_min_size(pos2(left, cursor_y), vec2(width, card_h));
-        advance_horizontal_scroller(
-            bp.scroller("steam-home-friends-online"),
-            ui,
-            row_rect.intersect(clip),
-            content_w,
-            width,
-        );
+        input.finish(bp, ui, content_w);
         cursor_y += card_h + if playing.is_empty() { 0.0 } else { 24.0 * css };
     }
 
@@ -4191,17 +4270,15 @@ fn draw_friends_panel_calibrated(
         let card_w = 378.0 * css;
         let card_h = 152.0 * css;
         let gap = 10.0 * css;
-        let scroll_x = bp.scroller("steam-home-friends").pos;
+        let row = Rect::from_min_size(pos2(left, cursor_y), vec2(width, card_h));
+        let content_w = (playing.len() as f32 * (card_w + gap) - gap).max(0.0);
+        let input = HomeRailInput::begin(bp, ui, "steam-home-friends", row, clip, content_w, css, false);
         for (i, &(friend, count)) in playing.iter().enumerate() {
             let local_x = i as f32 * (card_w + gap);
-            let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, cursor_y), vec2(card_w, card_h));
+            let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, cursor_y), vec2(card_w, card_h));
             let id = home_friend_row_id(friend);
-            let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
-            if hit.focused && bp.focus.moved {
-                bp.scroller("steam-home-friends")
-                    .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
-            }
-            if hit.activated && action.is_none() {
+            let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
+            if open && action.is_none() {
                 bp.focus.current = Some(id);
                 action = Some(home_friend_game_action(friend));
             }
@@ -4294,15 +4371,7 @@ fn draw_friends_panel_calibrated(
                 paint_news_entry_border(p, rect, clip, css, true);
             }
         }
-        let content_w = (playing.len() as f32 * (card_w + gap) - gap).max(0.0);
-        let row_rect = Rect::from_min_size(pos2(left, cursor_y), vec2(width, card_h));
-        advance_horizontal_scroller(
-            bp.scroller("steam-home-friends"),
-            ui,
-            row_rect.intersect(clip),
-            content_w,
-            width,
-        );
+        input.finish(bp, ui, content_w);
         cursor_y += card_h;
     }
 
@@ -4335,24 +4404,20 @@ fn draw_friends_panel(
     let gap = SpMetrics::CAROUSEL_CARD_GAP * s;
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
 
-    let scroll_x = bp.scroller("steam-home-friends").pos;
     let mut action = None;
     let rows = home_playing_groups(&model.friends).into_iter()
         .chain(model.friends.iter().filter(|f| !f.in_game && f.game_app_id.is_none_or(|app| app == 0))
             .map(|f| (f, 1)))
         .collect::<Vec<_>>();
+    let row = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
+    let content_w = (rows.len() as f32 * (card_w + gap) - gap).max(0.0);
+    let input = HomeRailInput::begin(bp, ui, "steam-home-friends", row, clip, content_w, s, false);
     for (i, &(friend, count)) in rows.iter().enumerate() {
         let local_x = i as f32 * (card_w + gap);
-        let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, top), vec2(card_w, card_h));
+        let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, top), vec2(card_w, card_h));
         let id = home_friend_row_id(friend);
-        let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
-        if hit.focused {
-            if bp.focus.moved {
-                bp.scroller("steam-home-friends")
-                    .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
-            }
-        }
-        if hit.activated && action.is_none() {
+        let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
+        if open && action.is_none() {
             bp.focus.current = Some(id);
             action = Some(home_friend_game_action(friend));
         }
@@ -4450,9 +4515,7 @@ fn draw_friends_panel(
         }
     }
 
-    let content_w = (rows.len() as f32 * (card_w + gap) - gap).max(0.0);
-    let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
-    advance_horizontal_scroller(bp.scroller("steam-home-friends"), ui, row_rect, content_w, width);
+    input.finish(bp, ui, content_w);
     (card_h, action)
 }
 
@@ -4579,19 +4642,17 @@ fn draw_recommended_panel_calibrated(
     let meta_h = 49.0 * css;
     let card_h = img_h + meta_h;
     let gap = 12.0 * css;
-    let scroll_x = bp.scroller("steam-home-recommended").pos;
+    let row = Rect::from_min_size(pos2(left, row_top), vec2(width, card_h));
+    let content_w = (model.recommended.len() as f32 * (card_w + gap) - gap).max(0.0);
+    let input = HomeRailInput::begin(bp, ui, "steam-home-recommended", row, clip, content_w, css, false);
     let mut action = None;
 
     for (i, rec) in model.recommended.iter().enumerate() {
         let local_x = i as f32 * (card_w + gap);
-        let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, row_top), vec2(card_w, card_h));
+        let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, row_top), vec2(card_w, card_h));
         let id = Id::unique(("bp-steam-home-rec", rec.app_id, rec.owned_play_next));
-        let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
-        if hit.focused && bp.focus.moved {
-            bp.scroller("steam-home-recommended")
-                .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
-        }
-        if hit.activated && action.is_none() {
+        let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
+        if open && action.is_none() {
             action = Some(if rec.owned_play_next {
                 HomeAction::OpenGame(rec.app_id)
             } else {
@@ -4648,15 +4709,7 @@ fn draw_recommended_panel_calibrated(
         }
     }
 
-    let content_w = (model.recommended.len() as f32 * (card_w + gap) - gap).max(0.0);
-    let row_rect = Rect::from_min_size(pos2(left, row_top), vec2(width, card_h));
-    advance_horizontal_scroller(
-        bp.scroller("steam-home-recommended"),
-        ui,
-        row_rect.intersect(clip),
-        content_w,
-        width,
-    );
+    input.finish(bp, ui, content_w);
     (row_top - top + card_h, action)
 }
 
@@ -4686,20 +4739,16 @@ fn draw_recommended_panel(
     let gap = SpMetrics::CAROUSEL_CARD_GAP * s;
     let cr = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
 
-    let scroll_x = bp.scroller("steam-home-recommended").pos;
+    let row = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
+    let content_w = (model.recommended.len() as f32 * (card_w + gap) - gap).max(0.0);
+    let input = HomeRailInput::begin(bp, ui, "steam-home-recommended", row, clip, content_w, s, false);
     let mut action = None;
     for (i, rec) in model.recommended.iter().enumerate() {
         let local_x = i as f32 * (card_w + gap);
-        let rect = Rect::from_min_size(pos2(left + local_x - scroll_x, top), vec2(card_w, card_h));
+        let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, top), vec2(card_w, card_h));
         let id = Id::unique(("bp-steam-home-rec", rec.app_id, rec.owned_play_next));
-        let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
-        if hit.focused {
-            if bp.focus.moved {
-                bp.scroller("steam-home-recommended")
-                    .reveal(local_x, local_x + card_w, width, card_w * 0.35 + gap);
-            }
-        }
-        if hit.activated && action.is_none() {
+        let (hit, open) = input.item(bp, ui, id, rect, card_w * 0.35 + gap);
+        if open && action.is_none() {
             action = Some(if rec.owned_play_next {
                 HomeAction::OpenGame(rec.app_id)
             } else {
@@ -4767,15 +4816,7 @@ fn draw_recommended_panel(
         }
     }
 
-    let content_w = (model.recommended.len() as f32 * (card_w + gap) - gap).max(0.0);
-    let row_rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
-    advance_horizontal_scroller(
-        bp.scroller("steam-home-recommended"),
-        ui,
-        row_rect,
-        content_w,
-        width,
-    );
+    input.finish(bp, ui, content_w);
     (card_h, action)
 }
 
@@ -4990,6 +5031,157 @@ mod tests {
         sync_home_backdrop(&ctx, &mut current, None);
         assert!(current.is_none());
         assert!(ctx.data(|d| d.get_temp::<HomeBackdropLru>(id)).is_none());
+    }
+
+    fn w25_news_fixture(model: &mut HomeModel) -> HomeNewsLive {
+        let articles = model.news.iter_mut().map(|card| {
+            if card.gid.is_empty() {
+                card.gid = format!("fixture-{}-{}", card.app_id, card.post_index);
+            }
+            (card.app_id, card.post_index, card.gid.clone())
+        }).collect();
+        HomeNewsLive {
+            scope_valid: true, online: true, pending: false, failed: false, exhausted: false,
+            owner: 1, country: "us".into(), language: "english", articles,
+        }
+    }
+
+    #[test]
+    fn w25_home_rail_pad_reveals_horizontal_edge_then_requires_fresh_a() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+        let row = Rect::from_min_size(pos2(100.0, 100.0), vec2(240.0, 80.0));
+        let key = "fixture-w25-edge";
+        let id = Id::unique("fixture-w25-card");
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(id);
+        let draw = |bp: &mut BigPicture, a, clip| {
+            let mut result = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(clip);
+                bp.focus.begin(ui, None, a);
+                let input = HomeRailInput::begin(bp, ui, key, row, screen, 480.0, 1.0, true);
+                let rect = Rect::from_min_size(pos2(row.left() - input.scroll, row.top()), vec2(100.0, 80.0));
+                let (hit, open) = input.item(bp, ui, id, rect, 0.0);
+                result = Some((hit.response.is_some(), open, bp.focus.moved));
+                input.finish(bp, ui, 480.0);
+            }).textures_delta.clear();
+            result.unwrap()
+        };
+        for offset in [130.0, 100.0] {
+            bp.scroller(key).pos = offset;
+            bp.scroller(key).target = offset;
+            bp.scroller("fixture-w25-other-rail").target = 35.0;
+            assert_eq!(draw(&mut bp, true, screen), (false, false, false));
+            assert_eq!(bp.scroller(key).target, 0.0);
+            assert_eq!(bp.scroller("fixture-w25-other-rail").target, 35.0);
+            assert_eq!(bp.focus.current, Some(id));
+            assert_eq!(draw(&mut bp, false, screen), (true, false, false));
+            assert_eq!(draw(&mut bp, true, screen), (true, true, false));
+        }
+
+        let inner_clip = Rect::from_min_max(pos2(200.0, 0.0), screen.max);
+        assert_eq!(draw(&mut bp, true, inner_clip), (false, false, false), "parent clip wins at exact edge");
+        let inner_overlap = Rect::from_min_max(pos2(199.0, 0.0), screen.max);
+        assert_eq!(draw(&mut bp, true, inner_overlap), (true, true, false), "positive visible area after settling");
+
+        bp.scroller(key).target = 50.0;
+        assert_eq!(draw(&mut bp, true, screen), (false, false, false), "inertia is not activation");
+        assert_eq!(draw(&mut bp, false, screen), (true, false, false));
+        assert_eq!(draw(&mut bp, true, screen), (true, true, false));
+    }
+
+    #[test]
+    fn w25_home_rail_touch_drops_drag_release_and_reordered_card_click() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+        let row = Rect::from_min_size(pos2(100.0, 100.0), vec2(240.0, 80.0));
+        let key = "fixture-w25-touch";
+        let a = Id::unique("fixture-w25-touch-a");
+        let b = Id::unique("fixture-w25-touch-b");
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(a);
+        let draw = |bp: &mut BigPicture, ids: [Id; 2], time, events, press| {
+            let mut opened = None;
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, press);
+                let input = HomeRailInput::begin(bp, ui, key, row, screen, 480.0, 1.0, true);
+                for (i, id) in ids.into_iter().enumerate() {
+                    let x = row.left() + i as f32 * 120.0 - input.scroll;
+                    let rect = Rect::from_min_size(pos2(x, row.top()), vec2(100.0, 80.0));
+                    if input.item(bp, ui, id, rect, 0.0).1 { opened = Some(id); }
+                }
+                input.finish(bp, ui, 480.0);
+            }).textures_delta.clear();
+            opened
+        };
+        let p = pos2(150.0, 135.0);
+        let q = pos2(115.0, 135.0);
+        let button = |pos, pressed| {
+            vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        assert_eq!(draw(&mut bp, [a, b], 1.0, vec![], false), None);
+        assert_eq!(draw(&mut bp, [a, b], 1.1, button(p, true), false), None);
+        assert_eq!(draw(&mut bp, [b, a], 1.2, button(p, false), false), None);
+        assert_eq!(draw(&mut bp, [b, a], 1.3, button(p, true), false), None);
+        assert_eq!(draw(&mut bp, [b, a], 1.4, vec![egui::Event::PointerMoved(q)], true), None);
+        assert_eq!(draw(&mut bp, [b, a], 1.5, button(q, false), false), None);
+        assert!(bp.scroller(key).pos > 0.0, "drag still scrolls its original rail");
+        assert_eq!(draw(&mut bp, [b, a], 1.6, vec![], false), None);
+        assert_eq!(draw(&mut bp, [b, a], 1.7, button(q, true), false), None);
+        assert_eq!(draw(&mut bp, [b, a], 1.8, button(q, false), false), Some(b));
+        assert_eq!(draw(&mut bp, [b, a], 1.9, vec![], false), None);
+    }
+
+    #[test]
+    fn w25_home_article_reorder_uses_focused_gid_and_never_opens_old_index() {
+        let ctx = egui::Context::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 500.0));
+        let rail = NewsRail::calibrated(40.0, 260.0, 1.0);
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let mut second = model.news[0].clone();
+        second.post_index = 1;
+        model.news.push(second);
+        let live = w25_news_fixture(&mut model);
+        let id = news_card_id(Some(&live), &model.news[0]);
+        assert_ne!(id, news_card_id(Some(&live), &model.news[1]));
+        ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live));
+        let mut bp = BigPicture::default();
+        bp.focus.current = Some(id);
+        bp.scroller("steam-home-news").pos = rail.card_w + rail.gap;
+        bp.scroller("steam-home-news").target = rail.card_w + rail.gap;
+        let draw = |bp: &mut BigPicture, model: &HomeModel, press| {
+            let mut action = None;
+            ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, press);
+                (_, action) = draw_whats_new_panel(rail, bp, ui, 60.0, view, model, true, 1.0);
+            }).textures_delta.clear();
+            action
+        };
+        assert_eq!(draw(&mut bp, &model, true), None, "offscreen A only reveals");
+        assert_eq!(bp.scroller("steam-home-news").target, 0.0);
+        model.news.swap(0, 1);
+        model.news[0].post_index = 0;
+        model.news[1].post_index = 1;
+        let live = w25_news_fixture(&mut model);
+        assert_eq!(id, news_card_id(Some(&live), &model.news[1]));
+        ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live));
+        assert_eq!(draw(&mut bp, &model, false), None, "no deferred first A");
+        assert_eq!(draw(&mut bp, &model, true), None, "the reordered card is offscreen again");
+        assert_eq!(draw(&mut bp, &model, false), None, "reveal does not leave an intent");
+        assert_eq!(draw(&mut bp, &model, true), Some(HomeAction::OpenNews(model.news[1].app_id, 1)));
+        assert_eq!(draw(&mut bp, &model, false), None, "one authorized press");
+        model.news[1].gid = "unobserved-replacement".into();
+        let current = home_news_live(&ctx);
+        bp.focus.current = Some(news_card_id(current.as_ref(), &model.news[1]));
+        assert_eq!(draw(&mut bp, &model, true), None, "a visible but unverified news row cannot open");
     }
 
     #[test]
@@ -8407,8 +8599,10 @@ mod tests {
             let mut model = sample_home_model(HomeTab::WhatsNew);
             model.news[0].summary = summary.into();
             model.news[0].post_index = 9;
+            let live = w25_news_fixture(&mut model);
             let post = &model.news[0];
-            let id = Id::unique(("bp-news", post.app_id, post.post_index));
+            let id = news_card_id(Some(&live), post);
+            ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live));
             let bands = banded.then(|| gap16::NewsBands::fit(1920.0, 1.0).unwrap());
             let rail = NewsRail::layout(54.0, 1812.0, 1.5, odin.then_some(view), bands);
             let mut action = None;
@@ -8547,10 +8741,11 @@ mod tests {
     fn w196_gap16_home_news_routes_real_items_and_never_invents_an_event() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0,76.0),pos2(1920.0,1004.0));
-        let model = sample_home_model(HomeTab::WhatsNew);
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let live = w25_news_fixture(&mut model);
         let first = &model.carousel[0];
         let post = &model.news[0];
-        let post_id = Id::unique(("bp-news", post.app_id, post.post_index));
+        let post_id = news_card_id(Some(&live), post);
         for (id, expected, offset, anchor) in [
             (first.focus_id, HomeAction::OpenGame(first.app_id), 0.0, false),
             (HomeTab::WhatsNew.id(), HomeAction::SelectTab(HomeTab::WhatsNew), 820.0, true),
@@ -8558,6 +8753,7 @@ mod tests {
             (post_id, HomeAction::OpenNews(post.app_id,post.post_index), 820.0, false),
         ] {
             let ctx=egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
             let mut bp=BigPicture::default();
             let mut action=None;
             let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() },|ui| {
@@ -9223,10 +9419,12 @@ mod tests {
                 if empty {
                     model.carousel.clear();
                 }
+                let live = w25_news_fixture(&mut model);
+                ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
                 let (id, expected) = match tab {
                     HomeTab::WhatsNew => {
                         let n = &model.news[0];
-                        (Id::unique(("bp-news", n.app_id, n.post_index)), HomeAction::OpenNews(n.app_id, n.post_index))
+                        (news_card_id(Some(&live), n), HomeAction::OpenNews(n.app_id, n.post_index))
                     }
                     HomeTab::Friends => {
                         let f = &model.friends[0];
@@ -9245,7 +9443,7 @@ mod tests {
                         bp.focus.current = Some(id);
                         bp.focus.begin(ui, None, true);
                         (_, action) = draw_inner(&mut bp, ui, HomeDrawInput {
-                            view: screen, top: 40.0, scale: 1.0, now: 0.0,
+                            view: screen, top: if empty { 40.0 } else { -280.0 }, scale: 1.0, now: 0.0,
                             lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck, reduced_motion: true,
                             odin_recents: false,
                         }, &model);
@@ -9663,11 +9861,13 @@ mod tests {
             if empty_recents {
                 model.carousel.clear();
             }
+            let live = w25_news_fixture(&mut model);
+            ctx.data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
             let (card, expected) = match tab {
                 HomeTab::WhatsNew => {
                     let news = &model.news[0];
                     (
-                        Id::unique(("bp-news", news.app_id, news.post_index)),
+                        news_card_id(Some(&live), news),
                         HomeAction::OpenNews(news.app_id, news.post_index),
                     )
                 }
