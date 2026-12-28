@@ -2991,8 +2991,8 @@ fn w41_linked_article_keeps_unicode_ranges_and_wraps_without_caption_url_inferen
         assert_eq!(job.text.chars().skip(span.start).take(span.end - span.start).collect::<String>(), long);
         assert!(job.wrap.break_anywhere && job.wrap.max_rows == usize::MAX && job.wrap.overflow_character.is_none());
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("fixture")));
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("fixture")));
             let galley = p.layout_job(job.clone());
             let rects = article_link_rects(&galley, egui::Pos2::ZERO, span);
             assert!(rects.len() > 1);
@@ -3981,7 +3981,7 @@ mod tests {
 
     // Inspect the private channel, not an actor/service or a user's queue.
     fn w42_discovery_skip_request(
-        store: &mut Store,
+        store: &mut super::Store,
         state: &client::State,
         tx: &tokio::sync::mpsc::UnboundedSender<client::Command>,
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<client::Command>,

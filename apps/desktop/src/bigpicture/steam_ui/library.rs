@@ -716,7 +716,7 @@ fn record_nested_collection_action(
         ui.data_mut(|data| { data.remove::<NestedCollectionReturn>(slot); });
     } else if let Some((key, _)) = model.drilled_collection.as_ref() {
         let member_hop = matches!(action, Some(LibraryAction::OpenGame(_) | LibraryAction::OpenShortcut { .. }));
-        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let member_hop = member_hop || matches!(action, Some(LibraryAction::OpenCollectionMember { .. }));
         if member_hop {
             ui.data_mut(|data| {
