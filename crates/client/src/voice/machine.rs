@@ -1686,9 +1686,17 @@ mod tests {
         assert!(notice(&mut m,Notice::UserJoined{voice_chat:77,user:OTHER}).is_empty());
         assert!(m.state().call.unwrap().people.iter().any(|p|p.steam_id==OTHER));
         op(&mut m,VoiceOp::Leave);
-        in_room(&mut m);
+        assert_eq!(op(&mut m,VoiceOp::JoinRoom{group:10,room:20}),[Action::Connect]);
+        assert_eq!(link_up(&mut m),[Action::JoinRoom{group:10,room:20}]);
+        assert_eq!(reply(&mut m,Reply::Joined(Ok(78))),[Action::Report{voice_chat:78,session:SESSION}]);
+        reply(&mut m,Reply::Reported(Ok(())));
         assert_ne!(m.call_scope(),Some(call));
+        // Actual fresh service chat identity, not merely the same room name.
         assert!(notice(&mut m,Notice::UserJoined{voice_chat:77,user:FRIEND}).is_empty());
+        assert!(notice(&mut m,Notice::Status{voice_chat:77,user:FRIEND,muted:true,deaf:true,no_mic:true}).is_empty());
+        assert!(notice(&mut m,Notice::Ended{voice_chat:77}).is_empty());
+        assert!(!m.state().call.unwrap().people.iter().any(|p|p.steam_id==FRIEND));
+        assert!(notice(&mut m,Notice::UserJoined{voice_chat:78,user:FRIEND}).is_empty());
         assert!(m.state().call.unwrap().people.iter().any(|p|p.steam_id==FRIEND));
         assert!(!m.microphone_authorized());
     }
