@@ -4,6 +4,7 @@ No compositor, device or compilation. C integration is checked by the pinned
 rotation workflow; these cases do not imply a live runtime/presentation PASS.
 """
 from pathlib import Path
+import re
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -88,9 +89,33 @@ class Scaling(unittest.TestCase):
                       "output_destroy","buffer_destroy","lost_unmap","lost_configure","geometry_same(in)",
                       "wlr_scene_node_coords","in->sample","output->wlr_output->commit_seq",
                       "odin_scaling_commit(output, true)","odin_scaling_commit(output, false)",
-                      "revoke(in, SCOPE_LOST, false)"):
+                      "scaling_revoke_lease(in, SCOPE_LOST, false)"):
             self.assertIn(token,p)
         self.assertNotIn("wlr_pointer_constraint_v1_send_deactivated",p)
+    def test_scaling_translation_unit_dependencies(self):
+        # Inspect the real C added by the patch, not a parallel reference stub.
+        p = PATCH.read_text(encoding="utf8")
+        section = p.split("+++ b/sway/game_scaling.c\n", 1)[1].split("\ndiff --git ", 1)[0]
+        header, body = section.split("\n", 1)
+        hunk = re.fullmatch(r"@@ -0,0 \+1,(\d+) @@", header)
+        self.assertIsNotNone(hunk)
+        additions = body.splitlines()
+        self.assertEqual(int(hunk[1]), len(additions))
+        self.assertTrue(all(line.startswith("+") for line in additions))
+        source = "\n".join(line[1:] for line in additions)
+        fields = source.split("struct scaling {\n", 1)[1].split("\n};", 1)[0]
+        with self.subTest("app identity declared in the lease"):
+            declarations = re.findall(r"^\s*uint32_t ([^;]+);", fields, re.MULTILINE)
+            self.assertTrue(any("app" in names.split(", ") for names in declarations))
+            self.assertTrue("in->app = app;" in source, "observe must retain the app id")
+        with self.subTest("libc revoke is not shadowed"):
+            self.assertIsNone(re.search(r"\brevoke\s*\(", source))
+            self.assertTrue("scaling_revoke_lease(active, SCOPE_LOST, true);" in source)
+        with self.subTest("cursor member access has its complete type"):
+            self.assertTrue("#include <wlr/types/wlr_cursor.h>" in source.splitlines(), "cursor type is incomplete")
+            self.assertTrue("in->seat->cursor->cursor->x" in source)
+            self.assertTrue("in->seat->cursor->cursor->y" in source)
+
     def test_packaging(self):
         y=(ROOT/".github/workflows/odin3-rotation.yml").read_text(encoding="utf8")
         self.assertLess(y.index('input-apply.log'),y.index('scaling-apply.log'))
