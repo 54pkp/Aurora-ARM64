@@ -2253,6 +2253,30 @@ mod popup_policy_tests {
     }
 
     #[test]
+    fn w47_mixed_toast_burst_preserves_source_order_and_original_deadlines() {
+        let make = |kind, at, title: &str| {
+            Toast::preview(kind, at, false, || (title.to_owned(), String::new()))
+        };
+        let mut cards = vec![
+            make(ToastKind::Steam(24, 41), 1.0, "Synthetic Steam inbox receipt"),
+            make(ToastKind::DownloadComplete, 1.125, "Synthetic download receipt"),
+            make(ToastKind::Feedback, 1.25, "Synthetic saved replay receipt"),
+        ];
+        crate::shell::coalesce_feedback(&mut cards, 2.0);
+        let reverse: Vec<_> = cards.iter().rev().map(|receipt| receipt.title.as_str()).collect();
+        assert_eq!(reverse, ["Synthetic saved replay receipt", "Synthetic download receipt", "Synthetic Steam inbox receipt"]);
+        assert_eq!(cards.iter().map(|receipt| receipt.until).collect::<Vec<_>>(), [6.0, 6.125, 6.25]);
+
+        // Concealing and later revealing a render slot cannot issue or renew a receipt.
+        assert_eq!(crate::shell::steam_notice_elapsed_ms(&cards[2], 6.125), Some(4875));
+        crate::shell::coalesce_feedback(&mut cards, 6.125);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].until, 6.25);
+        retire_login_notices(&mut cards, &mut Vec::new(), &Event::LoginCancelled);
+        assert!(cards.is_empty());
+    }
+
+    #[test]
     fn w37_login_epoch_retires_old_toasts_and_queued_notification_navigation() {
         use crate::bigpicture::steam_ui::VoiceNoticeKey;
         use extensions::Action;
@@ -8854,9 +8878,23 @@ impl eframe::App for SteamApp {
         };
         self.refresh_popups();
         let notice_rect = self.root_notice(&ctx);
-        crate::shell::toasts(
-            self, &ctx, toast_bottom_inset, toast_scale, toast_steam_skin, notice_rect,
-        );
+        // Only the ordinary Steam launcher is eligible for the measured
+        // overflow fallback; sign-in, the desktop, and ROOT banner collisions
+        // retain the existing renderer and exclusion rules.
+        let handled_launcher_toasts = toast_steam_skin && signed_in && notice_rect.is_none() && {
+            if let Some(message) = crate::links::take_page_error(&ctx) {
+                tracing::warn!(error = %message, "Page link error");
+                self.toast(ctx.input(|i| i.time), crate::builtin::library::format_generic_io_error(&message), "");
+            }
+            crate::bigpicture::steam_skin_overlay::handle_launcher_toast_overflow(
+                self, &ctx, toast_bottom_inset, toast_scale,
+            )
+        };
+        if !handled_launcher_toasts {
+            crate::shell::toasts(
+                self, &ctx, toast_bottom_inset, toast_scale, toast_steam_skin, notice_rect,
+            );
+        }
         crate::builtin::chat_render::show_lightbox(&ctx, &self.prefs.theme);
         if !big_picture || self.bigpicture.is_windowed() {
             if signed_in || self.bigpicture.is_windowed() {
