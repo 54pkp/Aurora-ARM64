@@ -308,6 +308,26 @@ fn binding_detail(binding: &InputBinding) -> String {
     fields.join(" · ")
 }
 
+fn preview_lines(template: ControllerTemplateId, game: AppId) -> Vec<String> {
+    let title = format!("{} · #{}", i18n::tr(template.name_en()), game);
+    let mut lines = vec![title, i18n::tr(template.description_en()).to_owned()];
+    if template == ControllerTemplateId::OfficialGameDefault {
+        // The catalog's native-default placeholder defers to the game.
+        // Its generic binding modes/false flags cannot prove an actual
+        // developer layout or an installed/current mapping.
+        lines.push(t!("Unavailable").to_owned());
+    } else {
+        let data = template.template();
+        lines.push(format!("{}: {}", t!("Gyro"), if data.gyro_enabled { t!("On") } else { t!("Off") }));
+        lines.push(format!("{}: {}", t!("Nintendo ABXY"), if data.nintendo_face_swap { t!("On") } else { t!("Off") }));
+        for binding in &data.bindings {
+            // Show only the built-in snapshot, never the effective layout.
+            lines.push(binding_detail(binding));
+        }
+    }
+    lines
+}
+
 fn draw(
     bp: &mut BigPicture, ui: &Ui, origin: Option<&Origin>, view: Rect,
     left: f32, top: f32, width: f32, scale: f32, text_color: egui::Color32,
@@ -342,35 +362,30 @@ fn draw(
     let back = primitives::sp_row_action(ui, &mut bp.focus, back_id(game, screen), back_row,
         hit_clip, t!("Back"), None, Some(icons::CARET_LEFT), false, s);
     y += stepped;
-    let mut picked = (armed && back.activated && hit_clip.intersect(back_row).is_positive())
+    let mut picked = (armed && back.activated && hit_clip.contains_rect(back_row))
         .then_some(Intent::Back);
-    let locale = i18n::language().code();
     match screen {
         Screen::List => for option in ControllerTemplateId::ALL {
-            let hit = primitives::sp_row_action(ui, &mut bp.focus, template_id(game, option), row(y),
-                hit_clip, option.name(locale), None, Some(icons::CONTROLLER), false, s);
+            let title = i18n::tr(option.name_en());
+            // "Official Game Default" is a policy placeholder, not a
+            // downloaded or verified layout. Do not mark it as installed.
+            let note = (option == ControllerTemplateId::OfficialGameDefault).then(|| t!("Unavailable"));
+            let rect = row(y);
+            let hit = primitives::sp_row_action(ui, &mut bp.focus, template_id(game, option), rect,
+                hit_clip, title, note, Some(icons::CONTROLLER), false, s);
             y += stepped;
-            if armed && hit.activated && hit_clip.intersect(row(y - stepped)).is_positive() && picked.is_none() {
+            if armed && hit.activated && hit_clip.contains_rect(rect) && picked.is_none() {
                 picked = Some(Intent::Preview(option));
             }
         },
         Screen::Preview(template) => {
-            let data = template.template();
-            let title = format!("{} · #{}", data.name(locale), game);
-            // Separate capabilities into rows so a long Chinese description
-            // cannot push the second value out of the visible column.
-            let mut lines = vec![title, data.description(locale).to_string(),
-                format!("{}: {}", t!("Gyro"), if data.gyro_enabled { t!("On") } else { t!("Off") }),
-                format!("{}: {}", t!("Nintendo ABXY"), if data.nintendo_face_swap { t!("On") } else { t!("Off") }),
-            ];
-            for binding in &data.bindings {
-                // Show the exact published built-in mapping, not this game's actual or effective layout.
-                lines.push(binding_detail(binding));
-            }
+            let lines = preview_lines(template, game);
             for (index, line) in lines.iter().enumerate() {
-                let rect = paint::wrapped(&p, pos2(left, y), line,
-                    if index == 0 { w::font_bold(24.0 * s) } else { w::font(18.0 * s) },
-                    text_color, width, usize::MAX);
+                let font = if index == 0 { w::font_bold(24.0 * s) } else { w::font(18.0 * s) };
+                let mut job = egui::text::LayoutJob::simple(line.to_owned(), font, text_color, width.max(1.0));
+                job.wrap.break_anywhere = true;
+                let galley = p.layout_job(job);
+                let rect = paint::line_galley(&p, pos2(left, y), egui::Align2::LEFT_TOP, line, galley, text_color);
                 let info = Rect::from_min_max(pos2(left, y), pos2(left + width, rect.bottom() + 8.0 * s));
                 bp.focus.item(ui, Id::unique(("bp-controller-template-detail", game, template.as_str(), index)),
                     info, hit_clip, Place::Page);
@@ -480,6 +495,27 @@ mod tests {
         assert_eq!(super::super::template_mode_label(BindingMode::DirectionalPad), t!("D-Pad"));
         assert_eq!(binding_detail(&simple),format!("{} · {}",source_label(InputSource::Dpad),
             super::super::template_mode_label(BindingMode::DirectionalPad)));
+    }
+
+    #[test]
+    fn w50_native_default_preview_reports_unavailable_not_fixture_bindings_or_flags() {
+        let default = ControllerTemplateId::OfficialGameDefault;
+        let game = 54321;
+        let lines = preview_lines(default, game);
+        assert_eq!(lines, [
+            format!("{} · #{game}", i18n::tr(default.name_en())),
+            i18n::tr(default.description_en()).to_owned(),
+            t!("Unavailable").to_owned(),
+        ]);
+        for template in ControllerTemplateId::ALL.into_iter().filter(|id| *id != default) {
+            let data = template.template();
+            let lines = preview_lines(template, game);
+            assert_eq!(lines.len(), 4 + data.bindings.len());
+            assert_eq!(lines[1], i18n::tr(template.description_en()));
+            for (line, binding) in lines[4..].iter().zip(data.bindings.iter()) {
+                assert_eq!(*line, binding_detail(binding));
+            }
+        }
     }
 
     #[test]
