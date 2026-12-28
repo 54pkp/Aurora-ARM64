@@ -870,6 +870,7 @@ pub(crate) fn draw(
         scope: detail_nav_scope(bp, f, model),
         interactive: notes_interact,
         cards: detail_has_cards(f, model, steam_launcher),
+        dlc: detail_has_dlc(f, model, steam_launcher),
     };
     let (height, action, auxiliary) = draw_inner_observed(
         bp,
@@ -946,6 +947,12 @@ pub(crate) fn draw(
                         }
                         DetailNavTarget::Cards if detail_has_cards(f, model, steam_launcher) =>
                             Some(Page::ProfileCards(intent.scope.owner, model.app_id, false)),
+                        DetailNavTarget::Dlc if detail_has_dlc(f, model, steam_launcher) => {
+                            // Read-only navigation into the existing authorized DLC draft.
+                            // The properties panel still owns all edits and confirmations.
+                            bp.manage.property_tab = super::game_menus::GamePropertiesTab::Dlc;
+                            Some(Page::GameManage(model.app_id))
+                        },
                         _ => None,
                     };
                     if let Some(page) = destination {
@@ -985,6 +992,7 @@ enum DetailAuxiliary {
 enum DetailNavTarget {
     Activity(DetailActivityTarget),
     Cards,
+    Dlc,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1016,6 +1024,7 @@ struct DetailNavView {
     scope: Option<DetailNavScope>,
     interactive: bool,
     cards: bool,
+    dlc: bool,
 }
 
 fn detail_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
@@ -1041,6 +1050,18 @@ fn detail_has_cards(f: &Frame<'_>, model: &GameDetailModel, steam_launcher: bool
         && !f.app.demo && !model.is_soundtrack && model.full_game.is_none() && model.app_id != 0
         && f.app.state.apps.as_ref().and_then(|apps| apps.get(&model.app_id))
             .is_some_and(|app| app.categories.contains(&STEAM_TRADING_CARDS))
+}
+
+// Parent and at least one real owned child must be in the current account
+// catalogue. An old model count is not authority to enter an editable panel.
+fn detail_has_dlc(f: &Frame<'_>, model: &GameDetailModel, steam_launcher: bool) -> bool {
+    steam_launcher && model.active_tab == DetailTab::YourStuff && !f.app.demo
+        && !model.is_soundtrack && model.full_game.is_none() && model.app_id != 0 && model.dlc_count != 0
+        && crate::offline_ui::session_owner(&f.app.state).is_some() && f.app.state.online()
+        && f.app.state.apps.as_ref().is_some_and(|apps|
+            apps.get(&model.app_id).is_some_and(|app| app.app_id == model.app_id && !app.is_dlc())
+            && apps.iter().any(|(&id, child)| id != 0 && child.app_id == id
+                && child.is_dlc() && child.parent == Some(model.app_id)))
 }
 
 fn detail_nav_row(
@@ -2038,6 +2059,8 @@ fn draw_inner_observed(
             let (mut height, event, retry) = draw_your_stuff_tab(
                 bp, content_ui, panel_area, body_clip, model, s,
                 style.native_rail && !style.high_contrast, achievement,
+                DetailNavView { interactive:navigation.interactive && !gear_owns_input, ..navigation },
+                &mut auxiliary,
             );
             if action.is_none() && auxiliary.is_none() && event.is_none() {
                 auxiliary = retry.map(DetailAuxiliary::RetryAchievements);
@@ -2133,7 +2156,10 @@ fn detail_tab_items(
                 }
                 _ => None,
             },
-            unread_dot: !reference && tab == DetailTab::Activity && !model.is_soundtrack && !model.activities.is_empty(),
+            // Cached activity/achievements are not a confirmed unread receipt.
+            // Until the shared event-read projection supplies one, omit the dot
+            // in both native and compact rails.
+            unread_dot: false,
         }
     })
 }
@@ -4032,6 +4058,8 @@ fn draw_your_stuff_tab(
     s: f32,
     stock_heading: bool,
     achievement: Option<AchievementView>,
+    navigation: DetailNavView,
+    auxiliary: &mut Option<DetailAuxiliary>,
 ) -> (f32, Option<GameDetailAction>, Option<Id>) {
     let left = area.left();
     let width = area.width();
@@ -4155,13 +4183,18 @@ fn draw_your_stuff_tab(
         );
         y += header_h + header_gap;
         let dlc_val = model.dlc_count.to_string();
-        primitives::sp_row_info(
-            ui.painter(),
-            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-            t!("DLC"),
-            &dlc_val,
-            s,
-        );
+        let rect = Rect::from_min_size(pos2(left,y),vec2(width,row_h));
+        if let Some(scope) = navigation.scope.filter(|_| navigation.dlc) {
+            let intent = DetailNavIntent { scope,target:DetailNavTarget::Dlc };
+            let (hit, open) = detail_nav_row(bp,ui,intent,rect,clip,navigation.interactive);
+            let label = i18n::steam_loc_or("#AppDetails_ManageDLC","Manage DLC");
+            paint_detail_profile_entry(ui,rect,clip,&label,&dlc_val,hit.focused,hit.glow,s);
+            if open && action.is_none() && auxiliary.is_none() {
+                *auxiliary = Some(DetailAuxiliary::Navigate(intent));
+            }
+        } else {
+            primitives::sp_row_info(ui.painter(),rect,t!("DLC"),&dlc_val,s);
+        }
         y += row_h;
     }
 
@@ -4959,6 +4992,19 @@ mod tests {
         bp.back(5.0);
         assert_eq!(bp.page(), Page::Game(12));
         assert_eq!(bp.focus.current, Some(card_focus));
+
+        let dlc = DetailNavIntent {
+            scope: DetailNavScope { tab: DetailTab::YourStuff, ..intent.scope },
+            target: DetailNavTarget::Dlc,
+        };
+        let dlc_focus = dlc.scope.focus_id(dlc.target);
+        assert_ne!(dlc_focus, card_focus);
+        bp.focus.current = Some(dlc_focus);
+        bp.manage.property_tab = super::super::game_menus::GamePropertiesTab::Dlc;
+        bp.open(Page::GameManage(12), 6.0);
+        bp.back(7.0);
+        assert_eq!(bp.page(), Page::Game(12));
+        assert_eq!(bp.focus.current, Some(dlc_focus));
     }
 
     #[test]

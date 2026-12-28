@@ -20,7 +20,7 @@ use i18n::t;
 use ui::{icons, widgets as w};
 use crate::builtin::downloads::CapsuleWorker;
 
-use super::super::focus::Place;
+use super::super::focus::{Dir, Place};
 use super::super::input::Press;
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
@@ -2131,6 +2131,18 @@ fn add_launcher_guide_prompt(hints: &mut Vec<(Press, String)>, visible: bool) {
     }
 }
 
+// A horizontal D-pad legend describes the actual range action. It is
+// not a face-button Select and not an ambiguous footer tap-to-adjust.
+fn apply_settings_audio_footer(hints: &mut Vec<(Press, String)>, step: Option<(bool, bool)>) {
+    let Some((left, right)) = step else { return; };
+    let Some(index) = hints.iter().position(|(press, _)| *press == Press::A) else { return; };
+    if left || right {
+        hints[index] = (Press::Move(if right { Dir::Right } else { Dir::Left }), t!("Adjust").into());
+    } else {
+        hints.remove(index);
+    }
+}
+
 pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect) {
     let hints_mode = f.app.prefs.bigpicture_hints;
     let drawer_open =
@@ -2191,6 +2203,11 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         bp.is_steam_home_page().then(|| bp.steam_home_navigation.footer(&bp.focus)),
     );
     let mut hints = hints;
+    if matches!(page, Page::Settings) && !drawer_open && !modal_open && !osk_open
+        && !footer_cover_owns_input(bp, ui.ctx()) && !bp.launch_dialog && bp.shortcut_picker.is_none()
+    {
+        apply_settings_audio_footer(&mut hints, bp.settings_audio_footer_adjust(ui.ctx()));
+    }
     if matches!(page, Page::Tab(Tab::Downloads)) && !bp.in_game() && !drawer_open && !modal_open
     {
         downloads_focused_footer(&mut hints, screens::download_footer(ui, f.app.state.steam_id, bp.focus.current));
@@ -2350,6 +2367,11 @@ pub(crate) fn draw_footer_items(
         let Some((press, label)) = hints.get(hint_index) else {
             continue;
         };
+        // The D-pad badge indicates direction(s). A single footer click
+        // cannot choose left vs right or acquire an audio route ticket.
+        // The actual slider track retains its native pointer interaction.
+        if matches!(press, Press::Move(Dir::Left | Dir::Right))
+            && bp.settings_audio_footer_adjust(ui.ctx()).is_some() { continue; }
         let hit = Rect::from_center_size(
             item_rect.center(),
             vec2(item_rect.width(), item_rect.height().max(min_target)),
@@ -2378,6 +2400,32 @@ pub(crate) fn draw_footer_items(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w30_audio_footer_adjust_preserves_other_actions_and_never_claims_select() {
+        let base = steam_page_footer_prompts(&Page::Settings, false, false, false,
+            (None, None), t!("Back"), None);
+        assert!(base.iter().any(|(press, _)| *press == Press::A));
+        let mut ordinary = base.clone();
+        apply_settings_audio_footer(&mut ordinary, None);
+        assert_eq!(ordinary, base, "System/other dropdowns retain the original hints");
+        for (left, right, expected) in [(true, true, Some(Dir::Right)),
+            (true, false, Some(Dir::Left)), (false, true, Some(Dir::Right)),
+            (false, false, None)]
+        {
+            let mut hints = base.clone();
+            apply_settings_audio_footer(&mut hints, Some((left, right)));
+            assert!(!hints.iter().any(|(press, _)| *press == Press::A));
+            assert!(hints.iter().any(|(press, _)| *press == Press::B));
+            assert!(hints.iter().any(|(press, _)| *press == Press::Guide));
+            let adjust = hints.iter().find(|(press, _)| matches!(press, Press::Move(Dir::Left | Dir::Right)));
+            assert_eq!(adjust.map(|(press, _)| *press), expected.map(Press::Move));
+            if let Some((press, label)) = adjust {
+                assert_eq!(label, t!("Adjust"));
+                assert_eq!(SteamGlyph::from_press(*press, GlyphFamily::Xbox), SteamGlyph::DpadHoriz);
+            }
+        }
+    }
+
     #[test]
     fn w25_steam_editor_footer_keycaps_are_page_local_and_keep_pointer_press() {
         let search = Page::Search;

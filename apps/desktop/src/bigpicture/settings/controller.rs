@@ -216,6 +216,7 @@ fn endpoint_detail_rows(bp: &mut BigPicture, ctx: &egui::Context, mut visit: Dev
     if let Some(pad) = (!visit.lost).then(|| visit.endpoint.resolve(&snapshot.controllers)).flatten() {
         rows.splice(..0, pad_details::detail_readout(pad));
         pad_test::ProbeAddress::reconcile(ctx, &snapshot.controllers);
+        rows.extend(device_calibration_preference_rows(&visit, pad, &snapshot.controllers, &client::controller_settings()));
         if pad.has_rumble && client::controller_settings().calibration.rumble_enabled {
             let address = pad_test::ProbeAddress::from(pad);
             let label = address.annotate(ctx, t!("Vibration test").into());
@@ -392,13 +393,14 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
             format!("{:.2}×", cal.gyro_sensitivity),
             g_step <= 1,
             g_step >= 16,
-            step_act(|_, _, _, delta| {
-                let mut c = client::controller_settings();
+            step_act(|_, f, ctx, delta| {
+                let before = client::controller_settings();
+                let mut c = before.clone();
                 let cur = (c.calibration.clamped().gyro_sensitivity * 4.0)
                     .round().clamp(1.0, 16.0) as usize - 1;
                 let next = step_index(16, cur, delta, delta > 1) + 1;
                 c.calibration.gyro_sensitivity = next as f32 / 4.0;
-                client::set_controller_settings(c);
+                commit_controller_row(f, ctx, &before, c, || true);
             }),
         ));
     }
@@ -928,6 +930,7 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
         |c| &mut c.calibration.rumble_enabled));
     rows.push(pad_details::rumble_intensity_row());
     if let Some(owner) = visit.as_ref() {
+        rows.extend(device_calibration_preference_rows(owner, pad, &snapshot.controllers, &cfg));
         let input = owner.endpoint.input_key();
         if let Some(Row::Button { act: Act::TestController(request), .. }) =
             pad_test::device_rows(bp, &snapshot, pad_test::TestOrigin::CalibrationReadOnly)
@@ -971,11 +974,131 @@ fn device_detail_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -
     rows
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalCalibrationTarget {
+    id: String,
+    key: String,
+    generation: u32,
+    wake: u64,
+}
+
+fn unique_calibration_target(
+    pad: &client::DetectedController, pads: &[client::DetectedController], wake: u64,
+    generation: impl FnOnce(&str) -> Option<u32>,
+) -> Option<LocalCalibrationTarget> {
+    let key = client::pads::device_calibration_key(pad.vendor_id, pad.product_id, &pad.name);
+    if key.is_empty() || pad.id.is_empty()
+        || !matches!(pad.backend, "SDL3" | "XInput" | "evdev" | "js")
+        || pads.iter().filter(|p| p.id == pad.id).count() != 1
+        || pads.iter().filter(|p| client::pads::device_calibration_key(p.vendor_id,p.product_id,&p.name) == key).count() != 1
+    { return None; }
+    Some(LocalCalibrationTarget { id: pad.id.clone(), key, generation: generation(&pad.id).filter(|&g| g != 0)?, wake })
+}
+
+fn live_calibration_target(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    owner: &DeviceDetailVisit, target: &LocalCalibrationTarget) -> bool {
+    if owner.scope.is_none() || owner.scope != preference_scope(f)
+        || !device_detail_is_live(bp,ctx,owner) { return false; }
+    let live = client::poll_controllers();
+    owner.endpoint.resolve(&live.controllers).and_then(|pad|
+        unique_calibration_target(pad, &live.controllers, current_wake_epoch(), client::ActionSetSummary::input_action_device_generation))
+        .as_ref() == Some(target)
+}
+
+fn device_calibration_edit(bp: &BigPicture, f: &mut Frame, ctx: &egui::Context,
+    owner: &DeviceDetailVisit, target: &LocalCalibrationTarget, shown: client::PadCalibration,
+    shown_override: Option<client::PadCalibration>, edit: impl FnOnce(&mut client::ControllerSettings),
+) {
+    let before = client::controller_settings();
+    if before.calibration_for(&target.key) != shown
+        || before.device_calibrations.get(&target.key).copied() != shown_override
+        || !live_calibration_target(bp,f,ctx,owner,target)
+    {
+        f.actions.push(Action::Toast(t!("Controller or account changed. Open its details again.").into()));
+        ctx.request_repaint();
+        return;
+    }
+    let mut next = before.clone();
+    edit(&mut next);
+    let result = crate::app::commit_controller_preferences(&before,next,
+        || live_calibration_target(bp,f,ctx,owner,target));
+    if result.is_err() {
+        f.actions.push(Action::Toast(t!("Could not confirm saved calibration. Check the controller and try again.").into()));
+    }
+    ctx.request_repaint();
+}
+
+fn device_deadzone_row(key: &str, label: &str, owner: &DeviceDetailVisit,
+    target: &LocalCalibrationTarget, shown: client::PadCalibration,
+    shown_override: Option<client::PadCalibration>, field: fn(&mut client::PadCalibration) -> &mut f32,
+) -> Row {
+    let mut read = shown;
+    let cur = (*field(&mut read) * 20.0).round().clamp(0.0,10.0) as usize;
+    let owner = owner.clone();
+    let target = target.clone();
+    choice(key,label,t!("Left/Right adjusts by 5% (0%–50%)."),format!("{}%",cur*5),cur==0,cur==10,
+        step_act(move |bp,f,ctx,delta| {
+            device_calibration_edit(bp,f,ctx,&owner,&target,shown,shown_override,|next| {
+                let mut cal = shown;
+                let v = field(&mut cal);
+                let old = (*v * 20.0).round().clamp(0.0,10.0) as usize;
+                *v = step_index(11,old,delta,delta>1) as f32 / 20.0;
+                next.set_device_calibration(target.key.clone(),cal);
+            });
+        }))
+}
+
+fn device_calibration_preference_rows(owner: &DeviceDetailVisit, pad: &client::DetectedController,
+    pads: &[client::DetectedController], cfg: &client::ControllerSettings) -> Vec<Row> {
+    let Some(target) = (owner.scope.is_some() && !owner.lost).then(||
+        unique_calibration_target(pad,pads,current_wake_epoch(),client::ActionSetSummary::input_action_device_generation)).flatten()
+    else {
+        return vec![Row::Info { label:t!("Per-controller calibration").into(),
+            value:t!("Select an available controller with a unique calibration profile.").into() }];
+    };
+    let shown = cfg.calibration_for(&target.key);
+    let shown_override = cfg.device_calibrations.get(&target.key).copied();
+    let mut rows = vec![
+        Row::Info { label:t!("Per-controller calibration").into(),
+            value:(if shown_override.is_some(){t!("Per-controller calibration")}else{t!("Use global calibration")}).into() },
+        device_deadzone_row("ctrl-local-cal-left",t!("Left stick deadzone (this controller)"),owner,&target,shown,shown_override,|c|&mut c.left_deadzone),
+        device_deadzone_row("ctrl-local-cal-right",t!("Right stick deadzone (this controller)"),owner,&target,shown,shown_override,|c|&mut c.right_deadzone),
+        device_deadzone_row("ctrl-local-cal-trigger",t!("Trigger threshold (this controller)"),owner,&target,shown,shown_override,|c|&mut c.trigger_threshold),
+    ];
+    let reset_owner=owner.clone();
+    let reset_target=target.clone();
+    rows.push(panel_button("ctrl-local-cal-reset",icons::RESTORE,t!("Reset calibration for this controller"),act(move |bp,f,ctx| {
+        device_calibration_edit(bp,f,ctx,&reset_owner,&reset_target,shown,shown_override,|next| {
+            next.set_device_calibration(reset_target.key.clone(),client::PadCalibration::default());
+        });
+    })));
+    if shown_override.is_some() {
+        let owner=owner.clone();
+        rows.push(panel_button("ctrl-local-cal-inherit",icons::RESTORE,t!("Use global calibration"),act(move |bp,f,ctx| {
+            device_calibration_edit(bp,f,ctx,&owner,&target,shown,shown_override,|next| {
+                next.clear_device_calibration(&target.key);
+            });
+        })));
+    }
+    rows
+}
+
+fn commit_controller_row(
+    f: &mut Frame, ctx: &egui::Context, before: &client::ControllerSettings,
+    next: client::ControllerSettings, gate: impl FnMut() -> bool,
+) {
+    if crate::app::commit_controller_preferences(before, next, gate).is_err() {
+        f.actions.push(Action::Toast(t!("Could not confirm saved calibration. Check the controller and try again.").into()));
+    }
+    ctx.request_repaint();
+}
+
 pub(super) fn controller_change(change: impl FnOnce(&mut client::ControllerSettings) + 'static) -> Act {
-    act(move |_, _, _| {
-        let mut settings = client::controller_settings();
+    act(move |_, f, ctx| {
+        let before = client::controller_settings();
+        let mut settings = before.clone();
         change(&mut settings);
-        client::set_controller_settings(settings);
+        commit_controller_row(f, ctx, &before, settings, || true);
     })
 }
 
@@ -1001,13 +1124,14 @@ pub(super) fn deadzone(key: &str, label: &str, value: f32, field: fn(&mut client
         format!("{}%", cur * 5),
         cur == 0,
         cur == 10,
-        step_act(move |_, _, _, delta| {
-            let mut settings = client::controller_settings();
+        step_act(move |_, f, ctx, delta| {
+            let before = client::controller_settings();
+            let mut settings = before.clone();
             let v = field(&mut settings.calibration);
             let now = (*v * 20.0).round().clamp(0.0, 10.0) as usize;
             let next = step_index(11, now, delta, delta > 1);
             *v = next as f32 / 20.0;
-            client::set_controller_settings(settings);
+            commit_controller_row(f, ctx, &before, settings, || true);
         }),
     )
 }
@@ -1505,6 +1629,22 @@ mod ui_w06_settings_controller {
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(&ctx);
         bp
+    }
+
+    #[test]
+    fn w30_ordinary_calibration_target_rejects_duplicate_model_and_changed_generation() {
+        let mut a = fixture_pad("a");
+        a.vendor_id=0x1234; a.product_id=1;
+        let mut b = fixture_pad("b");
+        b.vendor_id=0x1234; b.product_id=2;
+        let target = unique_calibration_target(&a,&[a.clone(),b.clone()],7, |_| Some(1)).unwrap();
+        assert_eq!(target.key,"1234:0001");
+        assert_ne!(unique_calibration_target(&a,&[a.clone(),b.clone()],7, |_| Some(2)).unwrap(),target);
+        assert_ne!(unique_calibration_target(&a,&[a.clone(),b.clone()],8, |_| Some(1)).unwrap(),target);
+        assert!(unique_calibration_target(&a,&[a.clone(),b.clone()],7, |_| None).is_none());
+        b.product_id=1;
+        assert!(unique_calibration_target(&a,&[a.clone(),b],7, |_| Some(1)).is_none());
+        assert!(unique_calibration_target(&a,&[a.clone(),a.clone()],7, |_| Some(1)).is_none());
     }
 
     #[test]

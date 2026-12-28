@@ -386,6 +386,50 @@ impl NotificationReadRequest {
     }
 }
 
+/// A manual offline-to-online operation is tied to the UI's originating
+/// account and globally unique launch/transport epoch. A transport epoch
+/// also identifies its login; the UI independently retains its login lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoOnlineTicket { pub operation: u64, pub owner: SteamId, pub transport: u64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoOnlineResult {
+    Authenticated { transport: u64 },
+    AuthenticationRequired,
+    FailedStillOffline,
+    Replaced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoOnlineReceipt { pub ticket: GoOnlineTicket, pub result: GoOnlineResult }
+
+#[derive(Clone)]
+pub struct GoOnlineRequest {
+    pub(crate) ticket: GoOnlineTicket,
+    reply: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<GoOnlineReceipt>>>>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl GoOnlineRequest {
+    pub(crate) fn new(ticket: GoOnlineTicket) -> Option<(Self, tokio::sync::oneshot::Receiver<GoOnlineReceipt>)> {
+        if ticket.operation == 0 || ticket.owner == 0 || ticket.transport == 0 { return None; }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        Some((Self { ticket, reply: Arc::new(std::sync::Mutex::new(Some(tx))), wake: None }, rx))
+    }
+
+    pub(crate) fn same_reply(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.reply, &other.reply)
+    }
+
+    pub(crate) fn finish(self, result: GoOnlineResult) {
+        let sender = self.reply.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(tx) = sender {
+            let _ = tx.send(GoOnlineReceipt { ticket: self.ticket, result });
+            if let Some(wake) = self.wake { wake(); }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -401,6 +445,8 @@ pub enum Command {
     StartOffline { account: String },
     /// Leave offline mode / reconnect now.
     GoOnline,
+    /// Explicit reviewed request; legacy background recovery remains GoOnline.
+    GoOnlineScoped(GoOnlineRequest),
     /// Disconnect from Steam and keep going in offline mode.
     GoOffline,
     /// Answer a Steam Guard prompt.
@@ -904,6 +950,7 @@ impl std::fmt::Debug for Command {
             Command::LoginSaved { account } => f.debug_struct("LoginSaved").field("account", account).finish(),
             Command::StartOffline { account } => f.debug_struct("StartOffline").field("account", account).finish(),
             Command::GoOnline => f.write_str("GoOnline"),
+            Command::GoOnlineScoped(request) => f.debug_tuple("GoOnlineScoped").field(&request.ticket).finish(),
             Command::GoOffline => f.write_str("GoOffline"),
             Command::SubmitCode(_) => f.debug_tuple("SubmitCode").field(&"[REDACTED]").finish(),
             Command::CancelLogin => f.write_str("CancelLogin"),
@@ -2227,6 +2274,16 @@ impl Client {
         matches!(&self.tx, ClientTx::Engine(..)) && self.send_with_review(ticket.cancel_command(), None)
     }
 
+    /// Enqueue a reviewed Go online operation to the genuine actor, not a demo
+    /// channel. The receipt means this exact attempt ended, not just a Link hint.
+    pub fn try_go_online(&self, ticket: GoOnlineTicket, wake: impl Fn() + Send + Sync + 'static) -> Option<tokio::sync::oneshot::Receiver<GoOnlineReceipt>> {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return None; };
+        let (mut request, rx) = GoOnlineRequest::new(ticket)?;
+        request.wake = Some(Arc::new(wake));
+        tx.send(session::Queued::new(Command::GoOnlineScoped(request), inbox)).ok()?;
+        Some(rx)
+    }
+
     /// Login recovery UI may restore its error view when the actual engine channel is closed.
     pub fn try_login_recovery(&self, command: Command) -> bool {
         if !matches!(&self.tx, ClientTx::Engine(..)) || !matches!(&command,
@@ -2450,6 +2507,7 @@ mod w13_explicit_admission_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client = Client::from_sender(tx);
         assert!(client.try_check_app_beta(7, 11, 42, 3, "synthetic".into()).is_none());
+        assert!(client.try_go_online(GoOnlineTicket { operation: 1, owner: 7, transport: 11 }, || {}).is_none());
         let scope = model::voice::VoiceSessionScope { account: 7, epoch: 11 };
         assert!(client.voice_room_ticket(scope, 2, 3).is_none());
         assert!(!client.try_join_voice_room(model::voice::VoiceRoomTicket {
