@@ -2546,7 +2546,7 @@ struct TrimModalState {
     reviewed: bool,
     cursor_secs: u32,
     selected_recheck: Option<u64>,
-    rail_held: bool,
+    rail_pointer: TimelinePointer<TrimRailView>,
     review_frame: Option<u64>,
 }
 
@@ -2578,7 +2578,7 @@ impl TrimModalState {
             reviewed: false,
             cursor_secs: 0,
             selected_recheck: None,
-            rail_held: false,
+            rail_pointer: TimelinePointer::default(),
             review_frame: None,
         })
     }
@@ -2668,7 +2668,7 @@ impl TrimModalState {
     fn prepare_motion_preview(&mut self) {
         self.reviewed = false;
         self.review_frame = None;
-        self.rail_held = false;
+        self.rail_pointer = TimelinePointer::default();
     }
 
     fn can_export(&self) -> bool {
@@ -2677,13 +2677,176 @@ impl TrimModalState {
     }
 }
 
+/// Identity of the visible hit rectangle and the axis actually being painted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimelineGeometry([u32; 10]);
+
+impl TimelineGeometry {
+    fn new(hit: Rect, axis: Rect, pixels_per_point: f32, scale: f32) -> Option<Self> {
+        if !hit.is_finite() || !hit.is_positive() || !axis.is_finite() || !axis.is_positive()
+            || !pixels_per_point.is_finite() || pixels_per_point <= 0.0
+            || !scale.is_finite() || scale <= 0.0
+        {
+            return None;
+        }
+        Some(Self([
+            hit.left(), hit.top(), hit.right(), hit.bottom(),
+            axis.left(), axis.top(), axis.right(), axis.bottom(),
+            pixels_per_point, scale,
+        ].map(f32::to_bits)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrimRailView {
+    geometry: TimelineGeometry,
+    login_epoch: u64,
+    visit: u64,
+    range: ClipTrimRange,
+    total: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TimelinePointerSample {
+    live: bool,
+    pressed: bool,
+    down: bool,
+    captured_press: bool,
+    drag_x: Option<f32>,
+    released_x: Option<f32>,
+}
+
+impl TimelinePointerSample {
+    fn read(ui: &Ui, hit: Rect, clip: Rect, response: Option<&egui::Response>) -> Self {
+        let primary = egui::PointerButton::Primary;
+        let clip = clip.intersect(ui.clip_rect());
+        ui.input(|i| {
+            let mut presses = 0;
+            let mut releases = 0;
+            let mut press = None;
+            let mut release = None;
+            let mut live = i.raw.focused && i.viewport().focused != Some(false)
+                && !i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)));
+            for event in &i.raw.events {
+                match event {
+                    egui::Event::PointerButton { pos, button, pressed, .. } if *button == primary => {
+                        if *pressed {
+                            presses += 1;
+                            if release.is_some() { live = false; }
+                            press = Some(*pos);
+                        } else {
+                            releases += 1;
+                            release = Some(*pos);
+                        }
+                    }
+                    // Touch integrations often send PointerGone AFTER a valid
+                    // release. A disappearance before release is not a click.
+                    egui::Event::PointerGone if release.is_none() => live = false,
+                    egui::Event::WindowFocused(false)
+                    | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => live = false,
+                    _ => {}
+                }
+            }
+            live &= presses <= 1 && releases <= 1;
+            let clicked = response.is_some_and(|r| r.clicked_by(primary));
+            let down_on = response.is_some_and(|r| r.is_pointer_button_down_on());
+            let stopped = response.is_some_and(|r| r.drag_stopped());
+            Self {
+                live,
+                pressed: presses != 0 || i.pointer.primary_pressed(),
+                down: i.pointer.primary_down(),
+                captured_press: (clicked || down_on || stopped)
+                    && press.is_some_and(|pos| hit.contains(pos) && clip.contains(pos)),
+                drag_x: response.and_then(|r| r.interact_pointer_pos())
+                    .filter(|pos| clip.contains(*pos)).map(|pos| pos.x),
+                released_x: release.filter(|pos| (clicked || stopped) && clip.contains(*pos))
+                    .map(|pos| pos.x),
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TimelinePointerUpdate {
+    blocking: bool,
+    started: bool,
+    preview_x: Option<f32>,
+    committed_x: Option<f32>,
+}
+
+/// egui can deliver a hit from the preceding layout. Admit a new press only
+/// for a rail actually shown with the same identity and geometry; never
+/// reinterpret its release on a new layout, source, or hidden frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimelinePointer<K> {
+    frame: Option<u64>,
+    shown: Option<K>,
+    held: Option<K>,
+    draining: bool,
+    blocked_this_frame: bool,
+}
+
+impl<K> Default for TimelinePointer<K> {
+    fn default() -> Self {
+        Self { frame: None, shown: None, held: None, draining: false, blocked_this_frame: false }
+    }
+}
+
+impl<K: Copy + Eq> TimelinePointer<K> {
+    fn observe(&mut self, frame: u64, view: Option<K>, sample: TimelinePointerSample) -> TimelinePointerUpdate {
+        if self.frame == Some(frame) {
+            return TimelinePointerUpdate { blocking: self.blocked_this_frame,
+                ..Default::default() };
+        }
+        let was_held = self.held.take();
+        let was_draining = self.draining;
+        let consecutive = self.frame.and_then(|f| f.checked_add(1)) == Some(frame);
+        let same = sample.live && consecutive && view.is_some() && view == self.shown;
+        self.frame = Some(frame);
+        self.shown = if sample.live { view } else { None };
+        let candidate_press = sample.pressed && sample.captured_press;
+        let started = !was_draining && same && candidate_press && was_held.is_none();
+        let owns = started || (same && !sample.pressed && was_held.is_some() && was_held == view);
+        let blocking = owns || was_held.is_some() || was_draining || candidate_press;
+        self.held = if owns && sample.down { view } else { None };
+        self.draining = blocking && self.held.is_none() && sample.down;
+        self.blocked_this_frame = blocking;
+        TimelinePointerUpdate {
+            blocking,
+            started,
+            preview_x: if owns && sample.down { sample.drag_x } else { None },
+            committed_x: if owns && !sample.down { sample.released_x } else { None },
+        }
+    }
+}
+
+fn timeline_fraction(axis: Rect, x: f32) -> Option<f64> {
+    if !x.is_finite() || !axis.is_finite() || !axis.is_positive() { return None; }
+    let left = f64::from(axis.left());
+    let width = f64::from(axis.right()) - left;
+    Some(((f64::from(x) - left) / width).clamp(0.0, 1.0))
+}
+
 /// Pixel positions use the visible full track, not the card, viewport or hit slop.
 fn trim_track_second(track: Rect, x: f32, total: u32) -> Option<u32> {
-    if total == 0 || !x.is_finite() || !track.is_finite() || !track.is_positive() {
+    (total != 0).then_some(())?;
+    Some((timeline_fraction(track, x)? * f64::from(total)).round() as u32)
+}
+
+fn trim_offer(album: Option<&Album>) -> Option<u32> {
+    let album = album?;
+    if album.sources.get(album.at) != Some(&EntrySource::Recordings) {
         return None;
     }
-    let t = ((f64::from(x) - f64::from(track.left())) / f64::from(track.width())).clamp(0.0, 1.0);
-    Some((t * f64::from(total)).round() as u32)
+    album.durations.get(album.at).copied().flatten()
+}
+
+fn trim_offer_label(seconds: u32) -> String {
+    if seconds == 0 {
+        format!("{} · {}", t!("Trim clip"), t!("Clip is shorter than one second"))
+    } else {
+        t!("Trim clip").to_owned()
+    }
 }
 
 fn trim_review_presented(
@@ -3185,7 +3348,7 @@ fn take_trim_recheck_draft(mut draft: TrimModalState, job: &TrimJob) -> Option<T
     draft.range = job.key.range;
     draft.cursor_secs = job.key.range.start_secs;
     draft.record_presentation(0, false);
-    draft.rail_held = false;
+    draft.rail_pointer = TimelinePointer::default();
     draft.selected_recheck = None;
     Some(draft)
 }
@@ -3212,7 +3375,7 @@ fn recheck_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: Ap
 fn trim_draft_for_retry(mut draft: TrimModalState, key: &TrimReviewKey) -> Option<TrimModalState> {
     if draft.review_key().as_ref() != Some(key) || !key.current() { return None; }
     draft.record_presentation(0, false);
-    draft.rail_held = false;
+    draft.rail_pointer = TimelinePointer::default();
     draft.selected_recheck = None;
     Some(draft)
 }
@@ -4887,10 +5050,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 bp.media.poll_trim_review(f.app, ui.ctx());
             }
             let frame = ui.ctx().cumulative_frame_nr();
-            let (label, size, total, range, reviewed, cursor, selected_job, rail_held) = {
+            let (label, size, total, range, reviewed, cursor, selected_job) = {
                 let t = bp.media.trim.as_ref().unwrap();
                 (t.label.clone(), t.size_bytes, t.total_duration_secs, t.range, t.previously_presented(frame),
-                    t.cursor_secs, t.selected_recheck, t.rail_held)
+                    t.cursor_secs, t.selected_recheck)
             };
             let matching = draft_key.as_ref().is_some_and(|k|
                 exact_review_ready(bp.media.trim_review.as_ref(), k));
@@ -5011,32 +5174,36 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             let next = edge(inner.right() - small, y, small);
             let rail = Rect::from_min_max(pos2(prev.right() + gap, y), pos2(next.left() - gap, y + btn_h));
             let rail_visible = media_d01_visible(ui, rail, controls_clip) && rail.width() >= 32.0;
-            let rail_resp = (source_current && !dismissed && rail_visible).then(||
-                ui.interact(rail, trim_control_id("rail"), egui::Sense::click_and_drag()));
-            let rail_input = rail_resp.as_ref().is_some_and(|r|
-                r.clicked() || r.dragged() || r.drag_stopped() || r.is_pointer_button_down_on());
-            // Keep blocking through the release frame even if a resize hides
-            // the rail and egui no longer returns a response for the old drag.
-            let dragging = rail_input || rail_held;
-            let held = dragging && ui.input(|input| input.pointer.primary_down());
-            if let Some(trim) = bp.media.trim.as_mut() { trim.rail_held = held; }
+            let view = (source_current && !dismissed && rail_visible && !ui.ctx().will_discard())
+                .then(|| TimelineGeometry::new(rail, rail, ui.ctx().pixels_per_point(), s)).flatten()
+                .map(|geometry| TrimRailView { geometry, login_epoch: f.app.state.launch_epoch,
+                    visit: bp.page_focus_epoch, range, total });
+            let rail_resp = view.map(|_| ui.interact(rail, trim_control_id("rail"), egui::Sense::click_and_drag()));
+            let sample = TimelinePointerSample::read(ui, rail, controls_clip, rail_resp.as_ref());
+            let drag = bp.media.trim.as_mut().unwrap().rail_pointer.observe(frame, view, sample);
             let point_prev = button(bp, trim_control_id("point-dec"), prev, "-1s",
-                source_current && !dragging && rail_visible && cursor > 0, false, controls_clip);
+                source_current && !drag.blocking && rail_visible && cursor > 0, false, controls_clip);
             let point_next = button(bp, trim_control_id("point-inc"), next, "+1s",
-                source_current && !dragging && rail_visible && cursor < total, false, controls_clip);
-            let point = if rail_input {
-                rail_resp.and_then(|r| r.interact_pointer_pos()).and_then(|p| trim_track_second(rail, p.x, total))
-                    .unwrap_or(cursor)
-            } else if point_prev { cursor.saturating_sub(1) }
-            else if point_next { cursor.saturating_add(1).min(total) }
-            else { cursor };
-            let moving = dragging || point_prev || point_next;
-            if point != cursor {
-                if let Some(trim) = bp.media.trim.as_mut() { trim.place_cursor(point); }
+                source_current && !drag.blocking && rail_visible && cursor < total, false, controls_clip);
+            let committed = if drag.blocking {
+                drag.committed_x.and_then(|x| trim_track_second(rail, x, total))
+            } else if point_prev { Some(cursor.saturating_sub(1)) }
+            else if point_next { Some(cursor.saturating_add(1).min(total)) }
+            else { None };
+            // Drag previews do not overwrite the stored cursor. Reflow,
+            // cancellation and source replacement leave both endpoints intact.
+            let point = drag.preview_x.and_then(|x| trim_track_second(rail, x, total))
+                .or(committed).unwrap_or(cursor);
+            let moving = drag.blocking || point_prev || point_next;
+            if let Some(committed) = committed.filter(|point| *point != cursor) {
+                bp.media.trim.as_mut().unwrap().place_cursor(committed);
                 ui.ctx().request_repaint();
             }
             if rail_visible {
-                let mark = |secs: u32| rail.left() + rail.width() * (secs as f32 / total as f32);
+                let mark = |secs: u32| {
+                    let left = f64::from(rail.left());
+                    (left + (f64::from(rail.right()) - left) * f64::from(secs) / f64::from(total)) as f32
+                };
                 let axis_y = rail.top() + btn_h * 0.64;
                 let axis = |secs| pos2(mark(secs), axis_y);
                 p.line_segment([axis(0), axis(total)], egui::Stroke::new(4.0, dim_col.gamma_multiply(0.6)));
@@ -5308,8 +5475,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let show_play = has_inspected
         && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
     let can_play = show_play && player::can_offer(bp.media.album.as_ref(), bp.media.shared);
-    let show_trim = show_play && bp.media.album.as_ref().is_some_and(|a|
-        a.sources.get(a.at) == Some(&EntrySource::Recordings) && a.durations.get(a.at).copied().flatten().is_some());
+    let trim_limit = show_play.then(|| trim_offer(bp.media.album.as_ref())).flatten();
+    let show_trim = trim_limit.is_some();
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
@@ -5370,11 +5537,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         slot += 1;
         pressed
     };
-    let trim_req = show_trim && {
-        let pressed = control(bp, slot, 5, Some(icons::SLIDERS), t!("Trim clip"), Kind::Secondary);
+    let trim_req = if let Some(seconds) = trim_limit {
+        let label = trim_offer_label(seconds);
+        let pressed = if seconds > 0 {
+            control(bp, slot, 5, Some(icons::SLIDERS), &label, Kind::Secondary)
+        } else {
+            let pos = pos2(stage_area.left(), stage_area.bottom() + row_pitch * slot as f32 + pill_gap * 0.5);
+            let rect = Rect::from_min_size(pos, vec2(stage_area.width(), pill_h));
+            let unavailable = shelf_hit(false, || unreachable!());
+            paint::pill(ui, &f.t, rect, Some(icons::SLIDERS), &label, Kind::Secondary, &unavailable, scale, None);
+            false
+        };
         slot += 1;
         pressed
-    };
+    } else { false };
     let delete_req = show_delete && {
         control(bp, slot, 3, Some(icons::TRASH), t!("Delete screenshot"), Kind::Danger)
     };
@@ -5430,11 +5606,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
     if trim_req && bp.media.selection_ready(same) && !toggle && !cycle_sort
         && next_tab.is_none() && bp.media.step == 0 && bp.media.page_step == 0
+        && let Some(duration) = trim_limit.filter(|seconds| *seconds > 0)
     {
         let pending_trim = bp.media.album.as_ref().and_then(|album| {
             let source_path = album.current_local_path()?;
             let size_bytes = album.current_size_bytes().unwrap_or(0);
-            let duration = album.durations.get(album.at).copied().flatten()?;
             TrimModalState::open_bound(source_path,album.label.clone(),size_bytes,duration,clip_trim_action_id(),album.inspected?)
         });
         if let Some(trim_state) = pending_trim {
@@ -6008,11 +6184,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let show_play = has_inspected
         && bp.media.album.as_ref().is_some_and(|a| a.current_kind() == Some(MediaKind::Clip));
     let can_play = show_play && player::can_offer(bp.media.album.as_ref(), bp.media.shared);
-    let show_trim = show_play
-        && bp.media.album.as_ref().is_some_and(|a| {
-            a.sources.get(a.at) == Some(&EntrySource::Recordings)
-                && a.durations.get(a.at).copied().flatten().is_some()
-        });
+    let trim_limit = show_play.then(|| trim_offer(bp.media.album.as_ref())).flatten();
+    let can_trim = trim_limit.is_some_and(|seconds| seconds > 0);
     let show_delete = has_entry
         && !show_shared
         && bp.media.album.as_ref().is_some_and(|a| a.selected_id.is_some());
@@ -6689,11 +6862,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         action: MediaD01Action::OpenFullscreen,
                     });
                 }
-                if show_trim {
+                if let Some(seconds) = trim_limit {
                     rows.push(MediaD01Row {
-                        label: t!("Trim clip").to_owned(),
+                        label: trim_offer_label(seconds),
                         divider_after: false,
-                        enabled: true,
+                        enabled: can_trim,
                         action: MediaD01Action::TrimClip,
                     });
                 }
@@ -7063,8 +7236,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     open_fullscreen_req = true;
                 }
                 MediaD01Action::TrimClip => {
-                    bp.media.close_steam_overlay(&mut bp.focus);
-                    trim_req = true;
+                    if can_trim {
+                        bp.media.close_steam_overlay(&mut bp.focus);
+                        trim_req = true;
+                    }
                 }
                 MediaD01Action::SharePath => {
                     bp.media.close_steam_overlay(&mut bp.focus);
@@ -7136,11 +7311,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         && next_tab.is_none()
         && bp.media.step == 0
         && bp.media.page_step == 0
+        && let Some(duration) = trim_limit.filter(|seconds| *seconds > 0)
     {
         let pending_trim = bp.media.album.as_ref().and_then(|album| {
             let source_path = album.current_local_path()?;
             let size_bytes = album.current_size_bytes().unwrap_or(0);
-            let duration = album.durations.get(album.at).copied().flatten()?;
             TrimModalState::open_bound(
                 source_path,
                 album.label.clone(),
@@ -9125,6 +9300,96 @@ mod tests {
         jobs.forget_unconfirmed(7, 51);
         jobs.forget_unconfirmed(7, 51);
         assert_eq!(jobs.unconfirmed.iter().map(|e| e.job.job_id).collect::<Vec<_>>(), [52]);
+    }
+
+    fn w40_c51_press(x: f32) -> TimelinePointerSample {
+        TimelinePointerSample { live: true, pressed: true, down: true, captured_press: true,
+            drag_x: Some(x), ..Default::default() }
+    }
+
+    fn w40_c51_release(x: f32) -> TimelinePointerSample {
+        TimelinePointerSample { live: true, released_x: Some(x), ..Default::default() }
+    }
+
+    #[test]
+    fn w40_c51_stable_drag_has_one_release_and_no_stale_controller_edge() {
+        let mut held = TimelinePointer::default();
+        let idle = TimelinePointerSample { live: true, ..Default::default() };
+        assert_eq!(held.observe(10, Some(1), idle).committed_x, None);
+        let start = held.observe(11, Some(1), w40_c51_press(28.0));
+        assert!(start.started && start.blocking);
+        assert_eq!(start.preview_x, Some(28.0));
+        assert_eq!(start.committed_x, None);
+        let move_frame = held.observe(12, Some(1), TimelinePointerSample {
+            live: true, down: true, drag_x: Some(88.0), ..Default::default()
+        });
+        assert_eq!(move_frame.preview_x, Some(88.0));
+        assert_eq!(move_frame.committed_x, None);
+        let end = held.observe(13, Some(1), w40_c51_release(95.0));
+        assert!(end.blocking);
+        assert_eq!(end.committed_x, Some(95.0));
+        let again = held.observe(13, Some(1), w40_c51_release(95.0));
+        assert!(again.blocking);
+        assert_eq!(again.committed_x, None);
+        assert_eq!(held.observe(14, Some(1), w40_c51_release(95.0)).committed_x, None);
+        let click = TimelinePointerSample { down: false, released_x: Some(46.0), ..w40_c51_press(46.0) };
+        assert_eq!(held.observe(15, Some(1), click).committed_x, Some(46.0));
+    }
+
+    #[test]
+    fn w40_c51_reflow_dpi_clipping_source_and_blur_drain_old_release() {
+        let rect = Rect::from_min_max(pos2(10.0, 5.0), pos2(274.0, 30.0));
+        let idle = TimelinePointerSample { live: true, ..Default::default() };
+        for scale in [0.75, 0.95, 1.0, 1.10, 1.25, 1.50] {
+            let g = |dpi, scale| TimelineGeometry::new(rect, rect, dpi, scale).unwrap();
+            let held = Some((g(1.0, scale), 8));
+            for (change, live, skipped) in [
+                (Some((g(1.25,scale), 8)), true, false),
+                (Some((g(1.0,scale * 1.125), 8)), true, false),
+                (Some((g(1.0,scale), 9)), true, false),
+                (None, true, false),
+                (held, false, false),
+                (held, true, true),
+            ] {
+                let mut pointer = TimelinePointer::default();
+                pointer.observe(31, held, idle);
+                assert!(pointer.observe(32, held, w40_c51_press(28.0)).started);
+                let frame = if skipped { 34 } else { 33 };
+                let invalid = pointer.observe(frame, change, TimelinePointerSample {
+                    live, down: true, drag_x: Some(90.0), ..Default::default()
+                });
+                assert!(invalid.blocking);
+                assert_eq!(invalid.preview_x, None);
+                assert_eq!(pointer.observe(frame + 1, held, w40_c51_release(95.0)).committed_x, None);
+                assert!(pointer.observe(frame + 2, held, w40_c51_press(30.0)).started);
+                assert_eq!(pointer.observe(frame + 3, held, w40_c51_release(31.0)).committed_x, Some(31.0));
+            }
+        }
+    }
+
+    #[test]
+    fn w40_c51_trim_long_duration_keeps_exact_endpoints_and_real_media_identity() {
+        let axis = Rect::from_min_max(pos2(8.0, 4.0), pos2(1032.0, 44.0));
+        assert_eq!(trim_track_second(axis, axis.left(), u32::MAX), Some(0));
+        assert_eq!(trim_track_second(axis, axis.center().x, u32::MAX), Some(2_147_483_648));
+        assert_eq!(trim_track_second(axis, axis.right(), u32::MAX), Some(u32::MAX));
+        assert_eq!(trim_track_second(axis, axis.right(), 0), None);
+        assert!(ClipTrimRange::checked(0, 1, 0).is_none());
+        assert!(ClipTrimRange::checked(8, 9, 9).is_some());
+        assert!(ClipTrimRange::checked(9, 10, 9).is_none());
+        let a = PathBuf::from("synthetic/a/replay.mp4");
+        let b = PathBuf::from("synthetic/b/replay.mp4");
+        let original = FileStamp(1, 2, 8, 4, 5);
+        let replaced = FileStamp(1, 3, 8, 4, 5);
+        assert_eq!(media_asset_return_index(&a, original, 0, [
+            (0, b.clone(), original), (1, a.clone(), original)
+        ]), Some(1));
+        assert_eq!(media_asset_return_index(&a, original, 1, [
+            (0, b, original), (1, a.clone(), replaced)
+        ]), Some(0));
+        assert_eq!(media_asset_return_index(&a, original, 1, [
+            (1, a.clone(), replaced)
+        ]), None);
     }
 
     #[test]
