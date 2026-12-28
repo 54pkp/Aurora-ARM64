@@ -47,18 +47,19 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
         let Some(frame) = downloads.native_queue_frame(state) else {
             return disclose_warning(summary(t!("Unknown")), warning, false, state.online());
         };
-        let worker = frame.worker.map(|(id, job)| WorkerView {
+        let sampled = exact_worker_readback(&frame, state.steam_id, state.launch_epoch);
+        let worker = frame.worker.map(|(id, _)| WorkerView {
             id,
-            sampled_this_job: frame.current.is_some_and(|d| (d.app, d.job) == (id, job)),
+            sampled_this_job: sampled.is_some(),
             pause: PauseHint::from_snapshot(held.paused_for_game(id),
                 held.paused.as_ref().is_some_and(|(app, _)| *app == id)),
         });
         let mode = if !frame.queue_published && mode == SnapshotMode::Ready && state.online() {
             SnapshotMode::CatalogPending
         } else { mode };
-        let rows = project_with_queue(state, &held_rows, worker, mode, &frame.upcoming, |id| {
+        let rows = project_with_receipt(state, &held_rows, worker, mode, &frame.upcoming, |id| {
             frame.last_result.is_some_and(|r| r.app == id)
-        }, |bytes| downloads.tv_rate(bytes));
+        }, |bytes| downloads.tv_rate(bytes), sampled);
         disclose_warning(rows, warning, mode == SnapshotMode::Ready, state.online())
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -66,6 +67,17 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
         let _ = (downloads, state, demo);
         unavailable()
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn exact_worker_readback(
+    frame: &crate::builtin::downloads::NativeQueueFrame, owner: model::SteamId, epoch: u64,
+) -> Option<TransferReadback> {
+    let (app, job) = frame.worker?;
+    let current = frame.current?;
+    (app != 0 && job != 0 && owner != 0 && epoch != 0
+        && (current.app, current.job, current.owner, current.login_epoch) == (app, job, owner, epoch))
+        .then_some(current.metrics)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -322,15 +334,30 @@ fn active_observation(
     d: &DownloadStatus, online: bool, hint: PauseHint, mode: SnapshotMode,
     rate: &impl Fn(u64) -> String,
 ) -> String {
-    // The caller has already admitted the current worker or an independent
-    // verification. Preserve the existing disk-only guard for a residual
-    // wire window: a settled 0/0 wire axis with known local work is not a
-    // transfer. Unknown totals without local evidence do not hit this guard.
+    let observed = transfer_readback(d, online, hint.native());
+    format_observation(without_residual_wire(d, observed), mode, rate)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn without_residual_wire(d: &DownloadStatus, mut observed: TransferReadback) -> TransferReadback {
+    // Preserve the stricter read-only Settings check: a settled 0/0 wire axis
+    // with known local work does not prove network traffic.
     let disk_only = d.phase == Phase::Downloading && d.downloaded == 0 && d.download_total == 0
         && (d.reused > 0 || (d.disk_total > 0 && d.disk_done <= d.disk_total));
-    let no_stale_wire = (disk_only && d.speed != 0)
-        .then(|| DownloadStatus { speed: 0, ..d.clone() });
-    let observed = transfer_readback(no_stale_wire.as_ref().unwrap_or(d), online, hint.native());
+    if disk_only && observed.phase == TransferActivity::Downloading {
+        observed.network_bps = 0;
+        observed.eta_seconds = None;
+        observed.phase = if observed.reused_bytes > 0 { TransferActivity::DiskReuse }
+            else if observed.disk_bps > 0 { TransferActivity::DiskWrite }
+            else { TransferActivity::Waiting };
+    }
+    observed
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn format_observation(
+    observed: TransferReadback, mode: SnapshotMode, rate: &impl Fn(u64) -> String,
+) -> String {
     let ready = mode == SnapshotMode::Ready;
     use TransferActivity::*;
     let activity = match observed.phase {
@@ -395,11 +422,20 @@ fn project_with_mode(
     project_with_queue(state, held, worker, mode, &state.download_queue, |_| true, rate)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 fn project_with_queue(
     state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
     mode: SnapshotMode, queue_order: &[AppId], trusts_terminal: impl Fn(AppId) -> bool,
     rate: impl Fn(u64) -> String,
+) -> Vec<Row> {
+    project_with_receipt(state, held, worker, mode, queue_order, trusts_terminal, rate, None)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn project_with_receipt(
+    state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
+    mode: SnapshotMode, queue_order: &[AppId], trusts_terminal: impl Fn(AppId) -> bool,
+    rate: impl Fn(u64) -> String, sampled: Option<TransferReadback>,
 ) -> Vec<Row> {
     let mut snapshot_conflict = worker.is_some_and(|worker| worker.id == 0);
     let worker = worker.filter(|worker| worker.id != 0);
@@ -430,7 +466,8 @@ fn project_with_queue(
             status.map_or_else(
                 || pause.label().map_or_else(|| t!("Unknown").to_owned(),
                     |reason| format!("{reason} · {}", t!("Unknown"))),
-                |d| active_observation(d, state.online(), pause, mode, &rate))
+                |d| sampled.map_or_else(|| active_observation(d, state.online(), pause, mode, &rate),
+                    |sample| format_observation(without_residual_wire(d, sample), mode, &rate)))
         };
         out.push(info(title(state, id), value));
     }
@@ -774,6 +811,38 @@ mod tests {
         let storage = hold_tag(&Reason::Storage("private/path".into()));
         assert_eq!(storage, HoldTag::Storage);
         assert!(!storage.label().contains(t!("The last download did not finish.")));
+    }
+
+    #[test]
+    fn w41_worker_readout_follows_the_typed_pause_and_next_worker_not_the_raw_cache() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+        let mut state = session();
+        state.steam_id = 7;
+        state.launch_epoch = 12;
+        let status = DownloadStatus { app_id: 41, phase: Phase::Downloading, downloaded: 30,
+            download_total: 100, speed: 12_345, disk_speed: 734, ..Default::default() };
+        state.downloads.insert(41, status.clone());
+        let worker = NativeTransfer { owner: 7, login_epoch: 12, app: 41, job: 9,
+            metrics: transfer_readback(&status, true, Some(TransferPause::Storage)),
+            cancellable: true, pausable: false, resumable: true };
+        let mut frame = NativeQueueFrame { worker: Some((41, 9)), current: Some(worker), upcoming: vec![],
+            queue_published: true, catalog_ready: true, last_result: None };
+        let typed = exact_worker_readback(&frame, 7, 12).unwrap();
+        let rendered = project_with_receipt(&state, &BTreeMap::new(),
+            Some(WorkerView { id: 41, pause: PauseHint::None, sampled_this_job: true }),
+            SnapshotMode::Ready, &[], |_| false, |_| panic!("raw pre-pause speed leaked"), Some(typed));
+        assert!(read(&rendered).iter().any(|(_, value)| value.starts_with(t!("Paused"))));
+        assert!(exact_worker_readback(&frame, 8, 12).is_none());
+        assert!(exact_worker_readback(&frame, 7, 13).is_none());
+        frame.worker = Some((41, 10));
+        assert!(exact_worker_readback(&frame, 7, 12).is_none());
+        frame.worker = Some((42, 11));
+        assert!(exact_worker_readback(&frame, 7, 12).is_none());
+        let status = DownloadStatus { app_id: 42, speed: 27, ..status };
+        frame.current = Some(NativeTransfer {
+            app: 42, job: 11, metrics: transfer_readback(&status, true, None), ..worker
+        });
+        assert_eq!(exact_worker_readback(&frame, 7, 12).unwrap().network_bps, 27);
     }
 
     #[test]
