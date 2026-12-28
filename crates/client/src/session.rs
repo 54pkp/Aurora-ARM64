@@ -3198,6 +3198,17 @@ fn current_move_holder(jobs: &StorageJobsInner, ticket: &crate::odin_storage::Mo
         && matches_move_holder(jobs, ticket, progress)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn current_move_terminal(
+    jobs: &StorageJobsInner,
+    ticket: &crate::odin_storage::MoveTicket,
+    progress: &std::sync::Arc<local::manage::Progress>,
+    failure: Option<&crate::odin_storage::MoveFailure>,
+) -> Option<crate::odin_storage::MoveSnapshot> {
+    current_move_holder(jobs, ticket, progress)
+        .then(|| crate::odin_storage::MoveSnapshot::terminal(ticket.clone(), progress, failure))
+}
+
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn ui_w18_move_fixture(job: u64, login_epoch: u64) -> crate::odin_storage::MoveTicket {
     fn volume(root: &str, mount: u64) -> local::odin_storage::LibraryId {
@@ -3239,6 +3250,51 @@ fn ui_w18_scoped_move_actor_rejects_previous_job_login_and_arc() {
     jobs.moving.insert(42, previous.clone());
     assert!(!matches_move_holder(&jobs, &b, &p));
     assert!(current_move_holder(&jobs, &c, &previous));
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn ui_w38_accepted_move_prepare_failure_retires_only_current_ticket() {
+    use crate::odin_storage::{MoveFailure, MoveSnapshot};
+    use local::{manage::{MovePhase, Progress}, odin_storage::StorageError};
+    use std::sync::Arc;
+
+    let previous = ui_w18_move_fixture(41, 3);
+    let ticket = ui_w18_move_fixture(42, 3);
+    let retired_login = ui_w18_move_fixture(43, 4);
+    let progress = Arc::new(Progress::default());
+    let stale_progress = Arc::new(Progress::default());
+    let mut jobs = StorageJobsInner::default();
+    jobs.move_scope = Some((10, 3));
+    jobs.moving.insert(42, progress.clone());
+    jobs.move_tickets.insert(42, (ticket.clone(), progress.clone()));
+    let mut state = crate::State::default();
+    state.phase = crate::state::Phase::LoggedIn;
+    state.steam_id = 10;
+    state.launch_epoch = 3;
+
+    state.apply(&Event::MoveAccepted(MoveSnapshot::read(ticket.clone(), &progress)));
+    assert_eq!(state.move_status(42).unwrap().phase, MovePhase::Preparing);
+    assert!(state.moving.contains_key(&42));
+
+    let failure = MoveFailure::from(StorageError::Unavailable);
+    assert!(current_move_terminal(&jobs, &previous, &progress, Some(&failure)).is_none());
+    assert!(current_move_terminal(&jobs, &retired_login, &progress, Some(&failure)).is_none());
+    assert!(current_move_terminal(&jobs, &ticket, &stale_progress, Some(&failure)).is_none());
+    jobs.move_scope = Some((10, 4));
+    assert!(current_move_terminal(&jobs, &ticket, &progress, Some(&failure)).is_none());
+    jobs.move_scope = Some((10, 3));
+
+    let snapshot = current_move_terminal(&jobs, &ticket, &progress, Some(&failure)).unwrap();
+    state.apply(&Event::MoveTerminal { snapshot, result: Err(failure.into_message()) });
+    assert!(!state.moving.contains_key(&42));
+    let current = state.move_status(42).unwrap();
+    assert_eq!(current.phase, MovePhase::Failed);
+    assert_eq!(current.storage_failure(), Some(StorageError::Unavailable));
+    assert_eq!(current.ticket, ticket);
+    // A queued stale progress receipt cannot reopen the failed card.
+    state.apply(&Event::MoveProgressScoped(MoveSnapshot::read(ticket, &progress)));
+    assert_eq!(state.move_status(42).unwrap().phase, MovePhase::Failed);
 }
 
 fn storage_busy(jobs: &SharedStorageJobs, app_id: AppId) -> bool {
@@ -3370,11 +3426,8 @@ fn handle_storage_command(
             let (jobs2, sink2) = (jobs.clone(), sink.clone());
             tokio::task::spawn_blocking(move || {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let mut entered_move = false;
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let result = (|| {
                     let _cloud = storage_permit(owner, app_id, Some(&game.install_dir))?;
-                    entered_move = true;
                     crate::odin_storage::run(selection, &game, &dest_library, &progress)
                 })();
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -3389,13 +3442,10 @@ fn handle_storage_command(
                 {
                     let mut held = jobs2.lock().unwrap();
                     if matches_move_holder(&held, &ticket, &progress) {
-                        if current_move_holder(&held, &ticket, &progress) {
-                            let mut snapshot = crate::odin_storage::MoveSnapshot::read(ticket.clone(), &progress);
-                            // A pre-worker denial may not have set a phase:
-                            // a returned Err is a failure, never evidence of rollback.
-                            if !entered_move && result.is_err() && !snapshot.phase.is_terminal() {
-                                snapshot.phase = local::manage::MovePhase::Failed;
-                            }
+                        if let Some(snapshot) =
+                            current_move_terminal(&held, &ticket, &progress, result.as_ref().err())
+                        {
+                            let result = result.map_err(crate::odin_storage::MoveFailure::into_message);
                             sink2(Event::MoveTerminal { snapshot, result: result.clone() });
                             // Retain the existing completion/rescan path, but
                             // only for the originating authenticated holder.
