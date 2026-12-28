@@ -8367,7 +8367,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_close_queue_aborts_its_bridge_instead_of_leaving_io_live() {
-        use super::super::{Host, Navigation};
+        use super::super::{Host, LaunchOptionsInbox, Navigation};
 
         let (tx, _rx) = mpsc::channel(1);
         assert!(tx.try_send(BridgeCommand::Close { id: 1 }).is_ok());
@@ -8386,6 +8386,7 @@ mod tests {
             events,
             pending_notices: VecDeque::new(),
             ui_actions,
+            launch_options: LaunchOptionsInbox::new(None).1,
             frames: client.frames.clone(),
             image: None,
             reviews: VecDeque::new(),
@@ -8422,6 +8423,7 @@ mod tests {
             ctx: egui::Context::default(),
             loopback_view: None,
         };
+        assert!(host.launch_options.scope().is_none());
         let review_id = local_bridge::REVIEW_ID;
         let until = now + Duration::from_secs(30);
         assert!(client.post(Notice::Ask(Review::bridge(

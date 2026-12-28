@@ -174,9 +174,341 @@ fn property_display_size(data: &Value) -> Option<(u32, u32)> {
     }
 }
 
+// Exactly one explicit powered native physical output can identify the
+// composited target. Unknown/mixed/duplicate outputs are never inferred.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisplayTarget {
+    mode: CurrentOutputMode,
+    // When exposed by the compositor this is an observed output node ID,
+    // not a fabricated activation-generation or a saved preference.
+    node_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisplayObservation {
+    target: DisplayTarget,
+    hdr: Option<bool>,
+    direct_scanout: Option<bool>,
+}
+
+fn display_observation(data: &Value) -> Option<DisplayObservation> {
+    let mode = current_output_mode(data)?;
+    let outputs = data.as_array()?;
+    let out = outputs.iter().find(|o| o["name"].as_str() == Some(mode.connector.as_str()))?;
+    // aurora_before_menu is frozen *past* presentation history. Even a
+    // successfully joined sample lacks a live activation-generation direct
+    // receipt. Keep that distinct from current read-only mode/HDR evidence.
+    // OPEN: native current direct-scanout receipt is not yet exposed here.
+    let direct_scanout = None;
+    Some(DisplayObservation {
+        target: DisplayTarget { mode, node_id: out.get("id").and_then(Value::as_u64) },
+        hdr: out.get("hdr").and_then(Value::as_bool),
+        direct_scanout,
+    })
+}
+
+fn joined_display_observation(before: &Value, after: &Value) -> Option<DisplayObservation> {
+    let first = display_observation(before)?;
+    let second = display_observation(after)?;
+    (first == second).then_some(second)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisplayConnection {
+    socket: PathBuf,
+    pid: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisplayScope {
+    wake: u64,
+    connection: Option<DisplayConnection>,
+}
+
+fn display_scope(wake: u64) -> Option<DisplayScope> {
+    // No hardware or procfs inspection on the UI thread. The worker
+    // authenticates the actual peer. Isolated fixtures never drive this latch.
+    let isolated_fixture = ["AURORA_BEFORE_MENU_FIXTURE", "AURORA_ISOLATED_PROBE",
+        "AURORA_WAYLAND_PROBE", "AURORA_MENU_PROBE"].iter().all(|key| env::var(key).as_deref() == Ok("1"))
+        && env::var("XDG_RUNTIME_DIR").as_deref() == Ok("/tmp/run");
+    if env::var("AURORA_ODIN_SESSION").as_deref() != Ok("1") || isolated_fixture { return None; }
+    let connection = (|| {
+        let socket = PathBuf::from(env::var_os("SWAYSOCK")?);
+        let pid = env::var("AURORA_SWAY_PID").ok()?.parse::<i32>().ok()?;
+        (socket.is_absolute() && pid > 1).then_some(DisplayConnection { socket, pid })
+    })();
+    Some(DisplayScope { wake, connection })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SocketInstance {
+    dev: u64,
+    inode: u64,
+    ctime: i64,
+    ctime_ns: i64,
+}
+
+fn socket_instance(path: &Path) -> Option<SocketInstance> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_socket() { return None; }
+    Some(SocketInstance { dev: meta.dev(), inode: meta.ino(),
+        ctime: meta.ctime(), ctime_ns: meta.ctime_nsec() })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScopedDisplayReceipt {
+    connection: SocketInstance,
+    observation: DisplayObservation,
+}
+
+/// Existing managed external-mode protocol's real generation, only when
+/// a native snapshot has identified that connector. Extra invalidation and
+/// target cross-check, never standalone HDR proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ManagedModeHint { generation: u64, connector: String, mode: Option<(u32, u32, u32)>, settled: bool }
+
+impl ManagedModeHint {
+    fn agrees(&self, observation: &DisplayObservation) -> bool {
+        self.settled && self.connector == observation.target.mode.connector
+            && self.mode == Some((observation.target.mode.width_px, observation.target.mode.height_px,
+                observation.target.mode.refresh_mhz))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DisplayTicket {
+    request: u64,
+    scope: DisplayScope,
+    mode_hint: Option<ManagedModeHint>,
+    began: std::time::Instant,
+}
+
+#[derive(Clone, Debug)]
+struct AcceptedDisplay {
+    scope: DisplayScope,
+    request: u64,
+    /// Monotonic *observed* output generation within this broker, not
+    /// claimed to be a compositor-provided activation generation.
+    observed_generation: u64,
+    received: std::time::Instant,
+    receipt: ScopedDisplayReceipt,
+}
+
+const DISPLAY_TTL: Duration = Duration::from_secs(2);
+const DISPLAY_PENDING_LIMIT: Duration = Duration::from_secs(2);
+const DISPLAY_RETRY_MIN: Duration = Duration::from_millis(250);
+const DISPLAY_RETRY_MAX: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveDisplayFeedback {
+    pub managed: bool,
+    pub hdr: Option<bool>,
+    pub direct_scanout: Option<bool>,
+}
+
+#[derive(Default)]
+struct FeedbackCache {
+    scope: Option<DisplayScope>,
+    mode_hint: Option<ManagedModeHint>,
+    mode_hint_at: Option<std::time::Instant>,
+    seq: u64,
+    observed_generation: u64,
+    accepted: Option<AcceptedDisplay>,
+    last_target: Option<(DisplayScope, SocketInstance, DisplayTarget)>,
+    pending: Option<DisplayTicket>,
+    next_due: Option<std::time::Instant>,
+    failures: u32,
+}
+
+impl FeedbackCache {
+    fn observe_scope(&mut self, scope: &DisplayScope, now: std::time::Instant) {
+        if self.scope.as_ref() == Some(scope) { return; }
+        self.scope = Some(scope.clone());
+        self.mode_hint = None;
+        self.mode_hint_at = None;
+        self.accepted = None;
+        self.last_target = None;
+        self.next_due = Some(now);
+        self.failures = 0;
+    }
+
+    fn observe_mode_hint(&mut self, scope: &DisplayScope, hint: Option<ManagedModeHint>, now: std::time::Instant) {
+        self.observe_scope(scope, now);
+        self.mode_hint_at = hint.as_ref().map(|_| now);
+        if self.mode_hint == hint { return; }
+        self.mode_hint = hint;
+        self.accepted = None;
+        self.last_target = None;
+        self.next_due = Some(now);
+        self.failures = 0;
+    }
+
+    fn begin(&mut self, scope: &DisplayScope, now: std::time::Instant) -> Option<DisplayTicket> {
+        self.observe_scope(scope, now);
+        // External selector observations expire when that view closes; stale
+        // hints cannot indefinitely prevent a fresh native readback elsewhere.
+        if self.mode_hint_at.is_some_and(|at| now.saturating_duration_since(at) >= DISPLAY_TTL) {
+            self.mode_hint = None;
+            self.mode_hint_at = None;
+            self.accepted = None;
+            self.last_target = None;
+            self.next_due = Some(now);
+        }
+        if let Some(pending) = &self.pending {
+            if now.saturating_duration_since(pending.began) < DISPLAY_PENDING_LIMIT {
+                return None;
+            }
+            // Retire a hung request, even if it later delivers a receipt.
+            self.pending = None;
+            self.accepted = None;
+            self.failed(now);
+            return None;
+        }
+        if self.next_due.is_some_and(|due| now < due) { return None; }
+        self.seq = self.seq.checked_add(1)?;
+        let ticket = DisplayTicket { request: self.seq, scope: scope.clone(), mode_hint: self.mode_hint.clone(), began: now };
+        self.pending = Some(ticket.clone());
+        self.accepted = None;
+        Some(ticket)
+    }
+
+    fn failed(&mut self, now: std::time::Instant) {
+        self.accepted = None;
+        self.failures = self.failures.saturating_add(1);
+        let exponent = self.failures.saturating_sub(1).min(4);
+        let delay = (DISPLAY_RETRY_MIN * (1u32 << exponent)).min(DISPLAY_RETRY_MAX);
+        self.next_due = Some(now + delay);
+    }
+
+    fn finish(&mut self, ticket: &DisplayTicket, now: std::time::Instant, receipt: Option<ScopedDisplayReceipt>) {
+        if self.pending.as_ref() != Some(ticket) { return; }
+        self.pending = None;
+        if self.scope.as_ref() != Some(&ticket.scope) || self.mode_hint != ticket.mode_hint { return; }
+        if now.saturating_duration_since(ticket.began) >= DISPLAY_PENDING_LIMIT {
+            self.failed(now);
+            return;
+        }
+        let Some(receipt) = receipt else { self.failed(now); return; };
+        if ticket.mode_hint.as_ref().is_some_and(|hint| !hint.agrees(&receipt.observation)) {
+            self.failed(now); return;
+        }
+        let target = (ticket.scope.clone(), receipt.connection.clone(), receipt.observation.target.clone());
+        if self.last_target.as_ref() != Some(&target) {
+            let Some(next) = self.observed_generation.checked_add(1) else { self.failed(now); return; };
+            self.observed_generation = next;
+            self.last_target = Some(target);
+        }
+        self.accepted = Some(AcceptedDisplay { scope: ticket.scope.clone(), request: ticket.request,
+            observed_generation: self.observed_generation, received: now, receipt });
+        self.failures = 0;
+        self.next_due = Some(now + DISPLAY_TTL);
+    }
+
+    fn snapshot(&self, scope: &DisplayScope, now: std::time::Instant) -> LiveDisplayFeedback {
+        let unknown = LiveDisplayFeedback { managed: true, hdr: None, direct_scanout: None };
+        let Some(accepted) = &self.accepted else { return unknown; };
+        if self.scope.as_ref() != Some(scope) || &accepted.scope != scope
+            || accepted.request != self.seq || accepted.observed_generation != self.observed_generation
+            || self.pending.is_some() || now.saturating_duration_since(accepted.received) >= DISPLAY_TTL
+            || self.mode_hint_at.is_some_and(|at| now.saturating_duration_since(at) >= DISPLAY_TTL)
+        { return unknown; }
+        LiveDisplayFeedback { managed: true, hdr: accepted.receipt.observation.hdr,
+            direct_scanout: accepted.receipt.observation.direct_scanout }
+    }
+}
+
+static DISPLAY_FEEDBACK: std::sync::LazyLock<std::sync::Mutex<FeedbackCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(FeedbackCache::default()));
+
+/// Both launcher and drawer consumers read the same account-independent
+/// physical output cache. A locked cache or an unproved current scope is
+/// unknown, never an assertion of SDR or no direct scanout.
+pub(crate) fn live_display_feedback(wake: u64) -> LiveDisplayFeedback {
+    let Some(scope) = display_scope(wake) else { return LiveDisplayFeedback::default(); };
+    DISPLAY_FEEDBACK.try_lock().ok().map_or(LiveDisplayFeedback {
+        managed: true, hdr: None, direct_scanout: None,
+    }, |cache| cache.snapshot(&scope, std::time::Instant::now()))
+}
+
+struct DisplayWork {
+    ticket: DisplayTicket,
+    repaint: egui::Context,
+}
+static DISPLAY_WORKER: std::sync::Mutex<Option<std::sync::mpsc::Sender<DisplayWork>>> =
+    std::sync::Mutex::new(None);
+
+fn deliver_display_work(work: DisplayWork) -> Result<(), DisplayWork> {
+    let Ok(mut sender) = DISPLAY_WORKER.try_lock() else { return Err(work); };
+    if let Some(tx) = sender.as_ref() {
+        match tx.send(work) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                *sender = None;
+                return Err(error.0);
+            }
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<DisplayWork>();
+    let worker = std::thread::Builder::new().name("aurora-display-feedback".into()).spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok();
+        while let Ok(work) = rx.recv() {
+            let receipt = rt.as_ref().and_then(|rt| rt.block_on(async {
+                let request = Request::detect(false)?;
+                if work.ticket.scope.connection.as_ref() != Some(&request.display_connection()) { return None; }
+                request.read_scoped_display().await
+            }));
+            let now = std::time::Instant::now();
+            if let Ok(mut cache) = DISPLAY_FEEDBACK.lock() {
+                cache.finish(&work.ticket, now, receipt);
+            }
+            work.repaint.request_repaint();
+        }
+    });
+    if worker.is_err() { return Err(work); }
+    *sender = Some(tx.clone());
+    tx.send(work).map_err(|e| e.0)
+}
+
+/// Feed only the already-observed native external mode generation. A
+/// change or provisional mode invalidates older feedback immediately.
+pub(crate) fn observe_display_mode_hint(wake: u64, generation: u64, connector: &str,
+    mode: Option<(u32, u32, u32)>, settled: bool) {
+    let Some(scope) = display_scope(wake) else { return; };
+    let hint = (generation != 0 && sane_output_name(connector)).then(|| ManagedModeHint {
+        generation, connector: connector.to_owned(), mode, settled,
+    });
+    if let Ok(mut cache) = DISPLAY_FEEDBACK.try_lock() {
+        cache.observe_mode_hint(&scope, hint, std::time::Instant::now());
+    }
+}
+
+/// Nonblocking scheduling: a single worker, one current request ticket,
+/// finite read time and bounded failure backoff. A stale request can never
+/// publish a result after its scope/sequence changes.
+pub(crate) fn schedule_display_feedback(ctx: &egui::Context, wake: u64) {
+    let Some(scope) = display_scope(wake) else { return; };
+    let now = std::time::Instant::now();
+    let ticket = if let Ok(mut cache) = DISPLAY_FEEDBACK.try_lock() {
+        let ticket = cache.begin(&scope, now);
+        let delay = cache.pending.as_ref().map(|p| (p.began + DISPLAY_PENDING_LIMIT).saturating_duration_since(now))
+            .or_else(|| cache.next_due.map(|due| due.saturating_duration_since(now)))
+            .unwrap_or(DISPLAY_RETRY_MIN).max(Duration::from_millis(16));
+        ctx.request_repaint_after(delay);
+        ticket
+    } else { ctx.request_repaint_after(DISPLAY_RETRY_MIN); None };
+    if let Some(ticket) = ticket {
+        if let Err(work) = deliver_display_work(DisplayWork { ticket, repaint: ctx.clone() }) {
+            if let Ok(mut cache) = DISPLAY_FEEDBACK.try_lock() {
+                cache.finish(&work.ticket, std::time::Instant::now(), None);
+            }
+            ctx.request_repaint_after(DISPLAY_RETRY_MIN);
+        }
+    }
+}
+
 fn parse_summary(data: &Value, virtual_output: bool) -> Option<OutputSummary> {
     let outputs = data.as_array()?;
-    let view = parse(data, virtual_output);
     let mut internal: Option<&Value> = None;
     let mut external: Option<&Value> = None;
     let mut virtual_out: Option<&Value> = None;
@@ -200,10 +532,14 @@ fn parse_summary(data: &Value, virtual_output: bool) -> Option<OutputSummary> {
             external.get_or_insert(output);
         }
     }
-    let primary = if virtual_output { virtual_out } else { internal.or(external) };
-    if view.is_none() && primary.is_none() {
-        return None;
-    }
+    if internal.is_none() && external.is_none() && virtual_out.is_none() { return None; }
+    // Select only a unique explicit target. The topology flags can remain
+    // true for both physical outputs without claiming either as primary.
+    let primary = if virtual_output { powered_output(data, true) } else {
+        current_output_mode(data).and_then(|mode| outputs.iter().find(|o|
+            o["name"].as_str() == Some(mode.connector.as_str())))
+    };
+    let view = primary.and_then(|_| parse(data, virtual_output));
     Some(OutputSummary {
         view,
         internal_active: internal.is_some(),
@@ -347,6 +683,30 @@ impl Request {
         }
         Some(Self { socket, pid, demo })
     }
+    fn display_connection(&self) -> DisplayConnection {
+        DisplayConnection { socket: self.socket.clone(), pid: self.pid }
+    }
+
+    async fn read_scoped_display(self) -> Option<ScopedDisplayReceipt> {
+        if self.demo { return None; }
+        let peer = super::recording_scope::ManagedPeer::current()?;
+        let instance = socket_instance(&self.socket)?;
+        let observation = timeout(Duration::from_millis(400), async {
+            let mut socket = UnixStream::connect(&self.socket).await.ok()?;
+            let credential = socket.peer_cred().ok()?;
+            if credential.pid() != Some(self.pid) || credential.uid() != unsafe { libc::geteuid() } {
+                return None;
+            }
+            let before = ipc::outputs(&mut socket).await.ok()?;
+            let after = ipc::outputs(&mut socket).await.ok()?;
+            joined_display_observation(&before, &after)
+        }).await.ok().flatten()?;
+        if super::recording_scope::ManagedPeer::current().as_ref() != Some(&peer)
+            || socket_instance(&self.socket).as_ref() != Some(&instance)
+        { return None; }
+        Some(ScopedDisplayReceipt { connection: instance, observation })
+    }
+
     pub(crate) async fn read_summary(self) -> Option<OutputSummary> {
         parse_summary(&self.outputs().await?, self.demo)
     }
@@ -400,6 +760,112 @@ impl Request {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn fixture_output(connector: &str, hdr: Option<bool>, width: u32, mhz: u32) -> Value {
+        let mut out = json!({"name":connector,"id":17,"active":true,"power":true,
+            "current_mode":{"width":width,"height":1080,"refresh":mhz},
+            "aurora_before_menu":{"version":1,"frames":12,"hardware":12,"direct":0,"zero_copy":0}});
+        if let Some(hdr) = hdr { out["hdr"] = json!(hdr); }
+        json!([out])
+    }
+
+    fn fixture_scope(wake: u64, pid: i32) -> DisplayScope {
+        DisplayScope { wake, connection: Some(DisplayConnection { socket: PathBuf::from("/tmp/fixture-sway.sock"), pid }) }
+    }
+
+    fn fixture_receipt(data: &Value, inode: u64) -> ScopedDisplayReceipt {
+        ScopedDisplayReceipt { connection: SocketInstance { dev: 1, inode, ctime: 2, ctime_ns: 3 },
+            observation: display_observation(data).unwrap() }
+    }
+
+    #[test]
+    fn w30_unique_native_target_and_bracketed_hdr_not_frozen_direct_history() {
+        let a = fixture_output("DSI-1", Some(false), 1920, 60000);
+        let b = fixture_output("DP-1", Some(true), 1920, 60000);
+        assert_eq!(joined_display_observation(&a, &a).unwrap().hdr, Some(false));
+        assert_eq!(joined_display_observation(&a, &a).unwrap().direct_scanout, None,
+            "historical non-direct counters cannot clear current protection");
+        assert_eq!(joined_display_observation(&b, &b).unwrap().hdr, Some(true));
+        assert!(joined_display_observation(&a, &b).is_none());
+        assert!(joined_display_observation(&b, &fixture_output("DP-1", Some(true), 1280, 60000)).is_none());
+        assert!(joined_display_observation(&b, &fixture_output("DP-1", Some(false), 1920, 60000)).is_none());
+        let missing = fixture_output("DP-1", None, 1920, 60000);
+        assert_eq!(joined_display_observation(&missing, &missing).unwrap().hdr, None);
+        let mixed = json!([a[0],b[0]]);
+        assert!(display_observation(&mixed).is_none());
+        let summary = parse_summary(&mixed, false).unwrap();
+        assert!(summary.internal_active && summary.external_active);
+        assert_eq!((summary.active_connector, summary.hdr, summary.view), (None, None, None));
+        let mut stale = a.clone();
+        stale[0]["power"] = json!(null);
+        assert!(display_observation(&stale).is_none());
+    }
+
+    #[test]
+    fn w30_feedback_first_failure_retry_same_wake_mode_change_late_reply_and_ttl() {
+        let now = std::time::Instant::now();
+        let sc = fixture_scope(7, 41);
+        let mut cache = FeedbackCache::default();
+        let a = fixture_receipt(&fixture_output("DSI-1", Some(false), 1920, 60000), 10);
+        let b = fixture_receipt(&fixture_output("DP-1", Some(true), 1920, 60000), 10);
+        let first = cache.begin(&sc, now).unwrap();
+        cache.finish(&first, now, None);
+        assert!(cache.begin(&sc, now + Duration::from_millis(249)).is_none());
+        assert_eq!(cache.snapshot(&sc, now).hdr, None);
+        let t1 = now + DISPLAY_RETRY_MIN;
+        let retry = cache.begin(&sc, t1).unwrap();
+        cache.finish(&retry, t1, Some(a.clone()));
+        assert_eq!(cache.snapshot(&sc, t1).hdr, Some(false));
+        assert_eq!(cache.snapshot(&sc, t1 + DISPLAY_TTL).hdr, None);
+        let due = t1 + DISPLAY_TTL;
+        let old = cache.begin(&sc, due).unwrap();
+        let mode = ManagedModeHint { generation: 9, connector:"DP-1".into(), mode:Some((1920,1080,60000)), settled:true };
+        cache.observe_mode_hint(&sc, Some(mode), due);
+        cache.finish(&old, due, Some(a.clone()));
+        assert_eq!(cache.snapshot(&sc, due).hdr, None);
+        let new = cache.begin(&sc, due).unwrap();
+        cache.finish(&new, due, Some(a.clone())); // wrong target even on current request
+        assert_eq!(cache.snapshot(&sc, due).hdr, None);
+        let next = due + DISPLAY_RETRY_MIN;
+        let ticket = cache.begin(&sc, next).unwrap();
+        cache.finish(&ticket, next, Some(b));
+        assert_eq!(cache.snapshot(&sc, next).hdr, Some(true));
+        assert_eq!(cache.snapshot(&sc, next).direct_scanout, None);
+        let sdr = fixture_receipt(&fixture_output("DP-1", Some(false), 1920, 60000), 10);
+        let next = next + DISPLAY_TTL;
+        let ticket = cache.begin(&sc, next).unwrap();
+        cache.finish(&ticket, next, Some(sdr));
+        assert_eq!(cache.snapshot(&sc, next).hdr, Some(false));
+    }
+
+    #[test]
+    fn w30_feedback_wake_connection_generation_and_timeout_revoke_old_ticket() {
+        let now = std::time::Instant::now();
+        let a = fixture_scope(7, 41);
+        let b = fixture_scope(8, 42);
+        let mut cache = FeedbackCache::default();
+        let ticket = cache.begin(&a, now).unwrap();
+        assert!(cache.begin(&b, now).is_none());
+        let receipt = fixture_receipt(&fixture_output("DSI-1", Some(true), 1920, 60000), 1);
+        cache.finish(&ticket, now, Some(receipt.clone()));
+        assert_eq!(cache.snapshot(&b, now).hdr, None);
+        let old = cache.begin(&b, now).unwrap();
+        let timeout = now + DISPLAY_PENDING_LIMIT;
+        assert!(cache.begin(&b, timeout).is_none());
+        cache.finish(&old, timeout, Some(receipt.clone()));
+        assert_eq!(cache.snapshot(&b, timeout).hdr, None);
+        let after = timeout + DISPLAY_RETRY_MIN;
+        let new = cache.begin(&b, after).unwrap();
+        cache.finish(&new, after, Some(receipt));
+        assert_eq!(cache.snapshot(&b, after).hdr, Some(true));
+        assert_eq!(cache.snapshot(&a, after).hdr, None);
+        let generation = cache.observed_generation;
+        let changed = after + DISPLAY_TTL;
+        let ticket = cache.begin(&b, changed).unwrap();
+        cache.finish(&ticket, changed, Some(fixture_receipt(
+            &fixture_output("DSI-1", Some(true), 1920, 60000), 2)));
+        assert!(cache.observed_generation > generation);
+    }
 
     #[test]
     fn w13_current_mode_uses_only_one_powered_physical_connector_and_current_mode() {
@@ -656,7 +1122,7 @@ mod tests {
 
         let docked = json!([
             {"name": "DSI-1", "active": false, "power": false, "current_mode": {"refresh": 120000}},
-            {"name": "DP-1", "active": true, "power": true, "hdr": true, "current_mode": {"refresh": 60000}}
+            {"name": "DP-1", "active": true, "power": true, "hdr": true, "current_mode": {"width": 1920, "height": 1080, "refresh": 60000}}
         ]);
         let summary = parse_summary(&docked, false).unwrap();
         assert!(!summary.internal_active && summary.external_active);

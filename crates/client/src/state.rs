@@ -374,6 +374,8 @@ impl State {
         self.recent_players = None;
         self.groups.clear();
         // These keys identify the subject or cursor, not the viewer.
+        // Revoke shared in-flight Home receipts before replacing the cache.
+        self.hub.retire_home_activity();
         self.hub = Default::default();
         self.profiles.clear();
         self.profile_pages.clear();
@@ -707,6 +709,9 @@ impl State {
         {
             self.card_set_epoch = 0;
             self.card_sets.clear();
+            // Same-account login and loss of transport revoke the old Home
+            // authority immediately. Online alone cannot rearm an old epoch.
+            self.hub.retire_home_activity();
         }
         if matches!(e, Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::LoginCancelled | Event::LoginFailed(_))
@@ -983,6 +988,7 @@ impl State {
             }
             Event::Blocked { steam_id, result: Ok(true) } => {
                 self.friends.remove(steam_id);
+                self.hub.invalidate_home_activity();
             }
             Event::Blocked { .. } => {}
             Event::WorkshopTags { .. } => {}
@@ -1244,7 +1250,15 @@ impl State {
                 );
                 self.apps = Some(apps.iter().map(|a| (a.app_id, a.clone())).collect());
             }
-            Event::Friends(list) => self.friends = list.iter().copied().collect(),
+            Event::Friends(list) => {
+                let next=list.iter().copied().collect();
+                if self.friends!=next {
+                    // A feed fetched under the old friend relationship may
+                    // not outlive withdrawal/block/removal of that roster.
+                    self.hub.invalidate_home_activity();
+                }
+                self.friends=next;
+            }
             Event::Personas(list) => {
                 for p in list {
                     let mut p = p.clone();
@@ -1589,6 +1603,15 @@ impl State {
             Event::LaunchEpoch { owner, epoch } => {
                 if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch {
                     self.launch_epoch = *epoch;
+                    // The actor publishes LaunchEpoch before Link::Online on
+                    // reconnect. Arm the new identity here, not on Online;
+                    // the actual request/response paths also require Online.
+                    if *owner!=0 && self.account!="demo" {
+                        let online=self.online();
+                        self.hub.activate_home_activity(*owner,*epoch,online);
+                    } else {
+                        self.hub.retire_home_activity();
+                    }
                     self.integrity_verifies.clear();
                     self.integrity_verify_rejections.clear();
                     self.integrity_verify_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
@@ -1898,6 +1921,25 @@ impl State {
             Event::LaunchMode { app_id, mode } => {
                 self.launch_modes.insert(*app_id, mode.clone());
             }
+            Event::Hub(crate::hub::Response::ScopedHomeActivity { ticket, result }) => {
+                if self.phase==Phase::LoggedIn && self.online() && self.account!="demo"
+                    && self.steam_id!=0 && ticket.owner()==self.steam_id
+                    && self.launch_epoch!=0 && ticket.login()==self.launch_epoch {
+                    let mut result=result.clone();
+                    if let Ok(feed)=&mut result {
+                        // The authorized current relationship is authoritative
+                        // even if the server snapshot still mentions a removed
+                        // or blocked friend. Retain response order.
+                        feed.posts.retain(|post|post.author!=0 && post.author!=self.steam_id
+                            && self.friends.get(&post.author)==Some(&model::Relationship::Friend));
+                    }
+                    self.hub.apply(&crate::hub::Response::ScopedHomeActivity{ticket:ticket.clone(),result});
+                }
+            }
+            // Only explicitly synthetic/demo constructors may populate the
+            // compatibility feed, never unscoped live network events.
+            Event::Hub(r @ crate::hub::Response::HomeActivity { .. }) if self.account=="demo" => self.hub.apply(r),
+            Event::Hub(crate::hub::Response::HomeActivity { .. }) => {},
             Event::Hub(r) => self.hub.apply(r),
             Event::DetailFriendsGameplay { owner,app_id,result } => {
                 if self.accepts_detail(*owner,*app_id) { self.friends_gameplay.insert(*app_id,Some(result.clone())); }
@@ -1923,6 +1965,9 @@ impl State {
                     self.group_member_search.clear();
                 }
                 self.link = *l;
+                if *l==crate::Link::Online && self.phase==Phase::LoggedIn && self.account!="demo" {
+                    self.hub.home_activity_online(self.steam_id,self.launch_epoch);
+                }
                 if *l == crate::Link::Offline {
                     self.retire_private_social();
                 }
@@ -3597,6 +3642,62 @@ mod group_tests {
         assert!(state.country.is_empty() && state.wishlist.is_none());
         assert!(state.cart.is_none() && state.apps.is_none());
         assert!(state.achievements.is_empty() && state.ignored_apps.is_empty() && state.followed_apps.is_empty());
+    }
+
+    #[test]
+    fn w30_home_activity_state_retires_roster_and_transport_and_same_login_tickets(){
+        use crate::hub::{HomeActivityTicket,Request,Response};
+        let mut state=State::default();
+        let login=Event::LoggedIn{steam_id:7,account:"fixture".into()};
+        state.apply(&Event::Link(crate::Link::Reconnecting{attempt:1,retry_in:0}));
+        state.apply(&login);
+        // Production reconnect publishes LaunchEpoch before Link::Online.
+        state.apply(&Event::LaunchEpoch{owner:7,epoch:11});
+        assert!(state.hub.begin_home_activity(7,11,"english",false).is_none());
+        state.apply(&Event::Link(crate::Link::Online));
+        state.apply(&Event::Friends(vec![(8,Relationship::Friend)]));
+        let begin=|s:&mut State|{
+            let Request::ScopedHomeActivity(ticket)=s.hub.begin_home_activity(7,s.launch_epoch,"english",false).unwrap()
+                else{panic!("scoped Home activity")};
+            ticket
+        };
+        let answer=|ticket:&HomeActivityTicket|Event::Hub(Response::ScopedHomeActivity{
+            ticket:ticket.clone(),result:Ok(crate::feed::Feed{posts:vec![
+                crate::feed::Post{author:8,text:"fixture friend".into(),..Default::default()},
+                crate::feed::Post{author:9,text:"fixture not friend".into(),..Default::default()},
+            ],next:0})});
+        state.apply(&Event::Hub(Response::HomeActivity{owner:7,language:"english".into(),result:Ok(Default::default())}));
+        assert!(state.hub.home_activity(7,"english").is_none(),"unscoped live event");
+        let first=begin(&mut state);
+        state.apply(&answer(&first));
+        let feed=state.hub.home_activity(7,"english").unwrap().as_ref().unwrap();
+        assert_eq!(feed.posts.iter().map(|p|p.author).collect::<Vec<_>>(),vec![8]);
+        state.apply(&Event::Friends(vec![(8,Relationship::Friend),(10,Relationship::Friend)]));
+        assert!(state.hub.home_activity(7,"english").is_none());
+        let old_roster=begin(&mut state);
+        state.apply(&Event::Blocked{steam_id:8,result:Ok(true)});
+        state.apply(&answer(&old_roster));
+        assert!(state.hub.home_activity(7,"english").is_none());
+        let pending=begin(&mut state);
+        state.apply(&answer(&pending));
+        assert!(state.hub.home_activity(7,"english").unwrap().as_ref().unwrap().posts.is_empty());
+        state.apply(&Event::Friends(vec![(8,Relationship::Friend)]));
+        let before_disconnect=begin(&mut state);
+        state.apply(&Event::Link(crate::Link::Reconnecting{attempt:1,retry_in:0}));
+        state.apply(&answer(&before_disconnect));
+        assert!(state.hub.home_activity(7,"english").is_none());
+        state.apply(&Event::Link(crate::Link::Online));
+        assert!(state.hub.begin_home_activity(7,11,"english",false).is_none());
+        state.apply(&login);
+        assert!(state.hub.begin_home_activity(7,11,"english",false).is_none());
+        state.apply(&Event::LaunchEpoch{owner:7,epoch:12});
+        let new_login=begin(&mut state);
+        state.apply(&answer(&before_disconnect));
+        assert!(state.hub.home_activity(7,"english").is_none());
+        state.apply(&answer(&new_login));
+        assert_eq!(state.hub.home_activity(7,"english").unwrap().as_ref().unwrap().posts.len(),1);
+        state.apply(&Event::Link(crate::Link::Offline));
+        assert!(state.hub.home_activity(7,"english").is_none());
     }
 
     #[test]

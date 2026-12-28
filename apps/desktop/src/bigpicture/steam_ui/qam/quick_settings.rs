@@ -457,16 +457,69 @@ struct QuickRow {
     enabled: bool,
 }
 
+// Group equal adjacent control reasons without rewording the authoritative
+// provider text. The reason is a separate readable, non-interactive note,
+// never part of a switch label or its hit rectangle.
+fn grouped_toggle_reasons<const N: usize>(entries: [(&str, Option<&str>); N]) -> Vec<String> {
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (label, reason) in entries {
+        let Some(reason) = reason else { continue; };
+        if let Some((_, labels)) = groups.iter_mut().find(|(existing, _)| *existing == reason) {
+            labels.push(label);
+        } else {
+            groups.push((reason, vec![label]));
+        }
+    }
+    groups.into_iter().map(|(reason, labels)| format!("{}: {reason}", labels.join(" / "))).collect()
+}
+
+fn toggle_reason<'a>(on: Option<bool>, disabled: Option<&'a str>) -> Option<&'a str> {
+    disabled.or_else(|| on.is_none().then(|| t!("Unknown")))
+}
+
+fn quick_reason_notes(model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability) -> [Vec<String>; 2] {
+    [
+        grouped_toggle_reasons([
+            (t!("Airplane mode"), toggle_reason(model.airplane_mode, availability.airplane_disabled)),
+            (t!("Wi-Fi"), toggle_reason(model.wifi_enabled, availability.wifi_disabled)),
+            (t!("Bluetooth"), toggle_reason(model.bluetooth_enabled, availability.bluetooth_disabled)),
+            (t!("Night mode"), toggle_reason(Some(model.night_mode), availability.night_mode_disabled)),
+        ]),
+        grouped_toggle_reasons([
+            (t!("Automatically scale UI"), toggle_reason(model.auto_scale_ui, availability.auto_scale_disabled)),
+        ]),
+    ]
+}
+
+fn quick_reason_galley(p: &egui::Painter, span: egui::Rangef, s: f32, text: &str) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = span.span().max(1.0);
+    job.wrap.break_anywhere = true;
+    job.append(text, 0.0, egui::text::TextFormat {
+        font_id: w::font(12.5 * s), color: panel_paint::QamPalette::FIELD_SUBTEXT_INK,
+        ..Default::default()
+    });
+    p.layout_job(job)
+}
+
 struct QuickRowsLayout {
     headers: [Rect; 4],
     rows: [Option<QuickRow>; 8],
+    notes: Vec<(Rect, std::sync::Arc<egui::Galley>)>,
     end: f32,
 }
 
 impl QuickRowsLayout {
-    fn new(
+    #[cfg(test)]
+    fn new(pane: Rect, span: egui::Rangef, y: f32, s: f32,
+        model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability) -> Self {
+        Self::with_notes(pane, span, y, s, model, availability, [Vec::new(), Vec::new()])
+    }
+
+    fn with_notes(
         pane: Rect, span: egui::Rangef, mut y: f32, s: f32,
         model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability,
+        reason_notes: [Vec<std::sync::Arc<egui::Galley>>; 2],
     ) -> Self {
         let enabled = [
             model.brightness_pct.is_some(), model.volume_pct.is_some(), model.microphone_pct.is_some(),
@@ -478,6 +531,7 @@ impl QuickRowsLayout {
         ];
         let mut headers = [Rect::NOTHING; 4];
         let mut rows = [None; 8];
+        let mut notes = Vec::new();
         for (section, range) in [0..1, 1..3, 3..7, 7..8].into_iter().enumerate() {
             let header = Rect::from_min_max(
                 egui::pos2(span.min, y),
@@ -496,9 +550,23 @@ impl QuickRowsLayout {
                 rows[index] = Some(QuickRow { id: row_id(QUICK_ROWS[index]), rect, enabled: enabled[index] });
                 y = rect.bottom();
             }
-            if section != 3 { y += panel_paint::SECTION_GAP_CSS * s; }
+            let group = section.checked_sub(2).and_then(|i| reason_notes.get(i));
+            if let Some(group) = group.filter(|group| !group.is_empty()) {
+                // Use the measured complete text as part of the same scroll
+                // layout; reserve no permanent extra row in the healthy case.
+                y += 5.0 * s;
+                for galley in group {
+                    let rect = Rect::from_min_size(egui::pos2(span.min, y),
+                        egui::vec2(span.span().max(1.0), galley.size().y.max(s)));
+                    notes.push((rect, galley.clone()));
+                    y = rect.bottom() + 3.0 * s;
+                }
+                if section != 3 { y += 9.0 * s; }
+            } else if section != 3 {
+                y += panel_paint::SECTION_GAP_CSS * s;
+            }
         }
-        Self { headers, rows, end: y }
+        Self { headers, rows, notes, end: y }
     }
 
     fn neighbor(&self, from: Id, dir: Dir, clip: Rect) -> Option<QuickRow> {
@@ -759,7 +827,9 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         Rect::NOTHING
     };
     let ui_clip = ui.clip_rect();
-    let layout = QuickRowsLayout::new(content_pane, span, start_y, s, model, availability);
+    let reason_notes = quick_reason_notes(model, availability).map(|group|
+        group.iter().map(|text| quick_reason_galley(ui.painter(), span, s, text)).collect());
+    let layout = QuickRowsLayout::with_notes(content_pane, span, start_y, s, model, availability, reason_notes);
     let drag_scope = drag.scope.filter(|_| active && !ui.ctx().will_discard());
     let nav = prepare_row_reveal(ui, focus, &layout, drag_scope, place, content_pane, viewport, clip, s);
     if let Some(nav) = &nav {
@@ -922,7 +992,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             ui.ctx().data_mut(|data| data.remove::<u64>(motion_lease));
             return None;
         };
-        let reason = disabled_reason.or_else(|| on.is_none().then(|| t!("Unknown")));
+        let reason = toggle_reason(on, disabled_reason);
         let interactive = active && enabled && reason.is_none() && on.is_some()
             && visible.contains_rect(rect) && clip.contains_rect(rect);
         if interactive && landing == Some(id) { focus.redirect_direction(id); }
@@ -933,11 +1003,10 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         }
         let border_clip = panel_paint::row_border_paint_clip(visible, viewport, ui_clip, s);
         let mut painter = ui.painter().with_clip_rect(border_clip);
-        let disabled_title = reason.map(|reason| format!("{label} · {reason}"));
-        if disabled_title.is_some() {
+        if reason.is_some() {
             painter.set_opacity(ui.opacity() * 0.55);
         }
-        let title = disabled_title.as_deref().unwrap_or(label);
+        let title = label;
         // Only a real, visible, input-owning readback can continue motion.
         // Retire the local lease on unknown/covered/disabled/focus-lost rows;
         // the next observed value settles the shared sampler with that value,
@@ -1094,6 +1163,17 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         && intent.is_none()
     {
         intent = Some(Intent::ToggleAutoScaleUi);
+    }
+
+    // Reasons are full-width and measured independently of the switch
+    // column, including the shared SSH protection reason. Paint through the
+    // same scroll/ancestor clip; a long note can be scrolled, never ellipsized.
+    for (rect, galley) in &layout.notes {
+        let visible = rect.intersect(viewport).intersect(ui_clip);
+        if visible.is_positive() {
+            ui.painter().with_clip_rect(visible).galley(
+                rect.min, galley.clone(), panel_paint::QamPalette::FIELD_SUBTEXT_INK);
+        }
     }
 
     if let Some(nav) = nav.filter(|nav| nav.ready && nav.delayed)
@@ -1267,6 +1347,65 @@ mod tests {
         assert_eq!(h.frame(185.0, Some(Dir::Up), false, false).0.map(|(id, _)| id), Some(mic));
         assert_eq!(h.frame(0.0, None, false, false), (None, true, None));
         assert_eq!(h.focus.current, Some(mic));
+    }
+
+    #[test]
+    fn w30_qam_shared_radio_reason_wraps_once_without_changing_toggle_geometry_or_input() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let labels = [
+            ("Airplane mode", "Wi-Fi", "Wi-Fi changes blocked while SSH is active"),
+            ("\u{98de}\u{884c}\u{6a21}\u{5f0f}", "Wi-Fi",
+                "SSH \u{4f1a}\u{8bdd}\u{5904}\u{4e8e}\u{6d3b}\u{52a8}\u{72b6}\u{6001}\u{65f6}\u{5df2}\u{963b}\u{6b62}\u{66f4}\u{6539} Wi-Fi"),
+            ("\u{420}\u{435}\u{436}\u{438}\u{43c} \u{43f}\u{43e}\u{43b}\u{451}\u{442}\u{430}", "Wi-Fi",
+                "\u{418}\u{437}\u{43c}\u{435}\u{43d}\u{435}\u{43d}\u{438}\u{435} Wi-Fi \u{437}\u{430}\u{431}\u{43b}\u{43e}\u{43a}\u{438}\u{440}\u{43e}\u{432}\u{430}\u{43d}\u{43e}, \u{43f}\u{43e}\u{43a}\u{430} \u{430}\u{43a}\u{442}\u{438}\u{432}\u{43d}\u{430} \u{441}\u{435}\u{441}\u{441}\u{438}\u{44f} SSH"),
+        ];
+        let model = QuickSettingsSectionsModel {
+            brightness_pct: Some(40), can_set_brightness: true, volume_pct: Some(25),
+            volume_muted: false, can_set_volume: true, microphone_pct: Some(50),
+            airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(false),
+            night_mode: false, auto_scale_ui: Some(true),
+        };
+        for s in [1.0_f32, 1.42, 1.5] {
+            for (air, wifi, reason) in labels {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let pane = Rect::from_min_size(Pos2::new(100.0, 0.0), vec2(260.0 * s, 700.0 * s));
+                    let span = egui::Rangef::new(pane.left() + 16.0 * s, pane.right() - 16.0 * s);
+                    let availability = QuickSettingsAvailability {
+                        airplane_disabled: Some(reason), wifi_disabled: Some(reason), ..Default::default()
+                    };
+                    let notes = grouped_toggle_reasons([(air, Some(reason)), (wifi, Some(reason))]);
+                    assert_eq!(notes.len(), 1);
+                    assert_eq!(notes[0].matches(reason).count(), 1);
+                    let galley = quick_reason_galley(ui.painter(), span, s, &notes[0]);
+                    assert_eq!(galley.text(), notes[0]);
+                    assert!(galley.size().x <= span.span() + 1.0);
+                    let default = QuickRowsLayout::new(pane, span, 0.0, s, &model, availability);
+                    let layout = QuickRowsLayout::with_notes(pane, span, 0.0, s, &model, availability,
+                        [vec![galley.clone()], Vec::new()]);
+                    assert_eq!(layout.notes.len(), 1);
+                    assert!((layout.notes[0].0.height() - galley.size().y.max(s)).abs() < 0.01);
+                    for i in 3..7 {
+                        assert_eq!(layout.rows[i].unwrap().rect, default.rows[i].unwrap().rect);
+                    }
+                    assert!(layout.notes[0].0.top() >= layout.rows[6].unwrap().rect.bottom());
+                    assert!(layout.notes[0].0.bottom() <= layout.headers[3].top());
+                    assert!(layout.end >= layout.notes[0].0.bottom());
+
+                    let mut focus = Focus::default();
+                    focus.current = Some(row_id("system-wifi"));
+                    focus.begin(ui, None, true);
+                    let (_, action) = draw_quick_settings_sections_with_availability(
+                        ui, &mut focus, None, 0, pane, pane, 0.0, s, true, false,
+                        Place::Page, &model, availability);
+                    assert!(action.is_none());
+                    assert!(!focus.exists(row_id("system-airplane")));
+                    assert!(!focus.exists(row_id("system-wifi")));
+                }).textures_delta.clear();
+            }
+        }
     }
 
     #[test]
