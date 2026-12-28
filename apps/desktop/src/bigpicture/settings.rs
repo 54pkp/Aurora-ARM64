@@ -94,6 +94,7 @@ pub(super) mod property_input;
 pub(super) mod recording_property_input;
 mod system;
 mod display;
+mod mono_audio;
 mod power;
 mod controller;
 mod downloads;
@@ -444,6 +445,7 @@ pub struct SettingsState {
     /// Stage 2: Accessibility & Notification policy.
     accessibility_cfg: accessibility::AccessibilityConfig,
     accessibility_loaded: bool,
+    mono_audio: mono_audio::Panel,
     notif_policy: notif_rules::NotificationPolicy,
     notif_policy_loaded: bool,
     /// Stage 2: Docked / Handheld external display profile state machine & live hotplug probe.
