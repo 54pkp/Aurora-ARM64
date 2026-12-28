@@ -272,6 +272,89 @@
         Ok((target, exact))
     }
 
+    // Exact public row proof. The saved branch preference is not permission
+    // to pick an invalid, duplicated, or non-installable public fallback.
+    fn public_beta_pick_signature(owned: &model::OwnedApp, app: AppId, name: &str,
+        scope: Id, previous: &str) -> Option<Id> {
+        let (branch, manifests) = public_beta_manifest(owned, app, name).ok()?;
+        Some(scope.with((name, branch.build_id, branch.updated, manifests, previous)))
+    }
+
+    fn public_beta_hold_label(hold: PublicBetaHold) -> &'static str {
+        match hold {
+            PublicBetaHold::Offline => t!("Go online to apply changes"),
+            PublicBetaHold::Busy => t!("Busy"),
+            PublicBetaHold::Metadata => local("Branch details unavailable.", "分支信息暂不可用。"),
+            PublicBetaHold::ManifestMissing => local("Branch manifest unavailable.", "该分支的安装清单暂不可用。"),
+            PublicBetaHold::ManifestZero => local("Invalid branch manifest.", "该分支的安装清单无效。"),
+        }
+    }
+
+    // Use the original official table for ordinary short rows. A long/locked
+    // row gets measured galleys for the real name, selected/installed status
+    // and description independently, so the status cannot be hidden behind it.
+    struct BetaRowText {
+        name: std::sync::Arc<egui::Galley>,
+        description: Option<std::sync::Arc<egui::Galley>>,
+        status: Option<std::sync::Arc<egui::Galley>>,
+        height: f32,
+    }
+    fn beta_row_text(p: &egui::Painter, branch: &model::Branch, status: Option<&str>,
+        width: f32, minimum: f32, wide: bool, s: f32) -> BetaRowText {
+        let name = if branch.name == "public" { t!("Default public version") } else { &branch.name };
+        let text_w = (width * if wide { 0.71 } else { 1.0 } - 48.0*s).max(1.0);
+        let layout = |value: &str, font, ink| {
+            let mut job=egui::text::LayoutJob::simple(value.to_owned(),font,ink,text_w);
+            job.wrap.break_anywhere=true;
+            p.layout_job(job)
+        };
+        let name=layout(name,w::font_semibold(SpTypography::ACTIVITY_META*s),SpPalette::HIGH_EMPHASIS);
+        let description=(!branch.description.is_empty()).then(||layout(&branch.description,
+            w::font(SpTypography::FIELD_DESC*s),SpPalette::GREYNEUTRAL_12));
+        let status=status.map(|value|layout(value,w::font(SpTypography::FIELD_DESC*s),SpPalette::FIELD_LABEL));
+        let height = (name.size().y + description.as_ref().map_or(0.0, |g|g.size().y + 3.0*s)
+            + status.as_ref().map_or(0.0, |g|g.size().y + 3.0*s) + 12.0*s).max(minimum);
+        BetaRowText {name,description,status,height}
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_expanded_beta_row(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, target: Rect,
+        clip: Rect, branch: &model::Branch, text: &BetaRowText, selected: bool,
+        index: usize, enabled: bool, wide: bool, s: f32) -> bool {
+        let hit=enabled.then(||focus.item(ui,id,target,clip,Place::Page));
+        let focused=hit.as_ref().is_some_and(|h|h.focused);
+        let activated=hit.as_ref().is_some_and(|h|h.activated);
+        if enabled {
+            let label=if branch.name=="public" {t!("Default public version")}else{&branch.name};
+            record_qa_focus_label(id,target,clip,focused,label);
+        }
+        if focused {focus.hide_ring();}
+        if let Some(response)=hit.and_then(|h|h.response) {response.on_hover_cursor(egui::CursorIcon::PointingHand);}
+        let p=ui.painter().with_clip_rect(clip.intersect(rect));
+        let fill=if focused {SpPalette::SETTINGS_FOCUS_END}
+            else if wide && index%2==0 {Color32::from_rgb(44,48,58)}else{SpPalette::GREYNEUTRAL_6};
+        p.rect_filled(rect,CornerRadius::ZERO,fill);
+        let dot=pos2(rect.left()+19.0*s,target.center().y);
+        if selected {
+            p.rect_filled(Rect::from_min_size(rect.min,vec2(2.0*s,rect.height())),CornerRadius::ZERO,SpPalette::BLUE_8);
+            p.circle_filled(dot,6.5*s,SpPalette::BLUE_8);
+            p.circle_filled(dot,5.0*s,SpPalette::HIGH_EMPHASIS);
+            p.circle_filled(dot,3.4*s,SpPalette::BLUE_8);
+        }else{p.circle_stroke(dot,5.5*s,Stroke::new((1.5*s).max(1.0),SpPalette::FIELD_LABEL));}
+        if focused{p.rect_stroke(target,CornerRadius::ZERO,Stroke::new(1.5*s,SpPalette::FOCUS_BG),egui::StrokeKind::Inside);}
+        let x=rect.left()+40.0*s;
+        let mut y=rect.top()+6.0*s;
+        p.galley(pos2(x,y),text.name.clone(),SpPalette::HIGH_EMPHASIS);
+        y+=text.name.size().y;
+        if let Some(g)=text.status.as_ref(){y+=3.0*s;p.galley(pos2(x,y),g.clone(),SpPalette::FIELD_LABEL);y+=g.size().y;}
+        if let Some(g)=text.description.as_ref(){y+=3.0*s;p.galley(pos2(x,y),g.clone(),SpPalette::GREYNEUTRAL_12);}
+        if wide && branch.updated!=0{
+            paint::line(&p,pos2(rect.right()-9.0*s,target.center().y),Align2::RIGHT_CENTER,&ui::date(branch.updated),
+                w::font(SpTypography::FIELD_DESC*s),SpPalette::GREYNEUTRAL_12,rect.width()*0.26);
+        }
+        activated
+    }
+
     #[derive(Clone, Copy)]
     struct PublicBetaReview {
         signature: Id,
@@ -339,6 +422,30 @@
             assert!(matches!(public_beta_manifest(&owned, 7, "preview"), Err(PublicBetaHold::ManifestZero)));
             owned.depots[0].manifests[1].1 = 31;
             assert_eq!(public_beta_manifest(&owned, 7, "preview").unwrap().1, vec![(11, 31, 45)]);
+            let pick_scope=Id::new("w37-branch-pick");
+            let pick=public_beta_pick_signature(&owned,7,"preview",pick_scope,"public").unwrap();
+            assert_ne!(public_beta_pick_signature(&owned,7,"preview",pick_scope,"other"),Some(pick));
+            assert!(public_beta_pick_signature(&owned,7,"missing",pick_scope,"public").is_none());
+            let mut changed=owned.clone();
+            changed.depots[0].manifests[1].1=0;
+            assert!(public_beta_pick_signature(&changed,7,"preview",pick_scope,"public").is_none());
+            changed=owned.clone();
+            changed.branches.push(changed.branches[0].clone());
+            assert!(public_beta_pick_signature(&changed,7,"preview",pick_scope,"public").is_none());
+            changed=owned.clone();changed.branches[0].build_id+=1;
+            assert_ne!(public_beta_pick_signature(&changed,7,"preview",pick_scope,"public"),Some(pick));
+            let long=model::Branch{name:"build_very_long_feature_branch_".repeat(8),
+                description:"Developer preview description ".repeat(8),build_id:42,..Default::default()};
+            for scale in [1.0,1.5]{
+                let text=beta_row_text(ui.painter(),&long,Some("Selected"),480.0,58.0*scale,true,scale);
+                assert_eq!(text.name.job.text,long.name);
+                assert!(!text.name.elided);
+                assert_eq!(text.status.as_ref().unwrap().job.text,"Selected");
+                assert!(!text.status.as_ref().unwrap().elided);
+                assert_eq!(text.description.as_ref().unwrap().job.text,long.description);
+                assert!(text.height>58.0*scale);
+                assert!(text.name.size().x <= (480.0*0.71-48.0*scale)+2.0);
+            }
 
             let first = manage::BetaSwitchPreview {
                 app_id: 7, from_branch: "public".into(), from_build: 99,
@@ -616,7 +723,14 @@
     let candidate = switch_id.map(|_| current_review(bp));
     let live = candidate.as_ref().and_then(|c| c.as_ref().ok());
     let ready_switch = switch_id.filter(|_| live.is_some());
-    let same_branch = public_branches.iter().find(|branch| branch.name == chosen)
+    let selection_scope = live_owner.filter(|_| has_manage_snapshot && online && visibility_ok
+        && !defer_copy && !blocked_by_game && public_switch_allowed && !bp.in_game()
+        && !f.app.demo && !exiting)
+        .map(|owner| Id::new((owner, login_epoch, visit, id,
+            installed.as_ref().map(|g|(&g.library,&g.install_dir,g.last_updated)), &bp.manage.installed_build)));
+    let pick_signature = |branch: &model::Branch| selection_scope.and_then(|scope|
+        owned.as_ref().and_then(|o| public_beta_pick_signature(o,id,&branch.name,scope,&snap.branch)));
+    let same_branch = public_branches.iter().find(|branch| branch.name == chosen && pick_signature(branch).is_some())
         .map(|branch| Id::unique(("bp-manage-beta", id, &branch.name)));
     let cancel_id = Id::unique(("bp-manage-beta-cancel", id));
     let focus_return = ready_switch.or(same_branch).unwrap_or(GamePropertiesTab::Betas.id());
@@ -663,17 +777,45 @@
     let no_reuse = touch_cancel || retire_preview
         || ui.ctx().data(|d| d.get_temp::<u64>(fence_key)) == Some(frame);
 
+    // Remember actual selectable IDs for this exact visit. If a refresh
+    // invalidates the focused branch, quarantine the same edge and return to
+    // a current selectable row/section rather than a hidden ordinal.
+    let branch_rows_key=review_key.with("selectable-rows");
+    let selectable_rows:Vec<Id>=public_branches.iter().filter(|b|pick_signature(b).is_some())
+        .map(|b|Id::unique(("bp-manage-beta",id,&b.name))).collect();
+    let old_rows=ui.ctx().data_mut(|d|{
+        let old=d.get_temp::<((u64,u64),u64,Vec<Id>)>(branch_rows_key)
+            .filter(|(seen,epoch,_)|*seen==visit&&*epoch==login_epoch).map(|(_,_,ids)|ids).unwrap_or_default();
+        d.insert_temp(branch_rows_key,(visit,login_epoch,selectable_rows.clone()));
+        old
+    });
+    let stale=|row:Option<Id>|row.is_some_and(|key|(old_rows.contains(&key)
+        ||public_branches.iter().any(|b|Id::unique(("bp-manage-beta",id,&b.name))==key))
+        &&!selectable_rows.contains(&key));
+    let row_retired=stale(bp.focus.current)||stale(pending_focus)||stale(bp.preferred);
+    if row_retired{
+        let fallback=same_branch.or_else(||selectable_rows.first().copied()).unwrap_or(GamePropertiesTab::Betas.id());
+        bp.focus.take_press();bp.focus.moved=true;bp.focus.by_pointer=false;
+        bp.focus.current=Some(fallback);bp.preferred=Some(fallback);
+        pending_focus=(fallback!=GamePropertiesTab::Betas.id()).then_some(fallback);
+        ui.ctx().request_repaint();
+    }
+    let no_reuse=no_reuse||row_retired;
+
     if public_branches.is_empty() {
+        let default_known=chosen=="public" && (installed.is_some() && installed_branch=="public"
+            && bp.manage.installed_build.0!=0 || owned.as_ref().is_some_and(|o|public_beta_manifest(o,id,"public").is_ok()));
+        let empty_caption=if default_known {t!("None (default version)")}else{t!("Unavailable")};
         if odin_body {
             paint_properties_card_info(
                 ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
-                clip, t!("Versions & betas"), t!("None (default version)"), s,
+                clip, t!("Versions & betas"), empty_caption, s,
             );
             y += card_single_h + card_gap;
         } else {
             primitives::sp_row_info(
                 ui.painter(), Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
-                t!("Versions & betas"), t!("None (default version)"), s,
+                t!("Versions & betas"), empty_caption, s,
             );
             y += row_h;
         }
@@ -690,36 +832,82 @@
         } else {
             branch.name.clone()
         };
-        let selected = chosen == branch.name;
-        let status = if installed.is_some() && bp.manage.installed_build.0 != 0
-            && branch.name == installed_branch
-        {
-            Some(t!("Installed"))
-        } else if selected { Some(t!("Selected")) }
-        else { None };
-        let branch_id = Id::unique(("bp-manage-beta", id, &branch.name));
-        manage::apply_uninstall_focus(&mut pending_focus, branch_id, &mut bp.preferred, &mut bp.focus.current);
-        let height = wide_fields.map_or(if odin_body { card_detail_h } else { row_h },
-            |fields| fields.version_height(index, hit_floor));
-        let rect = Rect::from_min_size(pos2(left, y), vec2(width, height));
-        let activated = if let Some(fields) = wide_fields {
-            wide_version_row(ui, &mut bp.focus, branch_id, rect, clip, branch,
-                status, selected, index, fields.unit)
-        } else if odin_body {
-            paint_properties_card_action(ui, &mut bp.focus, branch_id, rect,
-                clip, &label, None, status, false, s)
-        } else {
-            primitives::sp_row_action(ui, &mut bp.focus, branch_id, rect,
-                clip, &label, None, status, false, s).activated
+        let selected=chosen==branch.name;
+        let is_installed=installed.is_some() && bp.manage.installed_build.0!=0 && branch.name==installed_branch;
+        let status=if is_installed{Some(t!("Installed"))}else if selected{Some(t!("Selected"))}else{None};
+        let signature=pick_signature(branch);
+        let enabled=signature.is_some();
+        let reason=(!enabled).then(||{
+            if !online {public_beta_hold_label(PublicBetaHold::Offline)}
+            else if selection_scope.is_none(){public_beta_hold_label(PublicBetaHold::Busy)}
+            else {owned.as_ref().and_then(|o|public_beta_manifest(o,id,&branch.name).err())
+                .map(public_beta_hold_label).unwrap_or(t!("Unavailable"))}
+        });
+        let expanded_status=match (status,reason){
+            (Some(status),Some(reason))=>Some(format!("{status} · {reason}")),
+            (Some(status),None)=>Some(status.to_owned()),
+            (None,Some(reason))=>Some(reason.to_owned()),
+            _=>None,
         };
-        if !private_blocks_mutation && !no_reuse && activated && !picked
-            && (!client::STANDALONE_ARM || (!bp.focus.moved && !bp.launch_dialog))
-        {
-            picked = true;
-            let target = branch.name.clone();
-            with_library(f.app, f.actions, |lib, _| lib.set_game_branch(id, target));
+        let branch_id=Id::unique(("bp-manage-beta",id,&branch.name));
+        if enabled{manage::apply_uninstall_focus(&mut pending_focus,branch_id,&mut bp.preferred,&mut bp.focus.current);}
+        let minimum=wide_fields.map_or(if odin_body{card_detail_h}else{row_h},
+            |fields|fields.version_height(index,hit_floor));
+        let wide=wide_fields.is_some();
+        let unit=wide_fields.map_or(s,|fields|fields.unit);
+        let p=ui.painter();
+        let name=if branch.name=="public"{t!("Default public version")}else{&branch.name};
+        let sub=match (branch.description.is_empty(),status){
+            (true,Some(status))=>status.to_owned(),(true,None)=>String::new(),
+            (false,Some(status))=>format!("{} · {status}",branch.description),
+            (false,None)=>branch.description.clone(),
+        };
+        let old_text_width=if wide{(width*0.71-40.0*unit).max(1.0)}else{(width*0.44).max(1.0)};
+        let overflow=!enabled || (!wide && selected && is_installed)
+            || paint::text_width(p,if wide{name}else{&label},w::font_semibold(SpTypography::ACTIVITY_META*unit))>old_text_width
+            || paint::text_width(p,&sub,w::font(SpTypography::FIELD_DESC*unit))>old_text_width;
+        let text=overflow.then(||beta_row_text(p,branch,expanded_status.as_deref(),width,minimum,wide,unit));
+        let height=text.as_ref().map_or(minimum,|t|t.height);
+        let rect=Rect::from_min_size(pos2(left,y),vec2(width,height));
+        // For extremely long descriptions, retain a fully reachable radio
+        // target in the leading row; the rest of the actual text scrolls.
+        let target=if overflow && height>clip.height()*0.8{
+            Rect::from_min_size(rect.min,vec2(rect.width(),minimum.min(rect.height())))
+        }else{rect};
+        let draw=|ui:&mut Ui,focus:&mut Focus|{
+            if let Some(text)=text.as_ref(){
+                paint_expanded_beta_row(ui,focus,branch_id,rect,target,clip,branch,text,selected,index,enabled,wide,unit)
+            }else if let Some(fields)=wide_fields{
+                wide_version_row(ui,focus,branch_id,rect,clip,branch,status,selected,index,fields.unit)
+            }else if odin_body{
+                paint_properties_card_action(ui,focus,branch_id,rect,clip,&label,None,status,false,s)
+            }else{
+                primitives::sp_row_action(ui,focus,branch_id,rect,clip,&label,None,status,false,s).activated
+            }
+        };
+        let permit=signature.filter(|_|!no_reuse&&!picked&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard());
+        let activated=guarded_complete_property_row(ui,&mut bp.focus,branch_id,target,clip,permit,draw);
+        if activated && enabled && !picked && !selected{
+            picked=true;
+            let target_name=branch.name.clone();
+            let committed=with_library(f.app,f.actions,|lib,cx|{
+                if lib.game_manage_snapshot(id).branch!=snap.branch || lib.is_app_busy(cx,id)
+                    || cx.state.steam_id!=live_owner.unwrap_or_default() || cx.state.launch_epoch!=login_epoch
+                    || !cx.state.online() || cx.state.playing==Some(id) || cx.state.launching==Some(id)
+                {return false;}
+                let current=cx.state.apps.as_ref().and_then(|apps|apps.get(&id));
+                let current_signature=selection_scope.and_then(|scope|current.and_then(|o|
+                    public_beta_pick_signature(o,id,&target_name,scope,&snap.branch)));
+                if current_signature!=signature{return false;}
+                lib.set_game_branch(id,target_name);
+                true
+            }).unwrap_or(false);
+            if !committed{ui.ctx().data_mut(|d|d.insert_temp(note_key,visit));}
+            bp.focus.take_press();bp.focus.moved=true;
+            ui.ctx().data_mut(|d|d.insert_temp(fence_key,frame));
+            ui.ctx().request_repaint();
         }
-        y += height + if wide_fields.is_none() && odin_body { card_gap } else { 0.0 };
+        y+=height+if wide_fields.is_none()&&odin_body{card_gap}else{0.0};
     }
 
     let action_label = t!("Switch now");
@@ -815,13 +1003,7 @@
                     ui.ctx().request_repaint();
                 }
             } else if let Some(Err(hold)) = candidate.as_ref() {
-                let reason = match hold {
-                    PublicBetaHold::Offline => t!("Go online to apply changes"),
-                    PublicBetaHold::Busy => t!("Busy"),
-                    PublicBetaHold::Metadata => local("Branch details unavailable.", "分支信息暂不可用。"),
-                    PublicBetaHold::ManifestMissing => local("Branch manifest unavailable.", "该分支的安装清单暂不可用。"),
-                    PublicBetaHold::ManifestZero => local("Invalid branch manifest.", "该分支的安装清单无效。"),
-                };
+                let reason=public_beta_hold_label(*hold);
                 // Paint the button in the original footprint, but register no
                 // focus row, selectable widget, pointer or touch hit target.
                 let p = ui.painter().with_clip_rect(rect.intersect(clip));

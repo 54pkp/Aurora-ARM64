@@ -216,13 +216,13 @@ impl ReceivePolicy {
         next.truncate(64);
         for m in &mut next { m.gain = finite_gain(m.gain); }
         if next == self.members { return; }
-        let Some(version) = self.version.checked_add(1) else {
-            self.mix.retain(&[]); self.members.clear(); return;
-        };
-        // A mute/zero transition discards buffered PCM too, so unmute cannot
-        // replay speech accumulated while that person was not audible.
+        if !self.bump_version() { return; }
+        // Keep the sequence floor of the SAME authenticated stream across
+        // mute/zero gain. Mixer::set_muted/set_gain discard queued and decoded
+        // audio synchronously. Dropping the Speaker here would also drop its
+        // replay floor and permit old packets to sound after unmute.
         let retained: Vec<_> = next.iter().filter(|m| self.members.iter().any(|o|
-            o.same_stream(m) && o.muted == m.muted && (o.gain == 0.0) == (m.gain == 0.0)))
+            o.same_stream(m)))
             .map(|m| m.ssrc).collect();
         self.mix.retain(&retained);
         for m in &next {
@@ -230,7 +230,46 @@ impl ReceivePolicy {
             self.mix.set_muted(m.ssrc, m.muted);
         }
         self.members = next;
-        self.version = version;
+    }
+
+    fn bump_version(&mut self) -> bool {
+        if let Some(version) = self.version.checked_add(1) {
+            self.version = version;
+            true
+        } else {
+            self.mix.retain(&[]);
+            self.members.clear();
+            false
+        }
+    }
+
+    fn set_deaf(&mut self, deaf: bool) {
+        let was_silent = self.mix.silenced();
+        self.mix.set_deaf(deaf);
+        if self.mix.silenced() != was_silent { self.bump_version(); }
+    }
+
+    fn set_master(&mut self, gain: f32) {
+        let was_silent = self.mix.silenced();
+        self.mix.set_master(gain);
+        if self.mix.silenced() != was_silent { self.bump_version(); }
+    }
+
+    // One bounded transport step may return Lost, Back and Audio together.
+    // No Audio in such a batch is provably post-recovery. Retire known
+    // sequence numbers only under that exact roster; never relabel a reused
+    // SSRC from a stale version. Future steps use a new receive version.
+    fn discard_boundary_batch(&mut self, version: u64, events: &[LinkEvent]) {
+        self.mix.clear_received_audio();
+        if self.version == version {
+            for event in events {
+                if let LinkEvent::Audio { ssrc, seq, payload } = event
+                    && self.members.iter().any(|m| m.ssrc == *ssrc) {
+                    self.mix.discard_received_packet(*ssrc, *seq, payload);
+                }
+            }
+        }
+        self.bump_version();
     }
 
     fn admits(&self, version: u64, ssrc: u32) -> bool {
@@ -238,9 +277,15 @@ impl ReceivePolicy {
     }
 
     fn receive(&mut self, version: u64, ssrc: u32, seq: u64, payload: &[u8]) -> bool {
-        if !self.admits(version, ssrc) { return false; }
+        // Reject an old version or unknown identity before even recording a
+        // floor. For a current muted/zero member, Mixer::push keeps just the
+        // sequence floor; it cannot queue/decode speech while inaudible.
+        if self.version != version || !self.members.iter().any(|m| m.ssrc == ssrc) {
+            return false;
+        }
+        let audible = self.admits(version, ssrc);
         self.mix.push(ssrc, seq, payload);
-        true
+        audible
     }
 
     fn talking_snapshot(&self,mut ids:Vec<u32>,me:bool)->EngineEvent{
@@ -473,8 +518,8 @@ impl Engine {
     /// Synchronous authority cut; device destruction/worker join may finish later.
     pub fn retire_call(&self) { self.shared.retire(); }
 
-    pub fn set_deaf(&self, deaf: bool) { self.shared.receive.lock().unwrap_or_else(|p| p.into_inner()).mix.set_deaf(deaf); }
-    pub fn set_output_gain(&self, gain: f32) { self.shared.receive.lock().unwrap_or_else(|p| p.into_inner()).mix.set_master(finite_gain(gain)); }
+    pub fn set_deaf(&self, deaf: bool) { self.shared.receive.lock().unwrap_or_else(|p| p.into_inner()).set_deaf(deaf); }
+    pub fn set_output_gain(&self, gain: f32) { self.shared.receive.lock().unwrap_or_else(|p| p.into_inner()).set_master(finite_gain(gain)); }
     pub fn set_input_gain(&self, gain: f32) { let _ = self.control.send(Control::InputGain(finite_gain(gain))); }
 
     pub fn set_receive_members(&self, call: ptt::PadCall, members: Vec<ReceiveMember>) -> bool {
@@ -693,7 +738,8 @@ fn speaker_pull(shared: Arc<Shared>, generation: u64) -> Pull {
     Box::new(move |out| {
         out.fill(0.0);
         let Ok(output) = shared.output.try_lock() else { return; };
-        if shared.retired.load(Ordering::Acquire) || output.active_generation() != Some(generation) {
+        if shared.retired.load(Ordering::Acquire) || !output.media_online
+            || output.active_generation() != Some(generation) {
             return;
         }
         // Lock remains held through pull: a stale or silent candidate cannot
@@ -1147,6 +1193,13 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         // gate and PTT lock from the transport step have been released.
         #[cfg(test)]
         transport.after_step();
+        let receive_cut = events.iter().any(|e| matches!(e, LinkEvent::Lost | LinkEvent::Back));
+        if receive_cut {
+            // Clear before processing *any* audio in the mixed boundary
+            // batch, even if Back would otherwise make a later event live.
+            shared.receive.lock().unwrap_or_else(|p| p.into_inner())
+                .discard_boundary_batch(receive_version, &events);
+        }
         for e in events.drain(..) {
             match e {
                 LinkEvent::Connected => {
@@ -1160,7 +1213,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                     }
                 }
                 LinkEvent::Audio { ssrc, seq, payload } => {
-                    if ever_connected && lost_at.is_none() {
+                    if !receive_cut && ever_connected && lost_at.is_none() {
                         let mut rx = shared.receive.lock().unwrap_or_else(|p| p.into_inner());
                         if !shared.retired.load(Ordering::Acquire) {
                             rx.receive(receive_version, ssrc, seq, &payload);
@@ -1179,7 +1232,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
                         gate.connected = false; gate.revoke(); shared.reset_key(); granted
                     };
                     let cleared = clear_capture(&mut capture, &mut sender, &mut transport_epoch, transport.as_mut());
-                    shared.receive.lock().unwrap_or_else(|p| p.into_inner()).mix.clear_received_audio();
+                    // The whole transport boundary batch was retired above.
                     on_event(EngineEvent::MediaLost);
                     match cleared {
                         Ok(Some(proof)) => on_event(EngineEvent::InputCaptureClosed(proof)),
@@ -2058,6 +2111,135 @@ mod tests {
         assert!(!e.shared.receive.lock().unwrap().admits(old, 7));
         assert_eq!(f.opens.load(Ordering::SeqCst), 0);
         assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+    }
+
+    fn w40_numeric_packet() -> Vec<u8> {
+        let mut encoder = Encoder::new().unwrap();
+        let mut packet = [0; 500];
+        let n = encoder.encode(&synthetic_speech(3), &mut packet).unwrap();
+        packet[..n].to_vec()
+    }
+
+    fn w40_receive_policy() -> (ReceivePolicy, ReceiveMember) {
+        let member = ReceiveMember { who: 11, revision: 1, ssrc: 7, gain: 1.0, muted: false };
+        let mut rx = ReceivePolicy { scope: Some(proof_context(1).call), version: 0,
+            members: Vec::new(), mix: Mixer::new(1.0) };
+        rx.replace(vec![member]);
+        (rx, member)
+    }
+
+    #[test]
+    fn w40_same_stream_mute_and_zero_gain_retain_floor_new_membership_does_not() {
+        let packet = w40_numeric_packet();
+        for mute in [true, false] {
+            let (mut rx, member) = w40_receive_policy();
+            for seq in 1..9 { assert!(rx.receive(rx.version, 7, seq, &packet)); }
+            rx.replace(vec![if mute {
+                ReceiveMember { muted: true, ..member }
+            } else {
+                ReceiveMember { gain: 0.0, ..member }
+            }]);
+            // Actual queued PCM is cut even with no callback during mute.
+            let mut out = [1.0; FRAME];
+            rx.mix.pull(&mut out);
+            assert_eq!(out, [0.0; FRAME]);
+            for seq in 20..28 { assert!(!rx.receive(rx.version, 7, seq, &packet)); }
+            rx.replace(vec![member]);
+            // The transport's loss window is accounting, not local replay
+            // rejection. A late old packet must not rebuild the prebuffer.
+            for seq in 20..28 { rx.receive(rx.version, 7, seq, &packet); }
+            for _ in 0..3 {
+                rx.mix.pull(&mut out);
+                assert_eq!(out, [0.0; FRAME]);
+            }
+            for seq in 30..38 { assert!(rx.receive(rx.version, 7, seq, &packet)); }
+            assert!((0..4).any(|_| { rx.mix.pull(&mut out); rms(&out) > 0.001 }));
+
+            // Same account rejoins with new revision/SSRC lease. There is no
+            // old gain or replay floor in the replacement, even with the
+            // same numeric SSRC and reset sequence.
+            let departed_version = rx.version;
+            rx.replace(Vec::new());
+            let next = ReceiveMember { revision: 2, gain: 0.25, ..member };
+            rx.replace(vec![next]);
+            rx.mix.pull(&mut out);
+            assert_eq!(out, [0.0; FRAME]);
+            assert!(!rx.receive(departed_version, 7, 99, &packet));
+            let (mut fresh, _) = w40_receive_policy();
+            fresh.replace(vec![next]);
+            for seq in 1..9 {
+                rx.receive(rx.version, 7, seq, &packet);
+                fresh.receive(fresh.version, 7, seq, &packet);
+            }
+            let mut reference = [0.0; FRAME];
+            let mut heard = false;
+            for _ in 0..4 {
+                rx.mix.pull(&mut out);
+                fresh.mix.pull(&mut reference);
+                assert_eq!(out, reference, "rejoin must equal a fresh exact-gain stream");
+                heard |= rms(&out) > 0.001;
+            }
+            assert!(heard);
+        }
+    }
+
+    #[test]
+    fn w40_receive_batch_cuts_deaf_zero_and_loss_back_without_relabeling() {
+        let packet = w40_numeric_packet();
+        let (mut rx, member) = w40_receive_policy();
+        let mut out = [1.0; FRAME];
+        for deaf in [true, false] {
+            let before = rx.version;
+            if deaf { rx.set_deaf(true); rx.set_deaf(false); }
+            else { rx.set_master(0.0); rx.set_master(1.0); }
+            assert_ne!(rx.version, before);
+            for seq in 2..10 { assert!(!rx.receive(before, 7, seq, &packet)); }
+            rx.mix.pull(&mut out);
+            assert_eq!(out, [0.0; FRAME], "in-flight old version after rapid reopen");
+        }
+        for seq in 10..18 { rx.receive(rx.version, 7, seq, &packet); }
+        let step = rx.version;
+        let mut batch = vec![LinkEvent::Lost, LinkEvent::Back];
+        for seq in 18..26 { batch.push(LinkEvent::Audio { ssrc: 7, seq, payload: packet.clone() }); }
+        rx.discard_boundary_batch(step, &batch);
+        assert_ne!(rx.version, step);
+        for seq in 18..26 {
+            assert!(!rx.receive(step, 7, seq, &packet));
+            rx.receive(rx.version, 7, seq, &packet);
+        }
+        rx.mix.pull(&mut out);
+        assert_eq!(out, [0.0; FRAME], "mixed loss/recovery batch may never prebuffer");
+        for seq in 27..35 { rx.receive(rx.version, 7, seq, &packet); }
+        assert!((0..4).any(|_| { rx.mix.pull(&mut out); rms(&out) > 0.001 }));
+
+        // A discontinuity stamped before a replacement cannot set its floor.
+        let previous = rx.version;
+        rx.replace(vec![ReceiveMember { revision: 3, ..member }]);
+        rx.discard_boundary_batch(previous, &batch);
+        for seq in 1..9 { rx.receive(rx.version, 7, seq, &packet); }
+        assert!((0..4).any(|_| { rx.mix.pull(&mut out); rms(&out) > 0.001 }));
+    }
+
+    #[test]
+    fn w40_disconnected_callback_cannot_consume_local_mixer() {
+        let (mut rx, _) = w40_receive_policy();
+        let packet = w40_numeric_packet();
+        for seq in 1..9 { rx.receive(rx.version, 7, seq, &packet); }
+        let shared = Arc::new(Shared {
+            gate: Mutex::new(Gate::new(&EngineConfig::default())),
+            receive: Mutex::new(rx), output: Mutex::new(OutputGate::default()),
+            retired: AtomicBool::new(false), life: Mutex::new(()),
+        });
+        let (_live, handle) = fake_retirement();
+        assert!(shared.output.lock().unwrap().activate(0, None, fake_output_route(), handle));
+        let mut pull = speaker_pull(shared.clone(), 0);
+        let mut out = [1.0; FRAME];
+        pull(&mut out);
+        assert_eq!(out, [0.0; FRAME]);
+        // Pure callback fixture: silence did not consume the queued frame.
+        // The production Lost/Back path also clears that queue before reopen.
+        shared.output.lock().unwrap().media_online = true;
+        assert!((0..4).any(|_| { pull(&mut out); rms(&out) > 0.001 }));
     }
 
     #[test]

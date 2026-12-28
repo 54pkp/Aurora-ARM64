@@ -1086,7 +1086,17 @@ fn switch_refresh(
     apply: &mut impl FnMut(OdinRefreshRate) -> Result<(), &'static str>,
     probe: &mut impl FnMut() -> Option<OdinRefreshRate>,
 ) -> Result<OdinRefreshRate, PanelRefreshError> {
-    if previous == target { return Ok(target); }
+    // Before either a no-op receipt or a mode command, confirm the original
+    // mode still belongs to this live endpoint. A stale original is not a
+    // rollback target; this path has not issued a write.
+    if probe() != Some(previous) {
+        return Err(PanelRefreshError::ApplyFailed(
+            "current panel mode changed or is unavailable; no write",
+        ));
+    }
+    if previous == target {
+        return Ok(target);
+    }
     let result = apply(target);
     let observed = probe();
     if result.is_ok() && observed == Some(target) { return Ok(target); }
@@ -2092,6 +2102,35 @@ mod w94_p02b05_refresh_tests {
         assert_eq!(live.get(), Some(OdinRefreshRate::Hz120));
         assert_eq!(blocked_store.baseline(), OdinRefreshRate::Hz120);
         assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn w38_panel_readback_change_before_apply_or_noop_issues_no_write() {
+        let old = OdinRefreshRate::Hz120;
+        let next = OdinRefreshRate::Hz60;
+        for (target, observed) in [(old, None), (old, Some(next)), (next, Some(next))] {
+            let result = switch_refresh(
+                old,
+                target,
+                &mut |_| panic!("stale mode must not write or roll back"),
+                &mut || observed,
+            );
+            assert_eq!(
+                result,
+                Err(PanelRefreshError::ApplyFailed(
+                    "current panel mode changed or is unavailable; no write",
+                )),
+            );
+        }
+        assert_eq!(
+            switch_refresh(
+                old,
+                old,
+                &mut |_| panic!("same verified mode must not write"),
+                &mut || Some(old),
+            ),
+            Ok(old),
+        );
     }
 
     #[test]

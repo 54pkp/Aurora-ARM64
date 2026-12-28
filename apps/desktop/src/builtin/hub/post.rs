@@ -143,8 +143,8 @@ fn hover_frame<R>(ui: &mut Ui, t: &Theme, id: egui::Id, add: impl FnOnce(&mut Ui
         ui.ctx().request_repaint();
     }
     let resp = match behind {
-        Some(r) => r.on_hover_cursor(egui::CursorIcon::PointingHand),
-        None => ui.interact(Rect::NOTHING, id.with("first"), Sense::hover()),
+        Some(r) if last == Some(rect) => r.on_hover_cursor(egui::CursorIcon::PointingHand),
+        _ => ui.interact(Rect::NOTHING, id.with("first"), Sense::hover()),
     };
     (inner.inner, resp)
 }
@@ -153,6 +153,9 @@ fn hover_frame<R>(ui: &mut Ui, t: &Theme, id: egui::Id, add: impl FnOnce(&mut Ui
 /// `show_game`: the game's name and links on top.
 /// `id`: the card's own (see [`post_ids`]); it must differ between cards.
 pub fn card(ui: &mut Ui, t: &Theme, state: &State, p: &Post, width: f32, show_game: bool, id: egui::Id) -> Option<Click> {
+    // Some callers supply a positional id. Bind every card interaction to the
+    // actual displayed event, not just its position in a changing feed.
+    let id = id.with((key(p), width.to_bits()));
     let mut click = None;
     let inner = (width - 32.0).max(60.0);
     let (_, frame) = ui.push_id(id, |ui| {
@@ -340,7 +343,7 @@ fn body(ui: &mut Ui, t: &Theme, p: &Post, width: f32) -> Option<Click> {
                 }
                 PostKind::Status | PostKind::Other | PostKind::Purchase => {
                     if !p.text.is_empty() {
-                        text_block(ui, t, &p.text, width, 8, 13.5);
+                        activity_text(ui, t, &p.text, width, 8, 13.5);
                     }
                 }
                 _ => {}
@@ -348,6 +351,27 @@ fn body(ui: &mut Ui, t: &Theme, p: &Post, width: f32) -> Option<Click> {
         }
     }
     click
+}
+
+/// Status text may have no specific permalink (the card then opens the hub).
+/// Keep the exact Unicode body available here; elision is only a preview,
+/// never a mutation or a byte/scalar truncation of the actual content.
+fn activity_text(ui: &mut Ui, t: &Theme, text: &str, width: f32, rows: usize, size: f32) {
+    let id = ui.next_auto_id().with(("activity-text-expanded", text));
+    let expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let job = egui::text::LayoutJob::simple(text.to_string(), w::font(size), t.text, width);
+    let full = ui.painter().layout_job(job);
+    let has_more = full.rows.len() > rows;
+    if expanded || !has_more {
+        let (r, _) = ui.allocate_exact_size(full.size(), Sense::hover());
+        ui.painter().galley(r.min, full, t.text);
+    } else {
+        text_block(ui, t, text, width, rows, size);
+    }
+    if has_more && ui.button(if expanded { t!("Show less") } else { t!("Show more") }).clicked() {
+        ui.data_mut(|d| d.insert_temp(id, !expanded));
+        ui.ctx().request_repaint();
+    }
 }
 
 /// Up to `rows` lines of text, cut with "…".
@@ -484,7 +508,10 @@ fn caption_link(ui: &mut Ui, t: &Theme, caption: &str) -> bool {
 
 /// A post's own key: what it is, where it links, who and what.
 pub fn key(p: &Post) -> String {
-    format!("{:?}|{}|{}|{}|{}|{}|{}|{}", p.kind, p.url, p.file_id, p.title, p.action, p.author, p.when, p.images.first().map(String::as_str).unwrap_or_default())
+    // Use escaped, delimited field boundaries: arbitrary user text can itself
+    // contain `|`. Include the real game and event content; keep mutable counts
+    // out so an ordinary reaction-count refresh does not reset reading state.
+    format!("{:?}", (p.kind, p.app_id, &p.url, p.file_id, &p.title, &p.action, p.author, p.time, &p.when, &p.text, &p.images))
 }
 
 /// Ids for a list of posts: from each post's key, so they stay put while
@@ -515,6 +542,8 @@ pub fn masonry(ui: &mut Ui, t: &Theme, state: &State, posts: &[&Post], salt: &st
     let store = egui::Id::unique(("feed-heights", salt, col_w as u32));
     let mut heights: std::collections::HashMap<egui::Id, f32> = ui.data(|d| d.get_temp(store)).unwrap_or_default();
     let ids = post_ids(salt, posts);
+    let current: std::collections::HashSet<_> = ids.iter().copied().collect();
+    heights.retain(|id, _| current.contains(id));
     let mut fill = vec![0.0f32; cols];
     let mut columns: Vec<Vec<usize>> = vec![Vec::new(); cols];
     for (i, p) in posts.iter().enumerate().filter(|(_, p)| showable(p)) {
@@ -569,6 +598,24 @@ mod tests {
         assert_eq!(first, post_ids("friends", &posts));
         let explore = post_ids("explore", &posts);
         assert!(explore.iter().all(|id| !first.contains(id)));
+    }
+
+    #[test]
+    fn w37_activity_identity_changes_with_game_and_edited_full_unicode_body() {
+        let body = "中文\u{1f469}\u{200d}\u{1f4bb}e\u{301}".repeat(400);
+        let p = Post { kind: PostKind::Status, app_id: 10, author: 7, text: body.clone(), ..Default::default() };
+        let mut other = Post { kind: PostKind::Status, app_id: p.app_id, author: p.author, text: body.clone(), ..Default::default() };
+        other.app_id = 11;
+        assert_ne!(key(&p), key(&other));
+        other.app_id = p.app_id;
+        other.text.push_str("\u{1f44b}\u{1f3fd}");
+        assert_ne!(post_ids("friends", &[&p]), post_ids("friends", &[&other]));
+        other.text = body;
+        other.comments += 1;
+        assert_eq!(key(&p), key(&other));
+        let a = Post { title: "one|two".into(), action: "three".into(), ..Default::default() };
+        let b = Post { title: "one".into(), action: "two|three".into(), ..Default::default() };
+        assert_ne!(key(&a), key(&b));
     }
 
     #[test]
