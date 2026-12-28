@@ -29,6 +29,8 @@ use steam_osk::{
 };
 use egui::{Align2, Color32, FontId, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
+mod trigger_click;
+
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
 
 #[cfg(not(test))]
@@ -753,6 +755,7 @@ pub struct OskState {
     launcher_caret: LauncherCaretTap,
     pub focus: Focus,
     touchpads: [client::TouchpadFinger; 2],
+    trigger_click: trigger_click::TriggerClick,
     pad_clicks: Vec<(usize, client::TouchpadFinger)>,
     last_hovered_key: [Option<Id>; 2],
     pad_holds: [Option<HoldState>; 2],
@@ -853,6 +856,7 @@ impl Default for OskState {
             launcher_caret: LauncherCaretTap::default(),
             focus: Focus::default(),
             touchpads: [client::TouchpadFinger::default(); 2],
+            trigger_click: trigger_click::TriggerClick::default(),
             pad_clicks: Vec::new(),
             last_hovered_key: [None; 2],
             pad_holds: [None; 2],
@@ -1207,6 +1211,7 @@ impl OskState {
         // refocus in one frame also invalidate old key releases.
         let focused = super::handoff::focused(ctx);
         if !focused {
+            self.trigger_click.retire(self.touchpads);
             self.clear_emoji_recent();
             self.reset_edit_state();
             self.confirm_down = false;
@@ -1517,6 +1522,7 @@ impl OskState {
     pub fn sync_target(&mut self, target_id: Id, text: &str) {
         let len = text.chars().count();
         if self.active_target != Some(target_id) {
+            self.trigger_click.retire(self.touchpads);
             self.retire_steam_layer_for_editor_change();
             self.clear_emoji_recent();
             self.reset_edit_state();
@@ -1558,6 +1564,7 @@ impl OskState {
     }
 
     pub fn update_touchpads(&mut self, pads: [client::TouchpadFinger; 2], accept_clicks: bool) {
+        self.trigger_click.observe(pads, accept_clicks);
         if accept_clicks {
             for (index, &finger) in pads.iter().enumerate() {
                 if finger.click && !self.touchpads[index].click {
@@ -1613,6 +1620,7 @@ impl OskState {
 
     /// Clear transient focus so opening the overlay starts at the center home key.
     pub fn reset_focus(&mut self) {
+        self.trigger_click.retire(self.touchpads);
         self.retire_steam_layer_for_editor_change();
         self.owned_asset_view = None;
         self.owned_asset_drag = None;
@@ -1856,6 +1864,8 @@ pub struct OskInput {
     pub lb: bool,
     pub rb: bool,
     pub l3: bool,
+    /// Distinguish real controller edges from keyboard Enter/bracket shortcuts.
+    pub physical_triggers: [bool; 2],
 }
 
 impl OskInput {
@@ -1869,8 +1879,8 @@ impl OskInput {
             Press::ToggleOsk => self.toggle = true,
             Press::X => self.x = true,
             Press::Y => self.y = true,
-            Press::Lt => self.lt = true,
-            Press::Rt => self.rt = true,
+            Press::Lt => { self.lt = true; self.physical_triggers[0] |= !from_keys; }
+            Press::Rt => { self.rt = true; self.physical_triggers[1] |= !from_keys; }
             Press::Lb => self.lb = true,
             Press::Rb => self.rb = true,
             Press::L3 => self.l3 = true,
@@ -3878,6 +3888,7 @@ fn draw_overlay_pass(
         return vec![OverlayAction::Hide];
     }
     if input.back {
+        state.trigger_click.retire(state.touchpads);
         play_osk_cue(state, ui, super::nav_sound::Cue::Back);
         if state.game_layer_back_cancels() {
             state.reset_focus();
@@ -3908,6 +3919,20 @@ fn draw_overlay_pass(
         state.reset_focus();
         return vec![OverlayAction::Hide];
     }
+    // The legacy LT modifier is applied before cap generation. A real
+    // trigger with a live corresponding contact must instead wait for the
+    // *current* visible cap map; never select against last_caps.
+    let deferred_triggers = if is_steam_skin(ui.ctx()) && state.prefs.trigger_clicks {
+        let frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
+        let (defer, consume) = state.trigger_click.plan(
+            frame, ui.ctx().current_pass_index() == 0,
+            [input.lt && input.physical_triggers[0], input.rt && input.physical_triggers[1]],
+            state.touchpads,
+        );
+        if consume[0] { input.lt = false; }
+        if consume[1] { input.rt = false; }
+        defer
+    } else { [false; 2] };
     if state.extended_popup.is_none()
         && state.steam_extra_page == SteamExtraPage::Keyboard
         && (input.lt || input.l3)
@@ -3995,7 +4020,7 @@ fn draw_overlay_pass(
             }
             draw_panel(
                 state, panel_ui, t, effective_s, screen, panel, dock_top, key_h, master_h, gap, pad_y, steam_metrics,
-                now, go_label, input, shortcut, armed, physical_draft, passive_offset, assets, picked, scratch,
+                now, go_label, input, shortcut, deferred_triggers, armed, physical_draft, passive_offset, assets, picked, scratch,
             )
         })
         .inner
@@ -4051,6 +4076,7 @@ fn draw_panel(
     go_label: &str,
     input: OskInput,
     mut shortcut: Option<OverlayAction>,
+    deferred_triggers: [bool; 2],
     armed: bool,
     // The same frame sampled at draw_overlay before controller dispatch.
     physical_draft: bool,
@@ -5040,12 +5066,25 @@ fn draw_panel(
     let tp_paint = panel_ui.painter();
     let tp_sensitivity = state.prefs.trackpad_sensitivity_factor();
     let exact_pad_hit = default_steam && (composing || extra_page == SteamExtraPage::Emoji);
+    let trigger_frame_live = panel_ui.is_enabled() && panel_ui.is_visible() && !ui.is_sizing_pass()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && !popup_at_start && !modifier_transition && !physical_draft;
+    let mut trigger_targets = [None; 2];
     for idx in 0..2usize {
         let finger = state.touchpads[idx];
         if finger.down || finger.click {
             let pos = project_trackpad_pos_with_sensitivity(keys_rect, idx, finger.x, finger.y, tp_sensitivity);
             let hovered = find_key_at(caps, pos, exact_pad_hit);
             let hovered_id = hovered.map(|c| c.id);
+            // Reuse the very same mapped/highlighted cap (not a second
+            // focus, coordinate estimate or closest stale target).
+            if deferred_triggers[idx] && trigger_frame_live && finger.down
+                && trigger_click::valid_contact(finger) && live_clip.contains(pos)
+                && let Some(cap) = hovered
+                && state.focus.exists(cap.id)
+            {
+                trigger_targets[idx] = Some((cap.id, cap.op));
+            }
             if hovered_id != state.last_hovered_key[idx] {
                 if hovered_id.is_some() && state.effective_hover_haptics() {
                     let side = if idx == 0 {
@@ -5080,6 +5119,31 @@ fn draw_panel(
         } else {
             state.last_hovered_key[idx] = None;
         }
+    }
+
+    // A live cursor with no highlighted cap retains the normal shortcut.
+    // The late LT fallback must retire the old cap semantics just like
+    // the pre-layout modifier branch; paint the new legends next frame.
+    if trigger_frame_live && deferred_triggers[0] && trigger_targets[0].is_none()
+        && state.steam_extra_page == SteamExtraPage::Keyboard
+    {
+        state.discard_presses();
+        state.cancel_confirm();
+        state.shift = !state.shift;
+        play_osk_cue(state, ui, super::nav_sound::Cue::Confirm);
+        state.focus.end(&[home_id], home_id);
+        ui.ctx().request_repaint();
+        return Vec::new();
+    }
+    let trigger_targeted = trigger_targets.iter().any(Option::is_some);
+    if trigger_targeted && shortcut == Some(OverlayAction::Submit) {
+        shortcut = None;
+    } else if trigger_frame_live && deferred_triggers[1] && trigger_targets[1].is_none()
+        && !trigger_targeted && !deferred_triggers[0]
+        && !input.lt && !input.l3 && !input.x && !input.y && !input.lb && !input.rb
+        && !input.confirm && input.dir.is_none()
+    {
+        shortcut = Some(OverlayAction::Submit);
     }
 
     let mut operations: Vec<(Id, KeyOp)> = Vec::new();
@@ -5228,6 +5292,7 @@ fn draw_panel(
     // Official Backspace repeats independently of the accent/secondary
     // hold machines. Only a fresh edge on the exact visible key arms it.
     let can_repeat = steam_skin && !cancel_owner && !physical_draft
+        && !deferred_triggers.into_iter().any(|pending| pending)
         && !popup_at_start && !modifier_transition && !retired_popup_touch
         && !pointer_scrolled && input.dir.is_none()
         && !input.lt && !input.l3 && !input.y && !input.lb && !input.rb && !input.rt
@@ -5406,6 +5471,8 @@ fn draw_panel(
     // Dual-trackpad rising clicks & long-press holds.
     let pad_shine = steam_skin && !cancel_owner && osk_colors.reference_action_label
         && !is_reduced_motion(ui.ctx(), state) && ui.is_visible();
+    let conflicting_pad = !state.pad_clicks.is_empty() || state.pad_holds.iter().any(Option::is_some)
+        || state.touchpads.iter().any(|finger| finger.click);
     for (index, finger) in state.pad_clicks.drain(..) {
         let pos = project_trackpad_pos_with_sensitivity(keys_rect, index, finger.x, finger.y, tp_sensitivity);
         if screen.contains(pos) && let Some(cap) = find_key_at(caps, pos, exact_pad_hit) {
@@ -5517,6 +5584,31 @@ fn draw_panel(
     if let Some(hold) = state.backspace_repeat {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
             (hold.next_at - now).max(0.001)));
+    }
+
+    // Dispatch a trigger as one explicit cap operation through the normal
+    // composition/owner path. A competing actual click/hold/cancel or edit
+    // owns the batch; never reinterpret the targeted trigger as Send.
+    if trigger_targeted && trigger_frame_live && !conflicting_pad
+        && !pressed && !down && !released && !pointer_scrolled
+        && !retired_hold && !game_cancel_gesture && !retired_popup_touch
+        && !input.confirm && !state.confirm_down && input.dir.is_none()
+        && !input.lt && !input.l3 && !input.x && !input.y && !input.lb && !input.rb
+        && state.confirm_hold.is_none() && state.pointer_hold.is_none()
+        && state.extended_popup.is_none() && state.backspace_repeat.is_none()
+        && operations.is_empty() && shortcut.is_none()
+        && state.preedit_edit_frame != Some(ui.ctx().cumulative_frame_nr())
+    {
+        for (idx, target) in trigger_click::unique_targets(trigger_targets).into_iter().enumerate() {
+            if let Some((id, op)) = target {
+                state.focus.current = Some(id);
+                state.focus.by_pointer = false;
+                if pad_shine { state.launcher_key_shine = Some((id, now)); }
+                operations.push((id, op));
+                emit_osk_haptic(if idx == 0 { client::HapticSide::Left } else { client::HapticSide::Right },
+                    client::TouchpadHaptic::PressClick);
+            }
+        }
     }
 
     // Enter was consumed by edit_physical_segment, but RT, A and touch
@@ -8258,6 +8350,88 @@ mod tests {
         assert!((l0.x - 100.0).abs() < 0.01 && (l0.y - 400.0).abs() < 0.01);
         assert!((l1.x - 650.0).abs() < 0.01 && (l1.y - 750.0).abs() < 0.01);
         assert!((r0.x - 550.0).abs() < 0.01 && (r1.x - 1100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn w50_trigger_clicks_route_to_current_highlight_once_and_preserve_shortcuts() {
+        use super::super::input::Press;
+        let ctx = m5_steam_context();
+        let mut state = OskState::default();
+        state.allow_pinyin(false);
+        let input = |press, from_keys| {
+            let mut input = OskInput::default();
+            input.handle_press(press, from_keys);
+            input
+        };
+        let frame = |state: &mut OskState, now, input| {
+            m5_run_real_overlay(&ctx, state, now, input, true)
+        };
+        assert!(frame(&mut state, 1.0, OskInput::default()).is_empty());
+        assert!(frame(&mut state, 1.35, OskInput::default()).is_empty());
+
+        let contact = client::TouchpadFinger { down:true, x:0.5,y:0.5,click:false };
+        state.update_touchpads([contact;2], true);
+        assert!(frame(&mut state, 1.4, OskInput::default()).is_empty());
+        let left = state.last_hovered_key[0].expect("visible left highlight");
+        let right = state.last_hovered_key[1].expect("visible right highlight");
+        assert_ne!(left, right);
+        let original_shift = state.shift;
+        for (idx, (press, target)) in [(Press::Lt,left),(Press::Rt,right)].into_iter().enumerate() {
+            let actions = frame(&mut state, 1.5 + idx as f64 * 0.2, input(press,false));
+            assert!(matches!(actions.as_slice(), [OverlayAction::Char(_)]),
+                "corresponding highlighted key should type once, not Shift/Done");
+            assert_eq!(state.focus.current,Some(target));
+            assert_eq!(state.shift,original_shift);
+            assert!(frame(&mut state, 1.6 + idx as f64 * 0.2, OskInput::default()).is_empty());
+        }
+
+        // A real pad click and trigger on the same cap must not type twice.
+        let clicked = client::TouchpadFinger { click:true,..contact };
+        state.update_touchpads([clicked,contact],true);
+        state.update_touchpads([contact;2],true);
+        let actions = frame(&mut state,2.0,input(Press::Lt,false));
+        assert_eq!(actions.len(),1);
+        assert!(matches!(actions[0],OverlayAction::Char(_)));
+        state.update_touchpads([contact;2],true);
+        assert!(frame(&mut state,2.1,OskInput::default()).is_empty());
+        // Keyboard Enter does not become a trigger-selection event.
+        assert_eq!(frame(&mut state,2.2,input(Press::A,true)),[OverlayAction::Submit]);
+        state.update_touchpads(Default::default(),true);
+        assert!(frame(&mut state,2.3,input(Press::Lt,false)).is_empty());
+        assert_ne!(state.shift,original_shift);
+        assert_eq!(frame(&mut state,2.4,input(Press::Rt,false)),[OverlayAction::Submit]);
+
+        // Toggle disabled uses only the original Shift/Done even with a
+        // valid contact, never changing a harmless hover into a click.
+        let mut prefs = state.prefs.clone();
+        prefs.trigger_clicks = false;
+        state.apply_preferences(prefs);
+        state.update_touchpads([contact;2],true);
+        assert_eq!(frame(&mut state,2.5,input(Press::Rt,false)),[OverlayAction::Submit]);
+        let before = state.shift;
+        assert!(frame(&mut state,2.6,input(Press::Lt,false)).is_empty());
+        assert_ne!(state.shift,before);
+    }
+
+    #[test]
+    fn w50_trigger_cancel_and_covered_owner_never_click_or_submit() {
+        use super::super::input::Press;
+        let ctx = m5_steam_context();
+        let mut state = OskState::default();
+        state.allow_pinyin(false);
+        let contact = client::TouchpadFinger { down:true,x:0.5,y:0.5,click:false };
+        let mut trigger = OskInput::default();
+        trigger.handle_press(Press::Rt,false);
+        assert!(m5_run_real_overlay(&ctx,&mut state,1.0,OskInput::default(),true).is_empty());
+        assert!(m5_run_real_overlay(&ctx,&mut state,1.35,OskInput::default(),true).is_empty());
+        state.update_touchpads([contact;2],true);
+        assert!(m5_run_real_overlay(&ctx,&mut state,1.4,trigger,false).is_empty());
+        let cancel = OskInput { back:true,..trigger };
+        assert_eq!(m5_run_real_overlay(&ctx,&mut state,1.5,cancel,true),[OverlayAction::Hide]);
+        // Contact remaining held across reset/open cannot authorize a new draft.
+        state.update_touchpads([contact;2],true);
+        assert!(m5_run_real_overlay(&ctx,&mut state,1.6,OskInput::default(),true).is_empty());
+        assert!(m5_run_real_overlay(&ctx,&mut state,1.95,trigger,true).is_empty());
     }
 
     #[test]
