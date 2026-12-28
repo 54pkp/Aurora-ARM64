@@ -4063,7 +4063,7 @@ mod tests {
         };
         assert!(store.bp_discovery_card(0).is_none());
         run_event(&mut store, &state, &client::Event::DiscoveryQueue(Ok(vec![91, 92])));
-        assert!(store.discovery_request.as_ref().unwrap().reply.is_none());
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
         run_event(&mut store, &state, &client::Event::DiscoveryQueueScoped {
             owner: 7, launch_epoch: 11, request: reload, result: Ok(vec![91, 92]),
         });
@@ -4139,10 +4139,8 @@ mod tests {
             Ok(client::Command::LoadDiscoveryQueueScoped { request, .. }) => request,
             _ => panic!("expected first scoped read"),
         };
-        run_event(&mut store, &state, &client::Event::DiscoveryQueueScoped {
-            owner: 7, launch_epoch: 11, request: old.clone(), result: Ok(vec![91]),
-        });
-        assert!(store.discovery_request.as_ref().unwrap().reply.is_some());
+        assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &old, &Ok(vec![91]))));
+        assert!(store.bp_discovery_card(0).is_none(), "receipt is staged until drawing");
         assert!(store.bp_discovery_enter_visit(21));
         assert!(old.upgrade().is_none(), "new visit retires the old read even in the same frame");
 
@@ -4154,7 +4152,7 @@ mod tests {
         run_event(&mut store, &state, &client::Event::DiscoveryQueueScoped {
             owner: 7, launch_epoch: 11, request: old, result: Ok(vec![91]),
         });
-        assert!(store.discovery_request.as_ref().unwrap().reply.is_none());
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
         run_event(&mut store, &state, &client::Event::DiscoveryQueueScoped {
             owner: 7, launch_epoch: 11, request: current, result: Ok(vec![92]),
         });
