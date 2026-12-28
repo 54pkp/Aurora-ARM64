@@ -954,6 +954,124 @@ fn copy_occupancy_at(
     }, remaining))
 }
 
+/// Exact local review identity for one family borrowing conflict. These values
+/// are never sent as a new protocol or used to authorize launching.
+#[derive(Clone, PartialEq, Eq)]
+struct FamilyRecheckKey {
+    owner: SteamId,
+    epoch: u64,
+    group: u64,
+    app: AppId,
+    source: CopySource,
+    owners: Vec<SteamId>,
+    holders: Vec<FamilyPlayingMember>,
+}
+
+impl FamilyRecheckKey {
+    fn current(state: &State, app: AppId) -> Option<Self> {
+        let index = current_index(state)?;
+        let row = index.apps.get(&app).filter(|row| !row.excluded && !row.owned_by_viewer)?;
+        let status = inspect(state, app);
+        if !state.online() || state.launch_epoch == 0 || !status.is_borrowed() || !status.is_busy() {
+            return None;
+        }
+        let (holders, _) = app_running_report(state, index, app)?;
+        Some(Self { owner: index.scope.steam_id, epoch: state.launch_epoch,
+            group: index.scope.family_id, app, source: status.source,
+            owners: row.owners.clone(), holders: holders.to_vec() })
+    }
+}
+
+/// UI witness additionally binds the real local connection/catalogue edition.
+/// The actor has its own independently-reduced copy of the same facts.
+#[derive(Clone)]
+pub struct FamilyRecheckOffer {
+    key: FamilyRecheckKey,
+    scope: FamilyGuardScope,
+    revision: Generation,
+    received: RunningReportStamp,
+}
+// A repeated identical live row renews the same offer, without clearing
+// the current focus/lease. Its arrival is separate from the RPC outcome.
+impl PartialEq for FamilyRecheckOffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.scope == other.scope && self.revision == other.revision
+    }
+}
+impl Eq for FamilyRecheckOffer {}
+impl FamilyRecheckOffer {
+    pub fn current(state: &State, app: AppId) -> Option<Self> {
+        let key = FamilyRecheckKey::current(state, app)?;
+        let scope = family_guard_scope(state)?;
+        if !scope.has_connection_identity() { return None; }
+        let (_, witness) = app_running_report(state, current_index(state)?, app)?;
+        Some(Self { key, scope, revision: authority_revision(state)?, received: witness.received })
+    }
+    pub fn matches(&self, state: &State) -> bool {
+        Self::current(state, self.key.app).as_ref() == Some(self)
+    }
+    /// An independently delivered, exact matching live row arrived since
+    /// this offer. It is NOT an identified response to our request.
+    pub fn observed_again(&self, state: &State) -> bool {
+        Self::current(state, self.key.app).is_some_and(|now| now == *self
+            && now.received.monotonic > self.received.monotonic
+            && now.received.wall >= self.received.wall)
+    }
+}
+
+/// The request result only acknowledges the existing GetFamilyGroup call.
+/// NotifyRunningApps is a separate unsolicited observation and has no RPC id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FamilyRecheckResult { Requested, Failed }
+
+/// Dropping the originating popup/lease retires the request even if the RPC
+/// was already in flight. No response mutates the family occupancy reducer.
+pub struct FamilyRecheckLease {
+    _alive: std::sync::Arc<()>,
+}
+
+#[derive(Clone)]
+pub struct FamilyRecheckRequest {
+    key: FamilyRecheckKey,
+    alive: std::sync::Weak<()>,
+    reply: std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<FamilyRecheckResult>>>>,
+}
+impl std::fmt::Debug for FamilyRecheckRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FamilyRecheckRequest").finish_non_exhaustive()
+    }
+}
+impl FamilyRecheckRequest {
+    pub(crate) fn new(offer: FamilyRecheckOffer) -> (Self, FamilyRecheckLease,
+        tokio::sync::oneshot::Receiver<FamilyRecheckResult>) {
+        let alive = std::sync::Arc::new(());
+        let (reply, received) = tokio::sync::oneshot::channel();
+        (Self { key: offer.key, alive: std::sync::Arc::downgrade(&alive),
+            reply: std::sync::Arc::new(std::sync::Mutex::new(Some(reply))) },
+            FamilyRecheckLease { _alive: alive }, received)
+    }
+    pub(crate) fn live(&self) -> bool { self.alive.strong_count() != 0 }
+    pub(crate) fn group(&self) -> u64 { self.key.group }
+    pub(crate) fn belongs_to(&self, owner: SteamId, epoch: u64) -> bool {
+        self.live() && owner != 0 && epoch != 0 && self.key.owner == owner && self.key.epoch == epoch
+    }
+    pub(crate) fn take_reply(&self) -> Option<tokio::sync::oneshot::Sender<FamilyRecheckResult>> {
+        self.reply.lock().ok()?.take()
+    }
+    pub(crate) fn confirms_members(&self, members: &[SteamId]) -> bool {
+        members.contains(&self.key.owner)
+            && self.key.owners.iter().all(|owner| members.contains(owner))
+            && self.key.holders.iter().all(|holder| members.contains(&holder.member))
+    }
+}
+
+impl FamilyLaunchSnapshot {
+    pub(crate) fn authorizes_recheck(&self, request: &FamilyRecheckRequest) -> bool {
+        request.live() && self.0.lock().is_ok_and(|cache|
+            FamilyRecheckKey::current(&cache.state, request.key.app).as_ref() == Some(&request.key))
+    }
+}
+
 /// Inspect borrowed-library ownership and live copy availability for `app_id`.
 pub fn inspect(state: &State, app_id: AppId) -> AppFamilyStatus {
     let scope = AccountScope::current(state);
@@ -1139,6 +1257,62 @@ mod tests {
 
     fn connect(s: &mut State, owner: SteamId) {
         s.apply(&Event::InventoryAccess { owner, key: std::sync::Arc::new(()) });
+    }
+
+    #[test]
+    fn w49_family_recheck_is_single_use_and_retires_on_copy_holder_or_connection_change() {
+        let shared = SharedApp { app_id: 42, owners: vec![8], ..Default::default() };
+        let status = make_family(5, &[7, 8, 9], vec![shared], vec![]);
+        let mut ui = logged_in_state(7, status.clone());
+        ui.launch_epoch = 11;
+        ui.link = crate::Link::Online;
+        let actor = FamilyLaunchSnapshot::connected(7, 11);
+        actor.observe(&Event::Family { steam_id: 7, result: Ok(status) });
+        let running = |holder| Event::FamilyRunningApps { steam_id: 7, family_id: 5,
+            apps: vec![FamilyRunningApp { app_id: 42,
+                playing_members: vec![FamilyPlayingMember { member: holder, owner: 8 }] }] };
+        assert!(FamilyRecheckOffer::current(&ui, 42).is_none()); // no observation, no offer
+        ui.apply(&running(8));
+        actor.observe(&running(8));
+        let offer = FamilyRecheckOffer::current(&ui, 42).expect("current verified borrowed conflict");
+        let (request, lease, mut received) = FamilyRecheckRequest::new(offer.clone());
+        assert!(request.belongs_to(7, 11) && actor.authorizes_recheck(&request));
+        assert!(!request.belongs_to(7, 12) && !request.belongs_to(8, 11));
+        assert!(request.confirms_members(&[7, 8, 9]));
+        assert!(!request.confirms_members(&[7, 9]));
+        let reply = request.take_reply().expect("first dispatch takes its receipt");
+        assert!(request.clone().take_reply().is_none());
+        assert!(reply.send(FamilyRecheckResult::Requested).is_ok());
+        assert_eq!(received.try_recv(), Ok(FamilyRecheckResult::Requested));
+        assert!(inspect(&ui, 42).is_busy(), "RPC acknowledgement cannot clear occupation");
+        assert!(offer.matches(&ui));
+        assert!(!offer.observed_again(&ui), "RPC acknowledgement is not a running-app notification");
+        let later_stamp = RunningReportStamp {
+            monotonic: offer.received.monotonic + Duration::from_secs(1),
+            wall: offer.received.wall + Duration::from_secs(1),
+        };
+        apply_running_report_at(&mut ui, 7, 5, &[FamilyRunningApp { app_id: 42,
+            playing_members: vec![FamilyPlayingMember { member: 8, owner: 8 }] }], later_stamp);
+        assert!(offer.matches(&ui));
+        assert!(offer.observed_again(&ui), "independent identical live row is a distinct observation");
+        assert!(inspect(&ui, 42).is_busy());
+
+        let (later, lease2, _) = FamilyRecheckRequest::new(offer.clone());
+        ui.apply(&running(9));
+        actor.observe(&running(9));
+        assert!(!offer.matches(&ui));
+        assert!(!actor.authorizes_recheck(&later));
+        drop(lease2);
+        assert!(!later.live());
+        drop(lease);
+        assert!(!request.live());
+        let replacement = FamilyRecheckOffer::current(&ui, 42).unwrap();
+        let (replacement_request, _replacement_lease, _) = FamilyRecheckRequest::new(replacement.clone());
+        assert!(actor.authorizes_recheck(&replacement_request));
+        actor.retire();
+        assert!(!actor.authorizes_recheck(&replacement_request));
+        ui.launch_epoch = 12;
+        assert!(!replacement.matches(&ui));
     }
 
     #[test]
