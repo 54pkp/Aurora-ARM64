@@ -91,7 +91,7 @@ struct NewsSession {
     stale_wait: bool,
     post_anchor: Option<(SteamId, AppId, u64, Option<u64>)>,
     pending_return_focus: Option<(SteamId, Id)>,
-    auto_started: Option<(SteamId, AppId)>,
+    auto_started: Option<(SteamId, AppId, u64)>,
 }
 
 impl NewsSession {
@@ -127,6 +127,15 @@ impl NewsSession {
                 self.stale_wait = true;
             }
         }
+    }
+
+    fn auto_request(&mut self, owner: SteamId, app: AppId, visit: u64, read: &client::hub::NewsRead) -> bool {
+        let key = Some((owner, app, visit));
+        if self.auto_started == key {
+            return false;
+        }
+        self.auto_started = key;
+        read.result.is_none() && read.can_retry()
     }
 
     fn start_request(&mut self, owner: SteamId, app: AppId) {
@@ -305,6 +314,15 @@ fn items(list: &[News]) -> impl Iterator<Item = (u64, &News)> {
     })
 }
 
+fn headline_rows(read: &client::hub::NewsRead) -> Vec<(u64, &News)> {
+    // A scoped refresh leaves its preceding answer in the same read book.
+    // Keep real rows (and their focus/scroll range) until the book replaces them.
+    match read.result.as_deref() {
+        Some(Ok(rows)) if !read.region => items(rows).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn steam_row_colors(focused: bool) -> (Color32, Color32, Color32, Color32, Color32) {
     if focused {
         (
@@ -453,28 +471,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
     }
     let first = y;
-    // Opening a game's headlines directly (game page "News") starts the read
-    // once on entry instead of showing a load failure before any request.
-    if let View::Headlines(app) = &view
-        && online
-        && session.auto_started != Some((owner, *app))
-    {
-        let current = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
-        session.auto_started = Some((owner, *app));
-        if current.result.is_none() && current.wait.is_none() {
+    // Navigation has already arrived at the list. A declined request must
+    // leave this visit on its real failure/retry UI, not strand it in Games.
+    let headline_read = if let View::Headlines(app) = &view {
+        let mut read = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
+        if active && online && session.auto_request(owner, *app, bp.page_focus_epoch, &read) {
             session.start_request(owner, *app);
-            if !request(f, owner, *app, false) { session.finish_request(owner, *app); }
+            if !request(f, owner, *app, false) {
+                session.finish_request(owner, *app);
+            }
+            read = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
         }
-    }
-    // The global read book is the only completion/timeout authority. A
-    // response to a summary, wrong language, or retired attempt cannot clear it.
-    let wait = if let View::Headlines(app) = &view && online {
-        super::broadcasts::with_home(f, |home, ctx| home.pad_news_wait(ctx, owner, *app)).flatten()
-    } else { None };
-    if let View::Headlines(app) = &view && wait.is_none() {
-        session.finish_request(owner, *app);
-    }
-
+        Some(read)
+    } else {
+        None
+    };
     let mut reveal_return = bp.slide < 0.0 && bp.page_since == f.now;
     if let Some((who, target)) = session.pending_return_focus {
         if who == owner && matches!(view, View::Games(_)) {
@@ -551,8 +562,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         y += row_h + (10.0 * s).max(6.0);
         (hit.focused, active && hit.activated && !bp.focus.moved)
     };
-    match view {
-        View::Games(games) => {
+    match (view, headline_read) {
+        (View::Games(games), _) => {
             if games.is_empty() {
                 let title = t!("No games yet");
                 bp.preferred = Some(Id::unique(("bp-empty", title)));
@@ -576,29 +587,32 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 let (_, activated) = row(bp, game_row_id(owner, *app), game, &format!("#{app}"), reveal_return);
                 if activated {
                     next = Some((View::Headlines(*app), Some(*app), None));
-                    let read = f.app.state.hub.news_read(owner, *app, language, NEWS_LIST, false);
-                    if online && read.result.is_none() && read.wait.is_none() {
-                        fetch = Some((*app, false));
-                    }
                     break;
                 }
             }
         }
-        View::Headlines(app) => {
-            let mut has_valid = false;
+        (View::Headlines(app), Some(read)) => {
+            // Use one authoritative snapshot for rows and waiting. An unrelated
+            // completion cannot clear a real pending request for this list.
+            let wait = read.wait.filter(|_| online && !read.region);
             if let Some(delay) = wait {
                 ui.ctx().request_repaint_after(delay);
+            } else {
+                session.finish_request(owner, app);
+            }
+            if let Some(delay) = read.retry_wait {
+                ui.ctx().request_repaint_after(delay.min(std::time::Duration::from_secs(60)));
+            }
+            let cached = read.result.as_deref();
+            let posts = headline_rows(&read);
+            let has_valid = !posts.is_empty();
+            if !has_valid && wait.is_some() {
                 let loading_id = Id::unique(("pending-news", owner, app));
                 bp.preferred = Some(loading_id);
                 row(bp, loading_id, t!("Loading…"), "", false);
             } else {
-                let read = f.app.state.hub.news_read(owner, app, language, NEWS_LIST, false);
-                if let Some(delay) = read.retry_wait {
-                    ui.ctx().request_repaint_after(delay.min(std::time::Duration::from_secs(60)));
-                }
-                let cached = read.result.as_deref();
-                if let Some(Ok(list)) = cached {
-                    let gids: Vec<u64> = items(list).map(|(gid, _)| gid).collect();
+                if has_valid {
+                    let gids: Vec<u64> = posts.iter().map(|&(gid, _)| gid).collect();
                     let focused_vanished = session.post_anchor.is_some_and(|(o, a, gid, _)| {
                         o == owner && a == app
                             && bp.focus.current == Some(post_row_id(owner, app, gid))
@@ -612,8 +626,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         bp.preferred = Some(target);
                         reveal_return = true;
                     }
-                    for (gid, post) in items(list) {
-                        has_valid = true;
+                    for (gid, post) in posts {
                         let clean_title = article_title(&post.title);
                         let title = if clean_title.is_empty() { t!("News") } else { &clean_title };
                         let date = if post.time == 0 { String::new() } else { ui::date(post.time) };
@@ -644,21 +657,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         && !bp.focus.moved
                     {
                         if can_retry {
-                            fetch = Some((app, true));
+                            fetch = Some(app);
                         } else {
                             go_back_for = Some(app);
                         }
                     }
                 }
             }
-            if online && active && f.y && !bp.focus.moved {
-                let read = f.app.state.hub.news_read(owner, app, language, NEWS_LIST, false);
-                if read.can_retry() && !region_denied(read.result.as_deref()) {
-                    fetch = Some((app, true));
-                }
+            if online && active && f.y && !bp.focus.moved
+                && read.can_retry() && !region_denied(cached)
+            {
+                fetch = Some(app);
             }
         }
-        View::Article { .. } => unreachable!(),
+        _ => unreachable!(),
     }
     if let Some((app, gid, neighbor)) = focused_post {
         session.post_anchor = Some((owner, app, gid, neighbor));
@@ -672,12 +684,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         ui.ctx().request_repaint();
         return height;
     }
-    if let Some((app, retry)) = fetch {
+    if let Some(app) = fetch {
         session.start_request(owner, app);
-        if !request(f, owner, app, retry) {
+        if request(f, owner, app, true) {
+            ui.ctx().request_repaint();
+        } else {
             session.finish_request(owner, app);
-            ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
-            return height;
         }
     }
     ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
@@ -866,6 +878,103 @@ mod tests {
         assert_eq!(resolve_post_focus(7, 15, &[], anchor), None);
         assert_eq!(resolve_post_focus(8, 15, &[10, 30], anchor), None);
         assert_eq!(sanitize_title(" \u{202e}Game\n\t "), "Game");
+    }
+
+    #[test]
+    fn community_news_refresh_keeps_scoped_rows_and_the_article_back_target() {
+        use client::hub::{Cache, Request, Response};
+
+        let owner = 7;
+        let app = 42;
+        let language = "english";
+        let mut cache = Cache::default();
+        let Request::ScopedNews(initial) = cache.request_news(owner, app, language, NEWS_LIST, false).unwrap() else {
+            panic!("expected a scoped request")
+        };
+        let cold = cache.news_read(owner, app, language, NEWS_LIST, false);
+        assert!(cold.wait.is_some());
+        assert!(headline_rows(&cold).is_empty());
+
+        let post = |gid: u64| News { id: gid.to_string(), ..Default::default() };
+        cache.apply(&Response::ScopedNews { ticket: initial, result: Ok(vec![post(10), post(20), post(30)]) });
+        let Request::ScopedNews(refresh) = cache.request_news(owner, app, language, NEWS_LIST, true).unwrap() else {
+            panic!("expected an explicit scoped refresh")
+        };
+        let pending = cache.news_read(owner, app, language, NEWS_LIST, false);
+        let rows = headline_rows(&pending);
+        assert!(pending.wait.is_some());
+        assert_eq!(rows.iter().map(|&(gid, _)| gid).collect::<Vec<_>>(), [10, 20, 30]);
+        assert!(headline_rows(&cache.news_read(8, app, language, NEWS_LIST, false)).is_empty());
+        assert!(headline_rows(&cache.news_read(owner, app, "schinese", NEWS_LIST, false)).is_empty());
+
+        let mut bp = BigPicture::default();
+        let list = Page::CommunityNews(owner, View::Headlines(app));
+        bp.open(list.clone(), 1.0);
+        let target = post_row_id(owner, app, 20);
+        anchor_post(&mut bp, owner, app, 20);
+        bp.scroller("page").pos = 73.0;
+        let article = View::article(app, 20, rows[1].1, 1, cache.news_scope(), language);
+        bp.open(Page::CommunityNews(owner, article), 2.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(), list);
+        assert_eq!(bp.scroller("page").pos, 73.0);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 220.0));
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            let first = post_row_id(owner, app, rows[0].0);
+            for (i, &(gid, _)) in rows.iter().enumerate() {
+                let rect = Rect::from_min_size(pos2(16.0, 16.0 + i as f32 * 48.0), vec2(288.0, 44.0));
+                bp.focus.item(ui, post_row_id(owner, app, gid), rect, screen, Place::Page);
+            }
+            assert!(!bp.focus.end(&[first], first));
+            assert_eq!(bp.focus.current, Some(target));
+        });
+
+        cache.apply(&Response::ScopedNews { ticket: refresh, result: Ok(vec![post(30), post(10)]) });
+        let settled = cache.news_read(owner, app, language, NEWS_LIST, false);
+        assert!(settled.wait.is_none());
+        let gids: Vec<_> = headline_rows(&settled).into_iter().map(|(gid, _)| gid).collect();
+        assert_eq!(resolve_post_focus(owner, app, &gids, Some((owner, app, 20, Some(30)))),
+            Some(post_row_id(owner, app, 30)));
+        cache.retire_news();
+        assert!(headline_rows(&cache.news_read(owner, app, language, NEWS_LIST, false)).is_empty());
+    }
+
+    #[test]
+    fn community_news_unaccepted_initial_read_reenters_without_bypassing_authority() {
+        let owner = 7;
+        let app = 42;
+        let mut bp = BigPicture::default();
+        let mut session = NewsSession::default();
+        let game = Page::CommunityNews(owner, View::Games(vec![(app, "Example".into())].into()));
+        let list = Page::CommunityNews(owner, View::Headlines(app));
+        let idle = client::hub::NewsRead::default();
+
+        bp.open(game.clone(), 1.0);
+        anchor_game(&mut bp, owner, app);
+        bp.open(list.clone(), 2.0);
+        assert!(session.auto_request(owner, app, bp.page_focus_epoch, &idle));
+        assert!(!session.auto_request(owner, app, bp.page_focus_epoch, &idle));
+        assert_eq!(bp.page(), list);
+
+        bp.back(3.0);
+        assert_eq!(bp.page(), game);
+        assert_eq!(bp.focus.current, Some(game_row_id(owner, app)));
+        bp.open(list.clone(), 4.0);
+        assert!(session.auto_request(owner, app, bp.page_focus_epoch, &idle));
+
+        let delay = Some(std::time::Duration::from_secs(10));
+        let cooling = client::hub::NewsRead { retry_wait: delay, ..Default::default() };
+        let waiting = client::hub::NewsRead { wait: delay, ..Default::default() };
+        let denied = client::hub::NewsRead { region: true, ..Default::default() };
+        let failure = client::hub::NewsRead { result: Some(Arc::new(Err("timeout".into()))), ..Default::default() };
+        for (i, read) in [cooling, waiting, denied, failure].iter().enumerate() {
+            bp.back(5.0 + i as f64 * 2.0);
+            bp.open(list.clone(), 6.0 + i as f64 * 2.0);
+            assert!(!session.auto_request(owner, app, bp.page_focus_epoch, read));
+        }
     }
 
     #[test]
