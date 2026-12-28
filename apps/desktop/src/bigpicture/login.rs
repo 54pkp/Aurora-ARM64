@@ -1019,10 +1019,13 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
             draw_saved(bp, ui, &mut f, compact, press)
         }
         LoginScreen::Form => {
-            // The side-by-side card and the saved-account row must both fit.
-            // Leave the system bars, hints and keyboard at their chosen scale.
-            f.s = login_form_scale_for_error(view.width() - 2.0 * pad, view.height(), s,
-                steam_skin, f.app.login.password_error.is_some());
+            // Measure the actual side-by-side form against its visible
+            // height, including the docked keyboard when it owns input.
+            // System bars, hints and the keyboard keep their original scale.
+            if f.app.login.bp_osk_open {
+                let keyboard_top = screen.bottom() - osk::overlay_height(screen, s, &bp.osk);
+                f.view.max.y = f.view.bottom().min(keyboard_top);
+            }
             draw_form(bp, ui, &mut f, &phase)
         }
     };
@@ -2685,14 +2688,70 @@ fn login_form_scale_for_skin(width: f32, height: f32, requested: f32, steam_skin
         .min(height.max(1.0) / (416.0 + 2.0 * LOGIN_FORM_CONTAINER_PAD_Y_CSS))
 }
 
-fn login_form_scale_for_error(width: f32, height: f32, requested: f32,
-    steam_skin: bool, has_error: bool) -> f32 {
+struct LoginFormMeasure {
+    scale: f32,
+    pad_y: f32,
+    total_w: f32,
+    form_w: f32,
+    error: Option<(String, std::sync::Arc<egui::Galley>, f32)>,
+    remember_h: f32,
+    sign_h: f32,
+    secondary_h: f32,
+    qr_card_h: f32,
+    form_extent: f32,
+    content_h: f32,
+    top: f32,
+}
+
+fn login_form_measure(p: &egui::Painter, width: f32, height: f32, requested: f32,
+    steam_skin: bool, osk_open: bool, error: Option<&str>, color: Color32) -> LoginFormMeasure {
+    let measure = |s: f32| {
+        let pad_x = if steam_skin { LOGIN_FORM_CONTAINER_PAD_X_CSS * s } else { 0.0 };
+        let pad_y = if steam_skin { LOGIN_FORM_CONTAINER_PAD_Y_CSS * s } else { 0.0 };
+        let total_w = (width-2.0*pad_x).max(1.0).min(if steam_skin {920.0*s}else{1000.0*s});
+        let form_w = (total_w-368.0*s).max(360.0*s);
+        let error = error.map(|e| login_error_galley(p,e,form_w,s,color));
+        let error_h = error.as_ref().map_or(4.0*s, |(_,_,h)| *h);
+        let remember_h = if height >= 440.0 && !osk_open { (42.0*s).max(42.0) } else {32.0*s};
+        let sign_h = (52.0*s).max(42.0);
+        let secondary_h = (46.0*s).max(42.0);
+        // Exact draws: heading, two fields, remember, error, two actions.
+        // The former CSS-only estimate missed the two physical hit floors.
+        let form_extent = 244.0*s + remember_h + error_h + sign_h + secondary_h;
+        // QR refresh is centered 42 CSS below the 224-CSS image. Its hit
+        // floor is the same as the left secondary button. Keep the original
+        // card height unless this measured control requires more.
+        let qr_card_h = (370.0*s).max((if steam_skin {314.0}else{324.0})*s + secondary_h*0.5);
+        let qr_extent = qr_card_h + if steam_skin {0.0}else{12.0*s};
+        // Preserve the existing stock 404-CSS content extent and its 16-CSS
+        // no-error bottom breathing room, only expanding for measured ink
+        // and actual controls. The outer fitter scales this measured extent.
+        let content_h = (404.0*s).max(form_extent+16.0*s).max(qr_extent);
+        let min_top = pad_y + if osk_open {14.0*s}else{12.0*s};
+        let top = if osk_open {min_top}else{((height-content_h)*0.5).max(min_top)};
+        LoginFormMeasure { scale:s,pad_y,total_w,form_w,error,remember_h,sign_h,secondary_h,
+            qr_card_h,form_extent,content_h,top }
+    };
+    let fits = |m: &LoginFormMeasure| m.top + m.content_h + m.pad_y <= height;
     let base = login_form_scale_for_skin(width, height, requested, steam_skin);
-    if !has_error { return base; }
-    // Reserve at most three wrapped diagnostic lines, plus the minimum
-    // action height and the existing container padding before drawing.
-    let needed = 416.0 + 56.0 + if steam_skin { 2.0 * LOGIN_FORM_CONTAINER_PAD_Y_CSS } else { 0.0 };
-    base.min(height.max(1.0) / needed)
+    let initial = measure(base);
+    if fits(&initial) { return initial; }
+    // Re-measure the actual shaped error for every candidate instead of
+    // assuming linear text metrics. Bisection is bounded and only needed
+    // when the requested form does not fit.
+    let mut lo = 0.0;
+    let mut hi = base;
+    let mut best = None;
+    for _ in 0..14 {
+        let mid = (lo+hi)*0.5;
+        let candidate = measure(mid);
+        if fits(&candidate) { lo=mid;best=Some(candidate); }
+        else {hi=mid;}
+    }
+    // A physically impossible viewport cannot shrink below the existing
+    // minimum action sizes. Retain the original layout in that case; the
+    // existing complete-visible-hit fence still forbids clipped submission.
+    best.unwrap_or(initial)
 }
 
 fn login_error_galley(p: &egui::Painter, error: &str, width: f32, s: f32,
@@ -2750,24 +2809,26 @@ fn w47_long_login_error_is_measured_before_short_form_actions() {
         let text = "Fixture extremely long diagnostic without any real account or credentials ".repeat(6);
         for steam in [false, true] {
             for (width, height) in [(772.0,364.0),(640.0,320.0),(1184.0,648.0)] {
-                let s = login_form_scale_for_error(width,height,1.5,steam,true);
-                let pad_x = if steam { LOGIN_FORM_CONTAINER_PAD_X_CSS * s } else { 0.0 };
-                let pad_y = if steam { LOGIN_FORM_CONTAINER_PAD_Y_CSS * s } else { 0.0 };
-                let total_w = (width - 2.0 * pad_x).min(if steam {920.0*s}else{1000.0*s});
-                let form_w = (total_w - 368.0*s).max(360.0*s);
-                let (_, galley, error_h) = login_error_galley(ui.painter(), &text, form_w, s, Color32::WHITE);
+                let measured = login_form_measure(ui.painter(),width,height,1.5,steam,false,Some(&text),Color32::WHITE);
+                let s = measured.scale;
+                let (_,galley,error_h) = measured.error.as_ref().unwrap();
                 assert!(galley.rows.len() > 1 && galley.rows.len() <= 3);
-                assert!(galley.size().x <= form_w + 1.0 && error_h >= galley.size().y);
-                let content = 404.0*s + (error_h - 26.0*s).max(0.0);
-                assert!(content + 2.0*pad_y <= height);
-                // The measured error participates in the real sign/secondary
-                // vertical extent, including the existing minimum hit heights.
-                let top = ((height - content)*0.5).max(pad_y + 12.0*s);
-                let remember_h = if height >= 440.0 { (42.0*s).max(42.0) } else { 32.0*s };
-                let bottom = top + 50.0*s + 22.0*s + 54.0*s + 12.0*s
-                    + 22.0*s + 54.0*s + 10.0*s + remember_h + 8.0*s
-                    + error_h + (52.0*s).max(42.0) + 12.0*s + (46.0*s).max(42.0);
+                assert!(galley.size().x <= measured.form_w + 1.0 && *error_h >= galley.size().y);
+                assert!(measured.content_h + 2.0*measured.pad_y <= height);
+                assert!(measured.sign_h >= 42.0 && measured.secondary_h >= 42.0);
+                // Independently reconstruct the original actual draw order;
+                // the fitter must preserve all controls and their hit floors.
+                let bottom = measured.top + 50.0*s + 22.0*s + 54.0*s + 12.0*s
+                    + 22.0*s + 54.0*s + 10.0*s + measured.remember_h + 8.0*s
+                    + *error_h + measured.sign_h + 12.0*s + measured.secondary_h;
                 assert!(bottom <= height, "short form controls must fit");
+                assert!(bottom <= measured.top + measured.content_h);
+                assert!(measured.top + measured.content_h + measured.pad_y <= height);
+                // The same fitter is used when the visible container is
+                // reduced by the keyboard and top-aligned.
+                let keyboard = login_form_measure(ui.painter(),width,height,1.5,steam,true,Some(&text),Color32::WHITE);
+                assert!(keyboard.top + keyboard.form_extent <= height);
+                assert!(keyboard.top + keyboard.content_h + keyboard.pad_y <= height);
             }
         }
     });
@@ -2785,7 +2846,6 @@ fn qr_form_fits_refresh_and_saved_account_buttons_in_short_views() {
 }
 
 fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> Option<Id> {
-    let s = f.s;
     let steam_skin = bp.is_steam_skin();
     let ink = LoginInk::new(steam_skin, &f.t);
     let p = ui.painter().clone();
@@ -2793,25 +2853,21 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     let ready = !f.app.login.account.trim().is_empty() && !f.app.login.password.is_empty();
     let osk_open = f.app.login.bp_osk_open;
 
-    // Unified side-by-side form + QR layout (stays visible in the upper half while overlay OSK docks at bottom).
-    let pad_x = if steam_skin { LOGIN_FORM_CONTAINER_PAD_X_CSS * s } else { 0.0 };
-    let pad_y = if steam_skin { LOGIN_FORM_CONTAINER_PAD_Y_CSS * s } else { 0.0 };
-    let avail_w = (f.view.width() - 2.0 * f.pad - 2.0 * pad_x).max(1.0);
-    let total_w = avail_w.min(if steam_skin { 920.0 * s } else { 1000.0 * s });
+    // Measure the exact paint inputs once outside Context data locks. The
+    // same geometry drives every field, action and the enclosing QR panel.
+    let measured = login_form_measure(&p, f.view.width()-2.0*f.pad, f.view.height(), f.s,
+        steam_skin, osk_open, f.app.login.password_error.as_deref(), ink.danger);
+    f.s = measured.scale;
+    let s = measured.scale;
+    let total_w = measured.total_w;
+    let form_w = measured.form_w;
     let qr_col_w = 320.0 * s;
     let col_gap = 48.0 * s;
-    let form_w = (total_w - qr_col_w - col_gap).max(360.0 * s);
     let left = f.view.center().x - total_w * 0.5;
     let right_x = left + form_w + col_gap;
-    let error = f.app.login.password_error.as_ref()
-        .map(|e| login_error_galley(&p, e, form_w, s, ink.danger));
-    let extra = error.as_ref().map_or(0.0, |(_, _, h)| (*h - 26.0 * s).max(0.0));
-    let content_h = 404.0 * s + extra;
-    let top_y = if osk_open {
-        f.view.top() + pad_y + 14.0 * s
-    } else {
-        (f.view.center().y - content_h * 0.5).max(f.view.top() + pad_y + 12.0 * s)
-    };
+    let content_h = measured.content_h;
+    let top_y = f.view.top() + measured.top;
+    let error = measured.error;
 
     if steam_skin {
         // Official `sp.js@374255` `FormContainer` (`bg=#181A21`, `r=4px`, `pad=24px 32px`)
@@ -2868,7 +2924,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     }
     y += 54.0 * s + 10.0 * s;
 
-    let rem_h = if f.view.height() >= 440.0 && !osk_open { (42.0 * s).max(42.0) } else { 32.0 * s };
+    let rem_h = measured.remember_h;
     let rem_r = Rect::from_min_size(pos2(left, y), vec2(form_w, rem_h));
     let rem_hit = bp.focus.item(ui, form_remember_id(), rem_r, f.view, Place::Page);
     let remember = f.app.login.remember_me();
@@ -2918,14 +2974,14 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
     }
 
     let sign_label = if busy { t!("Signing in…") } else { t!("Sign in") };
-    let sign_h = (52.0 * s).max(42.0);
+    let sign_h = measured.sign_h;
     let sign_r = Rect::from_min_size(pos2(left, y), vec2(form_w, sign_h));
     let sign_kind = if ready && !busy { Kind::Primary } else { Kind::Muted };
     let sign_clicked = pill_btn(bp, ui, f, form_signin_id(), sign_r, None, sign_label, sign_kind);
     y += sign_h + 12.0 * s;
 
     // Secondary action row: Keyboard toggle + Saved accounts.
-    let sec_h = (46.0 * s).max(42.0);
+    let sec_h = measured.secondary_h;
     let mut kbd_w = (paint::text_width(&p, t!("Keyboard"), w::font_semibold(17.0 * s)) + 38.0 * s).max(140.0 * s);
     if !f.app.saved.is_empty() {
         kbd_w = kbd_w.min(form_w * 0.45);
@@ -2954,7 +3010,7 @@ fn draw_form(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, phase: &Phase) -> 
 
     // Right column: QR section (embedded inside `FormContainer` on SteamGameMode;
     // standalone card on AuroraDefault).
-    let card_r = Rect::from_min_size(pos2(right_x, top_y + if steam_skin { 0.0 } else { 12.0 * s }), vec2(qr_col_w, if steam_skin { content_h } else { 370.0 * s }));
+    let card_r = Rect::from_min_size(pos2(right_x, top_y + if steam_skin { 0.0 } else { 12.0 * s }), vec2(qr_col_w, if steam_skin { content_h } else { measured.qr_card_h }));
     let qr_inner_r = if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 14.0 * s };
     if steam_skin {
         paint::line(
