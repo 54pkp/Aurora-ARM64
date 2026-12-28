@@ -2239,18 +2239,29 @@ mod w28_bluetooth_list_tests {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(820.0, 680.0));
         for scale in [1.0, 1.25, 1.42, 1.50] {
             let rect = Rect::from_min_size(pos2(220.0, 90.0), vec2(420.0, 64.0 * scale));
-            let mut activated = false;
-            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                bp.focus.current = Some(restored);
-                bp.focus.begin(ui, None, true);
-                let hit = SettingsPageLayout::steam_settings_row_item(
-                    &mut bp.focus, ui, ui.painter(), restored, rect, screen, scale, false,
-                );
-                activated |= hit.focused && hit.activated;
-            });
-            output.textures_delta.clear();
-            // Exercise the real host focus/hit registration, never its device effect.
-            assert!(activated, "refresh has a live A target at scale {scale}");
+            // Opening Settings retires its prior geometry. First present the
+            // recovered row (retiring the old A), then press on that same
+            // fully visible current row in a distinct frame.
+            bp.focus.current = Some(restored);
+            bp.focus.clear_page_geometry();
+            for (press, expect_activation) in [(true, false), (false, false), (true, true)] {
+                let mut activated = false;
+                let mut edge = Some(press);
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    bp.focus.begin(ui, None, edge.take().unwrap_or(false));
+                    let hit = SettingsPageLayout::steam_settings_row_item(
+                        &mut bp.focus, ui, ui.painter(), restored, rect, screen, scale, false,
+                    );
+                    assert!(hit.focused && ui.clip_rect().contains_rect(rect));
+                    assert_eq!(bp.focus.focused().map(|(actual, _)| actual), Some(rect));
+                    activated |= hit.activated;
+                });
+                output.textures_delta.clear();
+                // Exercise the host registration, never the Bluetooth effect.
+                assert_eq!(activated, expect_activation, "refresh A receipt at scale {scale}");
+            }
         }
     }
 }
@@ -6602,20 +6613,44 @@ mod wave8_settings_tests {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 600.));
         let mut state = OskState::default();
         state.nav_sounds = false;
+        state.sync_target(wifi_field(1), "");
+        state.allow_pinyin(false);
+        let key = Id::unique(("bp-osk-k", 2usize, 1usize));
         let mut parent = Focus::default();
         let mut actions = Vec::new();
-        for pressed in [false, true] {
-            let mut once = Some(pressed);
-            let mut run = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                let Some(pressed) = once.take() else { return };
-                parent.begin(ui, None, pressed);
-                if pressed { state.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 1usize))); }
-                let input = OskInput { confirm: parent.take_press(), ..Default::default() };
+        // Production drives both the parent A edge and the physical hold
+        // state. The visible letter's short press commits on release, not
+        // while the overlay is opening or on an unrelated/replayed press.
+        for (now, press, held, accumulated) in [
+            (1.00, false, false, 0),
+            (1.30, false, false, 0),
+            (1.34, true, true, 0),
+            (1.41, false, false, 1),
+            (1.46, false, false, 1),
+        ] {
+            if now >= 1.30 {
+                state.focus.current = Some(key);
+            }
+            state.set_confirm_down(held);
+            let mut once = Some(press);
+            let mut run = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(now), ..Default::default()
+            }, |ui| {
+                let Some(press) = once.take() else { return };
+                parent.begin(ui, None, press);
+                let confirm = parent.take_press();
+                assert_eq!(confirm, press, "the current parent A edge reaches only the OSK");
                 assert!(!parent.take_press());
                 actions.extend(draw_overlay(&mut state, ui, &::ui::Theme::default(), 1.0, screen,
-                    if pressed { 2. } else { 1. }, "Done", input));
+                    now, "Done", OskInput { confirm, ..Default::default() }));
+                if now >= 1.30 {
+                    assert_eq!(state.focus.current, Some(key));
+                    let (bounds, _) = state.focus.focused().expect("presented a key");
+                    assert!(screen.intersect(ui.clip_rect()).contains_rect(bounds));
+                }
             });
             run.textures_delta.clear();
+            assert_eq!(actions.len(), accumulated);
         }
         assert_eq!(actions, [OverlayAction::Char('a')]);
     }
