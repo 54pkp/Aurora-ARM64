@@ -6,14 +6,14 @@ use super::{BigPicture, Frame, Page, Place, button, compact_row, heading, paint}
 use crate::app::native_workshop_catalog::{CatalogReceipt, QueryKey};
 use client::{
     Command, Event,
-    hub::{self, Response},
+    hub::{self, Response, WorkshopItemFailure, WorkshopItemTicket},
     read_cache::ReadCache,
 };
 use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use i18n::t;
 use model::{AppId, SteamId, WorkshopEntry};
 use ui::{icons, widgets as w};
-use std::{collections::BTreeSet, path::{Path, PathBuf}, sync::mpsc};
+use std::{collections::BTreeSet, path::{Path, PathBuf}, sync::mpsc, time::{Duration, Instant}};
 
 const CATALOG_PAGE_SIZE: u64 = 30;
 use crate::app::NATIVE_WORKSHOP_REQUEST_BASE as WORKSHOP_REQ_BASE;
@@ -111,7 +111,6 @@ struct Record {
     // A missing time_subscribed is not proof of an unsubscribe.
     detail_subscribed: bool,
     detail_cached: bool,
-    detail_failed: bool,
     change: Option<bool>,
     change_error: Option<ChangeError>,
     download: Option<bool>,
@@ -300,6 +299,44 @@ impl LocalInventoryCache {
     }
 }
 
+/// The transport ticket deliberately has no UI bits. Keep the actual page
+/// visit and parent binding on this surface, where Back and re-entry are known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DetailVisit {
+    owner: SteamId,
+    launch_epoch: u64,
+    app: AppId,
+    item: u64,
+    language: &'static str,
+    page_epoch: u64,
+    parent: Option<u64>,
+}
+
+enum DetailReadState {
+    Pending,
+    Received(Box<Result<hub::Item, WorkshopItemFailure>>),
+    Ready,
+    Failed(WorkshopItemFailure),
+}
+
+struct DetailRead {
+    visit: DetailVisit,
+    ticket: WorkshopItemTicket,
+    deadline: Instant,
+    state: DetailReadState,
+}
+
+fn detail_failure_label(failure: WorkshopItemFailure) -> &'static str {
+    match failure {
+        WorkshopItemFailure::TimedOut => t!("request timed out"),
+        WorkshopItemFailure::Missing => t!("This item doesn't exist or was removed."),
+        WorkshopItemFailure::Private => t!("This item is private or friends-only."),
+        WorkshopItemFailure::Rejected | WorkshopItemFailure::Hidden | WorkshopItemFailure::Unavailable => {
+            t!("Last Workshop check failed.")
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct History {
     local_inventory: LocalInventoryCache,
@@ -332,7 +369,8 @@ pub(crate) struct History {
     sub_total: u64,
     sub_items: Vec<WorkshopEntry>,
     sub_receipt: CatalogReceipt,
-    detail_requested: std::collections::HashSet<(AppId, u64)>,
+    detail_read: Option<DetailRead>,
+    detail_launch_epoch: u64,
     confirm_unsubscribe: Option<UnsubscribeTarget>,
     sync_in_flight: Option<AppId>,
     qa_frame: Option<QaFrame>,
@@ -733,7 +771,7 @@ impl History {
             }
         }
         self.clear_catalog_pages();
-        self.detail_requested.clear();
+        self.detail_read = None;
     }
 
     fn reset_catalog_for_app(&mut self, app: AppId) {
@@ -747,7 +785,7 @@ impl History {
         self.submitted_search.clear();
         self.search_osk_open = false;
         self.clear_catalog_pages();
-        self.detail_requested.clear();
+        self.detail_read = None;
         self.confirm_unsubscribe = None;
         self.dependency = None;
         self.dependency_path.clear();
@@ -905,6 +943,162 @@ impl History {
         }
     }
 
+    fn observe_detail_epoch(&mut self, owner: SteamId, launch_epoch: u64) {
+        if owner == 0 || owner != self.owner || launch_epoch == 0 || launch_epoch <= self.detail_launch_epoch {
+            return;
+        }
+        if self.detail_launch_epoch != 0 {
+            // Same-account replacement also retires previous cached subscription
+            // evidence. Preserve filter intent and the monotonically rising attempts.
+            let disconnected = self.disconnected;
+            self.reset_session(owner, true);
+            self.disconnected = disconnected;
+        }
+        self.detail_launch_epoch = launch_epoch;
+    }
+
+    fn align_detail_visit(&mut self, visit: Option<DetailVisit>) {
+        if self.detail_read.as_ref().is_some_and(|read| Some(read.visit) != visit) {
+            self.detail_read = None;
+        }
+    }
+
+    fn start_detail_read(&mut self, visit: DetailVisit, now: Instant) -> Option<WorkshopItemTicket> {
+        if self.detail_read.is_some() || self.disconnected || self.owner == 0 || self.owner != visit.owner
+            || self.detail_launch_epoch == 0 || self.detail_launch_epoch != visit.launch_epoch
+            || self.language != visit.language || visit.app == 0 || visit.item == 0
+            || self.blocked.contains_key(&(visit.app, visit.item))
+        {
+            return None;
+        }
+        let ticket = WorkshopItemTicket {
+            owner: visit.owner, launch_epoch: visit.launch_epoch, app_id: visit.app,
+            file_id: visit.item, language: visit.language.to_owned(), attempt: self.allocate_req(),
+        };
+        self.detail_read = Some(DetailRead {
+            visit, ticket: ticket.clone(),
+            // The actor has a shorter RPC timeout. Also settle lost/no replies locally.
+            deadline: now + hub::WORKSHOP_ITEM_READ_TIMEOUT + Duration::from_secs(3),
+            state: DetailReadState::Pending,
+        });
+        Some(ticket)
+    }
+
+    fn queue_detail_reply(
+        &mut self, ticket: &WorkshopItemTicket, result: &Result<hub::Item, WorkshopItemFailure>, now: Instant,
+    ) {
+        if self.disconnected || self.owner != ticket.owner || self.detail_launch_epoch != ticket.launch_epoch
+            || self.language != ticket.language.as_str()
+        {
+            return;
+        }
+        if let Some(read) = &mut self.detail_read
+            && &read.ticket == ticket && matches!(read.state, DetailReadState::Pending)
+            && now < read.deadline
+        {
+            // The event pump does not own navigation. Stage but do not apply
+            // until the real page confirms the current visit in its render.
+            read.state = DetailReadState::Received(Box::new(result.clone()));
+        }
+    }
+
+    fn poll_detail_read(&mut self, visit: DetailVisit, now: Instant) -> Option<Duration> {
+        let mut read = self.detail_read.take().filter(|r| r.visit == visit)?;
+        let mut wait = None;
+        read.state = match std::mem::replace(&mut read.state, DetailReadState::Ready) {
+            DetailReadState::Pending if now < read.deadline => {
+                wait = Some(read.deadline.saturating_duration_since(now));
+                DetailReadState::Pending
+            }
+            DetailReadState::Pending => DetailReadState::Failed(WorkshopItemFailure::TimedOut),
+            DetailReadState::Received(result) => {
+                // A failure never creates a Record or overwrites last-known
+                // subscription/installed evidence. Moderation is not absence.
+                match *result {
+                    Ok(item) => match self.apply_detail_item(visit.app, visit.item, &item) {
+                        Ok(()) => DetailReadState::Ready,
+                        Err(reason) => DetailReadState::Failed(reason),
+                    },
+                    Err(reason) => {
+                        if reason == WorkshopItemFailure::Hidden
+                            && !self.items.get(&visit.item).is_some_and(|row| row.app != 0 && row.app != visit.app)
+                        {
+                            self.hide(visit.app, visit.item);
+                        }
+                        DetailReadState::Failed(reason)
+                    }
+                }
+            }
+            other => other,
+        };
+        self.detail_read = Some(read);
+        wait
+    }
+
+    fn detail_failure(&self, visit: DetailVisit) -> Option<WorkshopItemFailure> {
+        match self.detail_read.as_ref().filter(|r| r.visit == visit).map(|r| &r.state) {
+            Some(DetailReadState::Failed(reason)) => Some(*reason),
+            _ => None,
+        }
+    }
+
+    fn apply_detail_item(&mut self, app: AppId, file_id: u64, item: &hub::Item) -> Result<(), WorkshopItemFailure> {
+        let e = &item.entry;
+        if file_id == 0 || file_id != e.id || app == 0 || e.app_id != app || item.file_type != 0 {
+            return Err(WorkshopItemFailure::Rejected);
+        }
+        if self.items.get(&file_id).is_some_and(|r| r.app != 0 && r.app != app) {
+            return Err(WorkshopItemFailure::Rejected);
+        }
+        if item.banned || e.mature || e.spoiler {
+            self.hide(app, file_id);
+            return Err(WorkshopItemFailure::Hidden);
+        }
+        if self.blocked.contains_key(&(app, file_id)) {
+            return Err(WorkshopItemFailure::Hidden);
+        }
+        let same_app = |child: &&client::hub::FileEntry| {
+            child.id != 0 && child.id != e.id && child.app_id == e.app_id
+        };
+        // A duplicate flagged later in this response must hide every copy,
+        // even if the bounded visibility cache evicts the first one.
+        let hidden: BTreeSet<_> = item.required.iter().filter(same_app)
+            .filter(|c| c.mature || c.spoiler).map(|c| c.id).collect();
+        for &id in &hidden { self.hide(e.app_id, id); }
+        let mut related = Vec::<(u64, String)>::new();
+        for child in item.required.iter().filter(same_app) {
+            if hidden.contains(&child.id) || self.blocked.contains_key(&(e.app_id, child.id))
+                || self.items.get(&child.id).is_some_and(|r| r.app != 0 && r.app != e.app_id) { continue; }
+            if let Some((_, name)) = related.iter_mut().find(|(id, _)| *id == child.id) {
+                if name.is_empty() { *name = title(&child.title); }
+            } else if related.len() < client::workshop::MAX_DEPENDENCY_ITEMS {
+                related.push((child.id, title(&child.title)));
+            }
+        }
+        let row = self.items.get_or_default(file_id);
+        row.app = e.app_id;
+        let fresh_title = title(&e.title);
+        if !fresh_title.is_empty() {
+            row.title = fresh_title;
+        }
+        let fresh_desc = clean_description(&e.description);
+        if !fresh_desc.is_empty() {
+            row.description = fresh_desc;
+        }
+        if e.size > 0 {
+            row.size = e.size;
+        }
+        row.detail_cached = true;
+        row.detail_subscribed = item.subscribed;
+        for (cid, name) in &mut related {
+            if name.is_empty() && let Some((_, prev)) = row.related.iter().find(|(id, _)| *id == *cid) {
+                *name = prev.clone();
+            }
+        }
+        row.related = related;
+        Ok(())
+    }
+
     pub(crate) fn event(&mut self, event: &Event) {
         match event {
             Event::LoggedOut { .. }
@@ -921,6 +1115,10 @@ impl History {
                 self.reset_session(next, self.disconnected);
                 return;
             }
+            Event::LaunchEpoch { owner, epoch } => {
+                self.observe_detail_epoch(*owner, *epoch);
+                return;
+            }
             Event::Link(link) => {
                 if matches!(link, client::Link::Online) {
                     if self.disconnected {
@@ -928,6 +1126,7 @@ impl History {
                     }
                 } else {
                     self.disconnected = true;
+                    self.detail_read = None;
                     self.browse_receipt.retire_pending();
                     self.sub_receipt.retire_pending();
                     self.confirm_unsubscribe = None;
@@ -940,64 +1139,8 @@ impl History {
         // During the gap before the next login, never apply queued network receipts.
         if self.owner == 0 || self.disconnected { return; }
         match event {
-            Event::Hub(Response::Item { file_id, language, result: Ok(item) }) => {
-                if !self.language.is_empty() && language != self.language { return; }
-                let e = &item.entry;
-                if *file_id == 0 || *file_id != e.id || e.app_id == 0 || item.file_type != 0 { return; }
-                if item.banned || e.mature || e.spoiler {
-                    self.hide(e.app_id, *file_id);
-                    return;
-                }
-                if self.items.get(file_id).is_some_and(|r| r.app != 0 && r.app != e.app_id)
-                    || self.blocked.contains_key(&(e.app_id, *file_id)) { return; }
-                let same_app = |child: &&client::hub::FileEntry| {
-                    child.id != 0 && child.id != e.id && child.app_id == e.app_id
-                };
-                // A duplicate flagged later in this response must hide every copy,
-                // even if the bounded visibility cache evicts the first one.
-                let hidden: BTreeSet<_> = item.required.iter().filter(same_app)
-                    .filter(|c| c.mature || c.spoiler).map(|c| c.id).collect();
-                for &id in &hidden { self.hide(e.app_id, id); }
-                let mut related = Vec::<(u64, String)>::new();
-                for child in item.required.iter().filter(same_app) {
-                    if hidden.contains(&child.id) || self.blocked.contains_key(&(e.app_id, child.id))
-                        || self.items.get(&child.id).is_some_and(|r| r.app != 0 && r.app != e.app_id) { continue; }
-                    if let Some((_, name)) = related.iter_mut().find(|(id, _)| *id == child.id) {
-                        if name.is_empty() { *name = title(&child.title); }
-                    } else if related.len() < client::workshop::MAX_DEPENDENCY_ITEMS {
-                        related.push((child.id, title(&child.title)));
-                    }
-                }
-                let row = self.items.get_or_default(*file_id);
-                row.app = e.app_id;
-                let fresh_title = title(&e.title);
-                if !fresh_title.is_empty() {
-                    row.title = fresh_title;
-                }
-                let fresh_desc = clean_description(&e.description);
-                if !fresh_desc.is_empty() {
-                    row.description = fresh_desc;
-                }
-                if e.size > 0 {
-                    row.size = e.size;
-                }
-                row.detail_failed = false;
-                row.detail_cached = true;
-                row.detail_subscribed = item.subscribed;
-                for (cid, name) in &mut related {
-                    if name.is_empty() && let Some((_, prev)) = row.related.iter().find(|(id, _)| *id == *cid) {
-                        *name = prev.clone();
-                    }
-                }
-                row.related = related;
-            }
-            Event::Hub(Response::Item { file_id, language, result: Err(_) }) if *file_id != 0 => {
-                if !self.language.is_empty() && language != self.language { return; }
-                // Errors contain no AppId. Do not infer one from a parent or
-                // carry an unbound error into a future item or session.
-                if let Some(row) = self.items.get_mut(file_id).filter(|r| r.app != 0) {
-                    row.detail_failed = true;
-                }
+            Event::Hub(Response::WorkshopItem { ticket, result }) => {
+                self.queue_detail_reply(ticket, result, Instant::now());
             }
             Event::WorkshopSubscribed { file_id, result: Ok(()) }
             | Event::WorkshopUnsubscribed { file_id, result: Ok(()) } if *file_id != 0 => {
@@ -1700,8 +1843,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let allowed = bp.workshop.allows(f.app.demo, f.app.state.steam_id, owner, app);
     let access = access_state(f.app.exiting, f.app.demo, viewer, owner, app, allowed);
     if matches!(access, AccessState::Invalid | AccessState::AccountChanged) {
+        bp.workshop.align_detail_visit(None);
         bp.back(f.now);
         return 0.0;
+    }
+    if access == AccessState::Ready {
+        bp.workshop.observe_detail_epoch(owner, f.app.state.launch_epoch);
     }
     bp.workshop.reset_catalog_for_app(app);
     bp.workshop.qa_page(owner, app, selected, access == AccessState::Ready);
@@ -1717,6 +1864,21 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         && !bp.focus.moved
         && super::super::handoff::focused(ui.ctx());
     let online = f.app.state.link == client::Link::Online;
+    let language = i18n::language().steam_name();
+    bp.workshop.set_language(language);
+    let detail_visit = selected.filter(|&id| id != 0 && id != UNSUBSCRIBE_REVIEW)
+        .filter(|&id| online && access == AccessState::Ready
+            && f.app.state.phase == client::state::Phase::LoggedIn && f.app.state.launch_epoch != 0
+            && bp.page() == Page::Workshop(owner, app, Some(id)))
+        .map(|item| {
+            sync_dependency_path(bp, owner, app);
+            DetailVisit {
+                owner, launch_epoch: f.app.state.launch_epoch, app, item, language,
+                page_epoch: bp.page_focus_epoch,
+                parent: bp.workshop.dependency.map(|link| link.parent),
+            }
+        });
+    bp.workshop.align_detail_visit(detail_visit);
     let s = f.s;
     let (x, rw) = (f.view.left() + f.pad, f.view.width() - 2.0 * f.pad);
     let mut y = top + 20.0 * s;
@@ -1767,7 +1929,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         toolbar.push((
             refresh_id,
             Some(icons::REFRESH),
-            t!("Refresh"),
+            if detail_visit.and_then(|v| bp.workshop.detail_failure(v))
+                .is_some_and(|reason| reason != WorkshopItemFailure::Hidden)
+            { t!("Retry") } else { t!("Refresh") },
             if online || selected.is_some() { paint::Kind::Secondary } else { paint::Kind::Muted },
             QaAction::Refresh,
         ));
@@ -1776,6 +1940,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         match idx {
             0 => {
                 bp.workshop.search_osk_open = false;
+                bp.workshop.align_detail_visit(None);
                 bp.workshop.confirm_unsubscribe = None;
                 if selected.is_some()
                     && bp.workshop.list_anchor.is_some_and(|a| a.owner == owner && a.app == app)
@@ -1793,8 +1958,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             }
             2 if online || selected.is_some() => {
                 bp.workshop.local_inventory.invalidate(app);
-                if let Some(item) = selected {
-                    bp.workshop.detail_requested.remove(&(app, item));
+                if selected.is_some() {
+                    bp.workshop.detail_read = None;
                 } else {
                     let tab = bp.workshop.active_tab;
                     trigger_catalog_query(bp, f, app, tab);
@@ -1808,9 +1973,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     if let Some(notice) = connection_notice(&f.app.state.link) {
         caption(ui, f, &mut y, notice);
     }
-    if bp.workshop.errors.get(&app) == Some(&true)
-        || selected.and_then(|id| bp.workshop.detail(app, id)).is_some_and(|r| r.detail_failed)
-    {
+    if bp.workshop.errors.get(&app) == Some(&true) {
         caption(ui, f, &mut y, t!("Last Workshop check failed."));
     }
 
@@ -1825,12 +1988,31 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     }
     if let Some(id) = selected {
         bp.workshop.search_osk_open = false;
-        sync_dependency_path(bp, owner, app);
-        if online && bp.workshop.detail_requested.insert((app, id)) {
-            f.app.client.send(Command::Hub(hub::Request::Item {
-                file_id: id,
-                language: i18n::language().steam_name().to_owned(),
-            }));
+        if detail_visit.is_none() {
+            sync_dependency_path(bp, owner, app);
+        }
+        let mut read_failure = None;
+        if let Some(visit) = detail_visit {
+            let now = Instant::now();
+            if ui.ctx().current_pass_index() == 0
+                && let Some(ticket) = bp.workshop.start_detail_read(visit, now)
+            {
+                f.app.client.send(Command::Hub(hub::Request::WorkshopItem { ticket }));
+            }
+            let previous_failure = bp.workshop.detail_failure(visit);
+            if let Some(remaining) = bp.workshop.poll_detail_read(visit, now) {
+                ui.ctx().request_repaint_after(remaining);
+            }
+            read_failure = bp.workshop.detail_failure(visit).or_else(|| {
+                bp.workshop.blocked.contains_key(&(visit.app, visit.item)).then_some(WorkshopItemFailure::Hidden)
+            });
+            if bp.workshop.detail_failure(visit) != previous_failure {
+                // Update the toolbar label after its current frame already rendered.
+                ui.ctx().request_repaint();
+            }
+            if let Some(reason) = read_failure {
+                caption(ui, f, &mut y, detail_failure_label(reason));
+            }
         }
 
         let dependency = bp
@@ -1871,7 +2053,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         let local_install = bp.workshop.detail_local_install(app, id);
         let has_item_details = detail.is_some() || catalog.is_some() || dependency.is_some();
         if !has_item_details && local_install != DetailLocalInstall::Verified {
-            caption(ui, f, &mut y, if online { t!("Loading…") } else { t!("No cached Workshop records.") });
+            if read_failure.is_none() {
+                caption(ui, f, &mut y, if bp.workshop.detail_read.is_some() {
+                    t!("Loading…")
+                } else {
+                    t!("No cached Workshop records.")
+                });
+            }
         } else {
             let mut header = format_detail_header(id, status_label, &display_name);
             let size_str = format_bytes(size_bytes);
@@ -2678,7 +2866,7 @@ mod tests {
     fn unsubscribe_back_and_default_cancel_dispatch_nothing() {
         let mut bp = BigPicture::default();
         bp.workshop.bind(41);
-        bp.workshop.event(&detail());
+        bp.workshop.fixture_item(&detail());
         let target = UnsubscribeTarget { owner: 41, app: 11, item: 7 };
         let page = Page::Workshop(41, 11, Some(7));
         bp.open(page.clone(), 1.0);
@@ -2706,7 +2894,7 @@ mod tests {
     fn tracked_fixture() -> (History, UnsubscribeTarget) {
         let mut h = History::default();
         h.bind(41);
-        h.event(&detail());
+        h.fixture_item(&detail());
         h.local_inventory.key = Some((11, PathBuf::from("synthetic-library")));
         h.local_inventory.ready = true;
         h.local_inventory.result = Some(LocalInventory {
@@ -2795,7 +2983,7 @@ mod tests {
         let mut bp = BigPicture::default();
         bp.workshop.bind(41);
         for (parent, children) in [(7, vec![7, 8, 8]), (8, vec![7, 9]), (9, vec![7, 8, 10, 10])] {
-            bp.workshop.event(&Event::Hub(Response::Item { language: "english".into(), file_id: parent,
+            bp.workshop.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: parent,
                 result: Ok(Item { entry: file(parent, 11), required: children.into_iter().map(|id| file(id, 11)).collect(),
                     ..Default::default() })
             }));
@@ -2831,6 +3019,17 @@ mod tests {
         FileEntry { id, app_id, title: format!("项目 {id}"), ..Default::default() }
     }
 
+    impl History {
+        fn fixture_item(&mut self, event: &Event) {
+            if let Event::Hub(Response::Item { file_id, language, result: Ok(item) }) = event
+                && self.owner != 0 && !self.disconnected
+                && (self.language.is_empty() || language == self.language)
+            {
+                let _ = self.apply_detail_item(item.entry.app_id, *file_id, item);
+            }
+        }
+    }
+
     fn detail() -> Event {
         Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
             entry: file(7, 11), subscribed: true,
@@ -2839,34 +3038,125 @@ mod tests {
         }) })
     }
 
-    #[test]
-    fn detail_error_requires_an_observed_item_and_clears_on_success_or_rebind() {
+    fn detail_visit(item: u64) -> DetailVisit {
+        DetailVisit {
+            owner: 41, launch_epoch: 3, app: 11, item, language: "english",
+            page_epoch: 10, parent: Some(7),
+        }
+    }
+
+    fn detail_history(visit: DetailVisit) -> History {
         let mut h = History::default();
-        let fail = |file_id| Event::Hub(Response::Item { file_id, language: "english".into(), result: Err("error".into()) });
-        h.bind(41);
-        h.event(&fail(7));
-        assert!(h.items.get(&7).is_none());
-        h.event(&detail());
-        h.event(&fail(8));
-        assert!(h.items.get(&8).is_none());
-        h.event(&fail(7));
-        assert!(h.detail(11, 7).unwrap().detail_failed);
+        h.bind(visit.owner);
+        h.set_language(visit.language);
+        h.observe_detail_epoch(visit.owner, visit.launch_epoch);
+        h
+    }
+
+    #[test]
+    fn w33_workshop_detail_refresh_uses_only_latest_exact_attempt() {
+        let visit = detail_visit(8);
+        let now = Instant::now();
+        let mut h = detail_history(visit);
+        let old = h.start_detail_read(visit, now).unwrap();
+        h.detail_read = None; // Refresh retires only the read, not the cache.
+        let fresh = h.start_detail_read(visit, now).unwrap();
+        assert_ne!(old, fresh);
+        let result = Ok(Item { entry: file(8, 11), subscribed: true, required: vec![file(9, 11)],
+            ..Default::default() });
+        h.queue_detail_reply(&fresh, &result, now);
+        h.queue_detail_reply(&old, &Ok(Item { entry: file(8, 11), required: vec![file(10, 11)],
+            ..Default::default() }), now);
+        h.queue_detail_reply(&old, &Err(WorkshopItemFailure::Unavailable), now);
+        h.queue_detail_reply(&fresh, &Err(WorkshopItemFailure::Unavailable), now);
+        assert!(h.detail(11, 8).is_none()); // Receipt alone never proves the current visit.
+        assert!(h.poll_detail_read(visit, now).is_none());
+        let row = h.detail(11, 8).unwrap();
+        assert_eq!(row.subscription(), Some(true));
+        assert_eq!(row.related[0].0, 9);
+        assert_eq!(h.detail_failure(visit), None);
+    }
+
+    #[test]
+    fn w33_workshop_detail_cold_failure_retry_timeout_and_cached_subscriptions() {
+        let visit = detail_visit(8);
+        let now = Instant::now();
+        let mut h = detail_history(visit);
+        h.fixture_item(&detail());
+        let first = h.start_detail_read(visit, now).unwrap();
+        h.queue_detail_reply(&first, &Err(WorkshopItemFailure::Private), now);
+        let _ = h.poll_detail_read(visit, now);
+        assert_eq!(h.detail_failure(visit), Some(WorkshopItemFailure::Private));
+        assert!(h.detail(11, 8).is_none());
+        assert_eq!(h.is_subscribed_in_view(11, 8), None);
+        assert!(h.start_detail_read(visit, now).is_none()); // no automatic retry
+
+        h.detail_read = None;
+        let retry = h.start_detail_read(visit, now).unwrap();
+        let later = now + hub::WORKSHOP_ITEM_READ_TIMEOUT + Duration::from_secs(4);
+        h.queue_detail_reply(&retry, &Ok(Item { entry: file(8, 11), subscribed: true,
+            ..Default::default() }), later);
+        let _ = h.poll_detail_read(visit, later);
+        assert_eq!(h.detail_failure(visit), Some(WorkshopItemFailure::TimedOut));
+        assert!(h.detail(11, 8).is_none());
         assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(true));
-        assert!(h.detail(12, 7).is_none());
-        h.event(&detail());
-        assert!(!h.detail(11, 7).unwrap().detail_failed);
-        h.event(&fail(7));
-        h.bind(42);
+
+        h.detail_read = None;
+        let latest = h.start_detail_read(visit, later).unwrap();
+        h.queue_detail_reply(&latest, &Ok(Item { entry: file(8, 11), subscribed: true,
+            ..Default::default() }), later);
+        let _ = h.poll_detail_read(visit, later);
+        assert_eq!(h.detail(11, 8).unwrap().subscription(), Some(true));
+
+        h.detail_read = None;
+        let failed_refresh = h.start_detail_read(visit, later).unwrap();
+        h.queue_detail_reply(&failed_refresh, &Err(WorkshopItemFailure::Unavailable), later);
+        let _ = h.poll_detail_read(visit, later);
+        assert_eq!(h.detail_failure(visit), Some(WorkshopItemFailure::Unavailable));
+        assert_eq!(h.detail(11, 8).unwrap().subscription(), Some(true));
+    }
+
+    #[test]
+    fn w33_workshop_detail_retires_on_navigation_parent_locale_and_login() {
+        let visit = detail_visit(8);
+        let now = Instant::now();
+        let result = Ok(Item { entry: file(8, 11), subscribed: true, ..Default::default() });
+        for changed in [
+            DetailVisit { page_epoch: 11, ..visit },
+            DetailVisit { parent: Some(77), ..visit },
+            DetailVisit { item: 9, ..visit },
+            DetailVisit { language: "schinese", ..visit },
+            DetailVisit { launch_epoch: 4, ..visit },
+            DetailVisit { owner: 42, ..visit },
+        ] {
+            let mut h = detail_history(visit);
+            let ticket = h.start_detail_read(visit, now).unwrap();
+            h.queue_detail_reply(&ticket, &result, now);
+            h.align_detail_visit(Some(changed));
+            let _ = h.poll_detail_read(changed, now);
+            assert!(h.detail_read.is_none());
+            assert!(h.detail(11, 8).is_none());
+        }
+        let mut h = detail_history(visit);
+        let ticket = h.start_detail_read(visit, now).unwrap();
+        h.align_detail_visit(None);
+        h.observe_detail_epoch(41, 4);
+        let changed = DetailVisit { launch_epoch: 4, page_epoch: 11, ..visit };
+        h.start_detail_read(changed, now).unwrap();
+        h.queue_detail_reply(&ticket, &result, now);
+        assert!(h.poll_detail_read(changed, now).is_some());
+        assert!(h.detail(11, 8).is_none());
+        h.event(&detail()); // Legacy Item broadcast is not a native refresh receipt.
         assert!(h.detail(11, 7).is_none());
     }
 
     #[test]
     fn observed_subscription_and_transfer_are_independent() {
         let mut history = History::default();
-        history.event(&detail());
+        history.fixture_item(&detail());
         assert!(!history.has(11));
         history.bind(41);
-        history.event(&detail());
+        history.fixture_item(&detail());
         history.bind(41);
         let row = history.items.get(&7).unwrap();
         assert_eq!(row.subscription(), Some(true));
@@ -2876,7 +3166,7 @@ mod tests {
         history.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Err("failed".into()) });
         assert_eq!(history.items.get(&7).unwrap().subscription(), Some(true));
         history.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
-        history.event(&detail());
+        history.fixture_item(&detail());
         assert_eq!(history.items.get(&7).unwrap().subscription(), Some(false));
         history.bind(42);
         assert!(!history.has(11));
@@ -2888,7 +3178,7 @@ mod tests {
         h.bind(41);
         h.event(&Event::WorkshopSubscribed { file_id: 7, result: Ok(()) });
         assert!(!h.has(11));
-        h.event(&detail());
+        h.fixture_item(&detail());
         assert!(h.has(11));
         h.event(&Event::WorkshopSync { app_id: 12, result: Ok(client::workshop::Report {
             downloaded: vec![(7, "foreign".into())], failed: vec![],
@@ -2922,7 +3212,7 @@ mod tests {
     fn navigation_scopes_filtered_game_dependencies_and_rejects_stale_items() {
         let mut h = History::default();
         h.bind(41);
-        h.event(&detail());
+        h.fixture_item(&detail());
         assert!(h.detail(11, 7).is_some());
         assert!(h.detail(12, 7).is_none());
         assert!(h.detail(11, 8).is_none());
@@ -2937,7 +3227,7 @@ mod tests {
         assert!(h.detail(12, 20).is_some());
         assert!(h.detail(11, 20).is_none());
 
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
             entry: file(8, 11), banned: true, ..Default::default()
         }) }));
         assert!(h.detail(11, 8).is_none());
@@ -2959,7 +3249,7 @@ mod tests {
         assert!(!h.has(11));
 
         // Unsubscribing overrides stale download-failure summary without erasing record history.
-        h.event(&detail());
+        h.fixture_item(&detail());
         h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
             downloaded: vec![], failed: vec![(8, "b".into(), "err".into())],
         }) });
@@ -2971,19 +3261,19 @@ mod tests {
         // Fresher child detail updates related row title; blank partial title preserves existing title.
         let mut renamed = file(8, 11);
         renamed.title = "Fresh Child".into();
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
             entry: renamed, subscribed: false, ..Default::default()
         }) }));
         assert_eq!(h.related_rows(11, 7)[0].1, "Fresh Child");
         let mut blank = file(8, 11);
         blank.title = "   ".into();
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
             entry: blank, subscribed: false, ..Default::default()
         }) }));
         assert_eq!(h.detail(11, 8).unwrap().title, "Fresh Child");
 
         // Banned child disappears from list & parent related rows and cannot be resurrected by sync/subscribe.
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
             entry: file(8, 11), banned: true, ..Default::default()
         }) }));
         assert!(h.detail(11, 8).is_none());
@@ -3003,7 +3293,7 @@ mod tests {
     fn distinguishes_subscribed_downloaded_resubscribed_and_unsubscribed_rows() {
         let mut h = History::default();
         h.bind(41);
-        h.event(&detail());
+        h.fixture_item(&detail());
         // Item 9 downloaded via sync only (subscription still unknown, summary surfaces transfer outcome).
         h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
             downloaded: vec![(9, "mod9".into())], failed: vec![(8, "mod8".into(), "unavailable".into())],
@@ -3039,17 +3329,17 @@ mod tests {
         assert!(h.detail(11, 77).is_none());
 
         // Reordered clean item response cannot resurrect a banned item within the same session.
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
             entry: file(8, 11), banned: true, ..Default::default()
         }) }));
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
             entry: file(8, 11), subscribed: true, ..Default::default()
         }) }));
         assert!(h.detail(11, 8).is_none());
 
         // Preserve the dependency sort order from the server and fill duplicate blank titles.
         let blank_nine = || FileEntry { title: "  ".into(), ..file(9, 11) };
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
             entry: file(7, 11), subscribed: true,
             required: vec![file(10, 11), blank_nine(), file(9, 11), file(8, 11)],
             ..Default::default()
@@ -3058,7 +3348,7 @@ mod tests {
         assert_eq!(rows, vec![(10, "项目 10".into()), (9, "项目 9".into())]);
 
         // A subsequent reorder changes order but preserves the cached display title.
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
             entry: file(7, 11), subscribed: true,
             required: vec![blank_nine(), file(10, 11)],
             ..Default::default()
@@ -3071,15 +3361,15 @@ mod tests {
     fn hidden_dependency_scrubs_cached_titles_and_does_not_hide_a_foreign_game() {
         let mut h = History::default();
         h.bind(41);
-        h.event(&detail());
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
+        h.fixture_item(&detail());
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
             entry: file(7, 12), banned: true, ..Default::default()
         }) }));
         assert!(h.detail(11, 7).is_some());
         assert_eq!(h.related_rows(11, 7).len(), 1);
         let mut hidden_child = file(8, 11);
         hidden_child.spoiler = true;
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 6, result: Ok(Item {
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 6, result: Ok(Item {
             entry: file(6, 11), required: vec![file(8, 11), hidden_child], ..Default::default()
         }) }));
         assert!(h.detail(11, 7).unwrap().related.is_empty());
@@ -3088,7 +3378,7 @@ mod tests {
         assert!(h.related_rows(11, 7).is_empty());
         h.bind(42);
         assert!(!h.has(11));
-        h.event(&detail());
+        h.fixture_item(&detail());
         assert_eq!(h.related_rows(11, 7).len(), 1);
     }
 
@@ -3096,7 +3386,7 @@ mod tests {
     fn reconnect_cancel_and_demo_login_clear_stale_workshop_evidence() {
         let mut h = History::default();
         h.bind(41);
-        h.event(&detail());
+        h.fixture_item(&detail());
         h.event(&Event::WorkshopSync { app_id: 11, result: Err("offline".into()) });
         assert!(h.has(11));
 
@@ -3106,7 +3396,7 @@ mod tests {
         assert!(h.detail(11, 7).is_none());
 
         // Offline -> Online Link transition also retires pre-disconnect records.
-        h.event(&detail());
+        h.fixture_item(&detail());
         assert!(h.has(11));
         h.event(&Event::Link(client::Link::Offline));
         assert!(h.has(11));
@@ -3114,17 +3404,17 @@ mod tests {
         assert!(!h.has(11));
 
         // LoginCancelled and ConnectionError clear history even before steam_id resets.
-        h.event(&detail());
+        h.fixture_item(&detail());
         h.event(&Event::LoginCancelled);
         assert!(!h.has(11));
         h.bind(41);
-        h.event(&detail());
+        h.fixture_item(&detail());
         h.event(&Event::ConnectionError { account: "fixture".into(), message: "drop".into(), offline_ready: true });
         assert!(!h.has(11));
 
         // Demo login cannot accumulate or expose Workshop records.
         h.event(&Event::LoggedIn { steam_id: 41, account: "demo".into() });
-        h.event(&detail());
+        h.fixture_item(&detail());
         assert!(!h.has(11));
     }
 
@@ -3132,7 +3422,7 @@ mod tests {
     fn uncached_dependency_returns_to_exact_parent_row_then_original_list() {
         let mut bp = BigPicture::default();
         bp.workshop.bind(41);
-        bp.workshop.event(&detail());
+        bp.workshop.fixture_item(&detail());
         bp.workshop.event(&Event::Link(client::Link::Offline));
         let list = Page::Workshop(41, 11, None);
         bp.open(list.clone(), 1.0);
@@ -3161,18 +3451,18 @@ mod tests {
     fn dependency_preview_rechecks_the_parent_and_child_visibility() {
         let mut h = History::default();
         h.bind(41);
-        h.event(&detail());
+        h.fixture_item(&detail());
         assert!(h.dependency_context(11, 8).is_none());
         h.dependency = Some(DependencyLink { app: 11, parent: 7, child: 8 });
         assert!(h.dependency_context(12, 8).is_none());
         assert!(h.dependency_context(11, 9).is_none());
 
         // The parent no longer lists this child, even though the page is still open.
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 7, result: Ok(Item {
             entry: file(7, 11), ..Default::default()
         }) }));
         assert!(h.dependency_context(11, 8).is_none());
-        h.event(&detail());
+        h.fixture_item(&detail());
         assert_eq!(h.dependency_context(11, 8), Some((7, "项目 8")));
         h.event(&Event::WorkshopSync { app_id: 12, result: Ok(client::workshop::Report {
             downloaded: vec![(8, "other game".into())], failed: vec![],
@@ -3181,13 +3471,13 @@ mod tests {
         assert!(h.related_rows(11, 7).is_empty());
 
         h.bind(42);
-        h.event(&detail());
+        h.fixture_item(&detail());
         assert!(h.dependency_context(11, 8).is_none());
         h.dependency = Some(DependencyLink { app: 11, parent: 7, child: 8 });
         h.items.retain(|id, _| *id != 7);
         assert!(h.dependency_context(11, 8).is_none());
 
-        h.event(&detail());
+        h.fixture_item(&detail());
         h.hide(11, 8);
         assert!(h.dependency_context(11, 8).is_none());
     }
@@ -3196,7 +3486,7 @@ mod tests {
     fn dependency_title_falls_back_for_sync_only_then_prefers_child_detail() {
         let mut h = History::default();
         h.bind(41);
-        h.event(&detail());
+        h.fixture_item(&detail());
         h.dependency = Some(DependencyLink { app: 11, parent: 7, child: 8 });
         h.event(&Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
             downloaded: vec![], failed: vec![(8, "child".into(), "offline".into())],
@@ -3207,7 +3497,7 @@ mod tests {
         assert!(child.title.is_empty());
         assert_eq!(h.related_rows(11, 7)[0].2, t!("Last download failed"));
 
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 8, result: Ok(Item {
             entry: FileEntry { title: "Updated".into(), ..file(8, 11) }, subscribed: true, ..Default::default()
         }) }));
         let child = h.detail(11, 8).unwrap();
@@ -3237,7 +3527,7 @@ mod tests {
     fn transfer_only_dependency_keeps_parent_and_unknown_subscription() {
         let mut h = History::default();
         h.bind(41);
-        h.event(&detail());
+        h.fixture_item(&detail());
         h.dependency = Some(DependencyLink { app: 11, parent: 7, child: 8 });
         let row = h.items.get_or_default(8);
         row.app = 11;
@@ -3301,7 +3591,7 @@ mod tests {
         assert!(h.detail(11, 7).is_none());
 
         // Observed subscribed item preserves state and surfaces unsubscribe failure.
-        h.event(&detail());
+        h.fixture_item(&detail());
         h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Err("denied".into()) });
         let row = h.detail(11, 7).unwrap();
         assert_eq!(row.subscription(), Some(true));
@@ -3376,12 +3666,12 @@ mod tests {
     fn missing_dependency_count_tracks_uncached_unsubscribed_and_subscribed_children() {
         let mut h = History::default();
         h.bind(41);
-        h.event(&detail());
+        h.fixture_item(&detail());
         // An uncached child and no local snapshot means unconfirmed, not missing.
         assert_eq!(h.missing_dependency_count(11, 7), (0, 1));
 
         // A subscription alone does not confirm installation.
-        h.event(&Event::Hub(Response::Item {
+        h.fixture_item(&Event::Hub(Response::Item {
             language: "english".into(),
             file_id: 8,
             result: Ok(Item { entry: file(8, 11), subscribed: true, ..Default::default() }),
@@ -3413,7 +3703,7 @@ mod tests {
 
         let mut h = History::default();
         h.bind(41);
-        h.event(&detail()); // A subscribed item in the in-memory fixture.
+        h.fixture_item(&detail()); // A subscribed item in the in-memory fixture.
         assert_eq!(h.is_subscribed_in_view(11, 7), Some(true));
         h.local_inventory.key = Some((11, tmp.path().to_owned()));
         assert_eq!(h.detail_local_install(11, 7), DetailLocalInstall::RecordsUnverified);
@@ -3455,7 +3745,7 @@ mod tests {
         std::fs::write(&acf, raw).unwrap();
         let mut h = History::default();
         h.bind(41);
-        h.event(&detail());
+        h.fixture_item(&detail());
         h.local_inventory.key = Some((11, tmp.path().to_owned()));
         let private = tmp.path().join("private/appworkshop_11.acf");
         h.local_inventory.result = LocalInventory::scan_at(tmp.path(), 11, Some(&private));
@@ -3463,7 +3753,7 @@ mod tests {
         assert_eq!(h.is_subscribed_in_view(11, 8), None);
         assert_eq!(h.local_inventory.snapshot(11).unwrap().state(8), Some(true));
         assert_eq!(h.missing_dependency_count(11, 7), (0, 1)); // subscription still unknown
-        h.event(&Event::Hub(Response::Item { language: "english".into(), file_id: 8,
+        h.fixture_item(&Event::Hub(Response::Item { language: "english".into(), file_id: 8,
             result: Ok(Item { entry: file(8, 11), subscribed: true, ..Default::default() }) }));
         assert_eq!(h.missing_dependency_count(11, 7), (0, 0));
         assert!(!private.exists());
@@ -3560,7 +3850,7 @@ mod tests {
         let mut h = History::default();
         h.bind(41);
         h.set_language("english");
-        h.event(&Event::Hub(Response::Item {
+        h.fixture_item(&Event::Hub(Response::Item {
             language: "english".into(),
             file_id: 7,
             result: Ok(Item {
@@ -3579,7 +3869,7 @@ mod tests {
         assert!(h.related_rows(11, 7)[0].1.is_empty());
 
         // Late pre-switch English reply is ignored.
-        h.event(&Event::Hub(Response::Item {
+        h.fixture_item(&Event::Hub(Response::Item {
             language: "english".into(),
             file_id: 7,
             result: Ok(Item {
@@ -3591,7 +3881,7 @@ mod tests {
         assert!(h.detail(11, 7).unwrap().title.is_empty());
 
         // Fresh schinese reply populates the localized title cleanly.
-        h.event(&Event::Hub(Response::Item {
+        h.fixture_item(&Event::Hub(Response::Item {
             language: "schinese".into(),
             file_id: 7,
             result: Ok(Item {

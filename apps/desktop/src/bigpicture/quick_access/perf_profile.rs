@@ -2960,6 +2960,7 @@ impl Panel {
         f: &Frame<'_>,
         playing: Option<AppId>,
         step: Step,
+        shortcut_hud: Option<super::super::ShortcutHudObservation>,
     ) {
         let steam_skin = super::is_steam_skin(rows.ui.ctx());
         let isolated = f.app.demo || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
@@ -3489,7 +3490,7 @@ impl Panel {
                     changed |= self.store.update_active(active_app, |p| p.overlay_level = next);
                 }
             }
-            publish_hud(rows, self.store.active_profile(active_app).overlay_level);
+            publish_hud(rows, self.store.active_profile(active_app).overlay_level, shortcut_hud);
 
             // The existing filter and sharpness exporters are game launch
             // policies. Do not present these edits as Sway scanout readback.
@@ -3592,7 +3593,7 @@ impl Panel {
             }
         } else {
             self.gpu_target_picker.clear();
-            publish_hud(rows, self.store.active_profile(active_app).overlay_level);
+            publish_hud(rows, self.store.active_profile(active_app).overlay_level, shortcut_hud);
         }
 
         if steam_skin && show_advanced && qa_button(rows, qa_id("perf-diagnostics"), icons::SLIDERS,
@@ -5137,14 +5138,83 @@ mod uiw07_native_performance_tests {
     }
 }
 
-fn publish_hud(rows: &mut DrawerRows<'_>, overlay: OverlayLevel) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutHudStatus { OffPreference, NotCurrent, AwaitingPresentation, Presented }
+
+fn shortcut_hud_status(level: PerfOverlayLevel, observed: super::super::ShortcutHudObservation) -> ShortcutHudStatus {
+    use crate::overlay::ManagedGameHudPath;
+    if !level.is_visible() { return ShortcutHudStatus::OffPreference; }
+    let Some(key) = observed.key.filter(|key| key.valid()) else {
+        return ShortcutHudStatus::NotCurrent;
+    };
+    if observed.receipt.is_some_and(|(received, receipt)| received == key
+        && receipt.path == ManagedGameHudPath::NativeLayer && receipt.effective_level == level
+        && receipt.presented_sequence.is_some_and(|seq| seq != 0))
+    {
+        ShortcutHudStatus::Presented
+    } else {
+        ShortcutHudStatus::AwaitingPresentation
+    }
+}
+
+fn publish_hud(rows: &mut DrawerRows<'_>, overlay: OverlayLevel,
+    shortcut: Option<super::super::ShortcutHudObservation>) {
     let hud_level = PerfOverlayLevel::from_profile_level(overlay);
+    // Legacy diagnostics read the requested level only. The separate
+    // shortcut state below is the actual native layer presentation proof.
     rows.ui.ctx().data_mut(|d| {
         d.insert_temp(egui::Id::unique("aurora_perf_overlay_level"), hud_level);
     });
-    if hud_level.is_visible() && !super::is_steam_skin(rows.ui.ctx()) {
+    if let Some(observed) = shortcut {
+        match shortcut_hud_status(hud_level, observed) {
+            ShortcutHudStatus::OffPreference => {},
+            ShortcutHudStatus::NotCurrent => rows.note(t!("Selected, not yet verified")),
+            ShortcutHudStatus::AwaitingPresentation => rows.note(t!("Waiting for confirmation")),
+            ShortcutHudStatus::Presented => rows.note(t!("Applied to this game")),
+        }
+    } else if hud_level.is_visible() && !super::is_steam_skin(rows.ui.ctx()) {
+        // Preserve the existing Steam/legacy display (not a shortcut grant).
         rows.note(t!("Native FPS & frame-time HUD"));
     }
+}
+
+#[test]
+fn w33_shortcut_hud_status_requires_current_exact_layer_and_presented_sequence() {
+    use super::super::ShortcutHudObservation;
+    use crate::overlay::{ManagedShortcutHudKey, ManagedGameHudReceipt, ManagedGameHudPath};
+    let key = ManagedShortcutHudKey { owner: 7, launch_epoch: 8, shortcut: egui::Id::new("synthetic"),
+        serial: 9, pid: 500, start_ticks: 11, window: 12, workspace: 13, compositor_pid: 600,
+        compositor_birth: 14, output_activation: 15, output_generation: 16 };
+    let level = PerfOverlayLevel::HorizontalBar;
+    let mut observed = ShortcutHudObservation { key: Some(key), receipt: None };
+    assert_eq!(shortcut_hud_status(level, observed), ShortcutHudStatus::AwaitingPresentation);
+    let receipt = ManagedGameHudReceipt { path: ManagedGameHudPath::NativeLayer, effective_level: level,
+        presented_sequence: None, sample_age: None };
+    observed.receipt = Some((key, receipt));
+    assert_eq!(shortcut_hud_status(level, observed), ShortcutHudStatus::AwaitingPresentation);
+    let presented = ManagedGameHudReceipt { presented_sequence: Some(3), ..receipt };
+    observed.receipt = Some((key, presented));
+    assert_eq!(shortcut_hud_status(level, observed), ShortcutHudStatus::Presented);
+    assert_eq!(shortcut_hud_status(PerfOverlayLevel::DetailVertical, observed),
+        ShortcutHudStatus::AwaitingPresentation);
+    observed.receipt = Some((key, ManagedGameHudReceipt { path: ManagedGameHudPath::Hook, ..presented }));
+    assert_eq!(shortcut_hud_status(level, observed), ShortcutHudStatus::AwaitingPresentation);
+    for changed in [
+        ManagedShortcutHudKey { launch_epoch: 99, ..key },
+        ManagedShortcutHudKey { pid: 501, ..key },
+        ManagedShortcutHudKey { start_ticks: 102, ..key },
+        ManagedShortcutHudKey { window: 112, ..key },
+        ManagedShortcutHudKey { workspace: 130, ..key },
+        ManagedShortcutHudKey { output_activation: 150, ..key },
+        ManagedShortcutHudKey { output_generation: 160, ..key },
+    ] {
+        observed.key = Some(changed);
+        observed.receipt = Some((key, presented));
+        assert_eq!(shortcut_hud_status(level, observed), ShortcutHudStatus::AwaitingPresentation);
+    }
+    observed.key = None; // cover, exit or loss: old receipt must not survive
+    assert_eq!(shortcut_hud_status(level, observed), ShortcutHudStatus::NotCurrent);
+    assert_eq!(shortcut_hud_status(PerfOverlayLevel::Off, observed), ShortcutHudStatus::OffPreference);
 }
 
 #[allow(clippy::too_many_arguments)]

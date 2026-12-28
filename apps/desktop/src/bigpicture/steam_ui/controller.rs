@@ -62,7 +62,7 @@ impl SavedLayoutOrigin {
 pub(crate) struct ControllerSavedLayout {
     pub current: SavedLayoutOrigin,
     pub source: SavedLayoutOrigin,
-    pub document: client::LayoutDocument,
+    pub document: std::sync::Arc<client::LayoutDocument>,
     pub runtime: Option<RuntimeLayoutFacts>,
 }
 
@@ -467,7 +467,7 @@ fn scoped_saved_layout_rows(
                 scope: source.scope(), origin: source, choice: &source.choice,
                 kind: saved_selection_kind(&source.choice),
             },
-            document: &saved.document,
+            document: saved.document.as_ref(),
         }),
         |doc| SavedSummaryFacts {
             title: doc.title(),
@@ -1616,7 +1616,7 @@ mod tests {
             digest: "fixture-canonical-digest".into(),
         };
         let mut saved = ControllerSavedLayout { current: origin.clone(), source: origin.clone(),
-            document, runtime: Some(RuntimeLayoutFacts { native: Some(RuntimeActionFacts {
+            document: std::sync::Arc::new(document), runtime: Some(RuntimeLayoutFacts { native: Some(RuntimeActionFacts {
                 set: Some("Fixture Native".into()), layers: vec!["Fixture Layer".into()],
             }), legacy: None, virtual_kernel_write: true }) };
         let known = scoped_saved_layout_rows(Some(&saved));

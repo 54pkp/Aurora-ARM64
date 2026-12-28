@@ -481,7 +481,8 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
             | Event::FamilyRunningApps { .. } | Event::Notifications(_) | Event::CloudPending(_)
             | Event::CloudPendingOwned { .. } | Event::Wallet { .. } | Event::AccountInfo { .. }
             | Event::Licenses { .. } | Event::Wishlist(_) | Event::Cart(_)
-            | Event::FollowedApps(_) | Event::StoreRecommendations(_) | Event::Apps(_) => return Deferred,
+            | Event::FollowedApps(_) | Event::StoreRecsStarted(_) | Event::StoreRecommendations { .. }
+            | Event::Apps(_) => return Deferred,
             _ => {}
         }
     }
@@ -497,7 +498,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         Event::Friends(_) | Event::Personas(_) | Event::FamilyRunningApps { .. } => C::Presence,
         Event::Apps(_) | Event::Licenses { .. } | Event::AppNames(_) | Event::Achievements { .. } | Event::AchievementProgress(_)
         | Event::AchievementUnlocks { .. } | Event::Wishlist(_) | Event::Cart(_) | Event::FollowedApps(_)
-        | Event::StoreRecommendations(_) => C::Catalog,
+        | Event::StoreRecsStarted(_) | Event::StoreRecommendations { .. } => C::Catalog,
         Event::Wallet { .. } | Event::AccountInfo { .. } | Event::FeeRules(_) | Event::Regions(_)
         | Event::Email { .. } | Event::Level(_) | Event::Profile(_) | Event::OfflinePlaytime(_)
         | Event::InventoryAccess { .. } => C::Account,
@@ -611,6 +612,99 @@ mod w38a_client_wake_tests {
         );
         assert_eq!(client_wake_tier(&Event::Personas(vec![]), true), Deferred);
         assert_eq!(client_wake_tier(&Event::Personas(vec![]), false), Immediate(C::Presence));
+    }
+
+    #[test]
+    fn w33_store_recs_wakes_preserve_ticket_fifo_and_revoke() {
+        use client::store_recs::{StoreRecsResult as R, StoreRecsTicket as T};
+        use crate::perf_trace::ClientCause as C;
+        use ClientWakeTier::*;
+
+        let login = || Event::LoggedIn { steam_id: 7, account: "fixture".into() };
+        let epoch = |epoch| Event::LaunchEpoch { owner: 7, epoch };
+        let first = T { owner: 7, launch_epoch: 3, language: "english".into(), attempt: 91 };
+        let newer = T { language: "schinese".into(), attempt: 92, ..first.clone() };
+        let stale = T { attempt: 93, ..newer.clone() };
+        let fresh = T { launch_epoch: 4, attempt: 94, ..newer.clone() };
+        let result = |ticket: &T, failed| Event::StoreRecommendations {
+            ticket: ticket.clone(), result: R { data: model::StoreRecommendations::default(), failed },
+        };
+        let mut state = State::default();
+        for event in [login(), epoch(3), Event::Link(client::Link::Online)] {
+            state.apply(&event);
+        }
+
+        // Like the app sink, keep every event in the FIFO; the passive timer
+        // coalesces notifications only. Changing the visible language does not
+        // discard these stamped admissions/results before State can order them.
+        let (send, recv) = std::sync::mpsc::channel();
+        let deadline = PassiveDeadline::default();
+        for (i, event) in [
+            Event::StoreRecsStarted(first.clone()),
+            Event::StoreRecsStarted(newer.clone()),
+            result(&first, 0),
+            result(&newer, 1),
+            Event::StoreRecsStarted(newer.clone()),
+            result(&newer, 0),
+        ].into_iter().enumerate() {
+            assert_eq!(client_wake_tier(&event, true), Deferred);
+            assert_eq!(client_wake_tier(&event, false), Immediate(C::Catalog));
+            assert!(send.send(event).is_ok());
+            assert_eq!(deadline.reserve(i as u64).is_some(), i == 0);
+        }
+        for event in [
+            Event::Link(client::Link::Offline),
+            Event::Link(client::Link::Online),
+        ] {
+            assert!(matches!(client_wake_tier(&event, true), Immediate(_)));
+            assert!(send.send(event).is_ok());
+        }
+        for event in [Event::StoreRecsStarted(stale.clone()), result(&stale, 0)] {
+            assert_eq!(client_wake_tier(&event, true), Deferred);
+            assert!(send.send(event).is_ok());
+        }
+        for event in [login(), epoch(4)] {
+            assert!(matches!(client_wake_tier(&event, true), Immediate(_)));
+            assert!(send.send(event).is_ok());
+        }
+        for event in [Event::StoreRecsStarted(fresh.clone()), result(&fresh, 0)] {
+            assert!(send.send(event).is_ok());
+        }
+
+        // Immediate revoke can trigger a drain before the deferred deadline.
+        // It must not leapfrog the queued Started/result or strand a timer.
+        deadline.starting_fifo_drain();
+        let apply_next = |state: &mut State| {
+            let event = recv.try_recv().expect("every queued payload is retained");
+            assert!(content_reply_matches(&event, "english"));
+            state.apply(&event);
+        };
+        apply_next(&mut state);
+        assert!(state.store_recs_pending("english"));
+        apply_next(&mut state);
+        assert!(state.store_recs_pending("schinese") && !state.store_recs_pending("english"));
+        apply_next(&mut state);
+        assert!(state.store_recs_pending("schinese") && state.store_recs_for("english").is_none());
+        apply_next(&mut state);
+        assert_eq!(state.store_recs_failed("schinese"), 1);
+        assert!(state.store_recs_for("schinese").is_some() && state.store_recs_for("english").is_none());
+        apply_next(&mut state);
+        apply_next(&mut state);
+        assert_eq!(state.store_recs_failed("schinese"), 1, "duplicates cannot reopen or replace terminal");
+        apply_next(&mut state); // Offline
+        assert!(state.store_recs_for("schinese").is_none());
+        apply_next(&mut state); // Online alone does not re-arm the old epoch
+        apply_next(&mut state);
+        apply_next(&mut state);
+        assert!(!state.store_recs_pending("schinese") && state.store_recs_for("schinese").is_none());
+        apply_next(&mut state); // same-account login
+        apply_next(&mut state); // fresh epoch
+        apply_next(&mut state);
+        assert!(state.store_recs_pending("schinese"));
+        apply_next(&mut state);
+        assert!(state.store_recs_for("schinese").is_some() && state.store_recs_for("english").is_none());
+        assert!(recv.try_recv().is_err());
+        assert_eq!(deadline.at_deadline(2000), DeadlineAction::Quiet);
     }
 }
 
@@ -3104,6 +3198,11 @@ fn content_reply_matches(event: &Event, current: &str) -> bool {
             | Response::Guide { language, .. }
             | Response::UserFileGames { language, .. }
             | Response::Achievements { language, .. }) => language == current,
+        // Both stamped recommendation events must reach State in FIFO order,
+        // even across a content-language change. Dropping a newer admission
+        // for a different language could let an older result become current.
+        // State checks owner/epoch/attempt and its view checks the language.
+        Event::StoreRecsStarted(_) | Event::StoreRecommendations { .. } => true,
         _ => true,
     }
 }

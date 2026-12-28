@@ -2955,6 +2955,14 @@ pub(in crate::bigpicture) struct Gallery {
     fullscreen: bool,
     focus_before_fullscreen: Option<Id>,
     steam_overlay: Option<SteamMediaOverlay>,
+    d01_scope: Option<MediaD01Scope>,
+    d01_parent: Option<MediaD01Parent>,
+    d01_origin_card: Option<MediaD01Origin>,
+    d01_scroll: f32,
+    d01_static: bool,
+    d01_reveal_focus: bool,
+    d01_cancel_edge: bool,
+    game_picker_catalog: Option<MediaGameCatalog>,
     game_picker_page: usize,
     game_picker_has_paged: bool,
     // New review identity for every open, including re-opening the same
@@ -3300,22 +3308,89 @@ impl Gallery {
         restore_focus(focus, target);
     }
 
+    fn reset_d01_presentation(&mut self, static_card: bool) {
+        self.d01_instance = next_media_d01_instance();
+        self.d01_keys = MediaD01KeyFence::default();
+        self.d01_static = static_card;
+    }
+
+    fn forget_steam_overlay(&mut self) {
+        self.steam_overlay = None;
+        self.d01_scope = None;
+        self.d01_parent = None;
+        self.d01_origin_card = None;
+        self.d01_scroll = 0.0;
+        self.d01_reveal_focus = false;
+        self.game_picker_catalog = None;
+        self.focus_before_overlay = None;
+    }
+
     fn open_steam_overlay(&mut self, focus: &mut super::super::focus::Focus, kind: SteamMediaOverlay) {
+        self.forget_steam_overlay();
         self.focus_before_overlay = focus.current;
         self.steam_overlay = Some(kind);
         self.game_picker_page = 0;
         self.game_picker_has_paged = false;
-        self.d01_instance = next_media_d01_instance();
-        self.d01_keys = MediaD01KeyFence::default();
+        self.reset_d01_presentation(false);
         let first = steam_overlay_row_id(kind, 0);
         self.pending_focus = Some(first);
         restore_focus(focus, first);
     }
 
+    fn open_d01_filter_options(&mut self, focus: &mut super::super::focus::Focus) {
+        if self.steam_overlay != Some(SteamMediaOverlay::Filter) {
+            return;
+        }
+        self.d01_parent = Some(MediaD01Parent { action: MediaD01Action::OpenOptions, scroll: self.d01_scroll });
+        self.steam_overlay = Some(SteamMediaOverlay::Options);
+        self.d01_scroll = 0.0;
+        self.d01_reveal_focus = false;
+        self.reset_d01_presentation(false);
+        let first = steam_overlay_row_id(SteamMediaOverlay::Options, 0);
+        self.pending_focus = Some(first);
+        restore_focus(focus, first);
+    }
+
+    fn remember_d01_local_card(&mut self, index: Option<usize>) {
+        self.d01_origin_card = index
+            .and_then(|at| MediaD01Origin::capture(self.album.as_ref()?, at));
+    }
+
+    fn end_steam_overlay(&mut self) -> Id {
+        let target = if let Some(origin) = self.d01_origin_card.as_ref() {
+            self.album.as_ref().and_then(|album| origin.find(album))
+                .map_or_else(shot_focus_id, steam_tile_id)
+        } else {
+            self.focus_before_overlay.unwrap_or_else(|| steam_tile_id(0))
+        };
+        self.forget_steam_overlay();
+        target
+    }
+
+    fn pop_steam_overlay(&mut self) -> Id {
+        if let (Some(SteamMediaOverlay::Options), Some(parent)) =
+            (self.steam_overlay, self.d01_parent.take())
+        {
+            self.steam_overlay = Some(SteamMediaOverlay::Filter);
+            self.d01_scroll = parent.scroll;
+            self.d01_reveal_focus = true;
+            self.reset_d01_presentation(true);
+            media_d01_action_id(SteamMediaOverlay::Filter, parent.action)
+        } else {
+            self.end_steam_overlay()
+        }
+    }
+
     fn close_steam_overlay(&mut self, focus: &mut super::super::focus::Focus) {
-        self.steam_overlay = None;
-        let target = self.focus_before_overlay.take().unwrap_or_else(|| steam_tile_id(0));
+        let target = self.end_steam_overlay();
         self.pending_focus = Some(target);
+        restore_focus(focus, target);
+    }
+
+    fn cancel_steam_overlay(&mut self, focus: &mut super::super::focus::Focus) {
+        let target = self.pop_steam_overlay();
+        self.pending_focus = Some(target);
+        focus.take_press();
         restore_focus(focus, target);
     }
 
@@ -3327,10 +3402,13 @@ impl Gallery {
     /// D01 context menu overlay, or fullscreen preview without exiting the Media page,
     /// clearing any armed destructive flag and scheduling focus restoration to the triggering control (Q-P0-4).
     pub(crate) fn dismiss_active_dialog_or_fullscreen(&mut self) -> bool {
+        // The rest of this input batch still belongs to the dismissed child.
+        if self.d01_cancel_edge { return true; }
         if self.cancel_playback() { return true; }
-        if self.steam_overlay.take().is_some() {
-            let target = self.focus_before_overlay.take().unwrap_or_else(|| steam_tile_id(0));
+        if self.steam_overlay.is_some() {
+            let target = self.pop_steam_overlay();
             self.pending_focus = Some(target);
+            self.d01_cancel_edge = true;
             return true;
         }
         if self.filter_dropdown_open {
@@ -3616,6 +3694,7 @@ impl Gallery {
     }
 
     fn apply_pending_focus(&mut self, focus: &mut super::super::focus::Focus) {
+        if self.d01_cancel_edge { focus.take_press(); }
         if let Some(target) = self.pending_focus.take() {
             restore_focus(focus, target);
         }
@@ -3629,8 +3708,8 @@ impl Gallery {
         self.fullscreen = false;
         self.cloud_fullscreen = None;
         self.filter_dropdown_open = false;
-        self.steam_overlay = None;
-        self.focus_before_overlay = None;
+        self.forget_steam_overlay();
+        self.d01_cancel_edge = false;
         self.focus_before_fullscreen = None;
         self.pending_focus = None;
         self.confirm = None;
@@ -3912,6 +3991,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     } else {
         bp.media.apply_pending_focus(&mut bp.focus);
     }
+    if !steam_skin { bp.media.d01_cancel_edge = false; }
 
     // The root owns the terminal delivery and gives this owner+game
     // a refresh revision after the real file has been verified.
@@ -4843,6 +4923,116 @@ enum MediaD01Action {
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MediaD01Scope {
+    owner: u64,
+    login: u64,
+    visit: u64,
+    online: bool,
+    game: AppId,
+}
+
+struct MediaD01Parent {
+    action: MediaD01Action,
+    scroll: f32,
+}
+
+// Local focus IDs are indices. Re-resolve the original item after a catalog/album
+// refresh rather than pointing the user's next press at an index replacement.
+struct MediaD01Origin {
+    name: std::ffi::OsString,
+    source: EntrySource,
+    stamp: Option<FileStamp>,
+}
+
+impl MediaD01Origin {
+    fn capture(album: &Album, index: usize) -> Option<Self> {
+        Some(Self {
+            name: album.names.get(index)?.clone(),
+            source: *album.sources.get(index)?,
+            stamp: album.thumb_stamps.get(index).copied().flatten(),
+        })
+    }
+
+    fn find(&self, album: &Album) -> Option<usize> {
+        let mut matches = album.names.iter().enumerate().filter(|(index, name)| {
+            *name == &self.name && album.sources.get(*index) == Some(&self.source)
+                && album.thumb_stamps.get(*index).copied().flatten() == self.stamp
+        });
+        let first = matches.next()?.0;
+        matches.next().is_none().then_some(first)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MediaGameCatalogKey {
+    scope: MediaD01Scope,
+    local_revision: u64,
+    apps_revision: u64,
+    inventory_revision: u64,
+    preferences_revision: u64,
+    has_library: bool,
+    language: i18n::Lang,
+}
+
+struct MediaGameCatalog {
+    key: MediaGameCatalogKey,
+    current_title: String,
+    generation: u64,
+    games: Vec<(AppId, String)>,
+}
+
+impl MediaGameCatalog {
+    fn for_key<'a>(
+        cache: &'a mut Option<Self>,
+        key: MediaGameCatalogKey,
+        current_title: &str,
+        build: impl FnOnce() -> Vec<(AppId, String)>,
+    ) -> &'a Self {
+        if cache.as_ref().is_none_or(|hit| hit.key != key || hit.current_title != current_title) {
+            let mut games = build();
+            sort_media_game_candidates(&mut games, key.scope.game);
+            *cache = Some(Self {
+                key, current_title: current_title.to_owned(),
+                generation: next_media_d01_instance(), games,
+            });
+        }
+        cache.as_ref().expect("the current catalog was supplied")
+    }
+
+    fn len(&self, shared_offered: bool) -> usize {
+        self.games.len() + 1 + usize::from(shared_offered)
+    }
+
+    fn action_at(&self, index: usize, shared_offered: bool, shared: bool) -> Option<MediaD01Action> {
+        if index == 0 {
+            Some(MediaD01Action::PickGame(0))
+        } else if let Some((id, _)) = self.games.get(index - 1) {
+            Some(MediaD01Action::PickGame(*id))
+        } else if shared_offered && index == self.games.len() + 1 {
+            Some(MediaD01Action::ToggleShared(!shared))
+        } else {
+            None
+        }
+    }
+
+    fn visible_row(&self, index: usize, shared_offered: bool, shared: bool) -> Option<MediaD01Row> {
+        let action = self.action_at(index, shared_offered, shared)?;
+        let (label, selected) = match action {
+            MediaD01Action::PickGame(0) => (t!("All Games"), self.key.scope.game == 0),
+            MediaD01Action::PickGame(id) => (self.games[index - 1].1.as_str(), id == self.key.scope.game && !shared),
+            MediaD01Action::ToggleShared(_) => (t!("Shared local screenshots"), shared),
+            _ => return None,
+        };
+        let label = if selected { format!("{}  {label}", icons::CHECK) } else { label.to_owned() };
+        Some(MediaD01Row { label, divider_after: false, enabled: true, action })
+    }
+}
+
+fn media_d01_action_id(overlay: SteamMediaOverlay, action: MediaD01Action) -> Id {
+    Id::unique(("media-steam-d01-action", overlay as u8, action))
+}
+
 // Use semantic action identity instead of a recycled viewport row number.
 fn media_game_picker_row_id(action: MediaD01Action) -> Id {
     if action == MediaD01Action::PickGame(0) {
@@ -4860,6 +5050,57 @@ fn media_d01_rows_identity(rows: &[MediaD01Row]) -> Id {
 
 fn sort_media_game_candidates(candidates: &mut [(AppId, String)], current: AppId) {
     candidates.sort_by_cached_key(|(id, name)| (*id != current, name.to_lowercase(), *id));
+}
+
+fn media_d01_menu_body_budget(
+    height: f32, scale: f32, header_h: f32, row_h: f32, div_h: f32,
+) -> f32 {
+    let available = (height - header_h).max(0.0);
+    // Prefer the usual outer margin, but keep a full scroll row and footer
+    // before spending scarce viewport height on that margin.
+    (available - 80.0 * scale).max(2.0 * (row_h + div_h)).min(available)
+}
+
+fn media_d01_body_offsets(
+    rows: &[MediaD01Row], heights: &[f32], divider: f32,
+) -> (Vec<(f32, f32, bool)>, f32) {
+    let mut y = 0.0;
+    let spans = rows.iter().zip(heights).enumerate().map(|(index, (row, height))| {
+        // The final separator belongs to the fixed CTA, not scrolled content.
+        let divided = index + 1 < rows.len() && row.divider_after;
+        let (top, bottom) = (y, y + height);
+        y = bottom + if divided { divider } else { 0.0 };
+        (top, bottom, divided)
+    }).collect();
+    (spans, y)
+}
+
+fn media_d01_body_rect(card: Rect, header: f32, row: f32, div: f32, has_body: bool) -> Rect {
+    let top = (card.top() + header + div).min(card.bottom());
+    let bottom = if has_body { (card.bottom() - row - div).max(top) } else { top };
+    Rect::from_min_max(pos2(card.left(), top), pos2(card.right(), bottom))
+}
+
+fn media_d01_list_row_rect(view: Rect, span: (f32, f32, bool), offset: f32) -> Rect {
+    let near = |a: f32, b: f32| (a - b).abs() <= 1.0e-3;
+    let top = view.top() + (span.0 - offset);
+    let bottom = view.top() + (span.1 - offset);
+    // Snap only arithmetic round-off to the same edge for paint and hit;
+    // no partially visible semantic row is registered as a button.
+    let top = if near(top, view.top()) { view.top() } else { top };
+    let bottom = if near(bottom, view.bottom()) { view.bottom() } else { bottom };
+    Rect::from_min_max(pos2(view.left(), top), pos2(view.right(), bottom))
+}
+
+fn media_d01_reveal_offset(offset: f32, span: (f32, f32, bool), height: f32) -> f32 {
+    let (start, end, _) = span;
+    if start < offset || end - start > height {
+        start
+    } else if end > offset + height {
+        end - height
+    } else {
+        offset
+    }
 }
 
 fn media_game_picker_body_budget(height: f32, scale: f32, header_h: f32, row_h: f32, div_h: f32) -> f32 {
@@ -5059,8 +5300,22 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     use super::super::steam_skin::SpPalette;
 
     let scale = super::steam_views_scale(bp, ui, f);
+    let scope = MediaD01Scope {
+        owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+        visit: bp.page_focus_epoch, online: f.app.state.online(), game: id,
+    };
+    let retired_overlay = bp.media.steam_overlay.is_some()
+        && (!same || bp.media.d01_scope.is_some_and(|old| old != scope));
+    if retired_overlay {
+        bp.media.forget_steam_overlay();
+        bp.media.pending_focus = None;
+        bp.focus.take_press();
+        restore_focus(&mut bp.focus, shot_focus_id());
+    }
     let overlay = bp.media.steam_overlay;
-    let browse = ui.is_enabled() && overlay.is_none() && !bp.media.filter_dropdown_open;
+    let old_cancel_edge = std::mem::take(&mut bp.media.d01_cancel_edge);
+    let browse = !retired_overlay && !old_cancel_edge
+        && ui.is_enabled() && overlay.is_none() && !bp.media.filter_dropdown_open;
     let base_ready = same
         && bp.media.pending.is_none()
         && !bp.media.has_open_confirm()
@@ -5551,11 +5806,17 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         if idx != active_idx {
             bp.media.select_index = Some(idx);
         }
+        // A context click owns its clicked card, not a different previously focused card.
+        restore_focus(&mut bp.focus, steam_tile_id(idx));
         bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
+        bp.media.remember_d01_local_card(Some(idx));
         ui.ctx().request_repaint();
     } else if browse && same && !bp.focus.moved {
         if let Some(overlay) = SteamMediaOverlay::from_footer_buttons(f.x, f.y, !has_focused_cloud && (f.start || f9_pressed)) {
+            let origin = page_items.iter().find(|row| row.cloud.is_none() && bp.focus.current == Some(row.focus_id()))
+                .map(|row| row.index);
             bp.media.open_steam_overlay(&mut bp.focus, overlay);
+            bp.media.remember_d01_local_card(origin);
             ui.ctx().request_repaint();
         }
     }
@@ -5584,17 +5845,19 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
     // Centered `D01` context menu overlays for Select Game (X), Filter (Y), and Options (Start).
     if let Some(active_overlay) = bp.media.steam_overlay {
+        bp.media.d01_scope = Some(scope);
         let is_game_picker = active_overlay == SteamMediaOverlay::SelectGame;
         let screen = ui.max_rect();
-        let layout = if is_game_picker { screen.intersect(ui.clip_rect()) } else { screen };
+        let layout = screen.intersect(ui.clip_rect());
         let row_h = (super::super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT * scale)
             .max(paint::MIN_HIT_TARGET_PX);
         let div_h = (2.0 * scale).max(1.0);
-        let header_h = 40.0 * scale;
+        let header_h = if is_game_picker { 40.0 * scale }
+            else { (40.0 * scale).min((layout.height() - row_h - div_h).max(0.0)) };
         let max_body_h = if is_game_picker {
             media_game_picker_body_budget(layout.height(), scale, header_h, row_h, div_h)
         } else {
-            (screen.height() - 80.0 * scale - header_h).max(row_h)
+            media_d01_menu_body_budget(layout.height(), scale, header_h, row_h, div_h)
         };
         let mut picker_projection = None;
         let mut picker_body_rows = 0usize;
@@ -5602,73 +5865,48 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let mut rows: Vec<MediaD01Row> = Vec::new();
         let caption = match active_overlay {
             SteamMediaOverlay::SelectGame => {
-                let mut choices = vec![MediaD01Row {
-                    label: if id == 0 {
-                        format!("{}  {}", icons::CHECK, t!("All Games"))
-                    } else {
-                        t!("All Games").to_owned()
-                    },
-                    divider_after: false,
-                    enabled: true,
-                    action: MediaD01Action::PickGame(0),
-                }];
-                let mut candidates: Vec<(AppId, String)> = Vec::new();
-                let mut seen = std::collections::HashSet::new();
-                if id != 0 && seen.insert(id) {
-                    candidates.push((id, resolve_game_name(id)));
-                }
-                for g in &f.app.local.games {
-                    if g.app_id != 0 && seen.insert(g.app_id) {
-                        candidates.push((g.app_id, g.name.clone()));
+                let key = MediaGameCatalogKey {
+                    scope, local_revision: f.app.local_rev, apps_revision: f.app.apps_rev,
+                    inventory_revision: f.app.player_games_rev,
+                    preferences_revision: client::preferences_revision(),
+                    has_library: f.app.state.apps.is_some(), language: i18n::language(),
+                };
+                // All source mutations flow through the actor/local inventory revisions.
+                // The active game's resolved title also covers the unversioned name lookup.
+                let choices = MediaGameCatalog::for_key(&mut bp.media.game_picker_catalog, key, &game_title, || {
+                    let mut candidates = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    if id != 0 && seen.insert(id) {
+                        candidates.push((id, game_title.clone()));
                     }
-                }
-                if let Some(apps) = &f.app.state.apps {
-                    for app in apps.values() {
-                        if !app.is_dlc() && app.app_id != 0 && seen.insert(app.app_id) {
-                            candidates.push((app.app_id, app.name.clone()));
+                    for g in &f.app.local.games {
+                        if g.app_id != 0 && seen.insert(g.app_id) {
+                            candidates.push((g.app_id, g.name.clone()));
                         }
                     }
-                }
-                sort_media_game_candidates(&mut candidates, id);
-                for (gid, gname) in candidates {
-                    let selected = gid == id && !show_shared;
-                    choices.push(MediaD01Row {
-                        label: if selected {
-                            format!("{}  {gname}", icons::CHECK)
-                        } else {
-                            gname
-                        },
-                        divider_after: false,
-                        enabled: true,
-                        action: MediaD01Action::PickGame(gid),
-                    });
-                }
-                if can_choose_shared_source(id) {
-                    choices.push(MediaD01Row {
-                        label: if show_shared {
-                            format!("{}  {}", icons::CHECK, t!("Shared local screenshots"))
-                        } else {
-                            t!("Shared local screenshots").to_owned()
-                        },
-                        divider_after: false,
-                        enabled: true,
-                        action: MediaD01Action::ToggleShared(!show_shared),
-                    });
-                }
+                    if let Some(apps) = &f.app.state.apps {
+                        for app in apps.values() {
+                            if !app.is_dlc() && app.app_id != 0 && seen.insert(app.app_id) {
+                                candidates.push((app.app_id, app.name.clone()));
+                            }
+                        }
+                    }
+                    candidates
+                });
+                let shared_offered = can_choose_shared_source(id);
+                let total = choices.len(shared_offered);
                 let visible_rows = ((max_body_h - div_h) / row_h).floor().max(0.0) as usize;
-                let page = MediaGamePickerPage::new(choices.len(), visible_rows, bp.media.game_picker_page);
+                let page = MediaGamePickerPage::new(total, visible_rows, bp.media.game_picker_page);
                 bp.media.game_picker_page = page.index;
                 picker_paged = page.count > 1;
-                let range = page.range(choices.len());
-                // Bind the full catalog and login generation, not just the
-                // visible positions: off-page replacements retire a held press too.
-                picker_projection = Some(Id::new((
-                    f.app.state.launch_epoch, page.index, media_d01_rows_identity(&choices),
-                )));
+                let range = page.range(total);
+                // A same-size off-page update also retires a previously held press,
+                // without hashing or building a full Vec of render rows every frame.
+                picker_projection = Some(Id::new((choices.generation, page.index, page.per_page)));
                 let nav = [false, true].map(|forward| {
                     let target = page.adjacent(forward);
-                    let focus = target.and_then(|index| choices.get(index * page.per_page))
-                        .map(|row| media_game_picker_row_id(row.action))
+                    let focus = target.and_then(|index| choices.action_at(index * page.per_page, shared_offered, show_shared))
+                        .map(media_game_picker_row_id)
                         .unwrap_or_else(|| media_game_picker_row_id(MediaD01Action::PickGame(0)));
                     MediaD01Row {
                         label: if forward { t!("Next page").to_owned() } else { t!("Previous page").to_owned() },
@@ -5678,7 +5916,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     }
                 });
                 let shown = range.len();
-                rows.extend(choices.into_iter().skip(range.start).take(shown));
+                rows.extend(range.filter_map(|index| choices.visible_row(index, shared_offered, show_shared)));
                 // Keep the footer in the same rectangle on short final pages.
                 picker_body_rows = if picker_paged { page.per_page + 2 } else { shown + 1 };
                 if picker_paged {
@@ -5834,15 +6072,82 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             }
         };
 
-        let div_count = rows.iter().filter(|r| r.divider_after).count();
-        let menu_w = (320.0 * scale).min((layout.width() - 32.0 * scale).max(200.0));
-        let (menu_w, height_limit, raw_body_h) = if is_game_picker {
-            (menu_w.min(layout.width()), layout.height(), div_h + row_h * picker_body_rows as f32)
+        let menu_w = (320.0 * scale).min((layout.width() - 32.0 * scale).max(200.0))
+            .min(layout.width().max(0.0));
+        let list_count = if is_game_picker { 0 } else { rows.len().saturating_sub(1) };
+        let has_list = list_count > 0;
+        let max_list_row = (max_body_h - row_h - 2.0 * div_h).max(0.0);
+        let text_width = (menu_w - 2.0 * zoo::CONTEXT_MENU_PAD_CSS * scale).max(1.0);
+        // Only the small fixed Filter/Options list needs wrapping. The game
+        // picker remains its existing visual/pagination route.
+        let wrapped: Vec<Option<Arc<egui::Galley>>> = rows[..list_count].iter().map(|row| {
+            let g = ui.painter().layout(row.label.clone(), w::font(16.0 * scale), Color32::PLACEHOLDER, text_width);
+            (g.rows.len() > 1 && g.size().y + 8.0 * scale <= max_list_row).then_some(g)
+        }).collect();
+        let list_heights: Vec<f32> = wrapped.iter().map(|g| {
+            g.as_ref().map_or(row_h, |g| row_h.max(g.size().y + 8.0 * scale))
+        }).collect();
+        let (list_spans, list_height) = media_d01_body_offsets(&rows[..list_count], &list_heights, div_h);
+        let raw_body_h = if is_game_picker {
+            div_h + row_h * picker_body_rows as f32
         } else {
-            (menu_w, screen.height() - 32.0 * scale, row_h * rows.len() as f32 + div_h * div_count as f32)
+            div_h + list_height + if has_list { div_h + row_h } else { row_h }
         };
-        let card_h = (header_h + raw_body_h.min(max_body_h)).min(height_limit);
+        let card_h = (header_h + raw_body_h.min(max_body_h)).min(layout.height().max(0.0));
         let card = Rect::from_center_size(layout.center(), vec2(menu_w, card_h));
+        let list = media_d01_body_rect(card, header_h, row_h, div_h, has_list);
+        let overflow = (list_height - list.height()).max(0.0);
+        let overflow = if overflow > 1.0e-3 { overflow } else { 0.0 };
+        let mut scrolled_this_frame = false;
+        if !is_game_picker {
+            let old_scroll = bp.media.d01_scroll;
+            let mut offset = old_scroll.clamp(0.0, overflow);
+            let mut manual = false;
+            if overflow > 0.0 && list.is_positive() && ui.is_enabled() && !old_cancel_edge {
+                // Scope the drag to this visit/viewport, while row clicks
+                // continue using their own fully-visible response geometry.
+                let drag = ui.interact(list, Id::unique(("media-d01-scroll", bp.media.d01_instance)), egui::Sense::drag());
+                let wheel = ui.input_mut(|i| {
+                    if i.pointer.hover_pos().is_some_and(|pt| list.contains(pt)) {
+                        std::mem::take(&mut i.smooth_scroll_delta.y)
+                    } else { 0.0 }
+                });
+                let delta = f.stick_scroll - wheel - drag.drag_delta().y;
+                manual = drag.dragged() || delta != 0.0;
+                if delta.is_finite() { offset = (offset + delta).clamp(0.0, overflow); }
+            }
+            let row_id = |row: &MediaD01Row| media_d01_action_id(active_overlay, row.action);
+            if !manual && !old_cancel_edge {
+                use crate::bigpicture::Dir;
+                if let Some((from, Place::Page)) = bp.focus.direction_source()
+                    && let Some(index) = rows.iter().position(|row| row_id(row) == from)
+                {
+                    let target = match bp.focus.last_dir {
+                        Some(Dir::Down) => (index + 1..rows.len()).find(|&idx| rows[idx].enabled),
+                        Some(Dir::Up) => (0..index).rev().find(|&idx| rows[idx].enabled),
+                        _ => None,
+                    };
+                    if let Some(index) = target {
+                        bp.focus.redirect_direction(row_id(&rows[index]));
+                        if let Some(span) = list_spans.get(index).copied() {
+                            offset = media_d01_reveal_offset(offset, span, list.height()).clamp(0.0, overflow);
+                        }
+                    }
+                }
+            }
+            if std::mem::take(&mut bp.media.d01_reveal_focus)
+                && let Some(index) = rows[..list_count].iter().position(|row| row.enabled && bp.focus.current == Some(row_id(row)))
+            {
+                offset = media_d01_reveal_offset(offset, list_spans[index], list.height()).clamp(0.0, overflow);
+            }
+            scrolled_this_frame = old_scroll != offset || manual;
+            bp.media.d01_scroll = offset;
+            if scrolled_this_frame {
+                // Do not replay entry motion as the scroll projection changes.
+                bp.media.d01_static = true;
+                bp.focus.take_press();
+            }
+        }
         // Row actions and selected item bind the review (not the elapsed
         // recording timer text). If choices reorder or change, review again.
         let rows_id = media_d01_rows_identity(&rows);
@@ -5852,14 +6157,20 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         });
         let rec_identity=rec.as_ref().map(|r|(&r.scope.account,&r.scope.app_id,&r.scope.session,
             r.scope.output.as_str(),r.login_epoch,r.reviewing));
+        let layout_id = Id::new((
+            f.app.state.launch_epoch, bp.media.d01_scroll.to_bits(),
+            list_heights.iter().map(|h| h.to_bits()).collect::<Vec<_>>(),
+        ));
         let content = Id::new((f.app.state.steam_id,id,bp.page_focus_epoch,
-            active_overlay as u8,active_idx,show_shared,rec_identity,selected,&caption,rows_id,picker_projection));
-        let identity = media_d01_identity(bp.media.d01_instance, content, card, screen.intersect(ui.clip_rect()));
-        let allow_motion = !is_game_picker || !bp.media.game_picker_has_paged;
+            active_overlay as u8,active_idx,show_shared,rec_identity,selected,&caption,rows_id,
+            picker_projection,layout_id));
+        let identity = media_d01_identity(bp.media.d01_instance, content, card, layout);
+        let allow_motion = !bp.media.d01_static && (!is_game_picker || !bp.media.game_picker_has_paged);
         let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
             ui, screen, card, scale, ui.is_enabled(), identity, allow_motion, 1.0);
-        let ready = bp.media.d01_keys.ready(ui, identity, entrance.confirmation_allowed());
-        let action_clip = card.intersect(screen).intersect(ui.clip_rect());
+        let ready = bp.media.d01_keys.ready(ui, identity, entrance.confirmation_allowed())
+            && !scrolled_this_frame && !old_cancel_edge;
+        let action_clip = card.intersect(layout);
         let mp = ui.painter().with_clip_rect(action_clip);
         let head_r = Rect::from_min_size(card.min, vec2(card.width(), header_h));
         mp.rect_filled(head_r, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_4);
@@ -5878,7 +6189,6 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             Color32::BLACK,
         );
 
-        let mut my = head_r.bottom() + div_h;
         let mut chosen: Option<MediaD01Action> = None;
         let high_contrast=super::is_high_contrast(bp);
         let mut preferred_offered=false;
@@ -5889,11 +6199,19 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let picker_body = action_clip.intersect(Rect::from_min_max(
             pos2(card.left(), picker_choices_top), card.max,
         ));
+        let list = media_d01_body_rect(card, header_h, row_h, div_h, has_list);
+        let body_clip = list.intersect(action_clip);
+        if has_list && list.bottom() < picker_cancel_top {
+            mp.rect_filled(
+                Rect::from_min_max(pos2(card.left(), list.bottom()), pos2(card.right(), picker_cancel_top)),
+                egui::CornerRadius::ZERO, Color32::BLACK,
+            );
+        }
         for (idx,row) in rows.iter().enumerate(){
             let rid = if is_game_picker {
                 media_game_picker_row_id(row.action)
             } else {
-                steam_overlay_row_id(active_overlay, idx)
+                media_d01_action_id(active_overlay, row.action)
             };
             let (r, row_clip) = match row.action {
                 MediaD01Action::GamePickerPage { forward, .. } => {
@@ -5925,7 +6243,11 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                         picker_body.intersect(Rect::from_min_max(card.min, pos2(card.right(), picker_footer_top))),
                     )
                 }
-                _ => (Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), row_h)), action_clip),
+                _ => if let Some(span) = list_spans.get(idx).copied() {
+                    (media_d01_list_row_rect(list, span, bp.media.d01_scroll), body_clip)
+                } else {
+                    (Rect::from_min_max(pos2(card.left(), picker_cancel_top), card.max), action_clip)
+                },
             };
             let offered=row.enabled&&media_d01_visible(ui,r,row_clip);
             if offered&&!preferred_offered{bp.preferred=Some(rid);preferred_offered=true;}
@@ -5933,22 +6255,33 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             if hit.focused {
                 bp.focus.hide_ring();
             }
-            zoo::paint_context_menu_row(
-                &mp.with_clip_rect(row_clip),
-                r,
-                &row.label,
-                hit.focused,
-                row.enabled,
-                high_contrast,
-                scale,
-            );
+            if r.intersect(row_clip).is_positive() {
+                let row_p = mp.with_clip_rect(row_clip);
+                if let Some(galley) = wrapped.get(idx).and_then(|g| g.as_ref()) {
+                    let focused = hit.focused && row.enabled;
+                    let bg = if !focused { zoo::CONTEXT_MENU_BG }
+                        else if high_contrast { Color32::WHITE } else { zoo::CONTEXT_MENU_FOCUSED_BG };
+                    let ink = if !row.enabled { SpPalette::GREYNEUTRAL_10 }
+                        else if !focused { zoo::CONTEXT_MENU_IDLE_INK }
+                        else if high_contrast { Color32::BLACK } else { zoo::CONTEXT_MENU_FOCUSED_INK };
+                    row_p.rect_filled(r, egui::CornerRadius::ZERO, bg);
+                    row_p.with_clip_rect(r.intersect(row_clip)).galley(
+                        pos2(r.left() + zoo::CONTEXT_MENU_PAD_CSS * scale, r.center().y - galley.size().y / 2.0),
+                        Arc::clone(galley), ink,
+                    );
+                } else {
+                    zoo::paint_context_menu_row(&row_p, r, &row.label, hit.focused, row.enabled, high_contrast, scale);
+                }
+            }
             if offered {
                 // Register/consume only a real available and visible row. Cancel remains
                 // available, but all other choices require reviewed visible
                 // geometry (including non-destructive context actions).
                 let is_cancel = matches!(row.action, MediaD01Action::Cancel
                     | MediaD01Action::Recording(MediaRecordingAction::Cancel));
-                if is_cancel && hit.activated && !bp.focus.moved {
+                if is_cancel && hit.activated && !bp.focus.moved
+                    && (is_game_picker || ready)
+                {
                     chosen = Some(row.action);
                 } else if !is_cancel
                     && media_d01_affirmative(ui, ready, r, row_clip, hit.activated, bp.focus.moved)
@@ -5956,22 +6289,36 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     chosen = Some(row.action);
                 }
             }
-            my = r.bottom();
-            if row.divider_after {
-                mp.rect_filled(
-                    Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), div_h)),
-                    egui::CornerRadius::ZERO,
-                    Color32::BLACK,
-                );
-                my += div_h;
+            if list_spans.get(idx).is_some_and(|span| span.2) {
+                let separator = Rect::from_min_size(pos2(card.left(), r.bottom()), vec2(card.width(), div_h));
+                if separator.intersect(body_clip).is_positive() {
+                    mp.with_clip_rect(body_clip).rect_filled(separator, egui::CornerRadius::ZERO, Color32::BLACK);
+                }
             }
+        }
+        if overflow > 0.0 && body_clip.is_positive() && list_height > 0.0 {
+            // Noninteractive scroll cue, always within the body (never over Cancel).
+            let height = (list.height() * list.height() / list_height).max(8.0 * scale).min(list.height());
+            let top = list.top() + (list.height() - height) * (bp.media.d01_scroll / overflow);
+            let cue = Rect::from_min_size(pos2(list.right() - 3.0 * scale, top), vec2(2.0 * scale, height));
+            mp.with_clip_rect(body_clip).rect_filled(cue, egui::CornerRadius::ZERO,
+                if high_contrast { Color32::WHITE } else { SpPalette::GREYNEUTRAL_10 });
         }
 
         if !ready { bp.focus.take_press(); }
         drop(entrance);
-        if chrome.dismissed_outside || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let back = !old_cancel_edge && ui.is_enabled() && ui.input_mut(|i| {
+            let fresh = i.events.iter().any(|event| matches!(event,
+                egui::Event::Key { key: egui::Key::B | egui::Key::Escape,
+                    pressed: true, repeat: false, modifiers, .. } if *modifiers == egui::Modifiers::NONE
+            ));
+            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            let _ = i.consume_key(egui::Modifiers::NONE, egui::Key::B);
+            fresh
+        });
+        if !old_cancel_edge && (chrome.dismissed_outside || back) {
             cancel_media_recording_review(f.app);
-            bp.media.close_steam_overlay(&mut bp.focus);
+            bp.media.cancel_steam_overlay(&mut bp.focus);
             ui.ctx().request_repaint();
         } else if let Some(action) = chosen {
             match action {
@@ -6017,7 +6364,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                     bp.media.close_steam_overlay(&mut bp.focus);
                 }
                 MediaD01Action::OpenOptions => {
-                    bp.media.open_steam_overlay(&mut bp.focus, SteamMediaOverlay::Options);
+                    bp.media.open_d01_filter_options(&mut bp.focus);
                 }
                 MediaD01Action::PlayVideo => {
                     if can_play {
@@ -6044,7 +6391,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 }
                 MediaD01Action::Recording(MediaRecordingAction::Cancel) => {
                     cancel_media_recording_review(f.app);
-                    bp.media.close_steam_overlay(&mut bp.focus);
+                    bp.media.cancel_steam_overlay(&mut bp.focus);
                 }
                 MediaD01Action::Recording(action) => { recording_req = Some(action); }
                 MediaD01Action::RecordingStatus => {}
@@ -6054,7 +6401,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                 }
                 MediaD01Action::Cancel => {
                     cancel_media_recording_review(f.app);
-                    bp.media.close_steam_overlay(&mut bp.focus);
+                    bp.media.cancel_steam_overlay(&mut bp.focus);
                 }
             }
             ui.ctx().request_repaint();
@@ -6191,6 +6538,158 @@ mod tests {
         assert_eq!(discard.root(), RecordingUiAction::DiscardManual(42));
         assert_eq!(MediaRecordingAction::Stop.root(), RecordingUiAction::Revoke);
         assert_ne!(manual_recording_choices(43)[0].1, save);
+    }
+
+    fn w33_media_catalog_key() -> MediaGameCatalogKey {
+        MediaGameCatalogKey {
+            scope: MediaD01Scope { owner: 1, login: 2, visit: 3, online: true, game: 4 },
+            local_revision: 5, apps_revision: 6, inventory_revision: 7, preferences_revision: 8,
+            has_library: true, language: i18n::Lang::English,
+        }
+    }
+
+    #[test]
+    fn w33_media_picker_reuses_authorized_catalog_and_retires_each_key_axis() {
+        let key = w33_media_catalog_key();
+        let mut cache = None;
+        let calls = std::cell::Cell::new(0usize);
+        let build = || {
+            calls.set(calls.get() + 1);
+            vec![(9, "same".into()), (8, "Same".into()), (4, "Z".into()), (5, "A".into())]
+        };
+        let read = MediaGameCatalog::for_key(&mut cache, key, "Z", build);
+        let first = read.generation;
+        assert_eq!(read.games.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [4, 5, 8, 9]);
+        for _ in 0..128 {
+            assert_eq!(MediaGameCatalog::for_key(&mut cache, key, "Z", build).generation, first);
+        }
+        assert_eq!(calls.get(), 1);
+        let mut old = first;
+        for changed in [
+            MediaGameCatalogKey { scope: MediaD01Scope { owner: 99, ..key.scope }, ..key },
+            MediaGameCatalogKey { scope: MediaD01Scope { login: 99, ..key.scope }, ..key },
+            MediaGameCatalogKey { scope: MediaD01Scope { visit: 99, ..key.scope }, ..key },
+            MediaGameCatalogKey { scope: MediaD01Scope { online: false, ..key.scope }, ..key },
+            MediaGameCatalogKey { scope: MediaD01Scope { game: 99, ..key.scope }, ..key },
+            MediaGameCatalogKey { local_revision: 99, ..key },
+            MediaGameCatalogKey { apps_revision: 99, ..key },
+            MediaGameCatalogKey { inventory_revision: 99, ..key },
+            MediaGameCatalogKey { preferences_revision: 99, ..key },
+            MediaGameCatalogKey { has_library: false, ..key },
+            MediaGameCatalogKey { language: i18n::Lang::Spanish, ..key },
+            key,
+        ] {
+            let current = MediaGameCatalog::for_key(&mut cache, changed, "Z", build).generation;
+            assert_ne!(old, current);
+            old = current;
+        }
+        assert_ne!(old, MediaGameCatalog::for_key(&mut cache, key, "New title", build).generation);
+        assert_eq!(calls.get(), 14);
+    }
+
+    #[test]
+    fn w33_media_picker_projects_only_the_requested_slice_without_losing_tail() {
+        let mut cache = None;
+        let catalog = MediaGameCatalog::for_key(&mut cache, w33_media_catalog_key(), "Game 00004", || {
+            (1..=11_371).map(|id| (id, format!("Game {id:05}"))).collect()
+        });
+        let total = catalog.len(true);
+        assert_eq!(total, 11_373);
+        let first = MediaGamePickerPage::new(total, 10, 0);
+        let last = MediaGamePickerPage::new(total, 10, usize::MAX);
+        assert_eq!(first.range(total).len(), 8);
+        assert_eq!(catalog.action_at(0, true, false), Some(MediaD01Action::PickGame(0)));
+        assert_eq!(catalog.action_at(1, true, false), Some(MediaD01Action::PickGame(4)));
+        assert_eq!(catalog.action_at(total - 1, true, false), Some(MediaD01Action::ToggleShared(true)));
+        assert!(catalog.action_at(total, true, false).is_none());
+        let mut visited = 0;
+        for n in 0..=last.index {
+            let page = MediaGamePickerPage::new(total, 10, n);
+            for index in page.range(total) {
+                assert!(catalog.visible_row(index, true, false).is_some());
+                visited += 1;
+            }
+        }
+        assert_eq!(visited, total);
+    }
+
+    #[test]
+    fn w33_media_nested_back_consumes_one_level_and_restores_focus_and_scroll() {
+        let mut gallery = Gallery::default();
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        focus.current = Some(steam_tile_id(5));
+        gallery.open_steam_overlay(&mut focus, SteamMediaOverlay::Filter);
+        gallery.d01_scroll = 73.5;
+        let first = gallery.d01_instance;
+        gallery.open_d01_filter_options(&mut focus);
+        let child = gallery.d01_instance;
+        assert_ne!(first, child);
+        gallery.d01_scroll = 18.0;
+
+        assert!(gallery.dismiss_active_dialog_or_fullscreen());
+        assert!(gallery.dismiss_active_dialog_or_fullscreen(), "a second edge in the old batch must be consumed");
+        assert_eq!(gallery.steam_overlay, Some(SteamMediaOverlay::Filter));
+        assert_ne!(gallery.d01_instance, child);
+        assert_eq!(gallery.d01_scroll, 73.5);
+        assert!(gallery.d01_reveal_focus);
+        gallery.apply_pending_focus(&mut focus);
+        assert_eq!(focus.current, Some(media_d01_action_id(SteamMediaOverlay::Filter, MediaD01Action::OpenOptions)));
+        gallery.d01_cancel_edge = false; // new rendered frame
+        gallery.cancel_steam_overlay(&mut focus);
+        assert!(gallery.steam_overlay.is_none());
+        assert_eq!(focus.current, Some(steam_tile_id(5)));
+    }
+
+    #[test]
+    fn w33_media_d01_gallery_origin_rechecks_the_original_stamp_after_reorder() {
+        let mut album = Album {
+            dir: None, path: PathBuf::new(), game_shots: Vec::new(), recordings_dir: None,
+            recordings_path: None, names: vec!["old".into(), "card".into()],
+            thumb_stamps: vec![None, Some(FileStamp(1, 2, 3, 4, 5))], modified: Vec::new(),
+            sizes: Vec::new(), durations: Vec::new(), sources: vec![EntrySource::Primary; 2],
+            at: 1, label: String::new(), inspected: None, selected_id: None,
+        };
+        let origin = MediaD01Origin::capture(&album, 1).unwrap();
+        album.names.swap(0, 1);
+        album.thumb_stamps.swap(0, 1);
+        assert_eq!(origin.find(&album), Some(0));
+        album.thumb_stamps[0] = Some(FileStamp(1, 9, 3, 4, 5));
+        assert_eq!(origin.find(&album), None);
+    }
+
+    #[test]
+    fn w33_media_filter_options_footer_and_every_body_row_can_be_fully_visible() {
+        for (height, s) in [(1080.0, 1.0f32), (1080.0, 1.25), (761.0, 1.42),
+                             (1080.0, 1.5), (1080.0, 2.07), (320.0, 1.5)] {
+            let row_h = (48.0 * s).max(paint::MIN_HIT_TARGET_PX);
+            let header = 40.0 * s;
+            let div = (2.0 * s).max(1.0);
+            let budget = media_d01_menu_body_budget(height, s, header, row_h, div);
+            let rows: Vec<_> = (0..11).map(|index| MediaD01Row {
+                label: String::new(), divider_after: index == 4 || index == 10,
+                enabled: true, action: MediaD01Action::PickGame(index + 1),
+            }).collect();
+            let mut heights = vec![row_h; rows.len()];
+            if row_h + 8.0 * s <= budget - row_h - 2.0 * div {
+                heights[2] += 8.0 * s; // wrapped localized row
+            }
+            let (spans, body_h) = media_d01_body_offsets(&rows, &heights, div);
+            assert!(!spans.last().unwrap().2);
+            let card = Rect::from_center_size(pos2(500.0, height / 2.0),
+                vec2(400.0, header + (div + body_h + div + row_h).min(budget)));
+            let view = media_d01_body_rect(card, header, row_h, div, true);
+            let cancel = Rect::from_min_max(pos2(card.left(), card.bottom() - row_h), card.max);
+            assert!(card.contains_rect(cancel));
+            assert!((cancel.top() - view.bottom() - div).abs() < 0.002);
+            let max = (body_h - view.height()).max(0.0);
+            let mut offset = 0.0;
+            for span in spans {
+                offset = media_d01_reveal_offset(offset, span, view.height()).clamp(0.0, max);
+                let row = media_d01_list_row_rect(view, span, offset);
+                assert!(view.contains_rect(row), "row must be fully registered at {s}x, {height}px");
+                assert!(row.bottom() < cancel.top());
+            }
+        }
     }
 
     #[test]

@@ -600,6 +600,70 @@ impl ShortcutBatteryWindow {
     }
 }
 
+// Passive native HUD must observe the real direct child and unique foreground
+// window independently of the menu's cancel-only witness. The layer's own
+// output and the compositor's current physical activation are both required.
+fn shortcut_hud_activation(outputs: &Value) -> Option<u64> {
+    let mut active = outputs.as_array()?.iter().filter(|o| o["active"] == true);
+    let output = active.next()?;
+    if active.next().is_some() || output["name"] != "DSI-1"
+        || output["non_desktop"] == true { return None; }
+    let live = output.get("aurora_live_output")?;
+    (live["version"].as_u64() == Some(1)).then_some(())?;
+    live["activation"].as_u64().filter(|v| *v != 0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn observe_shortcut_hud(
+    lease: &crate::builtin::library::ShortcutRunLease,
+    fd: std::os::fd::RawFd, output_generation: u64, output_name: &str,
+) -> Option<crate::overlay::ManagedShortcutHudKey> {
+    use crate::overlay::ManagedShortcutHudKey;
+    if output_generation == 0 || output_name != "DSI-1" || !lease.is_live()
+        || shortcut_battery_birth(lease.pid) != Some(lease.start_ticks) { return None; }
+    let session = Session::current(Owner::Shortcut).ok()?;
+    let peer = u32::try_from(session.compositor).ok()?;
+    let compositor_birth = process_start(peer)?;
+    crate::odin_session::verify_sway_fd(fd, peer).ok()?;
+    let rt = Builder::new_current_thread().enable_io().enable_time().build().ok()?;
+    let (view, activation) = rt.block_on(async {
+        timeout(Duration::from_millis(150), async {
+            let mut s = session.connect(&session.path).await.ok()?;
+            if !ipc::one_seat(&mut s).await.ok()? { return None; }
+            let activation = shortcut_hud_activation(&ipc::outputs(&mut s).await.ok()?)?;
+            let first = shortcut_battery_view(&ipc::window_tree(&mut s).await.ok()?, lease.pid, false)?;
+            let second = shortcut_battery_view(&ipc::window_tree(&mut s).await.ok()?, lease.pid, false)?;
+            let after = shortcut_hud_activation(&ipc::outputs(&mut s).await.ok()?)?;
+            (first == second && first.output == 1 && activation == after).then_some((first, activation))
+        }).await.ok().flatten()
+    })?;
+    if !lease.is_live() || shortcut_battery_birth(lease.pid) != Some(lease.start_ticks)
+        || process_start(peer) != Some(compositor_birth)
+        || crate::odin_session::verify_sway_fd(fd, peer).is_err() { return None; }
+    let key = ManagedShortcutHudKey { owner: lease.owner, launch_epoch: lease.launch_epoch,
+        shortcut: lease.key, serial: lease.serial, pid: lease.pid, start_ticks: lease.start_ticks,
+        window: view.view.con, workspace: view.workspace, compositor_pid: peer, compositor_birth,
+        output_activation: activation, output_generation };
+    key.matches_lease(lease).then_some(key)
+}
+
+#[cfg(test)]
+#[test]
+fn w33_shortcut_hud_requires_current_physical_output_activation() {
+    use serde_json::json;
+    let good = json!([{"name":"DSI-1","active":true,"non_desktop":false,
+        "aurora_live_output":{"version":1,"activation":71,"commit_seq":0,"present_ns":0,"direct":null}}]);
+    assert_eq!(shortcut_hud_activation(&good), Some(71)); // activation, not a frame receipt
+    for bad in [
+        json!([{"name":"DSI-1","active":true}]),
+        json!([{"name":"DSI-1","active":false,"aurora_live_output":{"version":1,"activation":71}}]),
+        json!([{"name":"HEADLESS-1","active":true,"aurora_live_output":{"version":1,"activation":71}}]),
+        json!([{"name":"DSI-1","active":true,"aurora_live_output":{"version":1,"activation":0}}]),
+        json!([good[0].clone(), {"name":"HDMI-A-1","active":true}]),
+        json!([good[0].clone(), good[0].clone()]),
+    ] { assert_eq!(shortcut_hud_activation(&bad), None); }
+}
+
 #[cfg(test)]
 #[test]
 fn w26_shortcut_battery_window_requires_unique_exact_native_target() {

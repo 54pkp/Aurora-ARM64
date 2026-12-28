@@ -1701,6 +1701,22 @@ fn selected_copy_admission(fresh: bool, expired: bool, owner_matches: bool, onli
     }
 }
 
+// Workshop item requests may start only on the exact authenticated transport.
+fn workshop_item_actor_current(link: Link, owner: SteamId, epoch: u64, asked_owner: SteamId, asked_epoch: u64) -> bool {
+    link == Link::Online && owner != 0 && epoch != 0 && owner == asked_owner && epoch == asked_epoch
+}
+
+#[test]
+fn w33_workshop_item_actor_rejects_old_or_wrong_transport() {
+    assert!(workshop_item_actor_current(Link::Online, 7, 9, 7, 9));
+    for (link, owner, epoch, asked_owner, asked_epoch) in [
+        (Link::Offline, 7, 9, 7, 9),
+        (Link::Reconnecting { attempt: 1, retry_in: 0 }, 7, 9, 7, 9),
+        (Link::Online, 7, 9, 8, 9), (Link::Online, 7, 10, 7, 9),
+        (Link::Online, 0, 9, 0, 9), (Link::Online, 7, 0, 7, 0),
+    ] { assert!(!workshop_item_actor_current(link, owner, epoch, asked_owner, asked_epoch)); }
+}
+
 // Read only the real same-account CM 9600 observation, at admission time.
 // An absent, false, stale, future, or offline sample is not a busy reason.
 fn other_device_blocks_play_at(link: Link, observation: Option<(bool, std::time::Instant)>,
@@ -5425,6 +5441,8 @@ struct Online {
     profile_read: Option<login_events::LoginEvents>,
     // Revoke even same-account family replies at the connection boundary.
     family_events: login_events::LoginEvents,
+    family_launch: crate::family::FamilyLaunchSnapshot,
+    store_recs_attempt: u64,
     family_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     rich_presence: std::sync::Arc<tokio::sync::Mutex<crate::rich_presence::RichPresenceCache>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7866,6 +7884,8 @@ async fn online(
         profile_events: login_events::LoginEvents::new(sink),
         profile_read: None,
         family_events: login_events::LoginEvents::new(sink),
+        family_launch: Default::default(),
+        store_recs_attempt: 0,
         family_gate: family_gate.clone(),
         rich_presence: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8052,6 +8072,12 @@ async fn online(
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
             let preadmitted: Option<CloudGuard> = $preadmitted;
             let held_pause = preadmitted.is_some();
+            if let Some(reason) = st.family_play_block(app_id) {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                preparations.finish(app_id);
+                st.launch_failed(app_id, crate::LaunchPhase::Spawn, reason.into(), sink);
+                continue;
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if prefix_cleanup_blocks_copy(&install_dir) {
                 preparations.finish(app_id);
@@ -8979,6 +9005,10 @@ async fn online(
                         st.launch_failed(app_id, crate::LaunchPhase::Prepare, "This Steam account is playing on another device.".into(), sink);
                         continue;
                     }
+                    if let Some(reason) = st.family_play_block(app_id) {
+                        st.launch_failed(app_id, crate::LaunchPhase::Prepare, reason.into(), sink);
+                        continue;
+                    }
                     let args = if st.auto_cloud.enabled(app_id) { args } else { args.without_automatic_cloud() };
                     if let Err(e) = launch::safe_connect_args(&args.connect) {
                         st.launch_failed(app_id, crate::LaunchPhase::Prepare, e, sink);
@@ -9200,6 +9230,7 @@ async fn online(
                         || !idle(&st) || storage_busy(storage, app_id) {
                         reject("The held launch, account, policy or installed copy changed."); continue;
                     }
+                    if let Some(reason) = st.family_play_block(app_id) { reject(reason); continue; }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if crate::installscript::odin_install::running(app_id) {
                         reject("Installation is still changing."); continue;
@@ -9226,6 +9257,9 @@ async fn online(
                             Ok(crate::LaunchMode::Aurora | crate::LaunchMode::NoSteam { .. }))) {
                         reject("The original launch options are unavailable."); continue;
                     }
+                    // A family report can change during preparation; preserve
+                    // the original holder and all choices on a fresh denial.
+                    if let Some(reason) = st.family_play_block(app_id) { reject(reason); continue; }
                     // Pause existing local pending upload, never sync/choose a side.
                     // Reject before erasing the holder if that pause cannot be recorded.
                     if !ticket.accept() { continue; }
@@ -9266,6 +9300,9 @@ async fn online(
                     if !st.accepts_cloud_choice(&ticket, &install_dir, then_launch.is_some()) || st.cloud_target_busy(app_id, &install_dir) {
                         rejected("The save review, account or launch changed. Check again."); continue;
                     }
+                    if then_launch.is_some() && let Some(reason) = st.family_play_block(app_id) {
+                        rejected(reason); continue;
+                    }
                     let Some(target) = st.cloud_target_any(app_id, &install_dir) else {
                         rejected("Installed copy changed. Check saves again."); continue;
                     };
@@ -9299,6 +9336,9 @@ async fn online(
                         st.auto_cloud.preflight(app_id).filter(|_| st.auto_cloud.current(cloud_revision, app_id))
                     } else { st.auto_cloud.manual_at(cloud_revision) };
                     let Some(permit) = permit else { rejected("Steam Cloud policy changed. Review again."); continue; };
+                    if then_launch.is_some() && let Some(reason) = st.family_play_block(app_id) {
+                        rejected(reason); continue;
+                    }
                     if !ticket.accept() { rejected("This review has already been submitted."); continue; }
                     let scope = if then_launch.is_some() {
                         st.cloud_turn = st.cloud_turn.wrapping_add(1);
@@ -9975,11 +10015,20 @@ async fn online(
                     st.review(app_id, Some((ticket, request, Some(draft))), sink);
                 }
                 Some(Command::DeleteReview { app_id, ticket, request }) => st.review(app_id, Some((ticket, request, None)), sink),
-                Some(Command::LoadStoreRecommendations { language }) => {
-                    let (conn, sink) = (conn.clone(), sink.clone());
-                    tokio::spawn(async move {
-                        sink(Event::StoreRecommendations(crate::store_recs::load(&conn, &language).await));
-                    });
+                Some(Command::LoadStoreRecommendations { ticket }) => {
+                    if st.link == Link::Online && st.me != 0 && st.me == ticket.owner
+                        && st.launch_epoch != 0 && st.launch_epoch == ticket.launch_epoch
+                        && ticket.attempt > st.store_recs_attempt && !ticket.language.trim().is_empty() {
+                        st.store_recs_attempt = ticket.attempt;
+                        sink(Event::StoreRecsStarted(ticket.clone()));
+                        let (conn, sink) = (conn.clone(), sink.clone());
+                        tokio::spawn(async move {
+                            let result = crate::store_recs::load(&conn, &ticket.language).await;
+                            // Only an exact current reducer admission can
+                            // publish this reply, even across same-owner reconnect.
+                            sink(Event::StoreRecommendations { ticket, result });
+                        });
+                    }
                 }
                 Some(Command::SendTradeOffer { ticket: _, partner, token, message, give, take }) => st.with_inventory(false, sink, move |web, sink| async move {
                     let result = match web {
@@ -10494,8 +10543,19 @@ async fn online(
                     if st.live_social() { tokio::spawn(crate::detail_social::post_status(conn.clone(),st.me,app_id,status_text,language,st.refresh_token.clone(),st.web.clone(),chat_sink.clone())); }
                 }
                 Some(Command::Hub(req)) => {
-                    let (conn, me) = (conn.clone(), st.me);
-                    st.with_web(sink, move |web, sink| crate::hub::handle(conn, me, web, req, sink));
+                    // Only the new exact Workshop item ticket has an
+                    // authenticated transport contract. Old Item/read APIs
+                    // retain their existing behavior; a retired request
+                    // cannot invoke the web worker or terminate this actor.
+                    let admitted = match &req {
+                        crate::hub::Request::WorkshopItem { ticket } =>
+                            workshop_item_actor_current(st.link, st.me, st.launch_epoch, ticket.owner, ticket.launch_epoch),
+                        _ => true,
+                    };
+                    if admitted {
+                        let (conn, me) = (conn.clone(), st.me);
+                        st.with_web(sink, move |web, sink| crate::hub::handle(conn, me, web, req, sink));
+                    }
                 }
                 Some(Command::Typing { to }) => {
                     let conn = conn.clone();
@@ -13678,6 +13738,11 @@ impl Online {
         other_device_blocks_play_at(self.link, self.other_device_playing, std::time::Instant::now())
     }
 
+    fn family_play_block(&self, app_id: AppId) -> Option<&'static str> {
+        if self.link != Link::Online { return None; }
+        self.family_launch.block_reason(self.me, self.launch_epoch, app_id)
+    }
+
     fn launch_scope(&self, app_id: AppId, phase: crate::LaunchPhase) -> crate::LaunchScope {
         crate::LaunchScope { owner: self.me, login_epoch: self.launch_epoch, app_id,
             turn: self.cloud_turn, phase }
@@ -13714,6 +13779,10 @@ impl Online {
         let sink = &scoped;
         if self.other_device_blocks_play() {
             sink(Event::Error("This Steam account is playing on another device.".into()));
+            return Ok(());
+        }
+        if let Some(reason) = self.family_play_block(app_id) {
+            sink(Event::Error(reason.into()));
             return Ok(());
         }
         if let Err(e) = launch::safe_connect_args(&args.connect) {
@@ -13817,6 +13886,13 @@ impl Online {
             let permit = self.auto_cloud.preflight(app_id);
             (crate::cloud::ownership::Run::begin(target).await, permit)
         } else { (None, None) };
+        // Ownership preparation may await; check again before any real route.
+        if let Some(reason) = self.family_play_block(app_id) {
+            sink(Event::Error(reason.into()));
+            return Ok(());
+        }
+        let family_worker = (self.link == Link::Online)
+            .then(|| (self.family_launch.clone(), self.me, self.launch_epoch));
         match mode {
             crate::LaunchMode::OfficialSteam { .. } => {
                 // The official client runs it; we only follow along. No
@@ -13837,7 +13913,11 @@ impl Online {
                         let _ = tx.send((app_id, LaunchUpdate::TransferGameStarted));
                         sink(Event::GameStarted { app_id });
                     };
-                    let result = launch::run_through_steam(app_id, &args, me, offline, started);
+                    let veto = family_worker.as_ref().and_then(|(family, owner, epoch)| family.worker_block_reason(*owner, *epoch, app_id));
+                    let result = match veto {
+                        Some(reason) => Err(reason.into()),
+                        None => launch::run_through_steam(app_id, &args, me, offline, started),
+                    };
                     if let Err(e) = &result {
                         sink(Event::Error(e.clone()));
                     }
@@ -13916,7 +13996,12 @@ impl Online {
                     let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
                     let overlay_sink = sink.clone();
                     let profile = move |target: SteamId| overlay_sink(Event::GameOverlay { app_id, dialog: "user:steamid".into(), target: target.to_string() });
-                    let cloud_dir = match launch::run_through_host_cancellable(&app, &dir2, &args, &account, &token, me, persona, ov, vpad_started, Some(&stop_flag), started, profile) {
+                    let veto = family_worker.as_ref().and_then(|(family, owner, epoch)| family.worker_block_reason(*owner, *epoch, app_id));
+                    let result = match veto {
+                        Some(reason) => Err(reason.into()),
+                        None => launch::run_through_host_cancellable(&app, &dir2, &args, &account, &token, me, persona, ov, vpad_started, Some(&stop_flag), started, profile),
+                    };
+                    let cloud_dir = match result {
                         Ok(()) if !steam_drm => Some(dir2),
                         Ok(()) => None,
                         Err(e) => {
@@ -13970,6 +14055,7 @@ impl Online {
                 #[cfg(not(target_os = "linux"))]
                 let overlay: Option<(u16, String)> = None;
                 let started = swapped.and_then(|_| {
+                    if let Some(reason) = self.family_play_block(app_id) { return Err(reason.into()); }
                     let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
                     launch::spawn_with_steamclient(
                         app, dir, args, &self.ipc.env_value(&token), &self.account, pads.as_deref(), ov, vpad_started,
@@ -14031,11 +14117,15 @@ impl Online {
                 #[cfg(not(target_os = "linux"))]
                 let overlay: Option<(u16, String)> = None;
                 let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
-                match launch::spawn(
-                    app, dir, args, ov, model::account_id(self.me), self.steam_root.as_deref(),
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    self.vela_launch_env(app_id),
-                ) {
+                let started = match self.family_play_block(app_id) {
+                    Some(reason) => Err(reason.into()),
+                    None => launch::spawn(
+                        app, dir, args, ov, model::account_id(self.me), self.steam_root.as_deref(),
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        self.vela_launch_env(app_id),
+                    ),
+                };
+                match started {
                     Ok(child) => {
                         if let Some((_, tok)) = overlay {
                             self.launch_tokens.insert(app_id, tok);
@@ -15122,6 +15212,9 @@ impl Online {
         if self.link != link {
             if link!=Link::Online {
                 self.other_device_playing = None;
+                self.family_launch.retire();
+                self.family_launch = Default::default();
+                self.store_recs_attempt = 0;
                 self.beta_access.retire();
                 self.retire_cloud_choices(sink);
                 self.download_settings_seen = [0; 2];
@@ -15170,6 +15263,9 @@ impl Online {
         self.profile_read = None;
         self.profile_events = login_events::LoginEvents::new(sink);
         self.family_events = login_events::LoginEvents::new(sink);
+        self.family_launch.retire();
+        self.family_launch = Default::default();
+        self.store_recs_attempt = 0;
         self.inbox = Inbox::default();
         self.cart = Default::default();
         self.inventory_writes = Default::default();
@@ -15281,6 +15377,12 @@ impl Online {
     /// What a fresh connection needs: our status, the game we're in, level
     /// and notifications. Steam sends licenses, friends and personas itself.
     fn connected(&mut self, sink: &Sink) {
+        // A fresh immutable family source for this transport. Old workers
+        // may only hold the retired instance, even for the same SteamID.
+        self.family_launch.retire();
+        self.family_launch = crate::family::FamilyLaunchSnapshot::connected(self.me, self.launch_epoch);
+        self.store_recs_attempt = 0;
+        self.family_events = login_events::LoginEvents::new(&self.family_launch.sink(sink));
         // A new actual login/CM connection, never a resumption of the old call.
         self.active_groups.retire();
         self.active_groups = Default::default();
@@ -15769,7 +15871,9 @@ impl Online {
         let failed = !report.errors.is_empty();
         let conflict = !report.conflicts.is_empty();
         let changed_review = report.review_changed;
-        let origin = (conflict && !failed && launch.is_some()).then(|| self.launch_scope(app_id, crate::LaunchPhase::Cloud));
+        let family_block = launch.as_ref().and_then(|_| self.family_play_block(app_id));
+        let origin = (conflict && !failed && launch.is_some() && family_block.is_none())
+            .then(|| self.launch_scope(app_id, crate::LaunchPhase::Cloud));
         if let Some(key) = report.review.as_ref() {
             self.cloud_review_origins.insert(app_id, (key.clone(), origin, dir.clone(),
                 launch.clone().filter(|_| origin.is_some())));
@@ -15783,7 +15887,7 @@ impl Online {
         let scoped_report = source.map(|source| Event::CloudSourceRead {
             source, read, request: request.as_ref().map(|(_, request)| *request), report: report.clone(),
         });
-        sink(Event::CloudReport { report, held_launch: launch.clone().filter(|_| conflict && !failed) });
+        sink(Event::CloudReport { report, held_launch: launch.clone().filter(|_| origin.is_some()) });
         sink(Event::CloudQuotaReadFinished { owner, epoch: login_epoch, app_id, read, limit });
         if let Some(scoped_report) = scoped_report {
             sink(scoped_report);
@@ -15796,8 +15900,11 @@ impl Online {
         drop(guard);
         // Last current-holder check is at the actor continuation boundary, after I/O and lock release.
         // Successful revocation can never race with a subsequent launch.
+        // This negative gate is independent of the genuine cloud result.
+        // A finished sync is still finished, even if playing is now denied.
+        let family_block = family_block.or_else(|| launch.as_ref().and_then(|_| self.family_play_block(app_id)));
         let mut continue_launch = !failed && !conflict && !changed_review && permit.valid()
-            && continuation_current && exact_choice && launch.is_some();
+            && continuation_current && exact_choice && launch.is_some() && family_block.is_none();
         if let Some((ticket, scope)) = accepted {
             if ticket.revoked() {
                 continue_launch = false;
@@ -15809,14 +15916,18 @@ impl Online {
                         sink(Event::CloudChoiceReceipt { ticket: ticket.clone(), status: crate::CloudChoiceStatus::Irrevocable });
                     }
                 }
-                let status = if failed || changed_review || conflict || !permit.valid() || (ticket.origin().is_some() && !continue_launch) {
+                let status = if family_block.is_some() && !failed && !changed_review && !conflict && permit.valid() {
+                    crate::CloudChoiceStatus::Completed { continued_launch: false }
+                } else if failed || changed_review || conflict || !permit.valid() || (ticket.origin().is_some() && !continue_launch) {
                     crate::CloudChoiceStatus::Failed("Saves could not be confirmed for continuation. Review the current result.".into())
                 } else { crate::CloudChoiceStatus::Completed { continued_launch: continue_launch } };
                 sink(Event::CloudChoiceReceipt { ticket: ticket.clone(), status });
             }
             ticket.finish();
         }
-        if failed || !permit.valid() {
+        if let Some(reason) = family_block.filter(|_| turn == Some(self.cloud_turn)) {
+            self.launch_failed(app_id, crate::LaunchPhase::Cloud, reason.into(), sink);
+        } else if failed || !permit.valid() {
             self.cloud_launch_failed(app_id, turn, sink);
         }
         if continue_launch { launch.map(|args| (app_id, dir, args)) } else { None }
