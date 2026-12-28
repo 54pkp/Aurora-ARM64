@@ -347,6 +347,12 @@ impl LoginForm {
     /// The engine sends LoginCancelled before authentication or LoggedOut
     /// if login won the race. Neither path should open the previous account.
     pub(crate) fn admit_event(&mut self, event: &client::Event) -> bool {
+        // A Logout receipt can also acknowledge CancelLogin after the engine
+        // reached its session loop. That is not a clean logout: preserve the
+        // caller's picker, remember choice and cancellation fence.
+        let clean_logout = !self.cancelling
+            && matches!(self.offline_once, OfflineOnce::Normal | OfflineOnce::Active)
+            && matches!(event, client::Event::LoggedOut { reason } if reason == "Logged out");
         if !self.admit_event_core(event) {
             return false;
         }
@@ -357,6 +363,18 @@ impl LoginForm {
         ) {
             wipe_secret(&mut self.password);
             wipe_secret(&mut self.code);
+        }
+        if clean_logout {
+            let retired = self.last_qr_hash.take().or(self.retired_qr_hash);
+            // Keep the one-time session marker until the event pump retires it
+            // after processing preferences. Keep only non-secret UI choice
+            // and the old challenge fingerprint; no old sign-in may persist.
+            *self = Self {
+                offline_once: self.offline_once,
+                osk_manual: self.osk_manual,
+                retired_qr_hash: retired,
+                ..Default::default()
+            };
         }
         #[cfg(not(test))]
         if let client::Event::LoggedIn { steam_id, account } = event {
@@ -2051,15 +2069,27 @@ mod tests {
         let mut form = LoginForm::default();
         form.set_remember_me(false);
         let url = "https://s.team/q/1/fixture-expired";
-        assert!(matches!(form.request_qr(&Phase::LoggedOut, true), Some(Command::LoginQr)));
+        let fresh = "https://s.team/q/1/fixture-fresh";
+        assert!(form.request_qr(&Phase::LoggedOut, true).is_none());
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, false), Some(Command::LoginQr)));
+        assert!(form.admit_event(&client::Event::QrChallenge { url: url.into() }));
         form.receive_qr(url);
         form.on_failed("The login session expired, try again", false);
+        assert_eq!(form.qr.failure(), Some(QrFailure::Expired));
+        assert!(form.request_qr(&Phase::LoggedOut, false).is_none());
         assert!(matches!(form.request_qr(&Phase::LoggedOut, true), Some(Command::LoginQr)));
-        let _ = form.cancel_login();
         assert!(!form.admit_event(&client::Event::QrChallenge { url: url.into() }));
+        assert!(matches!(form.cancel_login(), Command::CancelLogin));
+        assert!(!form.admit_event(&client::Event::QrChallenge { url: url.into() }));
+        assert!(!form.admit_event(&client::Event::QrChallenge { url: fresh.into() }));
+        assert!(form.request_qr(&Phase::LoggedOut, true).is_none());
         assert!(form.admit_event(&client::Event::LoginCancelled));
         assert!(!form.remember_me());
         assert!(!form.qr.visible(&Phase::Qr(url.into())));
+        assert!(!form.admit_event(&client::Event::QrChallenge { url: fresh.into() }));
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, true), Some(Command::LoginQr)));
+        assert!(!form.admit_event(&client::Event::QrChallenge { url: url.into() }));
+        assert!(form.admit_event(&client::Event::QrChallenge { url: fresh.into() }));
     }
 
     #[test]
@@ -2146,6 +2176,11 @@ mod tests {
             submitted: true,
             forget_after_login: true,
             bp_forget_confirm: Some(("alice".into(), 11, 5.0)),
+            show_password: true,
+            password_error: Some("fixture".into()),
+            osk_manual: Some(false),
+            saved_focus: Some(11),
+            retired_qr_hash: Some(qr_url_hash("https://s.team/q/1/old")),
             ..Default::default()
         };
         let logged_out = client::Event::LoggedOut { reason: "Logged out".into() };
@@ -2155,6 +2190,38 @@ mod tests {
         assert!(!form.submitted);
         assert!(form.remember_me());
         assert!(form.bp_forget_confirm.is_none());
+        assert!(form.account.is_empty());
+        assert!(!form.show_password);
+        assert!(form.password_error.is_none());
+        assert!(form.saved_focus.is_none());
+        assert_eq!(form.osk_manual, Some(false));
+        assert_eq!(form.remember_action_for(&client::Event::LoggedIn {
+            steam_id: 22, account: "next".into()
+        }), RememberAction::None);
+        assert!(matches!(form.request_qr(&Phase::LoggedOut, false), Some(Command::LoginQr)));
+        assert!(!form.admit_event(&client::Event::QrChallenge {
+            url: "https://s.team/q/1/old".into()
+        }));
+
+        // The same receipt can acknowledge a cancellation, not a clean
+        // logout. Do not erase the user's unchecked remember choice or picker.
+        let mut cancelling = LoginForm { forget_after_login: true, ..Default::default() };
+        cancelling.toggle_offline();
+        let _ = cancelling.begin_saved("fixture".into(), 22, None, false);
+        cancelling.set_remember_me(false);
+        assert!(matches!(cancelling.cancel_login(), Command::CancelLogin));
+        assert!(cancelling.admit_event(&logged_out));
+        assert!(!cancelling.cancelling);
+        assert!(!cancelling.remember_me());
+        assert_eq!(cancelling.offline_once, OfflineOnce::Cancelling);
+        assert_eq!(cancelling.offline_once.after(&logged_out), OfflineOnce::Picker);
+
+        // The event pump must still see the protected active one-time mode
+        // before it transitions on logout, so persistent prefs stay intact.
+        let mut active = LoginForm { offline_once: OfflineOnce::Active, ..Default::default() };
+        assert!(active.admit_event(&logged_out));
+        assert!(active.offline_once.protected());
+        assert_eq!(active.offline_once.after(&logged_out), OfflineOnce::Normal);
     }
 }
 
