@@ -876,15 +876,12 @@ impl SystemGroup {
 
     fn title_for(self, lang: i18n::Lang) -> &'static str {
         match self {
-            Self::Updates => i18n::tr_for_language(lang, "Updates"),
-            Self::ClientPackage => i18n::tr_for_language(lang, "Client update package"),
-            Self::BetaParticipation => steam_system_text_for(lang, "Beta Participation", "Programmes bêta",
-                "Participación en beta", "Бета-тестирование", "参与测试"),
-            Self::Clock => steam_system_text_for(lang, "System Settings", "Paramètres du système",
-                "Ajustes del sistema", "Системные настройки", "系统设置"),
-            Self::Maintenance => steam_system_text_for(lang, "Aurora maintenance", "Maintenance Aurora",
-                "Mantenimiento de Aurora", "Обслуживание Aurora", "Aurora 维护"),
-            Self::Device => i18n::tr_for_language(lang, "Device and build information"),
+            Self::Updates => t!("Updates", @lang lang),
+            Self::ClientPackage => t!("Client update package", @lang lang),
+            Self::BetaParticipation => t!("Beta Participation", @lang lang),
+            Self::Clock => t!("System Settings", @lang lang),
+            Self::Maintenance => t!("Aurora maintenance", @lang lang),
+            Self::Device => t!("Device and build information", @lang lang),
         }
     }
 }
@@ -7527,12 +7524,20 @@ mod uiw06_system_controls {
 
     #[test]
     fn w50_system_group_headers_keep_language_and_scale_independent_identity() {
-        let groups = [SystemGroup::Updates, SystemGroup::BetaParticipation,
+        let groups = [SystemGroup::Updates, SystemGroup::ClientPackage, SystemGroup::BetaParticipation,
             SystemGroup::Clock, SystemGroup::Maintenance, SystemGroup::Device];
+        let keys = ["Updates", "Client update package", "Beta Participation",
+            "System Settings", "Aurora maintenance", "Device and build information"];
+        let chinese = ["更新", "客户端更新包", "参与测试", "系统设置", "Aurora 维护", "设备与构建信息"];
         for lang in i18n::Lang::ALL {
             let labels = groups.map(|group| group.title_for(lang));
             assert!(labels.iter().all(|label| !label.trim().is_empty()));
             assert_eq!(labels.iter().collect::<std::collections::BTreeSet<_>>().len(), groups.len());
+            assert_eq!(labels,keys.map(|key|i18n::tr_for_language(lang,key)));
+            if lang == i18n::Lang::SimplifiedChinese { assert_eq!(labels,chinese); }
+            if lang != i18n::Lang::English {
+                assert!(labels.iter().zip(keys).all(|(label,key)|*label!=key));
+            }
             for scale in [1.0_f32, 1.25, 1.5] {
                 for width in [340.0_f32, 1000.0] {
                     let mut y = 0.0;
