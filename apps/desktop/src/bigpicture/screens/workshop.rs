@@ -5,7 +5,7 @@ use super::super::{osk, steam_skin::SpPalette};
 use super::{BigPicture, Frame, Page, Place, button, compact_row, heading, paint};
 use crate::app::native_workshop_catalog::{CatalogReceipt, QueryKey};
 use client::{
-    Command, Event,
+    Command, Event, WorkshopMutationTicket,
     hub::{self, Response, WorkshopItemFailure, WorkshopItemTicket},
     read_cache::ReadCache,
 };
@@ -96,11 +96,6 @@ enum ChangeError {
     Unsubscribe,
 }
 
-enum PendingChange {
-    Subscribe,
-    Keep,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum DependencyCoverage {
     #[default]
@@ -124,7 +119,7 @@ struct Record {
     change: Option<bool>,
     change_error: Option<ChangeError>,
     download: Option<bool>,
-    pending: Option<PendingChange>,
+    pending: Option<WorkshopMutationTicket>,
     kept_files: bool,
     ignore_next_sync: bool,
 }
@@ -136,12 +131,6 @@ impl Record {
 
     fn subscription(&self) -> Option<bool> {
         self.change.or(self.detail_subscribed.then_some(true))
-    }
-
-    // Other Workshop surfaces also publish receipts. While this row has an
-    // outstanding action, an opposite-direction receipt cannot settle it.
-    fn accepts_receipt(&self, subscribed: bool) -> bool {
-        self.pending.as_ref().is_none_or(|p| matches!(p, PendingChange::Subscribe) == subscribed)
     }
 
     fn summary(&self) -> &'static str {
@@ -943,23 +932,24 @@ impl History {
             || !self.actionable_item(app, item)
             || self.items.get(&item).is_some_and(|r| (r.app != 0 && r.app != app) || r.pending.is_some())
         { return None; }
-        let change = match &command {
+        let subscribe = match &command {
             Command::UnsubscribeWorkshop { app_id, file_id } if (*app_id, *file_id) == (app, item)
-                && self.is_subscribed_in_view(app, item) == Some(true) => PendingChange::Keep,
+                && self.is_subscribed_in_view(app, item) == Some(true) => false,
             Command::WorkshopSubscribe { app_id, file_id } if (*app_id, *file_id) == (app, item)
-                && self.is_subscribed_in_view(app, item) != Some(true) => PendingChange::Subscribe,
+                && self.is_subscribed_in_view(app, item) != Some(true) => true,
             _ => return None,
         };
+        let ticket = WorkshopMutationTicket::new(owner, app, item, subscribe)?;
         let row = self.items.get_or_default(item);
         row.app = app;
-        if matches!(change, PendingChange::Subscribe) {
+        if subscribe {
             // Do not clear confirmed local evidence merely because a request
             // was issued. Success retires it; failure preserves the old state.
             row.ignore_next_sync = self.sync_in_flight.contains(&app);
         }
         row.change_error = None;
-        row.pending = Some(change);
-        Some(command)
+        row.pending = Some(ticket);
+        Some(Command::WorkshopMutation(ticket))
     }
 
     fn hide(&mut self, app: AppId, file: u64) {
@@ -1249,36 +1239,30 @@ impl History {
             Event::Hub(Response::WorkshopItem { ticket, result }) => {
                 self.queue_detail_reply(ticket, result, Instant::now());
             }
-            Event::WorkshopSubscribed { file_id, result: Ok(()) }
-            | Event::WorkshopUnsubscribed { file_id, result: Ok(()) } if *file_id != 0 => {
-                // These events carry no app id. Wait for a matching detail or report.
-                let known = self.items.get(file_id).map(|row| row.app).unwrap_or(0);
-                if known == 0 || self.blocked.contains_key(&(known, *file_id)) { return; }
-                let sub = matches!(event, Event::WorkshopSubscribed { .. });
-                let Some(row) = self.items.get_mut(file_id) else { return };
-                if !row.accepts_receipt(sub) { return; }
-                let pending = row.pending.take();
-                let changed = pending.is_some() || row.change != Some(sub);
-                if sub {
-                    if row.change == Some(false) || matches!(pending, Some(PendingChange::Subscribe)) {
-                        row.download = None;
-                    }
-                    row.kept_files = false;
-                } else {
-                    row.kept_files = matches!(pending, Some(PendingChange::Keep))
-                        || (pending.is_none() && row.change == Some(false) && row.kept_files);
+            Event::WorkshopMutationResult { ticket, result } => {
+                if ticket.owner != self.owner || self.blocked.contains_key(&(ticket.app_id, ticket.file_id)) {
+                    return;
                 }
-                row.change = Some(sub);
+                let Some(row) = self.items.get_mut(&ticket.file_id) else { return };
+                if row.app != ticket.app_id || row.pending != Some(*ticket) { return; }
+                // Only this exact attempt can consume this row, once. The unscoped
+                // legacy notifications are not evidence about this operation.
+                row.pending = None;
+                if result.is_err() {
+                    row.change_error = Some(if ticket.subscribe { ChangeError::Subscribe } else { ChangeError::Unsubscribe });
+                    return;
+                }
+                if ticket.subscribe { row.download = None; }
+                row.kept_files = !ticket.subscribe; // the only reviewed removal here is Keep
+                row.change = Some(ticket.subscribe);
                 row.change_error = None;
-                // Receipt belongs to the record's established game, not the
-                // currently displayed game's independent catalogue request.
-                if changed && self.catalog_app == known {
+                if self.catalog_app == ticket.app_id {
                     self.sub_receipt = CatalogReceipt::default();
                     self.sub_total = 0;
                     self.sub_items.clear();
                 }
-                if self.confirm_unsubscribe.is_some_and(|target| target.owner == self.owner
-                    && target.app == known && target.item == *file_id) {
+                if self.confirm_unsubscribe.is_some_and(|target| target.owner == ticket.owner
+                    && target.app == ticket.app_id && target.item == ticket.file_id) {
                     self.confirm_unsubscribe = None;
                 }
             }
@@ -1324,26 +1308,6 @@ impl History {
                     self.sub_receipt.finish(*request_id, false);
                 }
             }
-            Event::WorkshopSubscribed { file_id, result: Err(_) }
-            | Event::WorkshopUnsubscribed { file_id, result: Err(_) } if *file_id != 0 => {
-                // Only attach a mutation error to an already-observed, non-blocked item
-                // without altering its last-known subscription state.
-                let known = self.items.get(file_id).map(|row| row.app).unwrap_or(0);
-                if known == 0 || self.blocked.contains_key(&(known, *file_id)) {
-                    return;
-                }
-                let err = if matches!(event, Event::WorkshopSubscribed { .. }) {
-                    ChangeError::Subscribe
-                } else {
-                    ChangeError::Unsubscribe
-                };
-                if let Some(row) = self.items.get_mut(file_id).filter(|r| r.app == known) {
-                    let sub = matches!(err, ChangeError::Subscribe);
-                    if !row.accepts_receipt(sub) || (row.pending.is_none() && row.change == Some(sub)) { return; }
-                    row.pending = None;
-                    row.change_error = Some(err);
-                }
-            }
             Event::WorkshopSync { app_id, result } if *app_id != 0 => {
                 self.local_inventory.invalidate(*app_id);
                 self.sync_in_flight.remove(app_id);
@@ -1361,7 +1325,7 @@ impl History {
                         if self.items.get(&id).is_some_and(|r| r.app != 0 && r.app != *app_id) { continue; }
                         let row = self.items.get_or_default(id);
                         row.app = *app_id;
-                        if !row.ignore_next_sync && !matches!(row.pending, Some(PendingChange::Subscribe))
+                        if !row.ignore_next_sync && !row.pending.is_some_and(|ticket| ticket.subscribe)
                             && row.change != Some(false) {
                             row.download = Some(ok);
                         }
@@ -3249,6 +3213,59 @@ mod tests {
         assert!(bp.workshop.detail(11, 7).unwrap().pending.is_none());
     }
 
+    impl History {
+        /// Register through the real admission path. Never manufacture the
+        /// expected ticket by consulting a newer row when delivering a reply.
+        fn fixture_attempt(&mut self, app: AppId, item: u64, subscribe: bool) -> WorkshopMutationTicket {
+            self.reset_catalog_for_app(app);
+            let target = UnsubscribeTarget { owner: self.owner, app, item };
+            let cmd = if subscribe { Command::WorkshopSubscribe {app_id:app,file_id:item} }
+                else { Command::UnsubscribeWorkshop {app_id:app,file_id:item} };
+            let Some(Command::WorkshopMutation(ticket)) = self.track_command(target, cmd) else { panic!("admission") };
+            ticket
+        }
+        fn fixture_receipt(&mut self, app: AppId, item: u64, subscribe: bool, result: Result<(), String>) {
+            let ticket = self.fixture_attempt(app, item, subscribe);
+            self.event(&Event::WorkshopMutationResult { ticket, result });
+        }
+        fn fixture_subscribed_child(&mut self) {
+            self.fixture_item(&Event::Hub(Response::Item { language:"english".into(), file_id:8,
+                result: Ok(Item {entry:file(8,11), subscribed:true, ..Default::default()}) }));
+        }
+    }
+
+    #[test]
+    fn w40_same_direction_retry_requires_this_attempt_and_owner() {
+        let (mut h, _) = tracked_fixture();
+        let first = h.fixture_attempt(11,7,false);
+        h.event(&Event::WorkshopMutationResult { ticket:first, result:Err("no receipt".into()) });
+        let retry = h.fixture_attempt(11,7,false);
+        assert_ne!(first, retry);
+        let other_owner = WorkshopMutationTicket::new(42,11,7,false).unwrap();
+        let other_game = WorkshopMutationTicket::new(41,12,7,false).unwrap();
+        let opposite = WorkshopMutationTicket::new(41,11,7,true).unwrap();
+        for wrong in [first, other_owner, other_game, opposite] {
+            for result in [Ok(()), Err("late".into())] {
+                h.event(&Event::WorkshopMutationResult {ticket:wrong, result});
+                assert_eq!(h.detail(11,7).unwrap().pending, Some(retry));
+            }
+        }
+        h.event(&Event::WorkshopUnsubscribed {file_id:7,result:Ok(())});
+        h.event(&Event::WorkshopSync {app_id:11,result:Ok(Default::default())});
+        assert_eq!(h.detail(11,7).unwrap().pending, Some(retry));
+        assert_eq!(h.detail(11,7).unwrap().subscription(), Some(true));
+        h.event(&Event::WorkshopMutationResult {ticket:retry,result:Err("unconfirmed".into())});
+        assert_eq!(h.detail(11,7).unwrap().change_error, Some(ChangeError::Unsubscribe));
+        assert_eq!(h.detail(11,7).unwrap().subscription(), Some(true));
+        h.bind(42);
+        h.fixture_item(&detail());
+        let next = h.fixture_attempt(11,7,false);
+        h.event(&Event::WorkshopMutationResult {ticket:retry,result:Ok(())});
+        assert_eq!(h.detail(11,7).unwrap().pending, Some(next));
+        h.event(&Event::WorkshopMutationResult {ticket:next,result:Ok(())});
+        assert_eq!(h.detail(11,7).unwrap().subscription(), Some(false));
+    }
+
     fn tracked_fixture() -> (History, UnsubscribeTarget) {
         let mut h = History::default();
         h.bind(41);
@@ -3280,25 +3297,25 @@ mod tests {
     fn keep_receipt_is_visible_and_resubscribe_retires_old_transfers_immediately() {
         let (mut h, target) = tracked_fixture();
         let keep = || Command::UnsubscribeWorkshop { app_id: 11, file_id: 7 };
-        assert!(h.track_command(target, keep()).is_some());
+        let Command::WorkshopMutation(keep_ticket) = h.track_command(target, keep()).unwrap() else { panic!() };
         assert!(h.track_command(target, keep()).is_none(), "no repeat before receipt");
         assert_eq!(h.detail(11, 7).unwrap().status(), t!("Subscribed"));
-        h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
+        h.event(&Event::WorkshopMutationResult {ticket:keep_ticket,result:Ok(())});
         assert_eq!(h.detail(11, 7).unwrap().summary(), t!("Unsubscribed. Local files were kept."));
         assert_eq!(h.local_inventory.snapshot(11).unwrap().state(7), Some(true));
         h.items.get_mut(&7).unwrap().download = Some(false);
         h.sync_in_flight.insert(11);
-        assert!(h.track_command(target, Command::WorkshopSubscribe { app_id: 11, file_id: 7 }).is_some());
+        let denied = h.fixture_attempt(11,7,true);
         assert_eq!(h.detail(11, 7).unwrap().download, Some(false));
         assert!(h.detail(11, 7).unwrap().kept_files);
-        h.event(&Event::WorkshopSubscribed { file_id: 7, result: Err("synthetic denial".into()) });
+        h.event(&Event::WorkshopMutationResult {ticket:denied,result:Err("synthetic denial".into())});
         assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(false));
         assert!(h.detail(11, 7).unwrap().kept_files, "failure preserves the prior known keep-files outcome");
-        assert!(h.track_command(target, Command::WorkshopSubscribe { app_id: 11, file_id: 7 }).is_some());
-        h.event(&Event::WorkshopSubscribed { file_id: 7, result: Ok(()) });
+        let retry = h.fixture_attempt(11,7,true);
+        h.event(&Event::WorkshopMutationResult {ticket:retry,result:Ok(())});
         assert_eq!(h.detail(11, 7).unwrap().download, None);
         assert!(!h.detail(11, 7).unwrap().kept_files);
-        h.event(&Event::WorkshopSubscribed { file_id: 7, result: Err("late duplicate".into()) });
+        h.event(&Event::WorkshopMutationResult {ticket:retry,result:Err("late duplicate".into())});
         assert!(h.detail(11, 7).unwrap().change_error.is_none());
         let old_sync = || Event::WorkshopSync { app_id: 11, result: Ok(client::workshop::Report {
             downloaded: vec![(7, String::new())], failed: vec![],
@@ -3313,14 +3330,14 @@ mod tests {
     #[test]
     fn w40_prior_game_mutation_does_not_clear_current_game_query_and_sync() {
         let (mut h, target) = tracked_fixture();
-        assert!(h.track_command(target, Command::UnsubscribeWorkshop { app_id: 11, file_id: 7 }).is_some());
+        let ticket = h.fixture_attempt(11,7,false);
         h.sync_in_flight.insert(11);
         h.reset_catalog_for_app(12);
         h.sync_in_flight.insert(12);
         let request = h.build_query_command(12, WorkshopTab::Subscribed, "english").unwrap();
         let Command::QueryNativeWorkshop { request_id, .. } = request else { panic!() };
         assert!(h.sub_receipt.loading());
-        h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
+        h.event(&Event::WorkshopMutationResult {ticket,result:Ok(())});
         assert!(h.sub_receipt.loading());
         assert_eq!(h.detail(11, 7).unwrap().subscription(), Some(false));
         assert!(h.track_command(target, Command::WorkshopSubscribe { app_id: 11, file_id: 7 }).is_none());
@@ -3365,17 +3382,17 @@ mod tests {
 
     #[test]
     fn opposite_receipts_do_not_consume_pending_keep_and_duplicate_ack_preserves_evidence() {
-        let (mut h, target) = tracked_fixture();
-        assert!(h.track_command(target, Command::UnsubscribeWorkshop { app_id: 11, file_id: 7 }).is_some());
+        let (mut h, _) = tracked_fixture();
+        let ticket = h.fixture_attempt(11,7,false);
         for result in [Ok(()), Err("late subscribe failure".into())] {
             h.event(&Event::WorkshopSubscribed { file_id: 7, result });
             let row = h.detail(11, 7).unwrap();
-            assert!(matches!(&row.pending, Some(PendingChange::Keep)));
+            assert_eq!(row.pending, Some(ticket));
             assert!(row.change_error.is_none());
             assert_eq!(row.subscription(), Some(true));
         }
         for _ in 0..2 {
-            h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
+            h.event(&Event::WorkshopMutationResult {ticket,result:Ok(())});
             assert!(h.detail(11, 7).unwrap().kept_files);
             assert_eq!(h.local_inventory.snapshot(11).unwrap().state(7), Some(true));
         }
@@ -3764,9 +3781,9 @@ mod tests {
         assert_eq!(row.related, vec![(8, "项目 8".into())]);
         assert_eq!(row.download, None);
         assert!(!history.has(12));
-        history.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Err("failed".into()) });
+        history.fixture_receipt(11,7,false,Err("failed".into()));
         assert_eq!(history.items.get(&7).unwrap().subscription(), Some(true));
-        history.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
+        history.fixture_receipt(11,7,false,Ok(()));
         history.fixture_item(&detail());
         assert_eq!(history.items.get(&7).unwrap().subscription(), Some(false));
         history.bind(42);
@@ -3804,7 +3821,7 @@ mod tests {
         history.event(&Event::WorkshopSync { app_id: 11, result: Err("offline".into()) });
         assert_eq!(history.errors.get(&11), Some(&true));
         history.event(&Event::WorkshopSubscribed { file_id: 8, result: Ok(()) });
-        assert_eq!(history.items.get(&8).unwrap().subscription(), Some(true));
+        assert_eq!(history.items.get(&8).unwrap().subscription(), None, "legacy broadcast cannot prove an account mutation");
         history.bind(0);
         assert!(!history.has(11));
     }
@@ -3855,9 +3872,10 @@ mod tests {
             downloaded: vec![], failed: vec![(8, "b".into(), "err".into())],
         }) });
         assert_eq!(h.related_rows(11, 7)[0].2, t!("Last download failed"));
-        h.event(&Event::WorkshopUnsubscribed { file_id: 8, result: Ok(()) });
-        assert_eq!(h.detail(11, 8).unwrap().summary(), t!("Unsubscribed"));
-        assert_eq!(h.related_rows(11, 7)[0].2, t!("Unsubscribed"));
+        h.fixture_subscribed_child();
+        h.fixture_receipt(11,8,false,Ok(()));
+        assert_eq!(h.detail(11, 8).unwrap().summary(), t!("Unsubscribed. Local files were kept."));
+        assert_eq!(h.related_rows(11, 7)[0].2, t!("Unsubscribed. Local files were kept."));
 
         // Fresher child detail updates related row title; blank partial title preserves existing title.
         let mut renamed = file(8, 11);
@@ -3905,11 +3923,12 @@ mod tests {
         assert_eq!(downloaded_only.summary(), t!("Last download succeeded"));
 
         // Unsubscribing moves item 8 to the bottom tier; re-subscribing clears stale pre-unsubscribe failure.
-        h.event(&Event::WorkshopUnsubscribed { file_id: 8, result: Ok(()) });
+        h.fixture_subscribed_child();
+        h.fixture_receipt(11,8,false,Ok(()));
         assert_eq!(h.listed_ids(11), vec![7, 9, 8]);
-        assert_eq!(h.detail(11, 8).unwrap().summary(), t!("Unsubscribed"));
+        assert_eq!(h.detail(11, 8).unwrap().summary(), t!("Unsubscribed. Local files were kept."));
 
-        h.event(&Event::WorkshopSubscribed { file_id: 8, result: Ok(()) });
+        h.fixture_receipt(11,8,true,Ok(()));
         let resub = h.detail(11, 8).unwrap();
         assert_eq!(resub.subscription(), Some(true));
         assert_eq!(resub.download, None);
@@ -4218,7 +4237,7 @@ mod tests {
 
         // Observed subscribed item preserves state and surfaces unsubscribe failure.
         h.fixture_item(&detail());
-        h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Err("denied".into()) });
+        h.fixture_receipt(11,7,false,Err("denied".into()));
         let row = h.detail(11, 7).unwrap();
         assert_eq!(row.subscription(), Some(true));
         assert_eq!(row.status(), t!("Subscribed"));
@@ -4229,14 +4248,14 @@ mod tests {
         );
 
         // Successful unsubscribe clears the error notice cleanly.
-        h.event(&Event::WorkshopUnsubscribed { file_id: 7, result: Ok(()) });
+        h.fixture_receipt(11,7,false,Ok(()));
         let row = h.detail(11, 7).unwrap();
         assert_eq!(row.subscription(), Some(false));
-        assert_eq!(row.summary(), t!("Unsubscribed"));
+        assert_eq!(row.summary(), t!("Unsubscribed. Local files were kept."));
         assert_eq!(row.change_error_notice(), None);
 
         // Failed re-subscribe keeps Unsubscribed status and surfaces subscribe failure.
-        h.event(&Event::WorkshopSubscribed { file_id: 7, result: Err("offline".into()) });
+        h.fixture_receipt(11,7,true,Err("offline".into()));
         let row = h.detail(11, 7).unwrap();
         assert_eq!(row.subscription(), Some(false));
         assert_eq!(row.summary(), t!("Subscribe failed"));
@@ -4311,7 +4330,7 @@ mod tests {
         assert_eq!(h.missing_dependency_count(11, 7), (0, 0));
 
         // Unsubscribing child 8 marks it missing again.
-        h.event(&Event::WorkshopUnsubscribed { file_id: 8, result: Ok(()) });
+        h.fixture_receipt(11,8,false,Ok(()));
         assert_eq!(h.missing_dependency_count(11, 7), (1, 0));
     }
 
