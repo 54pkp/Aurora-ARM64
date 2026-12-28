@@ -2060,6 +2060,18 @@ impl BigPicture {
             ("library", None) => self.switch_tab(Tab::Library, now, true),
             ("store", None) => self.switch_tab(Tab::Store, now, true),
             ("settings", None) => self.open(Page::Settings, now),
+            // The shared notification producers already emit these exact
+            // deep links. In native Steam Game Mode, keep the current
+            // launcher visit and its ordinary Settings/PIN navigation.
+            ("settings", Some(section @ ("family" | "security"))) if self.is_steam_skin() && !self.in_game() => {
+                let target = if section == "family" { settings::FAMILY_READOUT } else { settings::SECURITY };
+                // Do not even stage a new section while Family View owns
+                // this route. open_settings_at also goes through open_page's
+                // usual authorization; never convert a PIN refusal to desktop.
+                if !self.gate_pin_surface(system::family_pin::RestrictedSurface::Settings) {
+                    self.open_settings_at(target, now);
+                }
+            }
             ("profile", arg) => {
                 let (dest, edit_sec) = profile::parse_route(0, arg);
                 if let Some(sec) = edit_sec {
@@ -10624,10 +10636,56 @@ mod guide_tests {
     }
 
     #[test]
+    fn w34_notification_settings_native_routes_and_back_keep_exact_source() {
+        let ctx = egui::Context::default();
+        for (route, section) in [("family",settings::FAMILY_READOUT),("security",settings::SECURITY)] {
+            let mut bp = BigPicture { active:true, ..Default::default() };
+            bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.open(Page::Notifications,0.0);
+            let origin_depth = bp.stack.len();
+            assert!(bp.navigate(&ctx,"settings",Some(route)));
+            assert!(bp.active && bp.page() == Page::Settings);
+            assert_eq!(bp.stack.len(),origin_depth+1);
+            assert_eq!(bp.settings.opened_section_for_test(),section);
+            bp.back(1.0);
+            assert!(bp.active && bp.page() == Page::Notifications);
+            assert_eq!(bp.stack.len(),origin_depth);
+        }
+        let mut inactive = BigPicture::default();
+        assert!(!inactive.active);
+        assert!(!inactive.navigate(&ctx,"settings",Some("security")));
+    }
+
+    #[test]
+    fn w34_notification_settings_never_bypasses_family_pin() {
+        use system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord};
+        let ctx=egui::Context::default();
+        for route in ["family","security"] {
+            let mut bp=BigPicture{active:true,..Default::default()};
+            bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.open(Page::Notifications,0.0);
+            bp.settings.open_at(settings::GENERAL);
+            let original=bp.settings.opened_section_for_test();
+            let depth=bp.stack.len();
+            let code=PinCode::from_digits("1234").unwrap();
+            let record=PinLockRecord::with_salt(&code,"abcdef0123456789",LockScreenPolicy::default());
+            bp.pin_controller=Some(PinLockController::from_record(record));
+            assert!(bp.navigate(&ctx,"settings",Some(route)));
+            assert!(bp.active && bp.pin_modal_open() && bp.page() == Page::Notifications);
+            assert_eq!(bp.stack.len(),depth);
+            assert_eq!(bp.settings.opened_section_for_test(),original);
+        }
+    }
+
+    #[test]
     fn desktop_handoff_retires_the_embedded_page_and_pending_scroll() {
         let ctx = egui::Context::default();
-        for (page, arg) in [("settings", "security"), ("support", "ticket:1"), ("library", "add")] {
+        use steam_skin_switch::ActiveSkin;
+        for (skin, page, arg) in [(ActiveSkin::AuroraDefault,"settings","security"),
+            (ActiveSkin::AuroraDefault,"settings","family"),(ActiveSkin::SteamGameMode,"settings","unrecognized"),
+            (ActiveSkin::SteamGameMode,"support","ticket:1"),(ActiveSkin::SteamGameMode,"library","add")] {
             let mut bp = BigPicture { active: true, embedded: Some(("inventory".into(), None)), wheel: 120.0, ..Default::default() };
+            bp.skin.set_skin(skin);
             bp.queued.push(Press::A);
             assert!(!bp.navigate(&ctx, page, Some(arg)));
             assert!(!bp.active && bp.queued.is_empty() && bp.embedded.is_none());
