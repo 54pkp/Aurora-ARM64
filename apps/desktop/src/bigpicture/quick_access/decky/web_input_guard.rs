@@ -195,10 +195,22 @@ impl WebInputKeyShield {
             return false;
         }
         if !from_keyboard {
-            // Gamepad presses are only suppressed on the exact closing frame so
-            // immediate post-commit pad navigation (`DPAD_RIGHT` + `BTN_SOUTH` on
-            // Download button) works on the very next user step.
-            return frame_nr == armed_frame && matches!(kind, ShieldPressKind::Confirm | ShieldPressKind::MenuHijack);
+            // Press was flattened by drain_presses (pad and footer hints
+            // both have from_keyboard=false). It carries neither a repeat
+            // flag nor a physical release. Never send a potentially old
+            // B/confirm/direction/trigger to the native owner on the closing
+            // frame. Cancel/revoke also reserve the first receiving frame
+            // to restore focus, but do not extend the pad drain to the
+            // physical typing grace interval. An explicit commit still lets
+            // a real next-frame pad step proceed.
+            let closing_owner = frame_nr == armed_frame
+                || (reason != CloseReason::Commit && same_or_next_frame);
+            return closing_owner && matches!(
+                kind,
+                ShieldPressKind::Confirm | ShieldPressKind::Back
+                    | ShieldPressKind::MenuHijack | ShieldPressKind::RightTriggerFallback
+                    | ShieldPressKind::LetterNavOrShortcut
+            );
         }
         // Physical keyboard events during the grace window:
         match reason {
@@ -581,6 +593,33 @@ mod tests {
         assert_eq!(shield.phase(), WebInputPhase::Idle);
         assert_eq!(shield.route_mode(15, t2), KeyboardRouteMode::Normal);
         assert!(!shield.blocks_menu_hijack(15, t2));
+    }
+
+    #[test]
+    fn w40_cancel_revoke_cut_old_pad_suffix_before_first_native_focus() {
+        let t0 = Instant::now();
+        let risky = [ShieldPressKind::Back, ShieldPressKind::Confirm,
+            ShieldPressKind::LetterNavOrShortcut, ShieldPressKind::RightTriggerFallback,
+            ShieldPressKind::MenuHijack];
+        for reason in [CloseReason::Cancelled, CloseReason::Revoked, CloseReason::Commit] {
+            let mut shield = WebInputKeyShield::default();
+            shield.begin_frame(9, t0, true, false);
+            shield.on_closed(10, t0, reason);
+            for (frame, time, blocked) in [
+                (10, t0, true),
+                (11, t0 + Duration::from_millis(16), reason != CloseReason::Commit),
+                (12, t0 + Duration::from_millis(32), false),
+            ] {
+                shield.begin_frame(frame, time, false, false);
+                for kind in risky {
+                    assert_eq!(shield.absorb_post_close_press(frame, time, kind, false), blocked);
+                }
+                // Do not trap a subsequent real pad step for the entire
+                // physical-text grace window, or swallow unknown system actions.
+                assert!(!shield.absorb_post_close_press(frame, time, ShieldPressKind::QuickAccess, false));
+                assert!(!shield.absorb_post_close_press(frame, time, ShieldPressKind::Other, false));
+            }
+        }
     }
 
     #[test]
