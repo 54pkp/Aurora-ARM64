@@ -867,6 +867,155 @@ fn same_display_name(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// Opaque in-process identity for the exact discovery payload; no path,
+/// arguments, display position or label is passed through a Library action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ImportSourceKey(Id);
+
+impl ImportSourceKey {
+    fn of(shortcut: &Shortcut) -> Self {
+        // The same fields as Shortcut::same_import; icon changes do not
+        // change the underlying choice.
+        Self(Id::new(("steam-import-source", shortcut.app_id, &shortcut.name,
+            &shortcut.exe, &shortcut.start_dir, &shortcut.launch_options, shortcut.hidden)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct DiscoveredImport {
+    pub key: ImportSourceKey,
+    pub name: String,
+}
+
+pub(super) fn discover_library_imports(input: Vec<(Shortcut, bool)>) -> Vec<DiscoveredImport> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    // Keep the existing discovery projection (hidden/imported excluded, first
+    // nonzero AppID only). Recover its exact VDF occurrence before any UI sort
+    // or filter; names are never sufficient for opening or returning to a row.
+    let mut keys: HashMap<_, VecDeque<_>> = HashMap::new();
+    for (shortcut, new) in &input {
+        if *new && !shortcut.hidden && !shortcut.name.trim().is_empty() {
+            keys.entry((shortcut.app_id, shortcut.display_name())).or_default()
+                .push_back(ImportSourceKey::of(shortcut));
+        }
+    }
+    let mut seen = HashSet::new();
+    crate::builtin::library::bp_discovered_shortcuts(input).into_iter().filter_map(|(id, name)| {
+        let key = keys.get_mut(&(id, name.clone()))?.pop_front()?;
+        seen.insert(key).then_some(DiscoveredImport { key, name })
+    }).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportOrigin {
+    Toolbar,
+    Card(ImportSourceKey),
+}
+
+impl ImportOrigin {
+    pub(super) fn opener(self, owner: u64) -> Id {
+        match self {
+            Self::Toolbar => steam_import_id(),
+            Self::Card(key) => Id::unique(("bp-lib-vdf-source", owner, key)),
+        }
+    }
+
+    pub(super) fn is_on_library(self, owner: u64,
+        items: &[super::steam_ui::library::LibraryShortcutItem],
+    ) -> bool {
+        match self {
+            Self::Toolbar => true,
+            Self::Card(key) => items.iter().filter(|item| {
+                item.owner == owner && item.needs_import && item.import_source == Some(key)
+                    && item.focus_id == self.opener(owner)
+            }).count() == 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LibraryImportScope {
+    pub parent: super::steam_ui::library::FilterScope,
+    pub login: u64,
+    pub viewport: egui::ViewportId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LibraryImportTicket {
+    pub scope: LibraryImportScope,
+    pub revision: u64,
+    pub source: ImportOrigin,
+}
+
+impl LibraryImportTicket {
+    pub(super) fn is_current(self, scope: Option<LibraryImportScope>, revision: u64,
+        items: &[super::steam_ui::library::LibraryShortcutItem],
+    ) -> bool {
+        scope == Some(self.scope) && revision == self.revision
+            && self.source.is_on_library(self.scope.parent.owner, items)
+    }
+}
+
+struct LibraryImportParent {
+    ctx: egui::Context,
+    ticket: LibraryImportTicket,
+    scroll: super::focus::Scroller,
+}
+
+#[derive(Clone)]
+pub(super) struct LibraryImportReturn {
+    ticket: LibraryImportTicket,
+    pub query: String,
+    pub scroll: super::focus::Scroller,
+}
+
+impl LibraryImportReturn {
+    fn belongs_to(&self, scope: Option<LibraryImportScope>) -> bool {
+        scope == Some(self.ticket.scope)
+    }
+
+    pub(super) fn opener(&self, items: &[super::steam_ui::library::LibraryShortcutItem]) -> Id {
+        let owner = self.ticket.scope.parent.owner;
+        let origin = self.ticket.source;
+        if origin.is_on_library(owner, items) { origin.opener(owner) } else { steam_import_id() }
+    }
+}
+
+fn library_return_slot(ctx: &egui::Context) -> Id {
+    Id::new(("bp-steam-import-return", ctx.viewport_id()))
+}
+
+fn library_transition_slot(ctx: &egui::Context) -> Id {
+    Id::new(("bp-steam-import-return-frame", ctx.viewport_id()))
+}
+
+pub(super) fn library_import_transition(ctx: &egui::Context) -> bool {
+    let slot = library_transition_slot(ctx);
+    ctx.data(|d| d.get_temp::<u64>(slot)) == Some(ctx.cumulative_frame_nr())
+}
+
+pub(super) fn take_library_import_return(bp: &BigPicture, ui: &Ui, f: &Frame, interactive: bool)
+    -> Option<LibraryImportReturn>
+{
+    let ctx = ui.ctx();
+    let current = super::screens::library_import_scope(bp, ui, f);
+    let slot = library_return_slot(ctx);
+    let guarded = library_transition_slot(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let saved = d.get_temp::<LibraryImportReturn>(slot)?;
+        if !saved.belongs_to(current) {
+            d.remove::<LibraryImportReturn>(slot);
+            return None;
+        }
+        if !interactive { return None; }
+        d.remove::<LibraryImportReturn>(slot);
+        d.insert_temp(guarded, frame);
+        Some(saved)
+    })
+}
+
 struct Candidate {
     shortcut: Shortcut,
     name: String,
@@ -881,6 +1030,9 @@ pub(super) struct Picker {
     previous_query: String,
     revision: u64,
     reveal: Option<usize>,
+    library_parent: Option<LibraryImportParent>,
+    library_opening: Option<ImportOrigin>,
+    library_opening_frame: Option<u64>,
     cover_browser: Option<CoverBrowser>,
     create_program: Option<CreateProgram>,
 }
@@ -923,7 +1075,8 @@ impl Picker {
                 }
             }
         }
-        Self { owner, entries, previous_query, revision: 0, reveal: None, cover_browser: None, create_program: None }
+        Self { owner, entries, previous_query, revision: 0, reveal: None, library_parent: None,
+            library_opening: None, library_opening_frame: None, cover_browser: None, create_program: None }
     }
 
     fn cover_browser(owner: u64, target_key: Id, target_name: String, previous_query: String) -> Self {
@@ -933,9 +1086,21 @@ impl Picker {
             previous_query,
             revision: 0,
             reveal: None,
+            library_parent: None,
+            library_opening: None,
+            library_opening_frame: None,
             cover_browser: Some(CoverBrowser::new(target_key, target_name)),
             create_program: None,
         }
+    }
+
+    fn unique_unimported(&self, key: ImportSourceKey) -> Option<usize> {
+        let mut matches = self.entries.iter().enumerate().filter(|(_, e)| {
+            !e.added && !e.shortcut.hidden && !e.shortcut.name.trim().is_empty()
+                && ImportSourceKey::of(&e.shortcut) == key
+        });
+        let (index, _) = matches.next()?;
+        matches.next().is_none().then_some(index)
     }
 
     fn selected(&self) -> impl Iterator<Item = &Shortcut> {
@@ -969,6 +1134,7 @@ impl Picker {
     fn refresh(&mut self, fresh: Vec<(Shortcut, bool)>, query: &Query) -> Option<&'static str> {
         let mut filtered = false;
         let mut next = Self::new(self.owner, fresh, std::mem::take(&mut self.previous_query));
+        next.library_parent = self.library_parent.take();
         next.revision = self.revision.wrapping_add(1);
         let mut used = vec![false; self.entries.len()];
         for (index, entry) in next.entries.iter_mut().enumerate() {
@@ -1021,6 +1187,117 @@ impl Picker {
     }
 }
 
+#[cfg(test)]
+mod w20_shortcut_import_tests {
+    use super::*;
+    use super::super::steam_ui::library::{FilterScope, LibraryShortcutItem};
+
+    fn shortcut(app_id: u32, executable: &str) -> Shortcut {
+        Shortcut { app_id, name: "Same Title".into(), exe: executable.into(), ..Shortcut::default() }
+    }
+
+    fn scope() -> LibraryImportScope {
+        LibraryImportScope {
+            parent: FilterScope { owner: 7, visit: 12, epoch: 14 },
+            login: 9,
+            viewport: egui::ViewportId::ROOT,
+        }
+    }
+
+    fn card(owner: u64, key: ImportSourceKey) -> LibraryShortcutItem {
+        LibraryShortcutItem {
+            owner,
+            needs_import: true,
+            import_source: Some(key),
+            index: 0,
+            focus_id: ImportOrigin::Card(key).opener(owner),
+            name: "Same Title".into(),
+            cover_path: None,
+            has_custom_cover: false,
+            stop: None,
+        }
+    }
+
+    #[test]
+    fn w20_shortcut_import_picks_exact_unselected_same_name_after_sort() {
+        let z = shortcut(4, "/synthetic/z");
+        let mut a = shortcut(4, "/synthetic/a");
+        a.start_dir = "/synthetic/first".into();
+        let source = ImportSourceKey::of(&a);
+        let early = Shortcut { name: "Alpha".into(), ..shortcut(8, "/synthetic/early") };
+        for rows in [vec![(z.clone(), true), (a.clone(), true), (early.clone(), true)],
+            vec![(early.clone(), true), (a.clone(), true), (z.clone(), true)]]
+        {
+            let picker = Picker::new(7, rows, String::new());
+            let index = picker.unique_unimported(source).expect("exact source");
+            assert_eq!(index, 1 + usize::from(picker.entries[1].shortcut.exe != a.exe));
+            assert!(picker.entries[index].shortcut.same_import(&a));
+            assert_eq!(picker.selected().count(), 0);
+        }
+    }
+
+    #[test]
+    fn w20_shortcut_import_replacement_removal_duplicates_and_imported_fail_closed() {
+        let a = shortcut(4, "/synthetic/same");
+        let mut replaced = a.clone();
+        replaced.launch_options = "--different".into();
+        let key = ImportSourceKey::of(&a);
+        for rows in [vec![], vec![(replaced, true)], vec![(a.clone(), false)],
+            vec![(a.clone(), true), (a.clone(), true)]]
+        {
+            let picker = Picker::new(7, rows, String::new());
+            assert_eq!(picker.unique_unimported(key), None);
+            assert_eq!(picker.selected().count(), 0);
+        }
+        let mut icon_refresh = a.clone();
+        icon_refresh.icon = "/synthetic/new.png".into();
+        assert_eq!(Picker::new(7, vec![(icon_refresh, true)], String::new()).unique_unimported(key), Some(0));
+    }
+
+    #[test]
+    fn w20_shortcut_import_parent_reveals_same_card_or_exact_toolbar() {
+        let source = ImportSourceKey::of(&shortcut(4, "/synthetic/expected"));
+        let other = ImportSourceKey::of(&shortcut(4, "/synthetic/other"));
+        let scope = scope();
+        let ticket = LibraryImportTicket { scope, revision: 19, source: ImportOrigin::Card(source) };
+        let mut scroll = super::super::focus::Scroller::default();
+        scroll.pos = 670.0;
+        scroll.target = 704.0;
+        let mut saved = LibraryImportReturn { ticket, query: "old query".into(), scroll };
+        assert_eq!(saved.opener(&[card(7, other), card(7, source)]), ticket.source.opener(7));
+        assert_eq!(saved.opener(&[card(7, source), card(7, other)]), ticket.source.opener(7));
+        assert_eq!(saved.opener(&[card(7, other), card(8, source)]), steam_import_id());
+        assert_eq!(saved.opener(&[card(7, source), card(7, source)]), steam_import_id());
+        assert_eq!((saved.scroll.pos, saved.scroll.target, saved.query.as_str()), (670.0, 704.0, "old query"));
+        saved.ticket.source = ImportOrigin::Toolbar;
+        assert_eq!(saved.opener(&[card(7, source)]), steam_import_id());
+    }
+
+    #[test]
+    fn w20_shortcut_import_action_and_return_reject_other_login_visit_and_revision() {
+        let scope = scope();
+        let key = ImportSourceKey::of(&shortcut(4, "/synthetic/expected"));
+        let ticket = LibraryImportTicket { scope, revision: 19, source: ImportOrigin::Card(key) };
+        let items = [card(7, key)];
+        let saved = LibraryImportReturn { ticket, query: String::new(), scroll: Default::default() };
+        assert!(ticket.is_current(Some(scope), 19, &items));
+        assert!(!ticket.is_current(Some(scope), 20, &items));
+        assert!(!ticket.is_current(Some(scope), 19, &[card(8, key)]));
+        assert!(saved.belongs_to(Some(scope)));
+        for stale in [
+            LibraryImportScope { login: 10, ..scope },
+            LibraryImportScope { parent: FilterScope { owner: 8, ..scope.parent }, ..scope },
+            LibraryImportScope { parent: FilterScope { visit: 13, ..scope.parent }, ..scope },
+            LibraryImportScope { parent: FilterScope { epoch: 15, ..scope.parent }, ..scope },
+            LibraryImportScope { viewport: egui::ViewportId::from_hash_of("secondary"), ..scope },
+        ] {
+            assert!(!ticket.is_current(Some(stale), 19, &items));
+            assert!(!saved.belongs_to(Some(stale)));
+        }
+        assert!(!saved.belongs_to(None));
+    }
+}
+
 impl Candidate {
     fn matches(&self, query: &Query) -> bool {
         query.matches_any(&[&self.name, &self.label])
@@ -1052,6 +1329,10 @@ pub(super) fn import_id() -> Id {
     Id::unique("bp-shortcut-import")
 }
 
+pub(super) fn steam_import_id() -> Id {
+    Id::unique("bp-steam-lib-import-shortcuts")
+}
+
 // A displayed identity and the Library extension may process a switch in
 // different frames. Require both to agree with the owner captured by the action.
 fn active_shortcut_count(
@@ -1076,6 +1357,39 @@ pub(super) fn open_picker(bp: &mut BigPicture, f: &mut Frame) {
     bp.library_search_open = false;
     bp.focus.current = None;
     *bp.scroller("page") = Default::default();
+}
+
+// Steam Game Mode carries a scoped originating widget. The legacy library
+// still uses open_picker and its existing toolbar/drop-down behavior.
+pub(super) fn open_library_picker(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, ticket: LibraryImportTicket) -> bool {
+    if super::screens::library_import_scope(bp, ui, f) != Some(ticket.scope)
+        || bp.shortcut_picker.is_some() || !accepts_input(bp, ui) || bp.library_search_open
+    {
+        return false;
+    }
+    let owner = ticket.scope.parent.owner;
+    let Some(shortcuts) = with_library(f.app, f.actions, |lib, ctx| {
+        active_shortcut_count(lib, ctx.state, owner).map(|_| lib.steam_shortcuts(ctx))
+    }).flatten() else { return false };
+    let mut picker = Picker::new(owner, shortcuts, String::new());
+    // A cached card may disappear or be replaced without the list count
+    // changing. Resolve its exact payload against the live picker, or abort.
+    if let ImportOrigin::Card(key) = ticket.source && picker.unique_unimported(key).is_none() {
+        return false;
+    }
+    picker.previous_query = std::mem::take(&mut bp.library_query);
+    picker.library_parent = Some(LibraryImportParent {
+        ticket,
+        ctx: ui.ctx().clone(),
+        scroll: *bp.scroller("page"),
+    });
+    picker.library_opening = Some(ticket.source);
+    bp.shortcut_picker = Some(picker);
+    bp.library_search_open = false;
+    bp.focus.pause_frame();
+    bp.focus.current = None;
+    *bp.scroller("page") = Default::default();
+    true
 }
 
 pub(super) fn add_program_id() -> Id { Id::unique("bp-steam-library-add-program") }
@@ -1367,6 +1681,27 @@ pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
         return true;
     }
     let Some(picker) = bp.shortcut_picker.take() else { return false };
+    if let Some(parent) = picker.library_parent {
+        // This entry point also runs on page departure. Only stage a return
+        // inside the original visit, and let the live parent validate login
+        // and the currently painted source before it restores anything.
+        let visit = parent.ticket.scope.parent;
+        bp.library_query.clear();
+        bp.library_search_open = false;
+        bp.focus.current = None;
+        bp.focus.pause_frame();
+        bp.scroll.remove(&format!("{}/page", Page::Tab(Tab::Library).key()));
+        if library && bp.steam_library_tab == super::steam_ui::library::LibraryTab::NonSteam
+            && visit.visit == bp.page_since.to_bits() && visit.epoch == bp.page_focus_epoch
+        {
+            let slot = library_return_slot(&parent.ctx);
+            parent.ctx.data_mut(|d| d.insert_temp(slot, LibraryImportReturn {
+                ticket: parent.ticket, query: picker.previous_query, scroll: parent.scroll,
+            }));
+            parent.ctx.request_repaint();
+        }
+        return true;
+    }
     bp.library_query = picker.previous_query;
     bp.library_search_open = false;
     bp.scroll.remove(&format!("{}/page", Page::Tab(Tab::Library).key()));
@@ -1613,7 +1948,10 @@ fn cover_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, m
 
 pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let mut picker = bp.shortcut_picker.take().expect("picker is open");
-    if f.app.demo || with_library(f.app, f.actions, |lib, ctx|
+    let stale_parent = picker.library_parent.as_ref().is_some_and(|parent| {
+        super::screens::library_import_scope(bp, ui, f) != Some(parent.ticket.scope)
+    });
+    if stale_parent || f.app.demo || with_library(f.app, f.actions, |lib, ctx|
         active_shortcut_count(lib, ctx.state, picker.owner)).flatten().is_none()
     {
         // Never restore another account's filter.
@@ -1631,7 +1969,14 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     if picker.create_program.is_some() {
         return create_program_ui(bp, ui, f, top, picker);
     }
-    let open_search = f.x && accepts_input(bp, ui);
+    let opening = if picker.library_opening.is_some() && accepts_input(bp, ui) {
+        picker.library_opening_frame = Some(ui.ctx().cumulative_frame_nr());
+        picker.library_opening.take()
+    } else { None };
+    let transitioning = picker.library_opening.is_some()
+        || picker.library_opening_frame == Some(ui.ctx().cumulative_frame_nr());
+    if transitioning { bp.focus.pause_frame(); }
+    let open_search = !transitioning && f.x && accepts_input(bp, ui);
     if open_search {
         bp.focus.pause_frame();
     }
@@ -1689,7 +2034,7 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
             button(bp, ui, f, id, pos2(x, y), 0.0, Some(icon), label, kind, None)
         };
         x = r.right() + 14.0 * s;
-        hit.activated && accepts_input(bp, ui)
+        hit.activated && !transitioning && accepts_input(bp, ui)
     };
     let go = control(bp, "import", icons::DOWNLOAD, &confirm, if count == 0 { Kind::Muted } else { Kind::Primary });
     let mut selection_changed = false;
@@ -1734,7 +2079,10 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     }
     y = library_search_box(bp, ui, f, y + if steam_skin { btn_h + 18.0 * s } else { 94.0 * s });
     let cleared = bp.library_query.is_empty() && !query.is_empty();
-    let reveal = picker.reveal.take();
+    let reveal = match opening {
+        Some(ImportOrigin::Card(key)) => picker.unique_unimported(key),
+        _ => picker.reveal.take(),
+    };
     let mut visible = Vec::new();
     // Render in relevance order, but keep the stable original index for focus/selection/refresh.
     let order = super::search_rank::ranked_shortcut_indices(&bp.library_query,
@@ -1784,7 +2132,7 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         } else {
             shortcut_hit(bp, ui, f, id, rect, icon, label, status)
         };
-        if activated && reveal.is_none() && !cleared {
+        if activated && !transitioning && reveal.is_none() && !cleared {
             selection_changed = true;
             if entry.added {
                 f.actions.push(Action::Toast(t!("Already imported. Edit the program and launch options in Aurora’s desktop library.").into()));
@@ -1798,7 +2146,8 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     }
     // A row activation and Y may arrive in one frame. Never import the
     // previous selection while the user is changing it or clearing search.
-    let confirm = (go || f.y) && !selection_changed && !cleared && reveal.is_none() && accepts_input(bp, ui);
+    let confirm = (go || f.y) && !transitioning && !selection_changed
+        && !cleared && reveal.is_none() && accepts_input(bp, ui);
     if confirm && count == 0 {
         f.actions.push(Action::Toast(t!("Select at least one shortcut before importing.").into()));
     }
@@ -1829,6 +2178,11 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         bp.focus.current = None;
         bp.shortcut_picker = Some(picker);
         if let Some(result) = imported {
+            // Explicit import keeps its pre-existing new-item handoff; it is
+            // not a B/Cancel return to an unimported source.
+            if let Some(picker) = bp.shortcut_picker.as_mut() {
+                picker.library_parent = None;
+            }
             close_picker(bp);
             bp.library_query.clear();
             ui.ctx().data_mut(|d| d.insert_temp(result_id(), result));
@@ -1838,7 +2192,23 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
         return 0.0;
     }
 
-    if bp.library_search_open || reveal.is_some() {
+    if let Some(index) = reveal {
+        let id = Id::unique(("bp-shortcut-pick", picker.owner, picker.revision, index));
+        if bp.focus.exists(id) {
+            bp.preferred = Some(id);
+            bp.focus.current = Some(id);
+            bp.focus.by_pointer = false;
+            bp.focus.moved = true;
+            if let Some((rect, super::focus::Place::Page)) = bp.focus.focused() {
+                let viewport = f.view.intersect(ui.clip_rect());
+                let scroll = bp.scroller("page");
+                let y = rect.top() - viewport.top() + scroll.pos;
+                scroll.reveal(y, y + rect.height(), viewport.height(), 0.0);
+            }
+        } else {
+            bp.focus.current = None;
+        }
+    } else if bp.library_search_open {
         bp.focus.current = None;
     } else {
         let jump = page_target(bp, f, 1, pick_row_step, visible.iter().copied());
