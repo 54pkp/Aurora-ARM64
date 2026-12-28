@@ -1153,6 +1153,16 @@ pub struct Prefs {
     pub bp_home_updates_only: bool,
     #[serde(default)]
     pub bp_library_copy_counts: bool,
+    /// Local sort-only names, never display names or Steam userdata. No
+    /// account can inherit another account's overrides.
+    #[serde(default, deserialize_with = "deserialize_bp_library_sort_names")]
+    bp_library_sort_names_by_owner: std::collections::BTreeMap<model::SteamId, std::collections::BTreeMap<model::AppId, String>>,
+    // Runtime-only cache invalidation. Empty buckets may be removed but
+    // their revision remains for this instance, including on the last clear.
+    #[serde(skip)]
+    bp_library_sort_revisions: std::collections::BTreeMap<model::SteamId, u64>,
+    #[serde(skip)]
+    bp_library_sort_demo: bool,
     /// Open an account- and session-scoped screenshot manager at game exit.
     #[serde(default)]
     pub bp_manage_screenshots_after_game: bool,
@@ -1177,6 +1187,44 @@ pub struct Prefs {
 
 fn yes() -> bool {
     true
+}
+
+// The user-visible limit counts Unicode scalar values rather than bytes.
+// Reject controls before trimming: a control-only input is not a clear.
+fn normalized_bp_library_sort_as(value: &str) -> Option<&str> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
+    let value = value.trim();
+    (value.chars().count() <= 127).then_some(value)
+}
+
+fn deserialize_bp_library_sort_names<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<model::SteamId, std::collections::BTreeMap<model::AppId, String>>, D::Error> {
+    let mut names = std::collections::BTreeMap::<model::SteamId, std::collections::BTreeMap<model::AppId, String>>::deserialize(deserializer)?;
+    // Old files default to an empty map. Loaded overrides follow the same
+    // boundaries as a new edit; an invalid item never becomes a sort key.
+    names.retain(|owner, apps| {
+        if *owner == 0 {
+            return false;
+        }
+        apps.retain(|app, value| {
+            if *app == 0 {
+                return false;
+            }
+            let Some(normal) = normalized_bp_library_sort_as(value) else { return false; };
+            if normal.is_empty() {
+                return false;
+            }
+            if normal != value.as_str() {
+                *value = normal.to_owned();
+            }
+            true
+        });
+        !apps.is_empty()
+    });
+    Ok(names)
 }
 
 // A settings action can run after the frame's flag sync and just before
@@ -1218,6 +1266,58 @@ impl Prefs {
 }
 
 impl Prefs {
+    /// The caller supplies the current, authenticated library owner (not a
+    /// cached dialog owner). A local alias changes sorting only.
+    pub(crate) fn bp_library_sort_as(&self, owner: model::SteamId, app: model::AppId) -> Option<&str> {
+        if app == 0 {
+            return None;
+        }
+        self.bp_library_sort_names(owner)?.get(&app).map(String::as_str)
+    }
+
+    pub(crate) fn bp_library_sort_names(&self, owner: model::SteamId) -> Option<&std::collections::BTreeMap<model::AppId, String>> {
+        if self.bp_library_sort_demo || owner == 0 {
+            return None;
+        }
+        self.bp_library_sort_names_by_owner.get(&owner)
+    }
+
+    /// True means the validated local Prefs snapshot actually changed.
+    /// The existing eframe save path persists that snapshot; this does not
+    /// claim synchronous disk I/O and performs no Steam-side mutation.
+    pub(crate) fn set_bp_library_sort_as(&mut self, owner: model::SteamId, app: model::AppId, value: &str) -> bool {
+        if self.bp_library_sort_demo || owner == 0 || app == 0 {
+            return false;
+        }
+        let Some(value) = normalized_bp_library_sort_as(value) else { return false; };
+        let previous = self.bp_library_sort_as(owner, app);
+        if previous == Some(value) || (previous.is_none() && value.is_empty()) {
+            return false;
+        }
+        if value.is_empty() {
+            if let Some(apps) = self.bp_library_sort_names_by_owner.get_mut(&owner) {
+                apps.remove(&app);
+                if apps.is_empty() {
+                    self.bp_library_sort_names_by_owner.remove(&owner);
+                }
+            }
+        } else {
+            self.bp_library_sort_names_by_owner.entry(owner).or_default().insert(app, value.to_owned());
+        }
+        let revision = self.bp_library_sort_revisions.entry(owner).or_default();
+        *revision = revision.wrapping_add(1);
+        true
+    }
+
+    /// Owner-local revision, paired with the caller's actual session identity.
+    /// Runtime-only: a fresh Prefs instance and fresh projection start together.
+    pub(crate) fn bp_library_sort_revision(&self, owner: model::SteamId) -> u64 {
+        if self.bp_library_sort_demo || owner == 0 {
+            return 0;
+        }
+        self.bp_library_sort_revisions.get(&owner).copied().unwrap_or(0)
+    }
+
     /// Migrate any legacy global `favorite_friends` entries into the signed-in account's
     /// scoped bucket once so other accounts never inherit them.
     pub fn migrate_legacy_favorite_friends(&mut self, account: u64) {
@@ -1338,6 +1438,9 @@ impl Default for Prefs {
             bp_library_deck_badges: true,
             bp_home_updates_only: false,
             bp_library_copy_counts: false,
+            bp_library_sort_names_by_owner: Default::default(),
+            bp_library_sort_revisions: Default::default(),
+            bp_library_sort_demo: false,
             bp_manage_screenshots_after_game: false,
             bigpicture_swap_ab: false,
             bigpicture_instant_menus: false,
@@ -4029,6 +4132,7 @@ impl SteamApp {
         let local = LocalState::default();
 
         let demo = std::env::args().any(|a| a == "--demo");
+        prefs.bp_library_sort_demo = demo;
         let (tx, events) = mpsc::channel();
         let repaint = cc.egui_ctx.clone();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9393,6 +9497,101 @@ mod tests {
         let back: Prefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
         assert!(!back.bp_home_large_art && !back.bp_library_deck_badges);
         assert!(back.bp_home_updates_only && back.bp_library_copy_counts);
+    }
+
+    #[test]
+    fn w50_library_sort_aliases_are_scoped_validated_and_clear_only_changed_values() {
+        let mut prefs: Prefs = serde_json::from_str("{}").unwrap();
+        let owner = 1001;
+        let other = 1002;
+        assert_eq!(prefs.bp_library_sort_names(owner), None);
+        assert!(!prefs.set_bp_library_sort_as(0, 12, "x"));
+        assert!(!prefs.set_bp_library_sort_as(owner, 0, "x"));
+        assert!(!prefs.set_bp_library_sort_as(owner, 12, "  "));
+        assert_eq!(prefs.bp_library_sort_revision(owner), 0);
+        assert!(prefs.set_bp_library_sort_as(owner, 12, "  Zed  "));
+        assert_eq!(prefs.bp_library_sort_as(owner, 12), Some("Zed"));
+        assert_eq!(prefs.bp_library_sort_revision(owner), 1);
+        assert!(!prefs.set_bp_library_sort_as(owner, 12, "Zed"));
+        assert!(prefs.set_bp_library_sort_as(owner, 12, "Red"));
+        assert_eq!(prefs.bp_library_sort_revision(owner), 2); // equal length, actual change
+        assert_eq!(prefs.bp_library_sort_names(other), None);
+        assert_eq!(prefs.bp_library_sort_revision(other), 0);
+        assert!(prefs.set_bp_library_sort_as(other, 12, "Other"));
+        assert!(prefs.set_bp_library_sort_as(owner, 13, "Unrelated app"));
+        assert_eq!(prefs.bp_library_sort_as(other, 12), Some("Other"));
+        assert_eq!(prefs.bp_library_sort_as(owner, 12), Some("Red"));
+        assert_eq!(prefs.bp_library_sort_revision(owner), 3);
+        let max_name = "🚀".repeat(127);
+        assert_eq!(max_name.chars().count(), 127);
+        assert!(prefs.set_bp_library_sort_as(owner, 12, &max_name));
+        assert!(!prefs.set_bp_library_sort_as(owner, 12, &"🚀".repeat(128)));
+        for invalid in ["a\0b", "a\nb", "\t", "a\u{0085}b", "a\u{007f}b"] {
+            assert!(!prefs.set_bp_library_sort_as(owner, 12, invalid));
+        }
+        assert_eq!(prefs.bp_library_sort_as(owner, 12), Some(max_name.as_str()));
+        assert_eq!(prefs.bp_library_sort_revision(owner), 4);
+        assert!(prefs.set_bp_library_sort_as(owner, 12, "　 "));
+        assert!(prefs.set_bp_library_sort_as(owner, 13, ""));
+        assert!(!prefs.set_bp_library_sort_as(owner, 13, ""));
+        assert_eq!(prefs.bp_library_sort_names(owner), None);
+        assert_eq!(prefs.bp_library_sort_revision(owner), 6);
+        assert_eq!(prefs.bp_library_sort_revision(other), 1);
+        assert_eq!(prefs.bp_library_sort_as(other, 12), Some("Other"));
+        // The same runtime demo marker installed by SteamApp::new blocks
+        // both reading and mutation even when a nonzero owner is passed.
+        prefs.bp_library_sort_demo = true;
+        assert_eq!(prefs.bp_library_sort_names(other), None);
+        assert!(!prefs.set_bp_library_sort_as(other, 12, "demo"));
+        assert!(!prefs.set_bp_library_sort_as(other, 12, ""));
+        assert_eq!(prefs.bp_library_sort_revision(other), 0);
+        prefs.bp_library_sort_demo = false;
+        assert_eq!(prefs.bp_library_sort_as(other, 12), Some("Other"));
+        assert_eq!(prefs.bp_library_sort_revision(other), 1);
+    }
+
+    #[test]
+    fn w50_library_sort_aliases_roundtrip_and_sanitize_old_or_invalid_preferences() {
+        use crate::builtin::settings::AppFlags;
+        let mut prefs = Prefs::default();
+        assert!(prefs.set_bp_library_sort_as(1001, 12, "First"));
+        assert!(prefs.set_bp_library_sort_as(1002, 12, "Second"));
+        // Execute the actual ARM Prefs save-snapshot path against a pure
+        // in-memory fixture; no real profile or storage is opened.
+        #[derive(Default)]
+        struct PrivateStorage(std::collections::BTreeMap<String, String>);
+        impl eframe::Storage for PrivateStorage {
+            fn get_string(&self, key: &str) -> Option<String> { self.0.get(key).cloned() }
+            fn set_string(&mut self, key: &str, value: String) { self.0.insert(key.to_owned(), value); }
+            fn remove_string(&mut self, key: &str) { self.0.remove(key); }
+            fn flush(&mut self) {}
+        }
+        let mut storage = PrivateStorage::default();
+        prefs.with_save_snapshot(AppFlags::default(), true, |p| eframe::set_value(&mut storage, "prefs", p));
+        let saved = storage.0.get("prefs").unwrap();
+        assert!(!saved.contains("bp_library_sort_revisions"));
+        assert!(!saved.contains("bp_library_sort_demo"));
+        let mut restored: Prefs = eframe::get_value(&storage, "prefs").unwrap();
+        assert_eq!(restored.bp_library_sort_as(1001, 12), Some("First"));
+        assert_eq!(restored.bp_library_sort_as(1002, 12), Some("Second"));
+        assert_eq!(restored.bp_library_sort_revision(1001), 0);
+        assert!(restored.set_bp_library_sort_as(1001, 12, "Third"));
+        assert_eq!(restored.bp_library_sort_revision(1001), 1);
+        let malformed = serde_json::json!({
+            "bp_library_sort_names_by_owner": {
+                "0": {"12": "zero owner"},
+                "1001": {"0": "zero app", "12": "  Valid  ", "13": " ", "14": "a\nb", "15": "x".repeat(128)},
+                "1002": {"1": ""}
+            }
+        });
+        let sanitized: Prefs = serde_json::from_value(malformed).unwrap();
+        assert_eq!(sanitized.bp_library_sort_names(0), None);
+        assert_eq!(sanitized.bp_library_sort_names(1002), None);
+        assert_eq!(sanitized.bp_library_sort_names(1001).unwrap().len(), 1);
+        assert_eq!(sanitized.bp_library_sort_as(1001, 12), Some("Valid"));
+        let old: Prefs = serde_json::from_str(r#"{"zoom":1.25}"#).unwrap();
+        assert_eq!(old.zoom, 1.25);
+        assert_eq!(old.bp_library_sort_names(1001), None);
     }
 
     #[test]
