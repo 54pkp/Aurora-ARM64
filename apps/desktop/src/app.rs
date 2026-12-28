@@ -5536,6 +5536,12 @@ impl SteamApp {
         }
     }
 
+    // The self-drawn launcher slideshow only observes the existing real
+    // input clock; it never runs idle-power dim, sleep or restore actions.
+    pub(crate) fn screensaver_idle_secs(&self, now: std::time::Instant) -> u64 {
+        self.idle_power_state.idle_secs(now)
+    }
+
     pub(crate) fn on_user_input_activity(&mut self) {
         self.pending_policy_sleep = false;
         use crate::bigpicture::system::display_ergonomics::IdlePowerAction;
