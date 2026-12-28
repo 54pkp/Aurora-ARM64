@@ -8,6 +8,7 @@ use egui::{
 };
 use model::AppId;
 use std::time::Duration;
+use ui::widgets::{parse_sized, sized_url};
 
 #[path = "home_hero_custom.rs"]
 mod custom;
@@ -49,6 +50,7 @@ struct Scene {
     outgoing_zoom: f32,
     transition_direction: i8,
     preloaded: Option<String>,
+    failed_held_resize: Option<String>,
 }
 fn key() -> Id {
     Id::unique("steam-home-bigart-motion")
@@ -186,6 +188,24 @@ fn art_mesh(
     Some(mesh)
 }
 
+fn held_resize_uri(uri: &str, logical_size: egui::Vec2, density: f32) -> Option<String> {
+    let (source, cover, had_width, had_height) = parse_sized(uri)?;
+    if cover || !logical_size.is_finite() || logical_size.x <= 0.0 || logical_size.y <= 0.0 {
+        return None;
+    }
+    let demand = home_hero_uri(source, logical_size, density);
+    let (_, _, width, height) = parse_sized(&demand)?;
+    if width <= had_width && height <= had_height {
+        return None;
+    }
+    // On aspect-ratio changes retain the resident bucket in the other dimension.
+    Some(sized_url(source, vec2(width.max(had_width) as f32, height.max(had_height) as f32), false))
+}
+
+fn usable_hero_texture(texture: SizedTexture) -> bool {
+    texture.size.is_finite() && texture.size.x > texture.size.y && texture.size.y > 0.0
+}
+
 impl Scene {
     fn index(&self, cards: &[HomeCarouselCard], focus: Option<usize>) -> Option<usize> {
         focus
@@ -238,6 +258,31 @@ impl Scene {
         // Animated transitions may show outgoing art. A snap keeps it resident
         // for reuse, but neither its pixels nor its URI belong to the new focus.
         self.active.as_ref().filter(|art| animate || art.app == app)
+    }
+
+    fn refresh_held_resolution(&mut self, ctx: &Context, size: egui::Vec2) {
+        let Some(art) = self.active.as_mut().filter(|art| art._owner.is_none()) else {
+            self.failed_held_resize = None;
+            return;
+        };
+        let Some(uri) = held_resize_uri(&art.uri, size, ctx.pixels_per_point()) else {
+            self.failed_held_resize = None;
+            return;
+        };
+        if self.failed_held_resize.as_ref() == Some(&uri) {
+            return;
+        }
+        match ctx.try_load_texture(&uri, egui::TextureOptions::LINEAR, Default::default()) {
+            Ok(TexturePoll::Ready { texture }) if usable_hero_texture(texture) => {
+                // This is the same app/source and current bucket. Do not call
+                // present: that would retire a paused transition or its layer.
+                art.texture = texture;
+                art.uri = uri;
+                self.failed_held_resize = None;
+            }
+            Ok(TexturePoll::Pending { .. }) => self.failed_held_resize = None,
+            _ => self.failed_held_resize = Some(uri),
+        }
     }
 
     fn backdrop_uri(&self, picked: Option<String>) -> Option<String> {
@@ -324,9 +369,7 @@ pub(super) fn poll_urls(
             .try_load_texture(&uri, egui::TextureOptions::LINEAR, Default::default())
         {
             Ok(TexturePoll::Ready { texture })
-                if texture.size.is_finite()
-                    && texture.size.x > texture.size.y
-                    && texture.size.y > 0.0 =>
+                if usable_hero_texture(texture) =>
             {
                 return (Some(texture), Some(uri), false);
             }
@@ -428,13 +471,16 @@ pub(super) fn paint(
     }
     let elapsed = (now - scene.focused_at).max(0.0);
     let moving = animate && !hold;
-    // Non-card focus preserves the last decoded frame and its transform. If
-    // this visit has yet to load the selected art, only that art may be polled.
+    // Non-card focus preserves the decoded frame and its transform. A larger
+    // still-image bucket may replace only its pixels, without resuming motion.
+    // If selected art has yet to load, only that art may be polled.
     let frozen_resident =
         hold && same_selection && scene.active.as_ref().is_some_and(|a| a.app == app);
     let picked = if frozen_resident {
+        scene.refresh_held_resolution(ctx, rect.size());
         scene.active.as_ref().map(|a| a.uri.clone())
     } else {
+        scene.failed_held_resize = None;
         let (current, picked, pending) = poll(
             ui,
             rect,
@@ -541,6 +587,21 @@ pub(super) fn paint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w17_hero_held_bucket_grows_without_downgrading_the_other_axis() {
+        let source = "https://fixture.invalid/42/library_hero.jpg?lang=zh-CN";
+        let old = home_hero_uri(source, vec2(768.0, 512.0), 1.0);
+        for size in [vec2(767.0, 511.0), vec2(640.0, 320.0)] {
+            assert!(held_resize_uri(&old, size, 1.0).is_none());
+        }
+        let next = held_resize_uri(&old, vec2(790.0, 250.0), 1.0).unwrap();
+        assert_eq!(parse_sized(&next), Some((source, false, 1024, 512)));
+        let dense = held_resize_uri(&old, vec2(768.0, 512.0), 2.0).unwrap();
+        assert_eq!(parse_sized(&dense), Some((source, false, 1536, 1024)));
+        assert!(held_resize_uri("file:///fixture/42/library_hero.png",
+            vec2(1920.0, 1080.0), 2.0).is_none());
+    }
+
     #[test]
     fn w112_hero_switch_layers_follow_both_directions_without_a_500ms_tail() {
         for direction in [-1_i8, 1] {

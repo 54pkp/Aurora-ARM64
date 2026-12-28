@@ -2408,7 +2408,8 @@ fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State) -> Option<MenuAct
         action = Some(MenuAction::Page(Page::Broadcasts(owner, None)));
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if state.playing.is_none() && (state.online() || state.hub.news.values().any(Result::is_ok))
+    if state.playing.is_none() && (state.online() || state.hub.has_news(state.steam_id,
+        i18n::language().steam_name(), client::hub::NEWS_LIST, state.account == "demo"))
         && let Some(owner) = super::identity::viewer(state)
         && rows.menu_button(menu_id("community-news"), icons::NOTE, t!("News"), t!("Community"), false)
     {
