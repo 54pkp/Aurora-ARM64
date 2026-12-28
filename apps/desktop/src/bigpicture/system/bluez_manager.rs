@@ -40,6 +40,58 @@ pub struct BluetoothDeviceInfo {
     pub battery_pct: Option<u8>,
 }
 
+/// Exact BlueZ object observation for a settings action. A well-known bus
+/// name or reusable MAC alone cannot authorize a delayed write.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct BtDeviceWitness {
+    pub(crate) owner: String,
+    pub(crate) adapter: String,
+    pub(crate) adapter_address: String,
+    pub(crate) path: String,
+    pub(crate) mac: String,
+    pub(crate) address_type: String,
+    pub(crate) paired: bool,
+    pub(crate) connected: bool,
+}
+
+impl BtDeviceWitness {
+    pub(crate) fn same_object(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.adapter == other.adapter
+            && self.adapter_address == other.adapter_address && self.path == other.path
+            && self.mac == other.mac && self.address_type == other.address_type
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn select_current(&self, witnesses: Vec<Self>, exact_state: bool) -> Option<Self> {
+        let mut matching = witnesses.into_iter().filter(|w| w.mac == self.mac);
+        let current = matching.next()?;
+        (matching.next().is_none() && self.same_object(&current)
+            && (!exact_state || current == *self)).then_some(current)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w34_device_witness_admits_only_exact_prewrite_and_same_object_readback() {
+    let before = BtDeviceWitness {
+        owner: ":1.7".into(), adapter: "hci0".into(), adapter_address: "02:00:00:00:00:01".into(),
+        path: "/org/bluez/hci0/dev_02_00_00_00_00_02".into(), mac: "02:00:00:00:00:02".into(),
+        address_type: "public".into(), paired: true, connected: false,
+    };
+    assert_eq!(before.select_current(vec![before.clone()], true), Some(before.clone()));
+    assert!(before.select_current(vec![], true).is_none());
+    assert!(before.select_current(vec![before.clone(), before.clone()], true).is_none());
+    let mut after = before.clone();
+    after.connected = true;
+    assert!(before.select_current(vec![after.clone()], true).is_none());
+    assert_eq!(before.select_current(vec![after.clone()], false), Some(after.clone()));
+    after.owner = ":1.8".into();
+    assert!(before.select_current(vec![after.clone()], false).is_none());
+    after.owner = before.owner.clone();
+    after.adapter_address = "02:00:00:00:00:03".into();
+    assert!(before.select_current(vec![after], false).is_none());
+}
+
 /// Read-only snapshot of the local Bluetooth adapter (`hci0`) and its rfkill state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BluetoothAdapterState {
@@ -1328,7 +1380,11 @@ pub(crate) mod native {
     const PROPS: &str = "org.freedesktop.DBus.Properties";
 
     async fn objects(bus: &Connection) -> Result<Objects, String> {
-        let reply = bus.call_method(Some(SERVICE), "/", Some("org.freedesktop.DBus.ObjectManager"),
+        objects_from(bus, SERVICE).await
+    }
+
+    async fn objects_from(bus: &Connection, owner: &str) -> Result<Objects, String> {
+        let reply = bus.call_method(Some(owner), "/", Some("org.freedesktop.DBus.ObjectManager"),
             "GetManagedObjects", &()).await.map_err(|e| e.to_string())?;
         reply.body().deserialize().map_err(|e| e.to_string())
     }
@@ -1345,20 +1401,42 @@ pub(crate) mod native {
     }
 
     pub(crate) async fn snapshot(name: &str) -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>), String> {
-        let adapter = hci_path(name)?;
         let bus = Connection::system().await.map_err(|e| e.to_string())?;
-        let all = objects(&bus).await?;
+        let (adapter, devices, _) = bound_snapshot(&bus, name).await?;
+        Ok((adapter, devices))
+    }
+
+    pub(crate) async fn bound_snapshot(bus: &Connection, name: &str)
+        -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>, Vec<BtDeviceWitness>), String>
+    {
+        let adapter = hci_path(name)?;
+        let owner = bluez_owner(bus).await.map_err(|_| "Bluetooth daemon unavailable")?;
+        let all = objects_from(bus, owner.as_str()).await?;
         let adapter_props = all.iter().find(|(path, _)| path.as_str() == adapter.as_str())
             .and_then(|(_, interfaces)| interfaces.get(ADAPTER)).ok_or("Bluetooth controller unavailable")?;
         let flag = |p: &Properties, k: &str| p.get(k).and_then(|v| bool::try_from(v).ok());
         let powered = flag(adapter_props, "Powered").ok_or("Cannot read Bluetooth power state")?;
+        let adapter_address = adapter_props.get("Address").and_then(|v| <&str>::try_from(v).ok())
+            .and_then(|mac| normalize_mac(mac).ok());
         let mut devices = Vec::new();
+        let mut witnesses = Vec::new();
         for (path, interfaces) in &all {
             let Some(p) = interfaces.get(DEVICE) else { continue };
             let Some(mac) = p.get("Address").and_then(|v| <&str>::try_from(v).ok()) else { continue };
             if device_path(&adapter, mac).as_deref() != Ok(path.as_str()) { continue; }
             let Some(paired) = flag(p, "Paired") else { continue };
             let Some(connected) = flag(p, "Connected") else { continue };
+            // Preserve read-only device visibility even if identity metadata is
+            // incomplete, but don't issue a write ticket for that device.
+            let address_type = p.get("AddressType").and_then(|v| <&str>::try_from(v).ok())
+                .filter(|kind| matches!(*kind, "public" | "random"));
+            let on_adapter = p.get("Adapter").and_then(|v| <&zbus::zvariant::ObjectPath<'_>>::try_from(v).ok())
+                .is_some_and(|path| path.as_str() == adapter.as_str());
+            if let (Some(adapter_address), Some(address_type), true) = (&adapter_address, address_type, on_adapter) {
+                witnesses.push(BtDeviceWitness { owner: owner.as_str().into(), adapter: name.into(),
+                    adapter_address: adapter_address.clone(), path: path.as_str().into(),
+                    mac: mac.to_ascii_uppercase(), address_type: address_type.into(), paired, connected });
+            }
             let name = ["Alias","Name"].into_iter().find_map(|k| p.get(k).and_then(|v| <&str>::try_from(v).ok()))
                 .unwrap_or(mac).to_owned();
             let battery_pct = interfaces.get("org.bluez.Battery1").and_then(|b| b.get("Percentage"))
@@ -1367,7 +1445,10 @@ pub(crate) mod native {
                 rssi: p.get("RSSI").and_then(|v| i16::try_from(v).ok()), battery_pct });
         }
         devices.sort_by(cmp_devices_for_game_mode);
-        Ok((BluetoothAdapterState { powered, ..Default::default() }, devices))
+        if bluez_owner(bus).await.ok().as_ref().map(|current| current.as_str()) != Some(owner.as_str()) {
+            return Err("Bluetooth daemon changed during observation".into());
+        }
+        Ok((BluetoothAdapterState { powered, ..Default::default() }, devices, witnesses))
     }
 
     async fn check_prop(bus: &Connection, path: &str, intf: &str, key: &str, want: bool) -> Result<(), String> {
@@ -1473,7 +1554,8 @@ pub(crate) mod native {
         }
     }
 
-    pub(crate) async fn pair_device_with_agent(name: &str, session: Arc<BtPairSession>, ctx: egui::Context) -> Result<(), String> {
+    pub(crate) async fn pair_device_with_agent(name: &str, session: Arc<BtPairSession>, ctx: egui::Context,
+        expected: &BtDeviceWitness) -> Result<BtDeviceWitness, String> {
         static NEXT_AGENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let agent = format!("/org/aurora/bluez_agent/{}_{}", std::process::id(), NEXT_AGENT.fetch_add(1, AtomicOrdering::Relaxed));
         // A dropped future (caller timeout, suspend, adapter loss) must also
@@ -1489,9 +1571,11 @@ pub(crate) mod native {
         let device = device_path(&hci_path(name)?, &session.mac)?;
         // Dedicated sender: dropping the future cannot leave a process-wide agent registered.
         let bus = Connection::system().await.map_err(|e| e.to_string())?;
-        let owner_reply = bus.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"), "GetNameOwner", &(SERVICE,)).await.map_err(|e| e.to_string())?;
-        let owner: zbus::names::OwnedUniqueName = owner_reply.body().deserialize().map_err(|e| e.to_string())?;
+        let owner = bluez_owner(&bus).await.map_err(|_| "Bluetooth daemon unavailable")?;
+        if owner.as_str() != expected.owner || device != expected.path || expected.paired || expected.connected {
+            return Err("Bluetooth pairing target changed".into());
+        }
+        require_device(&bus, name, expected, true).await?;
         let path = OwnedObjectPath::try_from(agent.as_str()).map_err(|e| e.to_string())?;
         bus.object_server().at(agent.as_str(), PairAgent { unregistering: unregistering.clone(), binding: PairBinding { owner: owner.as_str().into(), device: device.clone() },
             session: session.clone(), ctx }).await.map_err(|e| e.to_string())?;
@@ -1499,6 +1583,7 @@ pub(crate) mod native {
         bus.call_method(Some(owner.as_str()), "/org/bluez", Some(MGR), "RegisterAgent",
             &(&path, "KeyboardDisplay")).await.map_err(|e| e.to_string())?;
         let pair = async {
+            require_device(&bus, name, expected, true).await?;
             if !session.active() { return Err("Pairing canceled".to_owned()); }
             bus.call_method(Some(owner.as_str()), device.as_str(), Some(DEVICE), "Pair", &()).await
                 .map_err(|_| "Bluetooth pairing did not complete".to_owned())?;
@@ -1537,7 +1622,46 @@ pub(crate) mod native {
         result?;
         unregister.map_err(|_| "Bluetooth agent cleanup timed out".to_owned())?.map_err(|e| e.to_string())?;
         check_prop_from(&bus, owner.as_str(), &device, DEVICE, "Paired", true).await?;
+        let current = require_device(&bus, name, expected, false).await?;
+        if !current.paired { return Err("Bluetooth pairing target changed".into()); }
         cleanup.armed = false;
+        Ok(current)
+    }
+
+    async fn require_device(bus: &Connection, name: &str, expected: &BtDeviceWitness,
+        exact_state: bool) -> Result<BtDeviceWitness, String> {
+        let (adapter, _, witnesses) = bound_snapshot(bus, name).await?;
+        if !adapter.powered { return Err("Bluetooth controller unavailable".into()); }
+        expected.select_current(witnesses, exact_state)
+            .ok_or_else(|| "Bluetooth device target changed or unavailable".into())
+    }
+
+    /// One write and its readback pinned to the observed daemon and object.
+    pub(crate) async fn bound_device_action(bus: &Connection, name: &str,
+        cmd: &ArgvCommand, expected: &BtDeviceWitness) -> Result<(), String> {
+        validate_safe_radio_command(cmd, &[]).map_err(|e| e.to_string())?;
+        if cmd.program != "bluetoothctl" || cmd.args.len() != 2 || cmd.args[1] != expected.mac {
+            return Err("Invalid Bluetooth operation".into());
+        }
+        // Pairing may have established the connection already; confirm the
+        // exact returned object once more rather than issue a redundant write.
+        if cmd.args[0] == "connect" && expected.paired && expected.connected {
+            require_device(bus, name, expected, true).await?;
+            return Ok(());
+        }
+        let (method, want) = match cmd.args[0].as_str() {
+            "connect" if expected.paired && !expected.connected => ("Connect", true),
+            "disconnect" if expected.connected => ("Disconnect", false),
+            _ => return Err("Bluetooth device action changed".into()),
+        };
+        require_device(bus, name, expected, true).await?;
+        bus.call_method(Some(expected.owner.as_str()), expected.path.as_str(), Some(DEVICE), method, &())
+            .await.map_err(|e| e.to_string())?;
+        check_prop_from(bus, &expected.owner, &expected.path, DEVICE, "Connected", want).await?;
+        let current = require_device(bus, name, expected, false).await?;
+        if current.connected != want || current.paired != expected.paired {
+            return Err("BlueZ did not confirm the selected device state".into());
+        }
         Ok(())
     }
 

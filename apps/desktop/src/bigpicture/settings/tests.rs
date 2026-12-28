@@ -1075,7 +1075,7 @@ fn m5_bluetooth_overview_host_a_enters_and_one_b_restores_exact_root_state() {
 }
 
 #[test]
-fn m5_bluetooth_overview_host_painter_does_not_consume_worker_or_invent_observations() {
+fn m5_bluetooth_overview_host_painter_drains_inherited_probe_without_inventing_observations() {
     let ctx = egui::Context::default();
     let mut bp = virtual_bluetooth_overview_root(&ctx);
     virtual_bluetooth_overview_enter(&ctx, &mut bp);
@@ -1092,7 +1092,8 @@ fn m5_bluetooth_overview_host_painter_does_not_consume_worker_or_invent_observat
         ..Default::default()
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    tx.send(BluetoothProbeSnapshot::default()).unwrap();
+    let captured_at = now + Duration::from_secs(1);
+    tx.send(BluetoothProbeSnapshot { sampled_at: Some(captured_at), ..sample.clone() }).unwrap();
     bp.settings.bt_cache = Some((now, sample));
     assert_eq!(bluetooth_overview::project(bluetooth_overview_cache(&bp.settings, now), now).paired, Some(1));
     let aged = now + Duration::from_secs(7);
@@ -1109,7 +1110,9 @@ fn m5_bluetooth_overview_host_painter_does_not_consume_worker_or_invent_observat
         egui::RawInput { screen_rect: Some(screen), ..Default::default() },
         |ui| {
             bp.focus.begin(ui, None, false);
-            assert!(show_bluetooth_overview(&mut bp, ui, screen, 20.0, 1.0, now));
+            // A previously started non-scanning read completes late. Its
+            // original stamp, rather than this delivery time, decides expiry.
+            assert!(show_bluetooth_overview(&mut bp, ui, screen, 20.0, 1.0, now + Duration::from_secs(8)));
         },
     );
     fn has_text(shape: &egui::Shape, value: &str) -> bool {
@@ -1124,9 +1127,9 @@ fn m5_bluetooth_overview_host_painter_does_not_consume_worker_or_invent_observat
     assert!(!output.shapes.iter().any(|shape| has_text(&shape.shape, "02:00:00:00:00:11")
         || has_text(&shape.shape, "Synthetic hidden Bluetooth identity")));
     output.textures_delta.clear();
-    assert_eq!(bp.settings.bt_cache.as_ref().unwrap().0, now);
+    assert_eq!(bp.settings.bt_cache.as_ref().unwrap().0, captured_at);
     assert!(bp.settings.bt_scan.is_none());
-    assert!(!bp.settings.bt_rx.as_ref().unwrap().try_recv().unwrap().available);
+    assert!(bp.settings.bt_rx.is_none());
 
     let back_pos = ctx.read_response(bluetooth_overview::back_id()).expect("real Back rect").rect.center();
     for pressed in [true, false] {
@@ -1138,7 +1141,7 @@ fn m5_bluetooth_overview_host_painter_does_not_consume_worker_or_invent_observat
             ..Default::default()
         }, |ui| {
             bp.focus.begin(ui, None, false);
-            assert!(show_bluetooth_overview(&mut bp, ui, screen, 20.0, 1.0, now));
+            assert!(show_bluetooth_overview(&mut bp, ui, screen, 20.0, 1.0, now + Duration::from_secs(8)));
         });
         output.textures_delta.clear();
     }
