@@ -2481,7 +2481,20 @@ fn drain_bluetooth_root_probe(bp: &mut BigPicture, now: Instant) {
         snap.devices.iter().filter_map(|d| BtRowTicket::capture(snap, &d.mac, *at))
             .find(|ticket| ticket.id() == id)
     });
+    let focused_forget = bp.focus.current.and_then(|id| {
+        let (at, snap) = bp.settings.bt_cache.as_ref()?;
+        snap.devices.iter().filter_map(|d| bt_forget_device(snap, &d.mac, *at))
+            .find(|device| device.id() == id)
+    });
     if drain_bluetooth_probe(&mut bp.settings, || now.max(Instant::now())).is_some() {
+        if let Some(old) = focused_forget {
+            let new = bp.settings.bt_cache.as_ref()
+                .and_then(|(at, snap)| bt_forget_device(snap, &old.row.target.mac, *at));
+            let id = new.filter(|new| old.row.same_state(&new.row) && old.name == new.name)
+                .map(|new| new.id()).unwrap_or_else(bt_forget_refresh_origin);
+            bp.focus.current = Some(id);
+            bp.settings.last_focus = Some(id);
+        }
         if let Some(old) = focused {
             let new = bp.settings.bt_cache.as_ref().and_then(|(at, snap)| BtRowTicket::capture(snap, &old.target.mac, *at));
             if let Some(new) = new.filter(|new| old.same_state(new)) {
@@ -2495,26 +2508,23 @@ fn drain_bluetooth_root_probe(bp: &mut BigPicture, now: Instant) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BtForgetDevice {
-    mac: String,
+    row: BtRowTicket,
     name: String,
-    connected: bool,
-    adapter: String,
-    controller: Option<(u32, String)>,
 }
 
-// A paired, unique current address on the same usable adapter, not a row index.
-fn bt_forget_device(snap: &BluetoothProbeSnapshot, mac: &str) -> Option<BtForgetDevice> {
-    if !snap.available || !snap.adapter.powered || snap.adapter.hard_blocked { return None; }
-    let mac = bluez_manager::normalize_mac(mac).ok()?;
-    let mut matching = snap.devices.iter().filter(|d| d.mac.eq_ignore_ascii_case(&mac));
-    let device = matching.next()?;
-    if !device.paired || matching.next().is_some() { return None; }
-    let controller = bluez_manager::find_bluetooth_rfkill(&snap.rfkill);
-    if controller.is_some_and(|e| e.soft_blocked || e.hard_blocked) { return None; }
-    let adapter = controller.map_or(bluez_manager::DEFAULT_ADAPTER, |e| e.name.as_str());
-    if !bluez_manager::is_valid_hci_adapter(adapter) { return None; }
-    Some(BtForgetDevice { mac, name: device.name.clone(), connected: device.connected,
-        adapter: adapter.into(), controller: controller.map(|e| (e.index, e.name.clone())) })
+impl BtForgetDevice {
+    fn key(&self) -> String { format!("bt-forget-{}", self.row.key()) }
+
+    fn id(&self) -> Id { Id::unique(("bp-set-row", BLUETOOTH, self.key().as_str())) }
+}
+
+// The gesture belongs to the exact rendered device and publication, never to
+// a fresh lookup of a MAC which could now describe a different object.
+fn bt_forget_device(snap: &BluetoothProbeSnapshot, mac: &str, at: Instant) -> Option<BtForgetDevice> {
+    let row = BtRowTicket::capture(snap, mac, at)?;
+    if !row.target.paired { return None; }
+    let dev = snap.devices.iter().find(|d| d.mac.eq_ignore_ascii_case(&row.target.mac))?;
+    Some(BtForgetDevice { row, name: dev.name.clone() })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2558,7 +2568,7 @@ impl BtForgetConfirm {
     fn same_generation(&self, cache: Option<&(Instant, BluetoothProbeSnapshot)>, scope: BtForgetScope, now: Instant) -> bool {
         self.scope == scope && cache.is_some_and(|(at, snap)| *at == self.generation
             && now.checked_duration_since(*at).is_some_and(|age| age < BT_FORGET_TTL)
-            && bt_forget_device(snap, &self.device.mac).as_ref() == Some(&self.device))
+            && bt_forget_device(snap, &self.device.row.target.mac, *at).as_ref() == Some(&self.device))
     }
 }
 
@@ -2583,18 +2593,23 @@ fn bt_forget_scope_open(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool
 
 fn bt_forget_refresh_origin() -> Id { Id::unique(("bp-set-row", BLUETOOTH, BT_REFRESH_KEY)) }
 
-fn open_bt_forget(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, mac: &str) {
-    // No mutation on the first press. Bind current observation and exact address.
+fn open_bt_forget(
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+    device: BtForgetDevice, scope: BtForgetScope,
+) {
+    // No mutation on the first press. Refuse to retarget a stale rendered row.
     bp.settings.bt_forget_confirm = None;
-    let Some((at, device)) = bp.settings.bt_cache.as_ref().and_then(|(at, snap)|
-        (at.elapsed() < BT_FORGET_TTL).then(|| bt_forget_device(snap, mac)).flatten().map(|device| (*at, device)))
-        .filter(|_| bt_forget_scope_open(bp, f, ctx)) else {
+    if !bt_forget_scope_open(bp, f, ctx) {
         f.actions.push(Action::Toast(t!("Another Bluetooth change is pending").into()));
         return;
-    };
-    let origin = Id::unique(("bp-set-row", BLUETOOTH, format!("bt-forget-{}", device.mac).as_str()));
-    bp.settings.bt_forget_confirm = Some(BtForgetConfirm { device, generation: at,
-        scope: BtForgetScope::current(bp, f, ctx), origin, input: BtForgetInput::default() });
+    }
+    let modal = BtForgetConfirm { generation: device.row.observed_at, origin: device.id(),
+        device, scope, input: BtForgetInput::default() };
+    if !modal.same_generation(bp.settings.bt_cache.as_ref(), BtForgetScope::current(bp, f, ctx), Instant::now()) {
+        f.actions.push(Action::Toast(t!("Bluetooth unavailable").into()));
+        return;
+    }
+    bp.settings.bt_forget_confirm = Some(modal);
     bp.focus.take_press();
     ctx.request_repaint();
 }
@@ -2633,7 +2648,7 @@ fn show_bt_forget_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool
     let row = |frac: f32| pos2(card.center().x, card.top() + frac * card.height());
     let title = format!("{} · {}", t!("Forget"), modal.device.name.chars().filter(|c| !c.is_control()).take(80).collect::<String>());
     paint::line(&p, row(0.20), Align2::CENTER_CENTER, &title, w::font_semibold(23. * s), fg, card.width() * 0.92);
-    paint::line(&p, row(0.44), Align2::CENTER_CENTER, &modal.device.mac, w::font(17. * s), fg, card.width() * 0.92);
+    paint::line(&p, row(0.44), Align2::CENTER_CENTER, &modal.device.row.target.mac, w::font(17. * s), fg, card.width() * 0.92);
     let button = |x: f32| Rect::from_center_size(pos2(card.left() + card.width() * x, row(0.77).y),
         vec2(card.width() * 0.42, card.height() * 0.22));
     let cancel_rect = button(0.26); let confirm_rect = button(0.74);
@@ -2662,7 +2677,7 @@ fn show_bt_forget_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> bool
         if bt_forget_scope_open(bp, f, ctx) && modal.same_generation(bp.settings.bt_cache.as_ref(),
             BtForgetScope::current(bp, f, ctx), Instant::now()) {
             let rfkill = bp.settings.bt_cache.as_ref().map(|(_, snap)| snap.rfkill.clone()).unwrap_or_default();
-            if let Ok(cmd) = bluez_manager::build_remove_forget_cmd(&modal.device.mac) {
+            if let Ok(cmd) = bluez_manager::build_remove_forget_cmd(&modal.device.row.target.mac) {
                 bp.settings.bt_cache = None; bp.settings.bt_rx = None;
                 spawn_bt_job(f, ctx.clone(), vec![cmd], rfkill, None, Some(modal.device), None);
             }
@@ -2685,18 +2700,23 @@ mod w25_bt_forget_tests {
         assert!(!bt_forget_writer_available());
     }
 
-    fn fixture() -> BluetoothProbeSnapshot {
+    fn fixture(at: Instant) -> BluetoothProbeSnapshot {
         BluetoothProbeSnapshot { available: true,
             adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },
             devices: vec![bluez_manager::BluetoothDeviceInfo { mac: "AA:BB:CC:DD:EE:FF".into(),
                 name: "Fixture".into(), paired: true, connected: true, rssi: None, battery_pct: None }],
-            rfkill: vec![], ..Default::default()
+            rfkill: vec![], sampled_at: Some(at),
+            witnesses: vec![bluez_manager::BtDeviceWitness {
+                owner: ":1.7".into(), adapter: "hci0".into(), adapter_address: "00:11:22:33:44:55".into(),
+                path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".into(), mac: "AA:BB:CC:DD:EE:FF".into(),
+                address_type: "public".into(), paired: true, connected: true,
+            }],
         }
     }
     #[test]
     fn w25_forget_same_generation_exact_unique_address_and_disconnect() {
-        let now = Instant::now(); let mut snap = fixture();
-        let device = bt_forget_device(&snap, "aa:bb:cc:dd:ee:ff").unwrap();
+        let now = Instant::now(); let mut snap = fixture(now);
+        let device = bt_forget_device(&snap, "aa:bb:cc:dd:ee:ff", now).unwrap();
         let scope = BtForgetScope { page_epoch: 1, viewport: egui::ViewportId::ROOT,
             owner: Some(7), login_epoch: 2, online: true };
         let modal = BtForgetConfirm { device, generation: now, scope, origin: Id::new("fixture"), input: Default::default() };
@@ -2704,16 +2724,53 @@ mod w25_bt_forget_tests {
         assert!(!modal.same_generation(Some(&(now + Duration::from_millis(1), snap.clone())), scope, now));
         assert!(!modal.same_generation(Some(&(now, snap.clone())), BtForgetScope { login_epoch: 3, ..scope }, now));
         assert!(!modal.same_generation(Some(&(now, snap.clone())), scope, now + BT_FORGET_TTL));
-        assert!(bt_forget_device(&snap, "AA:BB:CC:DD:EE:00").is_none());
+        assert!(bt_forget_device(&snap, "AA:BB:CC:DD:EE:00", now).is_none());
         snap.devices[0].connected = false;
         assert!(!modal.same_generation(Some(&(now, snap.clone())), scope, now));
         snap.devices[0].connected = true; snap.devices.push(snap.devices[0].clone());
-        assert!(bt_forget_device(&snap, "AA:BB:CC:DD:EE:FF").is_none());
+        assert!(bt_forget_device(&snap, "AA:BB:CC:DD:EE:FF", now).is_none());
         snap.devices.pop(); snap.devices[0].paired = false;
-        assert!(bt_forget_device(&snap, "AA:BB:CC:DD:EE:FF").is_none());
+        assert!(bt_forget_device(&snap, "AA:BB:CC:DD:EE:FF", now).is_none());
         snap.devices[0].paired = true; snap.available = false;
-        assert!(bt_forget_device(&snap, "AA:BB:CC:DD:EE:FF").is_none());
+        assert!(bt_forget_device(&snap, "AA:BB:CC:DD:EE:FF", now).is_none());
     }
+    #[test]
+    fn w41_forget_modal_rejects_replacement_owner_path_controller_type_and_duplicate_witness() {
+        let at = Instant::now();
+        let snap = fixture(at);
+        let mac = "AA:BB:CC:DD:EE:FF";
+        let device = bt_forget_device(&snap, mac, at).unwrap();
+        let scope = BtForgetScope { page_epoch: 1, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        let origin = device.id();
+        let modal = BtForgetConfirm { device, generation: at, scope, origin, input: Default::default() };
+        let changes: [fn(&mut bluez_manager::BtDeviceWitness); 6] = [
+            |w| w.owner = ":1.8".into(),
+            |w| w.adapter = "hci1".into(),
+            |w| w.adapter_address = "00:11:22:33:44:66".into(),
+            |w| w.path.push_str("_replaced"),
+            |w| w.address_type = "random".into(),
+            |w| w.connected = false,
+        ];
+        for change in changes {
+            let mut replaced = snap.clone();
+            change(&mut replaced.witnesses[0]);
+            assert!(!modal.same_generation(Some(&(at, replaced)), scope, at));
+        }
+        let mut incomplete = snap.clone();
+        incomplete.witnesses.clear();
+        assert!(bt_forget_device(&incomplete, mac, at).is_none());
+        let mut duplicate = snap.clone();
+        duplicate.witnesses.push(snap.witnesses[0].clone());
+        assert!(bt_forget_device(&duplicate, mac, at).is_none());
+        let mut refreshed = snap;
+        let new_at = at + Duration::from_millis(1);
+        refreshed.sampled_at = Some(new_at);
+        let new = bt_forget_device(&refreshed, mac, new_at).unwrap();
+        assert_ne!(new.id(), modal.origin);
+        assert!(!modal.same_generation(Some(&(new_at, refreshed)), scope, new_at));
+    }
+
     #[test]
     fn w25_forget_first_gesture_cannot_confirm_and_ticket_consumed_once() {
         let mut input = BtForgetInput::default();
@@ -2726,8 +2783,9 @@ mod w25_bt_forget_tests {
         assert!(!input.confirm(false, false, false, false, false, true, false));
         assert!(!input.confirm(false, false, true, true, false, true, false));
         assert!(input.confirm(true, false, false, false, true, true, true));
-        let mut ticket = Some(bt_forget_device(&fixture(), "AA:BB:CC:DD:EE:FF").unwrap());
-        let cmd = ticket.take().map(|d| bluez_manager::build_remove_forget_cmd(&d.mac).unwrap());
+        let now = Instant::now();
+        let mut ticket = Some(bt_forget_device(&fixture(now), "AA:BB:CC:DD:EE:FF", now).unwrap());
+        let cmd = ticket.take().map(|d| bluez_manager::build_remove_forget_cmd(&d.row.target.mac).unwrap());
         assert!(matches!(cmd, Some(c) if c.args == ["remove", "AA:BB:CC:DD:EE:FF"]));
         assert!(ticket.take().is_none());
     }
@@ -2953,15 +3011,19 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 }),
             });
             if dev.paired {
-                let forget_mac = dev.mac.clone();
-                out.push(Row::Button {
-                    key: format!("bt-forget-{forget_mac}"),
-                    icon: icons::TRASH,
-                    label: format!("{} · {}", t!("Forget"), dev.name),
-                    danger: true,
-                    checked: false,
-                    act: act(move |bp, f, ctx| open_bt_forget(bp, f, ctx, &forget_mac)),
-                });
+                let label = format!("{} · {}", t!("Forget"), dev.name);
+                if let Some(device) = sample_at.and_then(|at| bt_forget_device(&snap, &dev.mac, at)) {
+                    out.push(Row::Button {
+                        key: device.key(),
+                        icon: icons::TRASH,
+                        label,
+                        danger: true,
+                        checked: false,
+                        act: act(move |bp, f, ctx| open_bt_forget(bp, f, ctx, device, scope)),
+                    });
+                } else {
+                    out.push(Row::Info { label, value: t!("Bluetooth unavailable").into() });
+                }
             }
         }
     }
@@ -4649,12 +4711,25 @@ fn spawn_bt_job(
             let bus = zbus::Connection::system().await.map_err(|e| e.to_string())?;
             let name = bluez_manager::find_bluetooth_rfkill(&rfkill_entries)
                 .map_or(bluez_manager::DEFAULT_ADAPTER, |entry| entry.name.as_str());
-            // Destructive remove requires a consumed confirmation ticket and one
-            // exact argv. Verify the current adapter and paired target again
-            // under the same writer lock before the native single write.
-            let removes = cmds.iter().any(|cmd| cmd.args.first().is_some_and(|v| v == "remove"));
+            // Destructive removal is never an ordinary argv action. Under the
+            // shared writer lock, preserve the actual user-confirmed identity.
+            if let Some(expected) = forget.as_ref() {
+                let binding = &expected.row;
+                let command = bluez_manager::build_remove_forget_cmd(&binding.target.mac).map_err(|e| e.to_string())?;
+                let expires = binding.observed_at + BT_FORGET_TTL;
+                if pair.is_some() || device.is_some() || cmds.len() != 1 || cmds.first() != Some(&command)
+                    || binding.target.adapter != name || !binding.target.paired
+                    || Instant::now() >= expires
+                    || bt_controller(&read_rfkill().await) != Some(binding.controller.clone()) {
+                    return Err("Bluetooth forget target changed or unavailable".into());
+                }
+                return bluez_manager::native::bound_forget(&bus, name, &binding.target, expires).await;
+            }
+            if cmds.iter().any(|cmd| cmd.args.first().is_some_and(|v| v == "remove")) {
+                return Err("Bluetooth forget requires confirmation".into());
+            }
             let mut target = if let Some((ticket, max_age)) = device.as_ref() {
-                if forget.is_some() || pair.is_some() != ticket.mode.needs_pair_session()
+                if pair.is_some() != ticket.mode.needs_pair_session()
                     || ticket.target.adapter != name || !ticket.fresh(Instant::now(), *max_age)
                     || ticket.mode.commands(&ticket.target.mac).map_err(|e| e.to_string())? != cmds
                     || bt_controller(&read_rfkill().await) != Some(ticket.controller.clone()) {
@@ -4666,17 +4741,6 @@ fn spawn_bt_job(
                 matches!(verb.as_str(), "connect" | "disconnect" | "pair"))) {
                 return Err("Bluetooth device action requires a current observation".into());
             }
-            if let Some(expected) = forget.as_ref() {
-                if pair.is_some() || cmds.len() != 1 || cmds[0] != bluez_manager::build_remove_forget_cmd(&expected.mac).map_err(|e| e.to_string())?
-                    || expected.adapter != name { return Err("Bluetooth forget target changed".into()); }
-                let rfkill = read_rfkill().await;
-                let (mut adapter, devices) = bluez_manager::native::snapshot(name).await?;
-                bluez_manager::apply_bluetooth_rfkill(&mut adapter, &rfkill);
-                let fresh = BluetoothProbeSnapshot { adapter, devices, rfkill, available: true, ..Default::default() };
-                if bt_forget_device(&fresh, &expected.mac).as_ref() != Some(expected) {
-                    return Err("Bluetooth forget target changed or unavailable".into());
-                }
-            } else if removes { return Err("Bluetooth forget requires confirmation".into()); }
             for cmd in cmds {
                 bluez_manager::validate_safe_radio_command(&cmd, &rfkill_entries).map_err(|e| e.to_string())?;
                 if cmd.program == "rfkill" {

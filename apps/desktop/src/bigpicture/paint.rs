@@ -745,19 +745,22 @@ pub fn bar(ui: &Ui, t: &Theme, rect: Rect, value: f32, animate: bool) {
 }
 
 /// Static, battery-friendly loading placeholder for Big Picture (never spins an idle 30fps loop).
-pub fn skeleton(ui: &Ui, t: &Theme, rect: Rect, r: CornerRadius) {
-    let steam = is_steam_skin_ctx(ui.ctx());
-    let base = if steam { SpPalette::GREYNEUTRAL_5 } else { t.surface };
-    let hi = if steam {
-        SpPalette::GREYNEUTRAL_7.gamma_multiply(0.55)
-    } else {
-        t.surface_hover.gamma_multiply(0.55)
-    };
-    let lo = if steam {
-        SpPalette::GREYNEUTRAL_5.gamma_multiply(0.85)
-    } else {
-        t.surface.gamma_multiply(0.85)
-    };
+pub fn skeleton(ui: &Ui, _t: &Theme, rect: Rect, r: CornerRadius) {
+    #[cfg(test)]
+    if !is_steam_skin_ctx(ui.ctx()) {
+        paint_skeleton(
+            ui, rect, r, _t.surface, _t.surface_hover.gamma_multiply(0.55),
+            _t.surface.gamma_multiply(0.85),
+        );
+        return;
+    }
+    paint_skeleton(
+        ui, rect, r, SpPalette::GREYNEUTRAL_5,
+        SpPalette::GREYNEUTRAL_7.gamma_multiply(0.55), SpPalette::GREYNEUTRAL_5.gamma_multiply(0.85),
+    );
+}
+
+fn paint_skeleton(ui: &Ui, rect: Rect, r: CornerRadius, base: Color32, hi: Color32, lo: Color32) {
     ui.painter().rect_filled(rect, r, base);
     let inner = rect.shrink(1.0);
     if inner.is_positive() {
@@ -1287,6 +1290,24 @@ mod tests {
         });
         nan_out.textures_delta.clear();
         assert!(nan_out.shapes.is_empty(), "non-finite sample/rect must emit zero shapes");
+    }
+
+    #[test]
+    fn legacy_persisted_skin_cannot_select_legacy_skeleton_paint() {
+        use crate::bigpicture::steam_skin_switch::{SkinPreferenceStore, publish_active_skin};
+
+        let ctx = egui::Context::default();
+        let old = SkinPreferenceStore::from_json(r#"{"active_skin":"aurora_default"}"#).unwrap();
+        publish_active_skin(&ctx, old.active_skin());
+        let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 200.0));
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 40.0));
+        let theme = Theme::daylight();
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| skeleton(ui, &theme, rect, CornerRadius::same(10)));
+        assert!(out.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Rect(s) => s.rect == rect && s.fill == SpPalette::GREYNEUTRAL_5,
+            _ => false,
+        }));
     }
 
     #[test]

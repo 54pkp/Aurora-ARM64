@@ -1,13 +1,7 @@
-//! Stage-3 Steam Game Mode skin switcher & integration facade for Big Picture.
+//! Steam Game Mode selection and scoped style for Big Picture.
 //!
-//! Self-contained module providing:
-//! - [`ActiveSkin`] (`AuroraDefault` / `SteamGameMode`).
-//! - [`SkinPreferenceStore`] with clean JSON serialization and live switching
-//!   without restarting the client.
-//! - [`SkinStylePatch`] transforming [`egui::Visuals`] & [`egui::Spacing`] for
-//!   Steam Game Mode and restoring the exact baseline on switch-back
-//!   (idempotent, zero visual drift).
-//! - [`SteamSkinSwitcher`] coordinating preference state and live `egui` style patching.
+//! Legacy persisted input is migrated on decode. Desktop style restoration
+//! uses a snapshot, not an alternative Game Mode skin.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,14 +16,30 @@ pub(crate) const SKIN_PREFERENCE_SCHEMA_VERSION: u32 = 1;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActiveSkin {
-    /// Aurora's native Big Picture theme (retained for unit-test isolation only).
-    AuroraDefault,
-    /// Valve SteamOS / Steam Deck Game Mode visual skin (sole canonical default).
+    /// Distinct compatibility token, never a live production selection.
+    #[doc(hidden)]
+    #[serde(rename = "aurora_default", skip_deserializing)]
+    #[cfg_attr(not(test), serde(skip_serializing))]
+    LegacyCompatibility,
+    /// Valve SteamOS / Steam Deck Game Mode visual skin (sole runtime selection).
     #[default]
+    #[serde(alias = "aurora_default")]
     SteamGameMode,
 }
 
 impl ActiveSkin {
+    /// Preserve older callers and fixture matching until their migration.
+    /// Keep the token distinct: the Decky adapter matches it before Steam.
+    #[allow(non_upper_case_globals)]
+    pub const AuroraDefault: Self = Self::LegacyCompatibility;
+
+    const fn canonical_game_mode(self) -> Self {
+        match self {
+            Self::LegacyCompatibility => Self::SteamGameMode,
+            Self::SteamGameMode => self,
+        }
+    }
+
     /// Legacy visual regression fixtures only; production has no skin selector.
     #[cfg(test)]
     pub const ALL: [Self; 2] = [Self::AuroraDefault, Self::SteamGameMode];
@@ -39,50 +49,54 @@ impl ActiveSkin {
         matches!(self, Self::SteamGameMode)
     }
 
-    /// Returns `true` when Aurora's default skin is active.
+    /// Returns true when the explicit legacy visual fixture is active.
+    #[cfg(test)]
     pub const fn is_aurora_default(self) -> bool {
-        matches!(self, Self::AuroraDefault)
+        matches!(self, Self::LegacyCompatibility)
     }
 
-    /// Compatibility accessors keep the same const API as the language selector.
+    /// Legacy fixture description.
+    #[cfg(test)]
     pub const fn description_zh_cn(self) -> &'static str {
         self.description_for_lang(i18n::Lang::SimplifiedChinese)
     }
 
-    /// English source copy.
+    /// English source copy for fixtures.
+    #[cfg(test)]
     pub const fn description_en(self) -> &'static str {
         self.description_for_lang(i18n::Lang::English)
     }
 
-    /// Resolve a skin description without changing the process-wide UI language.
+    /// Resolve a fixture description without changing the process-wide UI language.
+    #[cfg(test)]
     pub const fn description_for_lang(self, lang: i18n::Lang) -> &'static str {
         use crate::bigpicture::system::accessibility::const_label;
         match self {
-            Self::AuroraDefault => const_label!(lang, t!("Use Aurora's native Big Picture theme and spacing.")),
+            Self::LegacyCompatibility => const_label!(lang, t!("Use Aurora's native Big Picture theme and spacing.")),
             Self::SteamGameMode => const_label!(lang, t!("Switch live to Steam Game Mode visuals without restarting.")),
         }
     }
 }
 
-/// An old explicit skin is supported only while running legacy visual fixtures.
-const fn live_skin_for_policy(requested: ActiveSkin, allow_legacy_fixture: bool) -> ActiveSkin {
-    if allow_legacy_fixture {
+/// Only legacy visual regression fixtures can opt out of Game Mode. Production
+/// normalizes the typed request at the Game Mode selection boundary.
+const fn live_skin(requested: ActiveSkin) -> ActiveSkin {
+    #[cfg(test)]
+    {
         requested
-    } else {
-        ActiveSkin::SteamGameMode
+    }
+    #[cfg(not(test))]
+    {
+        requested.canonical_game_mode()
     }
 }
-
-// The production application can never opt out of Game Mode, including when
-// a stale per-context value or an internal caller explicitly requests Aurora.
-const ALLOW_LEGACY_FIXTURE: bool = cfg!(test);
 
 /// Key shared by the frame publisher and all secondary contexts.
 pub(crate) const ACTIVE_SKIN_CTX_KEY: &str = "aurora_active_skin";
 
 /// Publish an explicit choice; an unpublished context must resolve to Game Mode.
 pub(crate) fn publish_active_skin(ctx: &egui::Context, skin: ActiveSkin) {
-    let skin = live_skin_for_policy(skin, ALLOW_LEGACY_FIXTURE);
+    let skin = live_skin(skin);
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(ACTIVE_SKIN_CTX_KEY), skin));
 }
 
@@ -91,15 +105,14 @@ pub(crate) fn publish_active_skin(ctx: &egui::Context, skin: ActiveSkin) {
 /// before frame-1 sync) defaults to [`ActiveSkin::SteamGameMode`].
 #[inline]
 pub(crate) fn is_steam_skin_ctx(ctx: &egui::Context) -> bool {
-    context_skin_for_policy(ctx, ALLOW_LEGACY_FIXTURE).is_steam_game_mode()
+    live_skin(requested_context_skin(ctx)).is_steam_game_mode()
 }
 
-fn context_skin_for_policy(ctx: &egui::Context, allow_legacy_fixture: bool) -> ActiveSkin {
-    let stored = ctx.data(|d| {
+fn requested_context_skin(ctx: &egui::Context) -> ActiveSkin {
+    ctx.data(|d| {
         d.get_temp::<ActiveSkin>(egui::Id::unique(ACTIVE_SKIN_CTX_KEY))
-            .unwrap_or(ActiveSkin::SteamGameMode)
-    });
-    live_skin_for_policy(stored, allow_legacy_fixture)
+            .unwrap_or_default()
+    })
 }
 
 /// Derives the canonical dark Steam Game Mode [`ui::Theme`] from [`super::steam_skin::SpPalette`],
@@ -143,22 +156,20 @@ pub(crate) fn steam_frame_theme(base: &ui::Theme) -> ui::Theme {
 ///
 /// In production every request resolves to Steam Game Mode. Explicit Aurora
 /// selections remain available to legacy visual regression fixtures only.
-pub(crate) fn resolved_frame_theme(base: &ui::Theme, skin: ActiveSkin) -> ui::Theme {
-    if live_skin_for_policy(skin, ALLOW_LEGACY_FIXTURE).is_steam_game_mode() {
-        steam_frame_theme(base)
-    } else {
-        base.clone()
+pub(crate) fn resolved_frame_theme(base: &ui::Theme, _skin: ActiveSkin) -> ui::Theme {
+    #[cfg(test)]
+    if _skin.is_aurora_default() {
+        return base.clone();
     }
+    steam_frame_theme(base)
 }
 
 const fn default_schema_version() -> u32 {
     SKIN_PREFERENCE_SCHEMA_VERSION
 }
 
-/// Persistent preference store for the active Big Picture skin.
-///
-/// Designed for clean JSON serialization and instant live toggling without
-/// requiring an application restart.
+/// Reads the existing JSON schema. Historical wire values are accepted by
+/// the decoder, never as a separate persisted live preference.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SkinPreferenceStore {
     #[serde(default = "default_schema_version")]
@@ -177,26 +188,17 @@ impl Default for SkinPreferenceStore {
 }
 
 impl SkinPreferenceStore {
-    /// Clamps/migrates any legacy persisted `AuroraDefault` preference to
-    /// [`ActiveSkin::SteamGameMode`] so production Game Mode always boots in
-    /// Steam Game Mode.
-    fn clamp_to_steam_game_mode(mut self) -> Self {
-        self.active_skin = live_skin_for_policy(self.active_skin, false);
-        self
-    }
-
     /// Currently selected skin.
     pub(crate) const fn active_skin(&self) -> ActiveSkin {
-        live_skin_for_policy(self.active_skin, ALLOW_LEGACY_FIXTURE)
+        live_skin(self.active_skin)
     }
 
-    /// Selects a skin live. Returns `true` if the active skin changed.
+    /// Returns whether the live selection actually changed.
     pub(crate) fn set_active_skin(&mut self, skin: ActiveSkin) -> bool {
-        self.set_active_skin_for_policy(skin, ALLOW_LEGACY_FIXTURE)
+        self.replace_active_skin(live_skin(skin))
     }
 
-    fn set_active_skin_for_policy(&mut self, skin: ActiveSkin, allow_legacy_fixture: bool) -> bool {
-        let skin = live_skin_for_policy(skin, allow_legacy_fixture);
+    fn replace_active_skin(&mut self, skin: ActiveSkin) -> bool {
         if self.active_skin == skin {
             return false;
         }
@@ -212,7 +214,7 @@ impl SkinPreferenceStore {
     /// Deserializes preferences from JSON, migrating any legacy `"aurora_default"`
     /// payload to [`ActiveSkin::SteamGameMode`].
     pub(crate) fn from_json(raw: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str::<Self>(raw).map(Self::clamp_to_steam_game_mode)
+        serde_json::from_str(raw)
     }
 
     /// Default Aurora-owned persistence path (`~/.local/state/aurora-odin/skin_preference.json`
@@ -248,7 +250,6 @@ impl SkinPreferenceStore {
         Self::default_path()
             .and_then(|path| Self::load_from_path(&path).ok())
             .unwrap_or_default()
-            .clamp_to_steam_game_mode()
     }
 
     /// Loads preferences from a JSON file on disk.
@@ -300,85 +301,72 @@ struct StyleBaseline {
     spacing: egui::Spacing,
 }
 
-/// Idempotent `egui::Visuals` & `egui::Spacing` patcher that transforms the
-/// style for [`ActiveSkin::SteamGameMode`] and restores the exact captured
-/// Aurora baseline on switch-back to [`ActiveSkin::AuroraDefault`].
-#[derive(Clone)]
+/// Scoped Steam style patch. Only the presence of a native desktop snapshot
+/// tracks whether it is installed; restoring desktop is not a skin switch.
+#[derive(Clone, Default)]
 pub(crate) struct SkinStylePatch {
     baseline: Option<StyleBaseline>,
-    applied_skin: ActiveSkin,
-}
-
-impl Default for SkinStylePatch {
-    fn default() -> Self {
-        Self {
-            baseline: None,
-            applied_skin: ActiveSkin::AuroraDefault,
-        }
-    }
 }
 
 impl SkinStylePatch {
-    /// Creates a new unpatched `SkinStylePatch` in [`ActiveSkin::AuroraDefault`].
     pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    /// Returns the skin currently applied by this patch.
     #[cfg(test)]
     pub(crate) const fn applied_skin(&self) -> ActiveSkin {
-        self.applied_skin
+        if self.baseline.is_some() {
+            ActiveSkin::SteamGameMode
+        } else {
+            ActiveSkin::AuroraDefault
+        }
     }
 
-    /// Returns `true` when an Aurora baseline snapshot is currently captured
-    /// (i.e. Steam Game Mode style patch is active).
     #[cfg(test)]
     pub(crate) fn has_baseline(&self) -> bool {
         self.baseline.is_some()
     }
 
-    /// Applies `skin` to `style` idempotently.
-    ///
-    /// - Switching `AuroraDefault -> SteamGameMode` captures an exact snapshot
-    ///   of `style.visuals` and `style.spacing` before applying Steam Game Mode
-    ///   visuals and spacing.
-    /// - Re-applying `SteamGameMode` while already active preserves the
-    ///   original baseline snapshot and produces identical Steam visuals.
-    /// - Switching `SteamGameMode -> AuroraDefault` restores the exact captured
-    ///   `Visuals` and `Spacing` with zero drift.
-    /// - Re-applying `AuroraDefault` while already default is a no-op.
-    pub(crate) fn apply_to_style(&mut self, style: &mut egui::Style, skin: ActiveSkin) {
-        match skin {
-            ActiveSkin::SteamGameMode => {
-                if self.baseline.is_none() {
-                    self.baseline = Some(StyleBaseline {
-                        visuals: style.visuals.clone(),
-                        spacing: style.spacing.clone(),
-                    });
-                }
-                Self::write_steam_visuals(&mut style.visuals);
-                Self::write_steam_spacing(&mut style.spacing);
-                self.applied_skin = ActiveSkin::SteamGameMode;
-            }
-            ActiveSkin::AuroraDefault => {
-                if let Some(baseline) = self.baseline.take() {
-                    style.visuals = baseline.visuals;
-                    style.spacing = baseline.spacing;
-                }
-                self.applied_skin = ActiveSkin::AuroraDefault;
-            }
+    /// Capture the pre-Game Mode visuals and spacing, then apply Steam tokens.
+    pub(crate) fn apply_to_style(&mut self, style: &mut egui::Style, _skin: ActiveSkin) {
+        #[cfg(test)]
+        if _skin.is_aurora_default() {
+            self.restore_style_baseline(style);
+            return;
+        }
+        if self.baseline.is_none() {
+            self.baseline = Some(StyleBaseline {
+                visuals: style.visuals.clone(),
+                spacing: style.spacing.clone(),
+            });
+        }
+        Self::write_steam_visuals(&mut style.visuals);
+        Self::write_steam_spacing(&mut style.spacing);
+    }
+
+    fn restore_style_baseline(&mut self, style: &mut egui::Style) {
+        if let Some(baseline) = self.baseline.take() {
+            style.visuals = baseline.visuals;
+            style.spacing = baseline.spacing;
         }
     }
 
-    /// Applies `skin` to the global style of an [`egui::Context`] idempotently.
-    /// Fast-paths as a zero-allocation no-op when `skin` is already applied.
+    /// Fast-path as a no-op when the canonical patch is already active.
     pub(crate) fn apply_to_ctx(&mut self, ctx: &egui::Context, skin: ActiveSkin) {
-        if self.applied_skin == skin && (skin.is_aurora_default() || self.baseline.is_some()) {
+        #[cfg(test)]
+        if skin.is_aurora_default() {
+            self.restore_ctx_baseline(ctx);
             return;
         }
-        ctx.global_style_mut(|style| {
-            self.apply_to_style(style, skin);
-        });
+        if self.baseline.is_none() {
+            ctx.global_style_mut(|style| self.apply_to_style(style, skin));
+        }
+    }
+
+    fn restore_ctx_baseline(&mut self, ctx: &egui::Context) {
+        if self.baseline.is_some() {
+            ctx.global_style_mut(|style| self.restore_style_baseline(style));
+        }
     }
 
     fn write_steam_visuals(v: &mut egui::Visuals) {
@@ -482,8 +470,7 @@ impl Default for SteamSkinSwitcher {
 
 impl SteamSkinSwitcher {
     /// Creates a switcher initialized from an existing preference store.
-    pub(crate) fn new(mut store: SkinPreferenceStore) -> Self {
-        store.active_skin = store.active_skin();
+    pub(crate) fn new(store: SkinPreferenceStore) -> Self {
         Self {
             store,
             style_patch: SkinStylePatch::new(),
@@ -495,7 +482,7 @@ impl SteamSkinSwitcher {
     /// defaulting to [`ActiveSkin::SteamGameMode`] and migrating any legacy
     /// persisted `"aurora_default"` to [`ActiveSkin::SteamGameMode`].
     pub(crate) fn load_default() -> Self {
-        Self::new(SkinPreferenceStore::load_default().clamp_to_steam_game_mode())
+        Self::new(SkinPreferenceStore::load_default())
     }
 
     /// Currently active skin.
@@ -514,7 +501,7 @@ impl SteamSkinSwitcher {
         self.change_revision
     }
 
-    /// Updates the active skin without restarting. Returns `true` if the skin changed.
+    /// Applies a live selection request. Production compatibility requests are no-ops.
     pub(crate) fn set_skin(&mut self, skin: ActiveSkin) -> bool {
         let changed = self.store.set_active_skin(skin);
         if changed {
@@ -552,9 +539,7 @@ impl SteamSkinSwitcher {
         self.style_patch.apply_to_ctx(ctx, self.active_skin());
     }
 
-    /// Idempotently synchronizes `ctx`'s global `egui::Style` with the active skin
-    /// (snapshotting Aurora's baseline on first switch to `SteamGameMode` and restoring
-    /// the exact baseline on switch-back with zero drift).
+    /// Idempotently applies the scoped Game Mode patch.
     pub(crate) fn sync_egui_style(&mut self, ctx: &egui::Context) {
         self.sync_ctx(ctx);
     }
@@ -562,7 +547,7 @@ impl SteamSkinSwitcher {
     /// Restores the snapshotted Aurora desktop `egui::Style` when leaving Big Picture,
     /// without altering the persisted active skin preference.
     pub(crate) fn restore_ctx_baseline(&mut self, ctx: &egui::Context) {
-        self.style_patch.apply_to_ctx(ctx, ActiveSkin::AuroraDefault);
+        self.style_patch.restore_ctx_baseline(ctx);
     }
 }
 
@@ -708,30 +693,49 @@ mod tests {
 
     #[test]
     fn re8_g1_production_policy_rejects_explicit_legacy_skin_requests() {
-        // Exercise the same policy used by non-test builds. An explicit old
-        // value must not activate the retired skin, even after frame-zero.
+        // Exercise the same production normalizer on stale typed context data.
         let ctx = egui::Context::default();
-        assert_eq!(context_skin_for_policy(&ctx, false), ActiveSkin::SteamGameMode);
+        assert_eq!(
+            requested_context_skin(&ctx).canonical_game_mode(),
+            ActiveSkin::SteamGameMode
+        );
         ctx.data_mut(|d| {
             d.insert_temp(egui::Id::unique(ACTIVE_SKIN_CTX_KEY), ActiveSkin::AuroraDefault);
         });
-        assert_eq!(context_skin_for_policy(&ctx, false), ActiveSkin::SteamGameMode);
-        assert_eq!(context_skin_for_policy(&ctx, true), ActiveSkin::AuroraDefault);
-        assert_eq!(live_skin_for_policy(ActiveSkin::AuroraDefault, false), ActiveSkin::SteamGameMode);
+        let token = requested_context_skin(&ctx);
+        assert_eq!(token, ActiveSkin::AuroraDefault);
+        assert_ne!(token, ActiveSkin::SteamGameMode);
+        assert_eq!(token.canonical_game_mode(), ActiveSkin::SteamGameMode);
 
-        // Runtime setters cannot take the canonical preference out of Game
-        // Mode, and a stale in-memory preference is normalized on any request.
         let mut store = SkinPreferenceStore::default();
-        assert!(!store.set_active_skin_for_policy(ActiveSkin::AuroraDefault, false));
-        assert_eq!(store.active_skin, ActiveSkin::SteamGameMode);
+        assert!(!store.replace_active_skin(token.canonical_game_mode()));
         let mut stale = SkinPreferenceStore {
             schema_version: SKIN_PREFERENCE_SCHEMA_VERSION,
-            active_skin: ActiveSkin::AuroraDefault,
+            active_skin: token,
         };
-        assert!(stale.set_active_skin_for_policy(ActiveSkin::AuroraDefault, false));
-        assert_eq!(stale.active_skin, ActiveSkin::SteamGameMode);
-        assert!(!stale.set_active_skin_for_policy(ActiveSkin::SteamGameMode, false));
+        assert!(stale.replace_active_skin(token.canonical_game_mode()));
+        assert_eq!(stale.active_skin(), ActiveSkin::SteamGameMode);
+        assert!(!stale.replace_active_skin(ActiveSkin::SteamGameMode));
         assert!(stale.to_json_pretty().unwrap().contains("steam_game_mode"));
+    }
+
+    #[test]
+    fn persisted_skin_decodes_before_live_selection_even_without_store_helper() {
+        assert_eq!(
+            serde_json::from_str::<ActiveSkin>(r#""aurora_default""#).unwrap(),
+            ActiveSkin::SteamGameMode
+        );
+        let store = serde_json::from_str::<SkinPreferenceStore>(
+            r#"{"schema_version":1,"active_skin":"aurora_default"}"#,
+        )
+        .unwrap();
+        assert_eq!(store.active_skin(), ActiveSkin::SteamGameMode);
+        let saved = store.to_json_pretty().unwrap();
+        assert!(saved.contains(r#""steam_game_mode""#));
+        assert!(!saved.contains(r#""aurora_default""#));
+        assert!(
+            serde_json::from_str::<SkinPreferenceStore>(r#"{"active_skin":"unknown"}"#).is_err()
+        );
     }
 
     #[test]
@@ -869,6 +873,26 @@ mod tests {
         assert_style_visuals_and_spacing_eq(&ctx.global_style(), &baseline);
         switcher.sync_egui_style(&ctx);
         assert_eq!(ctx.global_style().visuals.panel_fill, steam_palette::BG_BASE);
+    }
+
+    #[test]
+    fn leaving_game_mode_restores_each_desktop_baseline_without_changing_selection() {
+        let ctx = egui::Context::default();
+        let mut switcher = SteamSkinSwitcher::default();
+        let mut desktop = custom_aurora_baseline_style();
+
+        for corner in [12, 18] {
+            desktop.visuals.window_corner_radius = CornerRadius::same(corner);
+            ctx.global_style_mut(|style| *style = desktop.clone());
+            switcher.sync_egui_style(&ctx);
+            assert_eq!(ctx.global_style().visuals.panel_fill, steam_palette::BG_BASE);
+            switcher.restore_ctx_baseline(&ctx);
+            switcher.restore_ctx_baseline(&ctx);
+            assert_style_visuals_and_spacing_eq(&ctx.global_style(), &desktop);
+            assert_eq!(ctx.global_style().text_styles, desktop.text_styles);
+            assert_eq!(switcher.active_skin(), ActiveSkin::SteamGameMode);
+            assert_eq!(switcher.change_revision(), 0);
+        }
     }
 
     #[test]
