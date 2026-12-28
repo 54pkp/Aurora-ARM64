@@ -2067,7 +2067,7 @@ impl RunningControllerOrigin {
         if !active || !running_controller_input_live(bp,f.app,ui.ctx())
             || !ui.is_enabled() || !ui.is_visible() || ui.ctx().current_pass_index()!=0
             || ui.ctx().will_discard() { return None; }
-        let model=build_main_menu_model(bp,f.app,false);
+        let model=build_main_menu_model(bp,f.app,false,false);
         let running=model.running_game.as_ref().filter(|g|g.app_id==app)?;
         let row=steam_ui::main_menu::running_controller_row(running)?;
         Self::capture(menu,bp,&f.app.state,f.app.qam_identity_epochs(),ui.ctx().viewport_id(),app,row)
@@ -2237,7 +2237,7 @@ fn sync_running_drawer_child_return(bp: &mut BigPicture, app: &super::SteamApp, 
     {
         return false;
     }
-    let model = build_main_menu_model(bp, app, false);
+    let model = build_main_menu_model(bp, app, false, false);
     let Some(game) = model.running_game.as_ref().filter(|game| game.app_id == origin.scope.app) else {
         return false;
     };
@@ -2301,7 +2301,7 @@ pub(super) fn sync_running_controller_return(bp:&mut BigPicture,app:&super::Stea
         return sync_running_drawer_child_return(bp, app, ctx, now);
     };
     // Verify the original row remains in the actual current native menu model.
-    let model=build_main_menu_model(bp,app,false);
+    let model=build_main_menu_model(bp,app,false,false);
     if !model.running_game.as_ref().filter(|game|game.app_id==origin.app)
         .is_some_and(|game|steam_ui::main_menu::running_controller_row(game)==Some(origin.row)) {
         return false;
@@ -2810,7 +2810,9 @@ pub(super) fn show_with_picture_scale(
             }
             None
         } else if matches!(menu.view, View::Main | View::RunningGame(_) | View::RunningShortcut(_)) {
-            let model = build_main_menu_model(bp, f.app, can_switch_windows);
+            let settings_update_pending = !f.app.demo && !f.app.exiting
+                && cached_settings_update_available(ui.ctx());
+            let model = build_main_menu_model(bp, f.app, can_switch_windows, settings_update_pending);
             let chrome_geometry = chrome_body
                 .filter(|_| standard_launcher)
                 .zip(steam_ui::chrome::root_launcher_geometry_scale(ui.ctx()));
@@ -4056,10 +4058,53 @@ fn has_running_overlay(app: &super::SteamApp, id: AppId) -> bool {
         && app.overlay.ingame.as_ref().is_some_and(|r| r.conn.app_id == id && r.is_alive())
 }
 
+type SettingsUpdateReadback = std::sync::Arc<
+    dyn Fn(std::time::Instant) -> Option<std::time::Instant> + Send + Sync,
+>;
+
+const SETTINGS_UPDATE_READBACK: &str = "at:managed-settings-update-readback";
+
+/// Installs only the projection of the existing Settings readback, never a
+/// provider or a request to check for updates.
+pub(super) fn install_settings_update_readback(
+    ctx: &egui::Context,
+    readback: impl Fn(std::time::Instant) -> Option<std::time::Instant> + Send + Sync + 'static,
+) {
+    if ctx.viewport_id() == egui::ViewportId::ROOT {
+        ctx.data_mut(|data| {
+            let id = Id::new(SETTINGS_UPDATE_READBACK);
+            if data.get_temp::<SettingsUpdateReadback>(id).is_none() {
+                let readback: SettingsUpdateReadback = std::sync::Arc::new(readback);
+                data.insert_temp(id, readback);
+            }
+        });
+    }
+}
+
+/// Read-only status shared by launcher chrome; false until a trusted
+/// observation has been accepted. Schedule a paint, not a provider refresh,
+/// so an idle drawer clears its indication even without input.
+pub(super) fn cached_settings_update_available(ctx: &egui::Context) -> bool {
+    if ctx.viewport_id() != egui::ViewportId::ROOT {
+        return false;
+    }
+    let readback = ctx.data(|data| data.get_temp::<SettingsUpdateReadback>(Id::new(SETTINGS_UPDATE_READBACK)));
+    let now = std::time::Instant::now();
+    let Some(remaining) = readback.and_then(|cached| cached(now))
+        .and_then(|until| until.checked_duration_since(now))
+        .filter(|left| !left.is_zero())
+    else {
+        return false;
+    };
+    ctx.request_repaint_after(remaining);
+    true
+}
+
 fn build_main_menu_model(
     bp: &BigPicture,
     app: &super::SteamApp,
     can_switch_windows: bool,
+    settings_update_pending: bool,
 ) -> steam_ui::main_menu::MainMenuModel {
     use crate::app::client_lifecycle::RecordingSurface;
     use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuRunningGame, RunningRecording};
@@ -4118,10 +4163,25 @@ fn build_main_menu_model(
     MainMenuModel {
         active_route,
         running_game,
-        // No verified update provider is available at this boundary yet.
-        // Never derive a client/system update from game downloads.
-        settings_update_pending: false,
+        settings_update_pending,
     }
+}
+
+#[test]
+fn w47_settings_update_badge_reads_only_the_current_context_projection() {
+    use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
+
+    let ctx = egui::Context::default();
+    assert!(!cached_settings_update_available(&ctx));
+    let until = Arc::new(Mutex::new(Some(Instant::now() + Duration::from_secs(30))));
+    let observed = until.clone();
+    install_settings_update_readback(&ctx, move |_| *observed.lock().unwrap());
+    assert!(cached_settings_update_available(&ctx));
+    assert!(!cached_settings_update_available(&egui::Context::default()));
+    *until.lock().unwrap() = Some(Instant::now());
+    assert!(!cached_settings_update_available(&ctx));
+    *until.lock().unwrap() = None;
+    assert!(!cached_settings_update_available(&ctx));
 }
 
 #[test]
