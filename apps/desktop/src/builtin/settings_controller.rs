@@ -291,6 +291,165 @@ fn sanitize_calibration(cal: PadCalibration) -> PadCalibration {
     cal.clamped()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ClassicCalibrationTarget {
+    Global,
+    Device { id: String, key: String, generation: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ClassicCalibrationScope {
+    owner: model::SteamId,
+    epoch: u64,
+    wake: u64,
+    target: ClassicCalibrationTarget,
+}
+
+fn classic_wake_epoch() -> u64 {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    { crate::odin_resume::recovery::global_wake_epoch() }
+    #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+    { 0 }
+}
+
+fn classic_device_target(
+    pad: &DetectedController, pads: &[DetectedController],
+    generation: impl FnOnce(&str) -> Option<u32>,
+) -> Option<ClassicCalibrationTarget> {
+    let key = client::pads::device_calibration_key(pad.vendor_id, pad.product_id, &pad.name);
+    if key.is_empty() || pad.id.is_empty()
+        || !matches!(pad.backend, "SDL3" | "XInput" | "evdev" | "js")
+        || pads.iter().filter(|p| p.id.trim() == pad.id.trim()).count() != 1
+        || pads.iter().filter(|p|
+            client::pads::device_calibration_key(p.vendor_id, p.product_id, &p.name) == key).count() != 1
+    { return None; }
+    Some(ClassicCalibrationTarget::Device {
+        id: pad.id.clone(), key, generation: generation(&pad.id).filter(|&g| g != 0)?,
+    })
+}
+
+fn classic_scope(state: &client::State, target: ClassicCalibrationTarget) -> Option<ClassicCalibrationScope> {
+    let owner = crate::offline_ui::session_owner(state)?;
+    (state.launch_epoch != 0).then_some(ClassicCalibrationScope {
+        owner, epoch: state.launch_epoch, wake: classic_wake_epoch(), target,
+    })
+}
+
+fn classic_scope_current(state: &client::State, selection: &ControllerSelection, scope: &ClassicCalibrationScope) -> bool {
+    let live_target = match &scope.target {
+        ClassicCalibrationTarget::Global => ClassicCalibrationTarget::Global,
+        ClassicCalibrationTarget::Device { id, .. } => {
+            if selection.id.as_deref() != Some(id.as_str()) { return false; }
+            let live = client::poll_controllers();
+            let Some((_, pad)) = selected_controller(selection, &live.controllers) else { return false; };
+            let Some(target) = classic_device_target(pad, &live.controllers,
+                client::ActionSetSummary::input_action_device_generation) else { return false; };
+            target
+        }
+    };
+    classic_scope(state, live_target).as_ref() == Some(scope)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClassicCalibrationValues {
+    global: PadCalibration,
+    device: Option<PadCalibration>,
+}
+impl ClassicCalibrationValues {
+    fn read(cfg: &ControllerSettings, target: &ClassicCalibrationTarget) -> Self {
+        Self { global: cfg.calibration, device: match target {
+            ClassicCalibrationTarget::Global => None,
+            ClassicCalibrationTarget::Device { key, .. } => cfg.device_calibrations.get(key).copied(),
+        } }
+    }
+    fn effective(self, target: &ClassicCalibrationTarget) -> PadCalibration {
+        match target {
+            ClassicCalibrationTarget::Global => self.global,
+            ClassicCalibrationTarget::Device { .. } => self.device.unwrap_or(self.global),
+        }.clamped()
+    }
+    fn set(&mut self, target: &ClassicCalibrationTarget, value: PadCalibration) {
+        match target {
+            ClassicCalibrationTarget::Global => self.global = sanitize_calibration(value),
+            ClassicCalibrationTarget::Device { .. } => self.device = Some(sanitize_calibration(value)),
+        }
+    }
+    fn apply(self, target: &ClassicCalibrationTarget, cfg: &mut ControllerSettings) {
+        match target {
+            ClassicCalibrationTarget::Global => cfg.calibration = self.global,
+            ClassicCalibrationTarget::Device { key, .. } => {
+                if let Some(value) = self.device { cfg.set_device_calibration(key.clone(), value); }
+                else { cfg.clear_device_calibration(key); }
+            }
+        }
+    }
+}
+
+struct ClassicCalibrationDraft {
+    scope: ClassicCalibrationScope,
+    before: ClassicCalibrationValues,
+    staged: ClassicCalibrationValues,
+    held_slider: Option<egui::Id>,
+    failed: bool,
+    armed: bool,
+    frame: u64,
+}
+impl ClassicCalibrationDraft {
+    fn new(scope: ClassicCalibrationScope, values: ClassicCalibrationValues, frame: u64) -> Self {
+        Self { scope, before: values, staged: values, held_slider: None, failed: false, armed: false, frame }
+    }
+    fn dirty(&self) -> bool { self.staged != self.before }
+    fn observe(&mut self, frame: u64, focused: bool) {
+        if !focused || frame.checked_sub(self.frame) != Some(1) {
+            if self.held_slider.take().is_some() && self.dirty() { self.failed = true; }
+            self.armed = false;
+        }
+        self.frame = frame;
+    }
+    fn should_commit(&mut self, change: &ClassicCalibrationEdit) -> bool {
+        let previous = self.held_slider.take();
+        self.held_slider = change.held;
+        if let Some(id) = previous {
+            if change.held == Some(id) { return false; }
+            if change.held.is_some() || change.released != Some(id) {
+                if self.dirty() { self.failed = true; }
+                return false;
+            }
+            return self.dirty();
+        }
+        self.held_slider.is_none() && self.dirty() && (change.changed || change.retry)
+    }
+}
+
+#[derive(Default)]
+struct ClassicCalibrationEdit {
+    changed: bool,
+    held: Option<egui::Id>,
+    released: Option<egui::Id>,
+    retry: bool,
+    discard: bool,
+}
+impl ClassicCalibrationEdit {
+    fn slider(&mut self, response: egui::Response) {
+        self.changed |= response.changed();
+        if response.drag_stopped() || response.clicked() {
+            self.released = Some(response.id);
+        } else if response.dragged() || response.is_pointer_button_down_on() {
+            self.held = Some(response.id);
+        }
+    }
+}
+
+fn classic_calibration_visible(ui: &Ui) -> bool {
+    ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
+        && ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true))
+}
+
+fn classic_calibration_neutral(ui: &Ui) -> bool {
+    ui.input(|i| !i.pointer.any_down() && !i.pointer.primary_pressed() && !i.pointer.any_released()
+        && !i.events.iter().any(|event| matches!(event, egui::Event::Key { pressed: true, .. } | egui::Event::Touch { .. })))
+}
+
 fn sanitize_unit(v: f32, min: f32, max: f32) -> f32 {
     if v.is_finite() { v.clamp(min, max) } else { 0.0 }
 }
@@ -368,6 +527,8 @@ fn switching_games_clears_stale_feedback_and_tracks_disconnected_pad() {
 pub struct ControllerPage {
     owner: Option<model::SteamId>,
     selected_controller: ControllerSelection,
+    calibration_device: bool,
+    calibration_draft: Option<ClassicCalibrationDraft>,
     selected_app: Option<AppId>,
     inspected_app: Option<AppId>,
     inspected_choice: Option<BindingChoice>,
@@ -755,8 +916,7 @@ impl ControllerPage {
             Some(t!("Detected controllers, live input testing, deadzones, Steam Input toggles and per-game bindings.")),
         );
 
-        let mut cfg = client::controller_settings();
-        let before = cfg.clone();
+        let cfg = client::controller_settings();
 
         let snapshot = client::poll_controllers();
         let visible = ui.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true));
@@ -778,26 +938,119 @@ impl ControllerPage {
         let gyro_availability = GyroAvailability::from_controller(active_pad);
         self.test_inputs_ui(ui, t, &snapshot, &effective_cal, gyro_availability);
         ui.add_space(12.0);
-        steam_input_families_ui(ui, t, &mut cfg);
-        ui.add_space(12.0);
-        calibration_ui(
-            ui,
-            t,
-            &mut cfg,
-            active_device.as_ref().map(|(k, n)| (k.as_str(), *n)),
-            gyro_availability,
-        );
-
-        if cfg != before {
-            cfg.calibration = sanitize_calibration(cfg.calibration);
-            for cal in cfg.device_calibrations.values_mut() {
-                *cal = sanitize_calibration(*cal);
-            }
-            client::set_controller_settings(cfg.clone());
+        // Family switches are independent of an in-flight calibration draft.
+        // The common transaction handles non-calibration changes without
+        // creating or replacing the calibration authority record.
+        let mut family_next = cfg.clone();
+        steam_input_families_ui(ui, t, &mut family_next);
+        if family_next != cfg
+            && crate::app::commit_controller_preferences(&cfg, family_next, || classic_calibration_visible(ui)).is_err()
+        {
+            ctx.toast(t!("Could not save the controller setting. The previous mapping is still active."));
         }
+        ui.add_space(12.0);
+        self.classic_calibration(ui, t, ctx, &snapshot, gyro_availability);
 
         ui.add_space(12.0);
-        self.bindings_inspector_ui(ui, t, ctx, &cfg.families);
+        self.bindings_inspector_ui(ui, t, ctx, &client::controller_settings().families);
+    }
+
+    fn classic_calibration(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx,
+        snapshot: &client::DetectionSnapshot, gyro: GyroAvailability)
+    {
+        let pad = selected_controller(&self.selected_controller, &snapshot.controllers).map(|(_, p)| p);
+        let device = pad.and_then(|p| classic_device_target(p, &snapshot.controllers,
+            client::ActionSetSummary::input_action_device_generation));
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.calibration_device, false, t!("Use global calibration"));
+            ui.selectable_value(&mut self.calibration_device, true, t!("Per-controller calibration"));
+        });
+        let target = if self.calibration_device { device } else { Some(ClassicCalibrationTarget::Global) };
+        let scope = target.and_then(|target| classic_scope(ctx.state, target));
+        let frame = ui.ctx().cumulative_frame_nr();
+        let visible = classic_calibration_visible(ui);
+        let cfg = client::controller_settings();
+        let Some(scope) = scope else {
+            ui.label(w::text(t!("Select an available controller with a unique calibration profile."), 12.5, t.away));
+            // Keep a failed draft for its original authenticated user while a
+            // device is unavailable; never show or transfer it to another login.
+            let same_login = self.calibration_draft.as_ref().is_some_and(|draft|
+                self.calibration_device && draft.dirty()
+                    && matches!(&draft.scope.target, ClassicCalibrationTarget::Device { .. })
+                    && crate::offline_ui::session_owner(ctx.state) == Some(draft.scope.owner)
+                    && ctx.state.launch_epoch == draft.scope.epoch);
+            if same_login {
+                let draft = self.calibration_draft.as_mut().unwrap();
+                draft.failed = true;
+                draft.held_slider = None;
+                draft.armed = false;
+                let mut preview = draft.staged;
+                ui.add_enabled_ui(false, |ui| { calibration_ui(ui, t, &draft.scope.target, &mut preview, None, gyro, true); });
+                if w::button(ui,t,Some(icons::RESTORE),t!("Discard"),w::Kind::Ghost,w::Size::Sm).clicked() {
+                    self.calibration_draft = None;
+                }
+            } else {
+                self.calibration_draft = None;
+                // Show an explicitly global read-only preview, never a guessed
+                // device setting, when no unique physical target can be proven.
+                let target = ClassicCalibrationTarget::Global;
+                let mut preview = ClassicCalibrationValues::read(&cfg, &target);
+                ui.add_enabled_ui(false, |ui| { calibration_ui(ui, t, &target, &mut preview, None, gyro, false); });
+            }
+            return;
+        };
+        let current = ClassicCalibrationValues::read(&cfg, &scope.target);
+        if self.calibration_draft.as_ref().is_none_or(|draft| draft.scope != scope || (!draft.dirty() && draft.before != current)) {
+            self.calibration_draft = Some(ClassicCalibrationDraft::new(scope.clone(), current, frame));
+        }
+        let draft = self.calibration_draft.as_mut().unwrap();
+        draft.observe(frame, visible);
+        let conflicted = draft.before != current;
+        if conflicted && draft.dirty() {
+            draft.failed = true;
+            draft.held_slider = None;
+            draft.armed = false;
+        }
+        let ready = visible && draft.armed && !conflicted;
+        if visible && !draft.armed && classic_calibration_neutral(ui) { draft.armed = true; }
+        let name = pad.map(|p| p.name.as_str());
+        let edit = ui.push_id(&scope, |ui| {
+            let mut edit = ui.add_enabled_ui(ready, |ui| calibration_ui(ui, t, &scope.target,
+                &mut draft.staged, name, gyro, draft.failed)).inner;
+            if conflicted {
+                ui.label(w::text(t!("Settings changed or could not be saved. Go back and reopen."),12.5,t.away));
+            }
+            if draft.failed || conflicted {
+                edit.discard |= w::button(ui,t,Some(icons::RESTORE),t!("Discard"),w::Kind::Ghost,w::Size::Sm).clicked();
+            }
+            edit
+        }).inner;
+        if edit.discard {
+            self.calibration_draft = None;
+            ui.ctx().request_repaint();
+            return;
+        }
+        if !ready || !draft.should_commit(&edit) { return; }
+        let before = client::controller_settings();
+        let valid = ClassicCalibrationValues::read(&before, &scope.target) == draft.before
+            && classic_scope_current(ctx.state, &self.selected_controller, &scope)
+            && classic_calibration_visible(ui);
+        let mut next = before.clone();
+        draft.staged.apply(&scope.target, &mut next);
+        let result = if valid {
+            crate::app::commit_controller_preferences(&before, next, ||
+                classic_calibration_visible(ui) && classic_scope_current(ctx.state,&self.selected_controller,&scope))
+        } else {
+            Err(std::io::Error::other("calibration scope changed"))
+        };
+        if result.is_ok() && ClassicCalibrationValues::read(&client::controller_settings(),&scope.target) == draft.staged {
+            self.calibration_draft = None;
+        } else {
+            draft.failed = true;
+            draft.held_slider = None;
+            ctx.toast(t!("Could not confirm saved calibration. Check the controller and try again."));
+        }
+        ui.ctx().request_repaint();
     }
 
     fn detected_controllers_ui(
@@ -1937,126 +2190,90 @@ fn steam_input_families_ui(ui: &mut Ui, t: &Theme, cfg: &mut ControllerSettings)
 }
 
 fn calibration_ui(
-    ui: &mut Ui,
-    t: &Theme,
-    cfg: &mut ControllerSettings,
-    active_device: Option<(&str, &str)>,
-    gyro: GyroAvailability,
-) {
+    ui: &mut Ui, t: &Theme, target: &ClassicCalibrationTarget,
+    values: &mut ClassicCalibrationValues, device_name: Option<&str>, gyro: GyroAvailability,
+    failed: bool,
+) -> ClassicCalibrationEdit {
     let gyro_available = gyro.is_available();
+    let mut edit = ClassicCalibrationEdit::default();
     w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let custom_for_device = active_device.is_some_and(|(key, _)| cfg.device_calibrations.contains_key(key));
-        let mut use_custom = custom_for_device;
         ui.horizontal(|ui| {
             ui.label(w::text_semibold(t!("Calibration & Deadzones"), 16.0, t.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if w::button(ui, t, Some(icons::RESTORE), t!("Reset to defaults"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                    if let Some((key, _)) = active_device
-                        && cfg.device_calibrations.contains_key(key)
-                    {
-                        cfg.set_device_calibration(key, PadCalibration::default());
-                    } else {
-                        cfg.calibration = PadCalibration::default();
-                    }
+                    let before = *values;
+                    values.set(target, PadCalibration::default());
+                    edit.changed |= *values != before;
                 }
             });
         });
-        if let Some((key, name)) = active_device {
-            ui.add_space(6.0);
+        if matches!(target, ClassicCalibrationTarget::Device { .. }) {
+            let mut use_custom = values.device.is_some();
+            let before = use_custom;
+            let name = device_name.unwrap_or(t!("Controller"));
             let desc = t!("Override deadzones and trigger thresholds only for {name}.", name = name);
+            ui.add_space(6.0);
             switch(ui, t, t!("Per-controller calibration"), &desc, &mut use_custom);
-            if use_custom != custom_for_device {
-                if use_custom {
-                    let seed = cfg.calibration.clamped();
-                    cfg.set_device_calibration(key, seed);
-                } else {
-                    cfg.clear_device_calibration(key);
-                }
+            if use_custom != before {
+                values.device = if use_custom { Some(values.global.clamped()) } else { None };
+                edit.changed = true;
             }
-        }
-        let cal = if let Some((key, _)) = active_device
-            && let Some(device_cal) = cfg.device_calibrations.get_mut(key)
-        {
-            device_cal
         } else {
-            &mut cfg.calibration
-        };
+            ui.label(w::text(t!("Use global calibration"), 12.5, t.text_dim));
+        }
+        // A direct edit in the controller scope creates an explicit override.
+        // Switching the override off alone does not copy or reset global values.
+        let mut cal = values.effective(target);
+        let original = cal;
         ui.add_space(8.0);
-
         egui::Grid::new("controller-calibration-grid")
-            .num_columns(2)
-            .spacing(vec2(24.0, 10.0))
+            .num_columns(2).spacing(vec2(24.0, 10.0))
             .show(ui, |ui| {
                 ui.label(w::text_medium(t!("Left stick deadzone"), 13.5, t.text));
-                ui.add(
-                    egui::Slider::new(&mut cal.left_deadzone, 0.0..=0.50)
-                        .step_by(0.01)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                );
+                edit.slider(ui.add(egui::Slider::new(&mut cal.left_deadzone, 0.0..=0.50)
+                    .step_by(0.01).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))));
                 ui.end_row();
-
                 ui.label(w::text_medium(t!("Right stick deadzone"), 13.5, t.text));
-                ui.add(
-                    egui::Slider::new(&mut cal.right_deadzone, 0.0..=0.50)
-                        .step_by(0.01)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                );
+                edit.slider(ui.add(egui::Slider::new(&mut cal.right_deadzone, 0.0..=0.50)
+                    .step_by(0.01).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))));
                 ui.end_row();
-
                 ui.label(w::text_medium(t!("Trigger threshold"), 13.5, t.text));
-                ui.add(
-                    egui::Slider::new(&mut cal.trigger_threshold, 0.0..=0.50)
-                        .step_by(0.01)
-                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                );
+                edit.slider(ui.add(egui::Slider::new(&mut cal.trigger_threshold, 0.0..=0.50)
+                    .step_by(0.01).custom_formatter(|v, _| format!("{:.0}%", v * 100.0))));
                 ui.end_row();
-
                 ui.label(w::text_medium(t!("Gyro sensitivity"), 13.5, t.text));
-                ui.add_enabled(
-                    gyro_available && cal.gyro_enabled,
+                edit.slider(ui.add_enabled(gyro_available && cal.gyro_enabled,
                     egui::Slider::new(&mut cal.gyro_sensitivity, 0.1..=4.0)
-                        .step_by(0.05)
-                        .custom_formatter(|v, _| format!("{v:.2}×")),
-                );
+                        .step_by(0.05).custom_formatter(|v, _| format!("{v:.2}\u{00d7}"))));
                 ui.end_row();
             });
-
         ui.add_space(10.0);
         if gyro_available {
-            switch(
-                ui,
-                t,
-                t!("Enable gyroscope & motion sensors"),
-                t!("Forward controller gyro and accelerometer data to games that request motion."),
-                &mut cal.gyro_enabled,
-            );
+            switch(ui, t, t!("Enable gyroscope & motion sensors"),
+                t!("Forward controller gyro and accelerometer data to games that request motion."), &mut cal.gyro_enabled);
         } else {
-            // Keep gyro visibly reported as unavailable without mutating the
-            // user's saved preference for motion-capable controllers.
-            let note = gyro
-                .unavailable_note()
+            let note = gyro.unavailable_note()
                 .unwrap_or_else(|| t!("Motion sensors (gyro / accelerometer): not available on this controller."));
             ui.add_enabled_ui(false, |ui| {
                 let mut shown = false;
                 switch(ui, t, t!("Enable gyroscope & motion sensors"), note, &mut shown);
             });
         }
-        switch(
-            ui,
-            t,
-            t!("Controller vibration (rumble)"),
-            t!("Allow games and input tests to trigger controller vibration motors."),
-            &mut cal.rumble_enabled,
-        );
-        switch(
-            ui,
-            t,
-            t!("Use Nintendo button layout"),
-            t!("Swap A/B and X/Y face buttons to match Nintendo Switch controller labels."),
-            &mut cal.nintendo_layout,
-        );
+        switch(ui,t,t!("Controller vibration (rumble)"),
+            t!("Allow games and input tests to trigger controller vibration motors."),&mut cal.rumble_enabled);
+        switch(ui,t,t!("Use Nintendo button layout"),
+            t!("Swap A/B and X/Y face buttons to match Nintendo Switch controller labels."),&mut cal.nintendo_layout);
+        if cal != original {
+            values.set(target, cal);
+            edit.changed = true;
+        }
+        if failed {
+            ui.label(w::text(t!("Could not confirm saved calibration. Check the controller and try again."), 12.5,t.away));
+            edit.retry = w::button(ui,t,None,t!("Retry"),w::Kind::Secondary,w::Size::Sm).clicked();
+        }
     });
+    edit
 }
 
 fn family_label(f: ControllerFamily) -> &'static str {
@@ -3011,6 +3228,96 @@ mod controller_hardening_tests {
             GyroAvailability::from_controller(None),
             GyroAvailability::NoActiveController
         );
+    }
+
+    #[test]
+    fn w31_classic_calibration_device_requires_unique_model_and_generation() {
+        let a = make_pad("first", "Same model", 0x054c, 0x0ce6, "SDL3", true, true);
+        let b = make_pad("second", "Same model", 0x054c, 0x0ce6, "SDL3", true, true);
+        let c = make_pad("third", "Other model", 0x045e, 0x028e, "SDL3", true, false);
+        let target = classic_device_target(&a, &[a.clone(), c.clone()], |_| Some(7)).unwrap();
+        assert_ne!(classic_device_target(&a, &[a.clone()], |_| Some(8)).unwrap(), target);
+        assert!(classic_device_target(&a, &[a.clone(), b], |_| Some(7)).is_none());
+        assert!(classic_device_target(&a, &[a.clone(), a.clone()], |_| Some(7)).is_none());
+        assert!(classic_device_target(&a, &[c], |_| Some(7)).is_none());
+        assert!(classic_device_target(&a, &[a.clone()], |_| None).is_none());
+        assert!(classic_device_target(&a, &[a.clone()], |_| Some(0)).is_none());
+    }
+
+    #[test]
+    fn w31_classic_calibration_global_and_device_edits_share_storage_without_replacing_each_other() {
+        let mut cfg = ControllerSettings::default();
+        cfg.calibration.left_deadzone = 0.14;
+        let target = ClassicCalibrationTarget::Device { id: "a".into(), key: "test-model".into(), generation: 1 };
+        let mut device = ClassicCalibrationValues::read(&cfg, &target);
+        assert!(device.device.is_none());
+        let mut direct = device.effective(&target);
+        direct.left_deadzone = 0.32;
+        device.set(&target, direct);
+        device.apply(&target, &mut cfg);
+        assert_eq!(cfg.calibration.left_deadzone, 0.14);
+        assert_eq!(cfg.calibration_for("test-model").left_deadzone, 0.32);
+
+        let global = ClassicCalibrationTarget::Global;
+        let mut values = ClassicCalibrationValues::read(&cfg, &global);
+        let mut new_global = values.global;
+        new_global.left_deadzone = 0.24;
+        values.set(&global, new_global);
+        values.apply(&global, &mut cfg);
+        assert_eq!(cfg.calibration_for("test-model").left_deadzone, 0.32);
+        assert_eq!(cfg.calibration.left_deadzone, 0.24);
+
+        let mut device = ClassicCalibrationValues::read(&cfg, &target);
+        device.device = None;
+        device.apply(&target, &mut cfg);
+        assert_eq!(cfg.calibration_for("test-model").left_deadzone, 0.24);
+        device.device = Some(device.global.clamped());
+        device.apply(&target, &mut cfg);
+        assert!(cfg.device_calibrations.contains_key("test-model"));
+        device.set(&target, PadCalibration::default());
+        device.apply(&target, &mut cfg);
+        assert_eq!(cfg.calibration_for("test-model"), PadCalibration::default());
+        assert_eq!(cfg.calibration.left_deadzone, 0.24);
+
+        // Canonical settings serialization only, no second local file or
+        // mutation of the global controller singleton.
+        let restored: ControllerSettings = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(ClassicCalibrationValues::read(&restored, &target), ClassicCalibrationValues::read(&cfg, &target));
+    }
+
+    #[test]
+    fn w31_classic_calibration_drag_release_failure_and_scope_changes_do_not_replay() {
+        let scope = ClassicCalibrationScope {
+            owner: 1, epoch: 3, wake: 5,
+            target: ClassicCalibrationTarget::Device { id: "a".into(), key: "same".into(), generation: 7 },
+        };
+        let cfg = ControllerSettings::default();
+        let initial = ClassicCalibrationValues::read(&cfg, &scope.target);
+        let mut draft = ClassicCalibrationDraft::new(scope.clone(), initial, 10);
+        let mut moved = initial.effective(&scope.target);
+        moved.left_deadzone = 0.31;
+        draft.staged.set(&scope.target, moved);
+        let slider = egui::Id::new("left");
+        assert!(!draft.should_commit(&ClassicCalibrationEdit { changed: true, held: Some(slider), ..Default::default() }));
+        assert!(!draft.should_commit(&ClassicCalibrationEdit { changed: true, held: Some(slider), ..Default::default() }));
+        assert!(draft.should_commit(&ClassicCalibrationEdit { released: Some(slider), ..Default::default() }));
+        // Simulate a failed save: the draft remains visible and cannot auto retry.
+        draft.failed = true;
+        assert_ne!(draft.staged, draft.before);
+        assert!(!draft.should_commit(&ClassicCalibrationEdit::default()));
+        assert!(draft.should_commit(&ClassicCalibrationEdit { retry: true, ..Default::default() }));
+        assert!(!draft.should_commit(&ClassicCalibrationEdit { held: Some(slider), ..Default::default() }));
+        draft.observe(13, false);
+        assert!(draft.failed);
+        assert!(!draft.armed);
+        assert!(!draft.should_commit(&ClassicCalibrationEdit { released: Some(slider), ..Default::default() }));
+        assert_ne!(ClassicCalibrationScope { owner: 2, ..scope.clone() }, scope);
+        assert_ne!(ClassicCalibrationScope { epoch: 4, ..scope.clone() }, scope);
+        assert_ne!(ClassicCalibrationScope { wake: 6, ..scope.clone() }, scope);
+        assert_ne!(ClassicCalibrationScope {
+            target: ClassicCalibrationTarget::Device { id: "a".into(), key: "same".into(), generation: 8 },
+            ..scope.clone()
+        }, scope);
     }
 
     #[test]

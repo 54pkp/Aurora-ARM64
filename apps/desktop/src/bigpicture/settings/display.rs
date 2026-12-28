@@ -60,12 +60,11 @@ fn refresh_display_feedback(ctx: &egui::Context) {
     {
         let wake = current_wake_epoch();
         crate::odin_sway::feedback::schedule_display_feedback(ctx, wake);
-        let sample = crate::odin_sway::feedback::live_display_feedback(wake);
-        if current_wake_epoch() == wake && sample.managed {
-            // Legacy global consumers may keep the last real latch, but an
-            // unknown/pending request must never write either atom false.
-            if let Some(hdr) = sample.hdr { color_pass::set_live_output_hdr_active(hdr); }
-            if let Some(direct) = sample.direct_scanout { color_pass::set_live_direct_scanout_active(direct); }
+        if current_wake_epoch() == wake {
+            // The broker serializes a guard release with native OUTPUT
+            // revocation. Pending/expired/legacy unknown protects both stages
+            // but is not evidence of HDR or direct scanout in the readout.
+            crate::odin_sway::feedback::publish_live_display_protection(wake);
         }
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -2306,6 +2305,11 @@ mod refresh_subtitle_tests {
         assert!(!hdr_feedback_protected(sdr, false, true), "current actual SDR supersedes old feedback latch");
         assert!(hdr_feedback_protected(sdr, true, false), "independent HDR guard remains");
         assert!(direct_scanout_protected(sdr, false), "unknown direct cannot release protection");
+        let native_composited = RuntimeOutputFeedback { direct_scanout: Some(false), ..sdr };
+        assert!(!direct_scanout_protected(native_composited, true), "fresh native composed receipt releases stale direct latch");
+        assert!(hdr_feedback_protected(native_composited, true, false), "independent HDR is never released by composed receipt");
+        let native_direct = RuntimeOutputFeedback { direct_scanout: Some(true), ..sdr };
+        assert!(direct_scanout_protected(native_direct, false), "fresh native direct receipt protects viewport");
         let hdr = RuntimeOutputFeedback { managed:true, hdr:Some(true), direct_scanout:None };
         assert!(hdr_feedback_protected(hdr, false, false));
         assert_eq!(color_pass::evaluate_color_pipeline_for_scanout(

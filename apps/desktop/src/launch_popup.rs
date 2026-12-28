@@ -36,6 +36,90 @@ pub(crate) struct LaunchProgress {
     abort_ticket: Option<(PendingWindowStart, client::LaunchScope, client::LaunchAbortTicket)>,
     progress_modal_owner: Option<u64>,
     scoped_popup: Option<ScopedPopup>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    copy_retries: Vec<CopyRetry>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    retry_notices: Vec<RetryNotice>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    detached_window_mode: Option<(PendingWindowStart, client::LaunchScope)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    detached_window_start: Option<(PendingWindowStart, client::LaunchScope)>,
+}
+
+// The native Retry attempt is independent of the rendered failure slot.
+// A replacement same-AppID popup cannot acquire the earlier attempt.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RetryIdentity {
+    owner: model::SteamId,
+    epoch: u64,
+    app: AppId,
+    attempt: u64,
+    instance: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl RetryIdentity {
+    fn visible(self, instance: u64, app: AppId, attempt: u64) -> bool {
+        self.instance == instance && self.app == app && self.attempt == attempt
+    }
+    fn current(self, owner: model::SteamId, epoch: u64) -> bool {
+        self.owner != 0 && self.epoch != 0 && self.owner == owner && self.epoch == epoch
+    }
+    fn owns_turn(self, accepted: client::LaunchScope, actual: &client::LaunchScope) -> bool {
+        self.current(actual.owner, actual.login_epoch) && self.app == actual.app_id
+            && accepted.same_turn(actual)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryAdmission {
+    Waiting,
+    Accepted(client::LaunchScope),
+    Rejected(CopyAdmissionFailure),
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl RetryAdmission {
+    /// Expiry is only lack of confirmation. An actual accepted worker can
+    /// prepare longer than the admission ticket's 15-second window.
+    fn failure(self, expired: bool) -> Option<CopyAdmissionFailure> {
+        match self {
+            Self::Rejected(reason) => Some(reason),
+            Self::Waiting if expired => Some(CopyAdmissionFailure::Unconfirmed),
+            _ => None,
+        }
+    }
+    fn accepted(self) -> Option<client::LaunchScope> {
+        match self { Self::Accepted(scope) => Some(scope), _ => None }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct CopyRetry {
+    key: RetryIdentity,
+    ticket: client::LaunchCopyTicket,
+    admission: RetryAdmission,
+    expiry_reported: bool,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl CopyRetry {
+    fn visible(&self, popup: Option<&LaunchPopup>) -> bool {
+        popup.is_some_and(|p|
+            p.copy_pending.as_ref().map(|(t,_)| t)
+                .or_else(|| p.copy_origin.as_ref().and_then(|(t,s)| s.is_some().then_some(t)))
+                .is_some_and(|t| self.key.visible(p.instance,p.app_id,t.attempt())
+                    && t.same_attempt(&self.ticket)))
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct RetryNotice {
+    key: RetryIdentity,
+    title: &'static str,
+    text: String,
 }
 
 /// Native drawer handoff is bound to the actor's live preparation turn and
@@ -147,6 +231,32 @@ impl LaunchProgress {
         &mut self, event: &client::Event, state: &client::State, popup: Option<&LaunchPopup>,
     ) -> StartReceipt {
         use client::{Event, LaunchMode};
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            // Transfer an already observed exact mode/start witness if its
+            // own Retry card was dismissed. Do not transfer another popup's.
+            if let Some(scope) = state.launch_scope
+                && let Some(index) = self.tracked_turn(&scope)
+                && !self.copy_retries[index].visible(popup) {
+                let key = self.copy_retries[index].key;
+                if let Some(b) = self.window_mode.filter(|b| b.popup_instance == key.instance
+                    && b.account == key.owner && b.app_id == key.app) {
+                    self.detached_window_mode = Some((b,scope));
+                }
+                if let Some(b) = self.window_start.filter(|b| b.popup_instance == key.instance
+                    && b.account == key.owner && b.app_id == key.app) {
+                    self.detached_window_start = Some((b,scope));
+                }
+            }
+            let actual = |(b,scope): &(PendingWindowStart,client::LaunchScope)| {
+                b.account==state.steam_id && b.playing_revision==state.playing_revision
+                    && state.phase==client::state::Phase::LoggedIn
+                    && scope.owner==state.steam_id && scope.login_epoch==state.launch_epoch
+                    && state.launch_scope.as_ref().is_some_and(|live|live.same_turn(scope))
+            };
+            self.detached_window_mode=self.detached_window_mode.filter(actual);
+            self.detached_window_start=self.detached_window_start.filter(actual);
+        }
         self.window_mode = self.window_mode.filter(|b| b.matches(state, popup));
         self.window_start = self.window_start.filter(|b| b.matches(state, popup));
         // session::reconnected emits Link(Online), then LoggedIn on the same
@@ -175,9 +285,34 @@ impl LaunchProgress {
             }
             Event::LaunchMode { app_id, mode } => {
                 self.window_start = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    self.detached_window_mode=None;
+                    self.detached_window_start=None;
+                    if let Some(scope)=state.launch_scope.filter(|s|s.app_id==*app_id)
+                        && let Some(index)=self.tracked_turn(&scope)
+                        && !self.copy_retries[index].visible(popup) {
+                        let key=self.copy_retries[index].key;
+                        self.window_mode=None;
+                        self.detached_window_mode=Some((PendingWindowStart {
+                            app_id:*app_id,account:key.owner,playing_revision:state.playing_revision,
+                            popup_instance:key.instance,
+                            local_observer:matches!(mode,LaunchMode::Aurora|LaunchMode::NoSteam { .. }),
+                        },scope));
+                        return StartReceipt::Unmatched;
+                    }
+                }
                 self.window_mode = popup.filter(|p| p.app_id == *app_id
                     && matches!(p.stage, Stage::Launching)
                     && state.steam_id != 0 && state.playing != Some(*app_id))
+                    .filter(|p| {
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        { p.copy_pending.is_none() && p.copy_origin.as_ref().is_none_or(|(_,scope)|
+                            scope.as_ref().is_some_and(|scope|state.launch_scope.as_ref()
+                                .is_some_and(|actual|actual.same_turn(scope)))) }
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        { let _=p; true }
+                    })
                     .map(|p| PendingWindowStart {
                         app_id: *app_id,
                         account: state.steam_id,
@@ -190,8 +325,27 @@ impl LaunchProgress {
                 // Preparation alone emits GameLaunching too. It is not a
                 // window-confirming local route until an explicit mode arrives.
                 self.window_start = self.window_mode.take().filter(|b| b.app_id == *app_id);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { self.detached_window_start=self.detached_window_mode.take().filter(|(b,_)|b.app_id==*app_id); }
             }
             Event::GameStarted { app_id } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    self.detached_window_mode=None;
+                    if let Some((b,scope))=self.detached_window_start.take()
+                        && b.app_id==*app_id && state.playing!=Some(*app_id)
+                        && state.launch_scope.as_ref().is_some_and(|actual|
+                            actual.same_turn(&scope) && (state.launching==Some(*app_id)
+                                || state.matches_applied_launch_outcome(actual,&client::LaunchOutcome::Started))) {
+                        // The real game may start after Back. Only grant its
+                        // actual local window witness if doing so cannot
+                        // retire a newer popup for this same AppID.
+                        let newer_same_app=popup.is_some_and(|p|p.app_id==*app_id && p.instance!=b.popup_instance);
+                        return if newer_same_app { StartReceipt::Unmatched }
+                            else if b.local_observer { StartReceipt::VerifiedGameWindow }
+                            else { StartReceipt::MatchedExternalStart };
+                    }
+                }
                 // eb1e02a6 emits exact Scoped Started before its GameStarted
                 // witness and retires State.launching. Preserve the original
                 // window binding only for that same applied turn and instance.
@@ -218,6 +372,13 @@ impl LaunchProgress {
                     self.window_start = None;
                 }
                 self.window_mode = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    self.detached_window_mode=None;
+                    if self.detached_window_start.is_some_and(|(b,_)|b.app_id==*app_id) {
+                        self.detached_window_start=None;
+                    }
+                }
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Event::LaunchCancelled { app_id } => {
@@ -225,6 +386,10 @@ impl LaunchProgress {
                     self.window_start = None;
                 }
                 self.window_mode = None;
+                self.detached_window_mode=None;
+                if self.detached_window_start.is_some_and(|(b,_)|b.app_id==*app_id) {
+                    self.detached_window_start=None;
+                }
             }
             Event::LoggedIn { steam_id, account }
                 if state.online() && *steam_id == state.steam_id && account == &state.account
@@ -237,6 +402,8 @@ impl LaunchProgress {
                 self.window_mode = None;
                 self.window_start = None;
                 self.progress_modal_owner = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { self.detached_window_mode=None; self.detached_window_start=None; }
             }
             // An unrelated service error is not evidence that this launch ended.
             Event::Error(_) => {}
@@ -244,8 +411,14 @@ impl LaunchProgress {
             Event::AntiCheatWarning { .. } | Event::SteamHandoffRequested { .. } => {
                 self.window_mode = None;
                 self.window_start = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { self.detached_window_mode=None; self.detached_window_start=None; }
             }
-            _ => { self.window_mode = None; }
+            _ => {
+                self.window_mode = None;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { self.detached_window_mode=None; }
+            }
         }
         StartReceipt::Unmatched
     }
@@ -266,6 +439,8 @@ impl LaunchProgress {
 
     pub(crate) fn observe(&mut self, event: &client::Event, state: &client::State, receipt: StartReceipt) {
         use client::{Event, LaunchMode};
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.remember_retry_receipt(state);
         if receipt == StartReceipt::TransportResumed {
             return;
         }
@@ -292,6 +467,97 @@ impl LaunchProgress {
         }
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn track_retry(&mut self, state: &client::State, instance: u64, ticket: client::LaunchCopyTicket) {
+        if !copy_owner_valid(state, &ticket) { return; }
+        let key = RetryIdentity { owner: state.steam_id, epoch: state.launch_epoch,
+            app: ticket.app_id(), attempt: ticket.attempt(), instance };
+        if !self.copy_retries.iter().any(|r| r.ticket.same_attempt(&ticket)) {
+            self.copy_retries.push(CopyRetry { key, ticket, admission: RetryAdmission::Waiting,
+                expiry_reported: false });
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn remember_retry_receipt(&mut self, state: &client::State) {
+        self.copy_retries.retain(|r| copy_owner_valid(state, &r.ticket));
+        self.retry_notices.retain(|n| n.key.current(state.steam_id,state.launch_epoch)
+            && state.phase==client::state::Phase::LoggedIn && state.account!="demo");
+        let Some(receipt) = state.launch_copy_receipt.as_ref() else { return; };
+        if let Some(track) = self.copy_retries.iter_mut().find(|r| r.ticket.same_attempt(&receipt.ticket)
+            && r.admission == RetryAdmission::Waiting) {
+            track.admission = match receipt.status {
+                client::LaunchCopyStatus::Accepted(scope)
+                    if track.key.current(scope.owner,scope.login_epoch)
+                        && scope.app_id == track.key.app && scope.turn != 0 => RetryAdmission::Accepted(scope),
+                client::LaunchCopyStatus::Accepted(_) => return,
+                client::LaunchCopyStatus::Rejected => RetryAdmission::Rejected(CopyAdmissionFailure::Unavailable),
+                client::LaunchCopyStatus::RejectedOtherDeviceBusy =>
+                    RetryAdmission::Rejected(CopyAdmissionFailure::OtherDeviceBusy),
+            };
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn tracked_turn(&self, scope: &client::LaunchScope) -> Option<usize> {
+        self.copy_retries.iter().position(|r| r.admission.accepted().is_some_and(|accepted|
+            r.key.owns_turn(accepted,scope)))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn retry_terminal(&mut self, index: usize, outcome: &client::LaunchOutcome, visible: bool) {
+        let r = self.copy_retries.remove(index);
+        if visible { return; }
+        if matches!(outcome, client::LaunchOutcome::Cancelled) {
+            self.retry_notices.push(RetryNotice { key:r.key, title:t!("Launch cancelled"), text:String::new() });
+        } else if let Some(text) = scoped_failure_copy(outcome) {
+            self.retry_notices.push(RetryNotice { key:r.key, title:t!("Launch failed"), text:text.to_owned() });
+        }
+        // A worker Started receipt alone never grants success or foreground.
+        // HeldCloudReview keeps the actual independent cloud sheet authoritative.
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn settle_detached_retries(&mut self, popup: Option<&LaunchPopup>, state: &client::State) {
+        self.remember_retry_receipt(state);
+        let mut i = 0;
+        while i < self.copy_retries.len() {
+            let r = &self.copy_retries[i];
+            if r.visible(popup) { i += 1; continue; }
+            if let Some(scope) = r.admission.accepted() {
+                if let Some(actual) = state.launch_scope.as_ref().filter(|actual| scope.same_turn(actual))
+                    && let Some(outcome) = state.launch_outcome.as_ref().filter(|o| o.terminal())
+                    && state.matches_applied_launch_outcome(actual,outcome) {
+                    self.retry_terminal(i,outcome,false);
+                    continue;
+                }
+                if r.ticket.expired() && !r.expiry_reported
+                    && state.launch_scope.as_ref().is_none_or(|actual|!scope.same_turn(actual)) {
+                    // Receipt alone did not prove a current preparation, or
+                    // an intervening turn replaced it. Do not guess success.
+                    self.retry_notices.push(RetryNotice { key:r.key, title:t!("Launch request"),
+                        text:CopyAdmissionFailure::Unconfirmed.message().to_owned() });
+                    self.copy_retries[i].expiry_reported=true;
+                }
+            } else if let Some(failure) = r.admission.failure(r.ticket.expired()) {
+                if failure != CopyAdmissionFailure::Unconfirmed || !r.expiry_reported {
+                    self.retry_notices.push(RetryNotice { key:r.key,
+                        title: if failure == CopyAdmissionFailure::Unconfirmed { t!("Launch request") } else { t!("Launch failed") },
+                        text:failure.message().to_owned() });
+                }
+                if failure == CopyAdmissionFailure::Unconfirmed {
+                    // Keep exact ticket for an actual late admission/rejection;
+                    // an elapsed UI deadline is not worker termination.
+                    self.copy_retries[i].expiry_reported=true;
+                } else {
+                    self.copy_retries.remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
     pub(crate) fn observe_scoped(
         &mut self, popup: &mut Option<LaunchPopup>, state: &client::State,
         scope: &client::LaunchScope, outcome: &client::LaunchOutcome, now: f64,
@@ -301,7 +567,19 @@ impl LaunchProgress {
         // A receipt is not a success, a window witness, or a cloud choice.
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
+            self.remember_retry_receipt(state);
+            if let Some(index) = self.tracked_turn(scope)
+                && !self.copy_retries[index].visible(popup.as_ref()) {
+                if outcome.terminal() { self.retry_terminal(index,outcome,false); }
+                return None; // never let an old, hidden attempt adopt a newer popup
+            }
             let _ = settle_selected_copy(self, popup, state, now, Some(*scope));
+            if let Some(index) = self.tracked_turn(scope)
+                && outcome.terminal() {
+                let visible = self.copy_retries[index].visible(popup.as_ref());
+                self.retry_terminal(index,outcome,visible);
+                if !visible { return None; }
+            }
         }
         let p = popup.as_mut().filter(|p| p.app_id == scope.app_id)?;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -472,6 +750,10 @@ pub(crate) fn observe_scoped_outcome(
     // This pre-State hook only retains the notice for an absent launch card.
     // The post-State observer is the sole writer for a visible card and its
     // binding; Started must retain it until the actual GameStarted witness.
+    // A hidden Retry has its own post-State receipt/notice owner. The
+    // pre-State generic notice would otherwise double-report its failure.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if app.launch_progress.tracked_turn(&scope).is_some() { return; }
     if app.demo || app.launch_popup.as_ref().is_some_and(|p| p.app_id == scope.app_id)
         || !admits_scoped_outcome(&app.state, &scope, outcome)
     {
@@ -1262,7 +1544,7 @@ fn prefix_cleanup_popup_blocked(popup: Option<&LaunchPopup>, state: &client::Sta
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CopyAdmissionFailure { Unavailable, OtherDeviceBusy }
+enum CopyAdmissionFailure { Unavailable, OtherDeviceBusy, Unconfirmed }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl CopyAdmissionFailure {
@@ -1270,6 +1552,7 @@ impl CopyAdmissionFailure {
         match self {
             Self::Unavailable => t!("Game is unavailable"),
             Self::OtherDeviceBusy => t!("This Steam account is playing on another device."),
+            Self::Unconfirmed => t!("No launch confirmation. The game may still start."),
         }
     }
 }
@@ -1293,6 +1576,7 @@ fn copy_owner_valid(state: &client::State, ticket: &client::LaunchCopyTicket) ->
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchPopup>,
     state: &client::State, now: f64, applied: Option<client::LaunchScope>) -> Option<bool> {
+    progress.remember_retry_receipt(state);
     let popup = slot.as_mut()?;
     // Login / epoch revocation closes only this old selected-copy card and
     // its own proof. Offline alone does not invalidate the visible failure.
@@ -1309,18 +1593,24 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         return None;
     }
     let (ticket, policy) = popup.copy_pending.as_ref()?;
+    let tracked = progress.copy_retries.iter().position(|r|
+        r.key.visible(popup.instance,popup.app_id,ticket.attempt()) && r.ticket.same_attempt(ticket));
+    let tracked_admission = tracked.map(|index| progress.copy_retries[index].admission);
     let receipt = state.launch_copy_receipt.as_ref().filter(|r| r.ticket.same_attempt(ticket));
     let expired = ticket.expired();
     let online = state.online();
     let same_app = ticket.app_id()==popup.app_id;
-    let accepted = receipt.and_then(|r| match r.status {
-        client::LaunchCopyStatus::Accepted(scope) if online && !expired
-            && same_app && scope.app_id==popup.app_id
-            && ticket.matches_context(scope.owner,scope.login_epoch)
-            && state.launch_scope.is_some_and(|actual| actual.same_turn(&scope))
-            && applied.is_none_or(|actual| actual.same_turn(&scope)) => Some(scope),
-        _ => None,
-    });
+    let accepted_scope = match tracked_admission {
+        Some(admission) => admission.accepted(), // exact actor acceptance survives display expiry
+        None => receipt.and_then(|r| match r.status {
+            client::LaunchCopyStatus::Accepted(scope) if online && !expired => Some(scope),
+            _ => None,
+        }),
+    };
+    let accepted = accepted_scope.filter(|scope| same_app && scope.app_id == popup.app_id
+        && ticket.matches_context(scope.owner,scope.login_epoch)
+        && state.launch_scope.is_some_and(|actual| actual.same_turn(scope))
+        && applied.is_none_or(|actual| actual.same_turn(scope)));
     if let Some(scope) = accepted {
         let policy = *policy;
         popup.copy_origin = Some((ticket.clone(), Some(scope)));
@@ -1350,13 +1640,18 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         {
             return progress.observe_scoped(slot,state,&actual,outcome,now);
         }
-    } else if let Some(failure) = selected_copy_failure(online, expired, same_app,
-        receipt.and_then(|r| match r.status {
-            client::LaunchCopyStatus::Rejected => Some(CopyAdmissionFailure::Unavailable),
-            client::LaunchCopyStatus::RejectedOtherDeviceBusy => Some(CopyAdmissionFailure::OtherDeviceBusy),
-            client::LaunchCopyStatus::Accepted(_) => None,
-        }))
-    {
+    } else if let Some(failure) = match tracked_admission {
+        Some(RetryAdmission::Accepted(scope)) if expired
+            && state.launch_scope.as_ref().is_none_or(|actual|!scope.same_turn(actual)) =>
+                Some(CopyAdmissionFailure::Unconfirmed),
+        Some(admission) => admission.failure(expired),
+        None => selected_copy_failure(online, expired, same_app,
+            receipt.and_then(|r| match r.status {
+                client::LaunchCopyStatus::Rejected => Some(CopyAdmissionFailure::Unavailable),
+                client::LaunchCopyStatus::RejectedOtherDeviceBusy => Some(CopyAdmissionFailure::OtherDeviceBusy),
+                client::LaunchCopyStatus::Accepted(_) => None,
+            })),
+    } {
         let ticket = ticket.clone();
         popup.copy_pending = None;
         if popup.present_copy_admission_failure(failure, now) {
@@ -1365,6 +1660,14 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
             // rewrite the new failure. A subsequent Retry must obtain a
             // fresh ticket and an actual accepted receipt.
             popup.copy_origin = same_app.then_some((ticket, None));
+            if failure == CopyAdmissionFailure::Unconfirmed {
+                // A timed-out admission may still start. Retire only the
+                // visible wait, retain the attempt for a late real receipt.
+                popup.retry_allowed = false;
+                if let Some(index) = tracked { progress.copy_retries[index].expiry_reported=true; }
+            } else if let Some(index) = tracked {
+                progress.copy_retries.remove(index);
+            }
             if !same_app { popup.retry_allowed = false; }
             let instance=popup.instance;
             if progress.scoped_popup.is_some_and(|b| b.instance==instance) { progress.scoped_popup=None; }
@@ -1382,6 +1685,19 @@ fn settle_copy_admission(app: &mut SteamApp, now: f64, applied: Option<client::L
     if app.demo { return; }
     if settle_selected_copy(&mut app.launch_progress,&mut app.launch_popup,&app.state,now,applied)==Some(true) {
         app.toast(now,t!("Game launch cancelled."),String::new());
+    }
+    app.launch_progress.settle_detached_retries(app.launch_popup.as_ref(),&app.state);
+    for n in std::mem::take(&mut app.launch_progress.retry_notices) {
+        if !n.key.current(app.state.steam_id,app.state.launch_epoch)
+            || app.state.phase!=client::state::Phase::LoggedIn || app.state.account=="demo" { continue; }
+        let text = match app.state.app_name(n.key.app) {
+            Some(name) if n.text.is_empty() => name.to_owned(),
+            Some(name) => format!("{name}\n{}",n.text),
+            None => n.text,
+        };
+        // Toast only: no reopening/closing a popup or moving Detail focus
+        // when a prior retry has a late receipt.
+        app.toast(now,n.title,text);
     }
 }
 
@@ -1451,6 +1767,13 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         return;
     }
     let preformatted = *preformatted;
+    // Keep the existing root failure-modal ownership/input fence, but render
+    // a distinct native waiting state until this Retry's actor confirms it.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let waiting = app.launch_popup.as_ref().is_some_and(|p| p.copy_pending.is_some());
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let waiting = false;
+    if waiting { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
     if !client::STANDALONE_ARM && !preformatted && is_stale_or_cancelled_launch_error(error) {
         app.launch_popup = None;
         ctx.request_repaint();
@@ -1466,9 +1789,12 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let name = name.clone();
     let instance = app.launch_popup.as_ref().expect("checked failure popup").instance;
     let zh_cn = i18n::language() == i18n::Lang::SimplifiedChinese;
-    let (mut headline, guidance) = format_launch_failure_for_stage(error, preformatted, zh_cn);
+    let (mut headline, guidance) = if waiting {
+        (t!("Waiting for confirmation").to_owned(),
+            Some(t!("Return to game details without cancelling the launch.").to_owned()))
+    } else { format_launch_failure_for_stage(error, preformatted, zh_cn) };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let prefix_blocked = prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state);
+    let prefix_blocked = !waiting && prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let prefix_blocked = false;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1482,9 +1808,10 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let focused = crate::bigpicture::handoff::focused(ctx);
     let pad = app.bigpicture.take_launch_failure_pad();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let family_block = crate::builtin::library::family_launch_block(&app.state, app_id);
+    let family_block = if waiting { None } else { crate::builtin::library::family_launch_block(&app.state, app_id) };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let retryable = !prefix_blocked && family_block.is_none() && exact_retry(app, app_id, &mut Vec::new()).is_some();
+    let retryable = !waiting && !prefix_blocked && family_block.is_none()
+        && exact_retry(app, app_id, &mut Vec::new()).is_some();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let guidance = match (guidance, family_retry_copy(family_block)) {
         (Some(previous), Some(current)) => Some(format!("{previous}\n{current}")),
@@ -1496,7 +1823,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     // its real Detail surface for the current family/copy choices. Only an
     // attempted but unsent retry displays Request not queued.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let return_details = !prefix_blocked && (not_queued || family_block.is_some() || !retryable
+    let return_details = waiting || !prefix_blocked && (not_queued || family_block.is_some() || !retryable
         && app.launch_popup.as_ref().is_some_and(|p| p.copy_origin.is_some()));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let return_details = not_queued;
@@ -1607,7 +1934,14 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                             .auto_shrink([false, false]).show(&mut body_ui, |ui| {
                                 ui.add(egui::Label::new(w::text_bold(&name, (20.0 * s).max(18.0), pal.header_text)).wrap());
                                 ui.add_space(6.0 * s);
-                                ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), pal.destructive_accent)).wrap());
+                                if waiting {
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::Spinner::new().color(pal.body_text));
+                                        ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), pal.body_text)).wrap());
+                                    });
+                                } else {
+                                    ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), pal.destructive_accent)).wrap());
+                                }
                                 if let Some(guide) = &guidance {
                                     ui.add_space(10.0 * s);
                                     egui::Frame::new().fill(pal.warning_surface)
@@ -1660,7 +1994,14 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             ui.set_width(card_w);
             ui.label(w::text_bold(&name, (20.0 * s).max(18.0), t.text));
             ui.add_space(6.0 * s);
-            ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), t.danger)).wrap());
+            if waiting {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().color(t.accent));
+                    ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), t.text_dim)).wrap());
+                });
+            } else {
+                ui.add(egui::Label::new(w::text(&headline, (15.5 * s).max(14.5), t.danger)).wrap());
+            }
             if let Some(guide) = &guidance {
                 ui.add_space(8.0 * s);
                 ui.add(egui::Label::new(w::text(guide, (14.0 * s).max(13.0), t.text_dim)).wrap());
@@ -1682,6 +2023,8 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             && matches!(p.stage, Stage::Failed { .. })) {
         return;
     }
+    // The awaiting card owns only Back/Close, never another Retry.
+    if waiting && action == FailureAction::Retry { return; }
     match action {
         FailureAction::Retry => {
             let mut actions = Vec::new();
@@ -1712,7 +2055,9 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                     if let Some((ticket, queued)) = submission {
                         popup.note_retry_enqueue(queued);
                         if queued {
-                            popup.copy_pending = Some((ticket, Some(policy)));
+                            popup.failure_focus = FailureFocus::default();
+                            popup.copy_pending = Some((ticket.clone(), Some(policy)));
+                            app.launch_progress.track_retry(&app.state,instance,ticket);
                         }
                     } else {
                         // A vanished/invalid candidate never produced an
@@ -2935,6 +3280,57 @@ mod tests {
         assert!(preferred.contains(t!("Preferred copy in use")));
         assert!(preferred.contains(t!("View copies")));
         assert_ne!(all, preferred);
+    }
+
+    #[test]
+    fn w31_retry_waiting_identity_is_not_popup_lifetime_and_old_receipts_cannot_claim_new() {
+        use client::{LaunchPhase,LaunchScope};
+        let key=RetryIdentity {owner:7,epoch:11,app:42,attempt:8,instance:77};
+        let old=LaunchScope {owner:7,login_epoch:11,app_id:42,turn:21,phase:LaunchPhase::Prepare};
+        let fresh=LaunchScope {turn:22,..old};
+        assert!(key.current(7,11));
+        assert!(!key.current(8,11) && !key.current(7,12));
+        assert!(key.visible(77,42,8));
+        // B removes the visible instance, not the independent key. Same
+        // AppID new popup and a fresh attempt each fail the old visibility gate.
+        assert!(!key.visible(78,42,8));
+        assert!(!key.visible(77,42,9));
+        assert!(!key.visible(78,42,9));
+        assert!(key.owns_turn(old,&LaunchScope {phase:LaunchPhase::Spawn,..old}));
+        assert!(!key.owns_turn(old,&fresh));
+        assert!(!key.owns_turn(old,&LaunchScope {owner:8,..old}));
+        assert!(!key.owns_turn(old,&LaunchScope {login_epoch:12,..old}));
+    }
+
+    #[test]
+    fn w31_retry_admission_is_pending_until_exact_receipt_and_expiry_is_not_failure() {
+        use client::{LaunchPhase,LaunchScope};
+        use CopyAdmissionFailure::*;
+        let original=RetryAdmission::Waiting;
+        assert_eq!(original.failure(false),None);
+        assert_eq!(original.failure(true),Some(Unconfirmed));
+        assert!(Unconfirmed.message().contains(t!("No launch confirmation. The game may still start.")));
+        // A real late exact rejection preserves its actual cause; unconfirmed
+        // UI time passing cannot fabricate the old failure or occupancy.
+        assert_eq!(RetryAdmission::Rejected(OtherDeviceBusy).failure(true),Some(OtherDeviceBusy));
+        assert_eq!(RetryAdmission::Rejected(Unavailable).failure(false),Some(Unavailable));
+        let scope=LaunchScope {owner:7,login_epoch:11,app_id:42,turn:21,phase:LaunchPhase::Prepare};
+        let admitted=RetryAdmission::Accepted(scope);
+        assert_eq!(admitted.failure(true),None); // a real turn outlives ticket expiry
+        assert_eq!(admitted.accepted(),Some(scope));
+        assert!(original.accepted().is_none());
+        assert!(scoped_failure_copy(&client::LaunchOutcome::Failed("synthetic".into())).is_some());
+        assert!(scoped_failure_copy(&client::LaunchOutcome::Started).is_none());
+    }
+
+    #[test]
+    fn w31_retry_waiting_card_back_never_selects_retry() {
+        let mut focus=FailureFocus::default();
+        // Waiting presentation has only the ordinary Close/Details action.
+        assert_eq!(focus.step(1,false,0,false,false),None);
+        assert_eq!(focus.step(2,false,1,false,false),None);
+        assert_eq!(focus.selected,FailureAction::Close);
+        assert_eq!(focus.step(3,false,0,true,true),Some(FailureAction::Close));
     }
 
     #[test]
