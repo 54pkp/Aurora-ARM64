@@ -177,18 +177,46 @@ fn load_virtual_store_from_path(path: &Path) -> GameVirtualControllerStore {
         .unwrap_or_default()
 }
 
+// The display loader may fall back for old/corrupt preferences. A transaction
+// must instead reject unreadable, foreign-schema or changed disk state.
+fn read_virtual_store_strict(path: &Path) -> std::io::Result<GameVirtualControllerStore> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "virtual controller preferences unavailable");
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(GameVirtualControllerStore::default()),
+        Err(err) => return Err(err),
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_VIRTUAL_TARGETS_BYTES as u64 {
+        return Err(invalid());
+    }
+    let raw = std::fs::read(path)?;
+    if raw.len() > MAX_VIRTUAL_TARGETS_BYTES { return Err(invalid()); }
+    let store: GameVirtualControllerStore = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+    if store.schema_version != VIRTUAL_TARGETS_SCHEMA_VERSION || store.games.contains_key(&0) {
+        return Err(invalid());
+    }
+    Ok(store)
+}
+
 fn save_virtual_store_to_path(
     path: &Path,
     store: &GameVirtualControllerStore,
 ) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::to_string_pretty(store)
+    use std::io::Write;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let json = serde_json::to_vec_pretty(store)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    if json.len() > MAX_VIRTUAL_TARGETS_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "virtual controller preferences exceed read limit"));
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(&json)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 fn virtual_store() -> &'static Mutex<GameVirtualControllerStore> {
@@ -203,16 +231,88 @@ fn commit_virtual_change_at<R>(
     live: &mut GameVirtualControllerStore,
     change: impl FnOnce(&mut GameVirtualControllerStore) -> R,
 ) -> std::io::Result<R> {
+    if read_virtual_store_strict(path)? != *live {
+        return Err(std::io::Error::other("virtual controller preferences changed"));
+    }
     let mut next = live.clone();
     let result = change(&mut next);
-    save_virtual_store_to_path(path, &next)?;
-    *live = next;
+    if next != *live {
+        save_virtual_store_to_path(path, &next)?;
+        if read_virtual_store_strict(path)? != next {
+            return Err(std::io::Error::other("virtual controller preference readback differs"));
+        }
+        *live = next;
+    }
     Ok(result)
 }
 
 fn commit_virtual_change<R>(change: impl FnOnce(&mut GameVirtualControllerStore) -> R) -> std::io::Result<R> {
     let mut live = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
     commit_virtual_change_at(&virtual_targets_path(), &mut live, change)
+}
+
+/// Review snapshot preserves the original explicit/inherited preference, not
+/// just its effective label. Changing either field or inherited global value
+/// while the chooser is open invalidates the old review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::bigpicture) struct VirtualReviewSnapshot {
+    app_id: model::AppId,
+    pub(in crate::bigpicture) pref: VirtualControllerPref,
+    global_target: Option<EmulatedDevice>,
+    global_face_layout: FaceButtonLayout,
+}
+impl VirtualReviewSnapshot {
+    fn new(store: &GameVirtualControllerStore, app_id: model::AppId) -> Self {
+        Self { app_id, pref: store.get(app_id), global_target: store.global_target,
+            global_face_layout: store.global_face_layout }
+    }
+    pub(in crate::bigpicture) fn face_layout(self) -> FaceButtonLayout {
+        resolve_face_layout(self.pref.face_layout, self.global_face_layout)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::bigpicture) enum VirtualReviewChoice {
+    Target(Option<EmulatedDevice>),
+    Face(FaceButtonLayout),
+}
+
+fn open_virtual_review_at(path: &Path, live: &mut GameVirtualControllerStore, app_id: model::AppId)
+    -> std::io::Result<VirtualReviewSnapshot> {
+    if app_id == 0 { return Err(std::io::Error::other("invalid game")); }
+    // A fresh visit sees actual disk state; no writes on open/cancel.
+    *live = read_virtual_store_strict(path)?;
+    Ok(VirtualReviewSnapshot::new(live, app_id))
+}
+
+pub(in crate::bigpicture) fn virtual_review_snapshot(app_id: model::AppId) -> Option<VirtualReviewSnapshot> {
+    let mut live = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    match open_virtual_review_at(&virtual_targets_path(), &mut live, app_id) {
+        Ok(snapshot) => Some(snapshot), // Opening is not a successful save receipt.
+        Err(error) => game_save_receipt(app_id, Err(error)),
+    }
+}
+
+fn commit_virtual_review_at(path: &Path, live: &mut GameVirtualControllerStore, app_id: model::AppId,
+    expected: VirtualReviewSnapshot, choice: VirtualReviewChoice) -> std::io::Result<()> {
+    if app_id == 0 || expected != VirtualReviewSnapshot::new(live, app_id) {
+        return Err(std::io::Error::other("stale virtual controller selection"));
+    }
+    // All writers use the same mutex and disk-CAS helper. One exact value is
+    // applied once; no stepping/cycling and no memory publication before reread.
+    commit_virtual_change_at(path, live, |next| {
+        match choice {
+            VirtualReviewChoice::Target(target) => next.set_target_override(app_id, target),
+            VirtualReviewChoice::Face(face) => next.set_face_layout(app_id, face),
+        }
+    }).map(|_| ())
+}
+
+pub(in crate::bigpicture) fn commit_virtual_review(app_id: model::AppId, expected: VirtualReviewSnapshot,
+    choice: VirtualReviewChoice) -> bool {
+    let mut live = virtual_store().lock().unwrap_or_else(|e| e.into_inner());
+    game_save_receipt(app_id, commit_virtual_review_at(&virtual_targets_path(), &mut live, app_id, expected, choice))
+        .is_some()
 }
 
 /// Strictly read-only default target read once from `/etc/armada/controller.conf`.
@@ -1272,6 +1372,65 @@ mod tests {
             format_target_row_value(Some(EmulatedDevice::DualSense), EmulatedDevice::DeckUhid),
             format!("{}: DualSense (ds5)", t!("Controller"))
         );
+    }
+
+    #[test]
+    fn w34_exact_virtual_review_cas_inheritance_faces_cancel_and_reopen() {
+        use EmulatedDevice::{DeckUhid, DualSense, Xbox360, XboxSeries};
+        use FaceButtonLayout::{NintendoABXY, XboxABXY};
+        use VirtualReviewChoice::{Face, Target};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(VIRTUAL_TARGETS_FILENAME);
+        let mut live = GameVirtualControllerStore::default();
+        live.global_target = Some(Xbox360);
+        live.global_face_layout = NintendoABXY;
+        assert!(live.set_target(77, DeckUhid));
+        save_virtual_store_to_path(&path, &live).unwrap();
+
+        let first = open_virtual_review_at(&path, &mut live, 42).unwrap();
+        assert_eq!(first.pref.target, None);
+        assert_eq!(first.face_layout(), NintendoABXY);
+        let before = std::fs::read(&path).unwrap();
+        // Opening a different review (or retiring it with B) never writes.
+        let foreign = open_virtual_review_at(&path, &mut live, 77).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(commit_virtual_review_at(&path, &mut live, 42, foreign, Target(Some(DualSense))).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // Direct arbitrary nth selection, not a cyclic sequence.
+        commit_virtual_review_at(&path, &mut live, 42, first, Target(Some(DualSense))).unwrap();
+        assert_eq!(read_virtual_store_strict(&path).unwrap(), live);
+        assert_eq!(live.get(42).target, Some(DualSense));
+        assert_eq!(live.get(42).face_layout, None);
+        assert_eq!(live.get(77).target, Some(DeckUhid));
+        let written = std::fs::read(&path).unwrap();
+        assert!(commit_virtual_review_at(&path, &mut live, 42, first, Target(Some(XboxSeries))).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), written);
+        let reopen = open_virtual_review_at(&path, &mut live, 42).unwrap();
+        assert_eq!(reopen.pref.target, Some(DualSense));
+        commit_virtual_review_at(&path, &mut live, 42, reopen, Target(None)).unwrap();
+        assert_eq!(live.resolved_target(42, DeckUhid), Xbox360);
+        let review = open_virtual_review_at(&path, &mut live, 42).unwrap();
+        commit_virtual_review_at(&path, &mut live, 42, review, Face(XboxABXY)).unwrap();
+        let review = open_virtual_review_at(&path, &mut live, 42).unwrap();
+        assert_eq!(review.face_layout(), XboxABXY);
+        commit_virtual_review_at(&path, &mut live, 42, review, Face(NintendoABXY)).unwrap();
+        assert_eq!(live.get(42).face_layout, Some(NintendoABXY));
+        let stale = open_virtual_review_at(&path, &mut live, 42).unwrap();
+        let mut disk = live.clone();
+        disk.global_target = Some(XboxSeries);
+        save_virtual_store_to_path(&path, &disk).unwrap();
+        let external = std::fs::read(&path).unwrap();
+        assert!(commit_virtual_review_at(&path, &mut live, 42, stale, Face(XboxABXY)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+        assert_ne!(live, disk);
+        let fresh = open_virtual_review_at(&path, &mut live, 42).unwrap();
+        assert_eq!(live, disk);
+        assert_ne!(fresh, stale);
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(commit_virtual_review_at(&path, &mut live, 42, fresh, Face(XboxABXY)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"invalid");
+        assert_eq!(live, disk);
+        assert!(open_virtual_review_at(&path, &mut live, 42).is_err());
     }
 
     #[test]
