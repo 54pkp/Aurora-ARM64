@@ -431,13 +431,15 @@ impl DownloadPlayingPopupReason {
 fn local_notification_cell(
     policy: &notif_rules::NotificationPolicy,
     observation: Option<&notif_rules::PolicyObservation>,
+    readable: bool,
     key: &'static str,
     label: &'static str,
     category: EventCategory,
     channel: Channel,
     note: &str,
 ) -> Row {
-    let disabled = channel_disabled_note(policy, category, channel);
+    let disabled = if readable { channel_disabled_note(policy, category, channel) }
+        else { Some(t!("Notifications unavailable")) };
     // All callers are explicit provider-backed cells. Unsupported callers
     // must not render a fabricated checked/unchecked control.
     let Some(on) = policy.cell_value(category, channel) else {
@@ -460,43 +462,70 @@ fn local_notification_cell(
 
 #[cfg(test)]
 fn local_notification_event_rows(policy: &notif_rules::NotificationPolicy) -> Vec<Row> {
-    local_notification_event_rows_observed(policy, None, DownloadPlayingPopupReason::PolicyApplies)
+    local_notification_event_rows_observed(policy, None, true, DownloadPlayingPopupReason::PolicyApplies)
+}
+
+// The shared application preference remains authoritative as an independent
+// privacy guard. This local policy is additionally consumed by live notification
+// presentation; editing it does not toggle the shared preference or emit a preview.
+fn local_chat_preview_privacy_row(
+    policy: &notif_rules::NotificationPolicy,
+    observation: Option<&notif_rules::PolicyObservation>,
+    shared_hide: bool,
+) -> Row {
+    let observed = observation.cloned();
+    let hide = policy.hide_chat_previews;
+    let enabled = observed.is_some();
+    let note = if !enabled {
+        t!("Notifications unavailable")
+    } else if shared_hide {
+        t!("The shared chat privacy setting still applies.")
+    } else {
+        t!("Hide sender and message text where local notification previews are shown.")
+    };
+    toggle_enabled("notif-local-hide-chat", t!("Hide direct chat previews"), note, hide, enabled,
+        act(move |bp, f, _| {
+            if let Some(observed) = &observed {
+                f.actions.extend(apply_live_notif_change(&mut bp.settings.notif_policy,
+                    Some(observed), notif_rules::PolicyEdit::ChatPreviewPrivacy(!hide)));
+            }
+        }))
 }
 
 fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPolicy,
     observation: Option<&notif_rules::PolicyObservation>,
-    download_playing_reason: DownloadPlayingPopupReason) -> Vec<Row> {
+    readable: bool, download_playing_reason: DownloadPlayingPopupReason) -> Vec<Row> {
     let mut rows = Vec::new();
     rows.push(Row::Info {
         label: t!("Client notifications").into(),
         value: t!("Pop-ups and sound").into(),
     });
     rows.extend([
-        local_notification_cell(policy, observation, "notif-achievements",
+        local_notification_cell(policy, observation, readable, "notif-achievements",
             t!("Achievement unlocked pop-ups"), EventCategory::AchievementUnlocked, Channel::Popup,
             t!("Show a toast when you earn an achievement.")),
-        local_notification_cell(policy, observation, "notif-achievements-sound",
+        local_notification_cell(policy, observation, readable, "notif-achievements-sound",
             t!("Achievement unlocked sound"), EventCategory::AchievementUnlocked, Channel::Sound,
             t!("Play a sound for a new confirmed unlock in the current game.")),
-        local_notification_cell(policy, observation, "notif-achievements-ingame",
+        local_notification_cell(policy, observation, readable, "notif-achievements-ingame",
             t!("Achievement pop-ups while playing"), EventCategory::AchievementUnlocked, Channel::WhilePlaying,
             t!("The pop-up and quiet-mode settings still apply.")),
-        local_notification_cell(policy, observation, "notif-downloads",
+        local_notification_cell(policy, observation, readable, "notif-downloads",
             t!("Download complete pop-ups"), EventCategory::DownloadComplete, Channel::Popup,
             t!("Show a toast when a game download finishes.")),
-        local_notification_cell(policy, observation, "notif-downloads-sound",
+        local_notification_cell(policy, observation, readable, "notif-downloads-sound",
             t!("Download complete sound"), EventCategory::DownloadComplete, Channel::Sound,
             t!("Play a sound for a completed download, even when its pop-up is off.")),
-        local_notification_cell(policy, observation, "notif-downloads-ingame",
+        local_notification_cell(policy, observation, readable, "notif-downloads-ingame",
             t!("Download complete pop-ups while playing"), EventCategory::DownloadComplete, Channel::WhilePlaying,
             &download_playing_reason.note()),
-        local_notification_cell(policy, observation, "notif-screenshot",
+        local_notification_cell(policy, observation, readable, "notif-screenshot",
             t!("Screenshot saved pop-ups"), EventCategory::ScreenshotSaved, Channel::Popup,
             t!("Show confirmation when a screenshot is saved.")),
-        local_notification_cell(policy, observation, "notif-screenshot-sound",
+        local_notification_cell(policy, observation, readable, "notif-screenshot-sound",
             t!("Screenshot saved sound"), EventCategory::ScreenshotSaved, Channel::Sound,
             t!("Play a sound for a confirmed save, even when its pop-up is off.")),
-        local_notification_cell(policy, observation, "notif-screenshot-ingame",
+        local_notification_cell(policy, observation, readable, "notif-screenshot-ingame",
             t!("Screenshot pop-ups while playing"), EventCategory::ScreenshotSaved, Channel::WhilePlaying,
             t!("Screenshot confirmation can remain visible during Do Not Disturb.")),
     ]);
@@ -505,13 +534,13 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
         value: t!("Pop-ups").into(),
     });
     rows.extend([
-        local_notification_cell(policy, observation, "notif-chat-message-toast",
+        local_notification_cell(policy, observation, readable, "notif-chat-message-toast",
             t!("Direct chat message pop-ups"), EventCategory::ChatMessage, Channel::Popup,
             t!("The shared chat, Steam inbox and quiet-mode settings still apply.")),
-        local_notification_cell(policy, observation, "notif-chat-message-sound",
+        local_notification_cell(policy, observation, readable, "notif-chat-message-sound",
             t!("Direct chat message sound"), EventCategory::ChatMessage, Channel::Sound,
             t!("Play a sound for incoming messages without showing their contents.")),
-        local_notification_cell(policy, observation, "notif-chat-message-ingame",
+        local_notification_cell(policy, observation, readable, "notif-chat-message-ingame",
             t!("Chat pop-ups while playing"), EventCategory::ChatMessage, Channel::WhilePlaying,
             t!("The pop-up and quiet-mode settings still apply.")),
     ]);
@@ -620,7 +649,9 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
     ];
     let download_playing_reason = download_playing_popup_reason(policy, flags.do_not_disturb,
         flags.toast_notifications, download_scanout_unreachable);
-    rows.extend(local_notification_event_rows_observed(policy, observation.as_ref(), download_playing_reason));
+    rows.extend(local_notification_event_rows_observed(policy, observation.as_ref(),
+        observation.is_some(), download_playing_reason));
+    rows.push(local_chat_preview_privacy_row(policy, observation.as_ref(), flags.hide_chat_previews));
     rows.push(Row::Button {
         key: "notif-open-inbox".into(),
         icon: icons::BELL,
@@ -1069,6 +1100,32 @@ mod notif_persist_tests {
     }
 
     #[test]
+    fn w36_failed_policy_observation_never_arms_category_changes_or_local_preview() {
+        let mut policy = notif_rules::NotificationPolicy::default();
+        assert!(policy.toggle_cell(EventCategory::DownloadComplete, Channel::Popup));
+        assert!(policy.toggle_cell(EventCategory::ChatMessage, Channel::Sound));
+        let read = |rows: &[Row]| rows.iter().filter_map(|row| match row {
+            Row::Toggle { key, on, enabled, .. } => Some((key.clone(), *on, *enabled)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let good = read(&local_notification_event_rows_observed(&policy, None, true,
+            DownloadPlayingPopupReason::PolicyApplies));
+        let failed = read(&local_notification_event_rows_observed(&policy, None, false,
+            DownloadPlayingPopupReason::PolicyApplies));
+        assert_eq!(good.len(), failed.len());
+        for ((good_key, good_value, _), (failed_key, failed_value, enabled)) in
+            good.into_iter().zip(failed)
+        {
+            assert_eq!((good_key, good_value), (failed_key, failed_value));
+            assert!(!enabled);
+        }
+        assert!(matches!(local_chat_preview_privacy_row(&policy, None, false),
+            Row::Toggle { enabled: false, .. }));
+        assert!(matches!(local_chat_preview_privacy_row(&policy, None, true),
+            Row::Toggle { enabled: false, .. }));
+    }
+
+    #[test]
     fn w28_download_playing_note_respects_policy_and_keeps_only_its_toggle_editable() {
         use DownloadPlayingPopupReason::*;
         let mut policy = notif_rules::NotificationPolicy::default();
@@ -1079,9 +1136,9 @@ mod notif_persist_tests {
         }).collect::<Vec<_>>();
         assert_eq!(download_playing_popup_reason(&policy, false, true, false), PolicyApplies);
         assert_eq!(download_playing_popup_reason(&policy, false, true, true), ScanoutUnreachable);
-        let before = cells(&local_notification_event_rows_observed(&policy, None, PolicyApplies));
+        let before = cells(&local_notification_event_rows_observed(&policy, None, true, PolicyApplies));
         for reason in [ScanoutUnreachable, Quiet, SteamOff, PopupOff] {
-            let affected = cells(&local_notification_event_rows_observed(&policy, None, reason));
+            let affected = cells(&local_notification_event_rows_observed(&policy, None, true, reason));
             assert_eq!(affected.len(), before.len());
             let mut changed = 0;
             for (old, new) in before.iter().zip(affected.iter()) {
