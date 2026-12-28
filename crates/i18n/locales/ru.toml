@@ -6812,3 +6812,10 @@
 "In use by another family member" = "Копия занята другим членом семьи"
 "Not in use by another family member" = "Другие члены семьи не используют эту копию"
 "Copy use not verified" = "Использование копии не подтверждено"
+
+# W39: persisted power preference readbacks (M38-TAIL).
+"Sleep preference could not be read" = "Не удалось прочитать настройку сна"
+"Charge limit preference could not be read" = "Не удалось прочитать настройку лимита заряда"
+"Charge limit threshold" = "Порог предела заряда"
+"Sleep preference write not confirmed" = "Сохранение настройки сна не подтверждено"
+"Charge limit preference write not confirmed" = "Сохранение настройки лимита заряда не подтверждено"
