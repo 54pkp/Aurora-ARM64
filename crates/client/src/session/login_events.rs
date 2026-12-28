@@ -2,10 +2,96 @@
 //! There is no process-global counter or lookup by account id. Every worker clone
 //! captures its own source generation, even for a later login to the same account.
 use crate::{Event, Sink};
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+
+type RoomHistoryKey = (model::GroupChatId, model::ChatRoomId, Option<(u32, u32)>);
+type MessageOrder = (u64, u32);
+type HistorySpan = (MessageOrder, MessageOrder);
+
+#[derive(Default)]
+struct CursorTurns {
+    first: u64,
+    latest: u64,
+    delivered: u64,
+    coverage: Vec<HistorySpan>,
+}
+
+#[derive(Default)]
+struct HistoryTurns {
+    owner_epoch: Option<(model::SteamId, u64)>,
+    cursors: HashMap<RoomHistoryKey, CursorTurns>,
+}
+
+impl HistoryTurns {
+    fn issue(&mut self, scope: (model::SteamId, u64), key: RoomHistoryKey, order: u64) -> bool {
+        if scope.0 == 0 || scope.1 == 0 || key.0 == 0 || key.1 == 0 || order == 0
+            || self.owner_epoch.is_some_and(|old| old != scope)
+        {
+            return false;
+        }
+        self.owner_epoch = Some(scope);
+        if !self.cursors.contains_key(&key) && self.cursors.len() >= 128 {
+            if let Some(oldest) = self.cursors.iter().min_by_key(|(_, turns)| turns.latest).map(|(k, _)| *k) {
+                self.cursors.remove(&oldest);
+            }
+        }
+        let turns = self.cursors.entry(key).or_default();
+        if order <= turns.latest {
+            return false;
+        }
+        if turns.first == 0 {
+            turns.first = order;
+        }
+        turns.latest = order;
+        true
+    }
+
+    fn deliver(
+        &mut self, scope: (model::SteamId, u64), key: RoomHistoryKey, order: u64,
+        page: Option<HistorySpan>,
+    ) -> bool {
+        if self.owner_epoch != Some(scope) {
+            return false;
+        }
+        let Some(turns) = self.cursors.get_mut(&key) else { return false };
+        // A retired cursor slot can be reused; its old callbacks cannot
+        // acquire the newly installed turn's lower sequence bound.
+        if order < turns.first || order > turns.latest || order == turns.delivered {
+            return false;
+        }
+        if order < turns.delivered
+            && !page.is_some_and(|(first, last)| !turns.coverage.is_empty()
+                && turns.coverage.iter().all(|&(lo, hi)| last < lo || hi < first))
+        {
+            return false;
+        }
+        turns.delivered = turns.delivered.max(order);
+        if let Some((mut first, mut last)) = page {
+            turns.coverage.retain(|&(lo, hi)| {
+                if last < lo || hi < first { return true; }
+                first = first.min(lo);
+                last = last.max(hi);
+                false
+            });
+            turns.coverage.push((first, last));
+            turns.coverage.sort_unstable();
+            if turns.coverage.len() > 8 {
+                // Stop distinguishing gaps under unusually fragmented repeated
+                // requests; fail closed for old metadata, not for new replies.
+                let lo = turns.coverage[0].0;
+                let hi = turns.coverage[turns.coverage.len() - 1].1;
+                turns.coverage.clear();
+                turns.coverage.push((lo, hi));
+            }
+        }
+        true
+    }
+}
 
 pub(super) struct LoginEvents {
     live: Arc<RwLock<bool>>,
+    history: Arc<Mutex<HistoryTurns>>,
     pub(super) events: Sink,
     pub(super) chat: Sink,
 }
@@ -36,7 +122,42 @@ impl LoginEvents {
                 forward(event);
             }
         });
-        Self { live, events, chat }
+        Self { live, history: Default::default(), events, chat }
+    }
+
+    pub(super) fn group_history(
+        &self, owner: model::SteamId, epoch: u64, group: model::GroupChatId,
+        room: model::ChatRoomId, before: Option<(u32, u32)>, order: u64,
+    ) -> Option<Sink> {
+        let scope = (owner, epoch);
+        let key = (group, room, before);
+        if !self.history.lock().ok()?.issue(scope, key, order) {
+            return None;
+        }
+        let history = self.history.clone();
+        let sink = self.chat.clone();
+        let consumed = std::sync::atomic::AtomicBool::new(false);
+        Some(Arc::new(move |event| {
+            let Event::GroupHistory { group_id, chat_id, prepend, messages, .. } = &event else { return };
+            if (*group_id, *chat_id, *prepend) != (group, room, before.is_some())
+                || messages.iter().any(|m| (m.group_id, m.chat_id) != (group, room))
+                || consumed.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                return;
+            }
+            // The existing I/O parser gives a sorted, bounded real request
+            // result. Carry its actual interval, not the receiving UI page.
+            let span = messages.first().zip(messages.last())
+                .map(|(first, last)| ((first.time, first.ordinal), (last.time, last.ordinal)));
+            let Ok(mut turns) = history.lock() else { return };
+            // Retry pending does not starve the original. After a newer reply
+            // landed, admit only an older reply provably outside its coverage.
+            // Older-page cursors are independent of recent refreshes.
+            if turns.deliver(scope, key, order, span) {
+                // Synchronous scoped enqueue under both gates; no await/I/O.
+                sink(event);
+            }
+        }))
     }
 
     // A submitted preference can queue behind a family refresh. Recheck
@@ -217,6 +338,77 @@ fn a_retired_activation_result_cannot_complete_a_new_dialog() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w40_room_history_cannot_reenter_an_evicted_cursor_slot() {
+        let scope = (7, 11);
+        let key = (8, 1, None);
+        let mut turns = HistoryTurns::default();
+        assert!(turns.issue(scope, key, 1));
+        for room in 2..=129 {
+            assert!(turns.issue(scope, (8, room, None), room));
+        }
+        assert_eq!(turns.cursors.len(), 128);
+        assert!(turns.issue(scope, key, 130));
+        assert!(!turns.deliver(scope, key, 1, None));
+        assert!(turns.deliver(scope, key, 130, None));
+    }
+
+    #[test]
+    fn w40_room_history_delivers_only_disjoint_older_replies_after_a_refresh() {
+        let scope = (7, 11);
+        let key = (8, 9, None);
+        let mut turns = HistoryTurns::default();
+        for order in 1..=5 {
+            assert!(turns.issue(scope, key, order));
+        }
+        let span = |a, b| Some(((a, 1), (b, 1)));
+        assert!(turns.deliver(scope, key, 5, span(30, 50)));
+        assert!(!turns.deliver(scope, key, 4, span(20, 40)));
+        assert!(turns.deliver(scope, key, 3, span(10, 25)));
+        assert!(turns.deliver(scope, key, 2, span(26, 27)));
+        assert!(!turns.deliver(scope, key, 1, None));
+        assert!(!turns.deliver(scope, key, 3, span(10, 25)));
+    }
+
+    #[test]
+    fn w40_room_history_is_one_reply_per_live_room_cursor_turn() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |e| { tx.send(e).unwrap(); });
+        let transport = LoginEvents::new(&output);
+        let page = |chat_id, prepend, more| Event::GroupHistory {
+            group_id: 8, chat_id, prepend, more, messages: vec![],
+        };
+        let never_lands = transport.group_history(7, 11, 8, 9, None, 1).unwrap();
+        let recent = transport.group_history(7, 11, 8, 9, None, 2).unwrap();
+        let older = transport.group_history(7, 11, 8, 9, Some((40, 3)), 3).unwrap();
+        let other = transport.group_history(7, 11, 8, 10, None, 4).unwrap();
+        let slow_first = transport.group_history(7, 11, 8, 11, None, 5).unwrap();
+        let pending_retry = transport.group_history(7, 11, 8, 11, None, 6).unwrap();
+        let retired = transport.group_history(7, 11, 8, 9, None, 7).unwrap();
+        assert!(transport.group_history(8, 11, 8, 9, None, 8).is_none());
+        assert!(transport.group_history(7, 12, 8, 9, None, 8).is_none());
+        recent(page(10, false, true)); // mismatched envelope does not use the turn
+        older(page(9, true, false));
+        recent(page(9, false, true));
+        never_lands(page(9, false, false));
+        recent(page(9, false, false)); // duplicate
+        other(page(10, false, true));
+        slow_first(page(11, false, true));
+        pending_retry(page(11, false, false));
+        drop(transport);
+        retired(page(9, false, false));
+        let fresh = LoginEvents::new(&output);
+        fresh.group_history(7, 12, 8, 9, None, 9).unwrap()(page(9, false, true));
+        let seen: Vec<_> = rx.try_iter().filter_map(|e| match e {
+            Event::GroupHistory { chat_id, prepend, more, .. } => Some((chat_id, prepend, more)),
+            _ => None,
+        }).collect();
+        assert_eq!(seen, vec![
+            (9, true, false), (9, false, true), (10, false, true),
+            (11, false, true), (11, false, false), (9, false, true),
+        ]);
+    }
     use std::sync::mpsc;
 
     fn recorder() -> (Sink, mpsc::Receiver<Event>) {

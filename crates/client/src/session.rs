@@ -2117,7 +2117,7 @@ pub(super) struct Queued {
 // Requests for public profiles and private community writes must not acquire
 // the viewer/session of a subsequent login while waiting in the command queue.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CommunityTarget { Viewer, Profile(SteamId) }
+enum CommunityTarget { Viewer, Profile(SteamId), Room(model::GroupChatId, model::ChatRoomId) }
 
 fn community_target(command: &Command) -> Option<CommunityTarget> {
     match command {
@@ -2126,6 +2126,8 @@ fn community_target(command: &Command) -> Option<CommunityTarget> {
         | Command::PostComment { steam_id, .. } | Command::DeleteComment { steam_id, .. }
         | Command::BlockFriend { steam_id, .. } | Command::SetNickname { steam_id, .. } =>
             Some(CommunityTarget::Profile(*steam_id)),
+        Command::LoadGroupHistory { group_id, chat_id, .. } =>
+            Some(CommunityTarget::Room(*group_id, *chat_id)),
         Command::ClearAliases | Command::ResolveProfileUrl { .. }
         | Command::LoadFriendsGameplayInfo { .. } | Command::LoadAppUserNews { .. }
         | Command::PostStatusToFriends { .. } | Command::PostStatusScoped(_)
@@ -2288,7 +2290,8 @@ fn community_order() -> u64 {
 }
 
 fn current_community_request(order: u64, floor: u64, live: bool, target: Option<CommunityTarget>) -> bool {
-    live && order > floor && matches!(target, Some(CommunityTarget::Viewer) | Some(CommunityTarget::Profile(1..)))
+    live && order > floor && matches!(target,
+        Some(CommunityTarget::Viewer | CommunityTarget::Profile(1..) | CommunityTarget::Room(1.., 1..)))
 }
 
 // MIT SteamInRust contributors (2026), integration adapted from
@@ -9936,7 +9939,16 @@ async fn online(
                 Some(Command::SendChatAttachment { recipient, attachment }) => st.send_chat_attachment(recipient, attachment, chat_sink),
                 Some(Command::LoadChatGroups) => crate::chat_groups::load_my_groups(st.conn.clone(), st.me, st.active_groups.clone(), chat_sink.clone()),
                 Some(Command::OpenChatGroup { group_id }) => crate::chat_groups::load_group_state(st.conn.clone(), st.me, group_id, st.active_groups.clone(), chat_sink.clone()),
-                Some(Command::LoadGroupHistory { group_id, chat_id, before }) => crate::chat_groups::load_history(st.conn.clone(), st.me, group_id, chat_id, before, chat_sink.clone()),
+                Some(Command::LoadGroupHistory { group_id, chat_id, before }) => {
+                    if let Some(order) = community_stamp
+                        && current_community_request(order, community_floor, st.live_social(),
+                            Some(CommunityTarget::Room(group_id, chat_id)))
+                        && let Some(page) = st.profile_events.group_history(
+                            st.me, st.launch_epoch, group_id, chat_id, before, order)
+                    {
+                        crate::chat_groups::load_history(st.conn.clone(), st.me, group_id, chat_id, before, page);
+                    }
+                }
                 Some(Command::SendGroupMessage { group_id, chat_id, text }) => {
                     if let Some(output) = chat_window.sink(chat_attempt.take(), st.me, st.live_social(), chat_sink) {
                         if st.may_deliver(crate::ChatRecipient::Group { group_id, chat_id }) {
@@ -16889,6 +16901,14 @@ mod tests {
         assert!(!current_community_request(previous, floor, true, clear));
         assert!(!current_community_request(fresh, floor, false, clear));
         assert!(!current_community_request(fresh, floor, true, Some(CommunityTarget::Profile(0))));
+        let history = community_target(&crate::Command::LoadGroupHistory {
+            group_id: 8, chat_id: 9, before: Some((40, 3)),
+        });
+        assert!(matches!(history, Some(CommunityTarget::Room(8, 9))));
+        assert!(!current_community_request(previous, floor, true, history));
+        assert!(!current_community_request(fresh, floor, false, history));
+        assert!(!current_community_request(fresh, floor, true, Some(CommunityTarget::Room(8, 0))));
+        assert!(current_community_request(fresh, floor, true, history));
     }
 
     #[test]
