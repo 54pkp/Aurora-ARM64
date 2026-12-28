@@ -491,12 +491,49 @@ mod tests {
 
     fn screen() -> Rect { Rect::from_min_size(Pos2::ZERO, vec2(900.0, 640.0)) }
 
+    fn enter_edge(pressed: bool) -> Event {
+        Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    fn fixture_input(events: Vec<Event>) -> RawInput {
+        RawInput { screen_rect: Some(screen()), events, ..Default::default() }
+    }
+
+    fn fixture_confirm(ui: &Ui, expected: bool) -> bool {
+        let press = crate::bigpicture::input::keyboard(ui.ctx(), false).contains(&Press::A);
+        assert_eq!(press, expected);
+        press
+    }
+
     fn virtual_open(ctx: &Context, bp: &mut BigPicture, origin: &ViewOrigin, choice: &BindingChoice) {
-        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
-            let row = Rect::from_min_size(pos2(120.0, 140.0), vec2(350.0, 48.0));
-            bp.focus.current = Some(opener_id(42));
-            bp.focus.begin(ui, None, true);
-            let hit = bp.focus.item(ui, opener_id(42), row, screen(), Place::Page);
+        let row = Rect::from_min_size(pos2(120.0, 140.0), vec2(350.0, 48.0));
+        let opener = opener_id(origin.visit.game);
+        bp.focus.current = Some(opener);
+        bp.focus.by_pointer = false;
+        // Close any prior fixture's held key in a reused context before a
+        // fresh down edge. The page-restoration frame must reject that A.
+        let mut warm = ctx.run_ui(fixture_input(vec![enter_edge(false), enter_edge(true)]), |ui| {
+            bp.focus.begin(ui, None, fixture_confirm(ui, true));
+            let clip = screen().intersect(ui.clip_rect());
+            assert!(row.intersect(clip).is_positive());
+            let hit = bp.focus.item(ui, opener, row, clip, Place::Page);
+            assert!(!hit.activated);
+            assert!(!open_from_hit(bp, ui, origin.clone(), row, hit.activated, || {
+                panic!("a restoration-frame press must not read the selected layout")
+            }));
+        });
+        warm.textures_delta.clear();
+        assert!(!is_open(bp));
+        let mut released = ctx.run_ui(fixture_input(vec![enter_edge(false)]), |ui| {
+            bp.focus.begin(ui, None, fixture_confirm(ui, false));
+            assert!(!bp.focus.item(ui, opener, row, screen().intersect(ui.clip_rect()), Place::Page).activated);
+        });
+        released.textures_delta.clear();
+        // A separate down edge must act on the preceding frame's real row.
+        let mut out = ctx.run_ui(fixture_input(vec![enter_edge(true)]), |ui| {
+            bp.focus.begin(ui, None, fixture_confirm(ui, true));
+            let hit = bp.focus.item(ui, opener, row, screen().intersect(ui.clip_rect()), Place::Page);
+            assert!(hit.activated, "the visible opener must accept a new controller press");
             assert!(open_from_hit(bp, ui, origin.clone(), row, hit.activated, || Some((choice.clone(), "Virtual game".into(), None))));
         });
         out.textures_delta.clear();
@@ -532,7 +569,10 @@ mod tests {
         let visit = bp.settings.layout_view.active.as_ref().unwrap().scope.visit;
         let generation = bp.settings.layout_view.active.as_ref().unwrap().scope.generation;
         let descriptor = Id::unique(("bp-view-layout-only", visit.owner, visit.game, visit.opened, generation, 2usize));
-        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+        // Release the opening Enter before publishing the normalized
+        // read-only controller batch on the next frame.
+        let mut out = ctx.run_ui(fixture_input(vec![enter_edge(false)]), |ui| {
+            assert!(!fixture_confirm(ui, false));
             let mut batch = vec![(Press::A, false), (Press::Lb, false), (Press::Rb, false),
                 (Press::Lt, false), (Press::Rt, false), (Press::Start, false), (Press::X, false)];
             assert!(capture(&mut bp, &ctx, &mut batch, true));
@@ -683,7 +723,8 @@ mod tests {
         doc.set_title("Private stale synthetic VDF");
         remember_parsed_document(&mut bp, &old, &saved, &doc);
         virtual_open(&ctx, &mut bp, &origin, &saved);
-        let mut first = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+        let mut first = ctx.run_ui(fixture_input(vec![enter_edge(false)]), |ui| {
+            assert!(!fixture_confirm(ui, false));
             assert!(draw_active(&mut bp, ui, Some(&origin), &saved, 20.0, 14.0, 860.0, 1.0).is_some());
         });
         assert!(!first.shapes.iter().any(|shape| contains(&shape.shape, "Private stale synthetic VDF")));
