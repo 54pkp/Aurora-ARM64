@@ -596,14 +596,16 @@ fn paint_calibration_deep_section(
     )
 }
 
-/// One focus / tap target for the full card. The resolved title has its own
-/// line and takes priority over the decorative glyphs at compact widths.
+/// The card and its optional catalog cue are one focus / tap target, so
+/// the original catalog back-anchor works for a click on either surface.
 fn current_layout_card(
-    ui: &Ui, focus: &mut Focus, rect: Rect, clip: Rect, model: &ControllerOverviewModel<'_>, s: f32,
+    ui: &Ui, focus: &mut Focus, rect: Rect, catalog_cue: Option<Rect>,
+    clip: Rect, model: &ControllerOverviewModel<'_>, s: f32,
 ) -> bool {
     let p = ui.painter().with_clip_rect(rect.intersect(clip));
+    let target = catalog_cue.map_or(rect, |cue| rect.union(cue));
     let (focused, active) = if model.can_edit {
-        let hit = primitives::sp_button(ui, focus, choose_layout_id(model.app_id), rect, clip,
+        let hit = primitives::sp_button(ui, focus, choose_layout_id(model.app_id), target, clip,
             None, "", SpButtonKind::Neutral, None, s);
         (hit.focused, hit.activated)
     } else {
@@ -618,7 +620,7 @@ fn current_layout_card(
         &p, rect, s, t!("Current Layout"), model.layout_name, model.can_edit.then_some(icons::CARET_RIGHT),
         primary, secondary,
     );
-    ui.is_enabled() && rect.intersect(clip).is_positive() && active
+    ui.is_enabled() && target.intersect(clip).is_positive() && active
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -689,7 +691,8 @@ fn quick_control(
     if enabled { paint::qa_record_control(&p, visible, tooltip.unwrap_or(label)); }
     p.rect_filled(rect, paint::radius(if pill { rect.height() / 2.0 } else { 2.0 * s }), fill);
     let ink = if enabled { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_11 };
-    paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font(16.0 * s),
+    let font = if pill { w::font_bold(12.0 * s) } else { w::font(16.0 * s) };
+    paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, font,
         ink, (rect.width() - 12.0 * s).max(1.0));
     if focused && visible.is_positive() {
         focus.ring_around_clipped(rect, if pill { rect.height() / 2.0 } else { 2.0 * s }, clip);
@@ -1038,53 +1041,38 @@ fn overview_axis_note(p:&egui::Painter,width:f32,s:f32)->std::sync::Arc<egui::Ga
 #[allow(clippy::too_many_arguments)]
 fn draw_overview_quick(
     ui: &Ui, focus: &mut Focus, clip: Rect, model: &ControllerOverviewModel<'_>,
-    quick: &ControllerQuickSummary, left: f32, width: f32, mut y: f32, s: f32,
-    intent: &mut Option<ControllerOverviewAction>,
+    quick: &ControllerQuickSummary, sets: &overview_paint::ActionSetLayout,
+    left: f32, width: f32, mut y: f32, s: f32, intent: &mut Option<ControllerOverviewAction>,
 ) -> f32 {
     use ControllerOverviewAction as Action;
-    let (cols, gap, pill_h, toggle_h, card_h) = quick_geometry(width, s);
+    let (cols, gap, _, toggle_h, card_h) = quick_geometry(width, s);
     let p = ui.painter().with_clip_rect(clip);
     let bg = egui::Color32::from_rgb(35, 38, 46);
     let field = egui::Color32::from_rgb(66, 69, 76);
     let right = left + width;
     if quick.action_sets.is_empty() {
-        let r = Rect::from_min_size(pos2(left, y), vec2(width, pill_h));
-        if quick_control(ui, focus, clip, overview_action_set_id(model.app_id, None), r,
-            t!("Browse Action Sets"), None, egui::Color32::from_rgb(50,55,61), true,
-            model.can_edit && width >= paint::MIN_HIT_TARGET_PX, s) {
-            intent.get_or_insert(Action::SelectActionSet(None));
-        }
-        y += pill_h;
-    } else {
-        let columns = if width >= (180.0 * s + gap).max(2.0 * paint::MIN_HIT_TARGET_PX + gap) {
-            2
-        } else {
-            1
-        };
-        let pill_w = ((width - gap * (columns - 1) as f32) / columns as f32).min(200.0 * s);
-        let pill_w = pill_w.max(paint::MIN_HIT_TARGET_PX.min(width));
-        for (row, pills) in quick.action_sets.chunks(columns).enumerate() {
-            let row_w = pill_w * pills.len() as f32 + gap * (pills.len() - 1) as f32;
-            let row_left = left + (width - row_w) / 2.0;
-            for (col, pill) in pills.iter().enumerate() {
-                let selected = quick.active_action_set == Some(row * columns + col);
-                let caption = if selected {
-                    format!("{}: {}", t!("Saved"), pill.label)
-                } else {
-                    pill.label.clone()
-                };
-                let r = Rect::from_min_size(pos2(row_left + col as f32 * (pill_w + gap), y), vec2(pill_w, pill_h));
-                let fill = if selected { egui::Color32::from_rgb(50,55,61) } else { egui::Color32::TRANSPARENT };
-                let proof = Some(pill.proof);
-                if quick_control(ui, focus, clip, overview_action_set_id(model.app_id, proof), r, &caption,
-                    Some(&pill.label), fill, true, model.can_edit && pill_w >= paint::MIN_HIT_TARGET_PX, s) {
-                    intent.get_or_insert(Action::SelectActionSet(proof));
-                }
+        if let Some(cell) = sets.cells.first() {
+            let r = cell.translate(vec2(0.0, y));
+            if quick_control(ui, focus, clip, overview_action_set_id(model.app_id, None), r,
+                t!("Browse Action Sets"), None, egui::Color32::from_rgb(50,55,61), true,
+                model.can_edit && r.width() >= paint::MIN_HIT_TARGET_PX, s) {
+                intent.get_or_insert(Action::SelectActionSet(None));
             }
-            y += pill_h + gap;
         }
-        y -= gap;
+    } else {
+        for (index, (pill, cell)) in quick.action_sets.iter().zip(&sets.cells).enumerate() {
+            let r = cell.translate(vec2(0.0, y));
+            let selected = quick.active_action_set == Some(index);
+            let fill = if selected { egui::Color32::from_rgb(50,55,61) } else { egui::Color32::TRANSPARENT };
+            let proof = Some(pill.proof);
+            if quick_control(ui, focus, clip, overview_action_set_id(model.app_id, proof), r,
+                &pill.label, Some(&pill.label), fill, true,
+                model.can_edit && r.width() >= paint::MIN_HIT_TARGET_PX, s) {
+                intent.get_or_insert(Action::SelectActionSet(proof));
+            }
+        }
     }
+    y += sets.height;
     y += 12.0 * s;
 
     // The switch is the persisted per-game preference, not a hardware status.
@@ -1092,7 +1080,9 @@ fn draw_overview_quick(
     let visible = toggle.intersect(clip);
     let toggle_id = overview_extended_buttons_id(model.app_id);
     if !quick.extended_buttons_enabled && focus.current.is_some_and(|current|
-        (0..4).any(|slot| [false, true].into_iter().any(|gear| current == overview_paddle_id(model.app_id, slot, gear))))
+        current == overview_r5_commands_id(model.app_id)
+            || (0..4).any(|slot| [false, true].into_iter()
+                .any(|gear| current == overview_paddle_id(model.app_id, slot, gear))))
     {
         focus.current = Some(toggle_id);
         focus.moved = true;
@@ -1127,7 +1117,7 @@ fn draw_overview_quick(
             let card = Rect::from_min_size(pos2(x, row_y), vec2(card_w, card_h));
             p.rect_filled(card, paint::radius(2.0 * s), bg);
             let side = (40.0 * s).max(paint::MIN_HIT_TARGET_PX);
-            let inset = 12.0 * s;
+            let inset = (12.0 * s).min(card_w * 0.11);
             let gear_width = if inline_gear { side } else { 0.0 };
             let gear = if inline_gear {
                 Rect::from_center_size(pos2(card.right()-inset-gear_width/2.0, card.center().y),
@@ -1135,17 +1125,26 @@ fn draw_overview_quick(
             } else {
                 Rect::from_min_size(pos2(x+inset, card.bottom()+gap), vec2((card_w-2.0*inset).max(0.0), side))
             };
-            let key_l = x + (card_w * 0.32).min(122.0 * s);
-            let key_r = card.right() - inset - if gear_width > 0.0 { gear_width + gap } else { 0.0 };
+            let key_r = card.right() - inset - if gear_width > 0.0 { gear_width + 10.0 * s } else { 0.0 };
+            let tag_room = (key_r - x - inset - 6.0 * s - paint::MIN_HIT_TARGET_PX).max(0.0);
+            let tag_size = (25.0 * s).min(card_w * 0.24).min(tag_room);
+            let show_tag = tag_size >= 14.0 * s;
+            let label_w = if show_tag { tag_size + 6.0 * s } else { 0.0 };
+            let key_l = (key_r - (200.0 * s).max(paint::MIN_HIT_TARGET_PX)).max(x + inset + label_w);
             let key = Rect::from_min_max(pos2(key_l, card.center().y-side/2.0),
                 pos2(key_r, card.center().y+side/2.0));
-            let tag = Rect::from_center_size(pos2(x + inset + 13.0 * s, card.center().y), vec2(26.0 * s, 26.0 * s));
-            let white = egui::Color32::WHITE;
-            p.rect_filled(tag, paint::radius(2.0 * s), white);
-            paint::line(&p, tag.center(), Align2::CENTER_CENTER, label, w::font_bold(13.0 * s),
-                SpPalette::FOCUS_INK, tag.width());
+            if show_tag {
+                let tag = Rect::from_center_size(pos2(x + inset + tag_size / 2.0, card.center().y),
+                    vec2(tag_size, tag_size));
+                p.rect_filled(tag, paint::radius(2.0 * s), egui::Color32::WHITE);
+                paint::line(&p, tag.center(), Align2::CENTER_CENTER, label, w::font_bold(13.0 * s),
+                    SpPalette::FOCUS_INK, tag.width());
+            }
+            // At extreme widths the badge gives way to the real binding target.
+            let compact_label = (!show_tag).then(|| format!("{label} · {}", quick.rear_bindings[slot]));
+            let binding_label = compact_label.as_deref().unwrap_or(&quick.rear_bindings[slot]);
             if quick_control(ui, focus, clip, overview_paddle_id(model.app_id, slot, false), key,
-                &quick.rear_bindings[slot], Some(label), field, false,
+                binding_label, Some(label), field, false,
                 model.can_edit && key.width() >= paint::MIN_HIT_TARGET_PX, s)
             { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Binding)); }
             if gear.width() >= paint::MIN_HIT_TARGET_PX && quick_control(ui, focus, clip,
@@ -1245,16 +1244,27 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     };
     let quick_rows = 1 + model.can_open_input as usize + model.can_open_calibration as usize
         + model.device_preset_label.is_some() as usize;
-    let actual_quick_h = if let Some(quick) = &model.quick {
-        let (cols, gap, pill_h, toggle_h, card_h) = quick_geometry(section_w, s);
-        let card_w = (section_w - gap * (cols - 1) as f32) / cols as f32;
+    let quick_inset = (10.0 * s).min(section_w * 0.08);
+    let quick_left = left + quick_inset;
+    let quick_width = section_w - 2.0 * quick_inset;
+    let sets = model.quick.as_ref().map(|quick| {
+        let labels: Vec<_> = if quick.action_sets.is_empty() {
+            vec![t!("Browse Action Sets")]
+        } else {
+            quick.action_sets.iter().map(|pill| pill.label.as_str()).collect()
+        };
+        overview_paint::action_set_layout(&p, &labels, quick_left, quick_width, s, quick_geometry(quick_width, s).2)
+    });
+    let actual_quick_h = if let Some((quick, sets)) = model.quick.as_ref().zip(sets.as_ref()) {
+        let (cols, gap, _, toggle_h, card_h) = quick_geometry(quick_width, s);
+        let card_w = (quick_width - gap * (cols - 1) as f32) / cols as f32;
         let (rear_card_h, _) = rear_card_height(card_w, card_h, gap, s);
         let rear_h = if quick.extended_buttons_enabled {
             (4 / cols) as f32 * (rear_card_h + gap) + card_h + gap
         } else { 0.0 };
-        pill_h + 12.0 * s + toggle_h + gap + rear_h + card_h + 16.0 * s
+        sets.height + 12.0 * s + toggle_h + gap + rear_h + card_h + 16.0 * s
             + quick.axes.map_or(0.0,|_|overview_paint::overview_axes_height(s)
-                + overview_axis_note(&p,section_w,s).size().y+8.0*s)
+                + overview_axis_note(&p,quick_width,s).size().y+8.0*s)
     } else { 0.0 };
     // sp_row_action expands the hit target to 44 physical points. Space the
     // actual rows by that amount too, so adjacent targets never cover one another.
@@ -1275,17 +1285,19 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     let bottom_layout_h = (100.0 + 44.0 * shown as f32) * s + step * quick_rows as f32
         + target_h + saved_summary_h + actual_quick_h;
     overview_paint::paint_overview_shell(
-        &p, view, top, &layout, bottom_layout_h, s, t!("Controller settings"), t!("Current Button Layout"),
+        &p, view, top, &layout, bottom_layout_h, s, t!("Current Button Layout"),
     );
-    let choice = client::app_binding(model.app_id);
-    let community_hint = matches!(&choice, client::BindingChoice::Community(_))
-        .then(|| t!("Community Layouts"));
+    // A selected custom/community layout does not prove a game's official
+    // controller support. Offer a neutral cue only with the actual catalog
+    // action, and leave the official "no support" explanation to host data.
+    let community_hint = model.can_edit.then(|| t!("Community Layouts"));
+    let catalog_cue = community_hint.map(|_| overview_paint::community_hint_rect(&layout, s));
     let controller_note = model.can_edit.then(|| t!("Use the gear to open controller settings."));
-    // Inline, data-bound notes are painted by the overview shell's geometry owner.
-    overview_paint::paint_overview_notes(&p, &layout, s, community_hint, controller_note);
 
     let id = model.app_id;
-    let mut intent = current_layout_card(ui, focus, layout.current, clip, model, s).then_some(Action::ChooseLayout);
+    let mut intent = current_layout_card(ui, focus, layout.current, catalog_cue, clip, model, s)
+        .then_some(Action::ChooseLayout);
+    overview_paint::paint_overview_notes(&p, &layout, s, community_hint, controller_note);
     if model.can_view && quick_control(ui, focus, clip, view_layout_id(id), layout.inspect,
         t!("View Layout"), None, egui::Color32::from_rgb(26,159,255), false, true, s)
     { intent.get_or_insert(Action::ViewLayout); }
@@ -1305,11 +1317,11 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     }
 
     let mut y = top + layout.top_h + 14.0 * s;
-    paint::line(&p, pos2(left, y), Align2::LEFT_TOP, t!("Quick Settings"), w::font_semibold(16.0 * s),
-        SpPalette::HIGH_EMPHASIS, section_w);
+    paint::line(&p, pos2(quick_left, y), Align2::LEFT_TOP, t!("Quick Settings"), w::font_semibold(16.0 * s),
+        SpPalette::HIGH_EMPHASIS, quick_width);
     y += 34.0 * s;
-    if let Some(quick) = &model.quick {
-        y = draw_overview_quick(ui, focus, clip, model, quick, left, section_w, y, s, &mut intent);
+    if let Some((quick, sets)) = model.quick.as_ref().zip(sets.as_ref()) {
+        y = draw_overview_quick(ui, focus, clip, model, quick, sets, quick_left, quick_width, y, s, &mut intent);
     }
     let input = match model.steam_input_preference {
         ControllerInputPreference::FollowDefault => t!("Use the default settings"),
@@ -1645,6 +1657,7 @@ mod tests {
         };
         for (point, expected) in [
             (Some(layout.current.center()), Action::ChooseLayout),
+            (Some(overview_paint::community_hint_rect(&layout, 1.0).center()), Action::ChooseLayout),
             (Some(layout.edit.center()), Action::EditLayout),
             (Some(layout.inspect.center()), Action::ViewLayout),
             (Some(layout.settings.center()), Action::OpenControllerSettings),
@@ -1688,6 +1701,9 @@ mod tests {
                     _ => None,
                 }).collect();
                 assert!(labels.iter().any(|s| s.contains("Fixture layout")));
+                assert!(labels.contains(&t!("Current Button Layout")));
+                assert!(!labels.contains(&t!("Controller settings")));
+                assert!(labels.contains(&t!("Community Layouts")));
                 assert!(labels.contains(&t!("Quick Settings")));
                 assert!(!labels.contains(&t!("Enable Steam Input")));
                 if target.is_none() {
