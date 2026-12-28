@@ -1056,6 +1056,76 @@ mod tests {
     }
 
     #[test]
+    fn w34_storage_wrapped_header_keeps_painted_height_and_focused_row_aligned() {
+        let root = Path::new("/fixture/library");
+        let view = DetailView {
+            library: "Synthetic storage library with a long label ".repeat(8),
+            summary: "Synthetic capacity and available space summary ".repeat(8),
+            games: vec![GameLine { app_id: 2, name: "fixture game".into(), bytes: 20 }],
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 1000.0));
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            focus.current = Some(game_focus_id(root, &view.games[0], 0));
+            let mut pane = Rect::NOTHING;
+            let mut focused_bounds = Rect::NOTHING;
+            let mut body_bottom = 0.0;
+            let mut crumb_bottom = 0.0;
+            let mut count_height = 0.0;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                pane = Rect::from_min_size(ui.max_rect().min, egui::vec2(260.0 * s, 600.0 * s));
+                let painter = ui.painter().with_clip_rect(pane.intersect(ui.clip_rect()));
+                let span = pane.x_range();
+                let text = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(ui.ctx()));
+                let crumb = StorageRowLayout::new(&painter, span, s, text,
+                    t!("Storage"), "", Some(icons::CARET_LEFT));
+                let count = format!("{} {} · {}", t!("Items"), view.games.len(), t!("Read-only"));
+                let count_row = StorageRowLayout::new(&painter, span, s, text, &count, "", None);
+                crumb_bottom = super::super::settings_detail_row(span, pane.top(), crumb.height(52.0, s), s).bottom();
+                count_height = count_row.height(48.0, s);
+
+                focus.begin(ui, None, false);
+                let result = draw(ui, &mut focus, pane, pane.top(), s, true, root, Some(&view));
+                let (bounds, place) = focus.focused().expect("actual game inspection row");
+                assert_eq!(place, Place::Page);
+                assert_eq!(bounds.x_range(), pane.x_range());
+                assert!(pane.contains_rect(bounds));
+                assert!(focus.exists(back_id()));
+                assert!(!result.back && !result.manage && result.media.is_none());
+                focused_bounds = bounds;
+                body_bottom = result.next_y;
+            });
+            out.textures_delta.clear();
+
+            // W35 extended the old two-row header to show full strings. Bind
+            // the W34 geometry check to the real uncapped painted galleys.
+            let title = out.shapes.iter().find_map(|entry| match &entry.shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains(view.library.as_str()) => Some(text),
+                _ => None,
+            }).expect("actual storage title");
+            let meta = out.shapes.iter().find_map(|entry| match &entry.shape {
+                egui::Shape::Text(text) if text.galley.job.text == view.summary => Some(text),
+                _ => None,
+            }).expect("actual storage summary");
+            for painted in [title, meta] {
+                assert!(!painted.galley.elided);
+                assert!(painted.galley.rows.len() > 2);
+            }
+            let title_h = title.galley.size().y.ceil();
+            let meta_h = meta.galley.size().y.ceil();
+            assert!((meta.pos.y - title.pos.y - 6.0 * s - title_h).abs() < 0.01);
+            let header_h = 70.0_f32.max((title_h + meta_h) / s + 26.0);
+            let header_bottom = super::super::settings_detail_row(pane.x_range(), crumb_bottom, header_h, s).bottom();
+            let expected_top = super::super::settings_detail_row(pane.x_range(), header_bottom, count_height, s).bottom();
+            assert!((focused_bounds.top() - expected_top).abs() < 0.01);
+            assert!((body_bottom - focused_bounds.bottom()).abs() < 0.01);
+        }
+    }
+
+    #[test]
     fn w27b_compact_volume_keeps_mount_identity_before_any_ellipsis() {
         let path = Path::new("/run/media/armada/EG8Y7/SteamLibrary");
         let full = path.to_str().unwrap();

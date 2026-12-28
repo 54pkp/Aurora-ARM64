@@ -103,6 +103,18 @@ impl Navigation {
 pub(super) fn deck_options_id() -> Id { Id::unique("bp-filter-deck-options") }
 fn centered_apply_id() -> Id { Id::unique("bp-filter-apply") }
 fn cancel_id() -> Id { Id::unique("bp-filter-cancel") }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn dynamic_save_label() -> &'static str {
+    use i18n::Lang::*;
+    match i18n::language() {
+        English => "Save as dynamic collection",
+        SimplifiedChinese => "另存为动态合集",
+        Russian => "Сохранить как динамическую коллекцию",
+        French => "Enregistrer comme collection dynamique",
+        Spanish => "Guardar como colección dinámica",
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) struct Profile {
     bounds: Rect,
@@ -1280,6 +1292,36 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     if !blocked&&actionable(clear,viewport)&&hit.activated&&action.is_none(){action=Some(LibraryAction::ClearFilters);}
     y=clear.bottom()+12.0*s;
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let save_dynamic = if state.w08_controls && m.can_manage_local_collections
+        && m.active_tab.has_gap16_filter_sheet() && !m.search_open && m.search_query.is_empty()
+        && m.drilled_collection.is_none()
+    {
+        let same_scope = ui.data(|d| d.get_temp::<FilterScope>(w08_view_id().with("scope")))
+            == m.filter_scope;
+        let prepared = state.dynamic_save_draft(m, live.filter(|_| same_scope && ui.is_enabled()),
+            ui.ctx().cumulative_frame_nr());
+        let label = if prepared.is_some() { std::borrow::Cow::Borrowed(dynamic_save_label()) }
+            else { std::borrow::Cow::Owned(format!("{} · {}", dynamic_save_label(), t!("Unavailable"))) };
+        let label = label.as_ref();
+        let h = row_h.max(row_text_height(&paintp, viewport.width() - 28.0*s, label, 15.0*s, 8.0*s));
+        let save = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), h));
+        let id = Id::unique("bp-filter-save-dynamic");
+        let hit = facet_hit(&body, &mut state.focus, id, save, viewport,
+            label, egui::Role::Button, false, prepared.is_some());
+        let focused = hit.as_ref().is_some_and(|h| h.focused);
+        paintp.rect_filled(save, CornerRadius::ZERO,
+            if focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 });
+        let text_rect = Rect::from_min_max(save.min + vec2(12.0*s, 0.0),
+            pos2((save.right() - 12.0*s).max(save.left() + 13.0*s), save.bottom()));
+        wrapped_row_text(&paintp, text_rect, label, 15.0*s,
+            if focused { FOCUS } else if prepared.is_some() { normal } else { MUTED });
+        y = save.bottom() + 12.0*s;
+        if !blocked && !state.focus.moved && viewport.contains_rect(save)
+            && hit.is_some_and(|h| h.activated)
+        { prepared } else { None }
+    } else { None };
+
     // Fixed affirmative/Cancel row; a group edit never redirects to it.
     let footer=Rect::from_min_max(pos2(viewport.left(),viewport.bottom()+6.0*s),pos2(viewport.right(),panel.bottom()-6.0*s));
     let bw=((footer.width()-gap)*0.5).max(1.0);
@@ -1300,6 +1342,14 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     if !blocked && actionable(cancel,footer) && hit_cancel.activated {return state.finish_filter_live(ui,live,false);}
     if !blocked && actionable(apply,footer) && hit_apply.is_some_and(|h|h.activated) && action.is_none() && ready_change.is_none() && enter_group.is_none() && !toggle_advanced {
         return state.finish_filter_live(ui,live,true);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(draft) = save_dynamic && action.is_none() && ready_change.is_none()
+        && enter_group.is_none() && !toggle_advanced
+    {
+        // The outer drawer wraps this intent in the same FilterScope. It
+        // remains open; C10 owns the naming, catalog review and real receipt.
+        return (Some(LibraryAction::SaveDynamic { draft }), false);
     }
     if toggle_advanced {
         state.gap16.advanced=!state.gap16.advanced;

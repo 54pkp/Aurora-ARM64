@@ -6653,3 +6653,15 @@
 "Running shortcut; frame generation not measured" = "快捷方式运行中；补帧未实测"
 "No single game confirmed" = "无法确认唯一游戏"
 "Text symbols" = "文字符号"
+"Recordings" = "录制内容"
+"Recording or saving…" = "正在录制或保存…"
+"No authorized review content" = "没有获准查看的内容"
+"Some required items could not be verified." = "部分必需物品未能验证。"
+"No required items." = "没有必需物品。"
+"Known required items: {total} ({missing} missing, {unknown} unconfirmed)." = "已知必需物品：{total}（缺少 {missing} 项，{unknown} 项未确认）。"
+
+# --- W36 frame limit and discussion readback ---
+"Frame limit requested at launch: {fps} FPS" = "启动时请求的帧率上限：{fps} FPS"
+"Restart the game to change the launch frame limit" = "重启游戏以更改启动帧率上限"
+"In-game frame pacing released" = "已解除对游戏内帧节奏的控制"
+"Reply" = "回复"
