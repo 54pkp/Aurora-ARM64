@@ -586,6 +586,8 @@ pub(crate) struct LibraryFilterDrawerState {
     pub scroll: Scroller,
     pub opened_at: f64,
     view: LibraryOverlayView,
+    sort_cancel_pointer: Option<Rect>,
+    sort_cancel_painted: Option<(Rect, Rect)>,
     gap16: gap16_filter::Navigation,
     w08_controls: bool,
     center_fallback: bool,
@@ -608,6 +610,8 @@ impl LibraryFilterDrawerState {
             scroll: Scroller::default(),
             opened_at: if now.is_finite() { now } else { 0.0 },
             view: LibraryOverlayView::Filters,
+            sort_cancel_pointer: None,
+            sort_cancel_painted: None,
             gap16: Default::default(),
             w08_controls: false,
             center_fallback: false,
@@ -683,6 +687,8 @@ impl LibraryFilterDrawerState {
 
     pub(crate) fn bind_scope(&mut self,scope:FilterScope){
         self.filter_scope=Some(scope);self.dir=None;self.press=false;self.focus=Focus::default();
+        self.sort_cancel_pointer = None;
+        self.sort_cancel_painted = None;
     }
 
     pub(crate) fn is_sort_menu(&self) -> bool {
@@ -4269,6 +4275,41 @@ fn draw_sort_picker_row(
     None
 }
 
+fn sort_cancel_is_settled(rect: Rect, clip: Rect, painted_pos: f32, scroll: &Scroller) -> bool {
+    primitives::rect_is_finite(rect)
+        && rect.is_positive()
+        && clip.contains_rect(rect)
+        && painted_pos.is_finite()
+        && painted_pos == scroll.pos
+        && painted_pos == scroll.target
+}
+
+fn sort_cancel_pointer_release(
+    armed: &mut Option<Rect>,
+    rect: Rect,
+    ready: bool,
+    events: &[egui::Event],
+) -> bool {
+    if !ready || armed.is_some_and(|old| old != rect) {
+        *armed = None;
+    }
+    let mut confirm = false;
+    for event in events {
+        match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                if *pressed {
+                    *armed = (ready && rect.contains(*pos)).then_some(rect);
+                } else {
+                    confirm = armed.take().is_some() && rect.contains(*pos);
+                }
+            }
+            egui::Event::PointerGone => { *armed = None; confirm = false; }
+            _ => {}
+        }
+    }
+    confirm
+}
+
 fn draw_sort_menu(
     state: &mut LibraryFilterDrawerState,
     ui: &mut Ui,
@@ -4277,6 +4318,8 @@ fn draw_sort_menu(
     current: LibrarySortMode,
     steam_layout: bool,
 ) -> (Option<LibraryAction>, bool) {
+    let was_painted = state.sort_cancel_painted.take();
+    let mut pointer = state.sort_cancel_pointer.take();
     if !primitives::rect_is_finite(screen) {
         return (None, false);
     }
@@ -4326,9 +4369,10 @@ fn draw_sort_menu(
     // Cancel is an ordinary trailing scroll row, not an overlay stealing
     // the hit area from the final supported sort. Preserve touch/controller reach.
     let list = viewport;
-    let rows_height = sort_picker_scroll_height(ui, list, row_h, text);
-    let cancel_h = Some(paint::row_height(44.0, s));
-    let height = rows_height + cancel_h.unwrap_or_default();
+    let rows_height = sort_picker_scroll_height(ui, list, row_h, text)
+        .max(row_h * SORT_MENU_ENTRIES.len() as f32);
+    let cancel_h = paint::row_height(44.0, s);
+    let height = rows_height + cancel_h;
     let touch = if state.w08_controls { state.w08_touch.read(ui, list) } else { W08TouchSample::default() };
     touch.apply(&mut state.scroll);
     // Flat titleless picker, unlike the other titled modal shells.
@@ -4346,29 +4390,67 @@ fn draw_sort_menu(
         state.scroll.clamp(height, list.height());
         state.scroll.pos = state.scroll.target;
     }
-    let dir = state.dir.take().filter(|dir| matches!(dir, Dir::Up | Dir::Down));
+    let input_dir = state.dir.take();
+    let dir = input_dir.filter(|dir| matches!(dir, Dir::Up | Dir::Down));
     let can_activate = std::mem::take(&mut state.press);
     let body = menu::clipped_child(ui, list, list);
-    state.focus.begin_drawer(&body, dir, can_activate && !opening && dir.is_none(), |_| false, true);
+    state.focus.begin_drawer(&body, dir, can_activate && !opening && input_dir.is_none() && !touch.blocks_tap, |_| false, true);
     state.scroll.clamp(height, list.height());
+    let painted_pos = state.scroll.pos;
+    let cancel_id = w08_sort_cancel_id();
+    let cancel_bottom = list.bottom() + ((height - list.height()) - painted_pos);
+    let cancel_rect = Rect::from_min_max(
+        pos2(list.left(), cancel_bottom - cancel_h),
+        pos2(list.right(), cancel_bottom),
+    );
+    let controller_confirm = can_activate && !opening && input_dir.is_none()
+        && state.focus.current == Some(cancel_id);
+    let wheel_active = body.rect_contains_pointer(list)
+        && body.input(|input| input.smooth_scroll_delta.y != 0.0);
+    let ready = !opening && !touch.blocks_tap && input_dir.is_none() && !wheel_active
+        && was_painted == Some((cancel_rect, list))
+        && sort_cancel_is_settled(cancel_rect, list, painted_pos, &state.scroll);
+    let pointer_confirm = body.input(|input| {
+        sort_cancel_pointer_release(&mut pointer, cancel_rect, ready, &input.events)
+    });
 
     let mut action = None;
     for (i, entry) in SORT_MENU_ENTRIES.into_iter().enumerate() {
         let row = SortPickerRow::new(list, i, row_h, state.scroll.pos, reference);
         action = action.or(draw_sort_picker_row(&body, &mut state.focus, entry, row, list, current, text));
     }
-    let canceled = cancel_h.is_some_and(|h| {
-        let r = Rect::from_min_size(pos2(list.left(), list.top() + rows_height - state.scroll.pos),
-            vec2(list.width(), h));
-        primitives::sp_button(&body, &mut state.focus, w08_sort_cancel_id(), r, list, None,
-            t!("Cancel"), SpButtonKind::Neutral, None, s).activated
-    });
+    let cancel = primitives::sp_button(&body, &mut state.focus, cancel_id, cancel_rect, list,
+        None, t!("Cancel"), SpButtonKind::Neutral, None, s);
+    let cancel_touch = cancel.response.as_ref().is_some_and(|r| r.clicked());
     state.focus.end(&[active_id], active_id);
     menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, list, height, 0.0, true, !touch.blocks_tap);
+    let still_settled = !touch.blocks_tap && !wheel_active
+        && sort_cancel_is_settled(cancel_rect, list, painted_pos, &state.scroll);
+    if still_settled {
+        state.sort_cancel_painted = Some((cancel_rect, list));
+        state.sort_cancel_pointer = pointer;
+    }
+    if touch.blocks_tap || opening {
+        return (None, false);
+    }
+    if cancel.activated || controller_confirm {
+        if cancel.activated && ready && still_settled
+            && (controller_confirm || (cancel_touch && pointer_confirm))
+        {
+            return (None, true);
+        }
+        // An offscreen/newly revealed row consumes this press, never queues it.
+        state.scroll.reveal(rows_height, height, list.height(), 0.0);
+        state.scroll.clamp(height, list.height());
+        state.sort_cancel_pointer = None;
+        if state.scroll.pos != state.scroll.target {
+            state.sort_cancel_painted = None;
+            ui.ctx().request_repaint();
+        }
+        return (None, false);
+    }
     let selected = action.is_some();
-    if touch.blocks_tap || opening { (None, false) }
-    else if canceled { (None, true) }
-    else { (action, selected) }
+    (action, selected)
 }
 
 /// Start on a tab or the empty shelf never borrows an unrelated game's AppId.
@@ -4607,7 +4689,7 @@ pub(crate) fn draw_library_overlay_with_filter_batch(
 
 // ---------- Centered Library Filter Sheet ----------
 
-/// Authoritative SteamOS `348px` Right Slide-Over Library Filter & Sort Drawer renderer
+/// Authoritative live centered SteamOS library filter sheet renderer
 /// (drawn inside `drawer_screen` above Library when `bp.library_filter_drawer.is_some()`).
 /// Returns `(Option<LibraryAction>, close_drawer)`.
 fn draw_filter_drawer(state:&mut LibraryFilterDrawerState,ui:&mut Ui,screen:Rect,scale:f32,
@@ -6435,8 +6517,14 @@ mod tests {
 
         let mut sort = LibraryFilterDrawerState::sort_menu(0.0);
         assert_eq!(frame(&mut sort), (None, false));
-        sort.focus.current = Some(w08_sort_cancel_id());
+        sort.focus.current = Some(SORT_MENU_ENTRIES.last().unwrap().id());
+        assert!(!sort.handle_press(Press::Move(Dir::Down), 1.1));
         assert!(!sort.handle_press(Press::A, 1.1));
+        assert_eq!(frame(&mut sort), (None, false), "navigation cannot cancel");
+        assert_eq!(sort.focus.current, Some(w08_sort_cancel_id()));
+        sort.scroll.pos = sort.scroll.target;
+        assert_eq!(frame(&mut sort), (None, false));
+        assert!(!sort.handle_press(Press::A, 1.2));
         assert_eq!(frame(&mut sort), (None, true));
         assert_eq!(model.sort_mode, LibrarySortMode::Title);
     }
@@ -8317,18 +8405,62 @@ mod tests {
     }
 
     #[test]
+    fn w12_sort_cancel_requires_fully_settled_same_row_pointer() {
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(360.0, 300.0));
+        let row = Rect::from_min_size(pos2(0.0, 256.0), vec2(360.0, 44.0));
+        let mut scroll = Scroller::default();
+        assert!(!sort_cancel_is_settled(row.translate(vec2(0.0, 1.0)), clip, 0.0, &scroll));
+        scroll.target = 18.0;
+        assert!(!sort_cancel_is_settled(row, clip, 0.0, &scroll));
+        scroll.pos = 18.0;
+        assert!(!sort_cancel_is_settled(row, clip, 0.0, &scroll));
+        assert!(sort_cancel_is_settled(row, clip, 18.0, &scroll));
+        let edge = |pressed| egui::Event::PointerButton {
+            pos: row.center(), button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut armed = None;
+        assert!(!sort_cancel_pointer_release(&mut armed, row, false, &[edge(true)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[edge(false)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[edge(true)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row.translate(vec2(0.0, -1.0)), true, &[edge(false)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[edge(true)]));
+        assert!(sort_cancel_pointer_release(&mut armed, row, true, &[edge(false)]));
+        assert!(!sort_cancel_pointer_release(&mut armed, row, true, &[edge(false)]));
+    }
+
+    #[test]
     fn w12_sort_explicit_cancel_at_100_125_150_percent(){
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.,1080.));
         for scale in [1.,1.25,1.5]{
             let ctx=egui::Context::default();let model=sample_model(LibraryTab::AllGames);
             let mut state=LibraryFilterDrawerState::sort_menu(0.);
-            let _=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
-            let id=Id::unique("bp-library-sort-cancel");
-            assert!(ctx.read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
-            state.focus.current=Some(id);
-            state.handle_press(Press::A,0.2);
+            let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
+            assert_eq!((action,close),(None,false));
+            let id=w08_sort_cancel_id();
+            assert!(state.focus.exists(id));
+            state.focus.current=Some(SORT_MENU_ENTRIES.last().unwrap().id());
+            assert!(!state.handle_press(Press::Move(Dir::Down),0.1));
+            assert!(!state.handle_press(Press::A,0.1));
+            let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
+            assert_eq!((action,close),(None,false),"direction and A only reveal Cancel");
+            assert_eq!(state.focus.current,Some(id));
+            if state.scroll.pos != state.scroll.target {
+                assert!(!state.handle_press(Press::A,0.2));
+                let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
+                assert_eq!((action,close),(None,false),"unsettled A cannot cancel");
+            }
+            state.scroll.pos=state.scroll.target;
+            let (action,close,_)=sort_frame_observe(&ctx,&mut state,screen,scale,&model,vec![],|ui,state|{
+                let (row,clip)=state.sort_cancel_painted.expect("fully painted Cancel");
+                assert!(clip.contains_rect(row));
+                assert!(ui.ctx().read_response(id).is_some_and(|r|r.interact_rect.is_positive()));
+            });
+            assert_eq!((action,close),(None,false),"no queued activation");
+            assert!(!state.handle_press(Press::A,0.3));
             let (action,close,_)=w07_sort_frame(&ctx,&mut state,screen,scale,&model,vec![]);
             assert_eq!((action,close),(None,true));
+            assert_eq!(model.sort_mode,LibrarySortMode::Title);
         }
     }
 
@@ -8544,7 +8676,7 @@ mod tests {
             Some(LibraryAction::OpenSort)
         );
 
-        // Slide-over 348px Filter Drawer lifecycle: B & X close, A toggles focused Deck Verified.
+        // The centered live sheet retains B/X dismiss and explicit rating actions.
         let mut drawer = LibraryFilterDrawerState::new(0.0);
         assert!(!drawer.handle_press(Press::Move(Dir::Down), 0.1));
         assert!(drawer.handle_press(Press::B, 0.2));
@@ -8553,39 +8685,46 @@ mod tests {
         let mut drawer = LibraryFilterDrawerState::new(0.0);
         assert!(!drawer.handle_press(Press::A, 0.5));
         let drawer_screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 680.0));
-        let mut drawer_action = None;
-        let mut drawer_closed = false;
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(screen),
-                ..Default::default()
-            },
-            |ui| {
-                let (act, closed) =
-                    draw_filter_drawer(&mut drawer, ui, drawer_screen, 1.0, 1.0, 0.0, &model);
-                drawer_action = act;
-                drawer_closed = closed;
-            },
-        );
-        out.textures_delta.clear();
-        assert!(!drawer_closed);
-        assert_eq!(
-            drawer_action,
-            Some(LibraryAction::ToggleDeckFilter(DeckFilter::Verified))
-        );
-
-        // Verify the 348px right panel rect was painted strictly on the right edge (`x = 932..1280`).
-        let shapes = flatten_clipped_shapes(&out.shapes);
-        let has_348_panel = shapes.iter().any(|sh| match sh {
+        let frame = |drawer: &mut LibraryFilterDrawerState| {
+            let mut result = (None, false);
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| result = draw_filter_drawer(drawer, ui, drawer_screen, 1.0, 1.0, 0.0, &model),
+            );
+            out.textures_delta.clear();
+            (result, flatten_clipped_shapes(&out.shapes))
+        };
+        let (result, shapes) = frame(&mut drawer);
+        assert_eq!(result, (None, false), "opening A must not alter any facet");
+        assert!(drawer.gap16.started);
+        assert_eq!(drawer.focus.current, Some(steamos_filter_id(model.steamos_filter)));
+        let has_centered_panel = shapes.iter().any(|sh| match sh {
             Shape::Rect(r) => {
-                r.fill == SpPalette::GREYNEUTRAL_2
-                    && (r.rect.width() - SpMetrics::LIBRARY_DRAWER_WIDTH).abs() < 1e-3
-                    && (r.rect.right() - drawer_screen.right()).abs() < 1e-3
-                    && (r.rect.top() - 40.0).abs() < 1e-3
+                r.fill == Color32::from_rgb(16, 22, 29)
+                    && (r.rect.width() - drawer_screen.width() * 0.488).abs() < 0.01
+                    && (r.rect.center().x - drawer_screen.center().x).abs() < 0.01
             }
             _ => false,
         });
-        assert!(has_348_panel, "expected 348px right slide-over Filter Drawer panel");
+        assert!(has_centered_panel, "expected the actual centered live sheet");
+        let deck = Id::unique("bp-filter-deck-options");
+        assert!(drawer.focus.exists(deck));
+        drawer.focus.current = Some(deck);
+        assert!(!drawer.handle_press(Press::A, 0.6));
+        assert_eq!(frame(&mut drawer).0, (None, false));
+        assert!(drawer.gap16.advanced);
+        let verified = drawer_deck_verified_id();
+        assert!(drawer.focus.exists(verified));
+        drawer.focus.current = Some(verified);
+        assert_eq!(frame(&mut drawer).0, (None, false));
+        drawer.scroll.pos = drawer.scroll.target;
+        assert_eq!(frame(&mut drawer).0, (None, false));
+        assert_eq!(drawer.focus.current, Some(verified));
+        assert!(ctx.read_response(verified).is_some_and(|r| r.interact_rect.is_positive()));
+        assert!(!drawer.handle_press(Press::A, 0.7));
+        assert_eq!(frame(&mut drawer).0,
+            (Some(LibraryAction::ToggleDeckFilter(DeckFilter::Verified)), false));
+        assert_eq!(model.deck_filter, DeckFilter::Any);
     }
 
     #[test]

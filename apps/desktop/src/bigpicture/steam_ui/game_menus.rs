@@ -10626,10 +10626,16 @@ mod tests {
         assert_eq!(state.focus.current, Some(return_id));
         assert!(!state.handle_press(Press::A, 2.0));
         assert_eq!(frame(&mut state), (None, false));
+        assert_eq!(state.view, GearMenuView::Root, "return-frame A is retired");
+        assert_eq!(state.focus.current, Some(return_id));
+        assert!(!state.handle_press(Press::A, 2.1));
+        assert_eq!(frame(&mut state), (None, false));
         let view = GearMenuView::RemoveFromCollection;
+        assert_eq!(state.view, view);
         let removal = build_gear_menu_rows(&model, view);
         state.focus.current = Some(gear_rendered_row_id(&model, view, &removal[0], 0));
-        assert!(!state.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut state), (None, false));
+        assert!(!state.handle_press(Press::A, 2.2));
         assert_eq!(frame(&mut state), (Some(GameGearAction::ToggleLocalCollection {
             app_id: 440, group_key: 7, member: false,
         }), true));
@@ -10640,9 +10646,14 @@ mod tests {
         assert_eq!(frame(&mut state), (None, false));
         assert_eq!(state.view, GearMenuView::Developer);
         assert!(!state.handle_press(Press::B, 2.0));
-        assert_eq!(state.focus.current, Some(gear_row_id(440, GearMenuView::Root, "developer", 4)));
-        state.focus.current = Some(gear_row_id(440, GearMenuView::Root, "cancel", 6));
+        let developer = gear_row_id(440, GearMenuView::Root, "developer", 4);
+        assert_eq!(state.focus.current, Some(developer));
         assert!(!state.handle_press(Press::A, 2.0));
+        assert_eq!(frame(&mut state), (None, false));
+        assert_eq!(state.view, GearMenuView::Root);
+        assert_eq!(state.focus.current, Some(developer));
+        state.focus.current = Some(gear_row_id(440, GearMenuView::Root, "cancel", 6));
+        assert!(!state.handle_press(Press::A, 2.1));
         assert_eq!(frame(&mut state), (None, true));
     }
 

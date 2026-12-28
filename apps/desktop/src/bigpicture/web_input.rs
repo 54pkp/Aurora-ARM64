@@ -1394,7 +1394,9 @@ mod tests {
         assert_eq!(draft.preview_text(), "");
 
         let at = Instant::now();
-        assert!(editor.apply(Some(editor.generation), &[Char('p'), Char('w'), Char('1')], at).is_none());
+        for key in [Char('p'), Char('w'), Char('1')] {
+            assert!(editor.apply(Some(editor.generation), &[key], at).is_none());
+        }
         let draft = editor.draft.as_ref().unwrap();
         assert_eq!(draft.preview_text(), "•••");
         assert!(!draft.preview_text().contains('p'));
@@ -1404,6 +1406,18 @@ mod tests {
         assert_eq!((done.value.as_str(), done.caret), ("pw1", 3));
         assert!(!editor.is_open());
         drop(done);
+
+        // Compound synthetic secret input must not bypass the DOM proof guard.
+        let mut compound = WebInput::default();
+        assert!(compound.message(&valid).is_none() && compound.is_open());
+        assert!(compound.apply(Some(compound.generation), &[Char('p'), Char('w'), Char('1')], at).is_none());
+        assert_eq!(compound.draft.as_ref().unwrap().preview_text(), "•••");
+        assert!(compound.apply(Some(compound.generation), &[Submit], at).is_none());
+        assert!(compound.is_open());
+        let draft = compound.draft.as_ref().unwrap();
+        assert!(draft.dom_rejected && draft.awaiting_dom_ack.is_none());
+        compound.cancel();
+        assert!(!compound.is_open());
 
         // Reject non-empty secret, mismatched inputType, or missing inputType.
         for bad in [

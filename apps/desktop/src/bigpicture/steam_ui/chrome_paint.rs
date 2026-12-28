@@ -2124,10 +2124,11 @@ mod chrome_footer_material_tests {
         for pct in [100_u8, 110, 120, 130, 140, 150] {
             let factor = f32::from(pct) / 100.0;
             let mut slots = Vec::new();
-            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 slots = paint_footer_chrome_with_text(ui.painter(), bar, &prompts, GlyphFamily::Xbox,
                     1.0, false, false, None, None, factor);
             });
+            output.textures_delta.clear();
             assert_eq!(slots.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1]);
             let slot = slots[1].1;
             assert!(bar.contains_rect(slot));

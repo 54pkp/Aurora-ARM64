@@ -2132,20 +2132,20 @@ fn w12_steam_chrome_exclusions_expire_even_at_an_identical_ui_time() {
     let view = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 500.0));
     let footer = egui::Rect::from_min_max(egui::pos2(0.0, 450.0), view.max);
     let raw = || egui::RawInput { screen_rect: Some(view), time: Some(5.0), ..Default::default() };
-    let _ = ctx.run_ui(raw(), |ui| {
+    ctx.run_ui(raw(), |ui| {
         set_steam_chrome_footprint(ui.ctx(), footer, 1.3, None, false);
         set_toast_top_inset(ui.ctx(), Some(54.0));
         set_level_hud_exclusion(ui.ctx(), Some(footer));
         assert_eq!(steam_footer_safe_rect(ui.ctx()), Some(footer));
         assert_eq!(steam_notice_text_factor(ui.ctx()), 1.3);
         assert_eq!(toast_top_inset(ui.ctx()), Some(54.0));
-    });
-    let _ = ctx.run_ui(raw(), |ui| {
+    }).textures_delta.clear();
+    ctx.run_ui(raw(), |ui| {
         assert_eq!(steam_footer_safe_rect(ui.ctx()), None);
         assert_eq!(steam_notice_text_factor(ui.ctx()), 1.0);
         assert_eq!(toast_top_inset(ui.ctx()), None);
         assert_eq!(level_hud_exclusion(ui.ctx()), None);
-    });
+    }).textures_delta.clear();
 }
 
 #[cfg(test)]
