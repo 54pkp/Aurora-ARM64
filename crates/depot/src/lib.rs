@@ -13,6 +13,8 @@ pub mod chunk;
 pub mod crypto;
 pub mod install;
 pub mod manifest;
+pub mod peer_source;
+pub use peer_source::{PeerChunkRequest, PeerChunkSource, PeerRead, PeerReadResult};
 
 pub use cdn::{Cdn, HttpsSupport, ProxyConfig, Server, ServerType};
 pub use install::{DepotJob, Phase, Progress, Report, install};
