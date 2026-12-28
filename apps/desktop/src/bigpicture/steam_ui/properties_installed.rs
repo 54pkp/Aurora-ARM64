@@ -140,7 +140,7 @@
                 y += row_h;
             }
 
-            let action = |focus: &mut Focus, y: &mut f32, row: Id, title: &str,
+            let action = |ui: &Ui, focus: &mut Focus, y: &mut f32, row: Id, title: &str,
                           caption: &str, disabled: Option<&str>| {
                 let h = if odin_body { card_detail_h } else { row_h };
                 let r = Rect::from_min_size(pos2(left, *y), vec2(width, h));
@@ -177,7 +177,7 @@
                 } else { move_id });
                 manage::apply_uninstall_focus(&mut pending_focus, move_id,
                     &mut bp.preferred, &mut bp.focus.current);
-                let request = action(&mut bp.focus, &mut y, move_id,
+                let request = action(ui, &mut bp.focus, &mut y, move_id,
                     t!("Move this game's content to another folder or drive"),
                     t!("Move install folder"), move_block);
                 if request && fresh {
@@ -281,7 +281,7 @@
             if panel.is_none() && !switching {
                 manage::apply_uninstall_focus(&mut pending_focus, manage_id,
                     &mut bp.preferred, &mut bp.focus.current);
-                if action(&mut bp.focus, &mut y, manage_id, t!("Manage installed files"),
+                if action(ui, &mut bp.focus, &mut y, manage_id, t!("Manage installed files"),
                           t!("Manage"), (!base_enabled || !copy_live).then(|| t!("Unavailable")))
                     && fresh
                 {
@@ -296,7 +296,7 @@
             if panel.is_none() && !switching && (!live_target || !copy_live) && !busy {
                 let scan_id = move_id.with("rescan");
                 let can_rescan = base_enabled && copy.account != 0;
-                if action(&mut bp.focus, &mut y, scan_id, t!("Rescan libraries"),
+                if action(ui, &mut bp.focus, &mut y, scan_id, t!("Rescan libraries"),
                           t!("Rescan"), (!can_rescan).then(|| t!("Unavailable"))) && fresh
                 {
                     f.actions.push(extensions::Action::ReloadLocal);
@@ -309,7 +309,7 @@
                 // Only explicit dismissal or a fresh current destination row
                 // can affect this panel; opening it submits nothing.
                 bp.preferred = Some(move_back);
-                let close = action(&mut bp.focus, &mut y, move_back,
+                let close = action(ui, &mut bp.focus, &mut y, move_back,
                     t!("Move install folder"), t!("Cancel"), None) && fresh;
                 if close || busy {
                     next_panel = None;
@@ -328,7 +328,7 @@
                         for (dest, caption) in targets.into_iter().zip(labels) {
                             let row = Id::unique(("bp-manage-move", id, &dest));
                             let description = t!("Move to {path}", path = caption);
-                            if action(&mut bp.focus, &mut y, row, &description, t!("Review move"),
+                            if action(ui, &mut bp.focus, &mut y, row, &description, t!("Review move"),
                                       (!base_enabled).then(|| t!("Unavailable")))
                                 && fresh
                             {
@@ -357,11 +357,11 @@
                 primitives::sp_row_info(ui.painter(), line, &label, &status, s);
                 y += row_h;
                 bp.preferred = Some(move_back);
-                let cancel = action(&mut bp.focus, &mut y, move_back, t!("Review move"),
+                let cancel = action(ui, &mut bp.focus, &mut y, move_back, t!("Review move"),
                     t!("Cancel"), None) && fresh;
                 let target_live = f.app.local.libraries.contains(&report.target_library);
                 let confirm = if cancel { false } else {
-                    action(&mut bp.focus, &mut y, move_id.with("confirm"),
+                    action(ui, &mut bp.focus, &mut y, move_id.with("confirm"),
                         t!("Confirm move"), t!("Move"),
                         (busy || !target_live || !copy_live).then(|| t!("Storage changed"))) && fresh
                 };
@@ -395,7 +395,7 @@
                 bp.preferred = Some(manage_back);
                 if bp.manage.cleanup_plan.is_some() {
                     // The exact cleanup review, not this accordion, owns Cancel.
-                } else if action(&mut bp.focus, &mut y, manage_back, t!("Manage installed files"),
+                } else if action(ui, &mut bp.focus, &mut y, manage_back, t!("Manage installed files"),
                                  t!("Cancel"), None) && fresh
                 {
                     next_panel = None;
@@ -408,7 +408,7 @@
                     let browse_id = Id::unique(("bp-manage-browse", id));
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     let tool_ink = qa_tool_properties::Cursor::start(ui, id, bp.focus.current == Some(browse_id));
-                    let browse = action(&mut bp.focus, &mut y, browse_id, t!("Browse local files"),
+                    let browse = action(ui, &mut bp.focus, &mut y, browse_id, t!("Browse local files"),
                         t!("Browse"), (!copy_live).then(|| t!("Drive unavailable")));
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if let Some(start) = tool_ink && !browse && bp.focus.current == Some(browse_id)
