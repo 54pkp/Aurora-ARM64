@@ -257,6 +257,15 @@ impl Graph {
         Ok(active.then_some((stream.node, stream.serial)))
     }
 
+    fn check_input_link(&self, chosen: &Endpoint, route: &DeviceRoute, follows_default: bool, link: ActiveLink) -> Result<(), String> {
+        if chosen.direction != Direction::Input { return Err("PipeWire stream is not capture".into()); }
+        self.check_route(chosen, route, follows_default)?;
+        if self.stream_linked(chosen, link.pid)? != Some(link.stream) {
+            return Err("PipeWire capture link disappeared or was replaced while opening".into());
+        }
+        Ok(())
+    }
+
     fn check_output_link(&self, chosen: &Endpoint, route: &DeviceRoute, follows_default: bool, link: ActiveLink) -> Result<(), String> {
         if chosen.direction != Direction::Output {
             return Err("PipeWire stream is not playback".into());
@@ -432,7 +441,12 @@ fn read_frame(reader: &mut impl Read, stop: &AtomicBool, frame: &mut [u8; FRAME_
 fn capture(mut pipe: impl Read, mut on_frame: OnFrame, signal: &Signal) -> io::Result<()> {
     let mut bytes = [0; FRAME_BYTES];
     let mut frame = [0.0; FRAME];
-    while read_frame(&mut pipe, &signal.stop, &mut bytes)? {
+    loop {
+        // A short read may span initial route confirmation. Never splice
+        // samples from before the proof into the first admitted frame.
+        let began_verified = signal.verified.load(Ordering::Acquire);
+        if !read_frame(&mut pipe, &signal.stop, &mut bytes)? { break; }
+        if !began_verified || !signal.verified.load(Ordering::Acquire) { continue; }
         for (sample, pair) in frame.iter_mut().zip(bytes.chunks_exact(2)) {
             *sample = f32::from(i16::from_ne_bytes([pair[0], pair[1]])) / 32768.0;
         }
@@ -754,6 +768,13 @@ fn open(direction: Direction, requested: Option<&str>, expected: Option<&DeviceR
         }
         match ready_rx.recv_timeout(TICK.min(remaining)) {
             Ok(Ok(link)) if stream.route().is_some() => {
+                if direction == Direction::Input {
+                    // The ready message is asynchronous. Recheck the current
+                    // default, server cookie, endpoint, child and stream serial
+                    // before publishing this capture to the engine.
+                    snapshot(&signal.stop)?.check_input_link(&stream.chosen, &stream.route, follows_default, link)?;
+                    if stream.route().is_none() { return Err("PipeWire capture stopped during confirmation".into()); }
+                }
                 stream.link = Some(link);
                 return Ok(Box::new(stream));
             }
@@ -932,6 +953,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let samples = seen.clone();
         let signal = Signal::default();
+        signal.verified.store(true, Ordering::Release);
         let result = capture(Short(Cursor::new(bytes)), Box::new(move |s| {
             samples.lock().unwrap().push((s.len(), s[0], s[1]));
         }), &signal);
@@ -939,6 +961,55 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [(960, -1.0, 0.0)]);
         signal.stop.store(true, Ordering::Release);
         capture(Cursor::new([0; FRAME_BYTES]), Box::new(|_| panic!("capture after revoke")), &signal).unwrap();
+    }
+
+    #[test]
+    fn w36_capture_discards_frame_started_before_route_proof() {
+        // Synthetic ring only. Flip verification after the first half-frame.
+        struct Ring<'a> { signal: &'a Signal, halves: u8 }
+        impl Read for Ring<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                if self.halves == 4 { return Ok(0); }
+                let n = dst.len().min(FRAME_BYTES / 2);
+                dst[..n].fill(if self.halves < 2 { 0x21 } else { 0x42 });
+                self.halves += 1;
+                if self.halves == 1 { self.signal.verified.store(true, Ordering::Release); }
+                Ok(n)
+            }
+        }
+        let signal = Signal::default();
+        let count = Arc::new(AtomicU64::new(0));
+        let seen = count.clone();
+        let err = capture(Ring { signal: &signal, halves: 0 }, Box::new(move |frame| {
+            assert!(frame.iter().all(|s| *s == f32::from(0x4242_i16) / 32768.0));
+            seen.fetch_add(1, Ordering::Relaxed);
+        }), &signal).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(signal.pulse.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn w36_capture_rechecks_default_removed_or_replaced_stream_before_handoff() {
+        let mut graph = Graph::parse(GRAPH).unwrap();
+        let mic = graph.pick(Direction::Input, None).unwrap().clone();
+        let pin = graph.route(&mic).unwrap();
+        let link = ActiveLink { pid: 9001, stream: (32, 700) };
+        graph.clients.push((31, 9001));
+        graph.streams.push(GraphStream { node: 32, serial: 700, client: 31, direction: Direction::Input });
+        graph.links.push(GraphLink { from: mic.node, to: 32, active: true });
+        assert!(graph.check_input_link(&mic, &pin, true, link).is_ok());
+        graph.default_input = Some("mic.builtin".into());
+        assert!(graph.check_input_link(&mic, &pin, true, link).is_err());
+        assert!(graph.check_input_link(&mic, &pin, false, link).is_ok());
+        graph.streams[0].serial += 1;
+        assert!(graph.check_input_link(&mic, &pin, false, link).is_err());
+        graph.streams[0].serial -= 1;
+        graph.instance = Some(502);
+        assert!(graph.check_input_link(&mic, &pin, false, link).is_err());
+        graph.instance = Some(501);
+        graph.endpoints.retain(|e| e.node != mic.node);
+        assert!(graph.check_input_link(&mic, &pin, false, link).is_err());
     }
 
     fn synthetic_output(signal: Arc<Signal>, supervisor: Option<JoinHandle<()>>) -> Running {
