@@ -839,6 +839,7 @@ pub(super) struct EjectConfirmState {
 impl SettingsState {
     pub(super) fn cancel_bt_pair(&mut self) {
         self.bt_forget_confirm = None;
+        self.bt_pair_origin = None;
         if let Some(session) = self.bt_pair_session.take() {
             if let Some(modal) = self.bt_pair_modal.take() {
                 session.answer(modal.prompt.id, bluez_manager::BtPairDecision::Reject);
@@ -2521,6 +2522,38 @@ mod w34_bt_row_ticket_tests {
     }
 
     #[test]
+    fn w48_pair_return_follows_original_object_not_same_mac_replacement() {
+        let at = Instant::now();
+        let mut first = sample(at);
+        first.devices[0].paired = false;
+        first.witnesses[0].paired = false;
+        let mac = first.devices[0].mac.clone();
+        let ticket = BtRowTicket::capture(&first, &mac, at).unwrap();
+        let session = bluez_manager::BtPairSession::new(mac.clone(), "Fixture".into());
+        let scope = RadioSettingsVisit { page_epoch: 1, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        let bound = BtPairOrigin::new(ticket.clone(), scope, &session);
+        assert!(bound.owns_session(&session));
+        assert!(!bound.owns_session(&bluez_manager::BtPairSession::new(mac.clone(), "Fixture".into())));
+        assert_eq!(bound.return_id(Some(&(at, first.clone())), at), ticket.id());
+        let later = at + Duration::from_millis(1);
+        let mut refreshed = first;
+        refreshed.sampled_at = Some(later);
+        refreshed.devices[0].paired = true;
+        refreshed.witnesses[0].paired = true;
+        let current = BtRowTicket::capture(&refreshed, &mac, later).unwrap();
+        assert_ne!(ticket.id(), current.id());
+        assert_eq!(bound.return_id(Some(&(later, refreshed.clone())), later), current.id());
+        let mut replacement = refreshed.clone();
+        replacement.witnesses[0].owner = ":1.99".into();
+        assert_eq!(bound.return_id(Some(&(later, replacement)), later), bt_forget_refresh_origin());
+        refreshed.witnesses[0].path.push_str("_replacement");
+        assert_eq!(bound.return_id(Some(&(later, refreshed.clone())), later), bt_forget_refresh_origin());
+        assert_eq!(bound.return_id(Some(&(later, refreshed)), later + BT_FORGET_TTL + Duration::from_millis(1)),
+            bt_forget_refresh_origin());
+    }
+
+    #[test]
     fn delayed_probe_keeps_sampling_clock_and_old_receipt_cannot_replace_newer() {
         let mut settings = SettingsState::default();
         let now = Instant::now();
@@ -2685,6 +2718,49 @@ impl RadioSettingsVisit {
         Self { page_epoch: bp.page_focus_epoch, viewport: ctx.viewport_id(),
             owner: crate::bigpicture::identity::viewer(&f.app.state),
             login_epoch: f.app.state.launch_epoch, online: f.app.state.online() }
+    }
+}
+
+// Return focus to an actual current row for the originally admitted object,
+// never resolve a delayed pairing prompt by address/name alone.
+pub(super) struct BtPairOrigin {
+    ticket: BtRowTicket,
+    scope: RadioSettingsVisit,
+    session: std::sync::Weak<bluez_manager::BtPairSession>,
+}
+
+impl BtPairOrigin {
+    fn new(ticket: BtRowTicket, scope: RadioSettingsVisit,
+        session: &std::sync::Arc<bluez_manager::BtPairSession>) -> Self
+    {
+        Self { ticket, scope, session: std::sync::Arc::downgrade(session) }
+    }
+
+    fn owns_session(&self, session: &std::sync::Arc<bluez_manager::BtPairSession>) -> bool {
+        self.session.upgrade().is_some_and(|original| std::sync::Arc::ptr_eq(&original, session))
+            && self.ticket.target.mac.eq_ignore_ascii_case(&session.mac)
+    }
+
+    fn same_object(&self, row: &BtRowTicket) -> bool {
+        let old = &self.ticket.target;
+        let new = &row.target;
+        old.owner == new.owner && old.adapter == new.adapter
+            && old.adapter_address == new.adapter_address && old.path == new.path
+            && old.mac == new.mac && old.address_type == new.address_type
+            && self.ticket.controller == row.controller
+    }
+
+    fn return_id(&self, cache: Option<&(Instant, BluetoothProbeSnapshot)>, now: Instant) -> Id {
+        cache.and_then(|(at, snap)| BtRowTicket::capture(snap, &self.ticket.target.mac, *at))
+            .filter(|row| row.fresh(now, BT_FORGET_TTL) && self.same_object(row))
+            .map_or_else(bt_forget_refresh_origin, |row| row.id())
+    }
+
+    fn current_parent(&self, bp: &BigPicture) -> bool {
+        matches!(bp.page(), Page::Settings) && bp.settings.section == BLUETOOTH
+            && bp.settings.bluetooth_overview_parent.is_none()
+            && self.scope.viewport == egui::ViewportId::ROOT
+            && self.scope.page_epoch == bp.page_focus_epoch
     }
 }
 
@@ -3201,6 +3277,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                                     return;
                                 }
                                 let session = bluez_manager::BtPairSession::new(mac.clone(), pair_name);
+                                bp.settings.bt_pair_origin = Some(BtPairOrigin::new(ticket.clone(), scope, &session));
                                 bp.settings.bt_pair_session = Some(session.clone());
                                 ctx.request_repaint();
                                 spawn_bt_job(f, ctx.clone(), list, rfkill_copy, Some(session), None, Some((ticket, poll_ttl)));
@@ -5153,27 +5230,45 @@ fn bt_origin(mac: &str) -> Id {
     Id::unique(("bp-set-row", BLUETOOTH, format!("bt-dev-{mac}").as_str()))
 }
 
-fn bt_current_origin(bp: &BigPicture, mac: &str) -> Id {
-    bp.settings.bt_cache.as_ref().and_then(|(at, snap)| BtRowTicket::capture(snap, mac, *at))
-        .map(|ticket| ticket.id()).unwrap_or_else(bt_forget_refresh_origin)
+fn bt_pair_return_origin(bp: &BigPicture,
+    session: &std::sync::Arc<bluez_manager::BtPairSession>, scope: Option<RadioSettingsVisit>,
+    now: Instant) -> Id
+{
+    bp.settings.bt_pair_origin.as_ref()
+        .filter(|origin| origin.owns_session(session) && origin.current_parent(bp)
+            && scope.is_none_or(|current| current == origin.scope))
+        .map_or_else(bt_forget_refresh_origin, |origin| origin.return_id(bp.settings.bt_cache.as_ref(), now))
+}
+
+fn restore_bt_pair_origin(bp: &mut BigPicture, id: Id) {
+    // The next row can have a different action after pairing; the prompt
+    // close/Back input cannot become its A/Enter gesture.
+    bp.focus.take_press();
+    bp.settings.last_row_index = None;
+    bp.settings.rows_paused = Some(id);
+    restore_modal_origin(bp, id);
 }
 
 pub(super) fn cancel_pair_back(bp: &mut BigPicture) -> bool {
     if let Some(modal) = bp.settings.bt_forget_confirm.take() {
         bp.osk.reset_focus();
         if matches!(bp.page(), Page::Settings) && bp.settings.section == BLUETOOTH {
-            restore_modal_origin(bp, modal.origin);
+            let id = if modal.scope.page_epoch == bp.page_focus_epoch
+                && modal.device.row.matches(bp.settings.bt_cache.as_ref(), Instant::now(), BT_FORGET_TTL) {
+                modal.origin
+            } else { bt_forget_refresh_origin() };
+            restore_bt_pair_origin(bp, id);
         }
         return true;
     }
     let Some(session) = bp.settings.bt_pair_session.as_ref() else { return false };
     let active = session.active() || bp.settings.bt_pair_modal.is_some();
-    let origin = bt_current_origin(bp, &session.mac);
+    let origin = bt_pair_return_origin(bp, session, None, Instant::now());
     if let Some(prompt) = session.visible_prompt() {
         session.answer(prompt.id, bluez_manager::BtPairDecision::Reject);
     }
     bp.settings.cancel_bt_pair();
-    if active { bp.osk.reset_focus(); restore_modal_origin(bp, origin); }
+    if active { bp.osk.reset_focus(); restore_bt_pair_origin(bp, origin); }
     active
 }
 
@@ -5193,35 +5288,46 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
     if bp.settings.section != BLUETOOTH || bp.settings.bluetooth_overview_parent.is_some() {
         bp.settings.cancel_bt_pair(); return false;
     }
+    let current_scope = RadioSettingsVisit::current(bp, f, ui.ctx());
+    let origin = bt_pair_return_origin(bp, &session, Some(current_scope), Instant::now());
     let prompt = session.visible_prompt();
+    let lease = bp.settings.bt_pair_origin.as_ref().is_some_and(|bound|
+        bound.owns_session(&session) && bound.current_parent(bp) && bound.scope == current_scope
+            && prompt.as_ref().is_none_or(|prompt|
+                prompt.mac.eq_ignore_ascii_case(&bound.ticket.target.mac)));
+    if !lease {
+        if let Some(prompt) = prompt { session.answer(prompt.id, bluez_manager::BtPairDecision::Reject); }
+        bp.settings.cancel_bt_pair();
+        bp.osk.reset_focus();
+        restore_bt_pair_origin(bp, bt_forget_refresh_origin());
+        return true;
+    }
     if !session.active() {
         let shown = bp.settings.bt_pair_modal.take();
         bp.settings.cancel_bt_pair();
-        if let Some(modal) = shown {
-            bp.focus.take_press();
+        if shown.is_some() {
             bp.osk.reset_focus();
-            restore_modal_origin(bp, modal.origin);
+            restore_bt_pair_origin(bp, origin);
             return true;
         }
         return false;
     }
     ui.ctx().request_repaint_after(Duration::from_millis(150));
     let Some(prompt) = prompt else {
-        if let Some(modal) = bp.settings.bt_pair_modal.take() {
-            bp.focus.take_press();
+        if bp.settings.bt_pair_modal.take().is_some() {
             bp.osk.reset_focus();
-            restore_modal_origin(bp, modal.origin);
+            restore_bt_pair_origin(bp, origin);
             return true; // Do not let the closing prompt activate the device row below.
         }
         return false; // No current Agent1 prompt for this session.
     };
     let cancel = Id::unique("bt-pair-cancel");
     let confirm = Id::unique("bt-pair-confirm");
-    let origin = bt_current_origin(bp, &prompt.mac);
     let mut modal = match bp.settings.bt_pair_modal.take() {
         Some(mut m) if m.prompt.id == prompt.id => {
             // DisplayPasskey updates the entered count without creating a new dialog.
             m.prompt = prompt;
+            m.origin = origin;
             m
         }
         _ => BtPairModal { prompt, origin, fresh: true, pointer_armed: false },
@@ -5279,7 +5385,7 @@ pub(super) fn show_bt_pair_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame
     if let Some(choice) = if esc { Some(bluez_manager::BtPairDecision::Reject) }
         else { pair_choice(modal.fresh, choices[0], choices[1], can_confirm) } {
         session.answer(modal.prompt.id, choice);
-        restore_modal_origin(bp, origin);
+        restore_bt_pair_origin(bp, origin);
     } else {
         if modal.fresh { bp.focus.current = Some(cancel); }
         if !ui.input(|i| i.pointer.any_down()) { modal.pointer_armed = true; }
@@ -5298,7 +5404,7 @@ fn show_bt_pair_entry(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
     let id = modal.prompt.id;
     let kind = modal.prompt.kind;
     let Some(mut entry) = session.take_entry(id) else {
-        bp.osk.reset_focus(); restore_modal_origin(bp, modal.origin); return;
+        bp.osk.reset_focus(); restore_bt_pair_origin(bp, modal.origin); return;
     };
     let (cancel, edit, confirm) = (Id::unique(("bt-input-cancel", id)),
         Id::unique(("bt-input-edit", id)), Id::unique(("bt-input-submit", id)));
@@ -5385,13 +5491,13 @@ fn show_bt_pair_entry(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
         if mask.is_empty() { t!("Enter code") } else { mask.as_str() }, w::font_semibold(20.*s), f.t.text);
     if let Some(decision) = decision {
         session.answer(id, decision);
-        bp.osk.reset_focus(); restore_modal_origin(bp, modal.origin);
+        bp.osk.reset_focus(); restore_bt_pair_origin(bp, modal.origin);
     } else if session.return_entry(id, entry) {
         modal.fresh = false;
         if !ui.input(|i| i.pointer.any_down()) { modal.pointer_armed = true; }
         bp.settings.bt_pair_modal = Some(modal);
     } else {
-        bp.osk.reset_focus(); restore_modal_origin(bp, modal.origin);
+        bp.osk.reset_focus(); restore_bt_pair_origin(bp, modal.origin);
     }
 }
 
@@ -6927,16 +7033,36 @@ mod wave8_settings_tests {
         assert_eq!(pair_choice(true, false, true, true), None);
         assert_eq!(pair_choice(false, true, true, true), Some(BtPairDecision::Reject));
         let mut bp = BigPicture::default();
-        let session = BtPairSession::new("AA:BB:CC:DD:EE:FF".into(), "fixture".into());
+        bp.open_settings_at(BLUETOOTH, 0.0);
+        let at = Instant::now();
+        let mac = "AA:BB:CC:DD:EE:FF";
+        let snap = BluetoothProbeSnapshot {
+            available: true, sampled_at: Some(at),
+            adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },
+            devices: vec![bluez_manager::BluetoothDeviceInfo { mac: mac.into(), name: "fixture".into(),
+                paired: false, connected: false, rssi: None, battery_pct: None }],
+            witnesses: vec![bluez_manager::BtDeviceWitness { owner: ":1.2".into(), adapter: "hci0".into(),
+                adapter_address: "02:00:00:00:00:02".into(), path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".into(),
+                mac: mac.into(), address_type: "public".into(), paired: false, connected: false }],
+            ..Default::default()
+        };
+        let ticket = BtRowTicket::capture(&snap, mac, at).unwrap();
+        let session = BtPairSession::new(mac.into(), "fixture".into());
         let mut answer = session.request(bluez_manager::BtPairPromptKind::ConfirmPasskey(42)).unwrap();
         bp.settings.bt_pair_session = Some(session.clone());
-        let origin = bt_origin(&session.mac);
+        let origin = ticket.id();
+        let scope = RadioSettingsVisit { page_epoch: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        bp.settings.bt_pair_origin = Some(BtPairOrigin::new(ticket, scope, &session));
+        bp.settings.bt_cache = Some((at, snap));
         bp.settings.bt_pair_modal = Some(BtPairModal { prompt: session.visible_prompt().unwrap(),
             fresh: false, origin, pointer_armed: true });
         assert!(cancel_pair_back(&mut bp));
         assert_eq!(answer.try_recv(), Ok(BtPairDecision::Reject));
         assert!(bp.settings.bt_pair_modal.is_none());
+        assert!(bp.settings.bt_pair_origin.is_none());
         assert_eq!(bp.focus.current, Some(origin));
+        assert_eq!(bp.settings.rows_paused, Some(origin));
     }
 
     #[test]
