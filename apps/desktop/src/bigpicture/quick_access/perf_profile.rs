@@ -623,6 +623,71 @@ fn saver_worker(shared: Arc<(Mutex<SaverState>, Condvar)>) {
     }
 }
 
+// A HUD selection is an accepted preference, not a hardware/present receipt.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HudProfileValue {
+    scope: ProfileScope,
+    level: OverlayLevel,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl HudProfileValue {
+    fn for_app(store: &ProfileStore, app: AppId) -> Self {
+        Self {
+            scope: store.active_scope(Some(app)),
+            level: store.active_profile(Some(app)).overlay_level,
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone)]
+pub(super) struct HudEdit {
+    value: HudProfileValue,
+    sequence: u64,
+    write_revision: u64,
+    saver: Arc<(Mutex<SaverState>, Condvar)>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl HudEdit {
+    fn new(value: HudProfileValue, saver: &AsyncSaver) -> Option<Self> {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        if saver.next_gen == 0 {
+            return None;
+        }
+        let sequence = SEQUENCE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .ok()? + 1;
+        Some(Self { value, sequence, write_revision: saver.next_gen, saver: Arc::clone(&saver.shared) })
+    }
+
+    pub(super) fn sequence(&self) -> u64 { self.sequence }
+
+    pub(super) fn level(&self) -> PerfOverlayLevel {
+        PerfOverlayLevel::from_profile_level(self.value.level)
+    }
+
+    pub(super) fn verified_store(&self, app: AppId) -> Option<ProfileStore> {
+        let st = self.saver.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (revision, store) = st.last_verified.as_ref()?;
+        if *revision >= self.write_revision
+            && st.last_error.is_none_or(|(error, _)| error < *revision)
+            && HudProfileValue::for_app(store, app) == self.value
+        {
+            Some(store.clone())
+        } else {
+            None
+        }
+    }
+
+    fn failed(&self) -> bool {
+        let st = self.saver.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_error.is_some_and(|(error, _)| error >= self.write_revision
+            && st.last_verified.as_ref().is_none_or(|(ok, _)| *ok < error))
+    }
+}
+
 impl AsyncSaver {
     fn ensure_worker(&mut self) -> bool {
         if self.worker.is_some() {
@@ -2376,6 +2441,10 @@ pub(super) struct Panel {
     hud_profile_read: Option<oneshot::Receiver<(ProfileStore, LoadStatus)>>,
     hud_profile_cache: Option<(Instant, ProfileStore)>,
     hud_profile_last_read: Option<Instant>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    hud_edit: Option<HudEdit>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    resume_hud_edit: Option<HudEdit>,
     last_app: Option<AppId>,
     #[cfg(test)]
     active_override_app: Option<AppId>,
@@ -2480,6 +2549,25 @@ impl Panel {
             .map(|(_, store)| PerfOverlayLevel::from_profile_level(
                 store.active_profile(Some(app_id)).overlay_level,
             ))
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn install_verified_hud_store(&mut self, store: ProfileStore) {
+        // A read queued before this precise save may still return older data.
+        // Keep the existing refresh cadence; only retire that old receiver.
+        self.hud_profile_read = None;
+        self.hud_profile_cache = Some((Instant::now(), store));
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn offer_hud_edit(&mut self, resume: Option<HudEdit>) {
+        self.hud_edit = None;
+        self.resume_hud_edit = resume;
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn take_hud_edit(&mut self) -> Option<HudEdit> {
+        self.hud_edit.take()
     }
 
     fn active_extra(&self, active_app: Option<AppId>) -> ExtraPerfOptions {
@@ -3330,6 +3418,24 @@ impl Panel {
             rows.note(reason.label());
             return;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let hud_app = active_app.filter(|&app| !isolated && steam_skin && f.app.state.playing == Some(app));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let inherited_hud = self.resume_hud_edit.take().filter(|edit| {
+            hud_app.is_some() && !Arc::ptr_eq(&edit.saver, &self.saver.shared)
+        });
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let same_hud_scope = inherited_hud.as_ref().zip(hud_app).is_some_and(|(edit, app)|
+            self.store.active_scope(Some(app)) == edit.value.scope);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if same_hud_scope && let Some((edit, app)) = inherited_hud.as_ref().zip(hud_app) {
+            // Reopen at the already accepted level. This does not save or
+            // restore any other part of the previous editor/confirmation.
+            self.store.update_active(Some(app), |profile| profile.overlay_level = edit.value.level);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let hud_before = hud_app.map(|app| HudProfileValue::for_app(&self.store, app));
+
         self.ensure_armada_telemetry(isolated, f, rows.ui.ctx().clone());
         #[cfg(target_os = "linux")]
         let before_tuning = armada_tuning_choice(&self.store.active_profile(f.app.state.playing.filter(|&id| id != 0)));
@@ -4054,6 +4160,8 @@ impl Panel {
         self.sync_active_override(active_app);
 
         if changed {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let previous_save = self.saver.next_gen;
             #[cfg(target_os = "linux")]
             if !isolated && (!memory_only_reset || self.store.active_profile(active_app) != profile) {
                 self.publish_armada_tuning(&f.app.state, active_app, rows.ui.ctx(), before_tuning,
@@ -4065,6 +4173,13 @@ impl Panel {
                 scope_changed || pending_refresh_sync.is_some() || self.store.is_per_game_enabled(active_app),
                 false,
             );
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some((before, app)) = hud_before.zip(hud_app) {
+                let selected = HudProfileValue::for_app(&self.store, app);
+                if self.saver.next_gen > previous_save && (selected != before || same_hud_scope) {
+                    self.hud_edit = HudEdit::new(selected, &self.saver);
+                }
+            }
             rows.ui.ctx().request_repaint();
         }
         // The click may have changed the scope of the very frame that polled
@@ -4139,6 +4254,17 @@ impl Panel {
         let env_overrides = client::perf_profile::export_env(&self.store.active_profile(active_app), &Default::default());
         let persisted = if isolated { ProfilePersistenceStatus::Selected }
             else { self.persistence.status(&self.store, active_app) };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let persisted = if same_hud_scope && !changed && inherited_hud.as_ref().is_some_and(HudEdit::failed) {
+            ProfilePersistenceStatus::Failed
+        } else {
+            persisted
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !same_hud_scope && inherited_hud.as_ref().is_some_and(HudEdit::failed) {
+            // A failed scope change does not rewrite the newly loaded scope.
+            rows.note(t!("Could not save performance profile. Changes remain active for this session."));
+        }
         match persisted {
             ProfilePersistenceStatus::Selected => {
                 if show_advanced {
@@ -4160,7 +4286,13 @@ impl Panel {
                     && qa_button(rows, qa_id("perf-profile-save-retry"), icons::REFRESH, t!("Retry save"), "", false)
                 {
                     // Retry only the current full selected configuration, not an old captured request.
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    let previous_save = self.saver.next_gen;
                     self.persist(false, Some(rows.ui.ctx().clone()), false, true);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if same_hud_scope && self.saver.next_gen > previous_save && let Some(app) = hud_app {
+                        self.hud_edit = HudEdit::new(HudProfileValue::for_app(&self.store, app), &self.saver);
+                    }
                     rows.ui.ctx().request_repaint();
                 }
             }
@@ -4184,6 +4316,37 @@ impl Panel {
             mark_steam_advanced_tail(rows);
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn fixture_hud_choice(level: OverlayLevel) -> HudEdit {
+    let mut saver = AsyncSaver::default();
+    saver.next_gen = 1;
+    HudEdit::new(HudProfileValue { scope: ProfileScope::Global, level }, &saver).unwrap()
+}
+
+#[test]
+fn w38_hud_save_requires_the_current_writer_revision_and_exact_profile() {
+    let mut saver = AsyncSaver::default();
+    saver.next_gen = 2;
+    let mut selected = ProfileStore::default();
+    selected.update_active(Some(42), |p| p.overlay_level = OverlayLevel::Detailed);
+    let edit = HudEdit::new(HudProfileValue::for_app(&selected, 42), &saver).unwrap();
+    { // Same contents from an older save cannot settle the newer selection.
+        let mut st = saver.shared.0.lock().unwrap();
+        st.last_verified = Some((1, selected.clone()));
+        st.last_error = Some((2, std::io::ErrorKind::PermissionDenied));
+    }
+    assert!(edit.failed());
+    assert!(edit.verified_store(42).is_none());
+    {
+        let mut st = saver.shared.0.lock().unwrap();
+        st.last_verified = Some((3, ProfileStore::default()));
+    }
+    assert!(edit.verified_store(42).is_none());
+    saver.shared.0.lock().unwrap().last_verified = Some((4, selected.clone()));
+    assert_eq!(edit.verified_store(42), Some(selected));
+    assert!(!edit.failed());
 }
 
 fn pipeline_request_note(raw: &str) -> String {
