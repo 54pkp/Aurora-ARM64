@@ -1066,6 +1066,66 @@ mod w20_native_render_delivery_tests {
     }
 }
 
+/// The renderer's verified successful-present API intervals, not panel scanout.
+#[derive(Default)]
+struct HudPresentHistory {
+    scope: Option<ManagedRenderScope>,
+    stream: Option<(u64, u64)>,
+    high: u64,
+    frames: crate::bigpicture::perf_hud_layout::FrametimeRing,
+}
+
+impl HudPresentHistory {
+    fn clear(&mut self) {
+        self.scope = None;
+        self.stream = None;
+        self.high = 0;
+        self.frames.clear();
+    }
+
+    /// Retain a watermark across a temporary loss of freshness, but never
+    /// retain the visible graph. Re-reading that same packet cannot revive it.
+    fn update(&mut self, scope: Option<ManagedRenderScope>, packet: Option<crate::ingame::PresentIntervals>) -> bool {
+        let was_visible = !self.frames.is_empty();
+        let entering = self.scope != scope;
+        if entering {
+            self.clear();
+            self.scope = scope;
+        }
+        let Some((_, batch)) = scope.zip(packet) else {
+            self.frames.clear();
+            return was_visible;
+        };
+        let n = batch.intervals_us.len();
+        if batch.connection_generation == 0 || batch.chain_generation == 0
+            || n == 0 || n > client::ingame::wire::PRESENT_CAP || batch.last_sequence <= n as u64
+            || batch.intervals_us.iter().any(|&us| us == 0 || us >= client::ingame::wire::PRESENT_TTL_US)
+        {
+            self.frames.clear();
+            return was_visible;
+        }
+        let stream = (batch.connection_generation, batch.chain_generation);
+        if self.stream != Some(stream) {
+            self.stream = Some(stream);
+            self.frames.clear();
+            self.high = 0;
+        }
+        let first = batch.last_sequence - n as u64 + 1;
+        if first <= self.high { return false; } // duplicate, overlap, or out of order
+        if self.high.checked_add(1) != Some(first) {
+            self.frames.clear(); // no invented line across an observation gap
+        }
+        self.high = batch.last_sequence;
+        // The first cached packet may predate this visit (Off -> L4 on the same
+        // launch). Fence it; only the next fresh window may paint.
+        if entering { return was_visible; }
+        for us in batch.intervals_us {
+            self.frames.push(us as f32 / 1000.0);
+        }
+        true
+    }
+}
+
 type ScopedHookSample = (ManagedGameHudKey, Instant, u32);
 type ScopedLayerPresent = (ManagedGameHudKey, PerfOverlayLevel, u64);
 
@@ -1273,6 +1333,49 @@ mod w15_managed_game_hud_tests {
     }
 
     #[test]
+    fn uiw35_l4_present_windows_are_exact_fresh_scoped_and_never_backfilled() {
+        let a = ManagedRenderScope { owner: 8, app_id: 9, playing_revision: 11, output_generation: 12,
+            peer_pid: 14, peer_start_ticks: 15 };
+        let packet = |connection, chain, end, values: &[u32]| Some(crate::ingame::PresentIntervals {
+            connection_generation: connection, chain_generation: chain, last_sequence: end,
+            intervals_us: values.to_vec(),
+        });
+        let mut h = HudPresentHistory::default();
+        assert!(!h.update(Some(a), None)); // register interest in this visit
+        assert!(h.update(Some(a), packet(3, 4, 10, &[8_000, 24_000])));
+        assert!(h.update(Some(a), packet(3, 4, 11, &[16_000])));
+        let snap = perf_hud_snapshot_for_overlay(None, &h.frames, None, true, Default::default());
+        let stats = snap.frametime_history.stats().unwrap();
+        assert_eq!((snap.native_fps, snap.frametime_ms, stats.min_ms, stats.avg_ms, stats.max_ms),
+            (None, Some(16.0), 8.0, 16.0, 24.0));
+        assert!(!h.update(Some(a), packet(3, 4, 11, &[16_000]))); // repeated paint
+        assert!(!h.update(Some(a), packet(3, 4, 9, &[5_000]))); // older
+        assert!(!h.update(Some(a), packet(3, 4, 12, &[8_000, 9_000]))); // overlaps
+        assert_eq!(h.frames.len(), 3);
+        assert!(h.update(Some(a), packet(3, 4, 18, &[6_000]))); // noncontiguous
+        assert_eq!(h.frames.len(), 1);
+        assert!(h.update(Some(a), None)); // expired
+        assert!(!h.update(Some(a), packet(3, 4, 18, &[6_000])));
+        assert!(h.frames.is_empty());
+        assert!(h.update(Some(a), packet(3, 4, 19, &[22_000])));
+        assert!(h.update(Some(a), packet(3, 4, 20, &[0])));
+        assert!(h.frames.is_empty());
+        for (conn, chain) in [(3, 5), (4, 5)] {
+            assert!(h.update(Some(a), packet(conn, chain, 3, &[9_000])));
+            assert_eq!((h.frames.len(), h.frames.latest()), (1, Some(9.0)));
+        }
+        let b = ManagedRenderScope { output_generation: 99, ..a };
+        assert!(h.update(Some(b), None)); // drop old output
+        assert!(h.update(Some(b), packet(4, 5, 3, &[7_000])));
+        assert_eq!(h.frames.latest(), Some(7.0));
+        assert!(h.update(None, None));
+        assert!(!h.update(Some(b), packet(4, 5, 3, &[7_000]))); // cached before regrant
+        assert!(h.frames.is_empty());
+        assert!(h.update(Some(b), packet(4, 5, 4, &[12_000])));
+        assert_eq!(h.frames.latest(), Some(12.0));
+    }
+
+    #[test]
     fn uiw15_no_hook_sample_stays_unknown_even_with_old_history() {
         let mut old = crate::bigpicture::perf_hud_layout::FrametimeRing::default();
         old.push(16.0);
@@ -1357,7 +1460,7 @@ pub struct Overlay {
     /// Live FPS reported by the in-game hook.
     fps: Option<u32>,
     /// Verified per-frame intervals only. The legacy hook FPS window cannot populate this.
-    frametime_history: crate::bigpicture::perf_hud_layout::FrametimeRing,
+    present_history: HudPresentHistory,
     standalone_sample: crate::bigpicture::quick_access::framegen_status::StandaloneHudSampler,
     managed_game_hud: ManagedGameHud,
     managed_shortcut_hud: ManagedShortcutHud,
@@ -1519,7 +1622,7 @@ impl Overlay {
             next_renderer: None,
             pending: Vec::new(),
             fps: None,
-            frametime_history: crate::bigpicture::perf_hud_layout::FrametimeRing::default(),
+            present_history: HudPresentHistory::default(),
             standalone_sample: Default::default(),
             managed_game_hud: ManagedGameHud::default(),
             managed_shortcut_hud: ManagedShortcutHud::default(),
@@ -1710,7 +1813,7 @@ impl Overlay {
             st.cancel_placement();
         }
         self.fps = None;
-        self.frametime_history.clear();
+        self.present_history.clear();
         self.screenshots.clear();
         self.screenshots_dirty = true;
         self.take_shot_requested = false;
@@ -1843,7 +1946,7 @@ impl Overlay {
         self.had_focus = false;
         self.game_window = 0;
         self.fps = None;
-        self.frametime_history.clear();
+        self.present_history.clear();
         self.screenshots.clear();
         self.screenshots_dirty = true;
         self.last_shot_origin = None;
@@ -2272,7 +2375,7 @@ impl Overlay {
         self.managed_game_hud = ManagedGameHud { key, level, permitted, path: self.managed_game_hud.path, ..Default::default() };
         self.managed_game_hud.retire_evidence();
         self.standalone_sample.hide();
-        self.frametime_history.clear();
+        self.present_history.clear();
         if let Some(session) = &self.ingame {
             session.wake_now();
         }
@@ -2388,7 +2491,7 @@ impl Overlay {
         self.managed_game_hud = ManagedGameHud::default();
         self.standalone_sample.hide();
         self.fps = None;
-        self.frametime_history.clear();
+        self.present_history.clear();
         let app_id = self.game.map_or(0, |(id, _)| id);
         self.retire_presentation(app_id);
         self.screenshot_saves.clear();
@@ -3004,6 +3107,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             && app.state.playing_revision == i.scope.playing_revision
     });
     let Some(s) = app.overlay.ingame.as_mut() else {
+        app.overlay.present_history.clear();
         write_render_status(ctx, wanted, None);
         return;
     };
@@ -3032,10 +3136,23 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         app.overlay.had_focus = false;
         app.overlay.game_window = 0;
         app.overlay.fps = None;
-        app.overlay.frametime_history.clear();
+        app.overlay.present_history.clear();
         app.overlay.checked = None;
         app.overlay.pressed.store(false, Ordering::Relaxed);
         return;
+    }
+    // Request only for the currently authorized L4 hook. The session verifies
+    // the peer, connection, chain and freshness; never probe from L1/L2 or from
+    // the passive native layer. A frame-rate report is not a present ticket.
+    let detailed = wanted.map(|(_, intent)| intent.scope).filter(|scope| {
+        let key = ManagedGameHudKey { app_id: scope.app_id, launch_revision: scope.playing_revision,
+            output_generation: scope.output_generation };
+        enabled && origin_app == key.app_id && app.overlay.managed_game_hud.selection(key, true)
+            == Some((PerfOverlayLevel::FullVertical, ManagedGameHudPath::Hook))
+    });
+    let packet = detailed.and_then(|scope| s.present_intervals(scope));
+    if app.overlay.present_history.update(detailed, packet) {
+        s.wake_now();
     }
     if let Some(fps) = res.fps {
         let key = app.overlay.managed_game_hud.key.filter(|key|
@@ -3665,7 +3782,6 @@ fn ingame_frame(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Actio
         // connection is alive. Do not force every frame to be due while idle.
         if app.overlay.managed_game_hud.hook_sample.is_some_and(|(_, at, _)| at.elapsed() >= MANAGED_HUD_SAMPLE_MAX_AGE) {
             app.overlay.managed_game_hud.hook_sample = None;
-            app.overlay.frametime_history.clear();
             s.wake_now();
         }
     }
@@ -6242,8 +6358,8 @@ fn perf_hud_snapshot_for_overlay(
         direct_scanout: metrics.direct,
         // A rate can inform the painter's approximate interval, not this
         // measured field or the per-frame history used by the L4 statistics.
-        frametime_ms: fps.and_then(|_| history.latest()),
-        frametime_history: if fps.is_some() { history.clone() } else { Default::default() },
+        frametime_ms: if ingame { history.latest() } else { None },
+        frametime_history: if ingame { history.clone() } else { Default::default() },
         battery_percent,
         scanout_mode: if ingame { Some("In-Game Hook".to_owned()) } else {
             metrics.direct.map(|direct| if direct { "Direct Scanout" } else { "Composited" }.to_owned())
@@ -6298,7 +6414,7 @@ fn fps_hud(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<A
         let fps = app.overlay.managed_game_hud.hook_fps(key, Instant::now()).map(|(value, _)| value);
         let snapshot = perf_hud_snapshot_for_overlay(
             fps,
-            &app.overlay.frametime_history,
+            &app.overlay.present_history.frames,
             app.bigpicture.sys_status.battery_percent.map(f32::from),
             true,
             measured,
