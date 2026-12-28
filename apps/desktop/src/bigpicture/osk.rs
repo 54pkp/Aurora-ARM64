@@ -312,6 +312,7 @@ enum BackspaceOrigin {
     Confirm,
     Pointer,
     Pad(usize),
+    LauncherX(Option<Id>),
 }
 
 /// One held, visible deletion cap. A repeat cannot transfer to a new
@@ -762,6 +763,8 @@ pub struct OskState {
     ignore_pointer_release: bool,
     confirm_hold: Option<HoldState>,
     confirm_down: bool,
+    launcher_x_down: bool,
+    launcher_x_fresh: bool,
     backspace_repeat: Option<BackspaceRepeat>,
     // A deletion pointer press already edited once: its eventual click must
     // never delete again, even after the repeat itself was retired.
@@ -846,6 +849,8 @@ impl Default for OskState {
             ignore_pointer_release: false,
             confirm_hold: None,
             confirm_down: false,
+            launcher_x_down: false,
+            launcher_x_fresh: false,
             backspace_repeat: None,
             backspace_pointer_release: false,
             extended_popup: None,
@@ -913,6 +918,7 @@ impl OskState {
         self.owned_asset_drag = None;
         self.game_cancel_pointer_pending = false;
         self.confirm_hold = None;
+        self.set_launcher_osk_x_down(false);
         self.backspace_repeat = None;
         self.extended_release_fence |= self.extended_popup.is_some();
         self.extended_popup = None;
@@ -1527,6 +1533,19 @@ impl OskState {
 
     pub fn set_confirm_down(&mut self, down: bool) {
         self.confirm_down = down;
+    }
+
+    /// A paired physical launcher edge, not a synthetic or keyboard X.
+    pub(super) fn set_launcher_osk_x_down(&mut self, down: bool) {
+        if down {
+            self.launcher_x_fresh = !self.launcher_x_down;
+        } else {
+            self.launcher_x_fresh = false;
+            if self.backspace_repeat.is_some_and(|hold| matches!(hold.origin, BackspaceOrigin::LauncherX(_))) {
+                self.backspace_repeat = None;
+            }
+        }
+        self.launcher_x_down = down;
     }
 
     pub fn take_field_reveal(&mut self) -> Option<Rect> {
@@ -4739,6 +4758,7 @@ fn draw_panel(
         return Vec::new();
     }
     if passive_offset.is_some() {
+        state.set_launcher_osk_x_down(false);
         state.backspace_repeat = None;
         // Retain actual moving layout for visual/position checks, but do not
         // project inputs or carry a clipped target into a live release.
@@ -4976,11 +4996,13 @@ fn draw_panel(
 
     // Official Backspace repeats independently of the accent/secondary
     // hold machines. Only a fresh edge on the exact visible key arms it.
-    let can_repeat_backspace = steam_skin && !cancel_owner && !physical_draft
+    let can_repeat = steam_skin && !cancel_owner && !physical_draft
         && !popup_at_start && !modifier_transition && !retired_popup_touch
         && !pointer_scrolled && input.dir.is_none()
-        && !input.lt && !input.l3 && !input.x && !input.y && !input.lb && !input.rb && !input.rt
+        && !input.lt && !input.l3 && !input.y && !input.lb && !input.rb && !input.rt
         && state.preedit_edit_frame != Some(ui.ctx().cumulative_frame_nr());
+    let can_repeat_backspace = can_repeat && !input.x;
+    let fresh_launcher_x = std::mem::take(&mut state.launcher_x_fresh);
     let backspace_cap = |id| caps.iter().find(|c| c.id == id && matches!(c.op, KeyOp::Action(OverlayAction::Backspace)));
     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
     let mut repeat_start = None;
@@ -5212,26 +5234,40 @@ fn draw_panel(
         }
     }
 
-    // A cap press emits its ordinary first deletion above. Only the same
-    // live release owner may generate subsequent operations. Other edits,
-    // loss of geometry/focus/contact, or a page change retire without replay.
+    let x_exclusive = can_repeat && state.launcher_x_down
+        && !input.confirm && !state.confirm_down && !pressed && !down && !released
+        && state.touchpads.iter().all(|finger| !finger.down && !finger.click);
+    if x_exclusive && fresh_launcher_x && input.x
+        && shortcut == Some(OverlayAction::Backspace) && operations.is_empty()
+        && let Some(cap) = caps.iter().find(|c| matches!(c.op, KeyOp::Action(OverlayAction::Backspace)))
+    {
+        // The existing X shortcut produces the first deletion; its physical
+        // witness admits only subsequent deletes on this layout and focus.
+        offer_repeat(BackspaceRepeat::new(BackspaceOrigin::LauncherX(state.focus.current), cap, composing, now));
+    }
+
+    // Only the same live release owner may produce subsequent operations.
+    // A different edit, input, focus, layout or preedit retires the hold.
     let repeat_valid = |hold: BackspaceRepeat| {
-        can_repeat_backspace && hold.composing == composing
+        hold.composing == composing
             && backspace_cap(hold.id).is_some_and(|cap| cap.rect == hold.rect)
             && match hold.origin {
-                BackspaceOrigin::Confirm => state.confirm_down && state.focus.current == Some(hold.id),
-                BackspaceOrigin::Pointer => down && !released && !stale_pointer
+                BackspaceOrigin::LauncherX(focus) => x_exclusive && (!input.x || fresh_launcher_x)
+                    && state.focus.current == focus,
+                BackspaceOrigin::Confirm => can_repeat_backspace && state.confirm_down
+                    && state.focus.current == Some(hold.id),
+                BackspaceOrigin::Pointer => can_repeat_backspace && down && !released && !stale_pointer
                     && pointer_down_cap == Some(hold.id)
                     && pointer_pos.is_some_and(|pos| hold.rect.contains(pos)),
                 BackspaceOrigin::Pad(index) => {
                     let finger = state.touchpads[index];
-                    finger.down && finger.click
+                    can_repeat_backspace && finger.down && finger.click
                         && hold.rect.contains(project_trackpad_pos_with_sensitivity(
                             keys_rect, index, finger.x, finger.y, tp_sensitivity))
                 }
             }
     };
-    if repeat_conflict || !can_repeat_backspace
+    if repeat_conflict || !can_repeat
         || operations.iter().any(|(_, op)| !matches!(op, KeyOp::Action(OverlayAction::Backspace)))
     {
         state.backspace_repeat = None;
@@ -5643,7 +5679,16 @@ fn draw_panel(
         // A second activation was drawn for the previous candidate page.
         // It must not confirm an unseen word or submit after preedit ends.
         if composing || action == OverlayAction::Submit {
+            // Keep only this witnessed X hold if it is still editing the
+            // same preedit domain. No old candidate or release survives.
+            let held_x = if action == OverlayAction::Backspace && state.composing() {
+                state.backspace_repeat.filter(|hold| matches!(hold.origin, BackspaceOrigin::LauncherX(_)))
+            } else { None };
             state.discard_presses();
+            if let Some(hold) = held_x {
+                state.launcher_x_down = true;
+                state.backspace_repeat = Some(hold);
+            }
             return actions;
         }
     }
@@ -9463,6 +9508,43 @@ mod tests {
             vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)]).is_empty());
         assert!(state.backspace_repeat.is_none());
         assert!(frame(&mut state, 3.75, OskInput::default(), vec![]).is_empty());
+    }
+
+    #[test]
+    fn w38_launcher_x_hold_needs_its_edge_and_stops_on_release_focus_or_target_change() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        state.sync_target(Id::unique("w38-launcher-x"), "abcdef");
+        let frame = |state: &mut OskState, now, x, events| {
+            w112_tail_frame(&ctx, state, now, OskInput { x, ..Default::default() }, events, true)
+        };
+        assert!(frame(&mut state, 1.0, false, vec![]).is_empty());
+        assert!(frame(&mut state, 1.1, false, vec![]).is_empty());
+        let backspace = [OverlayAction::Backspace];
+        assert_eq!(frame(&mut state, 2.0, true, vec![]), backspace);
+        assert!(frame(&mut state, 2.6, false, vec![]).is_empty(), "unpaired X stays a short action");
+
+        state.set_launcher_osk_x_down(true);
+        assert_eq!(frame(&mut state, 3.0, true, vec![]), backspace);
+        assert!(frame(&mut state, 3.449, false, vec![]).is_empty());
+        assert_eq!(frame(&mut state, 3.45, false, vec![]), backspace);
+        assert!(frame(&mut state, 3.649, false, vec![]).is_empty());
+        assert_eq!(frame(&mut state, 3.65, false, vec![]), backspace);
+        assert_eq!(frame(&mut state, 4.3, false, vec![]), backspace, "no catch-up on a stalled frame");
+        state.set_launcher_osk_x_down(false);
+        assert!(frame(&mut state, 4.7, false, vec![]).is_empty());
+
+        state.set_launcher_osk_x_down(true);
+        assert_eq!(frame(&mut state, 5.0, true, vec![]), backspace);
+        assert!(frame(&mut state, 5.45, false,
+            vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)]).is_empty());
+        assert!(!state.launcher_x_down && state.backspace_repeat.is_none());
+
+        state.set_launcher_osk_x_down(true);
+        assert_eq!(frame(&mut state, 6.0, true, vec![]), backspace);
+        state.sync_target(Id::unique("w38-other-target"), "private");
+        assert!(frame(&mut state, 6.5, false, vec![]).is_empty());
+        assert!(!state.launcher_x_down && state.backspace_repeat.is_none());
     }
 
     #[test]
