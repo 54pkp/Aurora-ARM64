@@ -24,7 +24,8 @@ use client::pads::action_layers::{
 };
 use client::pads::emulation::FaceButtonLayout;
 use client::pads::{NativeBindingGroup,NativeSource,NativeTarget,NativeEndpoint,NativeAxisGroup,ScopedAxisTuning,NativeDpadMode,ScopedGyroMode};
-use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout};
+use client::pads::templates::{self, ControllerTemplateId, GameControllerLayout, PersonalScope,
+    PersonalDevice, PersonalOrigin, PersonalContent, PersonalTemplate};
 use client::{BindingChoice, LayoutDocument};
 use egui::{CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
@@ -360,6 +361,65 @@ struct ActionSetContext {
     actor_login: u64,
     ui_login: u64,
 }
+#[derive(Clone, PartialEq)]
+struct PersonalProof {
+    visit: Visit,
+    scope: PersonalScope,
+    choice: BindingChoice,
+    revision: u64,
+    document: LayoutDocument,
+    endpoint: Option<NativeEndpoint>,
+    live_scope: serde_json::Value,
+    actor_login: u64,
+    ui_login: u64,
+    preferences: u64,
+    root: PathBuf,
+}
+impl PersonalProof {
+    fn read(bp: &BigPicture, f: &Frame, visit: Visit, saved: &BindingChoice,
+        endpoint: Option<&NativeEndpoint>) -> Option<Self> {
+        let source = ActionSetContext::read_for(bp, f, visit, saved, endpoint)?;
+        let device = source.device.as_ref()?;
+        if source.scope.get("device").is_none() || (client::STANDALONE_ARM && source.endpoint.is_none())
+            || !editable_key_source(saved) { return None; }
+        let scope = PersonalScope { owner: visit.owner, app: visit.game, device: PersonalDevice {
+            id: device.id.clone(), backend: device.backend.into(), vendor: device.vendor, product: device.product,
+        }};
+        Some(Self { visit, scope, choice: source.choice, revision: source.revision,
+            document: source.document, endpoint: source.endpoint, live_scope: source.scope,
+            actor_login: source.actor_login, ui_login: source.ui_login, preferences: source.preferences, root: source.root })
+    }
+    fn origin(&self) -> PersonalOrigin {
+        PersonalOrigin { choice: self.choice.clone(), revision: self.revision, document: self.document.write() }
+    }
+    fn current(&self, bp: &BigPicture, f: &Frame, endpoint: Option<&NativeEndpoint>) -> bool {
+        Self::read(bp, f, self.visit, &self.choice, endpoint).as_ref() == Some(self)
+    }
+}
+struct PersonalEdit {
+    proof: PersonalProof,
+    record: PersonalTemplate,
+}
+fn personal_title(record: &PersonalTemplate) -> String {
+    match &record.content {
+        PersonalContent::Preview(layout) => i18n::tr(layout.template_id.name_en()).into(),
+        PersonalContent::Document(_) => record.document().and_then(|doc| doc.title().map(summary_caption))
+            .filter(|name| !name.is_empty()).unwrap_or_else(|| t!("Local Layouts").to_owned()),
+    }
+}
+fn personal_action_ready(ui: &Ui, f: &Frame, ready: bool, hit: &Hit, rect: Rect) -> bool {
+    ready && hit.activated && ui.is_enabled() && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard() && ui.clip_rect().contains_rect(rect) && f.view.contains_rect(rect)
+        && hit.response.as_ref().is_some_and(|response| response.enabled()
+            && ui.clip_rect().contains_rect(response.rect) && f.view.contains_rect(response.rect))
+}
+fn personal_guard<T>(input: Option<&Input>, wake: Option<InputStamp>, op: impl FnOnce() -> Option<T>) -> Option<T> {
+    match (input, wake) {
+        (Some(source), Some(stamp)) => source.if_current(stamp, op).flatten(),
+        (None, None) => op(), _ => None,
+    }
+}
+
 fn selected_action_document(bp: &BigPicture, f: &Frame, scope: Visit, saved: &BindingChoice) -> Option<LayoutDocument> {
     let selected = super::controller_view::selected_installation(bp, f, scope.game);
     if selected.is_none() && *saved == BindingChoice::Auto
@@ -1773,6 +1833,7 @@ enum View {
     Calibration,
     GyroCalibration,
     Templates,
+    PersonalTemplates,
     TemplatePreview(ControllerTemplateId),
     R5(R5Page),
     Gap4RightPad(Gap4Touch),
@@ -1893,6 +1954,12 @@ pub(in crate::bigpicture) struct Picker {
     seen: u64,
     wake: Option<InputStamp>,
     template_undo: Option<(AppId, Option<GameControllerLayout>)>,
+    personal_proof: Option<PersonalProof>,
+    personal_rows: Option<Vec<PersonalTemplate>>,
+    personal_record: Option<PersonalTemplate>,
+    personal_delete: bool,
+    personal_confirm: bool,
+    personal_edit: Option<PersonalEdit>,
     steam_section: ControllerBindingSection,
     steam_nav_tab: Option<cfg_paint::ConfiguratorNavTab>,
     choose_tab: usize,
@@ -2202,6 +2269,14 @@ impl Picker {
     }
 
     fn switch(&mut self, view: View) {
+        if view != self.view {
+            self.personal_proof = None;
+            self.personal_rows = None;
+            self.personal_record = None;
+            self.personal_delete = false;
+            self.personal_confirm = false;
+        }
+        if !matches!(view, View::KeyBinding(..)) { self.personal_edit = None; }
         if view != View::Templates {
             self.catalog_search.finish(false);
         }
@@ -2293,12 +2368,31 @@ impl Picker {
             return true;
         }
         if let View::KeyBinding(key, gear) = self.view {
+            let personal = self.personal_edit.take();
             self.key_base = None;
             self.key_draft = None;
             self.key_device = None;
             self.key_failed = false;
-            self.key_return = Some((key, gear));
-            self.switch(View::Browse);
+            if let Some(personal) = personal {
+                self.switch(View::PersonalTemplates);
+                self.personal_record = Some(personal.record);
+            } else {
+                self.key_return = Some((key, gear));
+                self.switch(View::Browse);
+            }
+            return true;
+        }
+        if self.view == View::PersonalTemplates {
+            if self.personal_delete || self.personal_confirm {
+                self.personal_delete = false;
+                self.personal_confirm = false;
+                self.switch(View::PersonalTemplates);
+            } else if self.personal_record.take().is_some() {
+                self.switch(View::PersonalTemplates);
+            } else {
+                self.choose_tab = 1;
+                self.switch(View::Templates);
+            }
             return true;
         }
         if self.view == View::ActionSetHelp {
@@ -4035,7 +4129,6 @@ fn draw_steam_choose_config(
         ui.ctx().request_repaint();
     }
     let active_tab = picker.choose_tab.min(tabs.len() - 1);
-    let (tpl_store, _) = templates::load_store();
 
     // Probe layout for interactive focus hit rects.
     let probe = cfg_paint::paint_choose_config_pill_bar(
@@ -4111,13 +4204,14 @@ fn draw_steam_choose_config(
     let mut cards: Vec<(String, String, Option<String>, bool, bool)> = Vec::new();
     let mut activated_tpl: Option<ControllerTemplateId> = None;
     let mut activated_catalog: Option<usize> = None;
+    let mut activated_personal = false;
 
     if active_tab == 0 {
         for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
             let name = i18n::tr(tpl_id.name_en());
             let description = i18n::tr(tpl_id.template().description_en);
-            let (_, badge) = template_snapshot_badge(&tpl_store, id, tpl_id);
-            if !catalog_matches(query, &[name, description, tpl_id.name_en(), tpl_id.template().description_en, badge]) { continue; }
+            let badge = "";
+            if !catalog_matches(query, &[name, description, tpl_id.name_en(), tpl_id.template().description_en]) { continue; }
             let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
             let cid = Id::unique(("bp-steam-choose-tpl", scope.owner, id, picker.epoch, revision, idx));
             if return_template == Some(tpl_id) {
@@ -4136,6 +4230,18 @@ fn draw_steam_choose_config(
             y += card_h + card_gap;
         }
     } else if active_tab == 1 || active_tab == 3 {
+        if active_tab == 1 && catalog_matches(query, &[t!("Local Layouts"), t!("Templates"), t!("Saved")]) {
+            let rect = Rect::from_min_size(pos2(probe.content_x, y), vec2(probe.content_w, card_h));
+            let cid = Id::unique(("bp-personal-layouts", scope.owner, id, picker.epoch, revision));
+            let focused = if editing || search_transition { false } else {
+                let hit = bp.focus.item(ui, cid, rect, ui.clip_rect(), Place::Page);
+                if hit.focused { bp.focus.hide_ring(); }
+                activated_personal = personal_action_ready(ui, f, can_activate, &hit, rect);
+                hit.focused
+            };
+            cards.push((format!("{} · {}", t!("Local Layouts"), t!("Templates")), t!("Saved").into(), None, false, focused));
+            y += card_h + card_gap;
+        }
         for (idx, item) in picker.selection.items.iter().enumerate().filter(|(_, item)|
             matches!(item.choice, BindingChoice::Community(_)) == (active_tab == 3)) {
             let is_saved = item.choice == *saved;
@@ -4234,8 +4340,8 @@ fn draw_steam_choose_config(
         use crate::bigpicture::osk;
         if let Some(mut keyboard) = picker.catalog_search.keyboard.take() {
             keyboard.field_rect = Some(field);
-            let _ = osk::edit_physical_segment(&mut keyboard, &mut picker.catalog_search.draft,
-                ui.ctx(), false, false, false, false);
+            osk::edit_template_search_physical(&mut keyboard, &mut picker.catalog_search.draft,
+                ui.ctx(), i18n::language() == i18n::Lang::SimplifiedChinese);
             if picker.catalog_search.draft.chars().count() > 96 {
                 picker.catalog_search.draft = picker.catalog_search.draft.chars().take(96).collect();
                 keyboard.sync_target(field_id, &picker.catalog_search.draft);
@@ -4259,6 +4365,9 @@ fn draw_steam_choose_config(
                 ui.ctx().request_repaint();
             }
         }
+    } else if activated_personal {
+        picker.switch(View::PersonalTemplates);
+        ui.ctx().request_repaint();
     } else if let Some(tpl_id) = activated_tpl {
         picker.switch(View::TemplatePreview(tpl_id));
         ui.ctx().request_repaint();
@@ -5075,6 +5184,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let epoch = picker.epoch;
     let first_view_frame = picker.displayed.replace(epoch) != Some(epoch);
     let ready = !first_view_frame && !bp.focus.moved;
+    if first_view_frame && matches!(picker.view, View::KeyBinding(..) | View::CachedCommunity |
+        View::TemplatePreview(_) | View::PersonalTemplates) && picker.personal_proof.is_none() {
+        picker.personal_proof = PersonalProof::read(bp, f, scope, &saved, picker.native_endpoint.as_ref());
+        if matches!(picker.view, View::KeyBinding(..)) && picker.personal_edit.is_none() {
+            // The automatic choice may resolve a real installed document, not
+            // the synthetic default returned by the older editor initializer.
+            if let Some(proof) = picker.personal_proof.as_ref() {
+                picker.key_base = Some(proof.document.clone());
+                picker.key_draft = picker.key_base.clone();
+            }
+        }
+    }
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
     if let Some(origin)=picker.config_return.take(){restore_template_focus(bp,origin.id(scope,epoch));}
     if picker.view==View::ConfigChoice {
@@ -5580,7 +5701,40 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         note(ui, f, &mut y, &format!("{}: {}", control, labels.join(", ")));
                     }
                     if preview.rows.is_empty() { note(ui, f, &mut y, t!("No legacy button mappings in this layout.")); }
+                    let compatible = picker.personal_proof.as_ref().is_some_and(|source|
+                        source.document.mappings().str("controller_type").is_some()
+                            && source.document.mappings().str("controller_type") == preview.document.mappings().str("controller_type"));
+                    if compatible {
+                        let row = rect(y);
+                        let hit = layout_action_row(bp, ui, f, key(40), row, icons::CHECK,
+                            t!("Save a local copy"), t!("Current layout stays active"));
+                        y += step;
+                        if personal_action_ready(ui, f, ready, &hit, row) {
+                            let result = personal_guard(input.as_ref(), wake, || {
+                                let proof = picker.personal_proof.as_ref()?;
+                                if !proof.current(bp, f, picker.native_endpoint.as_ref()) { return None; }
+                                let item = picker.selection.preview.as_ref()?;
+                                if !matches!(&item.choice, BindingChoice::Community(_)) { return None; }
+                                let cached = client::binding_document(&item.choice, &f.app.local.steam_root,
+                                    model::account_id(scope.owner), id)?;
+                                if cached != preview.document || !item.matches_header(cached.title(), cached.mappings().str("controller_type")) { return None; }
+                                let raw = cached.write();
+                                templates::save_personal_template(&proof.scope, None, PersonalOrigin {
+                                    choice: item.choice.clone(), revision: proof.revision, document: raw.clone(),
+                                }, PersonalContent::Document(raw)).ok()
+                            });
+                            if let Some(record) = result {
+                                picker.switch(View::PersonalTemplates);
+                                picker.notice = Some(Notice::TemplateApplied);
+                                picker.personal_record = Some(record);
+                            } else { picker.notice = Some(Notice::ControllerSaveFailed); }
+                            ui.ctx().request_repaint();
+                        }
+                    }
                 } else { note(ui, f, &mut y, t!("Cached layout unavailable or changed.")); }
+                if matches!(picker.notice, Some(Notice::ControllerSaveFailed)) {
+                    note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout."));
+                }
             }
             View::KeyBinding(control, gear) => {
                 heading(ui, f, &mut y, &format!("{} · {}", control.name(),
@@ -5626,37 +5780,45 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         let hit = layout_action_row(bp, ui, f, key(20), rect(y), icons::CHECK,
                             t!("Save a local copy"), t!("Current layout stays active"));
                         y += step;
-                        save = ready && hit.activated;
+                        save = personal_action_ready(ui, f, ready, &hit, rect(y - step));
                     }
                 } else { note(ui, f, &mut y, t!("Source layout unavailable. No changes can be saved.")); }
                 if picker.key_failed { note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout.")); }
                 if save && !picker.key_failed {
-                    let do_save = || {
-                        let account = model::account_id(scope.owner);
-                        let current = if BUMPER_KEYS.contains(&control) {
-                            shoulder_key_source(bp, f, scope, &saved)
-                        } else { key_source(&f.app.local.steam_root, scope, &saved) };
-                        if client::app_binding(id) != saved || current != picker.key_base
+                    let result = personal_guard(input.as_ref(), wake, || {
+                        let proof = picker.personal_proof.as_ref()?;
+                        if let Some(edit) = picker.personal_edit.as_ref() {
+                            if &edit.proof != proof || !proof.current(bp, f, picker.native_endpoint.as_ref())
+                                || !BUTTON_KEYS[..4].contains(&control) || gear
+                                || edit.record.document().as_ref() != picker.key_base.as_ref() {
+                                return None;
+                            }
+                            let draft = picker.key_draft.as_ref()?;
+                            let raw = draft.write();
+                            if !draft.native_actions().is_empty() || LayoutDocument::parse(&raw).ok().as_ref() != Some(draft) {
+                                return None;
+                            }
+                            return templates::save_personal_template(&proof.scope, Some(&edit.record),
+                                edit.record.origin.clone(), PersonalContent::Document(raw)).ok();
+                        }
+                        if !proof.current(bp, f, picker.native_endpoint.as_ref())
+                            || picker.key_base.as_ref() != Some(&proof.document)
                             || (dpad_index.is_some() && (picker.key_device != dpad_device_scope(picker.native_endpoint.as_ref()) || (client::STANDALONE_ARM && picker.key_device.is_none()))) {
                             return None;
                         }
-                        let mut draft = picker.key_draft.clone()?;
-                        let name = format!("{} · {}", t!("Local Layouts"), control.name());
-                        draft.set_title(&name);
-                        let result = client::save_custom_layout(account, id, &draft).ok()?;
-                        (client::binding_document(&result, &f.app.local.steam_root, account, id).as_ref() == Some(&draft)).then_some(result)
-                    };
-                    let result = match (input.as_ref(), wake) {
-                        (Some(source), Some(stamp)) => source.if_current(stamp, do_save).flatten(),
-                        (None, None) => do_save(), _ => None,
-                    };
-                    if let Some(choice) = result {
+                        let draft = picker.key_draft.as_ref()?;
+                        let raw = draft.write();
+                        if LayoutDocument::parse(&raw).ok().as_ref() != Some(draft) { return None; }
+                        templates::save_personal_template(&proof.scope, None, proof.origin(), PersonalContent::Document(raw)).ok()
+                    });
+                    if let Some(record) = result {
                         picker.key_base = None;
                         picker.key_draft = None;
                         picker.catalog_opener = None;
-                        picker.return_catalog = Some(choice);
-                        picker.after_catalog_tab = Some(1);
-                        picker.reload_catalog(ui.ctx(), &f.app.local.steam_root, scope);
+                        picker.switch(View::PersonalTemplates);
+                        picker.notice = Some(Notice::TemplateApplied);
+                        picker.personal_record = Some(record);
+                        ui.ctx().request_repaint();
                     } else { picker.reject_key_save(); }
                 }
             }
@@ -6694,38 +6856,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
             }
             View::Templates => {
-                let (tpl_store, _) = templates::load_store();
-                let layout_for_summary = tpl_store.layout_for(id);
-                note(
-                    ui,
-                    f,
-                    &mut y,
-                    t!("Built-in Steam Deck controller templates. Snapshots are for preview only and do not change the game's current controller bindings."),
-                );
-                note(ui, f, &mut y, &action_layers_summary(&layout_for_summary));
-                if let Some(Notice::TemplateSnapshotFailed(error)) = &picker.notice {
-                    note(ui, f, &mut y, error.message());
-                }
-                let has_undo = picker
-                    .template_undo
-                    .as_ref()
-                    .is_some_and(|(undo_app, _)| *undo_app == id);
-                if has_undo {
-                    let revert_hit = layout_action_row(
-                        bp,
-                        ui,
-                        f,
-                        key(1),
-                        rect(y),
-                        icons::RESTORE,
-                        t!("Revert previous template snapshot"),
-                        "",
-                    );
-                    y += step;
-                    if ready && revert_hit.activated {
-                        picker.undo_template_snapshot(id, templates::load_store, templates::save_store);
-                        ui.ctx().request_repaint();
-                    }
+                note(ui, f, &mut y,
+                    t!("Built-in Steam Deck controller templates. Snapshots are for preview only and do not change the game's current controller bindings."));
+                let personal_row = rect(y);
+                let personal = layout_action_row(bp, ui, f, key(1), personal_row, icons::CONTROLLER,
+                    &format!("{} · {}", t!("Local Layouts"), t!("Templates")), t!("Saved"));
+                y += step;
+                if personal_action_ready(ui, f, ready, &personal, personal_row) {
+                    picker.switch(View::PersonalTemplates);
+                    ui.ctx().request_repaint();
                 }
                 let return_template = picker.return_template.take();
                 for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
@@ -6733,7 +6872,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     if return_template == Some(tpl_id) {
                         restore_template_focus(bp, card);
                     }
-                    let (icon, value) = template_snapshot_badge(&tpl_store, id, tpl_id);
+                    let (icon, value) = (icons::CONTROLLER, "");
                     let hit = layout_action_row(
                         bp,
                         ui,
@@ -6748,6 +6887,207 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     if ready && hit.activated {
                         picker.switch(View::TemplatePreview(tpl_id));
                     }
+                }
+            }
+            View::PersonalTemplates => {
+                note(ui, f, &mut y, t!("Saving this snapshot does not change the game's current controller bindings."));
+                if matches!(picker.notice, Some(Notice::TemplateApplied)) {
+                    note(ui, f, &mut y, t!("Layout snapshot saved. The game's current controller bindings were not changed."));
+                } else if matches!(picker.notice, Some(Notice::ControllerSaveFailed)) {
+                    note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout."));
+                }
+                let proof = picker.personal_proof.clone().filter(|p| p.current(bp, f, picker.native_endpoint.as_ref()));
+                if let Some(proof) = proof {
+                    if picker.personal_rows.is_none() && first_view_frame {
+                        picker.personal_rows = templates::personal_templates(&proof.scope).ok();
+                    }
+                    if let Some(rows) = picker.personal_rows.as_ref() {
+                        enum Action { New, Select(PersonalTemplate), Edit(PersonalTemplate, client::Control),
+                            AskUse, Use(PersonalTemplate), AskDelete, Delete(PersonalTemplate), CancelConfirm, Refresh }
+                        let mut action = None;
+                        if let Some(record) = picker.personal_record.clone() {
+                            if !rows.contains(&record) {
+                                picker.personal_record = None;
+                                picker.personal_delete = false;
+                                picker.personal_confirm = false;
+                                picker.notice = Some(Notice::ControllerSaveFailed);
+                                picker.switch(View::PersonalTemplates);
+                            } else {
+                                note(ui, f, &mut y, &format!("{} · {} {}", personal_title(&record), t!("Version"), record.revision));
+                                if picker.personal_delete {
+                                    note(ui, f, &mut y, t!("Delete"));
+                                    let row = rect(y);
+                                    let hit = layout_action_row(bp, ui, f, key(1), row, icons::RESTORE, t!("Cancel"), "");
+                                    y += step;
+                                    if personal_action_ready(ui, f, ready, &hit, row) { action = Some(Action::CancelConfirm); }
+                                    let row = rect(y);
+                                    let hit = layout_action_row(bp, ui, f, key(2), row, icons::CHECK, t!("Delete"), "");
+                                    y += step;
+                                    if action.is_none() && personal_action_ready(ui, f, ready, &hit, row) {
+                                        action = Some(Action::Delete(record.clone()));
+                                    }
+                                } else if picker.personal_confirm {
+                                    // Confirm the exact stored document before creating a Custom
+                                    // file or changing the selected preference. Cancel writes nothing.
+                                    if let Some(doc) = game_input::personal_template_document(&proof.scope, &record, &proof.document) {
+                                        let preview = Preview::new(doc);
+                                        note(ui, f, &mut y, t!("Confirm layout change"));
+                                        for (control, values) in preview.rows.iter().take(LONG_PREVIEW_ROWS) {
+                                            let labels: Vec<_> = values.iter().map(|v| v.as_deref().unwrap_or(t!("Game actions"))).collect();
+                                            note(ui, f, &mut y, &format!("{}: {}", control, labels.join(", ")));
+                                        }
+                                        let row = rect(y);
+                                        let hit = layout_action_row(bp, ui, f, key(1), row, icons::RESTORE, t!("Cancel"), "");
+                                        y += step;
+                                        if personal_action_ready(ui, f, ready, &hit, row) { action = Some(Action::CancelConfirm); }
+                                        let row = rect(y);
+                                        let hit = layout_action_row(bp, ui, f, key(2), row, icons::CHECK, t!("Confirm layout change"), "");
+                                        y += step;
+                                        if action.is_none() && personal_action_ready(ui, f, ready, &hit, row) {
+                                            action = Some(Action::Use(record.clone()));
+                                        }
+                                    } else { note(ui, f, &mut y, t!("Source layout unavailable")); }
+                                } else {
+                                    if let Some(doc) = game_input::personal_template_document(&proof.scope, &record, &proof.document) {
+                                        let row = rect(y);
+                                        let hit = layout_action_row(bp, ui, f, key(1), row, icons::CHECK, t!("Apply"), "");
+                                        y += step;
+                                        if personal_action_ready(ui, f, ready, &hit, row) { action = Some(Action::AskUse); }
+                                        // A real edit of this saved copy, never replacement by the
+                                        // active layout. Legacy overrides preserve all other VDF keys.
+                                        // Native actions are kept opaque and can only be copied whole.
+                                        if doc.native_actions().is_empty() {
+                                            for (i, &control) in BUTTON_KEYS[..4].iter().enumerate() {
+                                                let row = rect(y);
+                                                let hit = layout_action_row(bp, ui, f, key(i+10), row, icons::CONTROLLER,
+                                                    &format!("{} · {}", t!("Edit binding"), control.name()), "");
+                                                y += step;
+                                                if action.is_none() && personal_action_ready(ui, f, ready, &hit, row) {
+                                                    action = Some(Action::Edit(record.clone(), control));
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        note(ui, f, &mut y, t!("Source layout unavailable"));
+                                        if let PersonalContent::Preview(layout) = &record.content {
+                                            note(ui, f, &mut y, &action_layers_summary(layout));
+                                        }
+                                    }
+                                    let row = rect(y);
+                                    let hit = layout_action_row(bp, ui, f, key(3), row, icons::RESTORE, t!("Delete"), "");
+                                    y += step;
+                                    if action.is_none() && personal_action_ready(ui, f, ready, &hit, row) {
+                                        action = Some(Action::AskDelete);
+                                    }
+                                }
+                            }
+                        } else {
+                            let row = rect(y);
+                            let hit = layout_action_row(bp, ui, f, key(1), row, icons::CHECK, t!("Save layout snapshot"),
+                                t!("Current layout stays active"));
+                            y += step;
+                            if personal_action_ready(ui, f, ready, &hit, row) { action = Some(Action::New); }
+                            let row = rect(y);
+                            let hit = layout_action_row(bp, ui, f, key(2), row, icons::REFRESH, t!("Refresh"), "");
+                            y += step;
+                            if action.is_none() && personal_action_ready(ui, f, ready, &hit, row) { action = Some(Action::Refresh); }
+                            for (i, record) in rows.iter().enumerate() {
+                                let row = rect(y);
+                                let hit = layout_action_row(bp, ui, f, key(i + 3), row, icons::CONTROLLER,
+                                    &format!("{}. {}", i + 1, personal_title(record)), t!("Saved"));
+                                y += step;
+                                if action.is_none() && personal_action_ready(ui, f, ready, &hit, row) {
+                                    action = Some(Action::Select(record.clone()));
+                                }
+                            }
+                        }
+                        if let Some(action) = action {
+                            match action {
+                                Action::Select(record) => { picker.personal_record = Some(record); picker.switch(View::PersonalTemplates); }
+                                Action::AskUse => { picker.personal_confirm = true; picker.switch(View::PersonalTemplates); }
+                                Action::AskDelete => { picker.personal_delete = true; picker.switch(View::PersonalTemplates); }
+                                Action::CancelConfirm => {
+                                    picker.personal_delete = false;
+                                    picker.personal_confirm = false;
+                                    picker.switch(View::PersonalTemplates);
+                                }
+                                Action::Edit(record, control) => {
+                                    if let Some(doc) = game_input::personal_template_document(&proof.scope, &record, &proof.document)
+                                        .filter(|doc| doc.native_actions().is_empty()) {
+                                        picker.switch(View::KeyBinding(control, false));
+                                        picker.key_device = None;
+                                        picker.key_base = Some(doc.clone());
+                                        picker.key_draft = Some(doc);
+                                        picker.key_failed = false;
+                                        picker.personal_edit = Some(PersonalEdit { proof: proof.clone(), record });
+                                    }
+                                }
+                                Action::Refresh => {
+                                    picker.personal_rows = templates::personal_templates(&proof.scope).ok();
+                                    picker.switch(View::PersonalTemplates);
+                                }
+                                Action::Use(record) => {
+                                    let result = personal_guard(input.as_ref(), wake, || {
+                                        if !picker.personal_confirm || !proof.current(bp, f, picker.native_endpoint.as_ref()) { return None; }
+                                        // Only this explicit second action materializes the raw
+                                        // document. Revalidate the source, current record AND actual
+                                        // managed selection document after the write.
+                                        let item = game_input::materialize_personal_choice(&proof.scope, &record, &proof.document,
+                                            &proof.choice, proof.revision, &proof.root)?;
+                                        if !proof.current(bp, f, picker.native_endpoint.as_ref())
+                                            || !game_input::personal_choice_still_verified(&proof.scope, &record,
+                                                &proof.document, &proof.root, &item.choice) { return None; }
+                                        if !picker.selection.items.contains(&item) { picker.selection.items.push(item.clone()); }
+                                        picker.selection.preview = Some(item);
+                                        picker.selection.commit(scope, &saved, |choice| {
+                                            with_settings(f, scope, |settings| settings.save_controller_layout(scope.owner, id, &saved, choice))
+                                                .unwrap_or(false) && client::app_binding(id) == *choice
+                                        }).then_some(())
+                                    });
+                                    if result.is_some() {
+                                        // Real selected preference read back; not live device apply.
+                                        picker.notice = Some(Notice::SelectionPendingPersistence);
+                                        picker.return_choice = Some(client::app_binding(id));
+                                        picker.switch(View::Browse);
+                                    } else {
+                                        picker.selection.preview = None;
+                                        picker.notice = Some(Notice::ControllerSaveFailed);
+                                        picker.personal_confirm = false;
+                                        picker.switch(View::PersonalTemplates);
+                                    }
+                                }
+                                Action::New => {
+                                    let result = personal_guard(input.as_ref(), wake, || {
+                                        if !proof.current(bp, f, picker.native_endpoint.as_ref()) { return None; }
+                                        templates::save_personal_template(&proof.scope, None, proof.origin(),
+                                            PersonalContent::Document(proof.document.write())).ok()
+                                    });
+                                    if let Some(record) = result {
+                                        picker.personal_record = Some(record);
+                                        picker.personal_rows = templates::personal_templates(&proof.scope).ok();
+                                        picker.notice = Some(Notice::TemplateApplied);
+                                        picker.switch(View::PersonalTemplates);
+                                    } else { picker.notice = Some(Notice::ControllerSaveFailed); }
+                                }
+                                Action::Delete(record) => {
+                                    let result = personal_guard(input.as_ref(), wake, || {
+                                        if !proof.current(bp, f, picker.native_endpoint.as_ref()) { return None; }
+                                        templates::delete_personal_template(&proof.scope, &record).ok()
+                                    });
+                                    if result.is_some() {
+                                        picker.personal_record = None;
+                                        picker.personal_delete = false;
+                                        picker.personal_rows = templates::personal_templates(&proof.scope).ok();
+                                        picker.notice = None;
+                                        picker.switch(View::PersonalTemplates);
+                                    } else { picker.notice = Some(Notice::ControllerSaveFailed); }
+                                }
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                    } else { note(ui, f, &mut y, t!("Layout unavailable. Reopen the list to refresh.")); }
+                } else {
+                    note(ui, f, &mut y, t!("Source layout unavailable. No changes can be saved."));
                 }
             }
             View::TemplatePreview(tpl_id) => {
@@ -6780,8 +7120,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     "",
                 );
                 y += step;
-                if ready && apply_hit.activated {
-                    picker.save_template_snapshot(id, tpl_id, templates::load_store, templates::save_store);
+                if personal_action_ready(ui, f, ready, &apply_hit, rect(y - step)) {
+                    let result = personal_guard(input.as_ref(), wake, || {
+                        let proof = picker.personal_proof.as_ref()?;
+                        if !proof.current(bp, f, picker.native_endpoint.as_ref()) { return None; }
+                        templates::save_personal_template(&proof.scope, None, proof.origin(),
+                            PersonalContent::Preview(preview_layout.clone())).ok()
+                    });
+                    if let Some(record) = result {
+                        picker.switch(View::PersonalTemplates);
+                        picker.personal_record = Some(record);
+                        picker.notice = Some(Notice::TemplateApplied);
+                    } else { picker.notice = Some(Notice::TemplateSnapshotFailed(TemplateSnapshotFailure::Write)); }
                     ui.ctx().request_repaint();
                 }
                 for binding in &tpl.bindings {
@@ -6834,6 +7184,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn w31_personal_cancel_retires_confirm_and_delete_without_materializing() {
+        use super::*;
+        let mut picker = Picker { view: View::PersonalTemplates, personal_confirm: true, ..Picker::default() };
+        assert!(picker.back());
+        assert!(picker.view == View::PersonalTemplates);
+        assert!(!picker.personal_confirm);
+        assert!(picker.selection.preview.is_none());
+        picker.personal_delete = true;
+        assert!(picker.back());
+        assert!(!picker.personal_delete);
+        assert!(picker.selection.preview.is_none());
+    }
     #[test]
     fn w22_passive_sticks_use_source_time_and_reject_reconnect_or_ambiguity() {
         use super::*;
@@ -7867,7 +8231,13 @@ mod tests {
         picker.catalog_search.finish(true);
         assert_eq!(picker.catalog_search.query, "肩键");
         assert_ne!(picker.catalog_search.revision, rev);
+        picker.catalog_search.begin(Id::unique("search-test"));
+        let committed = picker.catalog_search.query.clone();
+        picker.catalog_search.draft = "leaving page".into();
         picker.switch(View::CachedCommunity);
+        assert!(!picker.catalog_search.editing());
+        assert!(picker.catalog_search.draft.is_empty());
+        assert_eq!(picker.catalog_search.query, committed);
         picker.catalog_opener = Some(BindingChoice::Community(17));
         assert!(picker.back() && picker.view == View::Templates);
         assert_eq!(picker.catalog_search.query, "肩键");

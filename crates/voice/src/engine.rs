@@ -30,7 +30,7 @@
 //! alone can never open input. The client binds each Engine to one authorized
 //! account/connection epoch/call target+generation before granting capture.
 
-use crate::audio::{Backend, DeviceRoute, Pull, Stream, System};
+use crate::audio::{Backend, DeviceRoute, OutputRetirement, Pull, Stream, System};
 use crate::codec::{Encoder, FRAME};
 use crate::link::{Link, LinkEvent};
 use crate::mix::Mixer;
@@ -85,6 +85,9 @@ pub enum EngineEvent {
     NoMic(String),
     NoSpeakers(String),
     Talking(Vec<u32>),
+    /// Scoped speaker identity snapshots. Each tuple is (who,revision,ssrc);
+    /// active is a subset of the full roster from the same mixer lock.
+    TalkingScoped { roster: Vec<(u64,u64,u32)>, active: Vec<(u64,u64,u32)>, me: bool },
     Failed(String),
 }
 /// Must post events without synchronously calling back into Engine control methods.
@@ -235,6 +238,22 @@ impl ReceivePolicy {
         if !self.admits(version, ssrc) { return false; }
         self.mix.push(ssrc, seq, payload);
         true
+    }
+
+    fn talking_snapshot(&self,mut ids:Vec<u32>,me:bool)->EngineEvent{
+        if self.scope.is_none(){
+            if me{ids.insert(0,ME);}
+            return EngineEvent::Talking(ids);
+        }
+        let roster:Vec<_>=self.members.iter().map(|m|(m.who,m.revision,m.ssrc)).collect();
+        let active=roster.iter().copied().filter(|m|ids.contains(&m.2)).collect();
+        EngineEvent::TalkingScoped{roster,active,me}
+    }
+
+    fn talking_event(&self,me:bool)->EngineEvent{
+        // Caller holds the one receive lock: Mixer::talking and the member
+        // identities cannot straddle a roster replacement or SSRC reuse.
+        self.talking_snapshot(self.mix.talking(),me)
     }
 }
 
@@ -563,12 +582,43 @@ fn capture_fault(c: &Capture) -> Option<String> {
         c.pinned_route.as_ref().filter(|p| c.stream.route().as_ref() != Some(*p))
             .map(|_| "The live microphone route changed; select and authorize it again".to_owned()))
 }
+/// A single current speaker generation and its exact nonblocking backend
+/// write-admission handle. They cannot be published or revoked separately.
+struct ActiveOutput {
+    generation:u64,
+    retirement:OutputRetirement,
+}
+
 /// The latest UI request supersedes pending candidates, not the live output.
 #[derive(Default)]
 struct OutputGate {
     latest_request: u64,
-    active_generation: Option<u64>,
+    active: Option<ActiveOutput>,
     stopped: bool,
+}
+impl OutputGate {
+    fn active_generation(&self)->Option<u64>{self.active.as_ref().map(|a|a.generation)}
+    fn retire_active(&mut self){
+        if let Some(old)=self.active.take(){old.retirement.retire();}
+    }
+    fn retire_generation(&mut self,generation:u64)->bool{
+        if self.active_generation()!=Some(generation){return false;}
+        self.retire_active();
+        true
+    }
+    fn activate(&mut self,generation:u64,retirement:OutputRetirement)->bool{
+        if self.stopped || self.latest_request!=generation || self.active_generation()==Some(generation){
+            return false;
+        }
+        // Seal the outgoing pipe before the replacement can consume a frame.
+        self.retire_active();
+        self.active=Some(ActiveOutput{generation,retirement});
+        true
+    }
+    fn stop(&mut self){
+        self.stopped=true;
+        self.retire_active();
+    }
 }
 
 struct OutputRequest {
@@ -587,15 +637,16 @@ impl OutputRequest {
 
 fn stop_output(shared: &Shared) {
     let mut gate = shared.output.lock().unwrap_or_else(|p| p.into_inner());
-    gate.active_generation = None;
-    gate.stopped = true;
+    // Synchronously seal the exact current backend input to the speaker pipe,
+    // including a frame already returned by Pull. No device drop/join here.
+    gate.stop();
 }
 
 fn speaker_pull(shared: Arc<Shared>, generation: u64) -> Pull {
     Box::new(move |out| {
         out.fill(0.0);
         let Ok(output) = shared.output.try_lock() else { return; };
-        if shared.retired.load(Ordering::Acquire) || output.active_generation != Some(generation) {
+        if shared.retired.load(Ordering::Acquire) || output.active_generation() != Some(generation) {
             return;
         }
         // Lock remains held through pull: a stale or silent candidate cannot
@@ -607,8 +658,10 @@ fn speaker_pull(shared: Arc<Shared>, generation: u64) -> Pull {
 }
 
 struct Speakers {
+    generation:u64,
     stream: Box<dyn Stream>,
     route: DeviceRoute,
+    retirement:OutputRetirement,
 }
 
 struct OpeningOutput {
@@ -636,7 +689,8 @@ impl OpeningOutput {
                 {
                     return Err("speaker route identity did not match the requested device".into());
                 }
-                Ok(Speakers { stream, route })
+                let retirement=stream.output_retirement().ok_or("speaker backend has no synchronous retirement handle")?;
+                Ok(Speakers { generation,stream,route,retirement })
             })();
             let _ = tx.send(prepared);
         });
@@ -692,9 +746,10 @@ impl OutputSwitch {
 
     fn retire(&mut self, shared: &Shared) {
         let mut output = shared.output.lock().unwrap_or_else(|p| p.into_inner());
-        output.active_generation = None;
         if let Some(active) = &self.active {
-            active.stream.retire_output();
+            // A stale worker may only retire its own exact handle; never clear
+            // a different published generation as a side effect.
+            if !output.retire_generation(active.generation){active.retirement.retire();}
         }
         drop(output);
         drop(self.active.take());
@@ -710,13 +765,16 @@ impl OutputSwitch {
             return;
         }
         let result = match prepared {
-            Ok(candidate) if candidate.stream.route().as_ref() == Some(&candidate.route) => {
+            Ok(candidate) if candidate.generation==request.generation
+                && candidate.stream.route().as_ref() == Some(&candidate.route) => {
                 let route = candidate.route.clone();
-                if let Some(active) = &self.active {
-                    active.stream.retire_output();
+                if !gate.activate(request.generation,candidate.retirement.clone()){
+                    drop(gate);
+                    drop(candidate);
+                    request.report(Err("speaker selection superseded".into()),on_event);
+                    return;
                 }
                 let old = self.active.replace(candidate);
-                gate.active_generation = Some(request.generation);
                 drop(gate);
                 drop(old);
                 self.unavailable_reported = false;
@@ -851,7 +909,7 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
     let started = Instant::now();
     let mut ever_connected = false;
     let mut lost_at = None;
-    let mut talking = Vec::new();
+    let mut talking:Option<EngineEvent> = None;
     let mut checked = Instant::now();
     let mut events = Vec::new();
     let mut failure = None;
@@ -1076,11 +1134,19 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         }
         if checked.elapsed() >= Duration::from_millis(100) {
             checked = Instant::now();
-            let mut now = shared.receive.lock().unwrap_or_else(|p| p.into_inner()).mix.talking();
-            if sender.talking > 0 && shared.gate.lock().unwrap_or_else(|p| p.into_inner()).current().is_some() {
-                now.insert(0, ME);
+            let me=sender.talking>0 && !shared.retired.load(Ordering::Acquire)
+                && shared.gate.lock().unwrap_or_else(|p|p.into_inner()).current().is_some();
+            let now={
+                let rx=shared.receive.lock().unwrap_or_else(|p|p.into_inner());
+                rx.talking_event(me && !shared.retired.load(Ordering::Acquire))
+            };
+            // Preserve legacy initial-empty behaviour, but send the complete
+            // scoped initial/changed roster even when nobody is talking.
+            let initial_legacy_empty=talking.is_none() && matches!(&now,EngineEvent::Talking(ids) if ids.is_empty());
+            if !initial_legacy_empty && talking.as_ref()!=Some(&now){
+                talking=Some(now.clone());
+                on_event(now);
             }
-            if now != talking { talking = now.clone(); on_event(EngineEvent::Talking(now)); }
         }
     }
 
@@ -1100,6 +1166,13 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
     // whose barrier was queued at shutdown cannot deadlock.
     drop(controls);
     if let Some(proof) = retired_proof { on_event(EngineEvent::InputCaptureClosed(proof)); }
+    // A scoped engine that leaves before the next 100ms sample still owes
+    // its final empty snapshot. The actor will match both call and complete
+    // roster, so a late empty from this call cannot clear a replacement.
+    let final_talking=shared.receive.lock().unwrap_or_else(|p|p.into_inner()).talking_event(false);
+    if matches!(&final_talking,EngineEvent::TalkingScoped{..}) && talking.as_ref()!=Some(&final_talking){
+        on_event(final_talking);
+    }
     if let Some(e) = failure { on_event(EngineEvent::Failed(e)); }
 }
 
@@ -1168,6 +1241,11 @@ mod tests {
             if let Some(live) = &self.live {
                 live.store(false, Ordering::Release);
             }
+        }
+        fn output_retirement(&self)->Option<OutputRetirement>{
+            if self.input{return None;}
+            let live=self.live.as_ref()?.clone();
+            Some(OutputRetirement::new(move||live.store(false,Ordering::Release)))
         }
     }
     impl Drop for FakeStream {
@@ -1619,7 +1697,7 @@ mod tests {
     }
 
     fn w17_active(e: &Engine) -> Option<u64> {
-        e.shared.output.lock().unwrap().active_generation
+        e.shared.output.lock().unwrap().active_generation()
     }
 
     #[test]
@@ -1793,11 +1871,13 @@ mod tests {
         old.revoke_microphone(); // mic alone never disables listening
         assert_eq!(old.shared.receive.lock().unwrap().members, vec![m]);
         assert_eq!(w17_active(&old), Some(0));
+        assert!(f.output_lives.lock().unwrap()[0].load(Ordering::Acquire));
         old.set_output_device_scoped(123, Some("old-output".into()));
         wait_for(|| f.old_output_entered.load(Ordering::SeqCst));
         // Leave returns even while this deliberately slow candidate is alive.
         old.retire_call();
         assert!(!f.release_old_output.load(Ordering::SeqCst));
+        assert!(!f.output_lives.lock().unwrap()[0].load(Ordering::Acquire));
         assert_eq!(w17_active(&old), None);
         assert!(old.shared.receive.lock().unwrap().members.is_empty());
         assert!(!old.set_receive_members(call, vec![m]));
@@ -1812,6 +1892,102 @@ mod tests {
         assert!(ptt::is_down("PadL3"));
         assert_eq!(f.opens.load(Ordering::SeqCst), 0);
         assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+    }
+
+    fn fake_retirement()->(Arc<AtomicBool>,OutputRetirement){
+        let live=Arc::new(AtomicBool::new(true));
+        let signal=live.clone();
+        (live,OutputRetirement::new(move||signal.store(false,Ordering::Release)))
+    }
+
+    #[test]
+    fn w31_output_gate_exact_generation_candidate_and_repeated_retirement(){
+        let mut gate=OutputGate::default();
+        let (a,ha)=fake_retirement();
+        let (b,hb)=fake_retirement();
+        let (wrong,hw)=fake_retirement();
+        assert!(gate.activate(0,ha.clone()));
+        gate.latest_request=2;
+        assert!(!gate.activate(1,hw.clone()));
+        assert!(wrong.load(Ordering::Acquire)&&a.load(Ordering::Acquire));
+        assert!(gate.activate(2,hb));
+        assert!(!a.load(Ordering::Acquire)&&b.load(Ordering::Acquire));
+        assert!(!gate.retire_generation(0));
+        ha.retire();
+        assert!(b.load(Ordering::Acquire),"old retirement must not close new pipe");
+        gate.stop();
+        gate.stop();
+        assert!(!b.load(Ordering::Acquire));
+        assert_eq!(gate.active_generation(),None);
+        gate.latest_request=3;
+        assert!(!gate.activate(3,hw));
+    }
+
+    #[test]
+    fn w31_shared_retire_seals_output_before_any_worker_or_stream_drop(){
+        let config=EngineConfig::default();
+        let call=proof_context(1).call;
+        let shared=Arc::new(Shared{
+            gate:Mutex::new(Gate::new(&config)),
+            receive:Mutex::new(ReceivePolicy{scope:Some(call),version:0,members:Vec::new(),mix:Mixer::new(1.0)}),
+            output:Mutex::new(OutputGate::default()),retired:AtomicBool::new(false),life:Mutex::new(()),
+        });
+        let (live,handle)=fake_retirement();
+        assert!(shared.output.lock().unwrap().activate(0,handle));
+        shared.receive.lock().unwrap().replace(vec![ReceiveMember{who:42,revision:1,ssrc:7,gain:1.0,muted:false}]);
+        let mut pull=speaker_pull(shared.clone(),0);
+        // Nothing is running except this fixture. A returned callback frame
+        // cannot be protected by a later worker or stream destructor.
+        let mut out=[1.0;FRAME];pull(&mut out);
+        assert!(live.load(Ordering::Acquire));
+        shared.retire();
+        assert!(!live.load(Ordering::Acquire));
+        assert_eq!(shared.output.lock().unwrap().active_generation(),None);
+        assert!(shared.receive.lock().unwrap().members.is_empty());
+        shared.retire();
+        out.fill(1.0);pull(&mut out);
+        assert_eq!(out,[0.0;FRAME]);
+    }
+
+    #[test]
+    fn w31_scoped_talking_tracks_full_roster_same_ssrc_new_speaker_and_me(){
+        let mut rx=ReceivePolicy{scope:Some(proof_context(1).call),version:0,members:Vec::new(),mix:Mixer::new(1.0)};
+        assert_eq!(rx.talking_event(false),EngineEvent::TalkingScoped{roster:vec![],active:vec![],me:false});
+        let a=ReceiveMember{who:11,revision:1,ssrc:7,gain:1.0,muted:false};
+        let b=ReceiveMember{who:22,revision:2,ssrc:8,gain:1.0,muted:false};
+        rx.replace(vec![b,a]);
+        let first=rx.talking_snapshot(vec![7,99],true);
+        assert_eq!(first,EngineEvent::TalkingScoped{
+            roster:vec![(11,1,7),(22,2,8)],active:vec![(11,1,7)],me:true});
+        // Reorder alone is not a new publication; same SSRC/new identity is.
+        rx.replace(vec![a,b]);
+        assert_eq!(rx.talking_snapshot(vec![7],true),first);
+        let old_version=rx.version;
+        let new=ReceiveMember{who:33,revision:3,..a};
+        rx.replace(vec![new,b]);
+        assert!(!rx.receive(old_version,7,1,&[]));
+        assert_eq!(rx.talking_event(false),EngineEvent::TalkingScoped{
+            roster:vec![(33,3,7),(22,2,8)],active:vec![],me:false});
+        // Only numeric synthetic frames exercise the actual new mixer
+        // publication, not a service or physical microphone/speaker.
+        let version=rx.version;
+        let mut enc=Encoder::new().unwrap();
+        for seq in 0..8{
+            let mut packet=[0;500];
+            let n=enc.encode(&synthetic_speech(seq),&mut packet).unwrap();
+            assert!(rx.receive(version,7,seq as u64,&packet[..n]));
+        }
+        for _ in 0..6{rx.mix.pull(&mut [0.0;FRAME]);}
+        let next=rx.talking_event(false);
+        assert_eq!(next,EngineEvent::TalkingScoped{
+            roster:vec![(33,3,7),(22,2,8)],active:vec![(33,3,7)],me:false});
+        assert_ne!(first,next);
+        assert_eq!(rx.talking_event(true),EngineEvent::TalkingScoped{
+            roster:vec![(33,3,7),(22,2,8)],active:vec![(33,3,7)],me:true});
+        rx.replace(Vec::new());
+        assert_eq!(rx.talking_event(false),EngineEvent::TalkingScoped{roster:vec![],active:vec![],me:false});
+        rx.scope=None;
+        assert_eq!(rx.talking_snapshot(vec![7],true),EngineEvent::Talking(vec![ME,7]));
     }
 
     #[test]

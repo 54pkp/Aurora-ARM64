@@ -104,7 +104,324 @@ pub(super) fn redacted_preview(
 }
 
 pub(super) fn visible(m: &model::GroupMessage) -> bool {
-    !m.deleted && (super::chat_history::has_display_text(&m.text) || m.invite.as_ref().is_some_and(|inv| inv.app_id != 0))
+    !m.deleted && (super::chat_history::has_display_text(&m.text)
+        || m.invite.as_ref().is_some_and(|inv| inv.app_id != 0)
+        || m.group_invite.is_some())
+}
+
+pub(super) fn group_body(state: &client::State, text: &str, game: Option<&GameInvite>,
+    group: Option<&model::GroupInviteRef>, private: bool) -> String
+{
+    let Some(group) = group else { return body(state, text, game); };
+    if private { return t!("Message preview hidden").to_owned(); }
+    // The reference is never a generic clickable URL, clipboard code or raw
+    // invite markup. Preserve non-invite prose while removing invite links
+    // and the exact opaque code, including a code repeated outside the URL.
+    let mut clean = body(state, text, game);
+    let mut prose = String::new();
+    for word in clean.split_inclusive(char::is_whitespace) {
+        let lower = word.to_ascii_lowercase();
+        if lower.contains("s.team/chat/") || lower.contains("steamcommunity.com/chat/invite/")
+            || lower.contains("[invite") || lower.contains("invitecode=")
+            || lower.contains("chatgroupid=") { continue; }
+        prose.push_str(word);
+    }
+    clean = prose;
+    if let model::GroupInviteRef::Link { code } = group {
+        if !code.is_empty() { clean = clean.replace(code, ""); }
+    }
+    let clean = super::chat_history::sanitize_display_text(&clean);
+    let label = t!("GROUP CHAT INVITE");
+    if clean.trim().is_empty() { label.to_owned() } else { format!("{clean}\n{label}") }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GroupInviteLogin { owner: SteamId, login: u64, epoch: u64 }
+
+impl std::fmt::Debug for GroupInviteLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Widget IDs still hash the full identity; diagnostic text must not expose it.
+        f.write_str("GroupInviteLogin { .. }")
+    }
+}
+
+impl GroupInviteLogin {
+    fn from_frame(f: &Frame<'_>) -> Option<Self> {
+        let owner = f.app.state.steam_id;
+        let login = f.app.qam_identity_epochs().0;
+        let epoch = f.app.state.launch_epoch;
+        (!f.app.demo && !f.app.exiting && f.app.state.online()
+            && f.app.state.phase == client::state::Phase::LoggedIn
+            && owner != 0 && login != 0 && epoch != 0).then_some(Self { owner, login, epoch })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct GroupInviteTicket {
+    login: GroupInviteLogin,
+    target: ChatTarget,
+    from: SteamId,
+    time: u64,
+    ordinal: u32,
+    index: usize,
+    text_identity: u64,
+    reference: model::GroupInviteRef,
+}
+impl GroupInviteTicket {
+    fn new(login: Option<GroupInviteLogin>, target: ChatTarget, from: SteamId, time: u64,
+        ordinal: u32, index: usize, text: &str, reference: Option<&model::GroupInviteRef>) -> Option<Self>
+    {
+        let login = login?;
+        let reference = reference?.clone();
+        if from == 0 || from == login.owner || time == 0 { return None; }
+        match &reference {
+            model::GroupInviteRef::Direct { group_id, .. } if *group_id != 0 => {}
+            model::GroupInviteRef::Link { code } if !code.is_empty() => {}
+            _ => return None,
+        }
+        Some(Self { login, target, from, time, ordinal, index,
+            text_identity: crate::builtin::chat_render::invite_tag(text), reference })
+    }
+
+    pub(super) fn widget_id(&self, phase: u8) -> Id {
+        Id::unique(("bp-group-invite", self.login, self.target, self.from, self.time,
+            self.ordinal, self.index, self.text_identity, self.ref_id(), phase))
+    }
+
+    fn ref_id(&self) -> u64 { crate::builtin::chat_render::invite_tag(&self.reference.key()) }
+
+    fn live(&self, state: &client::State, login: Option<GroupInviteLogin>) -> bool {
+        if login != Some(self.login) || state.steam_id != self.login.owner || state.launch_epoch != self.login.epoch
+            || !state.online() || state.phase != client::state::Phase::LoggedIn || matches!(state.friends.get(&self.from),
+            Some(Relationship::Blocked | Relationship::Ignored)) { return false; }
+        let found = match self.target {
+            ChatTarget::Friend(friend) => state.chats.get(&friend).and_then(|v| v.get(self.index))
+                .and_then(|m| (m.friend == friend && friend == self.from && m.from == self.from)
+                    .then(|| Self::new(login, self.target, m.from, m.time, 0, self.index, &m.text, m.group_invite.as_ref())))
+                .flatten(),
+            ChatTarget::Group(group, room) => state.chat_groups.get(&group)
+                .filter(|g| g.id == group && g.channel(room).is_some_and(|c| !c.voice_allowed))
+                .and_then(|_| state.group_messages.get(&(group, room)))
+                .and_then(|v| v.get(self.index))
+                .and_then(|m| (!m.deleted && m.server_msg.is_none() && m.group_id == group && m.chat_id == room)
+                    .then(|| Self::new(login, self.target, m.from, m.time, m.ordinal, self.index, &m.text, m.group_invite.as_ref())))
+                .flatten(),
+        };
+        found.as_ref() == Some(self)
+    }
+
+    fn matches_preview(&self, info: &model::GroupInviteInfo, now: u64) -> bool {
+        now != 0 && info.key == self.reference.key() && info.group_id != 0 && info.chat_id != 0
+            && !info.banned && (info.expires == 0 || now < u64::from(info.expires))
+            && (info.kick_expires == 0 || now >= u64::from(info.kick_expires))
+            && match &self.reference {
+                model::GroupInviteRef::Direct { group_id, chat_id } =>
+                    info.group_id == *group_id && (*chat_id == 0 || info.chat_id == *chat_id),
+                model::GroupInviteRef::Link { .. } => true,
+            }
+    }
+}
+
+#[derive(Clone)]
+enum GroupReviewPhase { Waiting, Preview(model::GroupInviteInfo), Denied, Sent(model::GroupInviteInfo) }
+#[derive(Clone)]
+struct GroupReview { ticket: GroupInviteTicket, at: std::time::Instant, phase: GroupReviewPhase,
+    fence: Option<client::chat_groups::GroupInviteResolveFence> }
+#[derive(Default, Clone)]
+pub(super) struct GroupInviteUi {
+    login: Option<GroupInviteLogin>,
+    // Result API has only the reference key, not a per-message request nonce.
+    // Never reuse a cached, abandoned, denied or already-issued reference this
+    // login, nor overwrite another pending ticket. Bound memory fail-closed.
+    used: Vec<u64>,
+    review: Option<GroupReview>,
+    frame: Option<u64>,
+    presented: Option<(Id, u64)>,
+}
+const GROUP_INVITE_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl GroupInviteUi {
+    fn key(_in_game: bool) -> Id { Id::unique("bp-group-invite-ui") }
+
+    pub(super) fn begin(bp: &BigPicture, ui: &Ui, f: &Frame<'_>, target: ChatTarget, active: bool) -> Self {
+        let login = GroupInviteLogin::from_frame(f);
+        let frame = ui.ctx().cumulative_frame_nr();
+        let mut this = ui.ctx().data(|d| d.get_temp::<Self>(Self::key(bp.in_game()))).unwrap_or_default();
+        if login.is_some() && this.login != login {
+            // Do not resurrect state or use a cache from another login. An
+            // offline gap alone must not enable reissuance of the same ref.
+            this = Self { login, ..Default::default() };
+        }
+        let active = active && login.is_some();
+        let continuous = this.frame.is_some_and(|prev| prev == frame || prev.checked_add(1) == Some(frame));
+        if !active || !continuous || this.review.as_ref().is_some_and(|r|
+            r.ticket.target != target || !r.ticket.live(&f.app.state, login)) {
+            this.review = None;
+            this.presented = None;
+        }
+        this.frame = active.then_some(frame);
+        if let Some(review) = this.review.as_mut() {
+            if matches!(review.phase, GroupReviewPhase::Waiting) {
+                let age = review.at.elapsed();
+                use client::chat_groups::GroupInviteResolveStatus as Status;
+                let status = review.fence.map(|f| f.observe()).unwrap_or(Status::Ambiguous);
+                if age >= GROUP_INVITE_LOOKUP_WAIT || status == Status::Ambiguous {
+                    review.phase = GroupReviewPhase::Denied;
+                } else if status == Status::Ready
+                    && let Some(receipt) = f.app.state.group_invite_previews.get(&review.ticket.reference.key()) {
+                    review.phase = match receipt {
+                        Ok(info) if review.ticket.matches_preview(info, super::now_unix()) => GroupReviewPhase::Preview(info.clone()),
+                        _ => GroupReviewPhase::Denied,
+                    };
+                } else {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)
+                        .min(GROUP_INVITE_LOOKUP_WAIT.saturating_sub(age)));
+                }
+            } else if let GroupReviewPhase::Sent(info) = &review.phase {
+                if Self::open_member(&f.app.state, info) && Self::info_is_current(&f.app.state, &review.ticket, info, super::now_unix()) {
+                    // A current membership publication, not queue admission, enables navigation.
+                    review.phase = GroupReviewPhase::Preview(info.clone());
+                } else if review.at.elapsed() >= GROUP_INVITE_LOOKUP_WAIT {
+                    review.phase = GroupReviewPhase::Denied;
+                } else {
+                    ui.ctx().request_repaint_after(GROUP_INVITE_LOOKUP_WAIT.saturating_sub(review.at.elapsed()));
+                }
+            }
+        }
+        this
+    }
+
+    pub(super) fn store(mut self, bp: &BigPicture, ui: &Ui) {
+        if self.presented.is_some_and(|(id, _)| bp.focus.current != Some(id)) {
+            self.presented = None;
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(Self::key(bp.in_game()), self));
+    }
+
+    fn new_operation(&mut self, id: Id, frame: u64, focused: bool, hit: bool) -> bool {
+        let stable = self.presented.is_some_and(|(key, first)| key == id && first < frame);
+        // A focus/action transition needs a neutral, visible frame before a
+        // fresh activation. A pressed/released pointer on the old action
+        // cannot arm the new Join/Open action.
+        if focused && !hit && !stable && self.presented.is_none_or(|(key, _)| key != id) {
+            self.presented = Some((id, frame));
+        }
+        focused && hit && stable
+    }
+
+    pub(super) fn ticket(&self, target: ChatTarget, from: SteamId, time: u64,
+        ordinal: u32, index: usize, text: &str, reference: Option<&model::GroupInviteRef>) -> Option<GroupInviteTicket>
+    {
+        GroupInviteTicket::new(self.login, target, from, time, ordinal, index, text, reference)
+    }
+
+    fn info_is_current(state: &client::State, ticket: &GroupInviteTicket,
+        info: &model::GroupInviteInfo, now: u64) -> bool
+    {
+        ticket.matches_preview(info, now)
+            && state.group_invite_previews.get(&ticket.reference.key()).and_then(|r| r.as_ref().ok())
+                .is_some_and(|current| ticket.matches_preview(current, now)
+                    && current.group_id == info.group_id && current.chat_id == info.chat_id
+                    && current.expires == info.expires && current.kick_expires == info.kick_expires
+                    && current.already_member == info.already_member)
+            && state.chat_groups.get(&info.group_id).is_none_or(|g| {
+                let perms = g.effective_permissions(model::steam_id_to_account(state.steam_id));
+                g.id == info.group_id && g.channel(info.chat_id).is_some_and(|c| !c.voice_allowed)
+                    && (perms.can_chat || perms.can_view_history)
+            })
+    }
+
+    fn open_member(state: &client::State, info: &model::GroupInviteInfo) -> bool {
+        state.chat_groups.get(&info.group_id).is_some_and(|g| {
+            let perms = g.effective_permissions(model::steam_id_to_account(state.steam_id));
+            g.id == info.group_id && g.channel(info.chat_id).is_some_and(|c| !c.voice_allowed)
+                && (perms.can_chat || perms.can_view_history)
+        })
+    }
+
+    // The label and focus id change between preview and join; an old press
+    // cannot perform the new action. A group name is sanitized and never a code.
+    pub(super) fn presentation(&self, state: &client::State, ticket: &GroupInviteTicket,
+        active: bool) -> (u8, String)
+    {
+        if !active || !ticket.live(state, self.login) { return (0, t!("Unavailable").into()); }
+        if let Some(r) = self.review.as_ref().filter(|r| &r.ticket == ticket) {
+            return match &r.phase {
+                GroupReviewPhase::Waiting => (2, t!("Loading invite…").into()),
+                GroupReviewPhase::Denied => (0, t!("Group invitation unavailable").into()),
+                GroupReviewPhase::Sent(_) => (0, t!("Join request pending").into()),
+                GroupReviewPhase::Preview(info) if r.fence.is_some_and(|f|
+                    f.observe() == client::chat_groups::GroupInviteResolveStatus::Ready)
+                    && Self::info_is_current(state, ticket, info, super::now_unix()) => {
+                    let name = super::chat_history::sanitize_display_text(&info.name);
+                    let name = match &ticket.reference {
+                        model::GroupInviteRef::Link { code } if !code.is_empty() => name.replace(code, ""),
+                        _ => name,
+                    };
+                    if Self::open_member(state, info) { (4, format!("{name}\n{}", t!("Open group"))) }
+                    else if info.already_member || state.chat_groups.contains_key(&info.group_id) {
+                        (0, t!("Group membership or text permission not verified").into())
+                    }
+                    else { (3, format!("{name}\n{}", t!("Join group"))) }
+                }
+                _ => (0, t!("Group invitation expired").into()),
+            };
+        }
+        if self.used.len() >= 256 || self.used.contains(&ticket.ref_id())
+            || state.group_invite_previews.contains_key(&ticket.reference.key())
+            || self.review.as_ref().is_some_and(|r| matches!(r.phase, GroupReviewPhase::Waiting | GroupReviewPhase::Sent(_))) {
+            return (0, t!("Group invitation unavailable; review cannot be verified").into());
+        }
+        (1, t!("Preview invitation").into())
+    }
+
+    pub(super) fn activate(&mut self, bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
+        ticket: &GroupInviteTicket, phase: u8, id: Id, focused: bool, hit: bool, active: bool)
+    {
+        let frame = ui.ctx().cumulative_frame_nr();
+        if !active || !self.new_operation(id, frame, focused, hit) || bp.focus.moved || ui.ctx().current_pass_index() != 0
+            || ui.ctx().will_discard() || !bp.chat_visible(ticket.target, ui.ctx())
+            || !ticket.live(&f.app.state, GroupInviteLogin::from_frame(f))
+            || self.presentation(&f.app.state, ticket, active).0 != phase { return; }
+        match phase {
+            1 => {
+                // A first explicit operation; no render-time resolution or join.
+                self.used.push(ticket.ref_id());
+                let fence = client::chat_groups::group_invite_resolve_fence(ticket.login.owner, &ticket.reference);
+                self.review = Some(GroupReview { ticket: ticket.clone(), at: std::time::Instant::now(),
+                    phase: if fence.is_some() { GroupReviewPhase::Waiting } else { GroupReviewPhase::Denied }, fence });
+                if fence.is_some() {
+                    f.app.client.send(client::Command::ResolveGroupInvite { invite: ticket.reference.clone() });
+                }
+            }
+            3 | 4 => {
+                let Some(review) = self.review.as_mut().filter(|r| &r.ticket == ticket) else { return; };
+                let GroupReviewPhase::Preview(info) = &review.phase else { return; };
+                let info = info.clone();
+                if !Self::info_is_current(&f.app.state, ticket, &info, super::now_unix()) { return; }
+                let member = Self::open_member(&f.app.state, &info);
+                if phase == 4 && member {
+                    self.review = None;
+                    bp.open(Page::Chat(ChatTarget::Group(info.group_id, info.chat_id)), f.now);
+                } else if phase == 3 && !member && !info.already_member {
+                    // A group-wide direct invite is narrowed to the displayed
+                    // text room; Link retains its exact code for server recheck.
+                    let invite_code = match &ticket.reference {
+                        model::GroupInviteRef::Link { code } => Some(code.clone()),
+                        model::GroupInviteRef::Direct { .. } => None,
+                    };
+                    review.phase = GroupReviewPhase::Sent(info.clone());
+                    review.at = std::time::Instant::now();
+                    f.app.client.send(client::Command::JoinChatGroup {
+                        group_id: Some(info.group_id), chat_id: Some(info.chat_id), invite_code,
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.presented = None;
+        ui.ctx().request_repaint();
+    }
 }
 
 fn is_expired(invite_time: u64, now_unix: u64) -> bool {
@@ -665,6 +982,127 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w31_structured_group_invite_empty_and_private_text() {
+        let state = client::State::default();
+        let invite = model::GroupInviteRef::Link { code: "fixtureCode".into() };
+        let mut m = model::GroupMessage {
+            group_id: 3, chat_id: 4, from: 2, text: String::new(), time: 9, ordinal: 1,
+            invite: None, group_invite: Some(invite.clone()), deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        };
+        assert!(visible(&m));
+        let shown = group_body(&state, "hello https://s.team/chat/fixtureCode\nfixtureCode world", None, Some(&invite), false);
+        assert!(shown.contains("hello") && shown.contains("world") && !shown.contains("fixtureCode") && !shown.contains("s.team/chat/"));
+        assert_eq!(group_body(&state, "private body fixtureCode", None, Some(&invite), true), t!("Message preview hidden"));
+        assert_eq!(group_body(&state, "", None, Some(&invite), false), t!("GROUP CHAT INVITE"));
+        m.deleted = true;
+        assert!(!visible(&m));
+    }
+
+    fn group_ticket_fixture() -> (client::State, GroupInviteLogin, Vec<GroupInviteTicket>) {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 1;
+        state.launch_epoch = 7;
+        state.chat_groups.insert(3, model::ChatGroup { id: 3,
+            rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }], ..Default::default() });
+        let login = GroupInviteLogin { owner: 1, login: 11, epoch: 7 };
+        let target = ChatTarget::Group(3, 4);
+        let mut tickets = Vec::new();
+        for ordinal in 1..=2 {
+            let invite = model::GroupInviteRef::Link { code: format!("fixture{ordinal}") };
+            let m = model::GroupMessage {
+                group_id: 3, chat_id: 4, from: 2, text: String::new(), time: 9, ordinal,
+                invite: None, group_invite: Some(invite.clone()), deleted: false, server_msg: None,
+                reactions: vec![], mentioned_me: false, media: vec![],
+            };
+            state.group_messages.get_or_default((3, 4)).push(m);
+            tickets.push(GroupInviteTicket::new(Some(login), target, 2, 9, ordinal,
+                (ordinal - 1) as usize, "", Some(&invite)).unwrap());
+        }
+        (state, login, tickets)
+    }
+
+    #[test]
+    fn w31_group_invite_login_debug_redacts_identity_without_collapsing_widget_ids() {
+        let (_, login, tickets) = group_ticket_fixture();
+        let mut ticket = tickets[0].clone();
+        let id = ticket.widget_id(1);
+        for distinct in [
+            GroupInviteLogin { owner: 91, ..login },
+            GroupInviteLogin { login: 92, ..login },
+            GroupInviteLogin { epoch: 93, ..login },
+        ] {
+            assert_eq!(format!("{distinct:?}"), "GroupInviteLogin { .. }");
+            ticket.login = distinct;
+            assert_ne!(ticket.widget_id(1), id);
+        }
+    }
+
+    #[test]
+    fn w31_group_message_tickets_separate_same_second_and_fail_on_retraction_or_login() {
+        let (mut state, login, tickets) = group_ticket_fixture();
+        let a = &tickets[0];
+        let b = &tickets[1];
+        assert_ne!(a.widget_id(1), b.widget_id(1));
+        assert_ne!(a.widget_id(1), a.widget_id(3));
+        assert!(a.live(&state, Some(login)) && b.live(&state, Some(login)));
+        state.group_messages.get_mut(&(3, 4)).unwrap()[0].deleted = true;
+        assert!(!a.live(&state, Some(login)) && b.live(&state, Some(login)));
+        assert!(!b.live(&state, Some(GroupInviteLogin { login: 12, ..login })));
+        state.steam_id = 5;
+        assert!(!b.live(&state, Some(login)));
+    }
+
+    #[test]
+    fn w31_group_preview_original_reference_denial_and_expiry() {
+        let (_, _, tickets) = group_ticket_fixture();
+        let a = &tickets[0];
+        let b = &tickets[1];
+        let mut info = model::GroupInviteInfo { key: a.reference.key(), group_id: 5, chat_id: 6,
+            name: "fixture".into(), avatar_url: None, member_count: 1, banned: false,
+            kick_expires: 0, expires: 20, already_member: false };
+        assert!(a.matches_preview(&info, 19));
+        assert!(!b.matches_preview(&info, 19));
+        assert!(!a.matches_preview(&info, 20));
+        info.banned = true;
+        assert!(!a.matches_preview(&info, 19));
+        info.banned = false;
+        info.kick_expires = 20;
+        assert!(!a.matches_preview(&info, 19));
+        info.kick_expires = 0;
+        let direct = GroupInviteTicket { reference: model::GroupInviteRef::Direct { group_id: 5, chat_id: 7 }, ..a.clone() };
+        info.key = direct.reference.key();
+        assert!(!direct.matches_preview(&info, 19));
+        info.chat_id = 7;
+        assert!(direct.matches_preview(&info, 19));
+    }
+
+    #[test]
+    fn w31_group_invite_requires_new_neutral_frame_and_never_reuses_cached_or_seen_key() {
+        let (mut state, login, tickets) = group_ticket_fixture();
+        let a = &tickets[0];
+        let b = &tickets[1];
+        let mut ui = GroupInviteUi { login: Some(login), ..Default::default() };
+        assert_eq!(ui.presentation(&state, a, true).0, 1);
+        let pre = a.widget_id(1);
+        let join = a.widget_id(3);
+        assert!(!ui.new_operation(pre, 1, true, true));
+        assert!(!ui.new_operation(pre, 2, true, false));
+        assert!(!ui.new_operation(pre, 2, true, true));
+        assert!(ui.new_operation(pre, 3, true, true));
+        assert!(!ui.new_operation(join, 4, true, true));
+        assert!(!ui.new_operation(join, 5, true, false));
+        assert!(ui.new_operation(join, 6, true, true));
+        ui.used.push(a.ref_id());
+        assert_eq!(ui.presentation(&state, a, true).0, 0);
+        assert_eq!(ui.presentation(&state, b, true).0, 1);
+        state.group_invite_previews.insert(b.reference.key(), Err("fixture late".into()));
+        assert_eq!(ui.presentation(&state, b, true).0, 0);
+    }
 
     #[test]
     fn invite_keeps_multiline_context_without_launch_arguments() {

@@ -2523,6 +2523,7 @@ fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppI
         return false;
     }
     let Some(root) = recording::default_recordings_dir() else { return false; };
+    let Ok(admitted_quota)=RecordingManager::try_trim_quota(&root) else {return false;};
     let owner = origin.owner;
     let uid = origin.uid;
     let (tx, rx) = oneshot::channel();
@@ -2539,6 +2540,10 @@ fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppI
         let current = || !reply.is_closed() && !cancelled.load(Ordering::Acquire) && recording_trim_uid() == uid;
         let result = (|| {
             if !current() { return TrimTerminal::Unavailable(SOURCE); }
+            let quota=match RecordingManager::resolve_trim_quota(&job.root,admitted_quota) {
+                Ok(quota)=>quota,
+                Err(reason)=>return TrimTerminal::Failed(reason),
+            };
             let Some(asset) = source_trim_receipt(&job, owner, view_game, &cancelled, &permit) else {
                 return TrimTerminal::Unavailable(SOURCE);
             };
@@ -2546,7 +2551,7 @@ fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppI
                 return TrimTerminal::Unavailable(SOURCE);
             }
             match RecordingManager::trim_clip_owned(&job.key.source, job.key.stamp, job.key.range,
-                &asset, job.job_id, &permit, &cancelled)
+                &asset, job.job_id, &permit, &cancelled, &quota, &job.trace.output)
             {
                 Ok(path) => {
                     let _ = job.trace.output.set(path.clone());
@@ -2555,7 +2560,8 @@ fn start_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppI
                         Err(_) => TrimTerminal::Unconfirmed,
                     }
                 }
-                Err(message) if permit.valid() && current() => {
+                Err(message) if current() && (permit.valid()
+                    || (message=="Recording storage limit reached" && job.trace.output.get().is_none())) => {
                     // Still valid means the one-shot publication gate was not
                     // consumed. Recheck source authorization before re-opening.
                     if source_trim_receipt(&job, owner, view_game, &cancelled, &permit).as_ref() == Some(&asset) {
@@ -4938,12 +4944,14 @@ fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaR
             }
         }
     } else {
-        let ready=(control.can_save).then_some(control.sealed_ticket)
-            .flatten().zip(control.savable_ms).filter(|(_,ms)|*ms>0);
-        if let Some((ticket,ms))=ready {
-            add(media_replay_label(ms),Some(MediaRecordingAction::SaveRecent(ticket)));
-        } else {
-            add(media_replay_label(0),None);
+        let (label,action)=media_background_replay_row(control.can_save,control.sealed_ticket,control.savable_ms);
+        add(label,action);
+        match control.recent {
+            Some(RecentRecordingState::Saved { duration_ms })=>
+                add(format!("{} ({})",t!("Clip saved"),media_recording_duration(duration_ms)),None),
+            Some(RecentRecordingState::Failed)=>
+                add(t!("Recording save not confirmed").into(),None),
+            _=>{}
         }
         match control.state {
             Some(RecordingState::Recording { .. }) if control.can_revoke =>
@@ -4960,9 +4968,20 @@ fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaR
     Some(MediaRecordingProjection { scope, login_epoch, reviewing, rows })
 }
 
-fn media_replay_label(sealed_ms: u64) -> String {
-    let seconds = (sealed_ms / 1000).min(u64::from(recording::DEFAULT_CLIP_DURATION_SECS));
-    format!("{} ({})", t!("Save 30s clip"), recording::format_duration_secs(seconds as u32))
+fn media_recording_duration(ms:u64)->String {
+    if ms<1000 {format!("{ms} ms")} else{recording::format_duration_secs((ms/1000).min(u64::from(u32::MAX)) as u32)}
+}
+
+fn media_background_replay_row(can_save:bool,ticket:Option<std::time::Instant>,duration:Option<u64>)
+    ->(String,Option<MediaRecordingAction>){
+    // An ordinary overlay supplies no new permission. Display the real
+    // in-game chord instead of a fictional disabled Save 30s clip (0:00).
+    if let Some((ticket,ms))=can_save.then_some(ticket).flatten().zip(duration).filter(|(_,ms)|*ms>0){
+        (format!("{} ({})",t!("Save 30s clip"),media_recording_duration(ms.min(u64::from(recording::DEFAULT_CLIP_DURATION_SECS)*1000))),
+            Some(MediaRecordingAction::SaveRecent(ticket)))
+    }else{
+        (t!("Return to the game and press Guide + Select to save a clip.").into(),None)
+    }
 }
 
 fn cancel_media_recording_review(app: &mut SteamApp) {
@@ -5991,6 +6010,22 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w31_media_background_no_ticket_is_instruction_not_fake_zero_save() {
+        use super::{media_background_replay_row, MediaRecordingAction};
+        let ticket=std::time::Instant::now();
+        for (allowed,proof,duration) in [(false,Some(ticket),Some(30000)),(true,None,Some(30000)),
+            (true,Some(ticket),None),(true,Some(ticket),Some(0))] {
+            let (label,action)=media_background_replay_row(allowed,proof,duration);
+            assert_eq!(label,t!("Return to the game and press Guide + Select to save a clip."));
+            assert!(action.is_none());
+            assert!(!label.contains("0:00"));
+        }
+        let (label,action)=media_background_replay_row(true,Some(ticket),Some(500));
+        assert!(label.contains("500 ms"));
+        assert_eq!(action,Some(MediaRecordingAction::SaveRecent(ticket)));
+    }
+
     #[test]
     fn w24_media_closed_manual_tail_labels_and_ticket_are_not_stop_or_replay() {
         use super::{manual_recording_choices, MediaRecordingAction};

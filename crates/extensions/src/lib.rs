@@ -225,6 +225,34 @@ impl<'a> Ctx<'a> {
             )
     }
 
+    /// Admit one explicitly confirmed status through the scoped engine path.
+    /// A pending receipt is not itself confirmation that the post succeeded.
+    pub fn try_post_status(
+        &self,
+        expected_owner: model::SteamId,
+        expected_launch_epoch: u64,
+        app_id: Option<AppId>,
+        language: String,
+        status_text: String,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Option<client::StatusPostPending> {
+        let state = self.state;
+        if !state.online()
+            || state.phase != client::state::Phase::LoggedIn
+            || state.account.is_empty()
+            || state.account == "demo"
+            || expected_owner == 0
+            || expected_launch_epoch == 0
+            || state.steam_id != expected_owner
+            || state.launch_epoch != expected_launch_epoch
+        {
+            return None;
+        }
+        self.client.try_post_status(
+            state.steam_id, state.launch_epoch, app_id, language, status_text, wake,
+        )
+    }
+
     pub fn queue_chat_text(&self, cmd: Command) -> bool {
         self.state.online() && self.client.queue_chat_text(self.state.steam_id, cmd)
     }
