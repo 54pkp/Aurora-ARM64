@@ -123,14 +123,17 @@ impl ReadOnlyLibrarySelection {
     }
 }
 
-use egui::{Id, Rect, Ui, pos2};
+use std::sync::Arc;
+
+use egui::text::LayoutJob;
+use egui::{Align2, Color32, FontId, Galley, Id, Painter, Pos2, Rangef, Rect, Stroke, StrokeKind, Ui, pos2};
 use i18n::t;
 use ui::{icons, widgets as w};
 
 use super::super::focus::{Focus, Place};
 use super::super::paint;
-use super::super::steam_skin::{SpPalette, SpTypography};
-use super::super::steam_ui::primitives;
+use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
+use super::super::steam_ui::{primitives, settings_paint};
 use super::{STORAGE, StorageEntry, storage_top_apps};
 
 pub(super) fn entry_key(root: &Path) -> String {
@@ -474,7 +477,7 @@ pub(super) fn observed_view_for_test(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_observed(
-    ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, active: bool,
+    ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, text: f32, active: bool,
     selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>,
     copy: Option<&StorageCopyRow>, can_manage: bool, media: &[StorageMediaRow], summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> BodyResult {
@@ -487,12 +490,12 @@ pub(super) fn draw_observed(
     match observed_detail(selected, snapshot, summarize) {
         Ok((mut view, use_)) if copy_valid => {
             if let Some(copy) = copy { view.games.retain(|game| game.app_id == copy.app_id); }
-            draw_detail(ui, focus, clip, origin, s, active, selected.root(), Some(&view),
+            draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), Some(&view),
                 Some(use_), None, copy.filter(|_| can_manage),
                 if copy.is_none() { Some((selected, media)) } else { None })
         }
-        Err(issue) => draw_detail(ui, focus, clip, origin, s, active, selected.root(), None, None, Some(issue), None, None),
-        _ => draw_detail(ui, focus, clip, origin, s, active, selected.root(), None, None, Some(VolumeIssue::Unavailable), None, None),
+        Err(issue) => draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), None, None, Some(issue), None, None),
+        _ => draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), None, None, Some(VolumeIssue::Unavailable), None, None),
     }
 }
 
@@ -552,6 +555,127 @@ fn compact_library_label(path: &Path, full: &str, fits: bool) -> String {
     volume.map_or_else(|| full.to_owned(), |name| format!("{name} ({full})"))
 }
 
+
+pub(super) fn storage_text_galley(p: &Painter, label: &str, font: FontId, width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple(label.to_owned(), font, Color32::PLACEHOLDER, width.max(1.0));
+    // A device label, path or translated value may be one unbroken token.
+    let galley = p.layout_job(job.clone());
+    if galley.size().x <= width.max(1.0) {
+        return galley;
+    }
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
+/// At the normal width keep the classic label/value alignment. On a narrow
+/// body the same row stacks the complete strings instead of truncating them.
+/// V owns the insets, floors and icon; only the measured text uses T.
+struct StorageRowLayout {
+    label: Arc<Galley>,
+    value: Option<Arc<Galley>>,
+    icon: Option<Arc<Galley>>,
+    inset: f32,
+    gap: f32,
+    stacked: bool,
+}
+
+impl StorageRowLayout {
+    fn new(
+        p: &Painter, span: Rangef, s: f32, text: f32,
+        label: &str, value: &str, icon: Option<&str>,
+    ) -> Self {
+        let width = (span.max - span.min).max(0.0);
+        let inset = (14.0 * s).min(width * 0.18);
+        let gap = 8.0 * s;
+        let inner = (width - inset * 2.0).max(1.0);
+        let icon = icon.map(|glyph| p.layout_no_wrap(
+            glyph.to_owned(), w::font(SpTypography::ACTIVITY_META * s), Color32::PLACEHOLDER,
+        ));
+        let content = (inner - icon.as_ref().map_or(0.0, |g| g.size().x + gap)).max(1.0);
+        let label_font = settings_paint::with_text_scale(w::font(SpTypography::FIELD_LABEL * s), text);
+        let value_font = settings_paint::with_text_scale(w::font(SpTypography::ACTIVITY_META * s), text);
+        let unwrapped_label = p.layout_no_wrap(label.to_owned(), label_font.clone(), Color32::PLACEHOLDER);
+        let unwrapped_value = (!value.is_empty()).then(||
+            p.layout_no_wrap(value.to_owned(), value_font.clone(), Color32::PLACEHOLDER));
+        let stacked = unwrapped_value.as_ref()
+            .is_some_and(|g| unwrapped_label.size().x + gap + g.size().x > content);
+        let label = if unwrapped_label.size().x <= content { unwrapped_label }
+            else { storage_text_galley(p, label, label_font, content) };
+        let value = unwrapped_value.map(|g| if g.size().x <= content { g }
+            else { storage_text_galley(p, value, value_font, content) });
+        Self { label, value, icon, inset, gap, stacked }
+    }
+
+    fn height(&self, floor: f32, s: f32) -> f32 {
+        let label = self.label.size().y.ceil();
+        let value = self.value.as_ref().map_or(0.0, |g| g.size().y.ceil());
+        let text = if self.stacked { label + value + 4.0 * s } else { label.max(value) };
+        let icon = self.icon.as_ref().map_or(0.0, |g| g.size().y.ceil());
+        floor.max(text.max(icon) / s + 12.0)
+    }
+
+    fn paint(&self, painter: &Painter, rect: Rect, focused: bool, action: bool, s: f32) {
+        let visible = rect.intersect(painter.clip_rect());
+        if !visible.is_positive() { return; }
+        let p = painter.with_clip_rect(visible);
+        let label_color = if focused && action { SpPalette::HIGH_EMPHASIS }
+            else if action { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 };
+        let value_color = if action && !focused { SpPalette::GREYNEUTRAL_11 } else { SpPalette::HIGH_EMPHASIS };
+        let left = rect.left() + self.inset;
+        let right = rect.right() - self.inset;
+        let center = rect.center().y;
+        let paint = |galley: &Arc<Galley>, anchor: Align2, at: Pos2, color| {
+            p.galley(anchor.anchor_size(at, galley.size()).min, Arc::clone(galley), color);
+        };
+        let reserved = self.icon.as_ref().map_or(0.0, |g| {
+            paint(g, Align2::RIGHT_CENTER, pos2(right, center), value_color);
+            g.size().x + self.gap
+        });
+        if self.stacked && let Some(value) = &self.value {
+            let label_h = self.label.size().y.ceil();
+            let gap = 4.0 * s;
+            let top = center - (label_h + gap + value.size().y.ceil()) * 0.5;
+            paint(&self.label, Align2::LEFT_TOP, pos2(left, top), label_color);
+            paint(value, Align2::LEFT_TOP, pos2(left, top + label_h + gap), value_color);
+        } else {
+            paint(&self.label, Align2::LEFT_CENTER, pos2(left, center), label_color);
+            if let Some(value) = &self.value {
+                paint(value, Align2::RIGHT_CENTER, pos2(right - reserved, center), value_color);
+            }
+        }
+        p.line_segment(
+            [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+            Stroke::new((1.0 * s).max(1.0), SpPalette::FIELD_SEPARATOR),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn action(
+        &self, ui: &Ui, focus: &mut Focus, p: &Painter,
+        id: Id, rect: Rect, hit_clip: Rect, s: f32,
+    ) -> bool {
+        let hit = focus.item(ui, id, rect, hit_clip, Place::Page);
+        if let Some(response) = hit.response {
+            let _ = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        let radius = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+        if hit.focused {
+            focus.hide_ring();
+            p.rect_filled(rect, radius, SpPalette::GREYNEUTRAL_8);
+            let high_contrast = ui.ctx().data(|data| data
+                .get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false));
+            if high_contrast {
+                p.rect_stroke(rect, radius, Stroke::new((2.0 * s).max(1.5), SpPalette::FOCUS_BG),
+                    StrokeKind::Inside);
+            }
+        } else if hit.glow.is_finite() && hit.glow > 0.01 {
+            p.rect_filled(rect, radius, SpPalette::GREYNEUTRAL_8.gamma_multiply(hit.glow.clamp(0.0, 1.0) * 0.45));
+        }
+        self.paint(p, rect, hit.focused, true, s);
+        hit.activated
+    }
+}
+
 /// Rows expose the existing received inventory only. The sorting action is
 /// presentation-local and never dispatches a storage, mount or app mutation.
 /// The only host transition returned by this read-only child remains Back.
@@ -561,12 +685,13 @@ fn draw(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32,
     active: bool, requested_root: &Path, view: Option<&DetailView>,
 ) -> BodyResult {
-    draw_detail(ui, focus, clip, origin, s, active, requested_root, view, None, None, None, None)
+    let text = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(ui.ctx()));
+    draw_detail(ui, focus, clip, origin, s, text, active, requested_root, view, None, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_detail(
-    ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32,
+    ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, text: f32,
     active: bool, requested_root: &Path, view: Option<&DetailView>,
     usage: Option<VolumeUsage>, issue: Option<VolumeIssue>, management: Option<&StorageCopyRow>,
     media: Option<(&ReadOnlyLibrarySelection, &[StorageMediaRow])>,
@@ -582,129 +707,152 @@ fn draw_detail(
     let mut manage = false;
     let mut media_action = None;
     let row = |top, height| super::settings_detail_row(span, top, height, s);
-    let crumb = row(y, 52.0);
-    let hit = primitives::sp_row_action(
-        ui, focus, back_id(), crumb, hit_clip, t!("Storage"), None, Some(icons::CARET_LEFT), false, s,
-    );
+    let info = |layout: &StorageRowLayout, rect| layout.paint(&painter, rect, false, false, s);
+    let layout = |label: &str, value: &str, icon| StorageRowLayout::new(&painter, span, s, text, label, value, icon);
+    let crumb_layout = layout(t!("Storage"), "", Some(icons::CARET_LEFT));
+    let crumb = row(y, crumb_layout.height(52.0, s));
+    let back = crumb_layout.action(ui, focus, &painter, back_id(), crumb, hit_clip, s);
     y = crumb.bottom();
-    let width = (span.max - span.min - 28.0 * s).max(1.0);
+
+    let header_inset = (14.0 * s).min((span.max - span.min) * 0.18);
+    let width = (span.max - span.min - header_inset * 2.0).max(1.0);
     let path = view.map_or_else(|| requested_root.display().to_string(), |v| v.library.clone());
-    let font = w::font_bold(SpTypography::FIELD_LABEL * s);
+    let font = settings_paint::with_text_scale(w::font_bold(SpTypography::FIELD_LABEL * s), text);
     let path = compact_library_label(requested_root, &path,
         paint::text_width(&painter, &path, font.clone()) <= width);
-    let path_h = super::network_details::wrapped_height(&painter, &path, font.clone(), width);
-    let meta = w::font(SpTypography::ACTIVITY_META * s);
-    let meta_h = view.map_or(0.0, |v| super::network_details::wrapped_height(&painter, &v.summary, meta.clone(), width));
-    let header = row(y, 70.0_f32.max((path_h + meta_h) / s + 26.0));
+    let path = storage_text_galley(&painter, &path, font, width);
+    let meta_font = settings_paint::with_text_scale(w::font(SpTypography::ACTIVITY_META * s), text);
+    let meta = view.map(|v| storage_text_galley(&painter, &v.summary, meta_font, width));
+    let path_height = path.size().y.ceil();
+    let meta_h = meta.as_ref().map_or(0.0, |g| g.size().y.ceil());
+    let header = row(y, 70.0_f32.max((path_height + meta_h) / s + 26.0));
     y = header.bottom();
-    let left = header.left() + 14.0 * s;
-    paint::wrapped(&painter, pos2(left, header.top() + 10.0 * s), &path, font,
-        SpPalette::HIGH_EMPHASIS, width, 2);
+    let left = header.left() + header_inset;
+    let header_p = painter.with_clip_rect(header.intersect(clip));
+    if header_p.clip_rect().is_positive() {
+        header_p.galley(pos2(left, header.top() + 10.0 * s), path, SpPalette::HIGH_EMPHASIS);
+        if let Some(meta) = meta {
+            header_p.galley(pos2(left, header.top() + 16.0 * s + path_height), meta, SpPalette::FIELD_LABEL);
+        }
+    }
     if let Some(view) = view {
-        paint::wrapped(&painter, pos2(left, header.top() + 16.0 * s + path_h), &view.summary,
-            meta, SpPalette::FIELD_LABEL, width, 2);
         if let Some(usage) = usage {
             for (label, bytes) in usage_labels().into_iter().zip(usage.observed) {
-                let rect = row(y, 43.0);
                 let value = bytes.map(|n| ui::bytes(n).to_string())
                     .unwrap_or_else(|| t!("Unknown").to_owned());
-                primitives::sp_row_info(&painter, rect, label, &value, s);
+                let field = layout(label, &value, None);
+                let rect = row(y, field.height(43.0, s));
+                info(&field, rect);
                 y = rect.bottom();
             }
             if usage.omitted_copies > 0 {
-                let rect = row(y, 43.0);
-                let value = usage.omitted_copies.to_string();
-                primitives::sp_row_info(&painter, rect, t!("Duplicate or unknown entries"), &value, s);
+                let field = layout(t!("Duplicate or unknown entries"), &usage.omitted_copies.to_string(), None);
+                let rect = row(y, field.height(43.0, s));
+                info(&field, rect);
                 y = rect.bottom();
             }
         }
         if let Some((selected, rows)) = media {
             for item in rows {
-                let rect = row(y, 48.0);
                 let value = item.value();
+                let field = layout(item.action.label(), &value, item.enabled.then_some(icons::CARET_RIGHT));
+                let rect = row(y, field.height(48.0, s));
                 if item.enabled {
                     let complete = active && clip.contains_rect(rect);
-                    let action = primitives::sp_row_action(ui, focus, item.action.detail_id(selected),
-                        rect, if complete { clip } else { Rect::NOTHING }, item.action.label(),
-                        if value.is_empty() { None } else { Some(value.as_str()) },
-                        Some(icons::CARET_RIGHT), false, s);
-                    if complete && action.activated && !hit.activated && media_action.is_none() {
+                    let activated = field.action(ui, focus, &painter, item.action.detail_id(selected),
+                        rect, if complete { clip } else { Rect::NOTHING }, s);
+                    if complete && activated && !back && media_action.is_none() {
                         media_action = Some(item.action);
                     }
                 } else {
-                    primitives::sp_row_info(&painter, rect, item.action.label(), &value, s);
+                    info(&field, rect);
                 }
                 y = rect.bottom();
             }
         }
         if let Some(copy) = management {
-            let rect = row(y, 52.0);
+            let field = layout(t!("Manage"), "", Some(icons::CARET_RIGHT));
+            let rect = row(y, field.height(52.0, s));
             let complete = active && clip.contains_rect(rect);
-            let review = primitives::sp_row_action(ui, focus, copy.row_id().with("review"),
-                rect, if complete { clip } else { Rect::NOTHING }, t!("Manage"),
-                None, Some(icons::CARET_RIGHT), false, s);
-            manage = complete && review.activated && !hit.activated;
+            let activated = field.action(ui, focus, &painter, copy.row_id().with("review"),
+                rect, if complete { clip } else { Rect::NOTHING }, s);
+            manage = complete && activated && !back;
             y = rect.bottom();
         }
-        let list_header = row(y, 48.0);
-        y = list_header.bottom();
         let sort = sort_id(requested_root);
         let state = sort.with("order");
         let frame = ui.ctx().cumulative_frame_nr();
         let mut order = remembered_order(ui, state, frame);
         let count = format!("{} {} · {}", t!("Items"), view.games.len(), t!("Read-only"));
         if view.games.len() > 1 {
-            let w = (list_header.width() * 0.46).max(1.0);
-            let action_rect = Rect::from_min_max(
-                pos2(list_header.right() - w, list_header.top()), list_header.max,
-            );
-            let count_rect = Rect::from_min_max(list_header.min, pos2(action_rect.left(), list_header.bottom()));
-            primitives::sp_row_info(&painter, count_rect, &count, "", s);
-            let order_hit = primitives::sp_row_action(ui, focus, sort, action_rect, hit_clip,
-                t!("Sort by size"), None, Some(order.label()), false, s);
-            if active && !hit.activated && order_hit.activated {
+            let split = span.min + (span.max - span.min) * 0.54;
+            let count_span = Rangef::new(span.min, split);
+            let order_span = Rangef::new(split, span.max);
+            let count_side = StorageRowLayout::new(&painter, count_span, s, text, &count, "", None);
+            let order_side = StorageRowLayout::new(&painter, order_span, s, text,
+                t!("Sort by size"), order.label(), None);
+            let (count_field, count_rect, order_field, order_rect) = if !order_side.stacked
+                && count_side.label.rows.len() == 1 && order_side.label.rows.len() == 1
+            {
+                let height = count_side.height(48.0, s).max(order_side.height(48.0, s));
+                (count_side, super::settings_detail_row(count_span, y, height, s),
+                    order_side, super::settings_detail_row(order_span, y, height, s))
+            } else {
+                let count_field = layout(&count, "", None);
+                let count_rect = row(y, count_field.height(48.0, s));
+                let order_field = layout(t!("Sort by size"), order.label(), None);
+                let order_rect = row(count_rect.bottom(), order_field.height(48.0, s));
+                (count_field, count_rect, order_field, order_rect)
+            };
+            info(&count_field, count_rect);
+            let activated = order_field.action(ui, focus, &painter, sort, order_rect, hit_clip, s);
+            if active && !back && activated {
                 order = order.next();
                 ui.ctx().request_repaint();
             }
+            y = order_rect.bottom();
         } else {
-            primitives::sp_row_info(&painter, list_header, &count, "", s);
+            let field = layout(&count, "", None);
+            let rect = row(y, field.height(48.0, s));
+            info(&field, rect);
+            y = rect.bottom();
         }
-        if active && hit.activated {
+        if active && back {
             ui.ctx().data_mut(|data| { data.remove::<(u64, DetailOrder)>(state); });
         } else {
             ui.ctx().data_mut(|data| data.insert_temp(state, (frame, order)));
         }
         if view.games.is_empty() {
-            let rect = row(y, 56.0);
-            primitives::sp_row_info(&painter, rect, t!("Installed games"), t!("None found"), s);
+            let field = layout(t!("Installed games"), t!("None found"), None);
+            let rect = row(y, field.height(56.0, s));
+            info(&field, rect);
             y = rect.bottom();
         }
         for source_index in ordered_games(&view.games, order) {
             let game = &view.games[source_index];
-            let rect = row(y, 58.0);
+            let field = layout(&game.name, &ui::bytes(game.bytes), None);
+            let rect = row(y, field.height(58.0, s));
             y = rect.bottom();
             // Read-only keyboard/DPAD inspection stops for scrolling, not
             // clickable pseudo-buttons; the parent retains Manage actions.
             let id = game_focus_id(requested_root, game, source_index);
-            let info = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
-            if !rect.intersect(clip).is_positive() {
-                continue;
-            }
-            if info.focused {
+            let item = focus.item(ui, id, rect, Rect::NOTHING, Place::Page);
+            if item.focused {
                 focus.hide_ring();
                 painter.rect_filled(rect, primitives::corner_radius(4.0 * s), SpPalette::GREYNEUTRAL_8);
             }
-            primitives::sp_row_info(&painter, rect, &game.name, &ui::bytes(game.bytes), s);
+            info(&field, rect);
         }
     } else {
-        let rect = row(y, 60.0);
         let state = sort_id(requested_root).with("order");
         if active { ui.ctx().data_mut(|data| { data.remove::<(u64, DetailOrder)>(state); }); }
         let reason = issue.map_or(t!("Unavailable"), storage_issue_label);
-        primitives::sp_row_info(&painter, rect, t!("Library details"), reason, s);
+        let field = layout(t!("Library details"), reason, None);
+        let rect = row(y, field.height(60.0, s));
+        info(&field, rect);
         y = rect.bottom();
     }
-    BodyResult { next_y: y, back: active && hit.activated, manage, media: media_action }
+    BodyResult { next_y: y, back: active && back, manage, media: media_action }
 }
 
 #[cfg(test)]
@@ -815,6 +963,96 @@ mod tests {
             last_frame = Some(frame);
         }
         assert_eq!(view.games, baseline);
+    }
+
+    #[test]
+    fn w35_storage_details_native_text_matrix_keeps_measured_content_and_hits() {
+        use crate::bigpicture::{focus::Scroller, picture_scale,
+            system::display_ergonomics::ViewScalePreference as V};
+        let root = Path::new("/synthetic/second/SteamLibrary");
+        let selected = ReadOnlyLibrarySelection::from_visible_row(Instant::now(), root);
+        let view = DetailView {
+            library: format!("{} · Second", "External storage with an extra long readable label ".repeat(5)),
+            summary: format!("{} · 900 GiB", "Measured capacity is available ".repeat(4)),
+            games: vec![GameLine { app_id: 17, name: "Long synthetic installed title".repeat(4), bytes: 300 }],
+        };
+        let media = [
+            StorageMediaRow { action: StorageMediaAction::Screenshots,
+                measured: Some((123456, 78901234)), reason: "", enabled: true },
+            StorageMediaRow { action: StorageMediaAction::Recordings,
+                measured: None, reason: "Unknown recording inventory for this storage volume", enabled: false },
+        ];
+        let usage = VolumeUsage { observed: [Some(300), None, None, Some(0), None, Some(10)], omitted_copies: 1 };
+        let media_id = media[0].action.detail_id(&selected);
+        let count = media[0].value();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(950.0, 720.0));
+        let pane = Rect::from_min_size(pos2(180.0, 20.0), egui::vec2(300.0, 250.0));
+        for v in [V::Manual(1.0), V::Manual(1.25), V::Manual(1.5), V::Auto { restore: 1.5 }] {
+            let ctx = egui::Context::default();
+            let s = picture_scale(screen, 1.0, 1.0, None, v.effective_multiplier(), false);
+            let mut baseline = 0.0;
+            for pct in [100_u8, 125, 150] {
+                settings_paint::publish_native_text_scale(&ctx, pct);
+                let mut focus = Focus::default();
+                focus.current = Some(media_id);
+                let mut sample = |pos: f32, press: bool, events: Vec<egui::Event>| {
+                    let origin = pane.top() - pos;
+                    let mut bounds = Rect::NOTHING;
+                    let mut extent = 0.0;
+                    let mut accepted = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, events, ..Default::default()
+                    }, |ui| {
+                        focus.begin(ui, None, press);
+                        let text = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(ui.ctx()));
+                        let result = draw_detail(ui, &mut focus, pane, origin, s, text, true, root,
+                            Some(&view), Some(usage), None, None, Some((&selected, &media)));
+                        extent = result.next_y - origin;
+                        accepted = result.media;
+                        assert_eq!(focus.current, Some(media_id));
+                        let (rect, place) = focus.focused().expect("the production media row kept its id");
+                        assert_eq!(place, Place::Page);
+                        bounds = rect;
+                    });
+                    out.textures_delta.clear();
+                    (bounds, extent, accepted, out.shapes)
+                };
+                let (initial, extent, denied, first) = sample(0.0, true, Vec::new());
+                assert_eq!(denied, None, "clipped media row must not open");
+                assert_eq!(initial.x_range(), pane.x_range());
+                assert!(extent > pane.height());
+                if pct == 100 { baseline = extent; }
+                if pct == 150 { assert!(extent > baseline, "T must grow the real wrapped content"); }
+                let header = first.iter().find_map(|entry| match &entry.shape {
+                    egui::Shape::Text(text) if text.galley.job.text.contains(&view.library) => Some(text),
+                    _ => None,
+                }).expect("the actual long title was drawn");
+                assert!(!header.galley.elided);
+                let expected = SpTypography::FIELD_LABEL * s * f32::from(pct) / 100.0;
+                assert!((header.galley.job.sections[0].format.font_id.size - expected).abs() < 0.01);
+                let mut scroll = Scroller::default();
+                scroll.reveal(initial.top() - pane.top(), initial.bottom() - pane.top(), pane.height(), 16.0 * s);
+                scroll.clamp(extent, pane.height());
+                assert!(scroll.target > 0.0);
+                let (visible, extent, opened, shown) = sample(scroll.target, true, Vec::new());
+                assert!(pane.contains_rect(visible));
+                assert!(extent >= pane.height());
+                assert_eq!(opened, Some(StorageMediaAction::Screenshots));
+                let (text, text_clip) = shown.iter().find_map(|entry| match &entry.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == count => Some((text, entry.clip_rect)),
+                    _ => None,
+                }).expect("the measured media count was drawn");
+                assert_eq!(text_clip, visible);
+                assert!(!text.galley.elided);
+                assert!(visible.expand(0.5).contains_rect(text.galley.rect.translate(text.pos.to_vec2())));
+                let pos = visible.center();
+                let click = |pressed| vec![egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                        pressed, modifiers: egui::Modifiers::NONE }];
+                assert_eq!(sample(scroll.target, false, click(true)).2, None);
+                assert_eq!(sample(scroll.target, false, click(false)).2, Some(StorageMediaAction::Screenshots));
+            }
+        }
     }
 
     #[test]
