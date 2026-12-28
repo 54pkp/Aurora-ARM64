@@ -20,6 +20,7 @@ on:
       - tools/test_odin3_game_input.py
       - packaging/odin3/experiments/sway-1.12-game-scaling.patch
       - packaging/odin3/experiments/sway-1.12-live-output.patch
+      - packaging/odin3/experiments/sway-1.12-odin-sdr-tear.patch
       - packaging/odin3/experiments/aurora-game-scaling-v1.xml
       - tools/test_odin3_game_scaling.py
       - packaging/odin3/experiments/odin-present.h
@@ -121,6 +122,9 @@ jobs:
           live_patch="packaging/odin3/experiments/sway-1.12-live-output.patch"
           patch --batch --forward --fuzz=0 -p1 -d "sway-$SWAY_REV" < "$live_patch" | tee live-output-apply.log
           if grep -Eiq 'offset|fuzz|reversed|failed|skipping|saving rejects' live-output-apply.log; then exit 1; fi
+          sdr_tear_patch="packaging/odin3/experiments/sway-1.12-odin-sdr-tear.patch"
+          patch --batch --forward --fuzz=0 -p1 -d "sway-$SWAY_REV" < "$sdr_tear_patch" | tee sdr-tear-apply.log
+          if grep -Eiq 'offset|fuzz|reversed|failed|skipping|saving rejects' sdr-tear-apply.log; then exit 1; fi
           cc -std=c11 -Wall -Wextra -Werror -Ipackaging/odin3/experiments -I"sway-$SWAY_REV/include/sway" tools/test-odin3-present-history.c -o test-present
           ./test-present
           meson setup sway-build "sway-$SWAY_REV" --buildtype=release --wrap-mode=nofallback \
@@ -174,6 +178,8 @@ jobs:
           grep -aFq 'aurora_game_scaling_v1' "$name/sway"
           grep -aFq 'aurora_live_output' "$name/sway"
           sha256sum "$live_patch" "$name/sway"
+          grep -aFq 'AURORA_ODIN_MANAGED_TEARING' "$name/sway"
+          sha256sum "$sdr_tear_patch" "$name/sway" "$name/libwlroots-0.20.so"
           {
             echo "sway_rev=$SWAY_REV"
             echo "protocol=aurora_game_scaling_v1"

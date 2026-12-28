@@ -114,6 +114,15 @@ impl Damage {
         self.last = None;
     }
 
+    // Redraw is the worker's negative receipt, not a Wayland frame callback.
+    // A queued scene was cached before submit, but never attached. Invalidate
+    // comparison and keep the returned slot for the first identical retry.
+    pub(super) fn retry_rejected(&mut self, slot: &mut bool, dirty: &mut bool) {
+        self.reset();
+        *slot = true;
+        *dirty = true;
+    }
+
     pub(super) fn prepare(
         &mut self,
         primitives: Vec<ClippedPrimitive>,
@@ -212,6 +221,22 @@ mod tests {
         assert!(d.prepare(cb.clone(), 1., &t, None, true).is_some());
         assert!(d.prepare(cb, 1., &t, None, true).is_some());
         assert!(d.last.is_none());
+    }
+
+    #[test]
+    fn w40_rejected_layer_scene_resubmits_once_even_if_visually_identical() {
+        let mut damage = Damage::default();
+        let textures = TexturesDelta::default();
+        assert!(damage.prepare(square(), 1.5, &textures, None, true).is_some());
+        assert!(damage.prepare(square(), 1.5, &textures, None, true).is_none());
+
+        // Caller queued the candidate, but the compositor worker rejected its
+        // configure epoch before ever attaching a buffer.
+        let (mut slot, mut dirty) = (false, false);
+        damage.retry_rejected(&mut slot, &mut dirty);
+        assert!(slot && dirty);
+        assert!(damage.prepare(square(), 1.5, &textures, None, true).is_some());
+        assert!(damage.prepare(square(), 1.5, &textures, None, true).is_none());
     }
 
     #[test]

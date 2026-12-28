@@ -1396,7 +1396,7 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     // Stage 2: Strictly read-only System Diagnostics / Battery / NPU telemetry (hardware_info.rs).
     // Redline: Odin3 NPU Power 0.1.1 is strictly read-only; never writes to /run/vela-npu/power/.
     let locale = hardware_info::DisplayLocale::current();
-    if let Some((_, hw)) = &bp.settings.hw_probe {
+    if let Some((at, hw)) = &bp.settings.hw_probe {
         out.push(Row::Info {
             label: t!("System diagnostics (read-only)").into(),
             value: hw.system.update_channel.label(locale).into(),
@@ -1413,7 +1413,9 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         {
             out.push(Row::Info {
                 label: t!("Battery health").into(),
-                value: hw.battery.format_summary(locale),
+                value: if super::power::battery_health_readback_current(*at, Instant::now()) {
+                    hw.battery.format_summary(locale)
+                } else { t!("Unknown").into() },
             });
         }
         debug_assert!(hw.npu.is_read_only());
@@ -1937,6 +1939,9 @@ fn unique_bt_active_profile<T>(profiles: &[T], active: &str, name: impl Fn(&T) -
     matches.next().is_none().then_some(first)
 }
 
+const BT_SCAN_KEY: &str = "bt-scan";
+const BT_REFRESH_KEY: &str = "bt-refresh";
+
 fn bluetooth_refresh_label() -> &'static str { t!("Refresh Bluetooth devices") }
 fn bluetooth_status_label() -> &'static str { t!("Bluetooth devices") }
 
@@ -1944,6 +1949,12 @@ fn bluetooth_status_label() -> &'static str { t!("Bluetooth devices") }
 enum BluetoothListState {
     Visible, Filtered, EmptyPaired, EmptyAll, Starting, Scanning, Stopping,
     Unknown, AdapterUnavailable, Blocked, Off,
+}
+
+impl BluetoothListState {
+    fn recovery_only(self) -> bool {
+        matches!(self, Self::Unknown | Self::AdapterUnavailable | Self::Off | Self::Blocked)
+    }
 }
 
 fn bt_device_visible(dev: &bluez_manager::BluetoothDeviceInfo, show_all: bool) -> bool {
@@ -2075,6 +2086,106 @@ mod w28_bluetooth_list_tests {
         let labels = [Filtered, EmptyPaired, EmptyAll, Starting, Scanning, Stopping, Unknown, AdapterUnavailable, Blocked, Off]
             .map(|s| bluetooth_empty_text(s).unwrap());
         assert_eq!(labels.iter().collect::<std::collections::BTreeSet<_>>().len(), labels.len());
+    }
+
+    fn probe_controls() -> Vec<Row> {
+        vec![
+            toggle_enabled("bt-power", "Bluetooth", "", false, false, act(|_, _, _| {})),
+            toggle_enabled("bt-show-all", "Show all devices", "", false, false, act(|_, _, _| {})),
+            Row::Button {
+                key: BT_SCAN_KEY.into(), icon: icons::SEARCH, label: "Synthetic Scan".into(),
+                danger: false, checked: false, act: act(|_, _, _| {}),
+            },
+            bluetooth_refresh_row(),
+        ]
+    }
+
+    #[test]
+    fn w38_bluetooth_recovery_preserves_refresh_and_only_live_scan_control() {
+        let mut unavailable = snapshot(vec![]);
+        unavailable.available = false;
+        let mut off = snapshot(vec![]);
+        off.adapter.powered = false;
+        let mut blocked = snapshot(vec![]);
+        blocked.adapter.hard_blocked = true;
+        let now = Instant::now();
+        for (publication, expected) in [
+            (None, Unknown),
+            (Some(&unavailable), AdapterUnavailable),
+            (Some(&off), Off),
+            (Some(&blocked), Blocked),
+        ] {
+            for scan in [
+                None, Some(DiscoveryStatus::Starting),
+                Some(DiscoveryStatus::Started { at: now, deadline: now + Duration::from_secs(5) }),
+                Some(DiscoveryStatus::Stopping),
+            ] {
+                let state = bluetooth_list_state(publication, true, scan);
+                assert_eq!(state, expected);
+                let mut rows = probe_controls();
+                assert!(project_bluetooth_recovery_rows(&mut rows, state, scan));
+                assert!(matches!(rows.last(), Some(Row::Info { value, .. })
+                    if Some(value.as_str()) == bluetooth_empty_text(expected)));
+                assert!(matches!(&rows[rows.len() - 2], Row::Button { key, icon, act: Act::Effect(_), .. }
+                    if key == BT_REFRESH_KEY && *icon == icons::REFRESH));
+                assert_eq!(rows.iter().filter(|row| matches!(row, Row::Button { key, .. }
+                    if key == BT_SCAN_KEY)).count(), if scan.is_some() { 1 } else { 0 });
+                assert!(matches!(&rows[0], Row::Toggle { key, enabled: false, .. } if key == "bt-power"));
+                assert!(matches!(&rows[1], Row::Toggle { key, enabled: false, .. } if key == "bt-show-all"));
+            }
+        }
+
+        let recovered = snapshot(vec![device("02:00:00:00:00:01", true, false)]);
+        let state = bluetooth_list_state(Some(&recovered), true, None);
+        assert_eq!(state, Visible);
+        let mut rows = probe_controls();
+        assert!(!project_bluetooth_recovery_rows(&mut rows, state, None));
+        assert!(matches!(&rows[2], Row::Button { key, .. } if key == BT_SCAN_KEY));
+        assert!(matches!(&rows[3], Row::Button { key, .. } if key == BT_REFRESH_KEY));
+    }
+
+    #[test]
+    fn w38_bluetooth_refresh_keeps_right_pane_focus_at_supported_scales() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(BLUETOOTH, 0.0);
+        let ids = |state, scan| {
+            let mut controls = probe_controls();
+            project_bluetooth_recovery_rows(&mut controls, state, scan);
+            settings_rows_for_skin(&bp, controls, true).iter().filter_map(|row| match row {
+                Row::Button { key, .. } | Row::Toggle { key, .. } =>
+                    Some(Id::unique(("bp-set-row", BLUETOOTH, key.as_str()))),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let active_ids = ids(Unknown, Some(DiscoveryStatus::Starting));
+        let recovery_ids = ids(AdapterUnavailable, None);
+        let healthy_ids = ids(Visible, None);
+        let scan = Id::unique(("bp-set-row", BLUETOOTH, BT_SCAN_KEY));
+        let refresh = bt_forget_refresh_origin();
+        let scan_index = active_ids.iter().position(|id| *id == scan).unwrap();
+        assert_eq!(SettingsPageLayout::resolve_row_focus(Some(scan), &active_ids, Some(scan_index)), Some(scan));
+        let restored = SettingsPageLayout::resolve_row_focus(Some(scan), &recovery_ids, Some(scan_index)).unwrap();
+        assert_eq!(restored, refresh);
+        assert_eq!(SettingsPageLayout::resolve_row_focus(Some(refresh), &healthy_ids, None), Some(refresh));
+        assert_eq!(recovery_ids.iter().filter(|id| **id == refresh).count(), 1);
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(820.0, 680.0));
+        for scale in [1.0, 1.25, 1.42, 1.50] {
+            let rect = Rect::from_min_size(pos2(220.0, 90.0), vec2(420.0, 64.0 * scale));
+            let mut activated = false;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.current = Some(restored);
+                bp.focus.begin(ui, None, true);
+                let hit = SettingsPageLayout::steam_settings_row_item(
+                    &mut bp.focus, ui, ui.painter(), restored, rect, screen, scale, false,
+                );
+                activated |= hit.focused && hit.activated;
+            });
+            output.textures_delta.clear();
+            // Exercise the real host focus/hit registration, never its device effect.
+            assert!(activated, "refresh has a live A target at scale {scale}");
+        }
     }
 }
 
@@ -2470,7 +2581,7 @@ fn bt_forget_scope_open(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool
         && bt_forget_writer_available()
 }
 
-fn bt_forget_refresh_origin() -> Id { Id::unique(("bp-set-row", BLUETOOTH, "bt-refresh")) }
+fn bt_forget_refresh_origin() -> Id { Id::unique(("bp-set-row", BLUETOOTH, BT_REFRESH_KEY)) }
 
 fn open_bt_forget(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, mac: &str) {
     // No mutation on the first press. Bind current observation and exact address.
@@ -2622,6 +2733,44 @@ mod w25_bt_forget_tests {
     }
 }
 
+fn project_bluetooth_recovery_rows(
+    rows: &mut Vec<Row>,
+    state: BluetoothListState,
+    scan: Option<bluez_manager::DiscoveryStatus>,
+) -> bool {
+    if !state.recovery_only() {
+        return false;
+    }
+    use bluez_manager::DiscoveryStatus;
+    if !matches!(
+        scan,
+        Some(DiscoveryStatus::Starting | DiscoveryStatus::Started { .. } | DiscoveryStatus::Stopping)
+    ) {
+        rows.retain(|row| !matches!(row, Row::Button { key, .. } if key == BT_SCAN_KEY));
+    }
+    // Keep the ordinary read-only Refresh and its stable focus ID. An
+    // existing discovery handle may still be cancelled while unavailable.
+    push_bluetooth_empty(rows, state);
+    true
+}
+
+fn bluetooth_refresh_row() -> Row {
+    Row::Button {
+        key: BT_REFRESH_KEY.into(),
+        icon: icons::REFRESH,
+        label: bluetooth_refresh_label().into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, f, ctx| {
+            bp.settings.bt_forget_confirm = None;
+            bp.settings.bt_cache = None;
+            if bp.settings.bt_rx.is_none() {
+                bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
+            }
+        }),
+    }
+}
+
 pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     if drain_receipts(f, &BT_RECEIPTS) {
         bp.settings.bt_forget_confirm = None;
@@ -2686,6 +2835,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let show_all = ctx.data(|d| d.get_temp::<bool>(show_devices)).unwrap_or(false);
     let actual_show_all = !steam_launcher || show_all;
     let list_state = bluetooth_list_state(known_snapshot.then_some(&snap), actual_show_all, scan);
+    let recovery_only = steam_launcher && list_state.recovery_only();
     let observed_radio = bluez_manager::find_bluetooth_rfkill(&snap.rfkill);
     let can_power = observed_radio.is_some_and(|r| !r.hard_blocked)
         && (snap.available || observed_radio.is_some_and(|r| r.soft_blocked));
@@ -2717,18 +2867,18 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             }),
         ),
         Row::Button {
-            key: "bt-scan".into(),
+            key: BT_SCAN_KEY.into(),
             icon: icons::SEARCH,
             label: scan_label,
             danger: false,
             checked: scan_remaining.is_some(),
-            act: act(|bp, f, ctx| {
+            act: act(move |bp, f, ctx| {
                 bp.settings.bt_forget_confirm = None;
                 if let Some(existing) = bp.settings.bt_scan.as_ref() {
                     // Keep the current handle until it publishes a terminal
                     // result. Repeated input may cancel once, never reissue.
                     existing.stop();
-                } else {
+                } else if !recovery_only {
                     let session = bluez_manager::BluetoothScanSession::new_default();
                     let worker = session.worker();
                     bp.settings.bt_scan = Some(session);
@@ -2737,20 +2887,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 ctx.request_repaint();
             }),
         },
-        Row::Button {
-            key: "bt-refresh".into(),
-            icon: icons::REFRESH,
-            label: bluetooth_refresh_label().into(),
-            danger: false,
-            checked: false,
-            act: act(|bp, f, ctx| {
-                bp.settings.bt_forget_confirm = None;
-                bp.settings.bt_cache = None;
-                if bp.settings.bt_rx.is_none() {
-                    bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
-                }
-            }),
-        },
+        bluetooth_refresh_row(),
     ];
     if steam_launcher {
         out.insert(1, toggle_enabled("bt-show-all", t!("Show all devices"), "", show_all,
@@ -2761,12 +2898,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                     ctx.request_repaint();
                 }
             })));
-        if matches!(list_state, BluetoothListState::Unknown | BluetoothListState::AdapterUnavailable
-            | BluetoothListState::Off | BluetoothListState::Blocked)
-        {
-            // The current scan remains cancellable even if a probe temporarily loses the adapter.
-            out.truncate(if scan.is_some() { 3 } else { 2 });
-            push_bluetooth_empty(&mut out, list_state);
+        if project_bluetooth_recovery_rows(&mut out, list_state, scan) {
             return out;
         }
     }
@@ -3248,6 +3380,50 @@ fn recording_storage_row(saved: &recording::RecordingConfig) -> Row {
     )
 }
 
+/// Read only the closed live replay window for the current scope. The saved
+/// minute setting, wall time and earlier tickets are not retention witnesses.
+pub(super) fn recording_retained_replay_row(
+    target: Option<&recording::RecordingScope>,
+    readback: impl FnOnce(&recording::RecordingScope) -> Option<recording::RecordingCapabilityReadback>,
+) -> Row {
+    use recording::{RecordingCapabilityReadback, RecordingReadbackPhase};
+
+    let value = match target.map(readback) {
+        None => t!("No authorized game recording session").into(),
+        Some(None) => t!("Unknown").into(),
+        Some(Some(RecordingCapabilityReadback {
+            phase: RecordingReadbackPhase::Healthy { .. },
+            sealed_replay_ms: Some(ms),
+        })) => {
+            if let Ok(seconds) = u32::try_from(ms / 1000) {
+                let time = recording::format_duration_secs(seconds);
+                if ms % 1000 == 0 { time } else { format!("{time}.{:03}", ms % 1000) }
+            } else {
+                t!("Unknown").into()
+            }
+        }
+        Some(Some(RecordingCapabilityReadback {
+            phase: RecordingReadbackPhase::Failed { reason },
+            ..
+        })) => i18n::tr(reason).into(),
+        Some(Some(_)) => t!("Unavailable").into(),
+    };
+    Row::Info { label: t!("Current retained replay").into(), value }
+}
+
+fn change_recording_buffer_preference(
+    saved: &recording::RecordingConfig,
+    delta: i32,
+    write: impl FnOnce(recording::RecordingConfig) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut next = saved.clone();
+    next.buffer_minutes = step_recording_buffer_minutes(saved.buffer_minutes, delta);
+    if next.buffer_minutes == saved.buffer_minutes {
+        return Ok(());
+    }
+    write(next)
+}
+
 pub(super) fn game_recording_rows() -> Vec<Row> {
     let (cfg, recording_status) = {
         let mut mgr = recording::RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
@@ -3292,8 +3468,8 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
         ),
         slider_choice(
             "rec-buffer-min",
-            &t!("Ring buffer duration ({min} min)", min = buf_min),
-            t!("Rolling background capture length (5–120 min)."),
+            &t!("Background retention preference ({min} min)", min = buf_min),
+            t!("Applies to the next authorization. It can shorten but cannot extend the current authorization."),
             t!("{n} min", n = buf_min),
             buf_min <= 5,
             buf_min >= 120,
@@ -3302,10 +3478,12 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
                 let mut mgr = recording::RecordingManager::global()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let mut next_cfg = mgr.config().clone();
-                next_cfg.buffer_minutes =
-                    super::step_recording_buffer_minutes(next_cfg.buffer_minutes, delta);
-                if let Err(e) = mgr.update_config(next_cfg) { f.actions.push(Action::Toast(e.to_string())); }
+                let saved = mgr.config().clone();
+                if let Err(error) = change_recording_buffer_preference(&saved, delta, |next| {
+                    mgr.update_config(next)
+                }) {
+                    f.actions.push(Action::Toast(error.to_string()));
+                }
             }),
         ),
         choice(
@@ -3330,6 +3508,87 @@ pub(super) fn game_recording_rows() -> Vec<Row> {
         recording_storage_row(&cfg),
     ]);
     out
+}
+
+#[cfg(test)]
+mod w40_recording_retention_tests {
+    use super::*;
+    use recording::{RecordingCapabilityReadback, RecordingReadbackPhase, RecordingScope};
+    use std::cell::Cell;
+
+    fn scope() -> RecordingScope {
+        RecordingScope { account: 42, app_id: 7, session: 3, output: "Synthetic-1".into() }
+    }
+
+    fn readback(ms: u64) -> RecordingCapabilityReadback {
+        RecordingCapabilityReadback {
+            phase: RecordingReadbackPhase::Healthy { started_unix_secs: 123 },
+            sealed_replay_ms: Some(ms),
+        }
+    }
+
+    fn value(row: Row) -> String {
+        match row {
+            Row::Info { value, .. } => value,
+            _ => panic!("retention readback must be informational"),
+        }
+    }
+
+    #[test]
+    fn preference_edits_do_not_stand_in_for_current_retention() {
+        let mut saved = recording::RecordingConfig { buffer_minutes: 30, ..Default::default() };
+        let target = scope();
+        let retained = Cell::new(1_800_000);
+        let observe = || value(recording_retained_replay_row(Some(&target), |asked| {
+            assert_eq!(asked, &target);
+            Some(readback(retained.get()))
+        }));
+        for expected in [45, 60] {
+            change_recording_buffer_preference(&saved.clone(), 1, |next| {
+                saved = next;
+                Ok(())
+            }).unwrap();
+            assert_eq!(saved.buffer_minutes, expected);
+            assert_eq!(observe(), "30:00");
+        }
+
+        let err = change_recording_buffer_preference(&saved, -1, |_| {
+            Err(std::io::Error::other("synthetic write failed"))
+        }).unwrap_err();
+        assert_eq!(err.to_string(), "synthetic write failed");
+        assert_eq!(saved.buffer_minutes, 60);
+        assert_eq!(observe(), "30:00");
+
+        for expected in [45, 30, 15] {
+            change_recording_buffer_preference(&saved.clone(), -1, |next| {
+                saved = next;
+                Ok(())
+            }).unwrap();
+            assert_eq!(saved.buffer_minutes, expected);
+        }
+        assert_eq!(observe(), "30:00", "no new backend evidence yet");
+        retained.set(899_250);
+        assert_eq!(observe(), "14:59.250");
+    }
+
+    #[test]
+    fn current_retention_distinguishes_zero_unknown_and_no_authorization() {
+        let target = scope();
+        let old = RecordingScope { session: target.session - 1, ..target.clone() };
+        assert_eq!(value(recording_retained_replay_row(Some(&target), |asked| {
+            (asked == &old).then(|| readback(1_800_000))
+        })), t!("Unknown"));
+        assert_eq!(value(recording_retained_replay_row(None, |_| {
+            panic!("no current scope must not query the backend")
+        })), t!("No authorized game recording session"));
+        assert_eq!(value(recording_retained_replay_row(Some(&target), |_| Some(readback(0)))), "00:00");
+        assert_eq!(value(recording_retained_replay_row(Some(&target), |_| {
+            Some(RecordingCapabilityReadback {
+                phase: RecordingReadbackPhase::Idle,
+                sealed_replay_ms: Some(0),
+            })
+        })), t!("Unavailable"));
+    }
 }
 
 pub(super) fn load_audio_prefs_from_disk() -> audio_mixer::AudioUiPrefs {
