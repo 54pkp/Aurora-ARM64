@@ -390,6 +390,10 @@ mod shared {
             ToGame::SetOpen(open) => set_open(open, false, false),
             ToGame::Config { overlay_mods, overlay_vk, shot_mods, shot_vk } => super::set_hotkeys(overlay_mods, overlay_vk, shot_mods, shot_vk),
             ToGame::TakeScreenshot => super::screenshot_key(),
+            // Legacy guest cannot establish a managed native public-shot scope.
+            // No ordinary texture update, screenshot key or fallback reply.
+            ToGame::PublicShotFrame { .. } => return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,"unsupported managed public-shot frame")),
             // Windows/Proton Steam hook is not the native Wayland layer.
             ToGame::RenderChallenge { .. }
             | ToGame::RenderWelcome(_)
