@@ -2,7 +2,7 @@
 //! The transport is the private v1 compositor game stream; there is no
 //! output, desktop, window-title, portal, microphone, or default-sink fallback.
 use super::{CaptureGrant, LIVE_SEGMENT_SECS, RecordingQuality, ReplayLedger, VideoEncoder, media_command};
-use crate::bigpicture::system::recording_audio::{self, GameAudio};
+use crate::bigpicture::system::recording_audio::{self, GameAudio, WakeFence};
 use crate::odin_sway::game_capture::{AR24, GameFrame, GameFrames, XR24, open_game_frames};
 use std::{
     fs::File,
@@ -70,18 +70,22 @@ fn finish_child(child: &mut Child, wait: Duration) -> bool {
 
 pub(super) struct Capture {
     stop:Arc<AtomicBool>,ready:Arc<AtomicBool>,worker:Option<JoinHandle<Result<()>>>,
-    finalized:Option<bool>,expects_audio:bool,
+    finalized:Option<bool>,expects_audio:bool,wake:WakeFence,
 }
 impl Capture {
     pub(super) fn start_pending(path:&Path, _encoder:VideoEncoder,quality:RecordingQuality,target:Target,grant:CaptureGrant)->Result<Self>{
         if !grant.valid(){return Err(cancelled());}
+        let wake = WakeFence::current()?;
+        if let Some(ledger) = target.replay() {
+            ledger.bind_capture_wake(wake).map_err(io::Error::other)?;
+        }
         let stop=Arc::new(AtomicBool::new(false));let flag=stop.clone();
         let ready=Arc::new(AtomicBool::new(false));let ack=ready.clone();
         let bin=path.to_owned();
         let expects_audio=grant.audio.is_some()||grant.audio_intent.is_some();
         let worker=thread::Builder::new().name("aurora-rec-game".into())
-            .spawn(move||record(flag,&bin,quality,target,&ack,&grant))?;
-        Ok(Self{stop,ready,worker:Some(worker),finalized:None,expects_audio})
+            .spawn(move||record(flag,&bin,quality,target,&ack,&grant,wake))?;
+        Ok(Self{stop,ready,worker:Some(worker),finalized:None,expects_audio,wake})
     }
     pub(super) fn start(path:&Path,encoder:VideoEncoder,quality:RecordingQuality,target:Target,grant:CaptureGrant)->Result<Self>{
         let mut worker=Self::start_pending(path,encoder,quality,target,grant)?;
@@ -93,8 +97,12 @@ impl Capture {
         worker.finish();Err(io::Error::other("approved game recording unavailable"))
     }
     pub(super) fn audio_expected(&self)->bool{self.expects_audio}
-    pub(super) fn ready(&self)->bool{self.ready.load(Ordering::Acquire)}
-    pub(super) fn running(&self)->bool{self.worker.as_ref().is_some_and(|h|!h.is_finished())}
+    pub(super) fn ready(&self)->bool{
+        self.ready.load(Ordering::Acquire) && self.wake.ensure_current().is_ok()
+    }
+    pub(super) fn running(&self)->bool{
+        self.worker.as_ref().is_some_and(|h|!h.is_finished()) && self.wake.ensure_current().is_ok()
+    }
     pub(super) fn finish(&mut self)->bool{
         self.stop.store(true,Ordering::Release);
         *self.finalized.get_or_insert_with(||self.worker.take().is_some_and(|h|h.join().is_ok_and(|s|s.is_ok())))
@@ -1203,8 +1211,9 @@ fn frame_wait_expired(now:Instant,ready:bool,startup:Instant,last_frame:Instant)
 }
 
 fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target,
-    ready:&AtomicBool,grant:&CaptureGrant)->Result<()>{
+    ready:&AtomicBool,grant:&CaptureGrant,wake:WakeFence)->Result<()>{
     if !grant.valid(){return Err(cancelled());}
+    wake.ensure_current()?;
     let game=GameStream(Arc::new(Mutex::new(open_game_frames(&grant.scope)?)));
     let startup=Instant::now()+STARTUP;
     let mut order=FrameOrder::default();
@@ -1220,6 +1229,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
     let mut last_frame=Instant::now();
     let result=(||{
         while !stop.load(Ordering::Acquire)&&grant.valid()&&game.is_live(){
+            wake.ensure_current()?;
             if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
             if audio.as_ref().is_some_and(PcmFeed::failed){return Err(io::Error::other("game PCM stopped before authorization ended"));}
             if let Some(enc)=encoder.as_mut() {
@@ -1247,6 +1257,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 },
                 Err(e)=>return Err(e),
             };
+            // CLOCK_MONOTONIC PTS and frame serials can still look current
+            // before the compositor processes a wake. Do not read that frame.
+            wake.ensure_current()?;
             if !order.accept(frame.epoch,frame.seq,frame.commit,frame.pts_ns){return Err(io::Error::other("game stream identity changed"));}
             let spec=Spec::of(&frame);let size=spec.size()?;
             if let Some(initial)=admitted && !initial.geometry(spec) {return Err(io::Error::other("approved game changed layout"));}
@@ -1276,6 +1289,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 }else{grant.audio.clone()};
                 let audio_src=receipt.as_ref().map(|r|recording_audio::open(&grant.scope,epoch,r)).transpose()?;
                 let checked=codec.as_ref().ok_or_else(cancelled)?;
+                wake.ensure_current()?;
                 if stop.load(Ordering::Acquire)||!grant.valid()||!game.is_live(){return Err(cancelled());}
                 let (enc,pcm)=Encoder::start(path,spec,checked.encode,quality,&target,audio_src.is_some())?;
                 // Register the child for the common finalize/reap path before
@@ -1292,7 +1306,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 Err(e) if e.kind()==io::ErrorKind::TimedOut=>continue,
                 result=>result?,
             }
+            wake.ensure_current()?;
             frame.file().read_exact_at(&mut pixels,0)?; // exact immutable read-only snapshot supplied by 02
+            wake.ensure_current()?;
             match input_current(&game,grant,&stop,frame.pts_ns){
                 Err(e) if e.kind()==io::ErrorKind::TimedOut=>continue,
                 result=>result?,
@@ -1322,6 +1338,10 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 .chain(pixels.chunks_exact(spec.stride as usize).map(|r|&r[..spec.width as usize*4])) {
                 while !bytes.is_empty(){
                     if Instant::now()>=until{return Err(io::ErrorKind::TimedOut.into());}
+                    if !wake.epoch_current() {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                            "recording source crossed wake during video write"));
+                    }
                     let drain=accepted&&grant.ordinary_cover.load(Ordering::Acquire);
                     let wrote=if drain{out.write(bytes)}else{
                         input_current(&game,grant,&stop,frame.pts_ns).and_then(|()|
@@ -1341,6 +1361,9 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                     }
                 }
             }
+            // No ready bit, PCM watermark or replay sample is credited across
+            // suspend, including an already-admitted ordinary cover packet.
+            wake.ensure_current()?;
             partial=false;
             // An explicitly fenced manual stop/ordinary cover may drain
             // this already admitted private packet, including its final
@@ -1375,15 +1398,24 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
     // trailing stalled frame into a complete recording/replay interval.
     // On normal EOF or fenced ordinary stop, only complete admitted packets
     // may be flushed. Any failed/partial Iris pipeline is killed, not published.
+    let before_flush = wake.ensure_current();
+    let wake_failed = before_flush.is_err();
+    let result = before_flush.and(result);
     let clean_end=result.is_ok()||(expected&&result.as_ref()
         .is_err_and(|e|e.kind()==io::ErrorKind::Interrupted));
     let flushed=encoder.as_mut().is_some_and(|encoder|{
-        if partial||!audio_ok||(!clean_end&&encoder.children.remux.is_some()) {
+        if wake_failed||partial||!audio_ok||(!clean_end&&encoder.children.remux.is_some()) {
             encoder.abort();false
         }else{encoder.finish()}
     });
-    let end=capture_end(result,expected,ready.load(Ordering::Acquire),flushed&&audio_ok);
-    if let Some(ledger)=target.replay(){if end.is_err(){ledger.fail("Replay capture ended unsuccessfully");}else{ledger.finish();}}
+    let after_flush = wake.ensure_current();
+    let crossed_wake = wake_failed || after_flush.is_err();
+    let end=capture_end(after_flush.and(result),expected,ready.load(Ordering::Acquire),flushed&&audio_ok);
+    if let Some(ledger)=target.replay(){
+        if crossed_wake {ledger.fail("Replay source crossed suspend or wake generation");}
+        else if end.is_err(){ledger.fail("Replay capture ended unsuccessfully");}
+        else{ledger.finish();}
+    }
     if let Some(codec)=codec {
         tracing::debug!(codec=codec.encode.name(),hardware_decode=codec.hardware_decode,frames,finalized=flushed,
             "approved game recording ended; synthetic target roundtrip path");
@@ -1586,6 +1618,14 @@ mod tests{
         assert!(!order.accept(7,2,12,21));
         assert!(order.accept(7,2,12,22));
     }
+    #[test]
+    fn w47_recording_wake_fault_cannot_be_reported_as_ordinary_stop() {
+        let wake = io::Error::new(io::ErrorKind::PermissionDenied, "wake discontinuity");
+        assert_eq!(capture_end(Err(wake), true, true, true).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied);
+        assert!(capture_end(Err(cancelled()), true, true, true).is_ok());
+    }
+
     #[test]
     fn ui_w12_recording_revocation_requires_a_frame_and_verified_mux(){
         assert!(capture_end(Err(cancelled()),true,true,true).is_ok());
