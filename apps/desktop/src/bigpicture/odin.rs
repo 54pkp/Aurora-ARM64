@@ -125,12 +125,215 @@ fn scale_input_event(event: egui::Event, ppp: f32) -> egui::Event {
     }
 }
 
+// Private-layer deadlines need a logic wake, not a redraw of the covered
+// ROOT window. The single task uses the app's existing timer runtime; it
+// never owns Wayland input, submits a buffer, or grants a frame slot.
+#[derive(Default)]
+struct NativeRepaintState {
+    visit: u64,
+    active: bool,
+    slot: bool,
+    drawing: bool,
+    deadline: Option<Instant>,
+    urgent: bool,
+    fired: bool,
+}
+
+impl NativeRepaintState {
+    fn reset(&mut self, active: bool) {
+        *self = Self {
+            visit: self.visit.wrapping_add(1),
+            active,
+            ..Default::default()
+        };
+    }
+
+    fn wake_ticket(&self) -> Option<(u64, Instant)> {
+        (self.active && !self.drawing && (self.slot || self.urgent) && !self.fired)
+            .then_some(self.deadline)
+            .flatten()
+            .map(|at| (self.visit, at))
+    }
+
+    fn offer(&mut self, now: Instant, delay: Duration) {
+        let Some(at) = now.checked_add(delay).filter(|_| self.active) else {
+            return;
+        };
+        self.deadline = Some(self.deadline.map_or(at, |old| old.min(at)));
+        // One out-of-frame immediate readback may still need app logic
+        // during backpressure. A paint's next frame is not such a readback.
+        self.urgent |= !self.drawing && delay.is_zero();
+    }
+
+    fn fire(&mut self, ticket: (u64, Instant), now: Instant) -> bool {
+        if self.wake_ticket() != Some(ticket) || ticket.1 > now {
+            return false;
+        }
+        self.fired = true;
+        true
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.active && self.deadline.is_some_and(|at| at <= now)
+    }
+
+    fn begin_frame(&mut self) {
+        // A genuine drawable frame satisfies old requests. New callback
+        // requests during this pass are recorded for the following frame.
+        self.slot = false;
+        self.drawing = true;
+        self.deadline = None;
+        self.urgent = false;
+        self.fired = false;
+    }
+
+    fn finish_frame(&mut self, now: Instant, delay: Option<Duration>, retained_slot: bool) {
+        if let Some(delay) = delay {
+            self.offer(now, delay);
+        }
+        self.drawing = false;
+        self.slot = retained_slot;
+    }
+}
+
+#[derive(Default)]
+struct NativeRepaint {
+    state: Mutex<NativeRepaintState>,
+    changed: tokio::sync::Notify,
+}
+
+impl NativeRepaint {
+    fn with_state<R>(&self, f: impl FnOnce(&mut NativeRepaintState) -> R) -> R {
+        f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn change(&self, f: impl FnOnce(&mut NativeRepaintState)) {
+        let changed = self.with_state(|state| {
+            let before = state.wake_ticket();
+            f(state);
+            before != state.wake_ticket()
+        });
+        if changed {
+            self.changed.notify_one();
+        }
+    }
+
+    fn install(ctx: &Context, main: &Context, rt: &tokio::runtime::Runtime)
+        -> (Arc<Self>, tokio::task::JoinHandle<()>)
+    {
+        let clock = Arc::<Self>::default();
+        clock.change(|s| s.reset(true));
+        let callback = Arc::clone(&clock);
+        ctx.set_request_repaint_callback(move |request| {
+            if request.viewport_id == ViewportId::ROOT {
+                callback.change(|s| s.offer(Instant::now(), request.delay));
+            }
+        });
+        let timer = Arc::clone(&clock);
+        let wake = odin_layer::Wake::new(main);
+        let task = rt.spawn(async move {
+            loop {
+                let change = timer.changed.notified();
+                let ticket = timer.with_state(|s| s.wake_ticket());
+                let Some(ticket) = ticket else {
+                    change.await;
+                    continue;
+                };
+                tokio::select! {
+                    _ = change => {}
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(ticket.1)) => {
+                        if timer.with_state(|s| s.fire(ticket, Instant::now())) {
+                            wake.request();
+                        }
+                    }
+                }
+            }
+        });
+        (clock, task)
+    }
+}
+
 struct WarmLayer {
     host: Host,
     ctx: Context,
     weight_preset: ui::WeightPreset,
-    alive: Arc<AtomicBool>,
-    next: Arc<Mutex<Option<Instant>>>,
+    repaint: Arc<NativeRepaint>,
+    repaint_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for WarmLayer {
+    fn drop(&mut self) {
+        self.repaint.change(|s| s.reset(false));
+        self.repaint_task.abort();
+    }
+}
+
+#[cfg(test)]
+mod native_repaint_tests {
+    use super::*;
+
+    #[test]
+    fn timed_repaint_is_one_shot_and_does_not_need_root_paint() {
+        let start = Instant::now();
+        let mut s = NativeRepaintState::default();
+        s.reset(true);
+        s.slot = true;
+        s.offer(start, Duration::from_millis(20));
+        let later = s.wake_ticket().unwrap();
+        s.offer(start, Duration::from_millis(8));
+        let early = s.wake_ticket().unwrap();
+        assert_eq!(early.1, start + Duration::from_millis(8));
+        assert!(!s.fire(early, start));
+        assert!(!s.fire(later, later.1));
+        assert!(s.fire(early, early.1));
+        assert!(!s.fire(early, later.1));
+        assert!(s.due(later.1));
+        s.begin_frame();
+        s.finish_frame(later.1, None, true);
+        assert_eq!(s.wake_ticket(), None);
+        assert!(!s.due(later.1));
+    }
+
+    #[test]
+    fn presentation_backpressure_keeps_the_last_animation_request_without_polling() {
+        let start = Instant::now();
+        let ms = Duration::from_millis(8);
+        let mut s = NativeRepaintState::default();
+        s.reset(true);
+        s.begin_frame();
+        s.finish_frame(start, Some(ms), false);
+        assert_eq!(s.wake_ticket(), None);
+        assert!(s.due(start + ms * 20));
+        // Only the caller's genuine Ready permits another frame.
+        s.slot = true;
+        s.begin_frame();
+        assert!(!s.due(start + ms * 20));
+        s.finish_frame(start + ms * 20, Some(ms), true);
+        assert_eq!(s.wake_ticket().unwrap().1, start + ms * 21);
+    }
+
+    #[test]
+    fn async_readback_and_warm_visit_replacement_do_not_replay_old_deadlines() {
+        let start = Instant::now();
+        let mut s = NativeRepaintState::default();
+        s.reset(true);
+        s.begin_frame();
+        s.finish_frame(start, Some(Duration::ZERO), false);
+        assert_eq!(s.wake_ticket(), None);
+        s.offer(start, Duration::ZERO);
+        let old = s.wake_ticket().unwrap();
+        assert!(s.fire(old, start));
+        s.offer(start, Duration::ZERO);
+        assert_eq!(s.wake_ticket(), None);
+        s.reset(false);
+        s.offer(start, Duration::ZERO);
+        assert!(!s.due(start));
+        s.reset(true);
+        s.slot = true;
+        s.offer(start, Duration::ZERO);
+        assert!(!s.fire(old, start));
+        assert!(s.fire(s.wake_ticket().unwrap(), start));
+    }
 }
 
 fn emulated_to_armada_target(
@@ -1293,7 +1496,7 @@ impl Drop for Drawer {
         // close(). Stop repaint forwarding and revoke the panel before Host
         // is dropped in field order.
         if let Some(rt) = &self.runtime {
-            rt.alive.store(false, Ordering::Release);
+            rt.repaint.change(|s| s.reset(false));
         }
         self.revoke_input();
     }
@@ -1586,8 +1789,7 @@ impl Drawer {
         self.dirty = false;
         self.damage.reset();
         if let Some(rt) = &self.runtime {
-            rt.alive.store(false, Ordering::Release);
-            *rt.next.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            rt.repaint.change(|s| s.reset(false));
         }
         if let (Some(rt), Some((owner, _, app, playing_revision))) =
             (&self.runtime, self.native_perf_birth)
@@ -1705,8 +1907,7 @@ impl Drawer {
                 cached.ctx.set_pixels_per_point(target_ppp);
                 egui::Popup::close_all(&cached.ctx);
                 cached.ctx.memory_mut(|m| m.stop_text_input());
-                *cached.next.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                cached.alive.store(true, Ordering::Release);
+                cached.repaint.change(|s| s.reset(true));
                 Some(cached)
             })
         } else {
@@ -1726,37 +1927,13 @@ impl Drawer {
                 crate::image_cache::ImageCache::install(&ctx, app._rt.handle().clone());
                 t.apply(&ctx);
                 ctx.set_pixels_per_point(target_ppp);
-                let alive = Arc::new(AtomicBool::new(true));
-                let next: Arc<Mutex<Option<Instant>>> = Arc::default();
-                let (active, wake, target) = (Arc::clone(&alive), Arc::clone(&next), main.clone());
-                let logic = crate::odin_layer::Wake::new(main);
-                ctx.set_request_repaint_callback(move |request| {
-                    if !active.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let Some(at) = Instant::now().checked_add(request.delay) else {
-                        return;
-                    };
-                    let mut pending = wake.lock().unwrap_or_else(|e| e.into_inner());
-                    let earlier = pending.is_none_or(|old| at < old);
-                    if earlier {
-                        *pending = Some(at);
-                    }
-                    drop(pending);
-                    if request.delay.is_zero() {
-                        // A control readback can finish while ROOT is occluded.
-                        // Wake logic even if a previously scheduled frame is overdue.
-                        logic.request();
-                    } else if earlier {
-                        target.request_repaint_after_for(request.delay, ViewportId::ROOT);
-                    }
-                });
+                let (repaint, repaint_task) = NativeRepaint::install(&ctx, main, &app._rt);
                 WarmLayer {
                     host,
                     ctx,
                     weight_preset: t.weight_preset,
-                    alive,
-                    next,
+                    repaint,
+                    repaint_task,
                 }
             }
         };
@@ -2150,22 +2327,17 @@ impl Drawer {
             && native_color_peer(self.navigation.as_ref(), app))
             .then(PaintOutput::capture);
         self.dirty |= PaintOutput::observe(&mut self.color_output, color_output);
-        // Keep the dirty bit across frame-slot backpressure.
-        if !self.slot { return true; }
-        let ctx = rt.ctx.clone();
-        {
-            let mut next = rt.next.lock().unwrap_or_else(|e| e.into_inner());
-            if next.is_some_and(|deadline| deadline <= Instant::now()) {
-                self.dirty = true;
-            }
-            if !self.dirty {
-                if let Some(at) = *next {
-                    main.request_repaint_after_for(at.saturating_duration_since(Instant::now()), ViewportId::ROOT);
-                }
-                return true;
-            }
-            *next = None;
+        // Record the final due frame even across compositor backpressure.
+        // Input/Configure/Ready still come from receive(); the timer owns
+        // neither their stamps nor permission to submit another buffer.
+        let repaint = Arc::clone(&rt.repaint);
+        self.dirty |= repaint.with_state(|s| s.due(Instant::now()));
+        if !self.slot || !self.dirty {
+            repaint.change(|s| s.slot = self.slot);
+            return true;
         }
+        let ctx = rt.ctx.clone();
+        repaint.change(NativeRepaintState::begin_frame);
         self.dirty = false;
         if self.tcg && let Some(at) = self.pending_since {
             eprintln!("aurora-layer-tcg: key {}", at.elapsed().as_millis());
@@ -2686,18 +2858,9 @@ impl Drawer {
             }
             return true;
         }
-        if let Some(vp) = out.viewport_output.get(&ViewportId::ROOT)
-            && vp.repaint_delay < Duration::from_secs(3600)
-            && let Some(at) = Instant::now().checked_add(vp.repaint_delay)
-            && let Some(rt) = self.runtime.as_ref()
-        {
-            let mut pending = rt.next.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.is_none_or(|v| at < v) {
-                *pending = Some(at);
-                drop(pending);
-                main.request_repaint_after_for(vp.repaint_delay, ViewportId::ROOT);
-            }
-        }
+        let repaint_delay = out.viewport_output.get(&ViewportId::ROOT)
+            .map(|vp| vp.repaint_delay)
+            .filter(|&delay| delay < Duration::from_secs(3600));
         let ppp = out.pixels_per_point;
         let primitives = ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
         // Skip the completely transparent bootstrap frame when the opening
@@ -2732,6 +2895,8 @@ impl Drawer {
         let Some(primitives) = scene else {
             // A native plugin can report different focus without new pixels.
             self.qa_qam.unchanged(self.mapped, qa_candidate);
+            // Nothing was presented; this is still the old real slot.
+            repaint.change(|s| s.finish_frame(Instant::now(), repaint_delay, true));
             return true;
         };
         self.slot = false;
@@ -2757,6 +2922,10 @@ impl Drawer {
                 send_steamworks_text_reply(&app.client, reply);
             }
         } else {
+            // While a buffer is in flight an expired animation deadline
+            // remains pending, but does not spin the hidden root. Ready
+            // will consume it once, or arm the remaining future interval.
+            repaint.change(|s| s.finish_frame(Instant::now(), repaint_delay, false));
             self.qa_qam.submitted(qa_candidate);
             if self.trace {
                 eprintln!("aurora-layer-step: sent_frame");
