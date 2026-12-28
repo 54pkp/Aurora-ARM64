@@ -6896,7 +6896,11 @@ mod platform {
                             &mut o.gyro_output_aim, &mut o.gyro_scope, game_id, o.launcher_id,
                             gyro_endpoint_id.as_ref(), ready, clock, fresh, gyro_config, trigger,
                         );
-                        let gyro_live = o.gyro_output_aim.admit_live(current_scope, fresh, trigger);
+                        // A fresh lease anchor may register the activation edge,
+                        // but may not project or enqueue that same input batch.
+                        let gyro_live = o.gyro_output_aim.admit_live(
+                            o.gyro_scope.is_some(), fresh, trigger,
+                        ) && current_scope;
                         let mut vstate = base;
                         if gyro_live
                             && let Some(output) = o.gyro_output_aim.gamepad(rate, trigger)
@@ -6925,10 +6929,9 @@ mod platform {
                             game_id == crate::input_config::active_game_app_id(),
                             scoped_gyro.as_ref().is_none_or(|r| r.still_current()),
                         ) && report.is_none_or(|stamp| stamp.is_fresh_at(gyro_now));
-                        let gyro_revoked = (target.is_some() || scoped_gyro.is_some())
-                            && scope_guard.revoke_aim_if_stale(
-                                &mut o.gyro_output_aim, &mut o.gyro_scope, gyro_current, gyro_now,
-                            );
+                        let gyro_revoked = scope_guard.revoke_aim_if_stale(
+                            &mut o.gyro_output_aim, &mut o.gyro_scope, gyro_current, gyro_now,
+                        );
                         if !connected { vstate = Default::default(); }
                         if gyro_revoked {
                             o.aim.reset_motion();
@@ -6969,15 +6972,15 @@ mod platform {
                             // The pad write may have taken time; recheck the
                             // exact scoped mode again at relative enqueue.
                             let gyro_now = Instant::now();
-                            let relative_current = !gyro_revoked && super::gyro_write_boundary_current(
-                                unsafe { (sdl.connected)(o.gp) }, super::inspection::active(),
-                                game_id == crate::input_config::active_game_app_id(),
-                                scoped_gyro.as_ref().is_none_or(|r| r.still_current()),
-                            ) && report.is_none_or(|stamp| stamp.is_fresh_at(gyro_now));
-                            let relative_revoked = (target.is_some() || scoped_gyro.is_some())
-                                && scope_guard.revoke_aim_if_stale(
-                                    &mut o.gyro_output_aim, &mut o.gyro_scope, relative_current, gyro_now,
-                                );
+                            let relative_current = !gyro_revoked
+                                && super::gyro_write_boundary_current(
+                                    unsafe { (sdl.connected)(o.gp) }, super::inspection::active(),
+                                    game_id == crate::input_config::active_game_app_id(),
+                                    scoped_gyro.as_ref().is_none_or(|r| r.still_current()),
+                                ) && report.is_none_or(|stamp| stamp.is_fresh_at(gyro_now));
+                            let relative_revoked = scope_guard.revoke_aim_if_stale(
+                                &mut o.gyro_output_aim, &mut o.gyro_scope, relative_current, gyro_now,
+                            );
                             if relative_revoked {
                                 o.aim.reset_motion();
                                 o.gyro_mode_ticket = None;
@@ -7105,7 +7108,11 @@ mod platform {
                             &mut o.gyro_output_aim, &mut o.gyro_scope, game_id, o.launcher_id,
                             gyro_endpoint_id.as_ref(), ready, clock, fresh, gyro_config, trigger,
                         );
-                        let gyro_live = o.gyro_output_aim.admit_live(current_scope, fresh, trigger);
+                        // A fresh lease anchor may register the activation edge,
+                        // but may not project or enqueue that same input batch.
+                        let gyro_live = o.gyro_output_aim.admit_live(
+                            o.gyro_scope.is_some(), fresh, trigger,
+                        ) && current_scope;
                         let samples = super::gyro_relative_samples(&gyro_events, sdl_gyro_selected,
                             o.id, bound_imu.map_or(&[][..], |m| m.fresh.as_slice()), clock);
                         let gyro_now = Instant::now();
@@ -7114,10 +7121,9 @@ mod platform {
                             game_id == crate::input_config::active_game_app_id(),
                             scoped_gyro.as_ref().is_none_or(|r| r.still_current()),
                         ) && report.is_none_or(|stamp| stamp.is_fresh_at(gyro_now));
-                        let gyro_revoked = (target.is_some() || scoped_gyro.is_some())
-                            && scope_guard.revoke_aim_if_stale(
-                                &mut o.gyro_output_aim, &mut o.gyro_scope, gyro_current, gyro_now,
-                            );
+                        let gyro_revoked = scope_guard.revoke_aim_if_stale(
+                            &mut o.gyro_output_aim, &mut o.gyro_scope, gyro_current, gyro_now,
+                        );
                         if gyro_revoked {
                             o.aim.reset_motion();
                             o.gyro_mode_ticket = None;
@@ -8552,6 +8558,7 @@ mod tests {
             assert!(state.target.is_none() && state.pending_relative.is_none() && scope.is_none());
             assert!(aim.relative_batch([sample(100_000_001), sample(150_000_001)].into_iter(), trigger).is_empty());
         }
+
     }
 
     #[test]
