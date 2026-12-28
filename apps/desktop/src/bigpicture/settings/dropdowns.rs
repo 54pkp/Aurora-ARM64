@@ -576,7 +576,7 @@ pub(super) struct ListedChoiceOrigin {
 pub(super) fn gap4_menu(section: usize, id: Id) -> Option<crate::bigpicture::steam_ui::gap5_geometry::Menu> {
     use crate::bigpicture::steam_ui::gap5_geometry::Menu;
     [(SYSTEM, "gen-lang", Menu::Language), (DISPLAY, "disp-resolution", Menu::Resolution),
-        (DISPLAY, "disp-max-game-resolution", Menu::Resolution)].into_iter()
+        (DISPLAY, "disp-dock-mode", Menu::Resolution), (DISPLAY, "disp-max-game-resolution", Menu::Resolution)].into_iter()
         .find(|(s, key, _)| section == *s && id == Id::unique(("bp-set-row", *s, *key)))
         .map(|(_, _, menu)| menu)
 }
@@ -595,6 +595,232 @@ pub(super) fn gap4_display_order(rows: &mut Vec<Row>) {
     *rows = rest;
 }
 
+// One transient, same-ticket physical-mode preview. Saved display policy is
+// owned by C10 and its independent guardian, never by this page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModePreviewTerminal { Kept, Restored, Failed, Replaced, Unverified }
+
+pub(super) struct ModePreviewUi {
+    generation: u64, connector: String, ticket: u64, original: dock_profile::OutputMode,
+    target: Option<dock_profile::OutputMode>, original_auto: bool, deadline: std::time::Instant,
+    opened_frame: u64, seen_ticket: bool, pub(super) confirm_requested: bool, cancel_requested: bool,
+    cancel_sent: bool, next_cancel: std::time::Instant, detached: bool,
+    selected_keep: bool, pointer_target: Option<bool>, layout_key: Option<(Rect,u32)>,
+    notice: Option<String>,
+}
+impl ModePreviewUi {
+    pub(super) fn new(snap: &dock_profile::ModeSnapshot, target: Option<dock_profile::OutputMode>,
+        ticket: u64, now: std::time::Instant, frame: u64) -> Option<Self> {
+        if ticket == 0 { return None; }
+        Some(Self { generation:snap.generation, connector:snap.connector.clone(), ticket, original:snap.current?,
+            target, original_auto:snap.automatic, deadline:now+std::time::Duration::from_secs(15), opened_frame:frame,
+            seen_ticket:false, confirm_requested:false, cancel_requested:false, cancel_sent:false, next_cancel:now,
+            detached:false, selected_keep:false, pointer_target:None, layout_key:None, notice:None })
+    }
+    pub(super) fn saved_snapshot(&self, snap: &dock_profile::ModeSnapshot) -> dock_profile::ModeSnapshot {
+        let mut saved=snap.clone();
+        if snap.generation == self.generation && snap.connector == self.connector {
+            // Candidate/current readback appears in the preview dialog. The
+            // background selector retains the previous confirmed preference
+            // until the same-ticket finalized receipt closes this preview.
+            saved.current=Some(self.original); saved.automatic=self.original_auto;
+            saved.phase=dock_profile::ModePhase::Applying;
+            saved.detail=t!("External display preview in progress.").into();
+        }
+        saved
+    }
+    pub(super) fn same_scope(&self, snap: &dock_profile::ModeSnapshot) -> bool {
+        snap.generation == self.generation && snap.connector == self.connector && snap.ticket == Some(self.ticket)
+    }
+    fn exact_target(&self, snap: &dock_profile::ModeSnapshot) -> bool {
+        self.same_scope(snap) && snap.automatic == self.target.is_none()
+            && snap.current.is_some_and(|m| m.width>0 && m.height>0 && m.mhz>0 && snap.modes.contains(&m)
+                && self.target.is_none_or(|target| target == m))
+    }
+    pub(super) fn can_keep(&self, snap: &dock_profile::ModeSnapshot, now: std::time::Instant) -> bool {
+        !self.detached && !self.confirm_requested && !self.cancel_requested && now < self.deadline
+            && snap.phase == dock_profile::ModePhase::Preview && snap.remaining_ms>0 && self.exact_target(snap)
+    }
+    pub(super) fn terminal(&self, snap: &dock_profile::ModeSnapshot, now: std::time::Instant) -> Option<ModePreviewTerminal> {
+        use dock_profile::ModePhase::*;
+        if snap.generation != 0 && (snap.generation != self.generation || snap.connector != self.connector
+            || self.seen_ticket && snap.ticket.is_some_and(|t| t != self.ticket)) { return Some(ModePreviewTerminal::Replaced); }
+        if self.same_scope(snap) {
+            match snap.phase {
+                Confirmed if snap.remaining_ms == 0 => return Some(if self.confirm_requested && self.exact_target(snap) {
+                    ModePreviewTerminal::Kept } else { ModePreviewTerminal::Unverified }),
+                Reverted => return Some(if snap.current == Some(self.original) && snap.modes.contains(&self.original) {
+                    ModePreviewTerminal::Restored } else { ModePreviewTerminal::Unverified }),
+                Failed => return Some(ModePreviewTerminal::Failed),
+                _ => {}
+            }
+        }
+        // A lost UI link must not claim rollback. The independent 15s guard
+        // retains authority; retire the unresolved overlay after bounded grace.
+        (now >= self.deadline+std::time::Duration::from_secs(2)).then_some(ModePreviewTerminal::Unverified)
+    }
+    pub(super) fn should_cancel(&self, scope_valid: bool, focused: bool, foreground: bool, back: bool, now: std::time::Instant) -> bool {
+        self.cancel_requested || !scope_valid || !focused || !foreground || back || now >= self.deadline
+    }
+    fn request_cancel(&mut self, snap: &dock_profile::ModeSnapshot, now: std::time::Instant) {
+        self.cancel_requested=true; self.selected_keep=false; self.pointer_target=None;
+        if self.cancel_sent || now < self.next_cancel || snap.generation != 0 &&
+            (snap.generation != self.generation || snap.connector != self.connector
+                || self.seen_ticket && snap.ticket.is_some_and(|t| t != self.ticket)) { return; }
+        self.next_cancel=now+std::time::Duration::from_millis(200);
+        match dock_profile::cancel_preview(self.ticket) {
+            Ok(()) => { self.cancel_sent=true; self.notice=None; },
+            Err(_) => self.notice=Some(t!("Waiting for the output guardian to restore the previous mode.").into()),
+        }
+    }
+    fn keep(&mut self) {
+        let fresh = dock_profile::mode_snapshot();
+        if !self.can_keep(&fresh, std::time::Instant::now()) { return; }
+        match dock_profile::confirm_preview(self.ticket) {
+            Ok(()) => { self.confirm_requested=true; self.notice=None; self.selected_keep=false; },
+            Err(_) => self.notice=Some(t!("Could not keep this mode. Try again or restore it.").into()),
+        }
+    }
+}
+
+pub(super) fn same_mode_selector_source(reviewed: &dock_profile::ModeSnapshot, current: &dock_profile::ModeSnapshot) -> bool {
+    display::managed_mode_ready(reviewed) && display::managed_mode_ready(current)
+        && reviewed.generation == current.generation && reviewed.connector == current.connector
+        && reviewed.current == current.current && reviewed.automatic == current.automatic
+        && display::exact_mode_choices(reviewed) == display::exact_mode_choices(current)
+}
+pub(super) fn display_mode_preview_pending(bp: &BigPicture) -> bool { bp.settings.listed_dropdown.mode_preview.is_some() }
+pub(super) fn display_mode_saved_snapshot(bp:&BigPicture,snap:&dock_profile::ModeSnapshot)->dock_profile::ModeSnapshot {
+    bp.settings.listed_dropdown.mode_preview.as_ref().map_or_else(||snap.clone(),|preview|preview.saved_snapshot(snap))
+}
+pub(super) fn eligible_for_display_mode_action(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    listed_dropdown_root(bp) && bp.settings.section == DISPLAY && !bp.in_game() && !f.app.demo && !f.app.exiting
+        && crate::bigpicture::handoff::focused(ctx) && !display_mode_preview_pending(bp)
+}
+pub(super) fn begin_display_mode_preview(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+    reviewed: &dock_profile::ModeSnapshot, target: Option<dock_profile::OutputMode>) {
+    if !eligible_for_display_mode_action(bp, f, ctx) { return; }
+    let current = dock_profile::mode_snapshot();
+    if !same_mode_selector_source(reviewed, &current) || !display::exact_mode_choices(&current).contains(&target) {
+        f.actions.push(Action::Toast(t!("External display changed. Reopen resolution settings.").into())); return;
+    }
+    if target.is_none() && current.automatic || target.is_some() && !current.automatic && current.current == target { return; }
+    let started=std::time::Instant::now();
+    match dock_profile::begin_preview(current.generation,target) {
+        Ok(ticket) => {
+            let Some(preview) = ModePreviewUi::new(&current,target,ticket,started,ctx.cumulative_frame_nr()) else {
+                let _=dock_profile::cancel_preview(ticket); return;
+            };
+            bp.settings.listed_dropdown.mode_preview=Some(preview);
+            bp.settings.listed_dropdown.context=Some(ctx.clone());
+            ctx.request_repaint();
+        }
+        Err(err) => f.actions.push(Action::Toast(format!("{}: {err}",t!("Could not start display mode preview")))),
+    }
+}
+
+fn preview_terminal_notice(result: ModePreviewTerminal, snap: &dock_profile::ModeSnapshot) -> String {
+    match result {
+        ModePreviewTerminal::Kept => format!("{}: {}",t!("Display mode kept"),
+            snap.current.map(display::exact_output_mode_label).unwrap_or_default()),
+        ModePreviewTerminal::Restored => t!("Previous display mode restored.").into(),
+        ModePreviewTerminal::Failed => t!("Display mode preview failed. Current output is not confirmed.").into(),
+        ModePreviewTerminal::Replaced => t!("External display changed; the old preview was retired.").into(),
+        ModePreviewTerminal::Unverified => t!("Output guardian receipt unavailable; restoration is not confirmed.").into(),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ModePreviewGeometry {
+    pub(super) panel: Rect, pub(super) title: Rect, pub(super) body: Rect,
+    pub(super) restore: Rect, pub(super) keep: Rect, pub(super) scale: f32,
+}
+pub(super) fn mode_preview_geometry(screen: Rect, scale: f32) -> Option<ModePreviewGeometry> {
+    if !screen.is_finite() || screen.width()<180.0 || screen.height()<150.0 { return None; }
+    let s=primitives::sanitize_scale(scale).min(screen.width()/650.0).min(screen.height()/380.0);
+    let panel=Rect::from_center_size(screen.center(),vec2(620.0*s,350.0*s));
+    let rect=|top:f32,bottom:f32| Rect::from_min_max(pos2(panel.left()+22.0*s,panel.top()+top*s),
+        pos2(panel.right()-22.0*s,panel.top()+bottom*s));
+    Some(ModePreviewGeometry{panel,title:rect(14.0,60.0),body:rect(64.0,222.0),restore:rect(228.0,274.0),keep:rect(286.0,332.0),scale:s})
+}
+
+fn draw_mode_preview(bp: &mut BigPicture, ui: &Ui, screen: Rect, scale: f32, input: &SettingsDropdownFrame) {
+    let Some(preview)=bp.settings.listed_dropdown.mode_preview.as_mut().filter(|p| !p.detached) else { return; };
+    let ctx=ui.ctx(); let screen=screen.intersect(ui.clip_rect());
+    let snap=dock_profile::mode_snapshot(); let now=std::time::Instant::now();
+    let Some(g)=mode_preview_geometry(screen,scale) else { preview.detached=true; preview.request_cancel(&snap,now); return; };
+    let layout=(screen,g.scale.to_bits());
+    let changed=preview.layout_key!=Some(layout); preview.layout_key=Some(layout);
+    let opening=ctx.cumulative_frame_nr()==preview.opened_frame;
+    if changed || opening { preview.selected_keep=false; preview.pointer_target=None; }
+    let keep=preview.can_keep(&snap,now);
+    if !keep { preview.selected_keep=false; if preview.pointer_target==Some(true) {preview.pointer_target=None;} }
+    let p=ui.painter().with_clip_rect(screen);
+    p.rect_filled(screen,0.0,Color32::from_black_alpha(190));
+    p.rect_filled(g.panel,primitives::corner_radius(6.0*g.scale),Color32::from_rgb(31,36,45));
+    let title=layout_wrapped(&p,t!("Keep this display mode?"),w::font(24.0*g.scale),Color32::WHITE,g.title.width(),2);
+    p.with_clip_rect(g.title).galley(g.title.min,title,Color32::WHITE);
+    let orig=display::exact_output_mode_label(preview.original);
+    let orig=if preview.original_auto {format!("{} | {orig}",t!("Automatic"))} else {orig};
+    let readback=(if preview.same_scope(&snap) {snap.current.map(display::exact_output_mode_label)} else {None})
+        .unwrap_or_else(||t!("Waiting for verified output").into());
+    let remaining=if preview.same_scope(&snap) && snap.remaining_ms>0 {
+        format!("{}: {} s",t!("Time remaining"),snap.remaining_ms.div_ceil(1000))
+    } else {t!("Waiting for output guardian").into()};
+    let state=if preview.cancel_requested {t!("Restoring previous display mode...")} else if preview.confirm_requested {t!("Verifying saved mode...")}
+        else if keep {t!("The previous mode returns unless you keep this one.")} else {t!("Waiting for exact display mode readback...")};
+    let body=format!("{}: {orig}\n{}: {readback}\n{remaining}\n{}",t!("Original mode"),t!("Current readback"),preview.notice.as_deref().unwrap_or(state));
+    let galley=layout_wrapped(&p,&body,w::font(17.0*g.scale),SpPalette::FIELD_LABEL,g.body.width(),8);
+    p.with_clip_rect(g.body).galley(g.body.min,galley,SpPalette::FIELD_LABEL);
+    let pointer=ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released());
+    let pressed=ui.input(|i|i.pointer.primary_pressed()); let released=ui.input(|i|i.pointer.primary_released());
+    if !changed && !opening && pressed {
+        preview.pointer_target=ui.input(|i|i.pointer.interact_pos()).and_then(|pos| {
+            if g.restore.contains(pos) && !preview.cancel_requested {Some(false)} else if keep && g.keep.contains(pos) {Some(true)} else {None}
+        });
+    }
+    if !changed && !opening && !pointer && keep {
+        match input.dir { Some(Dir::Up)=>preview.selected_keep=false,Some(Dir::Down)=>preview.selected_keep=true,_=>{} }
+    }
+    let mut clicked=None;
+    for (choice,rect,label,enabled) in [(false,g.restore,t!("Restore Previous Mode"),!preview.cancel_requested),
+        (true,g.keep,t!("Keep This Mode"),keep)] {
+        let selected=enabled && preview.selected_keep==choice;
+        let fill=if !enabled {Color32::from_rgb(48,53,62)} else if selected {Color32::WHITE} else {Color32::from_rgb(68,72,83)};
+        let ink=if !enabled {Color32::from_rgb(139,145,157)} else if selected {Color32::from_rgb(16,21,29)} else {Color32::WHITE};
+        p.rect_filled(rect,primitives::corner_radius(3.0*g.scale),fill);
+        paint::line(&p,rect.center(),Align2::CENTER_CENTER,label,w::font(18.0*g.scale),ink,rect.width()-14.0*g.scale);
+        let hit=ui.interact(rect,Id::new(("managed-mode-preview",preview.generation,preview.ticket,choice)),egui::Sense::click());
+        if enabled && !changed && !opening && hit.clicked() && preview.pointer_target==Some(choice) { clicked=Some(choice); }
+    }
+    if released {preview.pointer_target=None;}
+    let pick=clicked.or_else(|| (!changed && !opening && !pointer && !input.raw_move && input.confirm).then_some(preview.selected_keep));
+    if pick==Some(true) && keep {preview.keep();} else if pick==Some(false) && !preview.cancel_requested {preview.request_cancel(&snap,now);}
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+}
+
+fn service_mode_preview(bp: &mut BigPicture, ctx: &egui::Context, foreground: bool, focused: bool, back: bool) -> (bool,bool) {
+    let scope=listed_dropdown_root(bp) && bp.settings.section==DISPLAY && !bp.in_game();
+    let Some(preview)=bp.settings.listed_dropdown.mode_preview.as_mut() else {return (false,false);};
+    let snap=dock_profile::mode_snapshot(); let now=std::time::Instant::now();
+    if preview.same_scope(&snap) {preview.seen_ticket=true;}
+    if let Some(result)=preview.terminal(&snap,now) {
+        let visible=!preview.detached;
+        let notice=preview_terminal_notice(result,&snap);
+        bp.settings.listed_dropdown.mode_preview=None;
+        ctx.data_mut(|d|d.insert_temp(Id::unique("display-route-notice"),notice));
+        if visible {
+            bp.settings.listed_dropdown.context=None; bp.settings.listed_dropdown.closed_frame=Some(ctx.cumulative_frame_nr());
+            restore_listed_choice(bp,DISPLAY,Id::unique(("bp-set-row",DISPLAY,"disp-resolution")));
+        }
+        ctx.request_repaint(); return (false, visible && scope && foreground);
+    }
+    if !scope || !focused || !foreground {preview.detached=true;}
+    if preview.should_cancel(scope,focused,foreground,back,now) {preview.request_cancel(&snap,now);}
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    (!preview.detached && scope && foreground,false)
+}
+
 #[derive(Default)]
 pub(super) struct ListedDropdown {
     pub(super) opened: Option<(ListedChoiceOrigin, u64)>,
@@ -602,10 +828,11 @@ pub(super) struct ListedDropdown {
     pub(super) context: Option<egui::Context>,
     pub(super) closed_frame: Option<u64>,
     pub(super) focus: crate::bigpicture::focus::Focus,
+    pub(super) mode_preview: Option<ModePreviewUi>,
 }
 
 impl ListedDropdown {
-    pub(super) fn is_open(&self) -> bool { self.opened.is_some() }
+    pub(super) fn is_open(&self) -> bool { self.opened.is_some() || self.mode_preview.as_ref().is_some_and(|p| !p.detached) }
 
     pub(super) fn closed_this_frame(&self, ctx: &egui::Context) -> bool {
         self.closed_frame == Some(ctx.cumulative_frame_nr())
@@ -719,6 +946,10 @@ pub(super) fn restore_listed_choice(bp: &mut BigPicture, section: usize, row: Id
 
 pub(super) fn consume_listed_back(bp: &mut BigPicture) -> bool {
     let Some(ctx) = bp.settings.listed_dropdown.context.clone() else { return false };
+    if let Some(preview)=bp.settings.listed_dropdown.mode_preview.as_mut().filter(|p|!p.detached) {
+        preview.request_cancel(&dock_profile::mode_snapshot(),std::time::Instant::now());
+        ctx.request_repaint(); return true;
+    }
     if let Some((section, row)) = bp.settings.listed_dropdown.close(&ctx) {
         restore_listed_choice(bp, section, row);
         true
@@ -1016,6 +1247,23 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
     focused: bool,
 ) -> SettingsDropdownFrame {
     use crate::bigpicture::Press;
+    // Global pre-body input capture keeps preview authority even after the
+    // Display page/picker has closed, the window loses focus or another modal covers it.
+    if display_mode_preview_pending(bp) {
+        let back=ctx.input(|i|i.key_pressed(egui::Key::Escape)) || presses.iter().any(|&(p,_)|p==Press::B);
+        let (visible, closed)=service_mode_preview(bp,ctx,foreground,focused,back);
+        if visible || closed {
+            let mut frame=SettingsDropdownFrame{blocks_background:true,..SettingsDropdownFrame::default()};
+            if visible && !back {
+                frame.raw_move=presses.iter().any(|&(p,_)|matches!(p,Press::Move(_)));
+                for &(p,_) in presses.iter() {match p {
+                    Press::Move(dir @ (Dir::Up | Dir::Down))=>frame.dir=Some(dir), Press::A=>frame.confirm=true, _=>{},
+                }}
+                if frame.raw_move {frame.confirm=false;}
+            }
+            presses.clear(); return frame;
+        }
+    }
     if !settings_dropdown_open(bp) {
         // Direct Back can close before the polled batch is routed this frame.
         if foreground && matches!(bp.page(), Page::Settings)
@@ -1030,7 +1278,9 @@ pub(in crate::bigpicture) fn capture_settings_dropdown(
         // A higher-priority existing modal keeps its entire input batch.
         bp.settings.osk_position_dropdown.clear();
         bp.settings.osk_theme_dropdown.clear();
-        bp.settings.listed_dropdown = ListedDropdown::default();
+        let preview=bp.settings.listed_dropdown.mode_preview.take();
+        bp.settings.listed_dropdown=ListedDropdown::default();
+        bp.settings.listed_dropdown.mode_preview=preview;
         return SettingsDropdownFrame::default();
     }
     let mut frame = SettingsDropdownFrame { blocks_background: true, ..SettingsDropdownFrame::default() };
@@ -1126,6 +1376,12 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
     bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect, input: &SettingsDropdownFrame,
     draw_cancel_footer: impl FnOnce(&mut BigPicture),
 ) -> bool {
+    if listed_dropdown_root(bp) && bp.settings.section==DISPLAY
+        && bp.settings.listed_dropdown.mode_preview.as_ref().is_some_and(|p|!p.detached) {
+        draw_cancel_footer(bp);
+        draw_mode_preview(bp,ui,screen,f.s,input);
+        return true;
+    }
     if listed_dropdown_root(bp) && bp.settings.listed_dropdown.is_open() {
         draw_cancel_footer(bp);
         let reference = if bp.settings.listed_dropdown.opened.as_ref()
@@ -1844,8 +2100,10 @@ pub(super) fn draw_choice(
     let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
     let disabled_night_time = steam_launcher && section == DISPLAY && at_start && at_end
         && matches!(key.as_str(), "disp-night-from" | "disp-night-to");
+    let unavailable_mode = section==DISPLAY && matches!(key.as_str(),"disp-resolution" | "disp-dock-mode")
+        && at_start && at_end && step.menu.is_none();
     let note = note;
-    let dropdown = position_row || theme_row || listed_row;
+    let dropdown = position_row || theme_row || listed_row || unavailable_mode;
     let launcher_theme_row = theme_row && steam_launcher;
     let compact_refresh = settings_compact_display_refresh(
         steam_launcher && section == DISPLAY, listed_row, &key,
@@ -1933,7 +2191,7 @@ pub(super) fn draw_choice(
         } else {
             settings_dropdown_box(shown, layout.paint_scale, cols)
         };
-        if disabled_night_time {
+        if disabled_night_time || unavailable_mode {
             let mut faded = q.clone();
             faded.multiply_opacity(0.45);
             paint_settings_dropdown_box(&faded, selector, &value, false, layout.paint_scale);
