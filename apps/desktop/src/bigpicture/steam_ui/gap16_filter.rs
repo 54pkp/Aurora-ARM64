@@ -1515,7 +1515,9 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         matches!(d, Dir::Up | Dir::Down) || in_footer && matches!(d, Dir::Left | Dir::Right)
     });
     let press=std::mem::take(&mut state.press);
-    state.focus.begin_drawer(&body,dir.filter(|_|!blocked),!blocked&&raw_dir.is_none()&&press,|_|false,false);
+    let scroll_in_motion=(state.scroll.pos-state.scroll.target).abs()>0.5;
+    state.focus.begin_drawer(&body,dir.filter(|_|!blocked),
+        !blocked&&!scroll_in_motion&&raw_dir.is_none()&&press,|_|false,false);
     // The scroll tail is a two-button row. Override the tentative horizontal
     // move before any item consumes input, including when the tail is clipped.
     if !blocked && in_footer && matches!(raw_dir, Some(Dir::Left | Dir::Right)) {
@@ -1527,6 +1529,9 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
         };
         state.focus.redirect_direction(target);
     }
+    // Directions still navigate while revealing a target; an old A/pointer
+    // edge must not authorize a partially animated tail or facet.
+    blocked |= scroll_in_motion;
     let scroll=state.scroll.pos.max(0.0);
     let start=viewport.top()-scroll;
     let mut y=start+12.0*s;
