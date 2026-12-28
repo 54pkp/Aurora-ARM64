@@ -35,6 +35,10 @@ fn discovery_step_matches(queue: &[AppId], from: usize, app: usize, pos: usize) 
     from == pos && app != 0 && queue.get(pos).is_some_and(|id| *id as usize == app)
 }
 
+fn discovery_frame_contiguous(previous: Option<u64>, frame: u64) -> bool {
+    previous.is_some_and(|last| frame >= last && frame <= last.saturating_add(1))
+}
+
 impl Store {
     pub(crate) fn discovery_next_label(pos: usize, len: usize) -> &'static str {
         if pos + 1 >= len {
@@ -159,15 +163,31 @@ impl Store {
         true
     }
 
+    /// Discovery-only presentation witness. Other Store pages also renew
+    /// drawn_frame, so it cannot establish continuity for a queue step.
+    fn touch_bp_discovery(&mut self) {
+        let frame = self.frames;
+        let key = egui::Id::new("bp-discovery-presentation-frame");
+        let previous = self.egui.data_mut(|data| {
+            let previous = data.get_temp::<u64>(key);
+            data.insert_temp(key, frame);
+            previous
+        });
+        if !discovery_frame_contiguous(previous, frame) {
+            self.cancel_discovery_step();
+        }
+        self.drawn_frame = frame;
+    }
+
     /// Big Picture: current discovery queue state (requests the queue if not loaded).
     pub(crate) fn bp_discovery_state(&mut self, ctx: &Ctx) -> Option<Result<Vec<AppId>, String>> {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
         self.queue_state(ctx)
     }
 
     /// Big Picture: request or rebuild the discovery queue.
     pub(crate) fn bp_discovery_ask(&mut self, ctx: &Ctx, rebuild: bool) {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
         self.ask_queue(ctx, rebuild);
     }
 
@@ -194,7 +214,7 @@ impl Store {
     /// Big Picture: advance one item forward in the discovery queue.
     /// Returns `Some(next_pos)` immediately in demo mode, or `None` while waiting for Steam confirmation.
     pub(crate) fn bp_discovery_advance(&mut self, ctx: &mut Ctx, pos: usize, id: AppId) -> Option<usize> {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
         if ctx.state.account == "demo" {
             self.discovery_bp_pending = None;
             self.discovery_bp_ready = None;
@@ -214,7 +234,7 @@ impl Store {
 
     /// Big Picture: poll whether an in-flight step-advance has finished or timed out.
     pub(crate) fn bp_discovery_poll_advance(&mut self, ctx: &mut Ctx, pos: usize) -> Option<usize> {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
         // This is called before queue_state() by the native page. In
         // particular a receipt already marked ready must not advance offline.
         if ctx.state.account != "demo" && !queue_live(ctx.state) {
@@ -264,7 +284,7 @@ impl Store {
     /// Big Picture: request a follow change. The return value is the requested,
     /// not the confirmed, state; live labels still come from the client result.
     pub(crate) fn bp_discovery_toggle_follow(&mut self, ctx: &mut Ctx, id: AppId) -> Option<bool> {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
         let next = !self.is_followed(ctx, id);
         if ctx.state.account == "demo" {
             self.demo_followed.insert(id, next);
@@ -283,7 +303,7 @@ impl Store {
         pos: usize,
         id: AppId,
     ) -> Option<usize> {
-        self.drawn_frame = self.frames;
+        self.touch_bp_discovery();
         let next = !self.is_ignored(ctx, id);
         if ctx.state.account == "demo" {
             self.demo_ignored.insert(id, next);
@@ -466,6 +486,15 @@ fn queue_commands_require_a_live_signed_in_owner() {
     assert!(queue_live(&state));
     state.steam_id = 0;
     assert!(!queue_live(&state));
+}
+
+#[test]
+fn w42_discovery_presentation_gap_retires_step_even_if_store_stayed_visible() {
+    assert!(discovery_frame_contiguous(Some(10), 10));
+    assert!(discovery_frame_contiguous(Some(10), 11));
+    assert!(!discovery_frame_contiguous(Some(10), 12));
+    assert!(!discovery_frame_contiguous(Some(10), 9));
+    assert!(!discovery_frame_contiguous(None, 10));
 }
 
 #[test]
