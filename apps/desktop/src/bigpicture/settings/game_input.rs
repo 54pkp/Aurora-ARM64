@@ -1529,5 +1529,3 @@ mod tests {
         client::pads::set_active_game_app_id(prev);
     }
 }
-
-pub(in crate::bigpicture) use super::recording_property_input;
