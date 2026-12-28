@@ -936,6 +936,131 @@ fn wrapped_row_text(p: &Painter, rect: Rect, label: &str, size: f32, ink: Color3
     p.galley(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, ink);
 }
 
+/// Reserve the complete three-status column even for wrapped translations.
+/// At exceptionally narrow widths shrink the graphic unit, not the text font,
+/// so the labels still wrap in a disjoint positive column.
+#[derive(Clone, Copy)]
+struct SteamosRowColumns {
+    unit: f32,
+    text_left: f32,
+    text_right: f32,
+    icons_left: f32,
+}
+impl SteamosRowColumns {
+    fn new(width: f32, scale: f32) -> Self {
+        let unit = scale.min(width / 200.0);
+        let icons_left = width - (20.0 + 64.0) * unit;
+        Self { unit, text_left: 34.0 * unit, text_right: icons_left - 10.0 * unit, icons_left }
+    }
+    fn text_width(self) -> f32 { (self.text_right - self.text_left).max(1.0) }
+    fn text_rect(self, r: Rect, top: f32, bottom: f32) -> Rect {
+        Rect::from_min_max(pos2(r.left() + self.text_left, top),
+            pos2(r.left() + self.text_right, bottom))
+    }
+    fn icons(self, r: Rect) -> [Rect; 3] {
+        std::array::from_fn(|i| Rect::from_center_size(
+            pos2(r.left() + self.icons_left + (10.0 + 22.0 * i as f32) * self.unit, r.center().y),
+            vec2(20.0, 20.0) * self.unit))
+    }
+}
+
+const COMPAT_STATUS_BLUE: Color32 = Color32::from_rgb(25, 159, 255);
+fn included_statuses(mode: SteamOsFilter) -> usize {
+    match mode {
+        SteamOsFilter::Compatible => 1,
+        SteamOsFilter::CompatibleOrUntested => 2,
+        SteamOsFilter::All => 3,
+    }
+}
+
+fn status_ink(included: bool, focused: bool, normal: Color32) -> Color32 {
+    if included {
+        if focused { SpPalette::FOCUS_INK } else { normal }
+    } else if focused {
+        Color32::from_rgb(198, 205, 211)
+    } else {
+        Color32::from_rgb(55, 61, 70)
+    }
+}
+
+/// Original vector marks, not copied assets or separately interactive controls.
+/// Each row describes an included-status prefix: check / unknown / unsupported.
+fn paint_steamos_statuses(p: &Painter, slots: [Rect; 3], mode: SteamOsFilter,
+    focused: bool, normal: Color32) {
+    let included = included_statuses(mode);
+    let hover_bg = if focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 };
+    for (i, r) in slots.into_iter().enumerate() {
+        let c = r.center();
+        let u = r.width() / 20.0;
+        let radius = 8.8 * u;
+        let ink = status_ink(i < included, focused, normal);
+        let pp = p.with_clip_rect(r);
+        match i {
+            0 => {
+                pp.circle_filled(c, radius, COMPAT_STATUS_BLUE);
+                let mark = Stroke::new(2.8 * u, hover_bg);
+                pp.line_segment([c + vec2(-5.0, -0.2) * u, c + vec2(-1.4, 4.0) * u], mark);
+                pp.line_segment([c + vec2(-1.4, 4.0) * u, c + vec2(5.4, -4.1) * u], mark);
+            }
+            1 => {
+                // Dotted ring and a hand-drawn question mark. The separated
+                // arcs stay legible at small scale without relying on a font.
+                let stroke = Stroke::new(1.6 * u, ink);
+                for dash in 0..12 {
+                    let a = dash as f32 * std::f32::consts::TAU / 12.0;
+                    let b = a + std::f32::consts::TAU / 12.0 * 0.58;
+                    let mid = (a + b) * 0.5;
+                    let point = |t: f32| c + vec2(t.cos(), t.sin()) * radius;
+                    pp.line_segment([point(a), point(mid)], stroke);
+                    pp.line_segment([point(mid), point(b)], stroke);
+                }
+                let coords = [(-2.4,-3.4),(-1.1,-4.4),(1.2,-4.4),(2.7,-3.2),
+                    (2.7,-1.8),(0.2,0.0),(0.0,1.6)];
+                for seg in coords.windows(2) {
+                    pp.line_segment([c + vec2(seg[0].0, seg[0].1) * u,
+                        c + vec2(seg[1].0, seg[1].1) * u], Stroke::new(1.8 * u, ink));
+                }
+                pp.circle_filled(c + vec2(0.0, 4.2) * u, 1.1 * u, ink);
+            }
+            _ => {
+                let stroke = Stroke::new(2.0 * u, ink);
+                pp.circle_stroke(c, radius, stroke);
+                pp.line_segment([c + vec2(-6.2,-6.2) * u, c + vec2(6.2,6.2) * u], stroke);
+            }
+        }
+    }
+}
+
+fn draw_steamos_filter_row(body: &Ui, p: &Painter, focus: &mut Focus, viewport: Rect,
+    y: f32, row_h: f32, s: f32, normal: Color32, mode: SteamOsFilter, label: &str,
+    desc: &str, chosen: bool, blocked: bool) -> (Rect, bool) {
+    let columns = SteamosRowColumns::new(viewport.width(), s);
+    let label_h = row_h.max(row_text_height(p, columns.text_width(), label, 17.0*s, 8.0*s));
+    let desc_h = if chosen {
+        (24.0*s).max(row_text_height(p, columns.text_width(), desc, 13.0*s, 6.0*s))
+    } else { 0.0 };
+    let r = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), label_h + desc_h));
+    // Single whole-row radio and interaction. The three icon slots are paint-only.
+    let hit = facet_hit(body, focus, steamos_filter_id(mode), r, viewport, label,
+        egui::Role::RadioButton, chosen, true);
+    let focused = hit.as_ref().is_some_and(|h| h.focused);
+    let bg = if focused { Color32::WHITE } else { SpPalette::GREYNEUTRAL_6 };
+    p.rect_filled(r, CornerRadius::ZERO, bg);
+    let ink = if focused { SpPalette::FOCUS_INK } else { normal };
+    let c = pos2(r.left()+16.0*columns.unit, r.center().y);
+    p.circle_filled(c, 8.0*columns.unit, if chosen { CHECK } else { SpPalette::GREYNEUTRAL_2 });
+    if chosen { p.circle_filled(c, 4.0*columns.unit, bg); }
+    let label_rect = columns.text_rect(r, r.top(), r.top()+label_h);
+    wrapped_row_text(&p.with_clip_rect(label_rect), label_rect, label, 17.0*s, ink);
+    if chosen {
+        let desc_rect = columns.text_rect(r, r.top()+label_h, r.bottom());
+        wrapped_row_text(&p.with_clip_rect(desc_rect), desc_rect, desc, 13.0*s,
+            if focused { FOCUS } else { MUTED });
+    }
+    paint_steamos_statuses(p, columns.icons(r), mode, focused, normal);
+    (r, !blocked && actionable(r, viewport) && hit.is_some_and(|h| h.activated) && !chosen)
+}
+
 fn actionable(rect: Rect, clip: Rect) -> bool {
     // Offscreen focus rows are registered for the controller, but a press
     // while scrolling must not activate an invisible/too-clipped option.
@@ -1073,22 +1198,9 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
             SteamOsFilter::CompatibleOrUntested=>t!("Show compatible and untested games."),
             SteamOsFilter::All=>t!("Show all games, including those that may not run well on SteamOS."),
         };
-        let label_h=row_h.max(row_text_height(&paintp,viewport.width()-47.0*s,label,17.0*s,8.0*s));
-        let desc_h=if chosen{(24.0*s).max(row_text_height(&paintp,viewport.width()-44.0*s,desc,13.0*s,6.0*s))}else{0.0};
-        let r=Rect::from_min_size(pos2(viewport.left(),y),vec2(viewport.width(),label_h+desc_h));
-        let hit=facet_hit(&body,&mut state.focus,steamos_filter_id(mode),r,viewport,label,
-                          egui::Role::RadioButton,chosen,true);
-        let focused=hit.as_ref().is_some_and(|h|h.focused);
-        paintp.rect_filled(r,CornerRadius::ZERO,if focused{Color32::WHITE}else{SpPalette::GREYNEUTRAL_6});
-        let ink=if focused{SpPalette::FOCUS_INK}else{normal};
-        let c=pos2(r.left()+16.0*s,r.center().y);
-        paintp.circle_filled(c,8.0*s,if chosen{CHECK}else{SpPalette::GREYNEUTRAL_2});
-        if chosen{paintp.circle_filled(c,4.0*s,if focused{Color32::WHITE}else{SpPalette::GREYNEUTRAL_6});}
-        wrapped_row_text(&paintp,Rect::from_min_max(pos2(r.left()+34.0*s,r.top()),pos2((r.right()-13.0*s).max(r.left()+35.0*s),r.top()+label_h)),label,17.0*s,ink);
-        if chosen {
-            wrapped_row_text(&paintp,Rect::from_min_max(pos2(r.left()+34.0*s,r.top()+label_h),pos2((r.right()-10.0*s).max(r.left()+35.0*s),r.bottom())),desc,13.0*s,if focused{FOCUS}else{MUTED});
-        }
-        if !blocked&&actionable(r,viewport)&&hit.is_some_and(|h|h.activated)&&!chosen&&action.is_none(){
+        let (r, activated) = draw_steamos_filter_row(&body, &paintp, &mut state.focus, viewport,
+            y, row_h, s, normal, mode, label, desc, chosen, blocked);
+        if activated&&action.is_none(){
             action=Some(LibraryAction::SetSteamOsFilter(mode));
         }
         y=r.bottom()+2.0*s;
@@ -1246,6 +1358,108 @@ pub(super) fn draw_centered_live(state:&mut LibraryFilterDrawerState,ui:&mut Ui,
     (None,false)
 }
 
+
+#[cfg(test)]
+mod w34_steamos_status_tests {
+    use super::*;
+
+    #[test]
+    fn w34_steamos_status_columns_and_ink_follow_each_radio_at_large_scales() {
+        let label = "Compatible and untested games including a long translated title";
+        let description = "Show the games that this compatibility category includes, including those with no test results yet.";
+        for (mode, count) in SteamOsFilter::MODES.into_iter().zip([1,2,3]) {
+            assert_eq!(included_statuses(mode), count);
+            for scale in [1.0, 1.42, 1.5, 1.8] {
+                for width in [280.0, 520.0] {
+                    let ctx = egui::Context::default();
+                    let mut focus = Focus::default();
+                    let viewport = Rect::from_min_size(pos2(40.0,40.0),vec2(width,700.0));
+                    let id = steamos_filter_id(mode);
+                    let mut row = Rect::NOTHING;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(
+                        Rect::from_min_size(Pos2::ZERO,vec2(900.0,800.0))), ..Default::default() }, |ui| {
+                        focus.current = Some(id);
+                        focus.begin_drawer(ui, None, false, |_| false, false);
+                        let p = ui.painter().with_clip_rect(viewport);
+                        let (r, activated) = draw_steamos_filter_row(ui, &p, &mut focus, viewport,
+                            viewport.top()+8.0, 36.0*scale, scale, INK, mode, label, description, true, false);
+                        row = r;
+                        assert!(!activated);
+                        focus.end(&[id],id);
+                    });
+                    assert!(row.height() > 60.0*scale, "the long chosen label/description must wrap");
+                    let columns = SteamosRowColumns::new(width,scale);
+                    let slots = columns.icons(row);
+                    assert!(columns.text_width() > 0.0);
+                    assert!(row.left() + columns.text_right < slots[0].left());
+                    assert!(slots[0].right() < slots[1].left() && slots[1].right() < slots[2].left());
+                    assert!(slots.iter().all(|slot| row.contains_rect(*slot)));
+                    assert_eq!(ctx.read_response(id).expect("one whole radio").rect,row);
+                    let shapes = &out.shapes;
+                    assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(c)
+                        if c.center.distance(slots[0].center()) < 0.01 && c.fill == COMPAT_STATUS_BLUE)));
+                    for (index, slot) in slots.into_iter().enumerate().skip(1) {
+                        let expected = status_ink(index < count, true, INK);
+                        assert!(shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::LineSegment { points, stroke } if stroke.color == expected
+                            && points.iter().all(|point| slot.contains(*point)))),
+                            "the real focused question/slash mark occupies its own slot");
+                    }
+                    let texts: Vec<_> = shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                        if t.galley.job.text == label || t.galley.job.text == description)).collect();
+                    assert_eq!(texts.len(),2, "both long strings are actually painted");
+                    assert!(texts.iter().all(|shape| shape.clip_rect.right() <= row.left() + columns.text_right + 0.01));
+                    out.textures_delta.clear();
+                }
+            }
+        }
+        assert_ne!(status_ink(false,true,INK), status_ink(true,true,INK));
+        assert_ne!(status_ink(false,false,INK), status_ink(true,false,INK));
+    }
+
+    #[test]
+    fn w34_steamos_status_marks_share_one_radio_and_do_not_bypass_touch_gate() {
+        let mode = SteamOsFilter::CompatibleOrUntested;
+        let id = steamos_filter_id(mode);
+        let viewport = Rect::from_min_size(pos2(50.0,50.0),vec2(440.0,400.0));
+        let screen = Rect::from_min_size(Pos2::ZERO,vec2(600.0,500.0));
+        for (chosen,blocked,expected) in [(false,false,1_usize),(false,true,0),(true,false,0)] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            let mut row = Rect::NOTHING;
+            let mut run = |events| {
+                let mut activated = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                    ..Default::default() }, |ui| {
+                    focus.begin_drawer(ui,None,false,|_| false,false);
+                    let p = ui.painter().with_clip_rect(viewport);
+                    let (r,a) = draw_steamos_filter_row(ui,&p,&mut focus,viewport,
+                        viewport.top()+5.0,36.0,1.0,INK,mode,"Compatible and untested",
+                        "Show compatible and untested games.",chosen,blocked);
+                    row = r;
+                    activated = a;
+                    focus.end(&[id],id);
+                });
+                out.textures_delta.clear();
+                (row,activated)
+            };
+            let (r, initial) = run(vec![]);
+            assert!(!initial);
+            let pointer = SteamosRowColumns::new(r.width(),1.0).icons(r)[1].center();
+            let mut count = 0;
+            for pressed in [true,false] {
+                let (_, activated) = run(vec![egui::Event::PointerMoved(pointer),
+                    egui::Event::PointerButton { pos:pointer, button:egui::PointerButton::Primary,
+                        pressed, modifiers:egui::Modifiers::NONE }]);
+                count += if activated { 1 } else { 0 };
+            }
+            assert_eq!(count, expected, "status marks cannot create a second activation or commit while blocked");
+            // The actual one-row response includes the painted slots; the
+            // separate Apply/Cancel buttons are still owned by the sheet.
+            assert_eq!(ctx.read_response(id).unwrap().rect,r);
+        }
+    }
+}
 
 #[cfg(test)]
 mod w16_anchor_tests {
