@@ -1773,8 +1773,11 @@ pub(crate) fn set_steam_chrome_footprint(
 }
 
 fn steam_chrome_footprint(ctx: &egui::Context) -> Option<SteamChromeFootprint> {
+    // Resolve the viewport key outside the Context read lock too: a queued
+    // writer can otherwise block the nested read of the same lock.
+    let key = steam_chrome_key(ctx);
     let pass = ctx.cumulative_pass_nr();
-    ctx.data(|d| d.get_temp::<SteamChromeFootprint>(steam_chrome_key(ctx)))
+    ctx.data(|d| d.get_temp::<SteamChromeFootprint>(key))
         .filter(|stamp| stamp.pass == pass)
 }
 
@@ -2024,8 +2027,9 @@ pub(crate) fn reserve_keyboard_rect(ctx: &egui::Context, rect: Rect) {
 /// The clipped keyboard region actually drawn in this viewport and pass.
 /// Consumers must read this after the keyboard paint; absence is not an estimate.
 pub(crate) fn painted_keyboard_rect(ctx: &egui::Context) -> Option<Rect> {
+    let key = painted_keyboard_key(ctx);
     let pass = ctx.cumulative_pass_nr();
-    ctx.data(|data| data.get_temp::<(u64, Rect)>(painted_keyboard_key(ctx)))
+    ctx.data(|data| data.get_temp::<(u64, Rect)>(key))
         .filter(|(stamp, _)| *stamp == pass)
         .map(|(_, rect)| rect)
 }
@@ -2082,6 +2086,53 @@ fn w15_keyboard_regions_are_pass_local_and_reserve_either_dock() {
         reserve_keyboard_rect(ctx, bottom);
         assert_eq!(keyboard_notice_bounds(view, painted_keyboard_rect(ctx)), (0.0, 362.0));
     }));
+}
+
+#[test]
+fn w50_m4_shell_context_footprints_read_only_current_pass() {
+    let ctx = egui::Context::default();
+    let other = egui::Context::default();
+    let view = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(960.0, 540.0));
+    let footer = Rect::from_min_max(egui::pos2(0.0, 480.0), view.max);
+    let focus = Rect::from_min_max(egui::pos2(10.0, 400.0), egui::pos2(70.0, 440.0));
+    let top = Rect::from_min_max(egui::pos2(40.0, -5.0), egui::pos2(900.0, 160.0));
+    let band = Rect::from_min_max(egui::pos2(40.0, 160.0), egui::pos2(900.0, 200.0));
+    let mut out = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(view), time: Some(1.0), ..Default::default()
+    }, |ui| {
+        let ctx = ui.ctx();
+        assert!(steam_chrome_footprint(ctx).is_none());
+        assert!(painted_keyboard_rect(ctx).is_none());
+        set_steam_chrome_footprint(ctx, footer, 1.42, Some(focus), true);
+        let stamp = steam_chrome_footprint(ctx).unwrap();
+        assert_eq!(stamp.pass, ctx.cumulative_pass_nr());
+        assert_eq!(stamp.rect, footer.intersect(ctx.content_rect()));
+        assert_eq!(stamp.focused, Some(focus));
+        assert!(stamp.blocking_editor);
+        assert_eq!(steam_footer_safe_rect(ctx), Some(stamp.rect));
+        assert_eq!(steam_notice_text_factor(ctx), 1.42);
+        reserve_keyboard_rect(ctx, top);
+        reserve_keyboard_rect(ctx, band);
+        assert_eq!(painted_keyboard_rect(ctx),
+            Some(top.intersect(ctx.content_rect()).union(band.intersect(ctx.content_rect()))));
+        assert!(steam_chrome_footprint(&other).is_none());
+        assert!(painted_keyboard_rect(&other).is_none());
+        set_steam_chrome_footprint(ctx, Rect::NOTHING, 1.0, None, false);
+        assert!(steam_chrome_footprint(ctx).is_none());
+        assert_eq!(steam_notice_text_factor(ctx), 1.0);
+        // Leave a valid old stamp to prove that a new pass does not revive it.
+        set_steam_chrome_footprint(ctx, footer, 1.42, Some(focus), true);
+    });
+    out.textures_delta.clear();
+    let mut out = ctx.run_ui(egui::RawInput {
+        screen_rect: Some(view), time: Some(2.0), ..Default::default()
+    }, |ui| {
+        let ctx = ui.ctx();
+        assert!(steam_footer_safe_rect(ctx).is_none());
+        assert!(painted_keyboard_rect(ctx).is_none());
+        assert_eq!(steam_notice_text_factor(ctx), 1.0);
+    });
+    out.textures_delta.clear();
 }
 
 fn toast_expiry_delay(visible: impl Iterator<Item = f64>, now: f64) -> Option<std::time::Duration> {
