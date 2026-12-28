@@ -1963,6 +1963,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     }
 
     if !f.app.demo && id != 0 && let Some(owner) = super::identity::viewer(&f.app.state) {
+        super::identity::request_family_display_repaint(ui.ctx(), &f.app.state, id);
         let key = (owner, id);
         let open = bp.manage.family_details == Some(key);
         let can_select = client::STANDALONE_ARM && f.app.state.online();
