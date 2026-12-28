@@ -7,7 +7,7 @@ use i18n::t;
 use model::AppId;
 use ui::{icons, widgets as w};
 
-use super::super::focus::{Focus, Place};
+use super::super::focus::{Dir, Focus, Place};
 use super::super::paint::{self, GlyphFamily};
 use super::super::steam_skin::{SpMetrics, SpPalette};
 use super::super::system::display_ergonomics::ViewScalePreference;
@@ -97,6 +97,49 @@ impl ControllerInputPreference {
     }
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+pub(crate) enum ControllerAxisField { StickGain, StickInvert, PadGain, PadInvert }
+impl ControllerAxisField {
+    pub(crate) const ALL:[Self;4]=[Self::PadGain,Self::PadInvert,Self::StickGain,Self::StickInvert];
+    pub(crate) fn title(self)->&'static str{match self{
+        Self::StickGain=>t!("Right stick sensitivity"),Self::StickInvert=>t!("Right stick invert Y"),
+        Self::PadGain=>t!("Right trackpad sensitivity"),Self::PadInvert=>t!("Right trackpad invert Y"),
+    }}
+    pub(crate) fn is_gain(self)->bool{matches!(self,Self::StickGain|Self::PadGain)}
+    pub(crate) fn is_pad(self)->bool{matches!(self,Self::PadGain|Self::PadInvert)}
+    pub(crate) fn gain(self,value:client::pads::ScopedAxisTuning)->u16{
+        if self==Self::StickGain{value.right_stick_gain_pct}else{value.right_pad_gain_pct}
+    }
+    pub(crate) fn inverted(self,value:client::pads::ScopedAxisTuning)->bool{
+        if self==Self::StickInvert{value.right_stick_invert_y}else{value.right_pad_invert_y}
+    }
+    fn saved(self,value:client::pads::ScopedAxisTuning)->u16{
+        if self.is_gain(){self.gain(value)}else{u16::from(self.inverted(value))}
+    }
+}
+
+#[derive(Clone,Copy)]
+pub(crate) struct ControllerQuickAxes {
+    pub tuning:Option<client::pads::ScopedAxisTuning>,
+    pub proof:Option<Id>,
+    pub reason:&'static str,
+    pub pad_supported:bool,
+}
+impl ControllerQuickAxes {
+    pub(crate) fn blocked(reason:&'static str)->Self{
+        Self{tuning:None,proof:None,reason,pad_supported:false}
+    }
+    pub(crate) fn value(self,field:ControllerAxisField)->Option<client::pads::ScopedAxisTuning>{
+        self.proof?;
+        self.tuning.filter(|t|t.valid() && (!field.is_pad()||self.pad_supported))
+    }
+    pub(crate) fn reason(self,field:ControllerAxisField)->&'static str{
+        if self.tuning.is_some()&&field.is_pad()&&!self.pad_supported{
+            t!("Layout only: this controller does not expose a verified left/right trackpad pair.")
+        }else{self.reason}
+    }
+}
+
 pub(crate) struct ControllerQuickSummary {
     pub extended_buttons_enabled: bool,
     pub rear_bindings: [String; 4],
@@ -104,6 +147,7 @@ pub(crate) struct ControllerQuickSummary {
     pub action_sets: Vec<String>,
     pub active_action_set: Option<usize>,
     pub saved_layout: Option<ControllerSavedLayout>,
+    pub axes: Option<ControllerQuickAxes>,
 }
 
 pub(crate) const OVERVIEW_PADDLES: [&str; 4] = ["L4", "R4", "L5", "R5"];
@@ -145,6 +189,7 @@ pub(crate) enum ControllerOverviewAction {
     ToggleExtendedButtons(bool), // expected saved value
     OpenPaddle(usize, PaddleSource),
     OpenOverviewGyro,
+    ReviewAxis { field:ControllerAxisField, proof:Id, proposed:Option<u16> },
 }
 
 /// Which actual overview cell opened the existing rear-button editor.
@@ -242,6 +287,36 @@ pub(crate) fn overview_gyro_id(app_id: AppId) -> Id {
     quick_id(app_id, "gyro")
 }
 
+pub(crate) fn overview_axis_id(app_id:AppId,field:ControllerAxisField)->Id{
+    quick_id(app_id,"axis").with(field)
+}
+
+#[test]
+fn w34_axis_gain_geometry_and_proof_retire_old_draft() {
+    use client::pads::ScopedAxisTuning;
+    for s in [1.0,1.42,1.5] {
+        let row=overview_paint::overview_axis_row(40.0,380.0,200.0,s,true);
+        let rail=primitives::compute_sp_slider_geometry(row.control,0.0,s).track;
+        for value in [25,100,137,200] {
+            let x=rail.left()+rail.width()*(f32::from(value)-25.0)/175.0;
+            assert_eq!(gain_at(row.control,x,s),value);
+        }
+        let proof=Id::new("synthetic-axis-owner");
+        let scale=s.to_bits();
+        let draft=AxisDraft{proof,value:137,frame:4,card:row.card,scale,contact:Some(AxisContact::Mouse)};
+        assert!(draft.continuous(proof,5,row.card,scale));
+        assert!(!draft.continuous(Id::new("new-endpoint"),5,row.card,scale));
+        assert!(!draft.continuous(proof,6,row.card,scale));
+        assert!(!draft.continuous(proof,5,row.card.translate(vec2(0.0,1.0)),scale));
+        assert!(!draft.continuous(proof,5,row.card,1.25_f32.to_bits()));
+        let axes=ControllerQuickAxes{tuning:Some(ScopedAxisTuning::default()),proof:Some(proof),
+            reason:"Saved",pad_supported:false};
+        assert!(axes.value(ControllerAxisField::StickGain).is_some());
+        assert!(axes.value(ControllerAxisField::PadGain).is_none());
+        let total=overview_paint::overview_axes_height(s);
+        assert!((total-4.0*(row.card.height()+6.0*s)).abs()<0.01);
+    }
+}
 pub(crate) fn overview_extended_buttons_id(app_id: AppId) -> Id {
     quick_id(app_id, "extended-buttons")
 }
@@ -618,6 +693,339 @@ fn quick_control(
     visible.contains_rect(rect) && ui.clip_rect().contains_rect(rect) && !focus.moved && activated
 }
 
+// Only the draft is modified by the visible row. An exact proof from the
+// current scoped publication travels to the host's explicit review.
+#[derive(Clone,Copy)]
+struct AxisDraft {
+    proof:Id, value:u16, frame:u64, card:Rect, scale:u32, contact:Option<AxisContact>,
+}
+impl AxisDraft {
+    fn continuous(self,proof:Id,frame:u64,card:Rect,scale:u32)->bool{
+        self.proof==proof && self.card==card && self.scale==scale
+            && self.frame.checked_add(1)==Some(frame)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AxisContact { Mouse, Touch(egui::TouchDeviceId, egui::TouchId) }
+
+/// The slider may move across its whole track, but a release still belongs to
+/// the exact contact that started on the fully exposed widget. Ignore the
+/// pointer events egui duplicates alongside real touch events.
+fn axis_contact_edges(events:&[egui::Event],rect:Rect,prior:Option<AxisContact>,may_begin:bool)
+    ->(Option<AxisContact>,Option<egui::Pos2>,Option<egui::Pos2>){
+    use egui::{Event,PointerButton,TouchPhase};
+    let touch=matches!(prior,Some(AxisContact::Touch(..)))
+        || events.iter().any(|event|matches!(event,Event::Touch{..}));
+    let mut held=prior;
+    let mut position=None;
+    let mut release=None;
+    for event in events{
+        let (contact,phase,pos)=match *event{
+            Event::WindowFocused(false)=>return (None,None,None),
+            Event::Touch{device_id,id,phase,pos,..}=>(AxisContact::Touch(device_id,id),phase,pos),
+            Event::PointerButton{pos,button:PointerButton::Primary,pressed,..} if !touch=>
+                (AxisContact::Mouse,if pressed{TouchPhase::Start}else{TouchPhase::End},pos),
+            Event::PointerMoved(pos) if !touch && held==Some(AxisContact::Mouse)=>
+                (AxisContact::Mouse,TouchPhase::Move,pos),
+            Event::PointerGone if !touch && held.is_some()=>return (None,None,None),
+            _=>continue,
+        };
+        if !rect.contains(pos){return (None,None,None);}
+        match phase{
+            TouchPhase::Start if may_begin&&held.is_none()&&release.is_none()=>{
+                held=Some(contact);position=Some(pos);
+            }
+            TouchPhase::Move if held==Some(contact)=>{position=Some(pos);}
+            TouchPhase::End if prior==Some(contact)&&held==Some(contact)&&release.is_none()=>{
+                held=None;release=Some(pos);
+            }
+            _=>return (None,None,None),
+        }
+    }
+    (held,position,release)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct AxisReviewWitness { frame:u64, card:Rect, proof:Id, proposed:Option<u16> }
+
+fn axis_review_witness_id(ui:&Ui,id:Id)->Id{
+    id.with(("axis-review-witness",ui.ctx().viewport_id()))
+}
+pub(crate) fn axis_review_input_live(ui:&Ui)->bool{
+    ui.is_enabled() && ui.is_visible() && ui.opacity()>=0.99
+        && crate::bigpicture::handoff::focused(ui.ctx())
+        && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
+}
+
+/// A paint-time intent on a particular card is not a reusable review token.
+pub(crate) fn take_overview_axis_witness(
+    ui:&Ui,app:AppId,field:ControllerAxisField,proof:Id,proposed:Option<u16>,card:Rect,
+)->bool{
+    let key=axis_review_witness_id(ui,overview_axis_id(app,field));
+    let observed=ui.ctx().data_mut(|d|{
+        let value=d.get_temp::<AxisReviewWitness>(key);
+        d.remove::<AxisReviewWitness>(key);
+        value
+    });
+    axis_review_input_live(ui) && ui.clip_rect().contains_rect(card)
+        && observed==Some(AxisReviewWitness{frame:ui.ctx().cumulative_frame_nr(),card,proof,proposed})
+}
+fn gain_at(rect:Rect, x:f32, s:f32)->u16{
+    let track=primitives::compute_sp_slider_geometry(rect,0.0,s).track;
+    if track.width()<=0.0||!x.is_finite(){return 25;}
+    (25.0+((x-track.left())/track.width()).clamp(0.0,1.0)*175.0).round() as u16
+}
+#[allow(clippy::too_many_arguments)]
+fn draw_overview_axis(
+    ui:&Ui,focus:&mut Focus,clip:Rect,app:AppId,field:ControllerAxisField,
+    axes:ControllerQuickAxes,left:f32,width:f32,y:f32,s:f32,can_edit:bool,
+)->Option<ControllerOverviewAction>{
+    let row=overview_paint::overview_axis_row(left,width,y,s,field.is_gain());
+    let id=overview_axis_id(app,field);
+    let slot=id.with("review-draft");
+    let p=ui.painter().with_clip_rect(row.card.intersect(clip));
+    let value=axes.value(field).map(|t|field.saved(t));
+    let enabled=can_edit&&ui.is_enabled()&&value.is_some()&&row.control.width()>=paint::MIN_HIT_TARGET_PX;
+    let fully_visible=row.card.is_finite()&&row.card.is_positive()
+        && clip.contains_rect(row.card)&&ui.clip_rect().contains_rect(row.card);
+    let frame=ui.ctx().cumulative_frame_nr();
+    let scale=s.to_bits();
+    let live=enabled&&fully_visible&&axis_review_input_live(ui);
+    let old=ui.ctx().data(|d|d.get_temp::<AxisDraft>(slot));
+    let mut shown=value;
+    let mut action=None;
+    if enabled{
+        let proof=axes.proof.expect("a usable axis has a proof");
+        let saved=value.unwrap_or(0);
+        let mut draft=AxisDraft{proof,value:saved,frame,card:row.card,scale,contact:None};
+        let continuous=old.is_some_and(|old|old.continuous(proof,frame,row.card,scale));
+        if let Some(old)=old.filter(|_|continuous){
+            if focus.current==Some(id)||focus.direction_source_id()==Some(id)||old.contact.is_some(){
+                draft.value=old.value;draft.contact=old.contact;
+            }
+        }
+        let delta=if live&&continuous&&field.is_gain()&&focus.direction_source_id()==Some(id){
+            match focus.last_dir{Some(Dir::Left)=>-1,Some(Dir::Right)=>1,_=>0}
+        }else{0};
+        if delta!=0{
+            focus.redirect_direction(id);
+            draft.value=(i32::from(draft.value)+delta).clamp(25,200) as u16;
+        }
+        if field.is_gain(){focus.mark_steppable(id);}
+        // The separate pointer response owns the only actual touch target.
+        // Take a visible directed A before the focus-only registration,
+        // which would otherwise treat any A as a clipped-page reveal.
+        let pad_activate=live&&focus.controller_press_on(id)&&!focus.moved&&focus.last_dir.is_none();
+        if pad_activate{focus.take_press();}
+        focus.item(ui,id,row.card,Rect::NOTHING,Place::Page);
+        if live {
+            let response=ui.interact(row.control,id.with((proof,"axis-touch")),
+                if field.is_gain(){egui::Sense::click_and_drag()}else{egui::Sense::click()});
+            let owns=response.enabled()&&response.rect==row.control&&response.interact_rect==row.control;
+            let primary=egui::PointerButton::Primary;
+            let allow_contact=owns&&continuous&&!focus.moved&&!pad_activate&&focus.last_dir.is_none();
+            let begin=allow_contact&&(response.is_pointer_button_down_on()||response.clicked_by(primary));
+            let (pointer_busy,(held,position,release))=ui.input(|i|{
+                let busy=i.pointer.primary_pressed()||i.pointer.primary_down()||i.pointer.primary_released()
+                    || i.events.iter().any(|e|matches!(e,egui::Event::Touch{..}));
+                let edges=if allow_contact{axis_contact_edges(&i.events,row.control,draft.contact,begin)}
+                    else{(None,None,None)};
+                (busy,edges)
+            });
+            draft.contact=held;
+            if let Some(pos)=release.or(position){
+                focus.current=Some(id);focus.by_pointer=true;
+                if field.is_gain(){draft.value=gain_at(row.control,pos.x,s);}
+            }
+            if release.is_some()&&(response.clicked_by(primary)||response.drag_stopped()){
+                action=Some(ControllerOverviewAction::ReviewAxis{field,proof,
+                    proposed:Some(if field.is_gain(){draft.value}else{1-saved})});
+            }
+            if action.is_none()&&continuous&&pad_activate&&!pointer_busy{
+                action=Some(ControllerOverviewAction::ReviewAxis{field,proof,
+                    proposed:if field.is_gain(){(draft.value!=saved).then_some(draft.value)}else{Some(1-saved)}});
+            }
+            if focus.current!=Some(id)&&draft.contact.is_none(){draft.value=saved;}
+            if action.is_some(){ui.ctx().data_mut(|d|d.remove::<AxisDraft>(slot));}
+            else{ui.ctx().data_mut(|d|d.insert_temp(slot,draft));}
+            shown=Some(draft.value);
+        }else{
+            // A later reappearance, changed scope or clipped row cannot
+            // conclude a gesture begun before this exposure.
+            ui.ctx().data_mut(|d|d.remove::<AxisDraft>(slot));
+        }
+        if focus.current==Some(id)&&row.card.intersect(clip).is_positive(){
+            focus.ring_around_clipped(row.card,2.0*s,clip);
+        }
+        if row.card.intersect(clip).is_positive(){paint::qa_record_control(&p,row.card.intersect(clip),field.title());}
+    }else{
+        ui.ctx().data_mut(|d|d.remove::<AxisDraft>(slot));
+        if focus.current==Some(id){
+            focus.take_press();
+            focus.redirect_direction(edit_layout_id(app));
+        }
+        if row.card.intersect(clip).is_positive() && value.is_none(){
+            ui.interact(row.card.intersect(clip),id.with("disabled-reason"),egui::Sense::hover())
+                .on_hover_text(axes.reason(field));
+        }
+    }
+    let ink=if enabled{SpPalette::HIGH_EMPHASIS}else{SpPalette::GREYNEUTRAL_11};
+    p.rect_filled(row.card,paint::radius(2.0*s),egui::Color32::from_rgb(35,38,46));
+    paint::line(&p,pos2(row.label.left(),row.label.top()+2.0*s),Align2::LEFT_TOP,
+        field.title(),w::font(16.0*s),ink,row.label.width());
+    let caption=if !enabled&&value.is_none(){axes.reason(field).to_owned()}
+        else if let Some(value)=shown{if field.is_gain(){format!("{value}%")}
+            else if value!=0{t!("On").into()}else{t!("Off").into()}}
+        else{t!("Unavailable").into()};
+    paint::line(&p,pos2(row.label.right(),row.label.bottom()-1.0*s),Align2::RIGHT_BOTTOM,
+        &caption,w::font(14.0*s),ink,row.label.width());
+    if field.is_gain(){
+        if let Some(gain)=shown{
+            primitives::paint_sp_slider_control(&p,row.control,(f32::from(gain)-25.0)/175.0,None,
+                enabled&&focus.current==Some(id),false,s,true,None);
+        }else{
+            let rail=primitives::compute_sp_slider_geometry(row.control,0.0,s).track;
+            p.rect_filled(rail,paint::radius(3.0*s),SpPalette::GREYNEUTRAL_5);
+        }
+    }else{
+        let track=primitives::toggle_track_rect(row.control,s);
+        if let Some(value)=shown{primitives::sp_toggle(&p,track,value!=0,enabled&&focus.current==Some(id),
+            if value!=0{1.0}else{0.0},s);}
+        else{p.rect_filled(track,paint::radius(track.height()/2.0),SpPalette::GREYNEUTRAL_5);}
+    }
+    let witness=axis_review_witness_id(ui,id);
+    ui.ctx().data_mut(|d|{
+        if let Some(ControllerOverviewAction::ReviewAxis{proof,proposed,..})=action{
+            d.insert_temp(witness,AxisReviewWitness{frame,card:row.card,proof,proposed});
+        }else{
+            d.remove::<AxisReviewWitness>(witness);
+        }
+    });
+    action
+}
+
+#[test]
+fn w34_overview_axis_real_pointer_and_pad_only_emit_scoped_review() {
+    use egui::{Event,Modifiers,PointerButton};
+    use ControllerAxisField as Field;
+    use ControllerOverviewAction as Action;
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(800.0,600.0));
+    let proof=Id::new("synthetic-axis-proof");
+    let axes=ControllerQuickAxes{tuning:Some(client::pads::ScopedAxisTuning::default()),
+        proof:Some(proof),reason:"Saved",pad_supported:true};
+    let row=overview_paint::overview_axis_row(60.0,500.0,100.0,1.0,true);
+    let rail=primitives::compute_sp_slider_geometry(row.control,0.0,1.0).track;
+    let target=pos2(rail.left()+rail.width()*112.0/175.0,rail.center().y);
+    let pointer=|pressed|Event::PointerButton{pos:target,button:PointerButton::Primary,pressed,
+        modifiers:Modifiers::NONE};
+    let ctx=egui::Context::default();
+    let mut focus=Focus::default();
+    let mut time=1.0;
+    let mut frame=|field,axes,dir,press,events,clip|{
+        time+=0.05;
+        let mut action=None;
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(time),events,
+            ..Default::default()},|ui|{
+            focus.begin(ui,dir,press);
+            action=draw_overview_axis(ui,&mut focus,clip,42,field,axes,60.0,500.0,100.0,1.0,true);
+            if let Some(Action::ReviewAxis{field,proof,proposed})=action{
+                let card=overview_paint::overview_axis_row(60.0,500.0,100.0,1.0,field.is_gain()).card;
+                assert!(take_overview_axis_witness(ui,42,field,proof,proposed,card));
+                assert!(!take_overview_axis_witness(ui,42,field,proof,proposed,card));
+            }
+        });
+        out.textures_delta.clear();
+        action
+    };
+    assert_eq!(frame(Field::StickGain,axes,None,false,vec![],screen),None);
+    assert_eq!(frame(Field::StickGain,axes,None,false,vec![Event::PointerMoved(target),pointer(true)],screen),None);
+    assert_eq!(frame(Field::StickGain,axes,None,false,vec![pointer(false)],screen),
+        Some(Action::ReviewAxis{field:Field::StickGain,proof,proposed:Some(137)}));
+    // New presentation is required before another interaction. A changed
+    // owner/endpoint proof while held cannot confirm its replacement.
+    assert_eq!(frame(Field::StickGain,axes,None,false,vec![],screen),None);
+    assert_eq!(frame(Field::StickGain,axes,None,false,vec![Event::PointerMoved(target),pointer(true)],screen),None);
+    let replacement=ControllerQuickAxes{proof:Some(Id::new("new-proof")),..axes};
+    assert_eq!(frame(Field::StickGain,replacement,None,false,vec![pointer(false)],screen),None);
+    assert_eq!(frame(Field::StickGain,replacement,None,false,vec![],screen),None);
+    let cropped=Rect::from_min_max(screen.min,pos2(screen.right(),row.control.top()+1.0));
+    assert_eq!(frame(Field::StickGain,replacement,None,true,vec![],cropped),None);
+    // Restore, then horizontal steps are purely draft edits, not writes or
+    // review submissions. A later directed press opens exactly one review.
+    assert_eq!(frame(Field::StickGain,replacement,None,false,vec![],screen),None);
+    for _ in 0..37{
+        assert_eq!(frame(Field::StickGain,replacement,Some(Dir::Right),false,vec![],screen),None);
+    }
+    assert_eq!(frame(Field::StickGain,replacement,None,true,vec![],screen),
+        Some(Action::ReviewAxis{field:Field::StickGain,proof:replacement.proof.unwrap(),proposed:Some(137)}));
+
+    for field in [Field::PadGain,Field::StickInvert,Field::PadInvert]{
+        assert_eq!(frame(field,axes,None,false,vec![],screen),None);
+        assert_eq!(frame(field,axes,None,false,vec![Event::PointerMoved(target),pointer(true)],screen),None);
+        assert_eq!(frame(field,axes,None,false,vec![pointer(false)],screen),
+            Some(Action::ReviewAxis{field,proof,proposed:Some(if field.is_gain(){137}else{1})}));
+    }
+    let blocked=ControllerQuickAxes::blocked("No source layout");
+    assert_eq!(frame(Field::PadInvert,blocked,None,true,vec![],screen),None);
+}
+
+#[test]
+fn w34_axis_touch_keeps_its_contact_even_on_a_long_slider_drag(){
+    use egui::{Event,TouchDeviceId,TouchId,TouchPhase};
+    let rect=Rect::from_min_size(pos2(20.0,20.0),vec2(520.0,50.0));
+    let from=pos2(200.0,45.0);
+    let to=pos2(430.0,45.0);
+    let touch=|id,phase,pos|Event::Touch{device_id:TouchDeviceId(1),id:TouchId(id),phase,pos,force:None};
+    let (held,pos,release)=axis_contact_edges(&[touch(7,TouchPhase::Start,from)],rect,None,true);
+    assert!(held==Some(AxisContact::Touch(TouchDeviceId(1),TouchId(7))));
+    assert_eq!((pos,release),(Some(from),None));
+    let moved=axis_contact_edges(&[touch(7,TouchPhase::Move,to)],rect,held,false);
+    assert!(moved==(held,Some(to),None)); // No tap-only distance clamp for a slider.
+    assert!(axis_contact_edges(&[touch(7,TouchPhase::End,to)],rect,held,false)==(None,None,Some(to)));
+    assert!(axis_contact_edges(&[touch(8,TouchPhase::End,to)],rect,held,false)==(None,None,None));
+    assert!(axis_contact_edges(&[touch(7,TouchPhase::Cancel,to)],rect,held,false)==(None,None,None));
+    assert!(axis_contact_edges(&[touch(8,TouchPhase::Start,from),touch(7,TouchPhase::End,to)],
+        rect,held,true)==(None,None,None));
+    assert!(axis_contact_edges(&[touch(7,TouchPhase::End,pos2(600.0,45.0))],
+        rect,held,false)==(None,None,None));
+    assert!(axis_contact_edges(&[Event::WindowFocused(false),touch(7,TouchPhase::End,to)],
+        rect,held,false)==(None,None,None));
+    assert!(axis_contact_edges(&[touch(7,TouchPhase::End,to)],rect,None,false)==(None,None,None));
+}
+
+#[test]
+fn w34_axis_review_witness_rejects_stale_or_discarded_draw(){
+    use ControllerAxisField as Field;
+    let ctx=egui::Context::default();
+    ctx.options_mut(|o|o.max_passes=std::num::NonZeroUsize::new(2).unwrap());
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(800.0,600.0));
+    let row=overview_paint::overview_axis_row(60.0,500.0,100.0,1.0,true);
+    let proof=Id::new("synthetic-axis-witness");
+    let mut passes=0;
+    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+        passes+=1;
+        let key=axis_review_witness_id(ui,overview_axis_id(42,Field::StickGain));
+        let actual=AxisReviewWitness{frame:ui.ctx().cumulative_frame_nr(),card:row.card,proof,proposed:Some(137)};
+        if ui.ctx().current_pass_index()==0{
+            ui.ctx().data_mut(|d|d.insert_temp(key,AxisReviewWitness{frame:actual.frame.wrapping_sub(1),..actual}));
+            assert!(!take_overview_axis_witness(ui,42,Field::StickGain,proof,Some(137),row.card));
+            ui.ctx().data_mut(|d|d.insert_temp(key,actual));
+            assert!(!take_overview_axis_witness(ui,42,Field::StickGain,proof,Some(138),row.card));
+            ui.ctx().request_discard("synthetic stale axis review");
+        }
+        ui.ctx().data_mut(|d|d.insert_temp(key,actual));
+        assert!(!take_overview_axis_witness(ui,42,Field::StickGain,proof,Some(137),row.card));
+    });
+    out.textures_delta.clear();
+    assert_eq!(passes,2);
+}
+
+fn overview_axis_note(p:&egui::Painter,width:f32,s:f32)->std::sync::Arc<egui::Galley>{
+    p.layout(t!("Saved for this controller and game copy; output is not confirmed.").to_owned(),
+        w::font(14.0*s),SpPalette::GREYNEUTRAL_11,width.max(1.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_overview_quick(
     ui: &Ui, focus: &mut Focus, clip: Rect, model: &ControllerOverviewModel<'_>,
@@ -746,7 +1154,20 @@ fn draw_overview_quick(
         vec![marker + vec2(-6.0 * s,-3.0 * s), marker + vec2(6.0 * s,-3.0 * s),
              marker + vec2(0.0,4.0 * s)], SpPalette::GREYNEUTRAL_11, egui::Stroke::NONE,
     ));
-    y + card_h + 16.0 * s
+    y += card_h + 16.0 * s;
+    if let Some(axes)=quick.axes{
+        for field in ControllerAxisField::ALL {
+            if let Some(next)=draw_overview_axis(ui,focus,clip,model.app_id,field,axes,left,width,y,s,model.can_edit){
+                intent.get_or_insert(next);
+            }
+            y+=overview_paint::overview_axis_row(left,width,y,s,field.is_gain()).card.height()+6.0*s;
+        }
+        let note=overview_axis_note(&p,width,s);
+        let height=note.size().y+8.0*s;
+        p.galley(pos2(left,y),note,SpPalette::GREYNEUTRAL_11);
+        y+=height;
+    }
+    y
 }
 
 // Headless fixtures have no live, saved view preference.
@@ -800,6 +1221,8 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
             (4 / cols) as f32 * (rear_card_h + gap) + card_h + gap
         } else { 0.0 };
         pill_h + 12.0 * s + toggle_h + gap + rear_h + card_h + 16.0 * s
+            + quick.axes.map_or(0.0,|_|overview_paint::overview_axes_height(s)
+                + overview_axis_note(&p,section_w,s).size().y+8.0*s)
     } else { 0.0 };
     // sp_row_action expands the hit target to 44 physical points. Space the
     // actual rows by that amount too, so adjacent targets never cover one another.
@@ -1180,7 +1603,7 @@ mod tests {
             quick: Some(ControllerQuickSummary {
                 extended_buttons_enabled: true,
                 rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
-                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(2), saved_layout: None,
+                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(2), saved_layout: None, axes: None,
             }),
         };
         for (point, expected) in [
@@ -1259,7 +1682,7 @@ mod tests {
             device_preset_label: None, observed: None, layout_name: "Fixture layout",
             can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
             quick: Some(ControllerQuickSummary { extended_buttons_enabled: true, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
-                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0), saved_layout: None, }),
+                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0), saved_layout: None, axes: None, }),
         };
         for (target, expected) in [
             (overview_paddle_id(42, 2, false), Some(Action::OpenPaddle(2, PaddleSource::Binding))),
@@ -1297,7 +1720,7 @@ mod tests {
                 can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false,
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
                     extended_buttons_enabled: enabled, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
-                    gyro_mode: "Off", action_sets: ["Default","Combat","Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0), saved_layout: None,
+                    gyro_mode: "Off", action_sets: ["Default","Combat","Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0), saved_layout: None, axes: None,
                 }),
             };
             let ctx = egui::Context::default();
