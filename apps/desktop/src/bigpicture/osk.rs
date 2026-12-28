@@ -23,7 +23,7 @@ use steam_osk::wash::{
 };
 use steam_osk::{
     CANDIDATE_BAR_HEIGHT_CSS, EMOJI_CATEGORY_BAR_HEIGHT_CSS, EMOJI_CATEGORY_COUNT,
-    EMOJI_PANEL_HEIGHT_CSS, STEAM_OSK_SHIFT_LABEL_ALPHA, STEAM_SYMBOL_KEYS,
+    EmojiPanelLayout, EMOJI_PANEL_HEIGHT_CSS, STEAM_OSK_SHIFT_LABEL_ALPHA, STEAM_SYMBOL_KEYS,
     SteamOskShiftVisual, layout_candidate_bar, layout_emoji_panel, paint_candidate_bar,
     paint_emoji_panel_chrome, steam_osk_shift_style,
 };
@@ -96,7 +96,6 @@ const EMOJI_GRID: [[&str; 8]; 4] = [
 const EMOJI_COLS: usize = 8;
 const EMOJI_PAGE_CAPACITY: usize = 24; // viewport capacity, not inventory size
 const EMOJI_RECENT_CAPACITY: usize = 48;
-pub(super) const EMOJI_TEXT_SYMBOL_CATEGORY: usize = 3;
 const EMOJI_SYMBOL_CATEGORY: usize = 11;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,7 +129,7 @@ const EMOJI_FACES: &[EmojiItem] = &[
 fn emoji_catalog(category: usize) -> &'static [EmojiItem] {
     match category {
         // Plain Unicode text, not an account effect or an action that sends anything.
-        EMOJI_TEXT_SYMBOL_CATEGORY => &[EmojiItem("✨", "Sparkles"), EmojiItem("⭐", "Star"), EmojiItem("🔥", "Fire"),
+        EmojiPanelLayout::TEXT_SYMBOL_CATEGORY => &[EmojiItem("✨", "Sparkles"), EmojiItem("⭐", "Star"), EmojiItem("🔥", "Fire"),
             EmojiItem("💡", "Idea"), EMOJI_HEART],
         5 => EMOJI_FACES,
         6 => &[EmojiItem("⚽", "Ball"), EmojiItem("🎾", "Tennis"), EmojiItem("🏀", "Basketball"),
@@ -8341,10 +8340,10 @@ mod tests {
         state.focus.current = Some(SteamExtraPage::Emoji.entry_id());
         assert!(render(&mut state, 1.1, confirm).is_empty());
         assert!(render(&mut state, 1.2, OskInput::default()).is_empty());
-        state.focus.current = Some(emoji_category_id(EMOJI_TEXT_SYMBOL_CATEGORY));
+        state.focus.current = Some(emoji_category_id(EmojiPanelLayout::TEXT_SYMBOL_CATEGORY));
         // Category selection is navigation only, even with a competing Submit.
         assert!(render(&mut state, 1.3, OskInput { rt: true, ..confirm }).is_empty());
-        assert_eq!(state.steam_emoji_category, EMOJI_TEXT_SYMBOL_CATEGORY);
+        assert_eq!(state.steam_emoji_category, EmojiPanelLayout::TEXT_SYMBOL_CATEGORY);
         assert!(render(&mut state, 1.4, OskInput::default()).is_empty());
         let item = *state.emoji_items().last().unwrap();
         assert_eq!(item, EMOJI_HEART);
