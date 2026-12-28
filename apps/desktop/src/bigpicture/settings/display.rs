@@ -358,7 +358,15 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     let cal_status_text = refresh_calibration_subtitle(
         bp.settings.panel_cal_cache.as_ref().and_then(|(_, status)| status.as_ref()),
     );
-    let refresh_note = panel_refresh_note(cal_status_text, request, live_mode.as_deref());
+    let refresh_managed = panel_refresh_readback_managed();
+    let refresh_ready = panel_refresh_edit_ready(request, refresh_managed, live_mode.as_deref());
+    let mut refresh_note = panel_refresh_note(cal_status_text, request, live_mode.as_deref());
+    if !refresh_ready {
+        refresh_note.push_str("\n");
+        refresh_note.push_str(t!("Display update in progress; try again."));
+    }
+    let refresh_wake = current_wake_epoch();
+    let rates = [panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120];
     let mut out = vec![
         Row::ColorPreview {
             params: preview_params,
@@ -369,10 +377,24 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
             t!("Refresh rate"),
             &refresh_note,
             saved_rate.map(refresh_rate_label).unwrap_or_else(|| t!("Unknown").to_owned()),
-            request.is_some() || selected_rate == Some(0),
-            request.is_some() || selected_rate == Some(1),
-            menu_step([panel_refresh::OdinRefreshRate::Hz60, panel_refresh::OdinRefreshRate::Hz120].map(refresh_rate_label),
-                selected_rate, |bp, f, _, change| {
+            !refresh_ready || selected_rate == Some(0),
+            !refresh_ready || selected_rate == Some(1),
+            if !refresh_ready {
+                step_act(|_, _, _, _| {})
+            } else {
+                // A new wake/transaction invalidates an open review even if the
+                // visible saved value has returned to the same number.
+                keyed_menu_step(rates.iter().map(|&rate| (
+                    format!("panel-refresh:{rate:?}:{refresh_wake}:{readback_after:?}"),
+                    refresh_rate_label(rate).to_owned(),
+                )), selected_rate, move |bp, f, ctx, change| {
+                let (pending, latest_after) = panel_change_snapshot();
+                if current_wake_epoch() != refresh_wake || latest_after != readback_after
+                    || !panel_refresh_edit_ready(pending, panel_refresh_readback_managed(),
+                        panel_mode_readback(ctx, pending.is_none(), latest_after).as_deref()) {
+                    f.actions.push(Action::Toast(t!("Display update in progress; try again.").into()));
+                    return;
+                }
                 let cur = panel_refresh::PanelRefreshStore::global()
                     .lock()
                     .map(|s| s.baseline())
@@ -386,10 +408,12 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     panel_refresh::OdinRefreshRate::Hz120,
                 ];
                 let idx = rates.iter().position(|r| *r == cur).unwrap_or(1);
+                if selected_rate != Some(idx) { return; }
                 let next = rates[change.index(rates.len(), idx)];
                 if f.app.demo || next == cur { return; }
                 spawn_panel_refresh(f,next);
-            }),
+            })
+            },
         ),
         choice(
             "disp-color-preset",
@@ -707,9 +731,9 @@ pub(super) fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
     )
 }
 
-pub(super) const RESOLUTION_PRESETS: [crate::app::ResolutionPreset; 6] = {
+pub(super) const RESOLUTION_PRESETS: [crate::app::ResolutionPreset; 10] = {
     use crate::app::ResolutionPreset::*;
-    [Default, Hd, Wxga, FullHd, Qhd, Uhd]
+    [Default, FullHd, HdPlus, Hd, Sd576, Sd450, Sd360, Wxga, Qhd, Uhd]
 };
 
 pub(super) fn resolution_label(preset: crate::app::ResolutionPreset, game: bool) -> &'static str {
@@ -717,6 +741,10 @@ pub(super) fn resolution_label(preset: crate::app::ResolutionPreset, game: bool)
     match preset {
         Default if game => t!("Default"),
         Default => t!("Native"),
+        Sd360 => "640 × 360",
+        Sd450 => "800 × 450",
+        Sd576 => "1024 × 576",
+        HdPlus => "1600 × 900",
         Hd => t!("1280 × 720"),
         Wxga => t!("1280 × 800"),
         FullHd => t!("1920 × 1080"),
@@ -735,7 +763,11 @@ fn save_game_resolution_cap(path: &std::path::Path, preset: crate::app::Resoluti
         apply_resolution_to_internal: false };
     let json = serde_json::to_string_pretty(&cap)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    display_ergonomics::save_json_atomic_private(path, &json)
+    display_ergonomics::save_json_atomic_private(path, &json)?;
+    if crate::app::read_game_resolution_cap(path)?!=Some((preset,false)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"game cap readback mismatch"));
+    }
+    Ok(())
 }
 
 fn saved_game_resolution_cap_note(preset: crate::app::ResolutionPreset) -> &'static str {
@@ -747,20 +779,53 @@ fn saved_game_resolution_cap_note(preset: crate::app::ResolutionPreset) -> &'sta
 }
 
 pub(super) fn resolution_choice(prefs: crate::app::DisplayResolutionPrefs, game: bool) -> Row {
-    // Only the saved game-buffer cap uses curated presets. The physical
-    // resolution row has its own exact-output mode enumerator.
-    if !game { return choice("disp-resolution",t!("Resolution"),t!("Managed external output is unavailable or read-only."),
-        t!("Unavailable").to_owned(),true,true,step_act(|_,_,_,_| {})); }
+    resolution_choice_with_output(prefs,game,None)
+}
+
+/// The current advertised, verified external output is the only native
+/// geometry available here. Neither an internal-panel assumption nor a game
+/// cap is a proof of a supported physical mode.
+fn game_cap_choices(snap:Option<&dock_profile::ModeSnapshot>) -> Vec<(crate::app::ResolutionPreset,String,String)> {
+    use crate::app::ResolutionPreset::*;
+    let physical=snap.filter(|s|managed_mode_ready(s)).and_then(|s|s.current);
+    let recommended=physical.and_then(|m|RESOLUTION_PRESETS.iter().copied()
+        .find(|p|p.dimensions()==Some((m.width,m.height))));
+    let mut order=RESOLUTION_PRESETS.to_vec();
+    if let Some(p)=recommended {
+        order.retain(|x|*x!=p);
+        order.insert(1,p);
+    }
+    order.into_iter().map(|preset|{
+        let extra=matches!(preset,Wxga|Qhd|Uhd)&&Some(preset)!=recommended;
+        let key=format!("game-cap:{}{}",if extra{"extra:"}else{""},preset.wire().unwrap_or("default"));
+        let label=match (preset,physical) {
+            (Default,Some(m))=>format!("{} ({} × {})",t!("Native"),m.width,m.height),
+            _ if Some(preset)==recommended=>format!("{} ({})",resolution_label(preset,true),t!("Recommended")),
+            _=>resolution_label(preset,true).to_owned(),
+        };
+        (preset,key,label)
+    }).collect()
+}
+
+fn resolution_choice_with_output(prefs: crate::app::DisplayResolutionPrefs, game: bool,
+    snap:Option<&dock_profile::ModeSnapshot>) -> Row {
+    // Physical mode selection remains a separate exact-output enumerator.
+    if !game {return choice("disp-resolution",t!("Resolution"),t!("Managed external output is unavailable or read-only."),
+        t!("Unavailable").to_owned(),true,true,step_act(|_,_,_,_| {}));}
     let current=prefs.game_max;
-    let idx=RESOLUTION_PRESETS.iter().position(|p| *p == current).unwrap_or(0);
+    let entries=game_cap_choices(snap);
+    let options:Vec<_>=entries.iter().map(|(p,_,_)|*p).collect();
+    let idx=options.iter().position(|p|*p==current).unwrap_or(0);
     choice("disp-max-game-resolution",t!("Maximum Game Resolution"),saved_game_resolution_cap_note(current),
-        resolution_label(current,true).to_owned(),idx==0,idx+1==RESOLUTION_PRESETS.len(),
-        menu_step(RESOLUTION_PRESETS.map(|p| resolution_label(p,true)),Some(idx),move |_,f,_,change| {
-            let prefs=&mut f.app.prefs.display_resolution;
-            let next=change.item(&RESOLUTION_PRESETS,prefs.game_max);
+        resolution_label(current,true).to_owned(),idx==0,idx+1==options.len(),
+        keyed_menu_step(entries.into_iter().map(|(_,key,label)|(key,label)),Some(idx),move |bp,f,ctx,change| {
+            if f.app.demo || f.app.exiting || f.app.prefs.display_resolution.game_max!=current
+                || (bp.is_steam_skin() && (!listed_dropdown_root(bp)||!crate::bigpicture::handoff::focused(ctx))) {return;}
+            let next=change.item(&options,current);
+            if next==current {return;} // same selection, Cancel and out-of-range never write
             let path=client::store::config_dir().join("display_max_resolution.json");
             match save_game_resolution_cap(&path,next) {
-                Ok(())=>prefs.game_max=next,
+                Ok(())=>f.app.prefs.display_resolution.game_max=next,
                 Err(_)=>f.actions.push(Action::Toast(t!("Could not save the game resolution limit.").into())),
             }
         }))
@@ -852,7 +917,7 @@ pub(super) fn display_resolution_rows(prefs: crate::app::DisplayResolutionPrefs,
     let step = if available { physical_mode_step(snap) } else { step_act(|_,_,_,_| {}) };
     let mode = choice("disp-resolution", t!("Resolution"), note, physical_resolution_value(snap),
         !available, !available, step);
-    [auto, mode, resolution_choice(prefs, true)]
+    [auto, mode, resolution_choice_with_output(prefs, true, Some(snap))]
 }
 
 
@@ -1119,24 +1184,53 @@ mod resolution_contract_tests {
     fn w23_global_resolution_cap_is_saved_scope_not_live_buffer() {
         use crate::app::ResolutionPreset::*;
         assert_eq!(saved_game_resolution_cap_note(Default), t!("No global game resolution cap. Per-game settings take priority."));
-        for preset in [Hd, Wxga, FullHd, Qhd, Uhd] {
+        for preset in [Sd360,Sd450,Sd576,Hd,Wxga,HdPlus,FullHd,Qhd,Uhd] {
             assert_eq!(saved_game_resolution_cap_note(preset), t!("Saved external-display cap. Per-game overrides and internal-display permission take priority."));
         }
         assert_eq!(resolution_label(Default, true), t!("Default"));
         assert_eq!(resolution_label(Default, false), t!("Native"));
     }
     #[test]
+    fn w40_game_cap_catalog_uses_verified_output_only_and_all_curated_values() {
+        use crate::app::ResolutionPreset::*;
+        let native=dock_profile::OutputMode{width:1920,height:1080,mhz:60000};
+        let mut snap=dock_profile::ModeSnapshot{generation:1,connector:"DP-1".into(),current:Some(native),
+            modes:vec![native],automatic:true,ticket:None,phase:dock_profile::ModePhase::Idle,remaining_ms:0,detail:String::new()};
+        let choices=game_cap_choices(Some(&snap));
+        assert_eq!(choices.len(),10);
+        assert_eq!(choices[0].0,Default);
+        assert!(choices[0].2.contains("1920 × 1080"));
+        assert_eq!(choices[1].0,FullHd);
+        assert!(choices[1].2.contains(t!("Recommended")));
+        assert_eq!(choices.iter().map(|e|e.0).collect::<Vec<_>>(),RESOLUTION_PRESETS);
+        snap.connector="DSI-1".into(); // no verified managed native output proof
+        let choices=game_cap_choices(Some(&snap));
+        assert_eq!(choices[0].2,t!("Default"));
+        assert!(!choices.iter().any(|e|e.2.contains(t!("Recommended"))));
+        assert!(choices.iter().any(|e|e.0==Sd360 && e.1=="game-cap:640x360"));
+    }
+
+    #[test]
     fn launch_contract_keeps_default_absent_and_never_overrides_internal_panel() {
-        let dir = std::env::temp_dir().join(format!("aurora-slot07-cap-{}", std::process::id()));
-        let path = dir.join("display_max_resolution.json");
-        for (p, value) in RESOLUTION_PRESETS.into_iter().zip([None, Some("1280x720"), Some("1280x800"),
-            Some("1920x1080"), Some("2560x1440"), Some("3840x2160")]) {
-            save_game_resolution_cap(&path, p).unwrap();
-            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(doc, serde_json::json!({"resolution_override": value, "apply_resolution_to_internal": false}));
+        use crate::app::ResolutionPreset::*;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("display_max_resolution.json");
+        let expected=[(Default,None),(FullHd,Some("1920x1080")),(HdPlus,Some("1600x900")),
+            (Hd,Some("1280x720")),(Sd576,Some("1024x576")),(Sd450,Some("800x450")),
+            (Sd360,Some("640x360")),(Wxga,Some("1280x800")),(Qhd,Some("2560x1440")),(Uhd,Some("3840x2160"))];
+        assert_eq!(RESOLUTION_PRESETS,expected.map(|(preset,_)|preset));
+        assert_eq!(crate::app::read_game_resolution_cap(&path).unwrap(),None);
+        for (preset,value) in expected {
+            assert_eq!(preset.wire(),value);
+            if let Some(wire)=value {assert_eq!(crate::app::ResolutionPreset::from_wire(wire),Some(preset));}
+            save_game_resolution_cap(&path,preset).unwrap();
+            let doc:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(doc,serde_json::json!({"resolution_override":value,"apply_resolution_to_internal":false}));
+            assert_eq!(crate::app::read_game_resolution_cap(&path).unwrap(),Some((preset,false)));
         }
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::remove_dir(dir);
+        // Restoring Default does not preserve a stale finite backing value.
+        save_game_resolution_cap(&path,Default).unwrap();
+        assert_eq!(crate::app::read_game_resolution_cap(&path).unwrap(),Some((Default,false)));
     }
 }
 
@@ -1644,6 +1738,17 @@ fn panel_refresh_note(calibration: &str, request: Option<panel_refresh::OdinRefr
     }
 }
 
+fn panel_refresh_readback_managed() -> bool {
+    #[cfg(target_os = "linux")]
+    { dock_profile::live_dock_session() }
+    #[cfg(not(target_os = "linux"))]
+    { false }
+}
+
+fn panel_refresh_edit_ready(request: Option<panel_refresh::OdinRefreshRate>, managed: bool, live: Option<&str>) -> bool {
+    request.is_none() && (!managed || live.is_some())
+}
+
 fn panel_mode_readback(ctx: &egui::Context, no_request: bool, readback_after: Option<Instant>) -> Option<String> {
     #[cfg(target_os = "linux")]
     if no_request && dock_profile::live_dock_session() {
@@ -1699,7 +1804,7 @@ pub(super) fn spawn_panel_refresh(f: &Frame, rate: panel_refresh::OdinRefreshRat
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Default)]
 struct OutputCache {
     pending: bool,
@@ -1710,17 +1815,64 @@ struct OutputCache {
     notice: Option<String>,
 }
 
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct OutputObservation {
+    at: Instant,
+    began: Instant,
+    wake_epoch: u64,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl OutputCache {
+    fn observation(&self, now: Instant, wake_epoch: u64, readback_after: Option<Instant>) -> Option<OutputObservation> {
+        let (at, began) = (self.at?, self.began?);
+        (!self.pending && self.wake_epoch == wake_epoch && began <= at
+            && now.checked_duration_since(at).is_some_and(|age| age <= Duration::from_secs(6))
+            && readback_after.is_none_or(|after| began >= after))
+            .then_some(OutputObservation { at, began, wake_epoch })
+    }
+
+    fn matching_output(&self, id: &display_ergonomics::live_output::Identity)
+        -> Option<&display_ergonomics::live_output::Output>
+    {
+        // A name alone is not a persistent external target. Do not accept a
+        // duplicate connector, even if one entry matched the old receipt.
+        if id.0 != "DSI-1" && !id.stable_external() { return None; }
+        let mut matching = self.outputs.iter().filter(|output| output.id.0 == id.0);
+        let output = matching.next()?;
+        (&output.id == id && matching.next().is_none() && output.mode.is_some()).then_some(output)
+    }
+
+    fn accepts(&self, change: &OutputPropertyEdit, now: Instant, wake_epoch: u64, readback_after: Option<Instant>) -> bool {
+        use display_ergonomics::live_output::{Property, ROTATIONS};
+        if self.observation(now, wake_epoch, readback_after) != Some(change.observation) { return false; }
+        let Some(output) = self.matching_output(&change.id) else { return false; };
+        if output.mode != Some(change.mode) || change.old.read(output) != Some(change.old) { return false; }
+        match (change.old, change.new) {
+            (Property::Rotation(_), Property::Rotation(next)) => ROTATIONS.contains(&next),
+            (Property::Vrr(_), Property::Vrr(_)) => output.vrr_capable,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+struct OutputPropertyEdit {
+    observation: OutputObservation,
+    id: display_ergonomics::live_output::Identity,
+    mode: (u32, u32, u32),
+    old: display_ergonomics::live_output::Property,
+    new: display_ergonomics::live_output::Property,
+}
+
 #[cfg(target_os = "linux")]
-fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
-    display_ergonomics::live_output::Identity,
-    display_ergonomics::live_output::Property,
-    display_ergonomics::live_output::Property,
-)>) {
+fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<OutputPropertyEdit>) {
     use display_ergonomics::live_output;
     let key = Id::unique("display-live-output-snapshot");
     let began = Instant::now();
     let wake_epoch = current_wake_epoch();
-    let (_, readback_after) = panel_change_snapshot();
+    let (panel_request, readback_after) = panel_change_snapshot();
     let start = ctx.data_mut(|d| {
         // Keep output snapshots and explicit VRR/rotation changes outside the
         // image policy's apply/readback window.
@@ -1728,6 +1880,8 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
             return false;
         }
         let cache = d.get_temp_mut_or_default::<OutputCache>(key);
+        if change.as_ref().is_some_and(|edit| panel_request.is_some()
+            || !cache.accepts(edit, began, wake_epoch, readback_after)) { return false; }
         if cache.pending || (change.is_none() && cache.wake_epoch == wake_epoch
             && cache.at.is_some_and(|t| t.elapsed() < Duration::from_secs(5))
             && readback_after.is_none_or(|after| cache.began.is_some_and(|sample| sample >= after)))
@@ -1743,7 +1897,16 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<(
     }
     let ctx = ctx.clone();
     f.app._rt.spawn_blocking(move || {
-        let notice = change.and_then(|(id, old, new)| live_output::apply(&id,old,new).err().map(str::to_owned));
+        let notice = change.and_then(|edit| {
+            // The worker may have been queued before a wake or panel request.
+            // Keep the original backend identity/property CAS and rollback.
+            if current_wake_epoch() != edit.observation.wake_epoch
+                || panel_change_snapshot() != (None, readback_after)
+                || !dock_profile::live_dock_session() {
+                return Some(t!("Display update in progress; try again.").to_owned());
+            }
+            live_output::apply(&edit.id,edit.old,edit.new).err().map(str::to_owned)
+        });
         let outputs = live_output::snapshot();
         ctx.data_mut(|d| d.insert_temp(key, OutputCache {
             pending:false, at:Some(Instant::now()), began:Some(began), wake_epoch, outputs, notice,
@@ -1766,35 +1929,59 @@ fn live_output_rows(rows: &mut Vec<Row>, f: &mut Frame, ctx: &egui::Context) {
         f.actions.push(Action::Toast(t!("Display update in progress; try again.").into()));
     }
     let key=Id::unique("display-live-output-snapshot");
-    let outputs=ctx.data_mut(|d| {
+    let now=Instant::now();
+    let wake_epoch=current_wake_epoch();
+    let (panel_request, readback_after)=panel_change_snapshot();
+    let cache=ctx.data_mut(|d| {
         let cache=d.get_temp_mut_or_default::<OutputCache>(key);
         if let Some(notice)=cache.notice.take() { f.actions.push(Action::Toast(notice)); }
-        cache.outputs.clone()
+        cache.clone()
     });
-    for output in outputs {
+    let policy_busy=ctx.data(|d|d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY)))==Some(true);
+    let observation=(!policy_busy && panel_request.is_none()).then(||
+        cache.observation(now,wake_epoch,readback_after)).flatten();
+    for output in cache.outputs.iter().cloned() {
         let id=output.id;
         let name=&id.0;
         let mode=output.mode.map(|(w,h,r)|format!("{w} × {h} @ {:.3} Hz",f64::from(r)/1000.0))
             .unwrap_or_else(||t!("Unknown").to_owned());
         let scale=output.scale.map(|s|format!("{s:.2}×")).unwrap_or_else(||t!("Unknown").to_owned());
-        rows.push(Row::Info{label:format!("{name} · {}",t!("Display")),value:format!("{mode} · {scale}")});
+        let receipt=observation.zip(cache.matching_output(&id).and_then(|out|out.mode));
+        let verified=receipt.is_some();
+        let note=if verified { "" } else if cache.pending || policy_busy || panel_request.is_some() {
+            t!("Display update in progress; try again.")
+        } else { t!("Not verified") };
+        let info=if verified {format!("{mode} · {scale}")} else {format!("{mode} · {scale} ({})",t!("Not verified"))};
+        rows.push(Row::Info{label:format!("{name} · {}",t!("Display")),value:info});
         if let Some(old)=output.rotation {
             let at=ROTATIONS.iter().position(|v|*v==old).unwrap_or(0);
-            let target=id.clone();
-            rows.push(choice(format!("disp-rotation-{name}"), &format!("{name} · {}",t!("Rotation")), "", old.to_owned(),
-                at==0, at+1==ROTATIONS.len(), menu_step(ROTATIONS, Some(at), move |_,f,ctx,change| {
+            let step=if let Some((observation,mode))=receipt {
+                let target=id.clone();
+                let options=ROTATIONS.map(|label|(
+                    format!("output-rotation:{target:?}:{observation:?}:{mode:?}:{label}"),
+                    label.to_owned(),
+                ));
+                keyed_menu_step(options, Some(at), move |_,f,ctx,change| {
                     let new=change.item(&ROTATIONS,old);
-                    sample_outputs(f,ctx,Some((target,Property::Rotation(old),Property::Rotation(new))));
-                })));
+                    sample_outputs(f,ctx,Some(OutputPropertyEdit{observation,id:target,mode,
+                        old:Property::Rotation(old),new:Property::Rotation(new)}));
+                })
+            } else { step_act(|_,_,_,_|{}) };
+            rows.push(choice(format!("disp-rotation-{name}"), &format!("{name} · {}",t!("Rotation")), note, old.to_owned(),
+                !verified || at==0, !verified || at+1==ROTATIONS.len(), step));
         }
         if let Some(old)=output.vrr.filter(|_|output.vrr_capable) {
-            let target=id.clone();
-            rows.push(toggle(format!("disp-vrr-{name}"), &format!("{name} · VRR"), "", old,
-                act(move |_,f,ctx| {
-                    sample_outputs(f,ctx,Some((target,Property::Vrr(old),Property::Vrr(!old))));
-                })));
+            let apply=if let Some((observation,mode))=receipt {
+                let target=id.clone();
+                act(move |_,f,ctx|sample_outputs(f,ctx,Some(OutputPropertyEdit{observation,id:target,mode,
+                    old:Property::Vrr(old),new:Property::Vrr(!old)})))
+            } else { act(|_,_,_|{}) };
+            rows.push(toggle_enabled(format!("disp-vrr-{name}"), &format!("{name} · VRR"), note, old, verified, apply));
         } else {
-            rows.push(Row::Info{label:format!("{name} · VRR"),value:match output.vrr { Some(false)=>t!("Off"), Some(true)=>t!("On"), None=>t!("Unknown") }.into()});
+            let value=match output.vrr { Some(false)=>t!("Off"), Some(true)=>t!("On"), None=>t!("Unknown") };
+            rows.push(Row::Info{label:format!("{name} · VRR"),value:if verified {value.into()} else {
+                format!("{value} ({})",t!("Not verified"))
+            }});
         }
     }
 }
@@ -2511,6 +2698,55 @@ mod refresh_subtitle_tests {
                     if label == t!("HDR Color Guard") && value == expected)));
             }
         }
+    }
+
+    #[test]
+    fn w40_wake_output_edit_requires_exact_fresh_identity_observation_and_property() {
+        use display_ergonomics::live_output::{Identity,Output,Property};
+        let start=Instant::now();
+        let id=|serial:&str| Identity("HDMI-A-1".into(),["maker".into(),"model".into(),serial.into()]);
+        let output=|serial:&str,mode| Output{id:id(serial),mode:Some(mode),scale:Some(1.0),scale_filter:None,
+            rotation:Some("normal"),vrr:Some(false),vrr_capable:true};
+        let mode=(1920,1080,60000);
+        let mut cache=OutputCache{pending:false,at:Some(start),began:Some(start),wake_epoch:1,
+            outputs:vec![output("A123",mode)],notice:None};
+        let first=cache.observation(start,1,None).unwrap();
+        let old=OutputPropertyEdit{observation:first,id:id("A123"),mode,old:Property::Vrr(false),new:Property::Vrr(true)};
+        assert!(cache.accepts(&old,start,1,None));
+        assert!(!cache.accepts(&old,start,2,None));
+        assert!(!cache.accepts(&old,start+Duration::from_secs(7),1,None));
+        cache.pending=true;
+        assert!(cache.observation(start,1,None).is_none());
+        assert!(!cache.accepts(&old,start,1,None));
+        cache.pending=false;
+        let fresh=start+Duration::from_secs(1);
+        cache.wake_epoch=2;cache.at=Some(fresh);cache.began=Some(fresh);
+        cache.outputs.clear();
+        assert!(!cache.accepts(&old,fresh,2,None));
+        cache.outputs.push(output("B456",(2560,1440,120000)));
+        assert!(!cache.accepts(&old,fresh,2,None));
+        let second=cache.observation(fresh,2,Some(fresh)).unwrap();
+        let new=OutputPropertyEdit{observation:second,id:id("B456"),mode:(2560,1440,120000),
+            old:Property::Rotation("normal"),new:Property::Rotation("90")};
+        assert!(cache.accepts(&new,fresh,2,Some(fresh)));
+        assert!(!cache.accepts(&new,fresh,2,Some(fresh+Duration::from_millis(1))));
+        cache.outputs[0].rotation=Some("180");
+        assert!(!cache.accepts(&new,fresh,2,None));
+        cache.outputs[0].rotation=Some("normal");
+        cache.outputs.push(output("A123",mode));
+        assert!(!cache.accepts(&new,fresh,2,None),"duplicate connector is not a unique target");
+    }
+
+    #[test]
+    fn w40_refresh_waits_for_actual_current_readback() {
+        let request = panel_refresh::OdinRefreshRate::Hz120;
+        assert!(!panel_refresh_edit_ready(Some(request), true, Some("60.000 Hz")));
+        assert!(!panel_refresh_edit_ready(Some(request), false, None));
+        assert!(!panel_refresh_edit_ready(None, true, None));
+        assert!(panel_refresh_edit_ready(None, true, Some("120.000 Hz")));
+        // Unmanaged previews can still edit the saved preference without a
+        // fictitious live mode; no hardware is involved.
+        assert!(panel_refresh_edit_ready(None, false, None));
     }
 
     #[test]

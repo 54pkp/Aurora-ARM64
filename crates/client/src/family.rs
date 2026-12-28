@@ -19,7 +19,44 @@ static NEXT_RUNNING_REPORT: AtomicU64 = AtomicU64::new(1);
 /// ingress paths. The sparse state carries neither credentials nor any launch
 /// permission, and is never populated from a UI decision.
 #[derive(Clone, Default)]
-pub(crate) struct FamilyLaunchSnapshot(std::sync::Arc<std::sync::Mutex<State>>);
+pub(crate) struct FamilyLaunchSnapshot(std::sync::Arc<std::sync::Mutex<LaunchFamilyEvidence>>);
+
+/// Negative-only, connection-local provenance. A failed catalogue refresh
+/// may retire the whole index; do not turn a previously known borrowed or
+/// occupied app into an unrelated never-seen app in the queued actor.
+#[derive(Default)]
+struct LaunchFamilyEvidence {
+    state: State,
+    affected: BTreeSet<AppId>,
+}
+
+impl LaunchFamilyEvidence {
+    fn remember(&mut self, event: &crate::Event) {
+        let Some(index) = current_index(&self.state) else { return };
+        match event {
+            crate::Event::Family { .. } => {
+                self.affected.extend(index.apps.iter().filter_map(|(&app, row)|
+                    (!row.excluded && !row.owned_by_viewer).then_some(app)));
+            }
+            crate::Event::FamilyRunningApps { apps, .. } => {
+                for app in apps {
+                    let status = inspect(&self.state, app.app_id);
+                    if status.is_busy() || index.missing_fenced.contains(&app.app_id) {
+                        self.affected.insert(app.app_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn block_reason(&self, app: AppId) -> Option<&'static str> {
+        known_family_play_block(&self.state, app).or_else(||
+            (self.affected.contains(&app)
+                && inspect(&self.state, app).availability == Availability::Unknown)
+                .then_some("Game is unavailable"))
+    }
+}
 
 impl FamilyLaunchSnapshot {
     pub(crate) fn connected(owner: SteamId, epoch: u64) -> Self {
@@ -32,17 +69,22 @@ impl FamilyLaunchSnapshot {
         state.account = "family-actor".into();
         // This is a local incarnation marker, not an inventory grant.
         state.inventory_access = Some(std::sync::Arc::new(()));
-        Self(std::sync::Arc::new(std::sync::Mutex::new(state)))
+        Self(std::sync::Arc::new(std::sync::Mutex::new(LaunchFamilyEvidence {
+            state, affected: BTreeSet::new(),
+        })))
     }
 
     pub(crate) fn retire(&self) {
-        if let Ok(mut state) = self.0.lock() { *state = State::default(); }
+        if let Ok(mut cache) = self.0.lock() { *cache = LaunchFamilyEvidence::default(); }
     }
 
     pub(crate) fn observe(&self, event: &crate::Event) {
         if !matches!(event, crate::Event::Family { .. } | crate::Event::FamilyRunningApps { .. }
             | crate::Event::FamilyAction(_) | crate::Event::PreferredCopyChanged { .. }) { return; }
-        if let Ok(mut state) = self.0.lock() { state.apply(event); }
+        if let Ok(mut cache) = self.0.lock() {
+            cache.state.apply(event);
+            cache.remember(event);
+        }
     }
 
     /// Called only for the session actor's authenticated device observation.
@@ -51,8 +93,8 @@ impl FamilyLaunchSnapshot {
         if !matches!(event, crate::Event::OtherDevicePlaying { .. }) {
             return;
         }
-        if let Ok(mut state) = self.0.lock() {
-            state.apply(event);
+        if let Ok(mut cache) = self.0.lock() {
+            cache.state.apply(event);
         }
     }
 
@@ -67,8 +109,8 @@ impl FamilyLaunchSnapshot {
     }
 
     pub(crate) fn other_device_blocks_play(&self, owner: SteamId, epoch: u64) -> bool {
-        self.0.lock().is_ok_and(|state| Self::matches_transport(&state, owner, epoch)
-            && Self::device_busy(&state))
+        self.0.lock().is_ok_and(|cache| Self::matches_transport(&cache.state, owner, epoch)
+            && Self::device_busy(&cache.state))
     }
 
     /// Wrap only the existing family login event source. Reconnection replaces
@@ -84,32 +126,48 @@ impl FamilyLaunchSnapshot {
     /// connection, including a same-account reconnect. A live unknown
     /// family catalogue is still not evidence of busy.
     pub(crate) fn worker_block_reason(&self, owner: SteamId, epoch: u64, app_id: AppId) -> Option<&'static str> {
-        let Ok(state) = self.0.lock() else { return Some("Game is unavailable"); };
-        if !Self::matches_transport(&state, owner, epoch) {
+        let Ok(cache) = self.0.lock() else { return Some("Game is unavailable"); };
+        if !Self::matches_transport(&cache.state, owner, epoch) {
             return Some("Game is unavailable");
         }
-        if Self::device_busy(&state) {
+        if Self::device_busy(&cache.state) {
             return Some(crate::session::OTHER_DEVICE_PLAYING_REASON);
         }
-        match inspect(&state, app_id).conflict() {
-            Some(LenderConflict::AllCopiesInUse { .. }) => Some("All family copies in use"),
-            Some(LenderConflict::PreferredLenderBusy { .. }) => Some("Preferred copy in use"),
-            _ => None,
-        }
+        cache.block_reason(app_id)
     }
 
-    /// Unknown remains unknown; only a proven busy exact personal/preferred
-    /// copy or all copies busy can deny. No other copy is selected here.
+    /// A proven conflict names the exact busy copy. A known family-dependent
+    /// but unresolved or revoked observation denies without inventing busy.
+    /// Other apps and the narrow initial personal-copy exception are unchanged.
     pub(crate) fn block_reason(&self, owner: SteamId, epoch: u64, app_id: AppId) -> Option<&'static str> {
-        let state = self.0.lock().ok()?;
-        if owner == 0 || epoch == 0 || app_id == 0 || state.steam_id != owner || state.launch_epoch != epoch {
+        let cache = self.0.lock().ok()?;
+        if owner == 0 || epoch == 0 || app_id == 0
+            || cache.state.steam_id != owner || cache.state.launch_epoch != epoch {
             return None;
         }
-        match inspect(&state, app_id).conflict()? {
-            LenderConflict::AllCopiesInUse { .. } => Some("All family copies in use"),
-            LenderConflict::PreferredLenderBusy { .. } => Some("Preferred copy in use"),
-        }
+        cache.block_reason(app_id)
     }
+}
+
+/// The sparse actor cache is a negative-only gate, not license authority.
+/// An unrelated/never-known app is not evidence of family occupation. But
+/// a known borrowed or retired/ambiguous exact row must not turn Unknown
+/// into permission when an already queued launch reaches the actor/worker.
+fn known_family_play_block(state: &State, app_id: AppId) -> Option<&'static str> {
+    let status = inspect(state, app_id);
+    match status.conflict() {
+        Some(LenderConflict::AllCopiesInUse { .. }) => return Some("All family copies in use"),
+        Some(LenderConflict::PreferredLenderBusy { .. }) => return Some("Preferred copy in use"),
+        None => {}
+    }
+    let unresolved = matches!(&status.availability, Availability::Unknown)
+        && match &status.ownership {
+            Ownership::Borrowed { .. } => true,
+            Ownership::Owned { .. } => !owned_app_missing_running_row(state, app_id),
+            Ownership::Unknown => current_index(state).is_some_and(|index| index.missing_fenced.contains(&app_id)),
+            _ => false,
+        };
+    unresolved.then_some("Game is unavailable")
 }
 
 /// Connection-scoped snapshot of currently running apps inside one Steam Family.
@@ -480,9 +538,20 @@ struct IndexedCopy {
     preferred: Option<SteamId>,
 }
 
+impl IndexedCopy {
+    /// A preference only selects future borrowing. With both exact owner
+    /// lists unchanged, the existing report about the required personal
+    /// copy remains evidence; it is not permission to borrow a relative's.
+    fn same_personal_occupancy(&self, next: &Self) -> bool {
+        self.owned_by_viewer && next.owned_by_viewer
+            && !self.excluded && !next.excluded && self.owners == next.owners
+    }
+}
+
 /// Reducer-owned index of one coherent, signed-in roster and copy snapshot.
-/// Seeing a different family, role, member, catalogue or preference retires
-/// the old revision and its per-app running reports before UI can use them.
+/// Different family, role, member, catalogue or preference retires authority.
+/// Borrowed reports and changed owner pools retire affected occupancy too;
+/// a metadata-only personal preference cannot erase an unchanged owner report.
 #[derive(Clone, Debug)]
 pub struct TrustedCopyIndex {
     scope: FamilyGuardScope,
@@ -576,7 +645,8 @@ pub fn refresh_trusted_copies(state: &mut State) {
                     // Revoke reports only for the affected app revision.
                     if let Some(running) = state.family_running.as_mut().filter(|r| r.belongs_to(&new.scope)) {
                         running.apps.retain(|id, _| {
-                            old.apps.get(id).is_some_and(|app| new.apps.get(id) == Some(app))
+                            old.apps.get(id).zip(new.apps.get(id)).is_some_and(|(prior, next)|
+                                prior == next || prior.same_personal_occupancy(next))
                         });
                         let apps = &running.apps;
                         running.revisions.retain(|id, _| apps.contains_key(id));
@@ -1032,6 +1102,84 @@ mod tests {
         assert_eq!(old_clone.block_reason(7, 11, 42), None);
         assert!(old_clone.worker_block_reason(7, 11, 42).is_some());
         assert_eq!(replacement.worker_block_reason(7, 12, 42), None);
+    }
+
+    #[test]
+    fn w39_personal_preference_does_not_discard_exact_copy_report_or_authorize_borrowing() {
+        let own = 202;
+        let borrowed = 203;
+        let status = make_family(42, &[7, 8, 9], vec![
+            SharedApp { app_id: own, owners: vec![7, 8], ..Default::default() },
+            SharedApp { app_id: borrowed, owners: vec![8, 9], ..Default::default() },
+        ], vec![(own, 7), (borrowed, 8)]);
+        let mut state = logged_in_state(7, status.clone());
+        let report = |app_id, owner| Event::FamilyRunningApps { steam_id: 7, family_id: 42,
+            apps: vec![FamilyRunningApp { app_id, playing_members: vec![FamilyPlayingMember { member: 9, owner }] }] };
+        state.apply(&report(own, 8));
+        state.apply(&report(borrowed, 8));
+        let before = copy_occupancy(&state, own).unwrap();
+        assert_eq!(before.copy_use(7), CopyUse::NotInUseByOther);
+        let preference = |app_id, lender| Event::PreferredCopyChanged {
+            request_id: 1, steam_id: 7, family_id: 42, app_id, lender, result: Ok(()),
+        };
+        state.apply(&preference(own, 8));
+        assert_eq!(inspect(&state, own).availability, Availability::Available { free_copies: 1, total_copies: 2 });
+        assert_eq!(copy_occupancy(&state, own).as_ref(), Some(&before));
+        assert_eq!(known_family_play_block(&state, own), None);
+        // A real later personal occupancy remains a block, even if the
+        // old preference returns. Metadata does not waive the actual copy.
+        state.apply(&report(own, 7));
+        state.apply(&preference(own, 7));
+        assert_eq!(known_family_play_block(&state, own), Some("Preferred copy in use"));
+
+        assert_eq!(known_family_play_block(&state, borrowed), Some("Preferred copy in use"));
+        state.apply(&preference(borrowed, 9));
+        assert_eq!(inspect(&state, borrowed).availability, Availability::Unknown);
+        assert_eq!(known_family_play_block(&state, borrowed), Some("Game is unavailable"));
+        state.apply(&report(borrowed, 8));
+        assert_eq!(known_family_play_block(&state, borrowed), None);
+        // A malformed later row cannot establish free personal/borrowed copy.
+        state.apply(&report(own, 999));
+        assert_eq!(known_family_play_block(&state, own), Some("Game is unavailable"));
+        state.apply(&report(own, 8));
+        assert_eq!(known_family_play_block(&state, own), None);
+        assert_eq!(known_family_play_block(&state, 9999), None);
+        // Exact owner pool change truly retires the report and permission.
+        let mut changed = status;
+        changed.family.as_mut().unwrap().shared[0].owners = vec![7];
+        state.apply(&Event::Family { steam_id: 7, result: Ok(changed) });
+        assert_eq!(copy_occupancy(&state, own), None);
+        assert_eq!(known_family_play_block(&state, own), Some("Game is unavailable"));
+    }
+
+    #[test]
+    fn w39_queued_actor_rejects_known_unresolved_borrowed_but_not_unrelated_or_initial_personal() {
+        let status = make_family(42, &[7, 8, 9], vec![
+            SharedApp { app_id: 202, owners: vec![7, 8], ..Default::default() },
+            SharedApp { app_id: 203, owners: vec![8, 9], ..Default::default() },
+        ], vec![(203, 8)]);
+        let actor = FamilyLaunchSnapshot::connected(7, 11);
+        actor.observe(&Event::Family { steam_id: 7, result: Ok(status.clone()) });
+        assert_eq!(actor.worker_block_reason(7, 11, 202), None);
+        assert_eq!(actor.worker_block_reason(7, 11, 999), None);
+        assert_eq!(actor.worker_block_reason(7, 11, 203), Some("Game is unavailable"));
+        let report = |members| Event::FamilyRunningApps { steam_id: 7, family_id: 42,
+            apps: vec![FamilyRunningApp { app_id: 203, playing_members: members }] };
+        actor.observe(&report(vec![]));
+        assert_eq!(actor.worker_block_reason(7, 11, 203), None);
+        actor.observe(&report(vec![FamilyPlayingMember { member: 9, owner: 8 }]));
+        assert_eq!(actor.block_reason(7, 11, 203), Some("Preferred copy in use"));
+        actor.observe(&Event::Family { steam_id: 7, result: Err("synthetic refresh failure".into()) });
+        assert_eq!(actor.worker_block_reason(7, 11, 203), Some("Game is unavailable"));
+        assert_eq!(actor.worker_block_reason(7, 11, 999), None);
+        actor.observe(&Event::Family { steam_id: 7, result: Ok(status) });
+        assert_eq!(actor.worker_block_reason(7, 11, 203), Some("Game is unavailable"));
+        actor.observe(&report(vec![FamilyPlayingMember { member: 9, owner: 999 }]));
+        assert_eq!(actor.worker_block_reason(7, 11, 203), Some("Game is unavailable"));
+        actor.observe(&report(vec![]));
+        assert_eq!(actor.worker_block_reason(7, 11, 203), None);
+        actor.retire();
+        assert_eq!(actor.worker_block_reason(7, 11, 203), Some("Game is unavailable"));
     }
 
     #[test]

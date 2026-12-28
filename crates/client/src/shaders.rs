@@ -558,9 +558,77 @@ pub fn pending(install_dir: &Path, app_id: model::AppId) -> Option<Pending> {
 
 /// `Overall 1234 / 5678` from Fossilize's progress report.
 fn overall(line: &str) -> Option<(u32, u32)> {
-    let rest = line.split("Overall").nth(1)?;
+    let (prefix, rest) = line.trim_start().split_once("Overall ")?;
+    if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace) { return None; }
     let (done, total) = rest.split_once('/')?;
-    Some((done.trim().parse().ok()?, total.trim().parse().ok()?))
+    let (done, total) = (done.trim().parse().ok()?, total.trim().parse().ok()?);
+    (total > 0 && done <= total).then_some((done, total))
+}
+
+// A replay worker owns one fresh sample stream. "Overall" is accounting
+// from a live helper, not the result of reaping it and verifying its stamp.
+#[derive(Default)]
+struct ReplayProgress {
+    observed: Option<(u32, u32)>,
+    visible: (u32, u32),
+}
+
+impl ReplayProgress {
+    fn observe(&mut self, done: u32, total: u32) -> Option<(u32, u32)> {
+        if total == 0 || done > total
+            || self.observed.is_some_and(|(prior_done, prior_total)| done < prior_done || total < prior_total)
+        {
+            return None;
+        }
+        self.observed = Some((done, total));
+        // The existing percentage reader uses f32. Even a non-equal pair
+        // can round to 100 there. Keep the established indeterminate
+        // readout until genuine worker completion, never pad either count.
+        let visible = if (done as f32 / total as f32) * 100.0 >= 100.0 {
+            (0, 0)
+        } else {
+            (done, total)
+        };
+        (self.visible != visible).then(|| {
+            self.visible = visible;
+            visible
+        })
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn selected_shader_stage(
+    state: &crate::State, scope: &crate::LaunchScope, selected: &Path, canonical: &Path,
+) -> Option<crate::LaunchPreparationStage> {
+    use crate::LaunchPreparationStage::*;
+    let receipt = state.launch_preparation_for(scope.app_id, selected)?;
+    if !receipt.ticket.scope.same_turn(scope) || receipt.ticket.canonical_copy != canonical {
+        return None;
+    }
+    match receipt.stage {
+        stage @ (ShaderCompiling { .. } | ShaderSkipRequested | ShaderReaping
+            | ShaderReapFailed | ShaderReaped | ShaderCompiled | ShaderSkipped
+            | ShaderDegraded | ShaderNotStarted) => Some(stage),
+        _ => None,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl crate::LaunchCopyTicket {
+    /// Read only the exact actor-admitted copy's shader stage, without
+    /// exposing a path, transferring the worker's skip ticket, or doing I/O.
+    pub fn read_shader_preparation(
+        &self, state: &crate::State, scope: &crate::LaunchScope,
+    ) -> Option<crate::LaunchPreparationStage> {
+        let accepted = state.launch_copy_receipt.as_ref()?;
+        if !self.matches_context(state.steam_id, state.launch_epoch) || self.app_id() != scope.app_id
+            || !state.matches_launch_receipt(scope) || !accepted.ticket.same_attempt(self)
+            || !matches!(accepted.status, crate::LaunchCopyStatus::Accepted(turn) if turn.same_turn(scope))
+        {
+            return None;
+        }
+        selected_shader_stage(state, scope, &self.game.install_dir, &self.canonical)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -593,13 +661,16 @@ trait Worker {
 struct ReplayWorker {
     child: std::process::Child,
     updates: std::sync::mpsc::Receiver<(u32, u32)>,
+    readout: ReplayProgress,
 }
 
 impl Worker for ReplayWorker {
     fn progress(&mut self, event: &mut impl FnMut(CompileEvent)) {
         // Stay responsive to Skip even with a continuously writing helper.
         for (done, total) in self.updates.try_iter().take(32) {
-            event(CompileEvent::Progress { done, total });
+            if let Some((done, total)) = self.readout.observe(done, total) {
+                event(CompileEvent::Progress { done, total });
+            }
         }
     }
 
@@ -669,7 +740,6 @@ fn monitor(
     w: &mut impl Worker, requested: impl Fn() -> bool, event: &mut impl FnMut(CompileEvent),
 ) -> Result<Observed, String> {
     loop {
-        w.progress(event);
         if requested() {
             event(CompileEvent::SkipRequested);
             return stopped(w, event, true, Ok(CompileEnd::Cancelled)).map(Observed::Terminal);
@@ -683,7 +753,12 @@ fn monitor(
                 }
                 return Ok(if ok { Observed::Success } else { Observed::Terminal(CompileEnd::Degraded) });
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(80)),
+            Ok(None) => {
+                // A queued line must not outrank an already observed stop or
+                // terminal. Terminal/reap/stamp authority stays unchanged.
+                w.progress(&mut |sample| { if !requested() { event(sample); } });
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return stopped(w, event, false, Err(format!("shader worker status unavailable: {e}")))
                 .map(Observed::Terminal),
@@ -770,7 +845,7 @@ fn compile_inner(
     };
     let stderr = child.stderr.take();
     let (tx, updates) = std::sync::mpsc::sync_channel(32);
-    let mut worker = ReplayWorker { child, updates };
+    let mut worker = ReplayWorker { child, updates, readout: ReplayProgress::default() };
     let observed = (|| -> Result<Observed, String> {
         let Some(stderr) = stderr else {
             return stopped(&mut worker, &mut event, true, Err("shader progress pipe unavailable".into())).map(Observed::Terminal);
@@ -985,6 +1060,88 @@ mod tests {
     fn reads_fossilize_progress() {
         assert_eq!(overall("Fossilize INFO:    Overall 120 / 4096"), Some((120, 4096)));
         assert_eq!(overall("Fossilize INFO:    Compile graphics 186 / 207, skipped 21"), None);
+    }
+
+    #[test]
+    fn w39_shader_worker_rejects_invalid_regressive_and_false_full_readouts() {
+        assert_eq!(overall("Fossilize INFO: NotOverall 1 / 2"), None);
+        assert_eq!(overall("Fossilize INFO: Overall 1 / 0"), None);
+        assert_eq!(overall("Fossilize INFO: Overall 3 / 2"), None);
+        let (mut first, mut other) = (ReplayProgress::default(), ReplayProgress::default());
+        assert_eq!(first.observe(2, 10), Some((2, 10)));
+        assert_eq!(other.observe(1, 4), Some((1, 4)));
+        assert_eq!(first.observe(2, 10), None);
+        assert_eq!(first.observe(1, 10), None);
+        assert_eq!(first.observe(3, 9), None);
+        assert_eq!(first.observe(3, 12), Some((3, 12)));
+        assert_eq!(first.observe(12, 12), Some((0, 0)));
+        assert_eq!(first.observe(11, 12), None);
+        assert_eq!(first.observe(12, 20), Some((12, 20)));
+        assert_eq!(first.observe(u32::MAX - 1, u32::MAX), Some((0, 0)));
+        assert_eq!(other.observe(2, 4), Some((2, 4)));
+    }
+
+    #[test]
+    fn w39_shader_terminal_preempts_queued_progress() {
+        struct Queued { progress_calls: usize, stopped: bool }
+        impl Worker for Queued {
+            fn progress(&mut self, event: &mut impl FnMut(CompileEvent)) {
+                self.progress_calls += 1;
+                event(CompileEvent::Progress { done: 4, total: 5 });
+            }
+            fn poll(&mut self) -> io::Result<Option<bool>> { Ok(Some(false)) }
+            fn stop(&mut self) { self.stopped = true; }
+            fn reap(&mut self) -> io::Result<()> { Ok(()) }
+        }
+        for skip in [false, true] {
+            let mut worker = Queued { progress_calls: 0, stopped: false };
+            let mut events = Vec::new();
+            let result = monitor(&mut worker, || skip, &mut |e| events.push(e)).unwrap();
+            assert_eq!(worker.progress_calls, 0);
+            assert_eq!(worker.stopped, skip);
+            if skip {
+                assert!(matches!(result, Observed::Terminal(CompileEnd::Cancelled)));
+                assert_eq!(events, [CompileEvent::SkipRequested, CompileEvent::Reaping]);
+            } else {
+                assert!(matches!(result, Observed::Terminal(CompileEnd::Degraded)));
+                assert!(events.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn w39_shader_readout_is_exact_copy_and_current_worker() {
+        use crate::{Event, LaunchOutcome, LaunchPhase, LaunchPreparationReceipt,
+            LaunchPreparationStage as Stage, LaunchScope, Link, ShaderPreparationTicket};
+        let mut state = crate::State::default();
+        let scope = LaunchScope { owner: 7, login_epoch: 2, app_id: 42, turn: 4, phase: LaunchPhase::Spawn };
+        let a = PathBuf::from("/fixture/a");
+        let b = PathBuf::from("/fixture/b");
+        for event in [
+            Event::LoggedIn { steam_id: 7, account: "fixture".into() },
+            Event::Link(Link::Online),
+            Event::LaunchEpoch { owner: 7, epoch: 2 },
+            Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun },
+        ] { state.apply(&event); }
+        let ticket = ShaderPreparationTicket { scope, worker: 1, connection: 3, canonical_copy: a.clone() };
+        let active = LaunchPreparationReceipt {
+            ticket, selected_dir: a.clone(), sequence: 2,
+            stage: Stage::ShaderCompiling { done: 2, total: 6 }, skip: None,
+        };
+        state.apply(&Event::LaunchPreparation(active.clone()));
+        assert_eq!(selected_shader_stage(&state, &scope, &a, &a), Some(active.stage));
+        assert_eq!(selected_shader_stage(&state, &scope, &b, &b), None);
+        assert_eq!(selected_shader_stage(&state, &scope, &a, &b), None);
+        assert_eq!(selected_shader_stage(&state, &LaunchScope { app_id: 43, ..scope }, &a, &a), None);
+        state.apply(&Event::LaunchPreparation(LaunchPreparationReceipt {
+            sequence: 3, stage: Stage::ShaderSkipped, ..active.clone()
+        }));
+        state.apply(&Event::LaunchPreparation(active.clone()));
+        assert_eq!(selected_shader_stage(&state, &scope, &a, &a), Some(Stage::ShaderSkipped));
+        let retry = LaunchScope { turn: 5, ..scope };
+        state.apply(&Event::LaunchScoped { scope: retry, outcome: LaunchOutcome::Begun });
+        state.apply(&Event::LaunchPreparation(active));
+        assert_eq!(selected_shader_stage(&state, &retry, &a, &a), None);
     }
 
     #[test]
