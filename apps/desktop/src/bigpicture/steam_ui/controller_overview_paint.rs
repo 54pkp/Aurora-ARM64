@@ -507,6 +507,15 @@ mod tests {
     #[test]
     fn w40_action_sets_measure_and_wrap_without_moving_later_content_under_them() {
         let ctx = egui::Context::default();
+        // The live pill measures and paints the named bold family. Install a
+        // bundled app face, not a host-dependent fallback for an unbound family.
+        let mut fonts = egui::FontDefinitions::default();
+        let name = "w40-action-sets-inter-bold";
+        fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(
+            include_bytes!("../../../../../crates/ui/assets/fonts/Inter-Bold.ttf"),
+        )));
+        fonts.families.insert(w::font_bold(12.0).family, vec![name.into()]);
+        ctx.set_fonts(fonts);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let labels = ["Combat", "Menu", "A long translated action set title", "Aim"];
             for (width, s) in [(780.0, 1.42), (780.0, 1.775), (168.0, 1.775)] {
@@ -528,7 +537,13 @@ mod tests {
                     assert!(l.height > h);
                 }
             }
-            let empty = action_set_layout(ui.painter(), &["Browse Action Sets"], 0.0, 780.0, 1.42, 48.28);
+            let s = 1.42;
+            let label = "Browse Action Sets";
+            let empty = action_set_layout(ui.painter(), &[label], 0.0, 780.0, s, 48.28);
+            let text_width = ui.painter().layout_no_wrap(label.to_owned(), w::font_bold(12.0 * s),
+                Color32::WHITE).size().x;
+            assert_eq!(empty.cells.len(), 1);
+            assert!((empty.cells[0].width() - (text_width + 32.0 * s)).abs() < 0.01);
             assert!(empty.cells[0].width() < 250.0);
             assert!((empty.cells[0].center().x - 390.0).abs() < 0.01);
         });
