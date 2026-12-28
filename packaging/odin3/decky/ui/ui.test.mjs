@@ -2388,23 +2388,48 @@ test("host keyboard: masked password TextField sends empty secret request and co
   assert.deepEqual(openPacket, {
     type: "keyboard", id: openPacket.id, secret: true, value: "",
     selectionStart: 0, selectionEnd: 0, maxLength: 32, inputType: "password",
+    domAckVersion: 1,
   });
+  const original = input.value;
+  assert.equal(original, "preexisting");
 
-  // Cancel does not write.
+  // Cancel does not write, including a later reply to the retired ID.
   bridge.input({id: openPacket.id, cancel: true});
+  bridge.input({id: openPacket.id, value: "other", caret: 5});
   assert.deepEqual(edits, []);
+  assert.equal(input.value, original);
 
-  // Reopen and commit a verified masked reply.
+  // Version 1 is advertised on every request, but the compound DOM-ACK
+  // path must reject a secret field. Its negative ACK contains no value.
   bridge.key("accept");
   const second = sent("keyboard").at(-1);
-  assert.equal(second.secret, true);
-  assert.equal(second.inputType, "password");
-  assert.equal(second.value, "");
-  bridge.input({id: second.id, value: "s3cr3t!", caret: 7});
-  // Replay of the same ID is ignored.
+  assert.notEqual(second.id, openPacket.id);
+  assert.deepEqual(second, {...openPacket, id: second.id});
+  bridge.input({id: second.id, domAckAttempt: 1, value: "not-written", caret: 11, submit: false});
+  assert.deepEqual(sent("keyboard").at(-1), {
+    type: "keyboard", id: second.id, domAckAttempt: 1, domAccepted: false,
+  });
+  // A duplicate compound ticket or legacy scalar cannot bypass rejection.
+  const ackCount = sent("keyboard").length;
+  bridge.input({id: second.id, domAckAttempt: 1, value: "other", caret: 5, submit: false});
   bridge.input({id: second.id, value: "other", caret: 5});
+  assert.equal(sent("keyboard").length, ackCount);
+  assert.deepEqual(edits, []);
+  assert.equal(input.value, original);
+  bridge.input({id: second.id, cancel: true});
+
+  // A fresh verified masked reply uses the existing scalar contract.
+  bridge.key("accept");
+  const third = sent("keyboard").at(-1);
+  assert.notEqual(third.id, second.id);
+  assert.deepEqual(third, {...openPacket, id: third.id});
+  bridge.input({id: third.id, value: "s3cr3t!", caret: 7});
+  // Replay of the same ID is ignored.
+  bridge.input({id: third.id, value: "other", caret: 5});
   assert.deepEqual(edits, ["s3cr3t!"]);
   assert.equal(input.value, "s3cr3t!");
+  assert.equal(input.type, "password");
+  assert.ok(input.hasAttribute("data-decky-secret"));
 });
 
 test("QuickAccessTab exposes @decky/ui 4.16.4 Soundtrack, Soundtracks alias and VRBatteries", t => {
