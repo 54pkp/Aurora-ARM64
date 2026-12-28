@@ -2257,6 +2257,8 @@ pub enum ChatMediaKind {
     Image,
     Video,
     Link,
+    /// Appended for old serialized histories. Never inferred from a URL or label.
+    Sticker,
 }
 
 /// Extracted link or media preview attached to a chat message.
@@ -2667,6 +2669,38 @@ pub mod chat {
 
     const MAX_CHAT_MEDIA: usize = 8;
 
+    const STICKER_SOURCE: &str = "https://community.fastly.steamstatic.com/economy/sticker/";
+
+    fn sticker_segment(s: &str) -> bool {
+        (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }
+
+    /// Validate typed evidence again on the way out of persistent message history.
+    pub fn received_sticker_key(m: &ChatMedia) -> Option<&str> {
+        let key = m.url.strip_prefix(STICKER_SOURCE)?;
+        (m.kind == ChatMediaKind::Sticker && m.trusted && sticker_segment(key)
+            && m.label.as_deref() == Some(key)).then_some(key)
+    }
+
+    // Steam's explicit [sticker type="key" limit="0"][/sticker]. Never take a
+    // URL, a nested attribute, duplicate type, unclosed quote or a JSON payload.
+    fn sticker_type<'a>(args: &'a str) -> Option<&'a str> {
+        if args.len() > 256 || args.chars().any(char::is_control) { return None; }
+        let mut key = None;
+        for field in args.split_ascii_whitespace() {
+            let (name, raw) = field.split_once('=')?;
+            let value = if raw.starts_with('"') {
+                raw.strip_prefix('"')?.strip_suffix('"')?
+            } else { raw };
+            match name {
+                "type" if key.is_none() && sticker_segment(value) => key = Some(value),
+                "limit" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {},
+                _ => return None,
+            }
+        }
+        key
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ParsedChat {
         pub text: String,
@@ -2973,7 +3007,19 @@ pub mod chat {
                             "gameinvite" | "lobbyinvite" if !closing => invite = invite.or_else(|| invite_from(tag)),
                             "invite" | "inviteurl" if !closing => group_invite = group_invite.or_else(|| group_invite_from(tag)),
                             "emoticon" => out.push(':'),
-                            "sticker" if !closing => out.push_str(&format!("[{}]", attr(tag, "type").unwrap_or_else(|| "sticker".into()))),
+                            "sticker" if !closing => {
+                                let key = sticker_type(&tag[name.len()..]);
+                                out.push('[');
+                                out.push_str(key.unwrap_or("sticker"));
+                                out.push(']');
+                                if let Some(key) = key
+                                    && rest[end + 1..].starts_with("[/sticker]")
+                                    && open_img.is_none() && open_url.is_none() && media.len() < MAX_CHAT_MEDIA
+                                {
+                                    media.push(ChatMedia { kind: ChatMediaKind::Sticker, url: format!("{STICKER_SOURCE}{key}"),
+                                        label: Some(key.to_owned()), trusted: true });
+                                }
+                            }
                             "img" if !closing => {
                                 let src = tag
                                     .strip_prefix(name)
@@ -3129,6 +3175,31 @@ pub mod chat {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn sticker_requires_explicit_bounded_wire_evidence() {
+            let p = parse_message(r#"before [sticker type="Synth_1-a" limit="0"][/sticker] after"#);
+            assert_eq!(p.text, "before [Synth_1-a] after");
+            assert_eq!(p.media.len(), 1);
+            assert_eq!(received_sticker_key(&p.media[0]), Some("Synth_1-a"));
+            let mut corrupt = p.media[0].clone();
+            corrupt.trusted = false;
+            assert_eq!(received_sticker_key(&corrupt), None);
+            corrupt.trusted = true;
+            corrupt.url.push_str("?x=1");
+            assert_eq!(received_sticker_key(&corrupt), None);
+            let long = format!("[sticker type={}]{}", "x".repeat(65), "[/sticker]");
+            for raw in [
+                "[Synth_1-a]", r#"\[sticker type="Synth_1-a"][/sticker]"#,
+                "https://community.fastly.steamstatic.com/economy/sticker/Synth_1-a",
+                "[sticker type=../x][/sticker]", "[sticker type=x%2Fy][/sticker]",
+                "[sticker type=x\ny][/sticker]", "[sticker type=x]unterminated",
+                "[sticker type=x type=y][/sticker]", "[url]x[sticker type=x][/sticker][/url]",
+                "[img][sticker type=x][/sticker][/img]", &long,
+            ] {
+                assert!(parse_message(raw).media.iter().all(|m| m.kind != ChatMediaKind::Sticker), "{raw}");
+            }
+        }
 
         #[test]
         fn steam_invites() {

@@ -172,6 +172,7 @@ pub fn toast_preview(text: &str, media: &[ChatMedia]) -> String {
         return match m.kind {
             ChatMediaKind::Image => t!("[Image]").to_string(),
             ChatMediaKind::Video => t!("[Video]").to_string(),
+            ChatMediaKind::Sticker => format!("[{}]", model::chat::received_sticker_key(m).unwrap_or("sticker")),
             ChatMediaKind::Link => m
                 .label
                 .as_deref()
@@ -195,7 +196,7 @@ pub fn collect_urls(text: &str, media: &[ChatMedia]) -> Vec<String> {
         }
     }
     for m in media {
-        if links::validate_http_url(&m.url).is_some() && !urls.contains(&m.url) {
+        if m.kind != ChatMediaKind::Sticker && links::validate_http_url(&m.url).is_some() && !urls.contains(&m.url) {
             urls.push(m.url.clone());
             if urls.len() >= 4 {
                 return urls;
@@ -396,6 +397,8 @@ pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
             continue;
         }
         match m.kind {
+            // Legacy desktop callers lack a preview-policy ticket; retain the model text instead.
+            ChatMediaKind::Sticker => {},
             ChatMediaKind::Image => {
                 ui.add_space(4.0);
                 if m.trusted || revealed.contains(&m.url) {
