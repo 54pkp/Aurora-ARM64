@@ -762,7 +762,7 @@ impl Panel {
                             t.entry = P08Entry::default();
                             t.text_edit = None;
                         }
-                        return self.native_modals.show(rows);
+                        return self.native_modals.show(rows, || h.cancel_touch());
                     }
                     // Drain notices even if the native collection review is
                     // already open. A newly arrived consent/editor owns input.
@@ -3215,6 +3215,8 @@ pub(super) mod native_modal {
         focused_view: Option<u64>,
         status_toast: Option<&'static str>,
         picker_page: usize,
+        picker_visit: u64,
+        picker_pointer: decky_picker_contract::PickerPointer,
     }
 
     #[derive(Clone, Default)]
@@ -3231,6 +3233,10 @@ pub(super) mod native_modal {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if state.pending.is_some() {
                 return None;
+            }
+            if matches!(&kind, NativeModalKind::FilePicker { .. }) {
+                state.picker_visit = state.picker_visit.checked_add(1)?;
+                state.picker_pointer = Default::default();
             }
             let (tx, rx) = oneshot::channel();
             state.pending = Some(PendingModal {
@@ -3285,10 +3291,19 @@ pub(super) mod native_modal {
             CANCEL_BUTTON_KEY
         }
 
-        pub(super) fn show(&self, rows: &mut DrawerRows<'_>) -> Option<Navigation> {
+        pub(super) fn show(
+            &self,
+            rows: &mut DrawerRows<'_>,
+            cancel_picker_host_touch: impl FnOnce(),
+        ) -> Option<Navigation> {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let state = &mut *guard;
             let pending = state.pending.as_mut()?;
+            if matches!(&pending.kind, NativeModalKind::FilePicker { .. }) {
+                // The WebKit contact must not receive an up after the native
+                // picker (including its first, focus-only pass) takes over.
+                cancel_picker_host_touch();
+            }
             if state.focused_view != Some(pending.view_token) {
                 state.focused_view = Some(pending.view_token);
                 return Some(Navigation::Focus(CANCEL_BUTTON_KEY));
@@ -3297,6 +3312,8 @@ pub(super) mod native_modal {
             let mut resolved: Option<NativeModalOutcome> = None;
             let mut navigate_dir: Option<PathBuf> = None;
             let picker_page = &mut state.picker_page;
+            let picker_visit = (pending.view_token, state.picker_visit);
+            let picker_pointer = &mut state.picker_pointer;
 
             match &mut pending.kind {
                 NativeModalKind::FilePicker {
@@ -3315,13 +3332,38 @@ pub(super) mod native_modal {
                         resolved = Some(NativeModalOutcome::Cancelled);
                     }
 
+                    let clip = rows.clip.intersect(rows.ui.clip_rect());
+                    let geometry = [
+                        clip.left(), clip.top(), clip.right(), clip.bottom(),
+                        rows.span.min, rows.span.max, rows.y, rows.s,
+                    ];
+                    let frame = rows.ui.ctx().cumulative_frame_nr();
+                    let stable_pointer = rows.ui.input(|i| {
+                        let scrolling = !rows.active
+                            || i.is_scrolling()
+                            || i.smooth_scroll_delta.y != 0.0
+                            || i.events.iter().any(|event| matches!(event,
+                                egui::Event::MouseWheel { phase: egui::TouchPhase::Move, delta, .. }
+                                    if delta.y.is_finite() && delta.y != 0.0
+                            ));
+                        let primary_event = i.events.iter().any(|event| matches!(event,
+                            egui::Event::PointerButton { button: egui::PointerButton::Primary, .. }
+                        ));
+                        picker_pointer.allows(frame, geometry, scrolling, i.pointer.primary_down(), primary_event)
+                    });
+                    if !stable_pointer {
+                        // Keep all rows and controller focus registered. Only
+                        // pointer selection loses the held/moving-frame witness.
+                        rows.focus.suppress_drawer_pointer();
+                    }
                     let active_root = allowed_root_for(home_root, current_dir)
                         .unwrap_or_else(|| home_root.clone());
 
                     if current_dir.as_path() != active_root.as_path()
                         && let Some(parent) = current_dir.parent()
                         && parent.starts_with(active_root.as_path())
-                        && modal_row_button(rows, qa_id("decky-picker-up"), icons::ARROW_LEFT, "..", "", false)
+                        && modal_row_button(rows, qa_id("decky-picker-up").with((picker_visit, current_dir.as_path(), parent)), icons::ARROW_LEFT, "..", "", false)
+                        && resolved.is_none()
                     {
                         navigate_dir = Some(parent.to_path_buf());
                     }
@@ -3332,7 +3374,7 @@ pub(super) mod native_modal {
                     if decky_picker_contract::accepts_folder(req.selection_type)
                         && modal_row_button(
                             rows,
-                            qa_id("decky-picker-select-dir"),
+                            qa_id("decky-picker-select-dir").with((picker_visit, current_dir.as_path())),
                             icons::CHECK,
                             t!("Select this folder"),
                             current_dir
@@ -3341,6 +3383,7 @@ pub(super) mod native_modal {
                                 .unwrap_or("~"),
                             false,
                         )
+                        && resolved.is_none() && navigate_dir.is_none()
                     {
                         if let Some(canonical) = validate_picker_folder_selection(home_root, current_dir, req) {
                             let path_str = canonical.to_str().expect("validated UTF-8").to_owned();
@@ -3359,16 +3402,17 @@ pub(super) mod native_modal {
                         if current_dir.as_path() != home_root.as_path()
                             && modal_row_button(
                                 rows,
-                                qa_id("decky-picker-root-home"),
+                                qa_id("decky-picker-root-home").with((picker_visit, home_root.as_path())),
                                 icons::FOLDER,
                                 t!("Home folder"),
                                 "~",
                                 false,
                             )
+                            && resolved.is_none() && navigate_dir.is_none() && !stale_selection
                         {
                             navigate_dir = Some(home_root.clone());
                         }
-                        for (ridx, root_path) in removable_roots.iter().enumerate() {
+                        for root_path in &removable_roots {
                             if current_dir.as_path() != root_path.as_path() {
                                 let label = root_path
                                     .file_name()
@@ -3376,12 +3420,14 @@ pub(super) mod native_modal {
                                     .unwrap_or("media");
                                 if modal_row_button(
                                     rows,
-                                    qa_id("decky-picker-root-media").with(ridx),
+                                    qa_id("decky-picker-root-media").with((picker_visit, root_path.as_path())),
                                     icons::FOLDER,
                                     label,
                                     &root_path.display().to_string(),
                                     false,
-                                ) {
+                                )
+                                    && resolved.is_none() && navigate_dir.is_none() && !stale_selection
+                                {
                                     navigate_dir = Some(root_path.clone());
                                 }
                             }
@@ -3395,6 +3441,8 @@ pub(super) mod native_modal {
                     }
                     let start_idx = *picker_page * PICKER_PAGE_SIZE;
                     let end_idx = (start_idx + PICKER_PAGE_SIZE).min(total_entries);
+                    let page_id = (picker_visit, current_dir.as_path(), *picker_page);
+                    let mut next_page = None;
 
                     if total_pages > 1 {
                         rows.note(&format!(
@@ -3405,36 +3453,41 @@ pub(super) mod native_modal {
                         if *picker_page > 0
                             && modal_row_button(
                                 rows,
-                                qa_id("decky-picker-prev"),
+                                qa_id("decky-picker-prev").with(page_id),
                                 icons::ARROW_LEFT,
                                 t!("Previous page"),
                                 "",
                                 false,
                             )
+                            && resolved.is_none() && navigate_dir.is_none() && !stale_selection
                         {
-                            *picker_page = picker_page.saturating_sub(1);
-                            rows.ui.ctx().request_repaint();
+                            next_page = Some(picker_page.saturating_sub(1));
                         }
                         if *picker_page + 1 < total_pages
                             && modal_row_button(
                                 rows,
-                                qa_id("decky-picker-next"),
+                                qa_id("decky-picker-next").with(page_id),
                                 icons::ARROW_RIGHT,
                                 t!("Next page"),
                                 "",
                                 false,
                             )
+                            && resolved.is_none() && navigate_dir.is_none() && !stale_selection && next_page.is_none()
                         {
-                            *picker_page += 1;
-                            rows.ui.ctx().request_repaint();
+                            next_page = Some(*picker_page + 1);
                         }
                     }
 
-                    for (idx, entry) in entries[start_idx..end_idx].iter().enumerate() {
-                        let abs_idx = start_idx + idx;
+                    for entry in &entries[start_idx..end_idx] {
                         let icon = if entry.is_dir { icons::FOLDER } else { icons::NOTE };
-                        let id = qa_id("decky-picker-entry").with(abs_idx);
-                        if modal_row_button(rows, id, icon, &entry.name, "", false) {
+                        // Position is not identity: an identical index can be
+                        // a different file after going up, down, or refreshing.
+                        let id = qa_id("decky-picker-entry").with((
+                            picker_visit, current_dir.as_path(), entry.path.as_path(), entry.is_dir,
+                        ));
+                        if modal_row_button(rows, id, icon, &entry.name, "", false)
+                            && resolved.is_none() && navigate_dir.is_none() && next_page.is_none() && !stale_selection
+                        {
                             if entry.is_dir {
                                 // Always descend into subfolders (including folder-picker selection_type == 1).
                                 // Users confirm the active folder via "Select this folder".
@@ -3455,6 +3508,10 @@ pub(super) mod native_modal {
                         }
                     }
 
+                    if let Some(page) = next_page {
+                        *picker_page = page;
+                        rows.ui.ctx().request_repaint();
+                    }
                     if let Some(next_dir) = navigate_dir
                         && let Some(valid_dir) = validate_scoped_dir(home_root, &next_dir)
                     {

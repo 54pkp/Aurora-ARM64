@@ -250,6 +250,15 @@ impl Machine {
         }
     }
 
+    /// The actor must not bind a service chat ID before the reducer would
+    /// accept that very receipt. A duplicate or wrong-stage reply can still
+    /// carry the current turn's scope (the RPC generation alone is insufficient).
+    pub(super) fn expects_chat_receipt(&self, scope: VoiceCallScope, joined: bool) -> bool {
+        self.call_scope() == Some(scope) && self.active.as_ref().is_some_and(|active| {
+            active.awaiting == Some(if joined { Awaiting::Joined } else { Awaiting::Requested })
+        })
+    }
+
     pub fn microphone_authorized(&self) -> bool {
         self.microphone_grant.is_some() && self.microphone_grant == self.call_scope()
     }
@@ -735,6 +744,9 @@ impl Machine {
                 a.awaiting = Some(Awaiting::Offer);
                 out.push(Action::Connect);
             }
+            Reply::Joined(Ok(0)) | Reply::Requested(Ok(0)) => {
+                self.fail("Steam did not confirm the voice chat identity".into(), out);
+            }
             Reply::Joined(Ok(voice_chat)) => {
                 let Some(a) = &mut self.active else { return };
                 a.voice_chat = Some(voice_chat);
@@ -782,7 +794,7 @@ impl Machine {
 
     /// Is this about the call we're in?
     fn is_ours(&self, voice_chat: u64) -> bool {
-        self.active.as_ref().is_some_and(|a| a.voice_chat == Some(voice_chat))
+        voice_chat != 0 && self.active.as_ref().is_some_and(|a| a.voice_chat == Some(voice_chat))
     }
 
     fn notice(&mut self, n: Notice, out: &mut Vec<Action>) {
@@ -876,7 +888,7 @@ impl Machine {
             }
             Notice::CallResponse { voice_chat, from, accepted } => {
                 let Some(a) = &mut self.active else { return };
-                if a.target != CallTarget::Friend(from) || a.phase != CallPhase::Ringing {
+                if voice_chat == 0 || a.target != CallTarget::Friend(from) || a.phase != CallPhase::Ringing {
                     return;
                 }
                 if a.voice_chat != Some(voice_chat) {
@@ -1759,6 +1771,72 @@ mod tests {
         m.handle_session(switched, Input::Op(VoiceOp::CallFriend(FRIEND)));
         assert!(m.state().call.unwrap().muted);
         assert_eq!(m.call_scope().unwrap().session, switched);
+    }
+
+    #[test]
+    fn w40_same_friend_redial_and_room_switch_reject_old_scope_and_wrong_reply_phase() {
+        let mut m = scoped_machine();
+        let session = m.session_scope().unwrap();
+        op(&mut m, VoiceOp::CallFriend(FRIEND));
+        let old = m.call_scope().unwrap();
+        link_up(&mut m);
+        assert!(m.expects_chat_receipt(old, false));
+        assert!(!m.expects_chat_receipt(old, true));
+        reply(&mut m, Reply::Requested(Ok(55)));
+        assert!(!m.expects_chat_receipt(old, false));
+        op(&mut m, VoiceOp::Leave);
+        op(&mut m, VoiceOp::CallFriend(FRIEND));
+        let second = m.call_scope().unwrap();
+        link_up(&mut m);
+        assert!(m.expects_chat_receipt(second, false));
+        assert!(!m.expects_chat_receipt(old, false));
+        assert!(m.handle_call(old, Input::Reply(Reply::Requested(Ok(55)))).is_empty());
+        assert!(m.handle_call(old, Input::RingTimeout).is_empty());
+        assert!(m.handle_call(old, Input::Engine(EngineEvent::TalkingScoped { roster: vec![], active: vec![], me: true })).is_empty());
+        assert!(m.handle_session(session, Input::Notice(Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: true })).is_empty());
+        reply(&mut m, Reply::Requested(Ok(56)));
+        assert!(!m.expects_chat_receipt(second, false));
+        assert!(m.handle_call(second, Input::Reply(Reply::Requested(Ok(99)))).is_empty());
+        assert!(m.handle_session(session, Input::Notice(Notice::Ended { voice_chat: 55 })).is_empty());
+        assert_eq!(m.call_scope(), Some(second));
+        let actions = m.handle_session(session, Input::Notice(Notice::CallResponse { voice_chat: 56, from: FRIEND, accepted: true }));
+        assert!(actions.contains(&Action::Report { voice_chat: 56, session: SESSION }));
+        reply(&mut m, Reply::Reported(Ok(())));
+        assert_eq!(phase(&m), Some(CallPhase::InCall));
+        op(&mut m, VoiceOp::Leave);
+        in_room(&mut m);
+        let room_a = m.call_scope().unwrap();
+        op(&mut m, VoiceOp::Leave);
+        op(&mut m, VoiceOp::JoinRoom { group: 10, room: 21 });
+        let room_b = m.call_scope().unwrap();
+        link_up(&mut m);
+        assert!(m.expects_chat_receipt(room_b, true));
+        assert!(m.handle_call(room_a, Input::Reply(Reply::Joined(Ok(77)))).is_empty());
+        assert!(m.handle_call(second, Input::Engine(EngineEvent::Failed("old".into()))).is_empty());
+        assert!(m.handle_session(session, Input::Notice(Notice::Ended { voice_chat: 77 })).is_empty());
+        reply(&mut m, Reply::Joined(Ok(78)));
+        reply(&mut m, Reply::Reported(Ok(())));
+        assert_eq!(m.call_scope(), Some(room_b));
+        assert_eq!(phase(&m), Some(CallPhase::InCall));
+        notice(&mut m, Notice::Remote { kind: "offer".into(), version: 1, streams: vec![(500, 2)] });
+        let current_roster = vec![(FRIEND, 1, 500)];
+        scoped_talking(&mut m, room_b, current_roster.clone(), current_roster.clone(), false);
+        assert!(marked(&m, FRIEND));
+        scoped_talking(&mut m, room_a, current_roster, vec![], false);
+        assert!(marked(&m, FRIEND), "old empty speaking snapshot cannot clear current mark");
+    }
+
+    #[test]
+    fn w40_zero_chat_identity_never_bind_or_report_and_can_explicitly_retry() {
+        let mut m = scoped_machine();
+        op(&mut m, VoiceOp::JoinRoom { group: 10, room: 20 });
+        let first = m.call_scope().unwrap();
+        link_up(&mut m);
+        let actions = reply(&mut m, Reply::Joined(Ok(0)));
+        assert!(actions.contains(&Action::RetireRoom(first)));
+        assert!(!actions.iter().any(|a| matches!(a, Action::Report { .. })));
+        assert!(m.call_scope().is_none());
+        assert_eq!(op(&mut m, VoiceOp::JoinRoom { group: 10, room: 20 }), [Action::Connect]);
     }
 
     #[test]

@@ -6896,7 +6896,11 @@ mod platform {
                             &mut o.gyro_output_aim, &mut o.gyro_scope, game_id, o.launcher_id,
                             gyro_endpoint_id.as_ref(), ready, clock, fresh, gyro_config, trigger,
                         );
-                        let gyro_live = o.gyro_output_aim.admit_live(current_scope, fresh, trigger);
+                        // A fresh lease anchor may register the activation edge,
+                        // but may not project or enqueue that same input batch.
+                        let gyro_live = o.gyro_output_aim.admit_live(
+                            o.gyro_scope.is_some(), fresh, trigger,
+                        ) && current_scope;
                         let mut vstate = base;
                         if gyro_live
                             && let Some(output) = o.gyro_output_aim.gamepad(rate, trigger)
@@ -7105,7 +7109,11 @@ mod platform {
                             &mut o.gyro_output_aim, &mut o.gyro_scope, game_id, o.launcher_id,
                             gyro_endpoint_id.as_ref(), ready, clock, fresh, gyro_config, trigger,
                         );
-                        let gyro_live = o.gyro_output_aim.admit_live(current_scope, fresh, trigger);
+                        // A fresh lease anchor may register the activation edge,
+                        // but may not project or enqueue that same input batch.
+                        let gyro_live = o.gyro_output_aim.admit_live(
+                            o.gyro_scope.is_some(), fresh, trigger,
+                        ) && current_scope;
                         let samples = super::gyro_relative_samples(&gyro_events, sdl_gyro_selected,
                             o.id, bound_imu.map_or(&[][..], |m| m.fresh.as_slice()), clock);
                         let gyro_now = Instant::now();
