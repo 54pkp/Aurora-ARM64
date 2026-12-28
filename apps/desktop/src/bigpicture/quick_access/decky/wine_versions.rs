@@ -1,16 +1,23 @@
 //! Native Wine Cellar subpage. The embedded document never receives a write endpoint.
 use super::{DrawerRows, Frame, P08Entry, Plugin, Press, icons, qa_id};
-use crate::bigpicture::{Playback, screens};
+use crate::bigpicture::{Playback, paint, screens};
 use client::runtime_config::{
     WineVersionSnapshot, set_wine_version_constraint, wine_version_snapshot,
 };
-use egui::Id;
+use egui::{Align2, Id, pos2};
 use i18n::t;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+use ui::widgets as w;
 
-#[derive(PartialEq, Eq)]
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
     owner: model::SteamId,
+    login_epoch: u64,
+    playing_revision: u64,
+    playback: Playback,
     app: u32,
     title: String,
 }
@@ -27,11 +34,15 @@ fn game_id(playback: Playback, detail: Option<u32>) -> Option<u32> {
 fn target(f: &mut Frame<'_>, playback: Playback, detail: Option<u32>) -> Option<Target> {
     let app = game_id(playback, detail)?;
     let owner = f.app.state.steam_id;
-    if owner == 0 || f.app.demo || f.app.state.phase != client::state::Phase::LoggedIn {
+    let login_epoch = f.app.state.launch_epoch;
+    let playing_revision = f.app.state.playing_revision;
+    if owner == 0 || login_epoch == 0 || f.app.demo || f.app.state.phase != client::state::Phase::LoggedIn {
         return None;
     }
     screens::with_library(f.app, &mut Vec::new(), |lib, ctx| {
         if ctx.state.steam_id != owner
+            || ctx.state.launch_epoch != login_epoch
+            || ctx.state.playing_revision != playing_revision
             || ctx.state.phase != client::state::Phase::LoggedIn
             || !lib.visible_to_plugins(app)
         {
@@ -53,6 +64,9 @@ fn target(f: &mut Frame<'_>, playback: Playback, detail: Option<u32>) -> Option<
         }
         Some(Target {
             owner,
+            login_epoch,
+            playing_revision,
+            playback,
             app,
             title: owned.name.clone(),
         })
@@ -64,7 +78,10 @@ fn target(f: &mut Frame<'_>, playback: Playback, detail: Option<u32>) -> Option<
 // activation. Keep only the conflict bit here; never display or persist argv.
 fn custom_wrapper(f: &mut Frame<'_>, target: &Target) -> Option<bool> {
     screens::with_library(f.app, &mut Vec::new(), |lib, ctx| {
-        (ctx.state.steam_id == target.owner && ctx.state.phase == client::state::Phase::LoggedIn
+        (ctx.state.steam_id == target.owner
+            && ctx.state.launch_epoch == target.login_epoch
+            && ctx.state.playing_revision == target.playing_revision
+            && ctx.state.phase == client::state::Phase::LoggedIn
             && lib.visible_to_plugins(target.app))
             .then(|| lib.launch_args_for(target.app).wine_version_has_custom_wrapper())
     }).flatten()
@@ -76,6 +93,23 @@ pub(super) fn is_dashboard(plugin: &Plugin) -> bool {
         && super::local_bridge::is_declared_plugin(plugin)
 }
 
+struct PendingRead {
+    rx: Receiver<std::io::Result<WineVersionSnapshot>>,
+    started: Instant,
+}
+
+impl PendingRead {
+    fn poll_at(&self, now: Instant) -> Result<std::io::Result<WineVersionSnapshot>, TryRecvError> {
+        if now.saturating_duration_since(self.started) >= READ_TIMEOUT {
+            // A late completion is as unusable as a dropped reader. The next
+            // explicit Refresh creates a different receiver and gesture scope.
+            Err(TryRecvError::Disconnected)
+        } else {
+            self.rx.try_recv()
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Picker {
     target: Option<Target>,
@@ -83,8 +117,13 @@ pub(super) struct Picker {
     open: bool,
     snapshot: Option<WineVersionSnapshot>,
     custom_wrapper: Option<bool>,
-    pending: Option<Receiver<std::io::Result<WineVersionSnapshot>>>,
+    pending: Option<PendingRead>,
     notice: Option<&'static str>,
+    // An egui pointer release or controller A from one visit/read must never
+    // activate a newly painted row with the same AppID and text.
+    generation: u64,
+    return_pending: bool,
+    focus_body: bool,
 }
 
 fn allowed(
@@ -106,20 +145,65 @@ fn allowed(
     }
 }
 
+// The normal drawer tile is retained for text that fits. Long releases must
+// stay distinguishable (including their trailing patch number) on narrow QAMs.
+fn version_button(rows: &mut DrawerRows<'_>, id: Id, label: &str, selected: bool) -> bool {
+    let s = rows.s;
+    let p = rows.ui.painter();
+    let color = rows.theme.text;
+    let width = rows.span.span();
+    let pad = if rows.open_style { 18.0 * s } else { 16.0 * s };
+    let value = if selected { t!("Selected") } else { "" };
+    let value_width = paint::text_width(p, value, w::font_medium(18.0 * s));
+    let label_width = paint::text_width(p, label, w::font_semibold(20.5 * s));
+    if value_width <= width * 0.36
+        && label_width <= (width - (2.0 * pad + 48.0 * s) - value_width).max(0.0)
+    {
+        return rows.button(id, icons::CHECK, label, value, false);
+    }
+    let text = if selected { format!("{label} · {value}") } else { label.to_owned() };
+    let available = (width - 2.0 * pad - 36.0 * s).max(1.0);
+    let mut job = egui::text::LayoutJob::simple(text.clone(), w::font_semibold(20.5 * s), color, available);
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    let base: f32 = if rows.open_style { 56.0 } else { 50.0 };
+    let rect = rows.next_rect(base.max(galley.size().y / s + 20.0));
+    let hit = rows.tile(id, rect);
+    let p = rows.ui.painter();
+    p.text(pos2(rect.left() + pad, rect.center().y), Align2::LEFT_CENTER, icons::CHECK, w::font(23.0 * s), color);
+    paint::line_galley(p, pos2(rect.left() + pad + 36.0 * s, rect.center().y),
+        Align2::LEFT_CENTER, &text, galley, color);
+    hit.activated
+}
+
 impl Picker {
+    fn row_id(&self, name: &str) -> Id {
+        qa_id(name).with(self.generation)
+    }
+
     pub(super) fn reset(&mut self) {
-        *self = Self::default();
+        let generation = self.generation.wrapping_add(1);
+        *self = Self { generation, ..Default::default() };
+    }
+
+    fn close(&mut self) {
+        self.reset();
+        self.return_pending = true;
     }
 
     pub(super) fn owns_input(&self, focused: Option<Id>) -> bool {
-        self.open || (self.entry.rendered && focused == Some(qa_id("wine-version-open")))
+        self.return_pending || self.open
+            || (self.entry.rendered && focused == Some(self.row_id("wine-version-open")))
     }
 
     pub(super) fn input(&mut self, p: Press, focused: Option<Id>) -> Option<bool> {
-        let on_entry = focused == Some(qa_id("wine-version-open"));
+        let on_entry = focused == Some(self.row_id("wine-version-open"));
+        if self.return_pending && matches!(p, Press::A | Press::B | Press::Move(_)) {
+            return Some(true);
+        }
         if self.open {
             if p == Press::B {
-                self.reset();
+                self.close();
                 return Some(true);
             }
             // Native drawer rows own navigation and activation; do not forward to the web view.
@@ -132,10 +216,12 @@ impl Picker {
     }
 
     fn refresh(&mut self, f: &mut Frame<'_>, ctx: &egui::Context, app: u32) {
+        self.generation = self.generation.wrapping_add(1);
+        self.focus_body = true;
         self.snapshot = None;
         self.custom_wrapper = self.target.as_ref().and_then(|target| custom_wrapper(f, target));
         let (tx, rx) = mpsc::channel();
-        self.pending = Some(rx);
+        self.pending = Some(PendingRead { rx, started: Instant::now() });
         let ctx = ctx.clone();
         let _reader = f.app._rt.spawn_blocking(move || {
             if tx.send(wine_version_snapshot(app)).is_ok() {
@@ -159,10 +245,15 @@ impl Picker {
             self.reset();
             self.target = current;
             if was_bound {
+                self.return_pending = true;
                 rows.focus.take_press();
                 rows.ui.ctx().request_repaint();
                 return true;
             }
+        }
+        if self.return_pending {
+            rows.focus.take_press();
+            self.return_pending = false;
         }
         let Some(target) = self.target.as_ref() else {
             rows.note(t!(
@@ -173,9 +264,10 @@ impl Picker {
         let app = target.app;
         let name = format!("{} ({})", target.title, app);
         if !self.open {
+            let entry_id = self.row_id("wine-version-open");
             if !self.entry.paint_named(
                 rows,
-                qa_id("wine-version-open"),
+                entry_id,
                 t!("Wine version"),
                 &name,
                 false,
@@ -188,15 +280,22 @@ impl Picker {
             rows.ui.ctx().request_repaint();
             return true;
         }
-        if rows.button(qa_id("decky-back"), icons::BACK, t!("Back"), "", false) {
-            self.reset();
+        let back_id = self.row_id("decky-back");
+        if std::mem::take(&mut self.focus_body) {
+            rows.focus.take_press();
+            rows.focus.redirect_direction(back_id);
+        }
+        if rows.button(back_id, icons::BACK, t!("Back"), "", false) {
+            self.close();
             rows.ui.ctx().request_repaint();
             return true;
         }
         rows.heading(t!("Wine version"));
-        rows.caption(&name);
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
+        rows.note(&name);
+        if let Some(pending) = &self.pending {
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(pending.started);
+            match pending.poll_at(now) {
                 Ok(Ok(snapshot)) => {
                     self.pending = None;
                     self.snapshot = Some(snapshot);
@@ -206,6 +305,7 @@ impl Picker {
                     self.notice = Some(t!("Wine version information is unavailable."));
                 }
                 Err(TryRecvError::Empty) => {
+                    rows.ui.ctx().request_repaint_after(READ_TIMEOUT.saturating_sub(elapsed));
                     rows.note(t!("Loading…"));
                     return true;
                 }
@@ -215,7 +315,7 @@ impl Picker {
             rows.note(msg);
         }
         if rows.button(
-            qa_id("wine-version-refresh"),
+            self.row_id("wine-version-refresh"),
             icons::REFRESH,
             t!("Refresh"),
             "",
@@ -237,6 +337,13 @@ impl Picker {
             snap.current.as_deref().unwrap_or(t!("Not set"))
         ));
         let mut request = None;
+        if let Some(saved) = snap.current.as_deref() {
+            if !snap.available.iter().any(|v| !v.is_empty() && v == saved) {
+                // A saved constraint is not evidence that the updated carrier
+                // still provides it. Never present it as currently verified.
+                rows.note(t!("Wine version was not confirmed. Check the current selection."));
+            }
+        }
         if self.custom_wrapper == Some(true) {
             rows.note(t!("This game's custom launch wrapper prevents Wine version verification. Temporarily remove the wrapper in Properties > Launch Options, or leave the Wine version unset."));
         } else if self.custom_wrapper.is_none() {
@@ -245,7 +352,7 @@ impl Picker {
             rows.note(t!(
                 "Select a Proton host for this game in Compatibility first."
             ));
-        } else if snap.available.is_empty() {
+        } else if !snap.available.iter().any(|version| !version.is_empty()) {
             rows.note(t!("No verified Wine version for this Proton host."));
         } else {
             for version in &snap.available {
@@ -254,12 +361,11 @@ impl Picker {
                 }
                 let selected = snap.current.as_deref() == Some(version.as_str());
                 let label = format!("Wine {}", version);
-                let hit = rows.button(
-                    qa_id("wine-version-select").with((app, version)),
-                    icons::CHECK,
+                let hit = version_button(
+                    rows,
+                    self.row_id("wine-version-select").with((app, version)),
                     &label,
-                    if selected { t!("Selected") } else { "" },
-                    false,
+                    selected,
                 );
                 if hit && !selected {
                     request = Some(Some(version.to_owned()));
@@ -268,7 +374,7 @@ impl Picker {
         }
         if snap.current.is_some()
             && rows.button(
-                qa_id("wine-version-clear").with(app),
+                self.row_id("wine-version-clear").with(app),
                 icons::X,
                 t!("Clear Wine version"),
                 "",
@@ -291,6 +397,15 @@ impl Picker {
                 value,
                 self.custom_wrapper,
             ) {
+                rows.ui.ctx().request_repaint();
+                return true;
+            }
+            // Recheck the same owner, login generation, running-game revision,
+            // detail and installed/visible game at the point of activation.
+            // A stale press must never edit another session's local config.
+            if self::target(f, playback, detail).as_ref() != Some(target) {
+                self.close();
+                rows.focus.take_press();
                 rows.ui.ctx().request_repaint();
                 return true;
             }
@@ -330,18 +445,62 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut picker = Picker {
             open: true,
-            pending: Some(rx),
+            pending: Some(PendingRead { rx, started: Instant::now() }),
             ..Default::default()
         };
         assert_eq!(picker.input(Press::A, None), Some(false));
         assert_eq!(picker.input(Press::B, None), Some(true));
-        assert!(!picker.owns_input(None));
+        // Before the opener is repainted, no new A may fall through into
+        // the old web page or a replacing native row.
+        assert!(picker.owns_input(None));
         assert!(
             tx.send(Err(std::io::ErrorKind::Interrupted.into()))
                 .is_err()
         );
+        assert_eq!(picker.input(Press::A, None), Some(true));
+        picker.return_pending = false;
         assert_eq!(picker.input(Press::A, None), None);
     }
+    #[test]
+    fn same_owner_and_game_in_new_session_or_playback_are_new_targets() {
+        let original = Target { owner: 17, login_epoch: 3, playing_revision: 5,
+            playback: Playback::Steam(31), app: 31, title: "Synthetic title".into() };
+        let new_login = Target { login_epoch: 4, ..original.clone() };
+        let replay = Target { playing_revision: 6, ..original.clone() };
+        let stopped = Target { playback: Playback::Idle, ..original.clone() };
+        assert_ne!(original, new_login);
+        assert_ne!(original, replay);
+        assert_ne!(original, stopped);
+    }
+
+    #[test]
+    fn retired_view_ids_and_press_cannot_reopen_the_replacing_view() {
+        let mut picker = Picker::default();
+        let opener = picker.row_id("wine-version-open");
+        let version = picker.row_id("wine-version-select");
+        picker.close();
+        assert_ne!(opener, picker.row_id("wine-version-open"));
+        assert_ne!(version, picker.row_id("wine-version-select"));
+        assert_eq!(picker.input(Press::A, Some(opener)), Some(true));
+        picker.return_pending = false;
+        assert_eq!(picker.input(Press::A, Some(opener)), None);
+        assert_eq!(picker.input(Press::A, Some(picker.row_id("wine-version-open"))), Some(true));
+    }
+
+    #[test]
+    fn pending_read_rejects_late_completion_at_exact_timeout() {
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let pending = PendingRead { rx, started: start };
+        assert!(matches!(pending.poll_at(start), Err(TryRecvError::Empty)));
+        tx.send(Err(std::io::ErrorKind::Interrupted.into())).unwrap();
+        assert!(matches!(pending.poll_at(start + READ_TIMEOUT), Err(TryRecvError::Disconnected)));
+        // A reply received before the deadline retains the actual error;
+        // no success is manufactured from a completion or from timeout.
+        assert!(matches!(pending.poll_at(start + READ_TIMEOUT - Duration::from_millis(1)),
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted));
+    }
+
     #[test]
     fn only_versions_from_an_explicit_host_can_be_selected() {
         let versions = vec!["test-version".to_string()];
