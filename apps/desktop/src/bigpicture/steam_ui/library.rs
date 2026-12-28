@@ -313,6 +313,7 @@ pub(crate) enum ShortcutStop {
 pub(crate) struct LibraryShortcutItem {
     pub owner: u64,
     pub needs_import: bool,
+    pub import_source: Option<super::super::shortcuts::ImportSourceKey>,
     pub index: usize,
     pub focus_id: Id,
     pub name: String,
@@ -399,6 +400,7 @@ pub(crate) struct LibraryModel {
     pub ready_only: bool,
     pub shortcut_view: ShortcutView,
     pub shortcut_revision: u64,
+    pub import_scope: Option<super::super::shortcuts::LibraryImportScope>,
     pub active_tab: LibraryTab,
     pub counts: LibraryTabCounts,
     pub sort_mode: LibrarySortMode,
@@ -500,7 +502,7 @@ pub(crate) enum LibraryAction {
     StopShortcut { key: Id, owner: u64, launch_id: u64 },
     SetShortcutCover { owner: u64, key: Id },
     ClearShortcutCover { owner: u64, key: Id },
-    OpenImportShortcuts,
+    OpenImportShortcuts(super::super::shortcuts::LibraryImportTicket),
     ToggleFilterDrawer,
     OpenSort,
     LibraryOptions,
@@ -1550,7 +1552,9 @@ pub(crate) fn draw(
         },
         model,
     );
-    if create_program.get() && !covered && steam_layout && model.active_tab == LibraryTab::NonSteam {
+    if create_program.get() && !covered && steam_layout && model.active_tab == LibraryTab::NonSteam
+        && !super::super::shortcuts::library_import_transition(ui.ctx())
+    {
         super::super::shortcuts::open_create_program(bp, ui, f);
         return (height, None);
     }
@@ -3652,6 +3656,16 @@ fn draw_non_steam_grid(
 ) -> (f32, Option<LibraryAction>) {
     let mut action = None;
 
+    use super::super::shortcuts::{ImportOrigin, LibraryImportTicket, steam_import_id};
+
+    let import_action = |source| {
+        model.import_scope.map(|scope| LibraryAction::OpenImportShortcuts(LibraryImportTicket {
+            scope,
+            revision: model.shortcut_revision,
+            source,
+        }))
+    };
+
     // Clean SteamOS `Import from Steam` CTA.
     let import_label = t!("Import from Steam");
     let import_w = (paint::text_width(ui.painter(), import_label, w::font_semibold(14.0 * s)) + 56.0 * s)
@@ -3662,7 +3676,7 @@ fn draw_non_steam_grid(
     let import_hit = primitives::sp_button(
         ui,
         &mut bp.focus,
-        Id::unique("bp-steam-lib-import-shortcuts"),
+        steam_import_id(),
         import_rect,
         clip,
         Some(icons::DOWNLOAD),
@@ -3672,7 +3686,7 @@ fn draw_non_steam_grid(
         s,
     );
     if import_hit.activated {
-        action = Some(LibraryAction::OpenImportShortcuts);
+        action = import_action(ImportOrigin::Toolbar);
     }
     let add_label = t!("Add a non-Steam game");
     let add_w = program_cta_width(ui.painter(), add_label, s, width);
@@ -3720,7 +3734,13 @@ fn draw_non_steam_grid(
         }
         let select_card = hit.activated && action.is_none();
         if select_card && sc.stop.is_none() {
-            action = Some(if sc.needs_import { LibraryAction::OpenImportShortcuts } else { LibraryAction::OpenShortcut { owner: sc.owner, key: sc.focus_id } });
+            action = if sc.needs_import {
+                sc.import_source
+                    .filter(|_| model.import_scope.is_some_and(|scope| scope.parent.owner == sc.owner))
+                    .and_then(|source| import_action(ImportOrigin::Card(source)))
+            } else {
+                Some(LibraryAction::OpenShortcut { owner: sc.owner, key: sc.focus_id })
+            };
         }
 
         if cell_y + row_h > clip.top() && cell_y - row_h < clip.bottom() {
@@ -6943,6 +6963,7 @@ mod tests {
         LibraryModel {
             filter_scope:Some(FilterScope{owner:7,visit:1,epoch:1}),
             ready_only:false, shortcut_view:ShortcutView::default(), shortcut_revision:1,
+            import_scope: None,
             active_tab,
             counts: LibraryTabCounts {
                 great_on_deck: 2,
@@ -6986,6 +7007,7 @@ mod tests {
             shortcuts: vec![LibraryShortcutItem {
                 owner: 7,
                 needs_import: false,
+                import_source: None,
                 index: 0,
                 focus_id: Id::unique(("bp-shortcut", 0_usize)),
                 name: "RetroArch".into(),
@@ -7042,6 +7064,41 @@ mod tests {
         });
         out.textures_delta.clear();
         action
+    }
+
+    #[test]
+    fn w20_shortcut_import_painted_toolbar_and_card_carry_distinct_origins() {
+        use crate::bigpicture::shortcuts::{ImportOrigin, LibraryImportScope, LibraryImportTicket,
+            discover_library_imports, steam_import_id};
+        use local::shortcuts::Shortcut;
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let mut model = sample_model(LibraryTab::NonSteam);
+        let scope = LibraryImportScope {
+            parent: FilterScope { owner: 7, visit: 21, epoch: 3 },
+            login: 4,
+            viewport: egui::ViewportId::ROOT,
+        };
+        model.import_scope = Some(scope);
+        model.shortcut_revision = 28;
+        let row = discover_library_imports(vec![(Shortcut {
+            app_id: 63, name: "Synthetic".into(), exe: "/synthetic/scope".into(), ..Default::default()
+        }, true)]).remove(0);
+        let expected_card = ImportOrigin::Card(row.key);
+        let opener = expected_card.opener(scope.parent.owner);
+        model.shortcuts[0].needs_import = true;
+        model.shortcuts[0].import_source = Some(row.key);
+        model.shortcuts[0].focus_id = opener;
+        for (focus, source) in [(opener, expected_card), (steam_import_id(), ImportOrigin::Toolbar)] {
+            bp.focus.current = Some(focus);
+            assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]),
+                Some(LibraryAction::OpenImportShortcuts(LibraryImportTicket {
+                    scope, revision: model.shortcut_revision, source,
+                })));
+        }
+        model.import_scope = None;
+        bp.focus.current = Some(opener);
+        assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
     }
 
     #[test]

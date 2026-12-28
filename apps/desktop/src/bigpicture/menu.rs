@@ -908,6 +908,10 @@ pub struct Menu {
     game_windows: RunningWindowMenu,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     switched_window_revision: Option<u64>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    running_guides_origin: Option<(RunningGuidesOrigin, u64)>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    running_guides_wait_up: bool,
     focus: Focus,
     scroll: Scroller,
     opened: f64,
@@ -942,6 +946,10 @@ impl Menu {
             game_windows: RunningWindowMenu::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             switched_window_revision: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            running_guides_origin: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            running_guides_wait_up: false,
             pad_target: None,
             key_down: None,
             key_requested: false,
@@ -1036,7 +1044,11 @@ impl Menu {
             (self.view, view), (View::RunningGame(a), View::ConfirmStop(b)) if a == b
         );
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { self.game_windows = RunningWindowMenu::default(); }
+        {
+            self.game_windows = RunningWindowMenu::default();
+            self.running_guides_origin = None;
+            self.running_guides_wait_up = false;
+        }
         self.view = view;
         self.power_focus_touched = false;
         self.power_opener = None;
@@ -1477,6 +1489,8 @@ impl Menu {
     ) -> Option<steam_ui::main_menu::MainMenuTarget> {
         ui.input(|i| self.keyboard(now, &i.raw.events));
         let (mut dir, mut press) = self.take_navigation(active);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let moved = dir.is_some();
         if self.view == View::Main
             && dir == Some(Dir::Right)
             && self.focus.current == Some(steam_ui::main_menu::running_game_item_id())
@@ -1497,6 +1511,10 @@ impl Menu {
             ui.ctx().request_repaint();
             return None;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let target = target.filter(|choice| {
+            !moved || !matches!(choice, steam_ui::main_menu::MainMenuTarget::Guides(_))
+        });
         target
     }
 
@@ -1588,6 +1606,183 @@ impl Menu {
             }
         }
         Outcome::None
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RunningGuidesIdentity {
+    owner: SteamId,
+    login: u64,
+    generation: u64,
+    app: AppId,
+    playing_revision: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl RunningGuidesIdentity {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn current(state: &client::State, app: AppId) -> Option<Self> {
+        Self::observed(state, app, crate::builtin::hub::native_reader_owner(state)?)
+    }
+
+    fn observed(state: &client::State, app: AppId, (owner, generation): (SteamId, u64)) -> Option<Self> {
+        if app == 0
+            || owner == 0 || owner != state.steam_id || generation == 0
+            || state.launch_epoch == 0 || !state.online()
+            || state.playing != Some(app)
+            || state.playing_revision == 0
+            || state.launching.is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            owner, login: state.launch_epoch, generation, app, playing_revision: state.playing_revision,
+        })
+    }
+}
+
+/// Minted by the actually visible RunningGame menu, never from a page argument.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RunningGuidesOrigin {
+    session: RunningGuidesIdentity,
+    viewport: egui::ViewportId,
+    surface: super::PictureSurface,
+    page_epoch: u64,
+    stack_depth: usize,
+    menu_opened: u64,
+    parent_focus: Option<Id>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl RunningGuidesOrigin {
+    pub(super) fn app(self) -> AppId { self.session.app }
+
+    pub(super) fn generation(self) -> u64 { self.session.generation }
+
+    pub(super) fn input_visible(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+        bp.active && is_steam_skin(ui.ctx()) && !f.app.demo && !f.app.exiting
+            && f.app.overlay.ingame.is_none() && !bp.chat_input_blocked
+            && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.osk_open()
+            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            && !bp.launch_dialog && !bp.launch_modal_owns_input() && !bp.guide_chord_sheet
+            && bp.quick_access.is_none() && bp.shortcut_picker.is_none()
+            && ui.is_visible() && ui.is_enabled() && ui.clip_rect().is_positive()
+            && super::handoff::focused(ui.ctx())
+            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+    }
+
+    pub(super) fn source_current(self, bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+        Self::input_visible(bp, ui, f)
+            && self.session_current(ui, f)
+            && bp.surface == self.surface && bp.page_focus_epoch == self.page_epoch
+            && bp.stack.len() == self.stack_depth
+    }
+
+    fn session_current(self, ui: &Ui, f: &Frame) -> bool {
+        ui.ctx().viewport_id() == self.viewport
+            && RunningGuidesIdentity::current(&f.app.state, self.app()) == Some(self.session)
+    }
+
+    pub(super) fn reader_current(self, bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
+        let surface = match self.surface {
+            super::PictureSurface::Drawer => super::PictureSurface::Pages,
+            other => other,
+        };
+        self.session_current(ui, f) && bp.surface == surface
+            && bp.page_focus_epoch == self.page_epoch.wrapping_add(1)
+            && bp.stack.len() == self.stack_depth + 1
+    }
+
+    fn restored_menu(self, now: f64) -> Menu {
+        let mut menu = Menu::new(now);
+        menu.set_view(View::RunningGame(self.app()));
+        menu.parent_focus = self.parent_focus;
+        menu.focus.current = Some(menu_id("running-guides"));
+        menu.focus.by_pointer = false;
+        // A held trigger or pointer cannot confirm on the returning layer.
+        menu.wait_pointer_up = true;
+        menu.cancelled = true;
+        menu
+    }
+
+    pub(super) fn restore(self, bp: &mut BigPicture, ui: &Ui, f: &Frame) {
+        if !self.reader_current(bp, ui, f) || !Self::input_visible(bp, ui, f) || bp.menu.is_some() {
+            return;
+        }
+        bp.back(f.now);
+        if bp.stack.len() != self.stack_depth {
+            return;
+        }
+        bp.surface = self.surface;
+        bp.menu = Some(self.restored_menu(f.now));
+        bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenLeftMenu);
+        ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl Menu {
+    fn arm_running_guides(
+        &mut self, bp: &BigPicture, ui: &Ui, f: &Frame,
+        active: bool, pointer_down: bool, pointer_released: bool,
+    ) -> Option<RunningGuidesOrigin> {
+        if ui.ctx().current_pass_index() != 0 {
+            // An egui replay is not another input sample or a lost lease.
+            return None;
+        }
+        let current = match self.view {
+            View::RunningGame(app) if active && RunningGuidesOrigin::input_visible(bp, ui, f) => {
+                RunningGuidesIdentity::current(&f.app.state, app).map(|session| RunningGuidesOrigin {
+                    session, viewport: ui.ctx().viewport_id(), surface: bp.surface,
+                    page_epoch: bp.page_focus_epoch, stack_depth: bp.stack.len(),
+                    menu_opened: self.opened.to_bits(), parent_focus: self.parent_focus,
+                })
+            }
+            _ => None,
+        };
+        let frame = ui.ctx().cumulative_frame_nr();
+        let previous = std::mem::replace(&mut self.running_guides_origin, current.map(|o| (o, frame)));
+        let stable = current.is_some() && previous.is_some_and(|(old, frame_before)| {
+            Some(old) == current && frame == frame_before.wrapping_add(1)
+        });
+        if !stable {
+            self.running_guides_wait_up = true;
+        }
+        if self.running_guides_wait_up {
+            self.running_guides_wait_up = pointer_down || pointer_released;
+            return None;
+        }
+        current
+    }
+}
+
+#[cfg(test)]
+mod running_guides_identity_tests {
+    use super::*;
+
+    #[test]
+    fn w20_running_guides_retires_signed_scope_when_login_or_same_game_revision_changes() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = 101;
+        state.launch_epoch = 2;
+        state.playing = Some(42);
+        state.playing_revision = 17;
+        let source = RunningGuidesIdentity::observed(&state, 42, (101, 9)).unwrap();
+        assert!(RunningGuidesIdentity::observed(&state, 43, (101, 9)).is_none());
+        assert!(RunningGuidesIdentity::observed(&state, 42, (202, 9)).is_none());
+        assert!(RunningGuidesIdentity::observed(&state, 42, (101, 0)).is_none());
+        assert_ne!(RunningGuidesIdentity::observed(&state, 42, (101, 10)), Some(source));
+        state.playing_revision += 1;
+        assert_ne!(RunningGuidesIdentity::observed(&state, 42, (101, 9)), Some(source));
+        state.playing_revision -= 1;
+        state.launch_epoch += 1;
+        assert_ne!(RunningGuidesIdentity::observed(&state, 42, (101, 9)), Some(source));
+        state.steam_id = 0;
+        assert!(RunningGuidesIdentity::observed(&state, 42, (101, 9)).is_none());
     }
 }
 
@@ -1819,6 +2014,10 @@ pub(super) fn show_with_picture_scale(
 
     let cue_before = menu.focus.current;
     let cue_direction = menu.dir.is_some();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let guide_origin = menu.arm_running_guides(
+        bp, ui, f, active && steam_skin && !animating, down, released,
+    );
     let _owned_cues = super::nav_sound::mute_generic_focus_cues(ui.ctx());
     let action = if steam_skin {
         let is_ingame_drawer = bp.surface == super::PictureSurface::Drawer;
@@ -2042,6 +2241,8 @@ pub(super) fn show_with_picture_scale(
         use super::nav_sound::{Cue, play_input_cue};
         let cue = match &action {
             Some(MenuAction::Cancel) => Some(Cue::Back),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Some(MenuAction::RunningGuides(_)) => None,
             Some(_) => Some(Cue::Confirm),
             None if cue_direction && menu.focus.moved && menu.focus.current != cue_before => Some(Cue::FocusMove),
             None => None,
@@ -2051,6 +2252,18 @@ pub(super) fn show_with_picture_scale(
         }
     }
     match action {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        Some(MenuAction::RunningGuides(id)) => {
+            if let Some(origin) = guide_origin.filter(|origin| origin.app() == id)
+                && super::screens::hub_reader::open_from_running(bp, ui, f, id, origin)
+            {
+                super::nav_sound::play_input_cue(
+                    ui.ctx(), super::nav_sound::Cue::Confirm, menu.nav_sounds,
+                );
+                // Do not put the taken menu back over the new Pages surface.
+                return;
+            }
+        }
         Some(MenuAction::View(view)) => {
             if matches!(view, View::ConfirmLeave { .. } | View::ConfirmDesktop)
                 && gate_desktop_switch(bp, f.actions, super::pin_modal::current_unix_secs())
@@ -2376,6 +2589,8 @@ enum MenuAction {
     System(PowerAction),
     Tab(Tab),
     Page(Page),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    RunningGuides(AppId),
     RunningNotes(AppId),
     RunningRecording(AppId),
     SaveRunningRecording(crate::app::client_lifecycle::RecordingIdentity, std::time::Instant),
@@ -3062,6 +3277,9 @@ fn map_main_menu_target(
         MainMenuTarget::ResumeGame => MenuAction::Leave,
         MainMenuTarget::ControllerSettings(id) => MenuAction::Page(Page::Controller(id)),
         MainMenuTarget::Achievements(id) => MenuAction::Page(Page::Embedded("achievements".into(), Some(id.to_string()))),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        MainMenuTarget::Guides(id) => MenuAction::RunningGuides(id),
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         MainMenuTarget::Guides(id) => MenuAction::Page(Page::Embedded("guides".into(), Some(id.to_string()))),
         MainMenuTarget::Notes(id) => MenuAction::RunningNotes(id),
         MainMenuTarget::GameRecording(id) => MenuAction::RunningRecording(id),

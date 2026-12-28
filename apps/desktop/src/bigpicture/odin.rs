@@ -245,6 +245,50 @@ fn release_idle_controller<B>(target: Playback, controller: &mut Option<B>, draw
     tracing::info!("game_idle: controller released");
 }
 
+type NativeRenderProfile = client::perf_profile::PerformanceProfile;
+type NativeRenderChoice = (bool, client::perf_profile::FpsLimit);
+
+fn choose_native_render_profile(
+    panel: Option<NativeRenderProfile>,
+    root: Option<NativeRenderProfile>,
+    previous_root: Option<NativeRenderChoice>,
+    accepted: Option<NativeRenderProfile>,
+) -> Option<NativeRenderProfile> {
+    if panel.is_some() { return panel; }
+    let Some(saved) = accepted else { return root };
+    let Some((mut root, (was_half, was_fps))) = root.zip(previous_root) else {
+        return Some(saved);
+    };
+    let half_changed = root.half_rate_shading != was_half;
+    let fps_changed = root.fps_limit != was_fps;
+    if !half_changed && !fps_changed {
+        return Some(saved);
+    }
+    if !half_changed { root.half_rate_shading = saved.half_rate_shading; }
+    if !fps_changed { root.fps_limit = saved.fps_limit; }
+    Some(root)
+}
+
+#[cfg(test)]
+mod w20_render_intent_selection_tests {
+    use super::*;
+    use client::perf_profile::FpsLimit::{Fps24, Fps60, Off};
+
+    #[test]
+    fn mapped_drawer_wins_and_root_changes_only_its_edited_lane_after_close() {
+        let root = NativeRenderProfile { half_rate_shading: false, fps_limit: Off, ..Default::default() };
+        let native = NativeRenderProfile { half_rate_shading: true, fps_limit: Fps60, ..root };
+        let root_choice = Some((false, Off));
+        let selected = choose_native_render_profile(Some(native), Some(root), root_choice, Some(root));
+        assert_eq!(selected.map(|p| (p.half_rate_shading, p.fps_limit)), Some((true, Fps60)));
+        let closed = choose_native_render_profile(None, Some(root), root_choice, selected);
+        assert_eq!(closed.map(|p| (p.half_rate_shading, p.fps_limit)), Some((true, Fps60)));
+        let edited = NativeRenderProfile { fps_limit: Fps24, ..root };
+        let committed = choose_native_render_profile(None, Some(edited), root_choice, closed);
+        assert_eq!(committed.map(|p| (p.half_rate_shading, p.fps_limit)), Some((true, Fps24)));
+    }
+}
+
 impl GameMenu {
     /// Actual selected single-output observation of our passive worker, not
     /// an egui frame/scale or a guessed active connector name. None before
@@ -267,7 +311,8 @@ impl GameMenu {
         if let Some((owner, _, app, playing_revision)) = self.native_scaling_context.take() {
             let context = NativePerfContext { owner, app, playing_revision };
             super::quick_access::perf_profile::publish_native_scaling(ctx, context, None);
-            if let Some((_, panel)) = panel {
+            if let Some((visit, panel)) = panel {
+                super::quick_access::perf_profile::retire_native_perf_drawer(&panel, context, visit);
                 super::quick_access::perf_profile::publish_native_scaling(&panel, context, None);
             }
         }
@@ -282,7 +327,9 @@ impl GameMenu {
     fn sync_managed_game_scaling(
         &mut self, ctx: &Context, rt: &tokio::runtime::Runtime, owned: Option<(u64, u64, u32, u64)>,
     ) {
-        use super::quick_access::perf_profile::{native_perf_selection, publish_native_scaling};
+        use super::quick_access::perf_profile::{
+            native_perf_selection_for_login, publish_native_scaling, retire_native_perf_drawer,
+        };
         use client::perf_profile::{LoadStatus, default_profiles_path, load_from_path};
         let Some((owner, login, app, playing_revision)) = owned else {
             self.fence_managed_game_scaling(ctx);
@@ -299,16 +346,20 @@ impl GameMenu {
             self.native_scaling_context = Some(key);
         }
 
-        // The native drawer owns a different egui Context. Capture only its
-        // same-launch intent; retire its receipt on a drawer replacement.
-        let panel = self.drawer.as_ref().filter(|d| d.mapped && !d.closing)
+        // A warm renderer can reuse its egui Context across visits. The
+        // actual mapped drawer instance and its birth login/game own its
+        // selection; an old or closing layer is not authoritative.
+        let panel = self.drawer.as_ref()
+            .filter(|d| d.mapped && !d.closing && d.native_instance != 0
+                && d.native_perf_birth == Some(key))
             .and_then(|d| d.runtime.as_ref().map(|rt| (d.native_instance, rt.ctx.clone())));
         let changed_panel = panel.as_ref().map(|(id, _)| *id)
             != self.native_scaling_drawer.as_ref().map(|(id, _)| *id);
         let departing_intent = if changed_panel {
-            let previous = self.native_scaling_drawer.take().and_then(|(_, old)| {
-                let saved = native_perf_selection(&old, context);
-                publish_native_scaling(&old, context, None);
+            let previous = self.native_scaling_drawer.take().and_then(|(visit, old)| {
+                let saved = native_perf_selection_for_login(&old, context, Some(login), Some(visit));
+                retire_native_perf_drawer(&old, context, visit);
+                if saved.is_some() { publish_native_scaling(&old, context, None); }
                 saved
             });
             self.native_scaling_drawer = panel;
@@ -316,11 +367,10 @@ impl GameMenu {
         } else {
             None
         };
-        let panel_profile = self
-            .native_scaling_drawer
-            .as_ref()
-            .and_then(|(_, panel)| native_perf_selection(panel, context));
-        let root_profile = native_perf_selection(ctx, context);
+        let panel_profile = self.native_scaling_drawer.as_ref().and_then(|(visit, panel)| {
+            native_perf_selection_for_login(panel, context, Some(login), Some(*visit))
+        });
+        let root_profile = native_perf_selection_for_login(ctx, context, Some(login), None);
         let from_panel = panel_profile.as_ref().map(|p| p.scaling_mode);
         let from_launcher = root_profile.as_ref().map(|p| p.scaling_mode);
         let new_root = from_launcher.filter(|mode| self.native_scaling_root_selection != Some(*mode));
@@ -330,18 +380,16 @@ impl GameMenu {
             .or(new_root)
             .or(self.native_scaling_intent)
             .or(from_launcher);
-        let selection = root_profile
-            .as_ref()
-            .map(|p| (p.half_rate_shading, p.fps_limit));
-        let changed_root = selection != self.native_render_root_selection;
-        self.native_render_root_selection = selection;
-        // Full profile selection, not a projection that loses independent VRS
-        // and FPS intent when scaling controls or the drawer change.
-        self.native_render_selected = panel_profile
-            .or(departing_intent)
-            .or_else(|| changed_root.then(|| root_profile.clone()).flatten())
-            .or(self.native_render_selected.take())
-            .or(root_profile);
+        let previous_root = self.native_render_root_selection;
+        if let Some(root) = root_profile.as_ref() {
+            self.native_render_root_selection = Some((root.half_rate_shading, root.fps_limit));
+        }
+        // A ROOT snapshot is not a newer intent merely because a panel
+        // closed. Only actual changes to its independent lanes can replace
+        // the last accepted native selection after the drawer departs.
+        self.native_render_selected = choose_native_render_profile(
+            panel_profile, root_profile, previous_root, self.native_render_selected.take(),
+        );
         if self.native_render_selected.is_none() && !self.native_scaling_profile_started {
             self.native_scaling_profile_started = true;
             let (send, recv) = mpsc::sync_channel(1);
@@ -393,7 +441,14 @@ impl GameMenu {
         } else {
             profile.and_then(|profile| self.game_scaling.managed_render_intent(scope, profile))
         };
-        crate::overlay::sync_managed_render(ctx, intent);
+        crate::overlay::sync_managed_render(ctx, intent.map(|intent| (login, intent)));
+        if let Some((visit, panel)) = self.native_scaling_drawer.as_ref() {
+            if let Some(intent) = intent {
+                crate::overlay::publish_managed_render_feedback(ctx, panel, login, Some(*visit), intent);
+            } else {
+                retire_native_perf_drawer(panel, context, *visit);
+            }
+        }
         let Some(selected) = selected else { return; };
         if self.native_scaling_intent.replace(selected).is_some_and(|old| old != selected) {
             // Do not reuse a reply from A when selection changes A->B->A
@@ -772,6 +827,7 @@ struct Drawer {
     // Owned by this particular drawer, never by a later game, panel or reader.
     unbridged_presses: Vec<Press>,
     native_instance: u64,
+    native_perf_birth: Option<(u64, u64, u32, u64)>,
     // The initial QAM key is replayed after Configure. Do not prime it twice.
     levels_primed_on_open: bool,
     pending_since: Option<Instant>,
@@ -1085,6 +1141,13 @@ impl Drawer {
             rt.alive.store(false, Ordering::Release);
             *rt.next.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
+        if let (Some(rt), Some((owner, _, app, playing_revision))) =
+            (&self.runtime, self.native_perf_birth)
+        {
+            super::quick_access::perf_profile::retire_native_perf_drawer(
+                &rt.ctx, NativePerfContext { owner, app, playing_revision }, self.native_instance,
+            );
+        }
         self.revoke_input();
         reset_drawer_sheet_on_close(&mut self.sheet);
         self.clear_commit();
@@ -1249,6 +1312,12 @@ impl Drawer {
                 }
             }
         };
+        let native_instance = next_native_drawer_id();
+        super::quick_access::perf_profile::begin_native_perf_drawer(&runtime.ctx, native_instance);
+        let native_perf_birth = app.state.playing.filter(|&app| app != 0)
+            .filter(|_| app.state.online() && app.state.steam_id != 0
+                && app.state.launch_epoch != 0 && app.state.playing_revision != 0)
+            .map(|id| (app.state.steam_id, app.state.launch_epoch, id, app.state.playing_revision));
         // No audio permission here: this constructor can run while update()
         // has temporarily moved the real ROOT out of app.
         Ok(Self {
@@ -1276,7 +1345,8 @@ impl Drawer {
             events: vec![],
             keys: if keyboard.is_some() { vec![] } else { vec![press] },
             unbridged_presses: Vec::new(),
-            native_instance: next_native_drawer_id(),
+            native_instance,
+            native_perf_birth,
             levels_primed_on_open: false,
             pending_since: None,
             editor: keyboard.as_ref().map(|_| game_keyboard::Editor::for_game_layer()),
@@ -4505,6 +4575,7 @@ mod tests {
             keys: Vec::new(),
             unbridged_presses: Vec::new(),
             native_instance: next_native_drawer_id(),
+            native_perf_birth: None,
             levels_primed_on_open: false,
             pending_since: None,
             sheet: Box::new(BigPicture::game_drawer()),

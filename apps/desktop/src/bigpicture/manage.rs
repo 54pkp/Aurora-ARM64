@@ -437,6 +437,109 @@ impl GearUninstallRequest {
     }
 }
 
+/// Shared scoped Cloud read gate for both Properties layouts. A new visit
+/// or physical target forgets only this view's request, not the account cache.
+#[derive(Default)]
+pub(crate) struct PropertiesCloudRead {
+    source: Option<client::CloudReportSource>,
+    visit: u64,
+    entered_frame: u64,
+    attempted: bool,
+    busy_retry_used: bool,
+    request: Option<(u64, Instant)>,
+    // Preserve readout after a deliberate Sync on this copy only.
+    write_after: Option<u64>,
+    send_failed: bool,
+}
+
+impl PropertiesCloudRead {
+    pub(crate) fn select(&mut self, source: Option<client::CloudReportSource>, visit: u64, frame: u64) {
+        if self.source != source || self.visit != visit {
+            *self = Self { source, visit, entered_frame: frame, ..Self::default() };
+        }
+    }
+
+    pub(crate) fn ready(&self, frame: u64) -> bool {
+        self.source.is_some() && frame > self.entered_frame
+    }
+
+    pub(crate) fn source(&self) -> Option<&client::CloudReportSource> { self.source.as_ref() }
+    pub(crate) fn touch_scope(&self, enabled: bool, read: Option<u64>) -> Option<(u64, Option<u64>)> {
+        enabled.then_some((self.entered_frame, read))
+    }
+
+    pub(crate) fn waiting_for_busy_retry(&self, state: &client::State) -> bool {
+        !self.busy_retry_used && self.source().zip(self.request).is_some_and(|(source, (req, _))|
+            state.cloud_check_busy(source, req))
+    }
+
+    pub(crate) fn start(&mut self, client: &client::Client, state: &client::State, frame: u64, automatic: bool) -> bool {
+        if !self.ready(frame) { return false; }
+        if automatic && self.attempted {
+            // The busy bit is a rejection before I/O, not a failed scan.
+            // Guard against an acknowledgement racing the old busy view.
+            if !self.waiting_for_busy_retry(state) || self.request.is_none_or(|(_, sent)|
+                sent.elapsed() < Duration::from_millis(250)) { return false; }
+            self.busy_retry_used = true;
+        } else if !automatic {
+            self.busy_retry_used = true; // manual retry is never replayed automatically
+        }
+        let Some(source) = self.source.clone() else { return false; };
+        self.attempted = true;
+        self.write_after = None;
+        self.request = client.try_check_cloud_copy(source).map(|request| (request, Instant::now()));
+        self.send_failed = self.request.is_none();
+        self.request.is_some()
+    }
+
+    pub(crate) fn report<'a>(&self, state: &'a client::State) -> Option<(u64, &'a model::CloudReport)> {
+        let source = self.source()?;
+        let read = self.request.and_then(|(request, _)| state.cloud_read_for_request(source, request))
+            .or_else(|| self.write_after.and_then(|after| state.cloud_unrequested_read_after(source, after)))?;
+        Some((read, state.cloud_report_for(source, read)?))
+    }
+
+    pub(crate) fn waiting(&self, state: &client::State) -> bool {
+        self.source().zip(self.request).is_some_and(|(source, (request, started))|
+            self.report(state).is_none() && !state.cloud_check_rejected(source, request)
+                && started.elapsed() < Duration::from_secs(10))
+    }
+
+    pub(crate) fn failed_request(&self, state: &client::State) -> bool {
+        self.send_failed || (!self.waiting_for_busy_retry(state) && self.request.is_some() && self.report(state).is_none()
+            && !self.waiting(state) && self.source().is_some_and(|source|
+                !state.cloud_syncing.contains(&source.app_id())))
+    }
+
+    pub(crate) fn expect_explicit_sync(&mut self, state: &client::State) {
+        let Some(source) = self.source() else { return; };
+        self.write_after = Some(state.cloud_last_source_read(source).unwrap_or(0));
+        self.request = None;
+        self.send_failed = false;
+    }
+}
+
+pub(crate) fn cloud_properties_row_id(tag: &'static str, app: AppId, scope: Option<(u64, Option<u64>)>) -> Id {
+    // Changing copy invalidates a held pointer; changing its report also
+    // invalidates a finger already down on the old Review action.
+    if let Some((frame, read)) = scope {
+        let review = if tag == "bp-manage-cloud-review" { read } else { None };
+        Id::unique((tag, app, frame, review))
+    } else {
+        Id::unique((tag, app))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w20_cloud_touch_does_not_reach_a_different_copy_or_report() {
+    let review = |frame, read| cloud_properties_row_id("bp-manage-cloud-review", 42, Some((frame, Some(read))));
+    assert_ne!(review(200, 1), review(201, 1));
+    assert_ne!(review(200, 1), review(200, 2));
+    assert_eq!(review(200, 1), review(200, 1));
+    assert_eq!(cloud_properties_row_id("bp-manage-cloud-review", 42, None), Id::unique(("bp-manage-cloud-review", 42u32)));
+}
+
 /// Cached filesystem probes for the currently open Manage page (avoids per-frame I/O).
 #[derive(Default)]
 pub struct ManageState {
@@ -473,7 +576,8 @@ pub struct ManageState {
     pub(crate) dlc_draft: Option<DlcDraft>,
     pub(crate) frozen_dlc: Option<FrozenDlcReview>,
     pub cleanup_plan: Option<local::manage::CleanupPlan>,
-    pub cloud_checked: bool,
+    pub(crate) cloud_checked: bool,
+    pub(crate) cloud_selection: PropertiesCloudRead,
     family_details: Option<(model::SteamId, AppId)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     family_copy: family_copy::Panel,
@@ -573,6 +677,7 @@ impl ManageState {
             self.clear_dlc_draft();
             self.cleanup_plan = None;
             self.cloud_checked = false;
+            self.cloud_selection = PropertiesCloudRead::default();
             self.family_details = None;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             self.family_copy.clear_view();
@@ -1234,8 +1339,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         return y - top + 40.0 * s;
     }
     let installed = bp.installation(f.app, id).cloned();
-    // Cloud reports are keyed only by AppId. Do not apply the default copy's
-    // report or expose additional destructive actions on a secondary copy.
+    // Unscoped sync/rollback and destructive local actions remain default-copy only.
     let secondary = installed.as_ref().is_some_and(|g| !f.app.local.games.iter()
         .any(|row| row.app_id == id && row.library == g.library && row.install_dir == g.install_dir));
     let owned = f.app.state.apps.as_ref().and_then(|a| a.get(&id)).cloned();
@@ -1577,9 +1681,12 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 
     // ---- Steam Cloud ----
     if secondary {
-        y = paint::wrapped(ui.painter(), pos2(left, y), t!("Cloud management, moving and uninstalling use the default copy."),
+        y = paint::wrapped(ui.painter(), pos2(left, y), if client::STANDALONE_ARM && !f.app.demo { t!("Moving and uninstalling use the default copy.") }
+                else { t!("Cloud management, moving and uninstalling use the default copy.") },
             w::font(19.0 * s), c_dim, width, usize::MAX).bottom() + 16.0 * s;
-    } else if let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
+    }
+    if (!secondary || (client::STANDALONE_ARM && !f.app.demo))
+        && let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
         y += 14.0 * s;
         heading(ui, f, &mut y, t!("Steam Cloud"));
         let live = (!f.app.demo || crate::demo::mock_cloud_active()) && crate::offline_ui::cloud_live(&f.app.state);
@@ -1589,29 +1696,40 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         let owned_pending = f.app.state.cloud_pending_owned.contains(&id);
         let global_on = f.app.prefs.cloud;
         let cloud_on = !snap.cloud_off;
-        let mut checking = false;
-        if let Some(g) = &installed
-            && global_on && cloud_on
-            && live && !launch_pending && !op_busy && !running && f.app.state.launching != Some(id) && f.app.state.restoring.is_none()
-            // The direct Home shortcut is local. Leave explicit Refresh available.
-            && !bp.direct_home_manage(id)
-            && !bp.manage.cloud_checked
-            && !f.app.state.cloud.contains_key(&id)
-            && !f.app.state.cloud_syncing.contains(&id)
-        {
-            checking = true;
-            bp.manage.cloud_checked = true;
-            f.app.client.send(Command::CloudSync {
-                app_id: id,
-                install_dir: g.install_dir.clone(),
-                mode: client::cloud::Mode::Check,
-                keep_local: vec![],
-                keep_cloud: vec![],
-                then_launch: None,
-            });
-        }
-        let report = f.app.state.cloud.get(&id).cloned();
+        let frame = ui.ctx().cumulative_frame_nr();
+        let scoped_copy = client::STANDALONE_ARM && !f.app.demo;
         let syncing = f.app.state.cloud_syncing.contains(&id);
+        let can_auto_check = global_on && cloud_on && live && !launch_pending && !op_busy && !running
+            && f.app.state.launching != Some(id) && f.app.state.restoring.is_none()
+            && !bp.direct_home_manage(id) && !syncing;
+        let selection = installed.as_ref().filter(|_| live && scoped_copy).and_then(|g|
+            client::CloudReportSource::capture(f.app.state.steam_id, f.app.state.launch_epoch, id, &g.install_dir));
+        bp.manage.cloud_selection.select(selection, bp.page_since.to_bits(), frame);
+        let mut checking = false;
+        if can_auto_check {
+            if !scoped_copy {
+                if let Some(g) = &installed && !bp.manage.cloud_checked && !f.app.state.cloud.contains_key(&id) {
+                    bp.manage.cloud_checked = true;
+                    checking = true;
+                    if let Some(cmd) = f.app.state.cloud_recheck_command(id, g.install_dir.clone()) { f.app.client.send(cmd); }
+                }
+            } else {
+                checking = bp.manage.cloud_selection.start(&f.app.client, &f.app.state, frame, true);
+            }
+        }
+        checking |= bp.manage.cloud_selection.waiting(&f.app.state);
+        let scoped = bp.manage.cloud_selection.report(&f.app.state).map(|(read, r)| (read, r.clone()));
+        let report = if !scoped_copy { f.app.state.cloud.get(&id).cloned() }
+            else { scoped.as_ref().map(|(_, r)| r.clone()) };
+        let unchanged = !scoped_copy || bp.manage.cloud_selection.ready(frame);
+        let touch_scope = bp.manage.cloud_selection.touch_scope(scoped_copy, scoped.as_ref().map(|(read, _)| *read));
+        let cloud_row_id = |tag| cloud_properties_row_id(tag, id, touch_scope);
+
+        let retry_failed = bp.manage.cloud_selection.failed_request(&f.app.state);
+        if live && scoped_copy && ((bp.manage.cloud_selection.source().is_some() && !unchanged) || checking
+            || (can_auto_check && bp.manage.cloud_selection.waiting_for_busy_retry(&f.app.state))) {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
         if compact_row(
             bp,
             ui,
@@ -1630,9 +1748,13 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
 
         let quota = report.as_ref().map(|r| r.quota_bytes).filter(|q| *q > 0).unwrap_or(cloud_cfg.quota);
         let used = report.as_ref().map(|r| ui::bytes(r.cloud_bytes)).unwrap_or_else(|| "—".into());
-        let notice = crate::offline_ui::cloud_notice(live, syncing, pending, report.as_ref());
-        let attention = notice.is_some();
-        let summary = if owned_pending && !live {
+        let notice = crate::offline_ui::cloud_notice(live, if scoped_copy { checking } else { syncing }, pending, report.as_ref());
+        let attention = notice.is_some() || retry_failed;
+        let summary = if retry_failed {
+            t!("Retry cloud verification").to_string()
+        } else if live && installed.is_some() && scoped_copy && bp.manage.cloud_selection.source().is_none() {
+            t!("The selected game installation is unavailable.").to_string()
+        } else if owned_pending && !live {
             t!("Offline saves are queued. Reconnect to reconcile before uploading.").to_string()
         } else if let Some(summary) = notice {
             summary
@@ -1659,12 +1781,12 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         y += 34.0 * s;
 
         if let Some(g) = &installed {
-            let cloud_locked = checking || !live || launch_pending || syncing || op_busy || running
+            let cloud_locked = !unchanged || checking || !live || launch_pending || syncing || op_busy || running
                 || f.app.state.launching == Some(id) || f.app.state.restoring.is_some();
             let cloud_locked_msg = || {
                 if running {
                     t!("Close the game first.")
-                } else if syncing || checking {
+                } else if checking || (syncing && !scoped_copy) {
                     t!("Syncing…")
                 } else if !live {
                     t!("Go online to sync Steam Cloud saves.")
@@ -1672,25 +1794,20 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                     busy_message()
                 }
             };
-            let retry_check = report.as_ref().is_some_and(|r| !r.errors.is_empty() || r.review_changed);
+            let retry_check = retry_failed || report.as_ref().is_some_and(|r| !r.errors.is_empty() || r.review_changed);
             let check_label = if retry_check { t!("Retry cloud verification") } else { t!("Refresh cloud files") };
             let (_, refresh) = button(
-                bp, ui, f, Id::unique(("bp-manage-cloud-check", id)), pos2(left, y), 0.0,
+                bp, ui, f, cloud_row_id("bp-manage-cloud-check"), pos2(left, y), 0.0,
                 Some(icons::REFRESH), check_label,
                 if cloud_locked { Kind::Muted } else { Kind::Secondary }, None,
             );
             if refresh.activated {
                 if cloud_locked {
                     notify_locked(bp, f, cloud_locked_msg());
+                } else if !scoped_copy {
+                    if let Some(cmd) = f.app.state.cloud_recheck_command(id, g.install_dir.clone()) { f.app.client.send(cmd); }
                 } else {
-                    f.app.client.send(Command::CloudSync {
-                        app_id: id,
-                        install_dir: g.install_dir.clone(),
-                        mode: client::cloud::Mode::Check,
-                        keep_local: vec![],
-                        keep_cloud: vec![],
-                        then_launch: None,
-                    });
+                    bp.manage.cloud_selection.start(&f.app.client, &f.app.state, frame, false);
                 }
             }
             y += 88.0 * s;
@@ -1704,40 +1821,46 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             } else {
                 t!("Sync now")
             };
-            let (r, sync_hit) = button(
-                bp,
-                ui,
-                f,
-                Id::unique(("bp-manage-cloud-sync", id)),
-                pos2(left, y),
-                0.0,
-                Some(icons::REFRESH),
-                sync_label,
-                if cloud_locked { Kind::Muted } else { Kind::Secondary },
-                None,
-            );
-            if sync_hit.activated {
-                if cloud_locked {
-                    notify_locked(bp, f, cloud_locked_msg());
-                } else {
-                    f.app.client.send(Command::CloudSync {
-                        app_id: id,
-                        install_dir: g.install_dir.clone(),
-                        mode: client::cloud::Mode::Sync,
-                        keep_local: vec![],
-                        keep_cloud: vec![],
-                        then_launch: None,
-                    });
+            let mut sync_activated = false;
+            let mut bx = left;
+            if !secondary {
+                let (r, sync_hit) = button(
+                    bp,
+                    ui,
+                    f,
+                    cloud_row_id("bp-manage-cloud-sync"),
+                    pos2(left, y),
+                    0.0,
+                    Some(icons::REFRESH),
+                    sync_label,
+                    if cloud_locked { Kind::Muted } else { Kind::Secondary },
+                    None,
+                );
+                if sync_hit.activated {
+                    if cloud_locked {
+                        notify_locked(bp, f, cloud_locked_msg());
+                    } else {
+                        bp.manage.cloud_selection.expect_explicit_sync(&f.app.state);
+                        f.app.client.send(Command::CloudSync {
+                            app_id: id,
+                            install_dir: g.install_dir.clone(),
+                            mode: client::cloud::Mode::Sync,
+                            keep_local: vec![],
+                            keep_cloud: vec![],
+                            then_launch: None,
+                        });
+                    }
                 }
+                sync_activated = sync_hit.activated;
+                bx = r.right() + 16.0 * s;
             }
-            let cloud_locked = cloud_locked || sync_hit.activated;
-            let bx = r.right() + 16.0 * s;
+            let cloud_locked = cloud_locked || sync_activated;
             if let Some(rep) = report.as_ref().filter(|r| !r.conflicts.is_empty() && r.errors.is_empty() && r.review.is_some()) {
                 let (_, review_hit) = button(
                     bp,
                     ui,
                     f,
-                    Id::unique(("bp-manage-cloud-review", id)),
+                    cloud_row_id("bp-manage-cloud-review"),
                     pos2(bx, y),
                     0.0,
                     Some(icons::WARNING),
@@ -1750,31 +1873,28 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                         notify_locked(bp, f, cloud_locked_msg());
                     } else {
                         let drive = super::cloud_conflict::DriveLocation::for_install(f.app, &g.install_dir);
-                        bp.cloud_conflict.open_manual(
-                            f.app.state.steam_id,
-                            id,
-                            g.install_dir.clone(),
-                            rep.clone(),
-                            drive,
-                            ui.ctx().cumulative_frame_nr(),
-                        );
+                        if !scoped_copy {
+                            bp.cloud_conflict.open_manual(f.app.state.steam_id, id, g.install_dir.clone(), rep.clone(), drive, frame);
+                        } else if let Some((source, (read, _))) = bp.manage.cloud_selection.source().cloned().zip(scoped.as_ref()) {
+                            bp.cloud_conflict.open_manual_scoped(&f.app.state, source, *read, rep, drive, bp.page_since.to_bits(), frame);
+                        }
                         ui.ctx().request_repaint();
                     }
                 }
             }
             y += 88.0 * s;
-            if let Some(app) = &owned && app.app_id == id
+            if !secondary && let Some(app) = &owned && app.app_id == id
                 && f.app.state.phase == client::state::Phase::LoggedIn && !f.app.demo
                 && let Some(receipt) = client::cloud::latest_backup(id, f.app.state.steam_id) {
                 // Rollback is local; offline alone is not a reason to block it.
                 let rollback_locked = checking || syncing || launch_pending || op_busy || running
                     || f.app.state.launching == Some(id) || f.app.state.restoring.is_some()
-                    || refresh.activated || sync_hit.activated;
+                    || refresh.activated || sync_activated;
                 let (_, restore_hit) = button(
                     bp,
                     ui,
                     f,
-                    Id::unique(("bp-manage-cloud-rollback", id)),
+                    cloud_row_id("bp-manage-cloud-rollback"),
                     pos2(left, y),
                     0.0,
                     Some(icons::REFRESH),

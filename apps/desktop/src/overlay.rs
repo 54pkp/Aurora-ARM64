@@ -588,14 +588,70 @@ pub(crate) struct ManagedRenderStatus {
     pub half_rate: ManagedRenderLane,
     pub frame_pacing: ManagedRenderLane,
 }
-const RENDER_FRESH: std::time::Duration = std::time::Duration::from_millis(1500);
-type RenderFeedback = (Instant, ManagedRenderScope, ManagedRenderStatus);
-type RenderIntentStamp = (Instant, ManagedRenderIntent);
+#[derive(Clone, Copy, Debug)]
+struct RenderLaneSample {
+    lane: ManagedRenderLane,
+    observed_at: Instant,
+}
+
+impl RenderLaneSample {
+    fn observe(previous: Option<Self>, lane: ManagedRenderLane, now: Instant) -> Self {
+        // RenderHost is synchronously polled on ROOT. Re-reading the same
+        // authenticated sequence isn't an observation, even when the sibling
+        // lane changes or a new drawer starts listening.
+        let observed_at = previous
+            .filter(|old| {
+                lane.phase == ManagedRenderPhase::Observed
+                    && old.lane.phase == ManagedRenderPhase::Observed
+                    && (old.lane.connection_generation, old.lane.resource_generation,
+                        old.lane.request_id, old.lane.sequence)
+                        == (lane.connection_generation, lane.resource_generation,
+                            lane.request_id, lane.sequence)
+            })
+            .map_or(now, |old| old.observed_at);
+        Self { lane, observed_at }
+    }
+}
+
+type HostedRenderIntent = (u64, ManagedRenderIntent);
+type RenderIntentStamp = (Instant, HostedRenderIntent);
+
+#[derive(Clone, Copy, Debug)]
+struct RenderFeedback {
+    sampled_at: Instant,
+    source: HostedRenderIntent,
+    half_rate: RenderLaneSample,
+    frame_pacing: RenderLaneSample,
+}
+
+impl RenderFeedback {
+    fn observe(
+        previous: Option<Self>,
+        source: HostedRenderIntent,
+        status: ManagedRenderStatus,
+        now: Instant,
+    ) -> Self {
+        let previous = previous.filter(|old| {
+            old.source.0 == source.0 && old.source.1.scope == source.1.scope
+        });
+        Self {
+            sampled_at: now,
+            source,
+            half_rate: RenderLaneSample::observe(
+                previous.map(|old| old.half_rate), status.half_rate, now,
+            ),
+            frame_pacing: RenderLaneSample::observe(
+                previous.map(|old| old.frame_pacing), status.frame_pacing, now,
+            ),
+        }
+    }
+}
 use crate::bigpicture::quick_access::perf_profile::{
-    native_perf_selection, publish_native_frame_pacing, publish_native_half_rate,
+    NATIVE_RENDER_FRESH, native_perf_selection_for_login, publish_native_frame_pacing_at,
+    publish_native_half_rate_at,
 };
 use client::perf_profile::{
-    NativePerfContext, NativePerfFeedback, NativePerfPhase, NativePerfTicket,
+    FpsLimit, NativePerfContext, NativePerfFeedback, NativePerfPhase, NativePerfTicket,
 };
 fn perf_owner(scope: ManagedRenderScope) -> NativePerfContext {
     NativePerfContext {
@@ -606,8 +662,8 @@ fn perf_owner(scope: ManagedRenderScope) -> NativePerfContext {
 }
 fn retire_native_feedback(ctx: &egui::Context, scope: ManagedRenderScope) {
     let c = perf_owner(scope);
-    let _ = publish_native_half_rate(ctx, c, None);
-    let _ = publish_native_frame_pacing(ctx, c, None);
+    let _ = publish_native_half_rate_at(ctx, c, None);
+    let _ = publish_native_frame_pacing_at(ctx, c, None);
 }
 fn native_feedback<T>(
     scope: ManagedRenderScope,
@@ -683,23 +739,6 @@ fn native_feedback<T>(
         phase,
     })
 }
-fn selected_intent(ctx: &egui::Context, i: ManagedRenderIntent) -> Option<ManagedRenderIntent> {
-    // Before the first QAM snapshot, C13's same-launch canonical profile is
-    // the source of intent. Once a QAM value exists, require agreement per
-    // feature; a stale FPS selection must not tear down a valid shading lease.
-    let Some(p) = native_perf_selection(ctx, perf_owner(i.scope)) else {
-        return Some(i);
-    };
-    Some(ManagedRenderIntent {
-        half_rate: i.half_rate && p.half_rate_shading,
-        target_fps: if i.target_fps == p.fps_limit.as_u32() {
-            i.target_fps
-        } else {
-            None
-        },
-        ..i
-    })
-}
 fn render_input_id() -> egui::Id {
     egui::Id::new("aurora.native-render.v1.intent")
 }
@@ -707,21 +746,24 @@ fn render_result_id() -> egui::Id {
     egui::Id::new("aurora.native-render.v1.report")
 }
 /// Supply every authoritative native session tick, including None on exit.
-pub(crate) fn sync_managed_render(ctx: &egui::Context, intent: Option<ManagedRenderIntent>) {
+/// The producer remains ROOT, even when its intent comes from a mapped drawer.
+pub(crate) fn sync_managed_render(ctx: &egui::Context, intent: Option<HostedRenderIntent>) {
     let now = Instant::now();
-    let intent = intent.filter(|i| {
-        i.scope.owner != 0
+    let intent = intent.filter(|(login, i)| {
+        *login != 0
+            && i.scope.owner != 0
             && i.scope.app_id != 0
             && i.scope.playing_revision != 0
             && i.scope.output_generation != 0
             && i.scope.peer_pid != 0
             && i.scope.peer_start_ticks != 0
     });
+    let scope = |(login, i): HostedRenderIntent| (login, i.scope);
     let (changed, retired) = ctx.data_mut(|d| {
         let old = d
             .get_temp::<RenderIntentStamp>(render_input_id())
             .map(|(_, i)| i);
-        let changed_owner = old.map(|v| v.scope) != intent.map(|v| v.scope);
+        let changed_owner = old.map(scope) != intent.map(scope);
         if changed_owner {
             d.remove::<RenderFeedback>(render_result_id());
         }
@@ -730,10 +772,7 @@ pub(crate) fn sync_managed_render(ctx: &egui::Context, intent: Option<ManagedRen
         } else {
             d.remove::<RenderIntentStamp>(render_input_id());
         }
-        (
-            old != intent,
-            old.filter(|_| changed_owner).map(|v| v.scope),
-        )
+        (old != intent, old.filter(|_| changed_owner).map(|(_, i)| i.scope))
     });
     if let Some(key) = retired {
         retire_native_feedback(ctx, key);
@@ -742,82 +781,171 @@ pub(crate) fn sync_managed_render(ctx: &egui::Context, intent: Option<ManagedRen
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 }
-fn current_render_intent(ctx: &egui::Context) -> Option<ManagedRenderIntent> {
+fn current_render_intent(ctx: &egui::Context) -> Option<HostedRenderIntent> {
     let (at, i) = ctx.data(|d| d.get_temp::<RenderIntentStamp>(render_input_id()))?;
-    (at.elapsed() < RENDER_FRESH).then_some(i)
+    (at.elapsed() < NATIVE_RENDER_FRESH).then_some(i)
+}
+fn render_feedback(
+    ctx: &egui::Context, login: u64, scope: ManagedRenderScope,
+) -> Option<RenderFeedback> {
+    let report = ctx.data(|d| d.get_temp::<RenderFeedback>(render_result_id()))?;
+    (report.source.0 == login
+        && report.source.1.scope == scope
+        && report.sampled_at.elapsed() < NATIVE_RENDER_FRESH)
+        .then_some(report)
 }
 pub(crate) fn managed_render_status(
     ctx: &egui::Context,
     scope: ManagedRenderScope,
 ) -> Option<ManagedRenderStatus> {
-    if current_render_intent(ctx)?.scope != scope {
+    let (login, intent) = current_render_intent(ctx)?;
+    if intent.scope != scope {
         return None;
     }
-    let (at, key, status) = ctx.data(|d| d.get_temp::<RenderFeedback>(render_result_id()))?;
-    (key == scope && at.elapsed() < RENDER_FRESH).then_some(status)
+    let report = render_feedback(ctx, login, scope)?;
+    let live = |s: RenderLaneSample| {
+        if s.lane.phase == ManagedRenderPhase::Observed
+            && s.observed_at.elapsed() >= NATIVE_RENDER_FRESH
+        {
+            ManagedRenderLane::default()
+        } else {
+            s.lane
+        }
+    };
+    let actual = report.source.1;
+    let same_fg = actual.no_frame_generation == intent.no_frame_generation;
+    Some(ManagedRenderStatus {
+        half_rate: (same_fg && actual.half_rate == intent.half_rate)
+            .then(|| live(report.half_rate)).unwrap_or_default(),
+        frame_pacing: (same_fg && actual.target_fps == intent.target_fps
+            && actual.no_external_limiter == intent.no_external_limiter)
+            .then(|| live(report.frame_pacing)).unwrap_or_default(),
+    })
 }
+
+/// Deliver independently to each target view. NativePerfUi owns the per-view,
+/// per-feature acceptance watermark, not the producer's last status. An
+/// unmounted/uninitialized view cannot acknowledge evidence for another view.
+pub(crate) fn publish_managed_render_feedback(
+    root: &egui::Context, target: &egui::Context, login: u64, visit: Option<u64>, selected: ManagedRenderIntent,
+) {
+    let context = perf_owner(selected.scope);
+    let Some(view) = native_perf_selection_for_login(target, context, Some(login), visit) else { return };
+    let Some(report) = render_feedback(root, login, selected.scope) else {
+        retire_native_feedback(target, selected.scope);
+        return;
+    };
+    let actual = report.source.1;
+    let same_fg = selected.no_frame_generation == actual.no_frame_generation;
+
+    // An independently selected lane can change before the next ROOT poll.
+    // Keep the unchanged sibling and never relabel a ticket from the old choice.
+    if view.half_rate_shading != selected.half_rate
+        || actual.half_rate != selected.half_rate
+        || !same_fg
+    {
+        let _ = publish_native_half_rate_at(target, context, None);
+    } else {
+        let lane = report.half_rate;
+        let value = native_feedback(
+            selected.scope, lane.lane, selected.half_rate, u32::from(selected.half_rate), true,
+        ).map(|f| (f, lane.observed_at));
+        // The consumer suppresses an expired sequence without retiring its
+        // whole live ticket, so a genuinely later sequence can still be shown.
+        let _ = publish_native_half_rate_at(target, context, value);
+    }
+
+    if view.fps_limit.as_u32() != selected.target_fps
+        || actual.target_fps != selected.target_fps
+        || actual.no_external_limiter != selected.no_external_limiter
+        || !same_fg
+    {
+        let _ = publish_native_frame_pacing_at(target, context, None);
+    } else if let Some(fps) = FpsLimit::ALL.into_iter().find(|f| f.as_u32() == selected.target_fps) {
+        let lane = report.frame_pacing;
+        let value = native_feedback(
+            selected.scope, lane.lane, fps, fps.as_u32().unwrap_or(0), false,
+        ).map(|f| (f, lane.observed_at));
+        let _ = publish_native_frame_pacing_at(target, context, value);
+    }
+}
+
 fn write_render_status(
     ctx: &egui::Context,
+    wanted: Option<HostedRenderIntent>,
     value: Option<(ManagedRenderScope, ManagedRenderStatus)>,
 ) {
-    let before = ctx
-        .data(|d| d.get_temp::<RenderFeedback>(render_result_id()))
-        .map(|(_, k, s)| (k, s));
-    if let Some(key) = before
-        .map(|v| v.0)
-        .filter(|k| Some(*k) != value.map(|v| v.0))
-    {
-        retire_native_feedback(ctx, key);
-    }
-    // C07 repaints on accepted publication. Do not feed that repaint back
-    // into an identical publication on every ROOT frame.
-    if let Some((key, status)) = value.filter(|v| Some(*v) != before) {
-        let c = perf_owner(key);
-        if let Some(p) = native_perf_selection(ctx, c) {
-            let h = native_feedback(
-                key,
-                status.half_rate,
-                p.half_rate_shading,
-                u32::from(p.half_rate_shading),
-                true,
-            );
-            let f = native_feedback(
-                key,
-                status.frame_pacing,
-                p.fps_limit,
-                p.fps_limit.as_u32().unwrap_or(0),
-                false,
-            );
-            // A publisher may reject a terminal transition or a retired ticket.
-            // Never leave old Applied visible solely because the fresh negative
-            // report was declined. Retire that feature only; don't drop its sibling.
-            let terminal = |p| {
-                matches!(
-                    p,
-                    ManagedRenderPhase::Rejected
-                        | ManagedRenderPhase::NextLaunchRequired
-                        | ManagedRenderPhase::TimedOut
-                        | ManagedRenderPhase::Unavailable
-                        | ManagedRenderPhase::Released
-                )
-            };
-            if !publish_native_half_rate(ctx, c, h) && terminal(status.half_rate.phase) {
-                let _ = publish_native_half_rate(ctx, c, None);
-            }
-            if !publish_native_frame_pacing(ctx, c, f) && terminal(status.frame_pacing.phase) {
-                let _ = publish_native_frame_pacing(ctx, c, None);
-            }
-        } else {
-            retire_native_feedback(ctx, key);
+    let previous = ctx.data(|d| d.get_temp::<RenderFeedback>(render_result_id()));
+    let value = wanted.zip(value).filter(|((_, intent), (scope, _))| intent.scope == *scope);
+    if let Some(old) = previous {
+        let key = (old.source.0, old.source.1.scope);
+        if value.is_none_or(|((login, intent), _)| key != (login, intent.scope)) {
+            retire_native_feedback(ctx, old.source.1.scope);
         }
     }
     ctx.data_mut(|d| {
-        if let Some((key, status)) = value {
-            d.insert_temp(render_result_id(), (Instant::now(), key, status));
+        if let Some((source, (_, status))) = value {
+            d.insert_temp(render_result_id(), RenderFeedback::observe(previous, source, status, Instant::now()));
         } else {
             d.remove::<RenderFeedback>(render_result_id());
         }
     });
+    if let Some(((login, intent), _)) = value {
+        publish_managed_render_feedback(ctx, ctx, login, None, intent);
+    }
+}
+
+#[cfg(test)]
+mod w20_native_render_delivery_tests {
+    use super::*;
+    use client::ingame::wire::RenderReply;
+
+    #[test]
+    fn source_clocks_follow_independent_validated_sequences() {
+        let scope = ManagedRenderScope {
+            owner: 1, app_id: 2, playing_revision: 3, output_generation: 4,
+            peer_pid: 5, peer_start_ticks: 6,
+        };
+        let intent = ManagedRenderIntent {
+            scope, half_rate: true, target_fps: Some(60),
+            no_frame_generation: true, no_external_limiter: true,
+        };
+        let now = Instant::now();
+        let shade = ManagedRenderLane {
+            connection_generation: 7, resource_generation: 8, request_id: 9,
+            phase: ManagedRenderPhase::Observed, target: 1, sequence: 20,
+            evidence: Some(RenderReply::Shaded {
+                submit_sequence: 20, image_index: 0, fragment_width: 1,
+                fragment_height: 2, covered_draws: 2,
+            }),
+        };
+        let paced = |sequence, wait| ManagedRenderLane {
+            request_id: 10, target: 60, sequence,
+            evidence: Some(RenderReply::Paced {
+                present_sequence: sequence, target_fps: 60, waited_ns: wait,
+                interval_ns: 16_666_667, present_result: 0, call_duration_ns: 15,
+                per_chain_result: Some(0),
+            }),
+            ..shade
+        };
+        assert_eq!(native_feedback(scope, shade, true, 1, true).map(|f| f.phase),
+            Some(NativePerfPhase::Partial { sequence: 20 }));
+        assert!(native_feedback(scope, shade, FpsLimit::Fps60, 60, false).is_none());
+        assert!(native_feedback(scope, paced(24, 0), FpsLimit::Fps60, 60, false).is_none());
+        assert_eq!(native_feedback(scope, paced(24, 4), FpsLimit::Fps60, 60, false).map(|f| f.phase),
+            Some(NativePerfPhase::Applied { sequence: 24 }));
+
+        let t0 = RenderFeedback::observe(None, (11, intent), ManagedRenderStatus {
+            half_rate: shade, frame_pacing: paced(24, 4),
+        }, now);
+        let later = now + NATIVE_RENDER_FRESH;
+        let next = RenderFeedback::observe(Some(t0), (11, intent), ManagedRenderStatus {
+            half_rate: shade, frame_pacing: paced(25, 6),
+        }, later);
+        assert_eq!(next.half_rate.observed_at, now);
+        assert_eq!(next.frame_pacing.observed_at, later);
+        assert_eq!(next.half_rate.lane.request_id, 9);
+    }
 }
 
 type ScopedHookSample = (ManagedGameHudKey, Instant, u32);
@@ -2555,26 +2683,25 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         app.overlay.request_screenshot();
     }
     process_screenshot_request(app, ctx, current);
-    let wanted = current_render_intent(ctx)
-        .and_then(|i| selected_intent(ctx, i))
-        .filter(|i| {
-            is_steam_skin(app, ctx)
-                && !app.demo
-                && !app.overlay.suspended
-                && app.state.phase == client::state::Phase::LoggedIn
-                && app.state.steam_id == i.scope.owner
-                && current == Some(i.scope.app_id)
-                && app.state.playing == Some(i.scope.app_id)
-                && app.state.playing_revision == i.scope.playing_revision
-        });
+    let wanted = current_render_intent(ctx).filter(|(login, i)| {
+        is_steam_skin(app, ctx)
+            && !app.demo
+            && !app.overlay.suspended
+            && app.state.phase == client::state::Phase::LoggedIn
+            && app.state.steam_id == i.scope.owner
+            && app.state.launch_epoch == *login
+            && current == Some(i.scope.app_id)
+            && app.state.playing == Some(i.scope.app_id)
+            && app.state.playing_revision == i.scope.playing_revision
+    });
     let Some(s) = app.overlay.ingame.as_mut() else {
-        write_render_status(ctx, None);
+        write_render_status(ctx, wanted, None);
         return;
     };
     let origin_app = s.conn.app_id;
     let res = s.poll();
-    let feedback = s.sync_render(wanted);
-    write_render_status(ctx, feedback);
+    let feedback = s.sync_render(wanted.map(|(_, intent)| intent));
+    write_render_status(ctx, wanted, feedback);
     if wanted.is_some() && res.alive {
         ctx.request_repaint_after_for(
             std::time::Duration::from_millis(350),

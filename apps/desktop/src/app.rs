@@ -5850,9 +5850,8 @@ impl eframe::App for SteamApp {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.recording_ui.cancel_unconfirmed();
             }
-            crate::bigpicture::poll_recording_receipts(self, ctx.input(|i| i.time));
-            if crate::bigpicture::recording_poll_needs_wake(self) {
-                ctx.request_repaint_after_for(std::time::Duration::from_millis(250), egui::ViewportId::ROOT);
+            if crate::bigpicture::poll_recording_receipts(self, ctx.input(|i| i.time)) {
+                ctx.request_repaint_after_for(std::time::Duration::from_millis(200), egui::ViewportId::ROOT);
             }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

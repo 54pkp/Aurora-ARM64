@@ -901,18 +901,20 @@ fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
 
 // ---- Independent managed Wayland/Vulkan admission and receipt presentation ----
 
+pub(crate) const NATIVE_RENDER_FRESH: Duration = Duration::from_millis(1500);
 const NATIVE_PERF_UI_KEY: &str = "aurora_native_perf_ui_v1";
 
 #[derive(Clone, Copy, Debug)]
 struct NativePerfLane<T> {
     feedback: Option<NativePerfFeedback<T>>,
+    proof_observed_at: Option<Instant>,
     retired: Option<NativePerfTicket>,
     ready_after_edit: bool,
 }
 
 impl<T> Default for NativePerfLane<T> {
     fn default() -> Self {
-        Self { feedback: None, retired: None, ready_after_edit: false }
+        Self { feedback: None, proof_observed_at: None, retired: None, ready_after_edit: false }
     }
 }
 
@@ -941,7 +943,7 @@ fn transition_allowed(old: NativePerfPhase, next: NativePerfPhase) -> bool {
         (Ready | NextLaunch, Pending | Applied { .. } | Partial { .. } | Rejected | TimedOut)
         | (Pending, Applied { .. } | Partial { .. } | Rejected | TimedOut | Restored)
         | (Partial { .. }, Applied { .. } | Partial { .. } | Rejected | TimedOut | Restored)
-        | (Applied { .. }, Applied { .. } | Partial { .. } | Restored)
+        | (Applied { .. }, Applied { .. } | Partial { .. } | Rejected | TimedOut | Restored)
         | (_, Unavailable | Delegated)))
 }
 
@@ -952,45 +954,71 @@ fn phase_can_edit(phase: NativePerfPhase) -> bool {
 
 impl<T: Copy + Eq> NativePerfLane<T> {
     fn retire(&mut self, retain_readiness: bool) {
+        let fresh = self.proof_observed_at.take().is_none_or(|at| at.elapsed() < NATIVE_RENDER_FRESH);
         if let Some(old) = self.feedback.take() {
             self.retired = Some(old.ticket);
-            self.ready_after_edit = retain_readiness && phase_can_edit(old.phase);
+            self.ready_after_edit = retain_readiness && fresh && phase_can_edit(old.phase);
         } else if !retain_readiness {
             self.ready_after_edit = false;
         }
     }
 
-    fn publish(
+    /// None rejects, Some(false) accepts without changing this view, and
+    /// Some(true) advances the accepted watermark or withdraws it.
+    fn publish_at(
         &mut self,
         context: NativePerfContext,
         selected: T,
         incoming: Option<NativePerfFeedback<T>>,
-    ) -> bool {
-        let Some(incoming) = incoming else { self.retire(false); return true };
+        observed_at: Option<Instant>,
+    ) -> Option<bool> {
+        let Some(incoming) = incoming else {
+            let changed = self.feedback.is_some() || self.ready_after_edit;
+            self.retire(false);
+            return Some(changed);
+        };
         let ticket = incoming.ticket;
+        let proof_at = evidence_sequence(incoming.phase).and(observed_at);
         if ticket.context != context || ticket.connection_generation == 0
             || ticket.output_generation == 0 || ticket.resource_generation == 0
             || !ticket_can_report(incoming.phase, ticket.request_id)
             || (incoming.desired != selected && !matches!(incoming.phase,
                 NativePerfPhase::Unavailable | NativePerfPhase::Delegated))
             || self.retired.is_some_and(|old| ticket_order(ticket) <= ticket_order(old))
+            || proof_at.is_some_and(|at| at.elapsed() >= NATIVE_RENDER_FRESH)
         {
-            return false;
+            return None;
         }
         if let Some(old) = self.feedback {
             if ticket_order(ticket) < ticket_order(old.ticket)
                 || (ticket == old.ticket
                     && (incoming.desired != old.desired || !transition_allowed(old.phase, incoming.phase)))
             {
-                return false;
+                return None;
+            }
+            if ticket == old.ticket && incoming.desired == old.desired && incoming.phase == old.phase {
+                return Some(false);
             }
         }
         self.feedback = Some(incoming);
+        self.proof_observed_at = proof_at;
         self.ready_after_edit = false;
-        true
+        Some(true)
+    }
+
+    #[cfg(test)]
+    fn publish(&mut self, context: NativePerfContext, selected: T, incoming: Option<NativePerfFeedback<T>>) -> bool {
+        self.publish_at(context, selected, incoming, None).is_some()
     }
 
     fn view(self, desired: T) -> (bool, NativePerfPhase) {
+        self.view_at(desired, Instant::now())
+    }
+
+    fn view_at(self, desired: T, now: Instant) -> (bool, NativePerfPhase) {
+        if self.proof_observed_at.is_some_and(|at| now.saturating_duration_since(at) >= NATIVE_RENDER_FRESH) {
+            return (false, NativePerfPhase::Unavailable);
+        }
         match self.feedback {
             Some(f) if f.desired == desired || matches!(f.phase,
                 NativePerfPhase::Unavailable | NativePerfPhase::Delegated) =>
@@ -1005,6 +1033,8 @@ impl<T: Copy + Eq> NativePerfLane<T> {
 #[derive(Clone, Copy, Debug, Default)]
 struct NativePerfUi {
     context: Option<NativePerfContext>,
+    login: Option<u64>,
+    drawer_visit: Option<u64>,
     selected: Option<PerformanceProfile>,
     half_rate: NativePerfLane<bool>,
     scaling: NativePerfLane<ScalingMode>,
@@ -1012,9 +1042,9 @@ struct NativePerfUi {
 }
 
 impl NativePerfUi {
-    fn select(&mut self, context: Option<NativePerfContext>, selected: Option<PerformanceProfile>) {
-        if self.context != context || selected.is_none() {
-            *self = Self { context, selected, ..Default::default() };
+    fn select(&mut self, context: Option<NativePerfContext>, login: Option<u64>, selected: Option<PerformanceProfile>) {
+        if self.context != context || self.login != login || selected.is_none() {
+            *self = Self { context, login, selected, drawer_visit: self.drawer_visit, ..Default::default() };
         } else if let (Some(old), Some(new)) = (self.selected, selected) {
             if old.half_rate_shading != new.half_rate_shading {
                 self.half_rate.retire(true);
@@ -1034,57 +1064,103 @@ fn native_perf_state(ctx: &egui::Context) -> NativePerfUi {
     ctx.data(|d| d.get_temp(egui::Id::unique(NATIVE_PERF_UI_KEY))).unwrap_or_default()
 }
 
-fn select_native_perf(
+fn select_native_perf_scoped(
     ctx: &egui::Context,
     context: Option<NativePerfContext>,
+    login: Option<u64>,
     selected: Option<PerformanceProfile>,
 ) {
     ctx.data_mut(|d| {
         let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
         let mut state = d.get_temp::<NativePerfUi>(id).unwrap_or_default();
-        state.select(context, selected);
+        state.select(context, login, selected);
         d.insert_temp(id, state);
     });
 }
 
-/// Current QAM intent only, not an admission or receipt. During launch, or if
-/// no panel snapshot exists yet, suppliers use the canonical launch profile.
-pub(crate) fn native_perf_selection(
+#[cfg(test)]
+fn select_native_perf(ctx: &egui::Context, context: Option<NativePerfContext>, selected: Option<PerformanceProfile>) {
+    select_native_perf_scoped(ctx, context, None, selected);
+}
+
+#[cfg(test)]
+fn native_perf_selection(ctx: &egui::Context, context: NativePerfContext) -> Option<PerformanceProfile> {
+    native_perf_selection_for_login(ctx, context, None, None)
+}
+
+/// A warm egui Context may be reused, but not its retired visit's UI data.
+/// A valid late subscriber instead gets new delivery of the original live ticket.
+pub(crate) fn begin_native_perf_drawer(ctx: &egui::Context, visit: u64) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique(NATIVE_PERF_UI_KEY), NativePerfUi {
+            drawer_visit: Some(visit), ..Default::default()
+        });
+    });
+}
+
+pub(crate) fn retire_native_perf_drawer(ctx: &egui::Context, context: NativePerfContext, visit: u64) {
+    if native_perf_state(ctx).drawer_visit == Some(visit) {
+        let _ = publish_native_half_rate_at(ctx, context, None);
+        let _ = publish_native_frame_pacing_at(ctx, context, None);
+    }
+}
+
+/// Selection only, not a receipt: bind both login generation and native view.
+pub(crate) fn native_perf_selection_for_login(
     ctx: &egui::Context,
     context: NativePerfContext,
+    login: Option<u64>,
+    visit: Option<u64>,
 ) -> Option<PerformanceProfile> {
     let state = native_perf_state(ctx);
-    (state.context == Some(context)).then_some(state.selected).flatten()
+    (state.context == Some(context) && state.login == login && state.drawer_visit == visit)
+        .then_some(state.selected)
+        .flatten()
 }
 
 fn publish_native_perf<T: Copy + Eq>(
     ctx: &egui::Context,
     context: NativePerfContext,
     incoming: Option<NativePerfFeedback<T>>,
+    observed_at: Option<Instant>,
     field: fn(&PerformanceProfile) -> T,
     lane: fn(&mut NativePerfUi) -> &mut NativePerfLane<T>,
 ) -> bool {
-    let accepted = ctx.data_mut(|d| {
+    let Some(changed) = ctx.data_mut(|d| {
         let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
-        let Some(mut state) = d.get_temp::<NativePerfUi>(id) else { return false };
-        if state.context != Some(context) { return false; }
-        let Some(selection) = state.selected else { return false };
-        if !lane(&mut state).publish(context, field(&selection), incoming) { return false; }
-        d.insert_temp(id, state);
-        true
-    });
-    if accepted { ctx.request_repaint(); }
-    accepted
+        let mut state = d.get_temp::<NativePerfUi>(id)?;
+        if state.context != Some(context) { return None; }
+        let selection = state.selected?;
+        let changed = lane(&mut state).publish_at(context, field(&selection), incoming, observed_at)?;
+        if changed { d.insert_temp(id, state); }
+        Some(changed)
+    }) else { return false };
+    if changed {
+        ctx.request_repaint();
+        if let Some(at) = observed_at.filter(|_| incoming.is_some_and(|f| evidence_sequence(f.phase).is_some())) {
+            // One wake for each accepted new proof. A duplicate or replay into
+            // another context can never extend that original deadline.
+            ctx.request_repaint_after(NATIVE_RENDER_FRESH.saturating_sub(at.elapsed()));
+        }
+    }
+    true
 }
 
-/// Called only after the authenticated renderer has matched and verified its
-/// Vulkan chain, request and independent shading evidence. FPS cannot feed it.
-pub(crate) fn publish_native_half_rate(
+/// Authenticated Vulkan chain and independent shading evidence. No FPS input.
+pub(crate) fn publish_native_half_rate_at(
     ctx: &egui::Context,
     context: NativePerfContext,
-    incoming: Option<NativePerfFeedback<bool>>,
+    incoming: Option<(NativePerfFeedback<bool>, Instant)>,
 ) -> bool {
-    publish_native_perf(ctx, context, incoming, |p| p.half_rate_shading, |s| &mut s.half_rate)
+    publish_native_perf(ctx, context, incoming.map(|v| v.0), incoming.map(|v| v.1),
+        |p| p.half_rate_shading, |s| &mut s.half_rate)
+}
+
+#[cfg(test)]
+fn publish_native_half_rate(
+    ctx: &egui::Context, context: NativePerfContext, incoming: Option<NativePerfFeedback<bool>>,
+) -> bool {
+    publish_native_half_rate_at(ctx, context, incoming.map(|f| (f, Instant::now())))
 }
 
 /// Called only by the authenticated Wayland geometry owner after matching the
@@ -1094,17 +1170,24 @@ pub(crate) fn publish_native_scaling(
     context: NativePerfContext,
     incoming: Option<NativePerfFeedback<ScalingMode>>,
 ) -> bool {
-    publish_native_perf(ctx, context, incoming, |p| p.scaling_mode, |s| &mut s.scaling)
+    publish_native_perf(ctx, context, incoming, None, |p| p.scaling_mode, |s| &mut s.scaling)
 }
 
-/// Directed to the pacing executor only. A frame interval, HUD FPS or VRS
-/// receipt cannot acknowledge the independent limiter request.
-pub(crate) fn publish_native_frame_pacing(
+/// Only the pacing executor can acknowledge the independent limiter request.
+pub(crate) fn publish_native_frame_pacing_at(
     ctx: &egui::Context,
     context: NativePerfContext,
-    incoming: Option<NativePerfFeedback<FpsLimit>>,
+    incoming: Option<(NativePerfFeedback<FpsLimit>, Instant)>,
 ) -> bool {
-    publish_native_perf(ctx, context, incoming, |p| p.fps_limit, |s| &mut s.frame_pacing)
+    publish_native_perf(ctx, context, incoming.map(|v| v.0), incoming.map(|v| v.1),
+        |p| p.fps_limit, |s| &mut s.frame_pacing)
+}
+
+#[cfg(test)]
+fn publish_native_frame_pacing(
+    ctx: &egui::Context, context: NativePerfContext, incoming: Option<NativePerfFeedback<FpsLimit>>,
+) -> bool {
+    publish_native_frame_pacing_at(ctx, context, incoming.map(|f| (f, Instant::now())))
 }
 
 fn native_phase_caption(phase: NativePerfPhase) -> &'static str {
@@ -1315,17 +1398,119 @@ impl PresetDropdown {
     }
 }
 
+const PANEL_MODE_REOPEN: Duration = Duration::from_millis(1200);
+const PANEL_MODE_REFRESH: Duration = Duration::from_millis(700);
+const PANEL_MODE_VALID: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct PanelModeScope {
+    owner: u64,
+    running: Option<AppId>,
+    revision: u64,
+    profile: ProfileScope,
+}
+
+#[derive(Clone, Copy)]
+struct PanelModeObservation {
+    began: Instant,
+    observed_at: Instant,
+    mhz: Option<u32>,
+}
+
+#[derive(Default)]
+struct PanelModeReadback {
+    scope: Option<PanelModeScope>,
+    last_draw: Option<Instant>,
+    refresh_observation_floor: Option<Instant>,
+    pending: Option<oneshot::Receiver<PanelModeObservation>>,
+    sample: Option<PanelModeObservation>,
+}
+
+impl PanelModeReadback {
+    fn invalidate(&mut self, now: Instant) {
+        self.refresh_observation_floor = Some(now);
+        self.pending = None;
+        self.sample = None;
+    }
+
+    fn begin_draw(&mut self, scope: Option<PanelModeScope>, now: Instant) {
+        if self.scope != scope || self.last_draw.is_none_or(|at|
+            now.saturating_duration_since(at) > PANEL_MODE_REOPEN)
+        {
+            // The old receiver cannot deliver into a newly opened view/scope.
+            self.invalidate(now);
+            self.scope = scope;
+        }
+        self.last_draw = Some(now);
+    }
+
+    fn poll(&mut self, clock: impl FnOnce() -> Instant) -> Instant {
+        let reply = self.pending.as_mut().map(|rx| rx.try_recv());
+        // Polling and the producer can race. Read the clock after try_recv so
+        // a just-completed observation is not mistaken for a future stamp.
+        let now = clock();
+        match reply {
+            Some(Ok(observation)) => {
+                self.pending = None;
+                self.accept(observation, now);
+            }
+            Some(Err(oneshot::error::TryRecvError::Closed)) => {
+                self.pending = None;
+                self.sample = None;
+            }
+            Some(Err(oneshot::error::TryRecvError::Empty)) | None => {}
+        }
+        now
+    }
+
+    fn accept(&mut self, observation: PanelModeObservation, now: Instant) {
+        if self.scope.is_some()
+            && observation.began <= observation.observed_at
+            && now.checked_duration_since(observation.observed_at).is_some_and(|age| age < PANEL_MODE_VALID)
+            && self.refresh_observation_floor.is_none_or(|floor| observation.began >= floor)
+            && self.sample.is_none_or(|previous|
+                observation.began >= previous.began && observation.observed_at > previous.observed_at)
+        {
+            self.sample = Some(observation);
+        }
+    }
+
+    fn begin_probe(&mut self, now: Instant) -> Option<oneshot::Sender<PanelModeObservation>> {
+        if self.scope.is_none() || self.pending.is_some() || self.sample.is_some_and(|sample|
+            now.saturating_duration_since(sample.observed_at) < PANEL_MODE_REFRESH)
+        {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        self.pending = Some(rx);
+        Some(tx)
+    }
+
+    fn observed_mhz(&self, now: Instant) -> Option<u32> {
+        self.sample.filter(|sample|
+            now.checked_duration_since(sample.observed_at).is_some_and(|age| age < PANEL_MODE_VALID))
+            .and_then(|sample| sample.mhz)
+    }
+
+    fn repaint_after(&self, now: Instant) -> Duration {
+        let interval = Duration::from_millis(if self.pending.is_some() { 100 } else { 650 });
+        // Wake at expiry even if the next worker is still running. While idle,
+        // also honor the refresh deadline without waiting another polling tick.
+        self.sample.and_then(|sample| {
+            let timeout = if self.pending.is_some() { PANEL_MODE_VALID } else { PANEL_MODE_REFRESH };
+            let remaining = timeout.saturating_sub(now.saturating_duration_since(sample.observed_at));
+            (!remaining.is_zero()).then_some(remaining)
+        }).map_or(interval, |remaining| interval.min(remaining))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) preset_preview: PresetDropdown,
     steam_basic_view: bool,
     steam_diagnostics_open: bool,
     last_limited_fps: BTreeMap<Option<AppId>, FpsLimit>,
-    refresh_observation_floor: Option<Instant>,
-    panel_mode_last_draw: Option<Instant>,
-    panel_mode_pending: Option<oneshot::Receiver<(Instant, Option<u32>)>>,
-    panel_mode_sample: Option<(Instant, Instant, Option<u32>)>,
-    panel_mode_owner: Option<(u64, Option<AppId>, u64)>,
+    panel_mode: PanelModeReadback,
     live_context: Option<(u64, Option<AppId>, u64)>,
     live_context_since: Option<Instant>,
     loaded: bool,
@@ -1460,11 +1645,8 @@ impl Panel {
         self.saver.flush();
         self.steam_diagnostics_open = false;
         self.last_limited_fps.clear();
-        self.refresh_observation_floor = Some(Instant::now());
-        self.panel_mode_last_draw = None;
-        self.panel_mode_pending = None;
-        self.panel_mode_sample = None;
-        self.panel_mode_owner = None;
+        self.panel_mode = PanelModeReadback::default();
+        self.panel_mode.invalidate(Instant::now());
         self.live_context = None;
         self.live_context_since = None;
         self.loaded = false;
@@ -1521,9 +1703,7 @@ impl Panel {
             self.preset_preview.dismiss();
             self.saver.request_flush_async();
             self.last_app = normalized;
-            self.refresh_observation_floor = Some(Instant::now());
-            self.panel_mode_pending = None;
-            self.panel_mode_sample = None;
+            self.panel_mode.invalidate(Instant::now());
             if self.store_ready() { trace_scope(&self.store, normalized, "observe_app", true, None); }
             self.armada_pending = None;
             self.armada_telemetry = None; // A's readback must not be displayed for B or Home.
@@ -1566,8 +1746,6 @@ impl Panel {
                 self.refresh_write_seq.fetch_add(1, Ordering::SeqCst);
                 self.refresh_apply_pending = None;
                 self.refresh_error = None;
-                self.panel_mode_pending = None;
-                self.panel_mode_sample = None;
                 #[cfg(target_os = "linux")]
                 self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
             }
@@ -1575,7 +1753,7 @@ impl Panel {
                 self.last_limited_fps.clear();
             }
             self.live_context = Some(context);
-            self.refresh_observation_floor = Some(Instant::now());
+            self.panel_mode.invalidate(Instant::now());
         }
     }
 
@@ -1638,7 +1816,8 @@ impl Panel {
     }
 
     fn accept_refresh_reply(&mut self, reply: Result<PanelRefreshReceipt, PanelRefreshError>) {
-        self.refresh_observation_floor = Some(Instant::now());
+        // The apply receipt is not a panel-mode observation. Demand a new probe.
+        self.panel_mode.invalidate(Instant::now());
         match reply {
             Ok(receipt) => {
                 tracing::info!(
@@ -1939,52 +2118,64 @@ impl Panel {
     fn current_panel_mode(&mut self, isolated: bool, scope: ProfileScope, active: Option<AppId>,
         frame: &Frame<'_>, ctx: egui::Context) -> Option<u32> {
         let now = Instant::now();
-        if self.panel_mode_last_draw.is_none_or(|at| now.saturating_duration_since(at) > Duration::from_millis(1200)) {
-            // Reopening requires a new native read; stale UI samples and saved
-            // refresh target never identify the physical panel mode.
-            self.refresh_observation_floor = Some(now);
-            self.panel_mode_pending = None;
-            self.panel_mode_sample = None;
-        }
-        self.panel_mode_last_draw = Some(now);
-        if isolated || self.refresh_apply_pending.is_some() || !self.store.scope_applies_live(scope, active) {
-            self.panel_mode_sample = None;
-            self.panel_mode_pending = None;
+        let live = !isolated && self.refresh_apply_pending.is_none() && self.store.scope_applies_live(scope, active);
+        let observation_scope = live.then_some(PanelModeScope {
+            owner: frame.app.state.steam_id,
+            running: active,
+            revision: frame.app.state.playing_revision,
+            profile: scope,
+        });
+        self.panel_mode.begin_draw(observation_scope, now);
+        if !live {
             return None;
         }
-        ctx.request_repaint_after(Duration::from_millis(if self.panel_mode_pending.is_some() { 100 } else { 650 }));
-        if let Some(rx) = self.panel_mode_pending.as_mut() {
-            match rx.try_recv() {
-                Ok((began, rate)) => {
-                    self.panel_mode_sample = Some((began, now, rate));
-                    self.panel_mode_pending = None;
-                }
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    self.panel_mode_pending = None;
-                    self.panel_mode_sample = None;
-                }
-                Err(oneshot::error::TryRecvError::Empty) => {}
-            }
-        }
-        if self.panel_mode_pending.is_none() && self.panel_mode_sample.is_none_or(|(began, at, _)|
-            now.saturating_duration_since(at) > Duration::from_millis(700)
-                || self.refresh_observation_floor.is_some_and(|floor| began < floor)) {
-            let (tx, rx) = oneshot::channel();
-            self.panel_mode_pending = Some(rx);
+        let now = self.panel_mode.poll(Instant::now);
+        if let Some(tx) = self.panel_mode.begin_probe(now) {
+            let wake = ctx.clone();
             frame.app._rt.spawn_blocking(move || {
+                if tx.is_closed() { return; }
                 let began = Instant::now();
                 #[cfg(target_os = "linux")]
-                let sample = panel_refresh::probe_native_panel_mhz();
+                let mhz = panel_refresh::probe_native_panel_mhz();
                 #[cfg(not(target_os = "linux"))]
-                let sample = None;
-                let _ = tx.send((began, sample));
-                ctx.request_repaint();
+                let mhz = None;
+                let observed_at = Instant::now();
+                if tx.send(PanelModeObservation { began, observed_at, mhz }).is_ok() {
+                    wake.request_repaint();
+                }
             });
         }
-        self.panel_mode_sample.filter(|(began, at, _)|
-            now.saturating_duration_since(*at) <= Duration::from_secs(2)
-                && self.refresh_observation_floor.is_none_or(|floor| *began >= floor))
-            .and_then(|(_, _, mhz)| mhz)
+        ctx.request_repaint_after(self.panel_mode.repaint_after(now));
+        self.observed_panel_refresh(scope, active, frame.app.state.steam_id,
+            frame.app.state.playing_revision, now)
+    }
+
+    // Keep W11's independent scope / launch epoch / validity / floor check
+    // on the W20 worker observation. A successful write receipt is not a sample.
+    fn observed_panel_refresh(&self, scope: ProfileScope, running: Option<AppId>,
+        owner: u64, revision: u64, now: Instant) -> Option<u32> {
+        let expected = PanelModeScope { owner, running, revision, profile: scope };
+        if self.live_context != Some((owner, running, revision))
+            || self.panel_mode.scope != Some(expected) || self.refresh_apply_pending.is_some()
+        {
+            return None;
+        }
+        let observation = self.panel_mode.sample?;
+        let mhz = self.panel_mode.observed_mhz(now)?;
+        let floor = self.panel_mode.refresh_observation_floor;
+        // The acquisition began under the current floor and its age is bounded
+        // even if the receiver arrives late. The completion stamp, never delivery
+        // time or desired refresh, is the actual observation timestamp.
+        if floor.is_some_and(|lower| observation.began < lower)
+            || now.checked_duration_since(observation.began).is_none_or(|age| age > PANEL_MODE_VALID)
+        {
+            return None;
+        }
+        let sample = super::framegen_status::TimingSample {
+            app: running, revision, direct: false, refresh_mhz: Some(mhz),
+            sampled_at: Some(observation.observed_at),
+        };
+        observed_refresh_for_scope(&self.store, scope, running, revision, Some(sample), floor, now)
     }
 
     fn apply_panel_refresh(
@@ -1998,9 +2189,7 @@ impl Panel {
             return;
         }
         self.refresh_error = None;
-        self.refresh_observation_floor = Some(Instant::now());
-        self.panel_mode_pending = None;
-        self.panel_mode_sample = None;
+        self.panel_mode.invalidate(Instant::now());
         let seq = Arc::clone(&self.refresh_write_seq);
         let ticket = seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let (tx, rx) = oneshot::channel();
@@ -2167,13 +2356,8 @@ impl Panel {
         self.observe_app(active_app);
         self.observe_live_context(f.app.state.steam_id, f.app.state.playing, f.app.state.playing_revision);
         let isolated = isolated || client::store::preview_root().is_some();
-        if self.panel_mode_owner != self.live_context {
-            // The receiver and sample belong to this exact account/app/launch.
-            // A same-AppID restart still retires both.
-            self.panel_mode_owner = self.live_context;
-            self.panel_mode_pending = None;
-            self.panel_mode_sample = None;
-        }
+        // observe_live_context already invalidates the typed panel-mode receiver
+        // and sample for this exact account/app/launch, including a same-AppID restart.
         #[cfg(target_os = "linux")]
         if !isolated { armada_power::observe_tuning_context(f.app.state.steam_id, f.app.state.playing, f.app.state.playing_revision); }
         self.poll_background();
@@ -2186,7 +2370,7 @@ impl Panel {
             }))
             .flatten();
         if !self.store_ready() {
-            select_native_perf(rows.ui.ctx(), native_context, None);
+            select_native_perf_scoped(rows.ui.ctx(), native_context, Some(f.app.state.launch_epoch), None);
             // Never let the default placeholder replace a still-unread multi-game store.
             rows.note(if self.load_retry.is_some() { t!("Unavailable") } else { t!("Loading…") });
             return;
@@ -2229,7 +2413,7 @@ impl Panel {
         });
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let display_scaling = None;
-        select_native_perf(rows.ui.ctx(), native_context,
+        select_native_perf_scoped(rows.ui.ctx(), native_context, Some(f.app.state.launch_epoch),
             native_context.map(|context| self.store.launch_profile(Some(context.app), display_scaling)));
         let native = native_perf_state(rows.ui.ctx());
 
@@ -2270,19 +2454,9 @@ impl Panel {
                 if running.is_some() && self.store.scope_applies_live(scope, running) {
                     rows.note(t!("Launch-only preferences can change on the next game start."));
                 }
-                let native = self.current_panel_mode(isolated || !rows.active, scope, running, f, rows.ui.ctx().clone());
-                let now = Instant::now();
-                let revision = f.app.state.playing_revision;
-                // Use only the native probe from the current exact owner.
-                // Retain W11's independent app/revision/freshness/floor validator.
-                let sample = native.and_then(|mhz| self.panel_mode_sample
-                    .filter(|(began, _, _)| self.panel_mode_owner == self.live_context
-                        && now.checked_duration_since(*began).is_some_and(|age| age <= Duration::from_secs(2)))
-                    .map(|(began, _, _)| super::framegen_status::TimingSample {
-                        app: running, revision, direct: false, refresh_mhz: Some(mhz), sampled_at: Some(began),
-                    }));
-                let refresh = observed_refresh_for_scope(&self.store, scope, running, revision, sample,
-                    self.refresh_observation_floor, now);
+                let refresh = self.current_panel_mode(
+                    isolated || !rows.active || pending_refresh_sync.is_some(), scope, running, f, rows.ui.ctx().clone(),
+                );
                 let limits = finite_fps_limits();
                 let current = profile.fps_limit.as_u32().map(|_| profile.fps_limit);
                 let scope_key = match scope { ProfileScope::Global => None, ProfileScope::PerGame(id) => Some(id) };
@@ -2814,7 +2988,7 @@ impl Panel {
             armada_power::queue_game_power_edit(game, &self.store);
         }
         let final_profile = self.store.active_profile(active_app);
-        select_native_perf(rows.ui.ctx(), native_context,
+        select_native_perf_scoped(rows.ui.ctx(), native_context, Some(f.app.state.launch_epoch),
             native_context.map(|context| self.store.launch_profile(Some(context.app), display_scaling)));
         rows.ui.ctx().data_mut(|d| {
             d.insert_temp(egui::Id::unique(ACTIVE_PERF_PROFILE_CTX_KEY), final_profile);
@@ -3359,6 +3533,139 @@ fn gpu_observed_matches(desired: u16, observed: Option<(bool, u16)>) -> bool {
 
 
 #[cfg(test)]
+mod w20_panel_mode_readback_tests {
+    use super::*;
+
+    fn scope(app: AppId, revision: u64) -> PanelModeScope {
+        PanelModeScope { owner: 7, running: Some(app), revision, profile: ProfileScope::Global }
+    }
+
+    fn observe(began: Instant, observed_at: Instant, mhz: Option<u32>) -> PanelModeObservation {
+        PanelModeObservation { began, observed_at, mhz }
+    }
+
+    #[test]
+    fn w20_panel_readback_preserves_w11_current_owner_scope_and_value_gate() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut panel = Panel::default();
+        panel.store.set_per_game_enabled(42, true);
+        panel.live_context = Some((7, Some(42), 3));
+        let profile = ProfileScope::PerGame(42);
+        let key = PanelModeScope { profile, ..scope(42, 3) };
+        panel.panel_mode.begin_draw(Some(key), at(0));
+        panel.panel_mode.accept(observe(at(0), at(10), Some(120_000)), at(20));
+        assert_eq!(panel.observed_panel_refresh(profile, Some(42), 7, 3, at(20)), Some(120_000));
+        assert_eq!(panel.observed_panel_refresh(profile, Some(42), 8, 3, at(20)), None);
+        assert_eq!(panel.observed_panel_refresh(profile, Some(42), 7, 4, at(20)), None);
+        assert_eq!(panel.observed_panel_refresh(ProfileScope::Global, Some(42), 7, 3, at(20)), None);
+        assert_eq!(panel.observed_panel_refresh(profile, Some(42), 7, 3, at(2005)), None);
+        panel.panel_mode.accept(observe(at(30), at(40), Some(400_000)), at(50));
+        assert_eq!(panel.observed_panel_refresh(profile, Some(42), 7, 3, at(50)), None);
+        panel.panel_mode.invalidate(at(60));
+        panel.panel_mode.accept(observe(at(59), at(70), Some(120_000)), at(80));
+        assert_eq!(panel.observed_panel_refresh(profile, Some(42), 7, 3, at(80)), None);
+        panel.panel_mode.accept(observe(at(60), at(80), Some(60_000)), at(90));
+        assert_eq!(panel.observed_panel_refresh(profile, Some(42), 7, 3, at(90)), Some(60_000));
+        let (_tx, rx) = oneshot::channel();
+        panel.refresh_apply_pending = Some(rx);
+        assert_eq!(panel.observed_panel_refresh(profile, Some(42), 7, 3, at(90)), None);
+    }
+
+    #[test]
+    fn w20_panel_mode_delayed_delivery_does_not_renew_worker_time() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut cache = PanelModeReadback::default();
+        let key = Some(scope(42, 3));
+        cache.begin_draw(key, at(0));
+        let first = cache.begin_probe(at(0)).unwrap();
+        assert!(first.send(observe(at(0), at(0), Some(120_000))).is_ok());
+        cache.begin_draw(key, at(1100));
+        cache.poll(|| at(1100));
+        assert_eq!(cache.observed_mhz(at(1100)), Some(120_000));
+        let refresh = cache.begin_probe(at(1100)).unwrap();
+        cache.begin_draw(key, at(1950));
+        cache.poll(|| at(1950));
+        assert_eq!(cache.repaint_after(at(1950)), Duration::from_millis(50));
+        assert_eq!(cache.observed_mhz(at(1999)), Some(120_000));
+        cache.begin_draw(key, at(2100));
+        cache.poll(|| at(2100));
+        assert_eq!(cache.observed_mhz(at(2100)), None);
+        assert!(cache.begin_probe(at(2100)).is_none());
+        assert!(!fps_and_observed_refresh(FpsLimit::Fps120, true, None).contains("120 Hz"));
+
+        assert!(refresh.send(observe(at(1100), at(2200), Some(60_000))).is_ok());
+        cache.begin_draw(key, at(2200));
+        cache.poll(|| at(2200));
+        assert_eq!(cache.observed_mhz(at(2200)), Some(60_000));
+        assert!(cache.begin_probe(at(2899)).is_none());
+        assert!(cache.begin_probe(at(2900)).is_some());
+    }
+
+    #[test]
+    fn w20_panel_mode_switch_and_apply_retire_old_receiver_and_floor() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut cache = PanelModeReadback::default();
+        cache.begin_draw(Some(scope(42, 3)), at(0));
+        let first = cache.begin_probe(at(0)).unwrap();
+        cache.begin_draw(Some(scope(43, 4)), at(100));
+        assert!(first.send(observe(at(110), at(120), Some(120_000))).is_err());
+        assert_eq!(cache.observed_mhz(at(120)), None);
+
+        let before_apply = cache.begin_probe(at(130)).unwrap();
+        cache.begin_draw(None, at(140)); // isolated or physical mode apply pending
+        assert!(before_apply.send(observe(at(130), at(145), Some(120_000))).is_err());
+        assert!(cache.begin_probe(at(150)).is_none());
+
+        cache.begin_draw(Some(scope(43, 4)), at(200));
+        cache.accept(observe(at(199), at(210), Some(120_000)), at(220));
+        assert_eq!(cache.observed_mhz(at(220)), None);
+        let after_apply = cache.begin_probe(at(220)).unwrap();
+        assert!(after_apply.send(observe(at(220), at(240), Some(60_000))).is_ok());
+        cache.poll(|| at(240));
+        assert_eq!(cache.observed_mhz(at(240)), Some(60_000));
+    }
+
+    #[test]
+    fn w20_panel_mode_out_of_order_future_and_unknown_are_not_evidence() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut cache = PanelModeReadback::default();
+        cache.begin_draw(Some(scope(42, 3)), at(0));
+        cache.accept(observe(at(100), at(200), Some(60_000)), at(300));
+        cache.accept(observe(at(90), at(220), Some(120_000)), at(300));
+        cache.accept(observe(at(150), at(180), Some(120_000)), at(300));
+        cache.accept(observe(at(220), at(310), Some(120_000)), at(300));
+        cache.accept(observe(at(290), at(270), Some(120_000)), at(300));
+        assert_eq!(cache.observed_mhz(at(300)), Some(60_000));
+
+        cache.accept(observe(at(250), at(280), None), at(300));
+        assert_eq!(cache.observed_mhz(at(300)), None);
+        cache.accept(observe(at(30), at(50), Some(120_000)), at(2200));
+        assert_eq!(cache.observed_mhz(at(2200)), None);
+    }
+
+    #[test]
+    fn w20_panel_mode_reopen_retires_still_fresh_sample() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut cache = PanelModeReadback::default();
+        let key = Some(scope(42, 3));
+        cache.begin_draw(key, at(0));
+        cache.accept(observe(at(0), at(0), Some(120_000)), at(0));
+        cache.begin_draw(key, at(701));
+        let pending = cache.begin_probe(at(701)).unwrap();
+        assert_eq!(cache.observed_mhz(at(1902)), Some(120_000));
+        cache.begin_draw(key, at(1902)); // 1201 ms since the last draw
+        assert!(pending.send(observe(at(710), at(1800), Some(120_000))).is_err());
+        assert_eq!(cache.observed_mhz(at(1902)), None);
+        assert!(cache.begin_probe(at(1902)).is_some());
+    }
+}
+
+#[cfg(test)]
 mod uiw07_native_performance_tests {
     use super::*;
 
@@ -3550,6 +3857,70 @@ mod uiw07_native_performance_tests {
         ticket.ticket.output_generation += 1;
         ticket.phase = Applied { sequence: 3 };
         assert!(!lane.publish(scope, ScalingMode::Fit, Some(ticket)));
+    }
+
+    #[test]
+    fn w20_drawer_late_replay_uses_original_ticket_and_independent_proof_clock() {
+        use NativePerfPhase::*;
+        let root = egui::Context::default();
+        let panel = egui::Context::default();
+        let scope = NativePerfContext { owner: 51, app: 71, playing_revision: 6 };
+        let login = Some(8);
+        let off = PerformanceProfile { half_rate_shading: false, fps_limit: FpsLimit::Off, ..Default::default() };
+        let active = PerformanceProfile { half_rate_shading: true, fps_limit: FpsLimit::Fps60, ..off };
+        select_native_perf_scoped(&root, Some(scope), login, Some(off));
+        let now = Instant::now();
+        let original = now - Duration::from_millis(200);
+        let shade_ready = NativePerfFeedback {
+            ticket: w18_ticket(scope, 2, 5), desired: false, phase: Ready,
+        };
+        let pace_ready = NativePerfFeedback {
+            ticket: w18_ticket(scope, 2, 6), desired: FpsLimit::Off, phase: Ready,
+        };
+        assert!(publish_native_half_rate_at(&root, scope, Some((shade_ready, original))));
+        assert!(publish_native_frame_pacing_at(&root, scope, Some((pace_ready, original))));
+        assert_eq!(native_perf_state(&root).half_rate.view(false), (true, Ready));
+        assert_eq!(native_perf_state(&root).frame_pacing.view(FpsLimit::Off), (true, Ready));
+        let shade = NativePerfFeedback {
+            ticket: w18_ticket(scope, 2, 9), desired: true, phase: Partial { sequence: 41 },
+        };
+        let pace = NativePerfFeedback {
+            ticket: w18_ticket(scope, 2, 10), desired: FpsLimit::Fps60, phase: Applied { sequence: 42 },
+        };
+        assert!(!publish_native_half_rate_at(&root, scope, Some((shade, original))));
+        begin_native_perf_drawer(&panel, 140);
+        assert!(!publish_native_half_rate_at(&panel, scope, Some((shade, original))));
+        select_native_perf_scoped(&panel, Some(scope), login, Some(active));
+        assert!(native_perf_selection_for_login(&panel, scope, Some(9), Some(140)).is_none());
+        assert!(publish_native_half_rate_at(&panel, scope, Some((shade, original))));
+        assert_eq!(native_perf_state(&panel).frame_pacing.view(FpsLimit::Fps60), (false, Unavailable));
+        assert!(publish_native_frame_pacing_at(&panel, scope, Some((pace, now))));
+        assert!(publish_native_half_rate_at(&panel, scope, Some((shade, now))));
+        let state = native_perf_state(&panel);
+        assert_eq!(state.half_rate.proof_observed_at, Some(original));
+        assert_eq!(state.half_rate.view_at(true, original + NATIVE_RENDER_FRESH), (false, Unavailable));
+        assert_eq!(state.frame_pacing.view_at(FpsLimit::Fps60, original + NATIVE_RENDER_FRESH),
+            (true, Applied { sequence: 42 }));
+
+        // An FPS-only A -> B -> A edit retires its old ticket, not shading.
+        let fps_changed = PerformanceProfile { fps_limit: FpsLimit::Fps24, ..active };
+        select_native_perf_scoped(&panel, Some(scope), login, Some(fps_changed));
+        select_native_perf_scoped(&panel, Some(scope), login, Some(active));
+        assert!(!publish_native_frame_pacing_at(&panel, scope, Some((pace, now))));
+        assert_eq!(native_perf_state(&panel).half_rate.view(true), (true, Partial { sequence: 41 }));
+
+        begin_native_perf_drawer(&panel, 141);
+        select_native_perf_scoped(&panel, Some(scope), login, Some(active));
+        assert!(publish_native_half_rate_at(&panel, scope, Some((shade, original))));
+        retire_native_perf_drawer(&panel, scope, 140);
+        assert_eq!(native_perf_state(&panel).half_rate.proof_observed_at, Some(original));
+        let newer = NativePerfFeedback { phase: Partial { sequence: 43 }, ..shade };
+        assert!(publish_native_half_rate_at(&panel, scope, Some((newer, now))));
+        assert!(!publish_native_half_rate_at(&panel, scope, Some((shade, original))));
+        begin_native_perf_drawer(&panel, 142);
+        select_native_perf_scoped(&panel, Some(scope), login, Some(active));
+        assert!(!publish_native_half_rate_at(&panel, scope, Some((shade, now - NATIVE_RENDER_FRESH))));
+        assert_eq!(native_perf_state(&panel).half_rate.view(true), (false, Unavailable));
     }
 
     #[test]
