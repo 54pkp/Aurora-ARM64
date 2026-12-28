@@ -400,6 +400,11 @@ struct CustomGame {
     // Older entries and automatically backfilled IDs have no such proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     visible_import_owner: Option<SteamId>,
+    // Local collection eligibility survives a user rename. Never read this
+    // marker in plugin-facing metadata; visible_import_owner remains the
+    // separate, stricter sharing authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collection_import_owner: Option<SteamId>,
     // Also cover explicitly selected hidden/unnamed entries and local renames.
     // This is not permission to share a title with plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -498,6 +503,17 @@ struct ShortcutPropertyRecord {
 #[serde(deny_unknown_fields)]
 struct ShortcutPropertyBook {
     records: BTreeMap<String, ShortcutPropertyRecord>,
+}
+
+/// A newly imported entity must not inherit an old deleted import's shelf
+/// memberships just because owner/id/name/target happen to be identical.
+fn new_collection_import_entity(owner: SteamId, app: AppId) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(1);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or_else(|_| String::from("clock-unavailable"), |d| d.as_nanos().to_string());
+    shortcut_property_digest(&("local-collection-import-v1", owner, app,
+        std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed), stamp))
 }
 
 fn shortcut_property_digest(value: &impl Serialize) -> String {
@@ -619,6 +635,9 @@ impl CustomGame {
         }
     }
     fn apply_properties(&mut self, entity: String, revision: u64, values: ShortcutPropertyValues) {
+        if self.collection_import_owner.is_none() {
+            self.collection_import_owner = self.visible_import_owner.filter(|owner| Some(*owner) == self.owner_account_id);
+        }
         if self.name != values.name {
             if client::STANDALONE_ARM && self.steam_app_id.is_some() {
                 self.prefix_owner = self.prefix_owner.or(self.visible_import_owner);
@@ -738,6 +757,14 @@ fn w127_shortcut_exit_receipt_only_for_confirmed_last_matching_serial() {
             assert!(!shortcut_group_end_confirmed(errno));
         }
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CollectionShortcutRow {
+    pub(crate) member: client::collections::local::Member,
+    pub(crate) key: egui::Id,
+    pub(crate) title: String,
 }
 
 pub(crate) struct ShortcutRow {
@@ -4137,6 +4164,8 @@ impl Library {
             if self.custom.iter().any(|c| self.shortcut_owned_by(c, owner) && c.already_imported(&s)) {
                 continue;
             }
+            let import_owner = owner.filter(|_| !s.hidden && !s.name.trim().is_empty() && s.app_id != 0);
+            let entity = import_owner.map(|owner| new_collection_import_entity(owner, s.app_id));
             self.custom.push(CustomGame {
                 name: s.display_name(),
                 exe: s.exe,
@@ -4147,11 +4176,12 @@ impl Library {
                 steam_app_id: (s.app_id != 0).then_some(s.app_id),
                 prefix_owner: owner.filter(|_| client::STANDALONE_ARM && s.app_id != 0 && (s.hidden || s.name.trim().is_empty())),
                 visible_import_owner: owner.filter(|_| !s.hidden && !s.name.trim().is_empty()),
+                collection_import_owner: import_owner,
                 owner_account_id: owner,
                 custom_cover: (!s.icon.trim().is_empty()).then_some(s.icon),
                 tags: Vec::new(),
                 collections: Vec::new(),
-                shortcut_entity: None,
+                shortcut_entity: entity,
                 shortcut_revision: 0,
                 shortcut_compat: None,
             });
@@ -5150,8 +5180,10 @@ impl Library {
             }
             // Desktop edits must keep the established logical entity. A late
             // older BP draft can no longer match this new revision.
-            if previous.shortcut_entity.is_some() {
-                game.shortcut_entity = previous.shortcut_entity.clone();
+            game.collection_import_owner = previous.collection_import_owner.or(previous.visible_import_owner)
+                .filter(|id| Some(*id) == owner);
+            if previous.shortcut_entity.is_some() || game.collection_import_owner.is_some() {
+                game.shortcut_entity = Some(previous.shortcut_entity.clone().unwrap_or_else(|| previous.property_fingerprint()));
                 game.shortcut_revision = previous.shortcut_revision.checked_add(1).ok_or(t!("No matching games"))?;
                 game.shortcut_compat = previous.shortcut_compat.clone();
             }
@@ -5174,6 +5206,35 @@ impl Library {
             self.custom.push(game);
             Ok(self.custom.len() - 1)
         }
+    }
+
+    /// Current account-private collection projection, not the plugin
+    /// metadata view and never a source of Steam/cloud AppIDs.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn collection_shortcut_members(&self, owner: SteamId) -> Vec<CollectionShortcutRow> {
+        use client::collections::local::{Member, ShortcutSource};
+        if owner == 0 || self.account != Some(owner) { return Vec::new(); }
+        let users = self.custom.iter().filter_map(|game| {
+            let app_id = game.steam_app_id?;
+            if game.owner_account_id != Some(owner)
+                || game.collection_import_owner.or(game.visible_import_owner) != Some(owner)
+                || !self.visible_to_plugins(app_id) { return None; }
+            let entity = game.shortcut_entity.clone().unwrap_or_else(|| game.property_fingerprint());
+            let member = Member::Shortcut { owner, app_id, source: ShortcutSource::UserImport, entity };
+            member.valid(owner).then(|| CollectionShortcutRow { member, key: game.key(), title: game.name.clone() })
+        });
+        let plugins = self.visible_plugin_shortcuts_for(Some(owner)).filter_map(|entry| {
+            let local::shortcuts::ShortcutOrigin::Plugin { source_plugin, .. } = &entry.origin
+                else { return None; };
+            let app_id = entry.shortcut.app_id;
+            if source_plugin.is_empty() || !self.visible_to_plugins(app_id) {
+                return None;
+            }
+            let (entity, _) = Self::plugin_property_identity(entry);
+            let member = Member::Shortcut { owner, app_id, source: ShortcutSource::Plugin, entity };
+            member.valid(owner).then(|| CollectionShortcutRow { member, key: entry.key(), title: entry.display_name() })
+        });
+        users.chain(plugins).collect()
     }
 
     /// Narrow read-only view for local plugin metadata. Never backfill
@@ -10620,6 +10681,39 @@ mod themed_library_tests {
         assert_eq!(local::shortcuts::load_account_discovery(root.path(), 42), Ok(Vec::new()));
         std::fs::write(a.join("shortcuts.vdf"), b"\x00shortcuts\x00\x01").unwrap();
         assert!(local::shortcuts::load_account_discovery(root.path(), 42).is_err());
+    }
+
+    #[test]
+    fn w29_collection_shortcut_identity_keeps_owner_source_and_import_generation() {
+        use client::collections::local::{Member, ShortcutSource};
+        let mut lib = Library::default();
+        lib.account = Some(41);
+        let input = local::shortcuts::Shortcut { app_id: 0x8000_0011, name: "Same".into(),
+            exe: "/fixture/one".into(), ..Default::default() };
+        assert_eq!(lib.import_shortcuts(vec![input.clone()]), 1);
+        let first = lib.collection_shortcut_members(41);
+        assert_eq!(first.len(), 1);
+        assert!(matches!(&first[0].member, Member::Shortcut { owner: 41, source: ShortcutSource::UserImport, .. }));
+        assert!(lib.collection_shortcut_members(42).is_empty());
+        lib.custom.clear();
+        assert_eq!(lib.import_shortcuts(vec![input]), 1);
+        assert_ne!(lib.collection_shortcut_members(41)[0].member, first[0].member);
+
+        let mut a = PluginShortcutEntry { owner: 41,
+            shortcut: local::shortcuts::Shortcut { app_id: 0x8000_0022, name: "Same".into(),
+                exe: "/fixture/plugin".into(), ..Default::default() },
+            origin: local::shortcuts::ShortcutOrigin::Plugin { source_plugin: "publisher-a".into(),
+                desktop_entry: "entry-a".into() } };
+        let first_id = Library::plugin_property_identity(&a).0;
+        a.shortcut.name = "Renamed".into();
+        a.shortcut.exe = "/fixture/updated".into();
+        assert_eq!(Library::plugin_property_identity(&a).0, first_id);
+        a.origin = local::shortcuts::ShortcutOrigin::Plugin { source_plugin: "publisher-b".into(),
+            desktop_entry: "entry-a".into() };
+        assert_ne!(Library::plugin_property_identity(&a).0, first_id);
+        a.origin = local::shortcuts::ShortcutOrigin::Plugin { source_plugin: "publisher-a".into(),
+            desktop_entry: "entry-b".into() };
+        assert_ne!(Library::plugin_property_identity(&a).0, first_id);
     }
 
     #[test]

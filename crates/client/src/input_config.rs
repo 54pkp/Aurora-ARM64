@@ -1670,6 +1670,9 @@ pub enum GyroBehaviorMode {
     AsRightStick,
     AsMouse,
 }
+impl GyroBehaviorMode{
+    fn is_inherit(&self)->bool{*self==Self::Inherit}
+}
 
 /// Schema-compatible mirror of per-game trigger curve preset persisted by `controller_layout.rs`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1847,6 +1850,7 @@ fn valid_native_endpoint(device:&serde_json::Value)->bool{
         && device.get("epoch").and_then(|v|v.as_str()).is_some_and(|v|!v.is_empty())
         && ["vendor","product"].iter().all(|k|device.get(*k).and_then(|v|v.as_u64()).is_some_and(|v|v<=u64::from(u16::MAX)))
         && device.get("slot").is_none()
+        && device.get("gyro_source").is_none_or(|v|v.as_str().is_some_and(|s|!s.is_empty()))
 }
 fn scoped_native_v2(app:AppId,s:&serde_json::Value)->bool{
     s.get("scope_version").and_then(|v|v.as_u64())==Some(2)
@@ -1882,9 +1886,13 @@ pub struct ScopedAxisTuning{
     pub right_stick_invert_y:bool,pub right_pad_invert_y:bool,
     #[serde(default,skip_serializing_if="NativeDpadMode::is_unchanged")]
     pub dpad_mode:NativeDpadMode,
+    // Separate proven physical IMU route. Missing or explicit inherit retains
+    // exactly the old per-app/global fallback, not another device's choice.
+    #[serde(default,skip_serializing_if="GyroBehaviorMode::is_inherit")]
+    pub gyro_mode:GyroBehaviorMode,
 }
 impl Default for ScopedAxisTuning{
-    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,dpad_mode:NativeDpadMode::Unchanged}}
+    fn default()->Self{Self{right_stick_gain_pct:100,right_pad_gain_pct:100,right_stick_invert_y:false,right_pad_invert_y:false,dpad_mode:NativeDpadMode::Unchanged,gyro_mode:GyroBehaviorMode::Inherit}}
 }
 impl ScopedAxisTuning{
     pub fn valid(self)->bool{(25..=200).contains(&self.right_stick_gain_pct) && (25..=200).contains(&self.right_pad_gain_pct)}
@@ -1897,7 +1905,11 @@ pub struct NativeAxisGroup{pub scope:serde_json::Value,pub tuning:ScopedAxisTuni
 impl NativeAxisGroup{
     pub fn validate(app:AppId,groups:&[Self])->bool{
         groups.len()<=128 && groups.iter().enumerate().all(|(i,g)|scoped_native_v2(app,&g.scope)
-            && g.tuning.valid() && !groups[..i].iter().any(|other|other.scope==g.scope))
+            && g.tuning.valid() && !groups[..i].iter().any(|other|other.scope==g.scope)
+            && if g.scope.get("device").and_then(|d|d.get("gyro_source")).is_some(){
+                g.scope.get("set").is_none() && g.scope.get("index").is_none() &&
+                    !g.tuning.axis_adjusted() && g.tuning.dpad_mode==NativeDpadMode::Unchanged
+            }else{g.tuning.gyro_mode==GyroBehaviorMode::Inherit})
     }
     pub fn desired(app:AppId,groups:&[Self],scope:&serde_json::Value)->Option<ScopedAxisTuning>{
         if !scoped_native_v2(app,scope) || !Self::validate(app,groups){return None;}
@@ -2336,6 +2348,56 @@ pub(crate) fn scoped_native_route(app:AppId,device:&serde_json::Value)->Option<N
     Some(NativeRoute{generation:(current.active_epoch,current.launch.key.instance,current.proof.revision,guard.readback_generation),
         entries,tuning,scope,current})
 }
+/// Independent physical IMU setting lookup, before either native pad or
+/// companion relative output. Deliberately not an action-set/binding lookup.
+pub(crate) fn scoped_gyro_route(app:AppId,device:&serde_json::Value)->Option<NativeRoute>{
+    device.get("gyro_source")?.as_str()?;
+    let current=current_action_publication(app)?;
+    let scope=scoped_native_base(current.launch.key.owner,current.launch.key.login_epoch,app,
+        &current.proof.choice,&current.proof.digest,&current.proof.install_dir,device)?;
+    let guard=game_config_cache().lock().ok()?;
+    // Reload already validated all native_axes entries; avoid revalidating the
+    // catalog and deserializing every scope at input poll frequency.
+    let tuning=guard.native_axes.get(&app)?.iter().find(|g|g.scope==scope)?.tuning;
+    if tuning.gyro_mode==GyroBehaviorMode::Inherit{return None;}
+    Some(NativeRoute{generation:(current.active_epoch,current.launch.key.instance,current.proof.revision,guard.readback_generation),
+        entries:BTreeMap::new(),tuning:Some(tuning),scope,current})
+}
+
+#[test]
+fn w29_scoped_gyro_mode_isolated_devices_copy_owner_and_reconnect(){
+    let owner=76561197960265729u64;
+    let make=|owner,login,copy:&str,id:&str,generation,source:&str|
+        scoped_native_base(owner,login,42,&BindingChoice::Auto,&"a".repeat(64),Path::new(copy),
+            &serde_json::json!({"id":id,"backend":"SDL3","vendor":7,"product":8,
+                "generation":generation,"epoch":"fixture","gyro_source":source})).unwrap();
+    let a=make(owner,1,"copy-a","A",7,"sdl3:7");
+    let b=make(owner,1,"copy-a","B",8,"sdl3:8");
+    let mut groups=vec![];let base=ScopedAxisTuning::default();
+    let mouse=ScopedAxisTuning{gyro_mode:GyroBehaviorMode::AsMouse,..base};
+    let stick=ScopedAxisTuning{gyro_mode:GyroBehaviorMode::AsRightStick,..base};
+    assert!(NativeAxisGroup::set(42,&mut groups,&a,base,mouse));
+    assert!(NativeAxisGroup::set(42,&mut groups,&b,base,stick));
+    assert_eq!(NativeAxisGroup::desired(42,&groups,&a),Some(mouse));
+    assert_eq!(NativeAxisGroup::desired(42,&groups,&b),Some(stick));
+    for unmatched in [make(owner+1,1,"copy-a","A",7,"sdl3:7"),make(owner,2,"copy-a","A",7,"sdl3:7"),
+        make(owner,1,"copy-b","A",7,"sdl3:7"),make(owner,1,"copy-a","A",9,"sdl3:9"),
+        make(owner,1,"copy-a","A",7,"odin:29")]{
+        assert_eq!(NativeAxisGroup::desired(42,&groups,&unmatched),Some(base));
+    }
+    assert!(!NativeAxisGroup::set(42,&mut groups,&a,base,stick));
+    let mut not_imu=a.clone();not_imu["device"].as_object_mut().unwrap().remove("gyro_source");
+    assert!(!NativeAxisGroup::set(42,&mut groups,&not_imu,base,mouse));
+    let mut action=a.clone();action["set"]="game".into();action["index"]=0.into();
+    assert!(!NativeAxisGroup::set(42,&mut groups,&action,base,mouse));
+    assert!(NativeAxisGroup::set(42,&mut groups,&a,mouse,base));assert_eq!(groups.len(),1);
+    let old=serde_json::json!({"right_stick_gain_pct":125,"right_pad_gain_pct":100,
+        "right_stick_invert_y":false,"right_pad_invert_y":true,"dpad_mode":"four_way"});
+    let parsed:ScopedAxisTuning=serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(parsed.gyro_mode,GyroBehaviorMode::Inherit);
+    assert_eq!(serde_json::to_value(parsed).unwrap(),old);
+}
+
 #[test]
 fn w26_scoped_axes_cas_and_binding_identity_isolate_identical_devices(){
     let device=|id:&str,generation:u32|serde_json::json!({"id":id,"backend":"SDL3","vendor":1,"product":2,"generation":generation,"epoch":"fixture"});

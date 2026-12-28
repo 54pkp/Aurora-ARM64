@@ -1145,9 +1145,9 @@ fn game_button(in_game: bool, playing: Option<AppId>, id: AppId, action: MainAct
     if !in_game {
         return GameButton::Normal;
     }
-    if playing == Some(id) || action == MainAction::Running {
+    if playing == Some(id) {
         GameButton::Resume
-    } else if action == MainAction::Play {
+    } else if matches!(action, MainAction::Play | MainAction::Running) {
         GameButton::CurrentGameMenu
     } else {
         GameButton::Normal
@@ -1155,10 +1155,22 @@ fn game_button(in_game: bool, playing: Option<AppId>, id: AppId, action: MainAct
 }
 
 #[test]
+fn w29_detail_busy_view_is_not_pause_or_resume_and_unknown_has_no_fraction() {
+    let (label, _, _, bar) = detail_transfer_button(
+        MainAction::Busy { fraction: 0.5, verifying: false, paused: true }, GameButton::Normal, None, false);
+    assert!(label.contains(t!("View Downloads")));
+    assert!(label.contains(t!("Paused")));
+    assert_eq!(bar, None);
+    assert!(!label.contains(t!("Resume")));
+}
+
+#[test]
 fn overlay_primary_button_does_not_stop_or_replace_the_current_game() {
     assert_eq!(game_button(true, Some(42), 42, MainAction::Running), GameButton::Resume);
     assert_eq!(game_button(true, Some(42), 42, MainAction::Play), GameButton::Resume);
     assert_eq!(game_button(true, Some(42), 7, MainAction::Play), GameButton::CurrentGameMenu);
+    assert_eq!(game_button(true, Some(42), 7, MainAction::Running), GameButton::CurrentGameMenu);
+    assert_eq!(game_button(true, None, 7, MainAction::Running), GameButton::CurrentGameMenu);
     assert_eq!(game_button(true, None, 7, MainAction::Play), GameButton::CurrentGameMenu);
     assert_eq!(game_button(true, Some(42), 7, MainAction::Install), GameButton::Normal);
     assert_eq!(game_button(false, Some(42), 42, MainAction::Running), GameButton::Normal);
@@ -1203,6 +1215,32 @@ fn cancel_press_cannot_retry_or_stop_a_game_on_the_exit_frame() {
     assert_ne!(cancel, key(LaunchScope { turn: 4, ..a }));
     assert_ne!(cancel, key(LaunchScope { login_epoch: 12, ..a }));
     assert_ne!(cancel, key(LaunchScope { owner: 8, ..a }));
+}
+
+/// The default Steam detail CTA opens Downloads; it does not issue Pause or
+/// Resume. Preserve the actual operation label without promising a false action.
+fn detail_transfer_button(
+    a: MainAction, target: GameButton, status: Option<&model::DownloadStatus>,
+    waiting_for_steam: bool,
+) -> (String, &'static str, Kind, Option<f32>) {
+    if target == GameButton::Normal {
+        if let MainAction::Busy { fraction, verifying, paused } = a {
+            let phase = if paused { t!("Paused") }
+                else if verifying { t!("Verifying") }
+                else { match status.map(|d| &d.phase) {
+                    Some(model::DownloadPhase::Preparing) => t!("Preparing"),
+                    Some(model::DownloadPhase::Checking) => t!("Checking"),
+                    Some(model::DownloadPhase::Finishing) => t!("Finishing"),
+                    _ => t!("Downloading"),
+                }};
+            let measured = status.is_some_and(|d| d.shown().1 > 0);
+            let label = if fraction.is_finite() && measured {
+                format!("{} · {} {}%", t!("View Downloads"), phase, (fraction.clamp(0.0,1.0)*100.0).round() as u32)
+            } else { format!("{} · {}", t!("View Downloads"), phase) };
+            return (label, icons::DOWNLOAD, Kind::Secondary, measured.then_some(fraction.clamp(0.0,1.0)).filter(|v| v.is_finite()));
+        }
+    }
+    main_button(a, target, waiting_for_steam)
 }
 
 /// Keep game stop behind the menu's existing confirmation.
@@ -2700,6 +2738,46 @@ fn build_home_model(
         }
     }
 
+    // Finish projecting the shared roster before the library carousel borrows the frame mutably.
+    // Tab 2: real favorites, live friends and the current account's dated feed.
+    // Counts use the whole roster; layout groups valid live AppIDs without dropping people.
+    let mut friends = Vec::new();
+    let mut friend_favorites = Vec::new();
+    for (p, online, favorite) in roster {
+        let game_app_id = p.game_app_id.filter(|&id| online && id != 0);
+        let owns_game = game_app_id.is_some_and(|gid| {
+            f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&gid))
+        });
+        let in_game = online && (game_app_id.is_some() || p.game_name.as_deref().is_some_and(|n| !n.trim().is_empty()));
+        let status_text = if !f.app.state.online() {
+            t!("Unknown").to_string()
+        } else if !online {
+            t!("Offline").to_string()
+        } else if let Some(gid) = game_app_id {
+            p.game_name.as_ref().filter(|n| !n.trim().is_empty()).cloned()
+                .or_else(|| f.app.state.app_name(gid).map(String::from))
+                .unwrap_or_else(|| crate::shell::status_text(&f.app.state, p))
+        } else {
+            crate::shell::status_text(&f.app.state, p)
+        };
+        let card = HomeFriendCard {
+            steam_id: p.steam_id,
+            name: p.name.clone(),
+            status_text,
+            game_app_id,
+            owns_game,
+            avatar_hash: p.avatar_hash.as_deref()
+                .filter(|hash| super::steam_ui::detail::valid_avatar_hash(hash))
+                .map(str::to_owned),
+            in_game,
+        };
+        if favorite {
+            friend_favorites.push(HomeFriendFavorite { card: card.clone(), online });
+        }
+        if online { friends.push(card); }
+    }
+    let online_friends_count = friends.len();
+
     // Build unified Recent Games carousel: running/hero game first, then recent history.
     let mut raw_carousel: Vec<(AppId, String, u64, bool)> = Vec::new();
     let hero_first: Option<(AppId, String, u64, bool)> = playing
@@ -2812,45 +2890,6 @@ fn build_home_model(
     } else {
         (false, Vec::new())
     };
-
-    // Tab 2: real favorites, live friends and the current account's dated feed.
-    // Counts use the whole roster; layout groups valid live AppIDs without dropping people.
-    let mut friends = Vec::new();
-    let mut friend_favorites = Vec::new();
-    for (p, online, favorite) in roster {
-        let game_app_id = p.game_app_id.filter(|&id| online && id != 0);
-        let owns_game = game_app_id.is_some_and(|gid| {
-            f.app.state.apps.as_ref().is_some_and(|apps| apps.contains_key(&gid))
-        });
-        let in_game = online && (game_app_id.is_some() || p.game_name.as_deref().is_some_and(|n| !n.trim().is_empty()));
-        let status_text = if !f.app.state.online() {
-            t!("Unknown").to_string()
-        } else if !online {
-            t!("Offline").to_string()
-        } else if let Some(gid) = game_app_id {
-            p.game_name.as_ref().filter(|n| !n.trim().is_empty()).cloned()
-                .or_else(|| f.app.state.app_name(gid).map(String::from))
-                .unwrap_or_else(|| crate::shell::status_text(&f.app.state, p))
-        } else {
-            crate::shell::status_text(&f.app.state, p)
-        };
-        let card = HomeFriendCard {
-            steam_id: p.steam_id,
-            name: p.name.clone(),
-            status_text,
-            game_app_id,
-            owns_game,
-            avatar_hash: p.avatar_hash.as_deref()
-                .filter(|hash| super::steam_ui::detail::valid_avatar_hash(hash))
-                .map(str::to_owned),
-            in_game,
-        };
-        if favorite {
-            friend_favorites.push(HomeFriendFavorite { card: card.clone(), online });
-        }
-        if online { friends.push(card); }
-    }
-    let online_friends_count = friends.len();
 
     // Tab 3: Play Next (owned unplayed/installed) + Steam Store recommendations.
     let owned_for_play_next: Vec<(AppId, Option<u32>, Option<bool>)> = f
@@ -7296,16 +7335,16 @@ pub(crate) fn build_game_detail_model(
         let (label, icon, _, progress) = if cancel_launch {
             (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
         } else {
-            main_button(
-                action,
-                target,
+            detail_transfer_button(
+                action, target, f.app.state.downloads.get(&id).filter(|d|
+                    installed.as_ref().is_none_or(|g| d.install_dir.as_ref()==Some(&g.install_dir))),
                 preparation == crate::launch_popup::Preparation::Steam,
             )
         };
-        if target == GameButton::Resume || target == GameButton::CurrentGameMenu {
-            PrimaryCtaKind::Running {
-                can_resume: target == GameButton::Resume,
-            }
+        if target == GameButton::CurrentGameMenu {
+            PrimaryCtaKind::CurrentGameMenu
+        } else if target == GameButton::Resume {
+            PrimaryCtaKind::Running { can_resume: true }
         } else if f.app.state.playing == Some(id) {
             PrimaryCtaKind::Running {
                 can_resume: bp.in_game(),
@@ -7319,6 +7358,7 @@ pub(crate) fn build_game_detail_model(
                 MainAction::Update => PrimaryCtaKind::Update,
                 MainAction::Install => PrimaryCtaKind::Install,
                 MainAction::StorePage => PrimaryCtaKind::Status{label,icon},
+                MainAction::Running => PrimaryCtaKind::Status { label: t!("Unavailable").into(), icon: icons::INFO },
                 MainAction::Queued => PrimaryCtaKind::Queued,
                 MainAction::Preparing => PrimaryCtaKind::Launching { label, cancelable: cancel_launch },
                 _ => match progress {
@@ -7805,7 +7845,7 @@ fn dispatch_game_detail_action(
             }
         }
         GameDetailAction::StopRunning => {
-            if !soundtrack && !super::menu::open_detail_stop(bp, ui, f, id) {
+            if soundtrack || f.app.state.playing != Some(id) || !super::menu::open_detail_stop(bp, ui, f, id) {
                 f.actions.push(Action::Toast(t!("Unavailable").into()));
             }
         }
@@ -8139,15 +8179,182 @@ pub(crate) fn apply_gear_menu_action(
     ui.ctx().request_repaint();
 }
 
+/// Independent integrity operations have their own proof and never share
+/// download cancellation or an AppID-only worker selector.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, PartialEq, Eq)]
+enum IntegrityAction {
+    Start(crate::builtin::downloads::IntegrityCopy, Option<client::IntegrityVerifyTicket>),
+    Cancel(crate::builtin::downloads::IntegrityCopy, client::IntegrityVerifyTicket),
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, PartialEq)]
+struct IntegrityActionStamp { action: IntegrityAction, visit: u64, control: Id, rect: Rect, clip: Rect }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+struct IntegrityActionWitness {
+    stamp: IntegrityActionStamp,
+    frame: u64,
+    focused: bool,
+    down: Option<super::RecordingContactDown>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn integrity_action_permitted(
+    bp: &BigPicture, ui: &Ui, stamp: IntegrityActionStamp, hit: &Hit,
+    controller_before: bool, live: bool,
+) -> bool {
+    let cache = Id::unique(("bp-independent-integrity-contact",ui.ctx().viewport_id(), stamp.control));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let prior = ui.ctx().data(|d| d.get_temp::<IntegrityActionWitness>(cache));
+    let shown = live && !bp.focus.moved && super::recording_full_rect(stamp.rect,stamp.clip)
+        && hit.response.as_ref().is_some_and(|r| r.enabled() && r.rect == stamp.rect && r.interact_rect == stamp.rect);
+    let stable = shown && prior.as_ref().is_some_and(|p| p.frame.checked_add(1)==Some(frame) && p.stamp==stamp);
+    let (pointer_busy, down, released) = ui.input(|i| {
+        let busy=i.pointer.primary_down() || i.pointer.primary_pressed() || i.pointer.primary_released()
+            || i.events.iter().any(|e| matches!(e,egui::Event::Touch { .. }));
+        let (down,release)=super::recording_contact_edges(&i.events,stamp.rect,
+            prior.as_ref().filter(|_|stable).and_then(|p|p.down),
+            stable && !controller_before && !bp.recording_fresh_a);
+        (busy,down,release)
+    });
+    let clicked=hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+    let pad=controller_before && bp.recording_fresh_a && !pointer_busy && !bp.focus.moved
+        && bp.focus.last_dir.is_none() && hit.focused && prior.as_ref().is_some_and(|p|p.focused);
+    let accept=stable && hit.activated && ((!clicked && pad) || (clicked && released && !controller_before && !bp.recording_fresh_a));
+    ui.ctx().data_mut(|d| {
+        if shown {d.insert_temp(cache,IntegrityActionWitness {stamp,frame,focused:hit.focused,
+            down:down.filter(|_|!controller_before && !bp.recording_fresh_a)});}
+        else {d.remove::<IntegrityActionWitness>(cache);}
+    });
+    accept
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn w29_integrity_start_contact_proof_is_per_owner_and_copy() {
+    use crate::builtin::downloads::IntegrityCopy;
+    fn volume(mount:u64)->local::odin_storage::LibraryId {
+        serde_json::from_value(serde_json::json!({
+            "root":"/synthetic-library","canonical":"/synthetic-library","boot":"fixture",
+            "mount":mount,"unique_mount":mount,"mount_point":"/synthetic-library",
+            "device":1,"root_inode":2,"apps_inode":3,"apps_device":1
+        })).unwrap()
+    }
+    let first=IntegrityCopy {owner:7,epoch:11,app:42,library:"/synthetic-library".into(),
+        install_dir:"/synthetic-library/steamapps/common/synthetic".into(),updated:Some(1),
+        state:model::InstallState::Installed,volume:volume(1)};
+    let rect=Rect::from_min_size(pos2(0.0,0.0),vec2(80.0,48.0));
+    let base=IntegrityActionStamp {action:IntegrityAction::Start(first.clone(),None),visit:1,
+        control:Id::new(42),rect,clip:rect};
+    let mut replacement=first.clone();replacement.volume=volume(2);
+    let replaced=IntegrityActionStamp {action:IntegrityAction::Start(replacement,None),..base.clone()};
+    assert!(base!=replaced);
+    let mut other=first;other.owner=8;
+    assert!(base!=IntegrityActionStamp{action:IntegrityAction::Start(other,None),..base.clone()});
+    assert!(base!=IntegrityActionStamp{visit:2,..base.clone()});
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn draw_independent_integrity(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, left: f32, width: f32, top: f32,
+    scale: f32, app: Option<AppId>, live: bool,
+) -> (f32,Vec<Id>,bool) {
+    use super::steam_skin::SpPalette;
+    use super::steam_ui::primitives::{self,SpButtonKind};
+    let mut rows = with_downloads(f.app,f.actions,|dl,cx|dl.integrity_views(cx,app)).unwrap_or_default();
+    if let Some(id)=app && bp.slot.active(id) {
+        let selected=bp.installation(f.app,id);
+        rows.retain(|row|selected.is_some_and(|g|g.library==row.copy.library && g.install_dir==row.copy.install_dir));
+    }
+    if rows.is_empty(){return(top,vec![],false);}
+    let s=scale.max(0.1);let mut y=top;
+    let label=t!("File integrity verification");
+    paint::line(ui.painter(),pos2(left,y+14.0*s),Align2::LEFT_CENTER,label,
+        w::font_semibold(20.0*s),SpPalette::HIGH_EMPHASIS,width);
+    y+=40.0*s;
+    let mut focus_ids=Vec::new();
+    let scroll_settled={let scroll=bp.scroller("page");(scroll.pos-scroll.target).abs()<0.5};
+    let live=live && scroll_settled && !bp.in_game() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+        && !bp.osk_open() && re5_download_commands_ready(bp,ui,f)
+        && f.stick_scroll==0.0 && !ui.input(re5_download_scroll_active);
+    for row in rows {
+        let box_rect=Rect::from_min_size(pos2(left,y),vec2(width,112.0*s));
+        let action_w=(220.0*s).min(width*0.35);
+        let action=Rect::from_min_size(pos2(box_rect.right()-action_w-12.0*s,y+32.0*s),vec2(action_w,48.0*s));
+        let text_w=(action.left()-left-28.0*s).max(1.0);
+        let p=ui.painter();
+        p.rect_filled(box_rect,paint::radius(4.0*s),SpPalette::GREYNEUTRAL_3);
+        paint::line(p,pos2(left+12.0*s,y+19.0*s),Align2::LEFT_CENTER,&row.title,
+            w::font_semibold(17.0*s),SpPalette::HIGH_EMPHASIS,text_w);
+        let volume=format!("{} · {}",row.copy.library.display(),row.copy.install_dir.file_name().and_then(|x|x.to_str()).unwrap_or("—"));
+        paint::line(p,pos2(left+12.0*s,y+43.0*s),Align2::LEFT_CENTER,&volume,
+            w::font(13.0*s),SpPalette::GREYNEUTRAL_11,text_w);
+        let status=if let Some(ticket)=row.ticket.as_ref(){format!("{} · #{}",row.status,ticket.worker())}else{row.status.clone()};
+        paint::line(p,pos2(left+12.0*s,y+68.0*s),Align2::LEFT_CENTER,&status,
+            w::font(14.0*s),SpPalette::HIGH_EMPHASIS,text_w);
+        if let Some(fraction)=row.fraction {
+            let track=Rect::from_min_size(pos2(left+12.0*s,y+88.0*s),vec2(text_w,6.0*s));
+            p.rect_filled(track,paint::radius(2.0*s),SpPalette::GREYNEUTRAL_6);
+            let fill=Rect::from_min_size(track.min,vec2(track.width()*fraction.clamp(0.0,1.0),track.height()));
+            if fill.is_positive(){p.rect_filled(fill,paint::radius(2.0*s),SpPalette::PLAY_GREEN);}
+        }
+        let intent=if row.can_cancel {
+            row.ticket.clone().map(|ticket|IntegrityAction::Cancel(row.copy.clone(),ticket))
+        }else if row.can_start{
+            Some(IntegrityAction::Start(row.copy.clone(),row.ticket.clone()))
+        }else{None};
+        if let Some(intent)=intent {
+            let cancel=matches!(intent,IntegrityAction::Cancel(..));
+            let id=Id::unique(("bp-integrity-copy",row.copy.owner,row.copy.epoch,row.copy.app,
+                &row.copy.library,&row.copy.install_dir,row.copy.updated,
+                row.ticket.as_ref().map(|t|t.worker()),cancel));
+            focus_ids.push(id);
+            let before=bp.focus.controller_press_on(id);
+            let label=if cancel{t!("Cancel verification")}else if row.has_job{t!("Verify again")}else{t!("Verify game files")};
+            let hit=primitives::sp_button(ui,&mut bp.focus,id,action,ui.clip_rect(),
+                Some(if cancel{icons::X}else{icons::SHIELD}),label,SpButtonKind::Neutral,None,s);
+            let stamp=IntegrityActionStamp {action:intent.clone(),visit:bp.page_focus_epoch,control:id,
+                rect:action,clip:ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect())};
+            if integrity_action_permitted(bp,ui,stamp,&hit,before,live) {
+                let accepted=with_downloads(f.app,f.actions,|dl,cx|match &intent {
+                    IntegrityAction::Start(copy,old)=>dl.begin_integrity(cx,copy,old.as_ref()),
+                    IntegrityAction::Cancel(copy,ticket)=>dl.cancel_integrity(cx,copy,ticket),
+                }).unwrap_or(false);
+                if !accepted{f.actions.push(Action::Toast(t!("Verification unavailable").into()));}
+                ui.ctx().request_repaint();
+                // A draw cannot submit another row action on the same input.
+                return (y+128.0*s,focus_ids,true);
+            }
+        }else{
+            paint::line(p,action.center(),Align2::CENTER_CENTER,t!("Unavailable"),
+                w::font(14.0*s),SpPalette::GREYNEUTRAL_11,action.width());
+        }
+        y+=124.0*s;
+    }
+    (y+10.0*s,focus_ids,false)
+}
+
 fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     if bp.is_steam_skin() {
         let model = build_game_detail_model(bp, ui, f, id);
         let (height, action) = super::steam_ui::detail::draw(bp, ui, f, top, &model);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let no_detail_action=action.is_none();
         if let Some(act) = action {
             apply_game_detail_action(bp, ui, f, id, act);
             if bp.page() != Page::Game(id) || bp.steam_detail_tab != super::steam_ui::detail::DetailTab::YourStuff {
                 clear_game_notes(ui.ctx());
             }
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if no_detail_action && bp.page()==Page::Game(id)
+            && !is_soundtrack_app(&f.app.state,&f.app.local,id) {
+            let (left,width,scale)=(f.view.left()+f.pad,(f.view.width()-2.0*f.pad).max(1.0),f.s);
+            let (end,_,_)=draw_independent_integrity(bp,ui,f,left,width,top+height,scale,Some(id),true);
+            return height.max(end-top);
         }
         return height;
     }
@@ -14409,14 +14616,79 @@ fn paint_re5_active_hero_and_logo(
     }
 }
 
+/// A pointer click on the row remains a focus operation. Only the public,
+/// fully visible right-hand action plate can admit a same-contact release.
+#[derive(Clone, Copy)]
+struct Re5DownloadActionFrame { frame: u64, scope: Id, settled: bool }
+
+#[derive(Clone, PartialEq)]
+struct Re5DownloadActionStamp {
+    scope: Id, row: Id, app: Option<AppId>, primary: Option<(Re5DownloadAction, String)>,
+    options: Vec<(Re5DownloadAction, String)>, rect: Rect, clip: Rect,
+}
+
+#[derive(Clone)]
+struct Re5DownloadActionContact {
+    stamp: Re5DownloadActionStamp, frame: u64, down: Option<super::RecordingContactDown>,
+}
+
+impl Re5DownloadActionContact {
+    fn continues(&self, stamp: &Re5DownloadActionStamp, frame: u64) -> bool {
+        self.frame.checked_add(1) == Some(frame) && &self.stamp == stamp
+            && super::recording_full_rect(stamp.rect, stamp.clip)
+    }
+}
+
+fn re5_action_frame_key(ui: &Ui) -> Id {
+    Id::unique(("bp-download-action-frame", ui.ctx().viewport_id()))
+}
+
+fn re5_download_pointer_action(
+    ui: &Ui, row: &Re5DownloadRow, action_rect: Rect, browse: bool,
+    pointer_click: bool, controller_before: bool,
+) -> bool {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let key = Id::unique(("bp-download-contact", ui.ctx().viewport_id(), row.key));
+    let ctx = ui.ctx();
+    let frame_key=re5_action_frame_key(ui);
+    let Some(scope) = ctx.data(|d| d.get_temp::<Re5DownloadActionFrame>(frame_key))
+        .filter(|s| s.frame == frame && s.settled && browse && ui.is_enabled())
+        .filter(|_| row.primary.is_some() || !row.options.is_empty())
+    else {
+        ctx.data_mut(|d| d.remove::<Re5DownloadActionContact>(key));
+        return false;
+    };
+    let stamp = Re5DownloadActionStamp { scope: scope.scope, row: row.key, app: row.app,
+        primary: row.primary.clone(), options: row.options.clone(),
+        rect: action_rect, clip: ui.clip_rect().intersect(ctx.content_rect()) };
+    let shown = super::recording_full_rect(stamp.rect, stamp.clip);
+    let previous = ctx.data(|d| d.get_temp::<Re5DownloadActionContact>(key));
+    let continuous = shown && !controller_before && previous.as_ref().is_some_and(|p| p.continues(&stamp, frame));
+    let (down, released) = ui.input(|i| super::recording_contact_edges(&i.events, stamp.rect,
+        previous.as_ref().filter(|_| continuous).and_then(|p| p.down), continuous));
+    ctx.data_mut(|d| {
+        if shown && !controller_before {
+            d.insert_temp(key, Re5DownloadActionContact { stamp, frame, down });
+        } else { d.remove::<Re5DownloadActionContact>(key); }
+    });
+    continuous && released && pointer_click
+}
+
 fn re5_download_row(
     bp: &mut BigPicture, ui: &Ui, layout: Re5DownloadRowLayout,
     row: &Re5DownloadRow, s: f32, browse: bool, request_options: bool,
 ) -> (bool, bool) {
     use super::steam_skin_views as ssv;
+    let controller_before = browse && bp.focus.controller_press_on(row.key);
     let hit = browse.then(|| downloads_focus_item(&mut bp.focus, ui, row.key, layout.row, ui.clip_rect(), &row.title));
     let focused = hit.as_ref().is_some_and(|h| h.focused);
-    let activated = hit.as_ref().is_some_and(|h| h.activated) && !bp.focus.moved;
+    let clicked = hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+    let pointer_busy = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
+        || i.pointer.primary_released() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
+    let pointer_action = re5_download_pointer_action(ui, row, layout.action, browse && !bp.focus.moved,
+        clicked, controller_before || bp.recording_fresh_a);
+    let activated = !bp.focus.moved && (pointer_action
+        || (controller_before && !pointer_busy && hit.as_ref().is_some_and(|h| h.activated)));
     let right_clicked = hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(egui::Response::secondary_clicked);
     let opts_pressed = browse && request_options;
     if let Some(tooltip) = row.primary.as_ref().map(|(_, label)| label.as_str()) {
@@ -14608,6 +14880,18 @@ fn re5_download_menu_transition(
             (Some(open), None, None)
         }
     }
+}
+
+// Both download action gates need to see real wheel movement, even
+// if a prior widget consumed this pass's output. The smooth delta
+// also covers egui's inertial tail without turning it into new input.
+fn re5_download_scroll_active(input: &egui::InputState) -> bool {
+    input.smooth_scroll_delta != Vec2::ZERO
+        || input.raw.events.iter().any(|event| {
+            matches!(event, egui::Event::MouseWheel {
+                delta, phase: egui::TouchPhase::Move, ..
+            } if *delta != Vec2::ZERO)
+        })
 }
 
 // A visible modal owns the vertical delta on this pass, but only this
@@ -15133,6 +15417,26 @@ fn steam_downloads(
     let mut menu = ui.ctx().data(|d| d.get_temp::<Re5DownloadMenu>(menu_key))
         .filter(|m| ui.is_enabled() && frame.saturating_sub(m.last_seen) <= 1);
     let browse = ui.is_enabled() && menu.is_none();
+    // Freeze the exact current page/owner/worker/queue together. A change
+    // between pointer down and up retires the contact, even for the same AppID.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let worker_scope = native.as_ref().map(|n| (n.worker, n.queue_published, n.catalog_ready,
+        n.current.as_ref().map(|j| (j.owner, j.login_epoch, j.app, j.job))));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let worker_scope: Option<()> = None;
+    let active_keys: Vec<_> = active.iter().map(|d| (d.app_id, std::mem::discriminant(&d.phase), d.paused,
+        &d.install_dir, d.error.is_some())).collect();
+    let finished_keys: Vec<_> = completed.iter().map(|d| (d.app_id, std::mem::discriminant(&d.phase),
+        &d.install_dir, d.error.is_some())).collect();
+    let action_scope = Id::new(((owner, f.app.qam_identity_epochs().0, f.app.state.launch_epoch,
+        &f.app.state.account, bp.page_focus_epoch, bp.in_game(), f.app.local_rev, f.app.apps_rev),
+        (queue, worker_scope, active_keys, finished_keys)));
+    let scrolling = f.stick_scroll != 0.0 || ui.input(re5_download_scroll_active);
+    let settled = { let scroll = bp.scroller("page"); (scroll.pos - scroll.target).abs() < 0.5 };
+    let action_frame = Re5DownloadActionFrame { frame, scope: action_scope,
+        settled: !scrolling && settled && browse && re5_download_commands_ready(bp, ui, f) };
+    let action_frame_key = re5_action_frame_key(ui);
+    ui.ctx().data_mut(|d| d.insert_temp(action_frame_key, action_frame));
     let page_options = if bp.in_game() { f.x } else { f.start };
     let request_options = page_options || ui.input(|i| i.key_pressed(egui::Key::F9));
     let top_rect = Rect::from_min_size(bounds.min, vec2(width, ssv::DOWNLOADS_BANNER_HEIGHT_CSS * s));
@@ -15301,6 +15605,16 @@ fn steam_downloads(
 
 
     let mut y = re5_download_first_section_y(bounds.top(), s);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (integrity_ids,integrity_command) = {
+        let (end,ids,command)=draw_independent_integrity(bp,ui,f,page_x,page_w,y,s,None,browse && chosen.is_none());
+        y=end;
+        (ids,command)
+    };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let browse=browse && !integrity_command;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let integrity_ids:Vec<Id>=vec![];
 
     let [mut upcoming, scheduled, mut unscheduled, mut history]: [Vec<Re5DownloadRow>; 4] = Default::default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -15544,6 +15858,7 @@ fn steam_downloads(
     if browse && menu.is_none() {
         let mut order: Vec<Id> = Vec::new();
         if let Some(hk) = hero_key_opt { order.push(hk); }
+        order.extend(integrity_ids.iter().copied());
         for (idx, rows) in groups.iter().enumerate() {
             if !ssv::download_section_visible(idx, rows.len()) {
                 continue;
@@ -16041,6 +16356,31 @@ mod re5_download_tests {
             output.textures_delta.clear();
         }
         assert_eq!(focus.current, Some(cancel_option));
+    }
+
+    #[test]
+    fn w29_download_right_plate_rejects_body_release_and_changed_scope() {
+        use egui::{Event, Modifiers, PointerButton};
+        let body = Rect::from_min_size(pos2(0.0,0.0), vec2(400.0,80.0));
+        let rect = Rect::from_min_size(pos2(350.0,20.0), vec2(36.0,36.0));
+        let contact = |at, pressed| Event::PointerButton { pos: at, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        let primary = Some((Re5DownloadAction::Move(1,0), "Move".to_owned()));
+        let stamp = Re5DownloadActionStamp { scope: Id::new(7), row: Id::new(17), app: Some(17),
+            primary, options: vec![], rect, clip: body };
+        let (_, body_release) = super::super::recording_contact_edges(
+            &[contact(body.center(),true),contact(body.center(),false)],rect,None,true);
+        assert!(!body_release);
+        let (down, _) = super::super::recording_contact_edges(&[contact(rect.center(),true)],rect,None,true);
+        let prev = Re5DownloadActionContact { stamp:stamp.clone(), frame: 1, down };
+        assert!(prev.continues(&stamp,2));
+        assert!(super::super::recording_contact_edges(&[contact(rect.center(),false)],rect,prev.down,true).1);
+        let mut changed = stamp.clone(); changed.scope = Id::new(8);
+        assert!(!prev.continues(&changed,2));
+        let mut changed = stamp.clone(); changed.rect = rect.translate(vec2(0.0,1.0));
+        assert!(!prev.continues(&changed,2));
+        assert!(!super::super::recording_contact_edges(&[contact(body.center(),false)],rect,prev.down,true).1);
+        assert!(!super::super::recording_contact_edges(&[contact(rect.center(),false)],rect,prev.down,false).1);
     }
 
     #[test]
@@ -16818,6 +17158,37 @@ mod re5_download_tests {
         assert!(re5_held_menu_command(Some(&row), 30, Action::Confirm, 7, 7).is_none());
         assert!(re5_held_menu_command(Some(&row), 31, Action::Confirm, 7, 8).is_none());
         assert!(re5_held_menu_command(Some(&row), 31, Action::Confirm, 7, 7).is_some());
+    }
+
+    #[test]
+    fn w29_download_scroll_gates_observe_move_and_inertia_without_consuming_them() {
+        use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+        let wheel = |phase, source, delta| egui::Event::MouseWheel {
+            unit: MouseWheelUnit::Point, delta, phase, source, modifiers: Modifiers::NONE,
+        };
+        let mut input = egui::InputState::default();
+        assert!(!re5_download_scroll_active(&input));
+        for phase in [TouchPhase::Start, TouchPhase::End, TouchPhase::Cancel] {
+            input.raw.events.push(wheel(phase, MouseWheelSource::Trackpad, vec2(0.0, 2.0)));
+        }
+        input.raw.events.push(wheel(TouchPhase::Move, MouseWheelSource::Wheel, Vec2::ZERO));
+        assert!(!re5_download_scroll_active(&input));
+
+        // A consumed output can still accompany a raw wheel move.
+        input.raw.events.push(wheel(TouchPhase::Move, MouseWheelSource::Wheel, vec2(3.0, 0.0)));
+        assert!(re5_download_scroll_active(&input));
+        assert_eq!(input.raw.events.len(), 5);
+        assert_eq!(input.smooth_scroll_delta, Vec2::ZERO);
+
+        input.raw.events.clear();
+        input.raw.events.push(wheel(TouchPhase::Move, MouseWheelSource::Momentum, vec2(0.0, -2.0)));
+        assert!(re5_download_scroll_active(&input));
+        input.raw.events.clear();
+        input.smooth_scroll_delta = vec2(0.0, -1.0);
+        assert!(re5_download_scroll_active(&input));
+        assert_eq!(input.smooth_scroll_delta, vec2(0.0, -1.0));
+        input.smooth_scroll_delta = Vec2::ZERO;
+        assert!(!re5_download_scroll_active(&input));
     }
 
     #[test]

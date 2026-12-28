@@ -870,6 +870,146 @@ impl LaunchMenuHandoff {
     }
 }
 
+/// Only the actual RunningMenu achievement visit may publish these keys.
+/// They are semantic controls of the existing hub renderer, not arbitrary
+/// embedded eGUI widgets or simulated long-lived keyboard focus.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum RunningAchievementControl {
+    RetryRefresh,RetryError,Compare,Friend(Option<SteamId>),Filter(u8),Sort(u8),Clear,
+}
+#[derive(Clone)]
+struct RunningAchievementVisit {
+    origin:menu::RunningAchievementOrigin,
+    fresh:bool, compare_open:bool, friend:Option<SteamId>,
+    focused:Option<RunningAchievementControl>,
+    visible:Vec<(RunningAchievementControl,Rect)>, painted:Option<u64>,
+    input_frame:u64, input_enabled:bool,
+    confirm:Option<(RunningAchievementControl,Rect)>, clear_friend:bool,
+}
+#[derive(Clone)]
+struct RunningAchievementFrame {
+    origin:menu::RunningAchievementOrigin, frame:u64, allowed:bool, fresh:bool,
+    compare_open:bool, friend:Option<SteamId>, focused:Option<RunningAchievementControl>,
+    confirm:Option<(RunningAchievementControl,Rect)>, clear_friend:bool,
+    visible:Vec<(RunningAchievementControl,Rect)>, seen:bool, changed:bool,
+    accepted:bool, accepted_back:bool, action_taken:bool,
+}
+#[derive(Clone,Copy)]
+pub(crate) struct RunningAchievementInput{
+    pub allowed:bool,pub fresh:bool,pub compare_open:bool,pub clear_friend:bool,
+}
+fn achievement_visit_key(ctx:&egui::Context)->Id{Id::new(("running-achievement-visit",ctx.viewport_id()))}
+fn achievement_frame_key(ctx:&egui::Context)->Id{Id::new(("running-achievement-frame",ctx.viewport_id()))}
+fn begin_running_achievement_visit(ctx:&egui::Context,origin:menu::RunningAchievementOrigin){
+    let frame_key=achievement_frame_key(ctx);let visit_key=achievement_visit_key(ctx);
+    ctx.data_mut(|d|{
+        d.remove::<RunningAchievementFrame>(frame_key);
+        d.insert_temp(visit_key,RunningAchievementVisit{origin,fresh:true,compare_open:false,friend:None,
+            focused:None,visible:vec![],painted:None,input_frame:0,input_enabled:false,confirm:None,clear_friend:false});
+    });
+}
+/// Called only by the existing achievement renderer. A mismatched scope is
+/// explicitly disabled; no old account or app may inherit this bridge.
+pub(crate) fn running_achievement_input(ui:&Ui,state:&client::State,app:AppId,friend:Option<SteamId>)->Option<RunningAchievementInput>{
+    let ctx=ui.ctx();let key=achievement_frame_key(ctx);
+    let mut frame=ctx.data(|d|d.get_temp::<RunningAchievementFrame>(key))?;
+    let allowed=frame.allowed && frame.frame==ctx.cumulative_frame_nr()
+        && frame.origin.app==app && frame.origin.identity_current(state,ctx)
+        && ui.is_enabled() && ui.is_visible() && ctx.current_pass_index()==0 && !ctx.will_discard();
+    frame.allowed=allowed;
+    if allowed{frame.seen=true;frame.friend=friend;}
+    let input=RunningAchievementInput{allowed,fresh:frame.fresh,compare_open:frame.compare_open,
+        clear_friend:frame.clear_friend};
+    ctx.data_mut(|d|d.insert_temp(key,frame));Some(input)
+}
+fn achievement_full_response(ui:&Ui,response:&egui::Response)->bool{
+    ui.is_enabled() && ui.is_visible() && response.enabled() && response.rect.is_finite()
+        && response.rect.is_positive() && ui.clip_rect().contains_rect(response.rect)
+}
+/// Register the actual response rectangle on this paint. Pad A requires the
+/// same semantic control AND consecutive geometry; no offscreen or moved row
+/// can consume it. Normal pointer responses keep their actual click handler.
+pub(crate) fn running_achievement_control(ui:&Ui,response:&egui::Response,control:RunningAchievementControl)->bool{
+    let ctx=ui.ctx();let key=achievement_frame_key(ctx);
+    let frame_nr=ctx.cumulative_frame_nr();
+    let eligible=ctx.current_pass_index()==0 && !ctx.will_discard() && achievement_full_response(ui,response);
+    let pointer=response.clicked();
+    let (activated,focused)=ctx.data_mut(|d|{
+        let Some(mut frame)=d.get_temp::<RunningAchievementFrame>(key)else{return (false,false);};
+        if !frame.allowed || !frame.seen || frame.changed || frame.frame!=frame_nr || !eligible
+            || (frame.compare_open && !matches!(control,RunningAchievementControl::Compare|RunningAchievementControl::Friend(_))){
+            return (false,false);
+        }
+        if frame.visible.iter().any(|(old,_)|*old==control){return (false,false);}
+        frame.visible.push((control,response.rect));
+        let pointer=pointer&&!frame.action_taken;
+        if pointer {frame.focused=Some(control);frame.confirm=None;}
+        let pad=!pointer&&!frame.action_taken && achievement_confirm_matches(frame.confirm,frame.focused,control,response.rect);
+        if pad{frame.confirm=None;frame.accepted=true;}
+        frame.action_taken|=pointer||pad;
+        let focused=frame.focused==Some(control);
+        d.insert_temp(key,frame);(pointer||pad,focused)
+    });
+    if focused{
+        ui.painter().rect_stroke(response.rect,egui::CornerRadius::same(3),
+            egui::Stroke::new(2.0,egui::Color32::WHITE),egui::StrokeKind::Inside);
+    }
+    activated
+}
+pub(crate) fn running_achievement_compare_open(ui:&Ui,open:bool){
+    let key=achievement_frame_key(ui.ctx());
+    ui.ctx().data_mut(|d|{
+        if let Some(mut frame)=d.get_temp::<RunningAchievementFrame>(key) && frame.allowed && frame.seen{
+            frame.compare_open=open;frame.focused=Some(RunningAchievementControl::Compare);frame.changed=true;
+            frame.confirm=None;d.insert_temp(key,frame);
+        }
+    });
+    ui.ctx().request_repaint();
+}
+pub(crate) fn running_achievement_friend_selected(ui:&Ui,friend:Option<SteamId>,back:bool){
+    let key=achievement_frame_key(ui.ctx());
+    ui.ctx().data_mut(|d|{
+        if let Some(mut frame)=d.get_temp::<RunningAchievementFrame>(key) && frame.allowed && frame.seen{
+            frame.friend=friend;frame.compare_open=false;frame.focused=Some(RunningAchievementControl::Compare);
+            frame.changed=true;frame.confirm=None;frame.accepted_back=back;d.insert_temp(key,frame);
+        }
+    });
+    ui.ctx().request_repaint();
+}
+fn achievement_confirm_matches(confirm:Option<(RunningAchievementControl,Rect)>,focused:Option<RunningAchievementControl>,
+    control:RunningAchievementControl,rect:Rect)->bool{
+    confirm==Some((control,rect)) && focused==Some(control)
+}
+fn achievement_direction(controls:&[(RunningAchievementControl,Rect)],focused:Option<RunningAchievementControl>,dir:Dir)->Option<RunningAchievementControl>{
+    let Some((_,from))=controls.iter().find(|(key,_)|Some(*key)==focused)else{return controls.first().map(|v|v.0);};
+    controls.iter().filter(|(key,_)|Some(*key)!=focused).filter_map(|(key,r)|{
+        let d=r.center()-from.center();
+        let (along,across)=match dir{Dir::Up=>(-d.y,d.x),Dir::Down=>(d.y,d.x),Dir::Left=>(-d.x,d.y),Dir::Right=>(d.x,d.y)};
+        (along>1.0).then_some((*key,along+2.5*across.abs()))
+    }).min_by(|a,b|a.1.total_cmp(&b.1)).map(|v|v.0)
+}
+
+#[cfg(test)]
+mod running_achievement_input_tests{
+    use super::*;
+    use RunningAchievementControl::*;
+    #[test]
+    fn w29_achievement_only_exact_current_geometry_confirms_and_visible_rows_navigate(){
+        let a=Rect::from_min_size(pos2(10.0,10.0),vec2(80.0,40.0));
+        let b=Rect::from_min_size(pos2(110.0,10.0),vec2(80.0,40.0));
+        let c=Rect::from_min_size(pos2(10.0,80.0),vec2(80.0,40.0));
+        let live=[(RetryRefresh,a),(Compare,b),(Filter(1),c)];
+        assert_eq!(achievement_direction(&live,Some(RetryRefresh),Dir::Right),Some(Compare));
+        assert_eq!(achievement_direction(&live,Some(RetryRefresh),Dir::Down),Some(Filter(1)));
+        assert_eq!(achievement_direction(&live,Some(Filter(1)),Dir::Down),None);
+        assert!(achievement_confirm_matches(Some((Compare,b)),Some(Compare),Compare,b));
+        assert!(!achievement_confirm_matches(Some((Compare,b)),Some(Compare),Compare,b.translate(vec2(0.0,1.0))));
+        assert!(!achievement_confirm_matches(Some((Compare,b)),Some(Filter(1)),Compare,b));
+        assert!(!achievement_confirm_matches(Some((Compare,b)),Some(Compare),Friend(None),b));
+        assert!(!achievement_confirm_matches(None,Some(Compare),Compare,b));
+    }
+}
+
 #[derive(Default)]
 pub struct BigPicture {
     editor_footer_ime: EditorFooterIme,
@@ -5977,6 +6117,105 @@ impl BigPicture {
         if !self.modal_keys.is_empty() { ctx.request_repaint(); }
     }
 
+    /// Consume only the sealed RunningMenu achievement visit's navigation.
+    /// Other Embedded pages retain the generic wheel/focus/input path.
+    fn capture_running_achievement(&mut self,ctx:&egui::Context,app:&crate::app::SteamApp,
+        presses:&mut Vec<(Press,bool)>,covered:bool,now:f64,scale:f32)->Option<nav_sound::Cue>{
+        let key=achievement_visit_key(ctx);let frame=ctx.cumulative_frame_nr();
+        let Some(mut visit)=ctx.data(|d|d.get_temp::<RunningAchievementVisit>(key))else{return None;};
+        if !visit.origin.page_current(self,ctx){
+            ctx.data_mut(|d|d.remove::<RunningAchievementVisit>(key));return None;
+        }
+        let current=visit.origin.identity_current(&app.state,ctx) && !app.demo && !app.exiting;
+        visit.confirm=None;visit.clear_friend=false;visit.input_frame=frame;
+        visit.input_enabled=current && !covered && self.active && handoff::focused(ctx)
+            && ctx.current_pass_index()==0 && !ctx.will_discard() && !self.chat_input_blocked
+            && !self.is_lock_screen_active() && app.overlay.ingame.is_none();
+        if covered{
+            visit.visible.clear();visit.painted=None;visit.focused=None;visit.compare_open=false;
+            ctx.data_mut(|d|d.insert_temp(key,visit));return None; // drawer/modal still owns its own input
+        }
+        if !current{
+            ctx.data_mut(|d|d.remove::<RunningAchievementVisit>(key));
+            presses.clear();self.back(now);ctx.request_repaint();return None;
+        }
+        let reserved=|p:Press|matches!(p,Press::Move(_)|Press::A|Press::B|Press::Scroll(_)
+            |Press::X|Press::Y|Press::Lb|Press::Rb|Press::Lt|Press::Rt|Press::L3|Press::R3|Press::Select|Press::ToggleOsk);
+        let edges:Vec<_>=presses.iter().filter(|(p,_)|reserved(*p)).map(|(p,_)|*p).collect();
+        let other=presses.iter().any(|(p,_)|!reserved(*p));
+        presses.retain(|(p,_)|!reserved(*p));
+        let stable=visit.input_enabled && visit.painted.is_some_and(|old|old.wrapping_add(1)==frame)
+            && !ctx.input(|i|i.pointer.any_down()||i.pointer.any_pressed()||i.pointer.any_released());
+        let mut cue=None;
+        if !visit.input_enabled{
+            visit.visible.clear();visit.painted=None;visit.focused=None;visit.compare_open=false;
+        }else if stable && !other{
+            if edges.contains(&Press::B){
+                if visit.compare_open{
+                    visit.compare_open=false;visit.focused=Some(RunningAchievementControl::Compare);
+                    visit.visible.clear();visit.painted=None;cue=Some(nav_sound::Cue::Back);
+                }else if visit.friend.is_some(){
+                    visit.clear_friend=true;
+                }else{
+                    ctx.data_mut(|d|d.remove::<RunningAchievementVisit>(key));
+                    presses.clear();visit.origin.restore(self,ctx,&app.state,now);
+                    return Some(nav_sound::Cue::Back);
+                }
+            }else if let [Press::Move(dir)]=edges.as_slice(){
+                if let Some(next)=achievement_direction(&visit.visible,visit.focused,*dir){
+                    if visit.focused!=Some(next){visit.focused=Some(next);cue=Some(nav_sound::Cue::FocusMove);}
+                }else if matches!(dir,Dir::Up|Dir::Down){
+                    self.wheel+=if *dir==Dir::Up{120.0*scale}else{-120.0*scale};
+                }
+            }else if edges.as_slice()==[Press::A]{
+                visit.confirm=visit.visible.iter().find(|(c,_)|Some(*c)==visit.focused).copied();
+            }else if let [Press::Scroll(delta)]=edges.as_slice(){
+                self.wheel-=*delta as f32*110.0*scale;
+            }
+        }
+        if !edges.is_empty(){ctx.request_repaint();}
+        ctx.data_mut(|d|d.insert_temp(key,visit));cue
+    }
+
+    fn publish_running_achievement_frame(&self,ctx:&egui::Context,app:&crate::app::SteamApp,visible:bool){
+        let key=achievement_frame_key(ctx);let visit_key=achievement_visit_key(ctx);
+        let visit=ctx.data(|d|d.get_temp::<RunningAchievementVisit>(visit_key));
+        let publish=visit.filter(|v|v.origin.page_current(self,ctx)).map(|v|{
+            let frame=ctx.cumulative_frame_nr();
+            let allowed=visible && v.input_enabled && v.input_frame==frame && v.origin.identity_current(&app.state,ctx);
+            RunningAchievementFrame{origin:v.origin,frame,allowed,fresh:v.fresh,compare_open:v.compare_open,
+                friend:v.friend,focused:v.focused,confirm:allowed.then_some(v.confirm).flatten(),clear_friend:allowed&&v.clear_friend,
+                visible:vec![],seen:false,changed:false,accepted:false,accepted_back:false,action_taken:false}
+        });
+        ctx.data_mut(|d|{
+            d.remove::<RunningAchievementFrame>(key);
+            if let Some(frame)=publish{d.insert_temp(key,frame);}
+        });
+    }
+    fn finish_running_achievement_frame(&self,ctx:&egui::Context)->Option<nav_sound::Cue>{
+        let frame_key=achievement_frame_key(ctx);let visit_key=achievement_visit_key(ctx);
+        let (f,visit)=ctx.data_mut(|d|{
+            let f=d.get_temp::<RunningAchievementFrame>(frame_key);d.remove::<RunningAchievementFrame>(frame_key);
+            (f,d.get_temp::<RunningAchievementVisit>(visit_key))
+        });
+        let mut visit=visit?;
+        let f=f.filter(|f|f.origin==visit.origin && f.frame==ctx.cumulative_frame_nr())?;
+        if !visit.origin.page_current(self,ctx){
+            ctx.data_mut(|d|d.remove::<RunningAchievementVisit>(visit_key));return None;
+        }
+        let cue=if f.allowed && f.seen && ctx.current_pass_index()==0 && !ctx.will_discard(){
+            visit.fresh=false;visit.friend=f.friend;visit.compare_open=f.compare_open;
+            visit.visible=if f.changed{vec![]}else{f.visible};
+            visit.focused=f.focused.filter(|id|f.changed || visit.visible.iter().any(|(c,_)|c==id))
+                .or_else(||visit.visible.first().map(|(c,_)|*c));
+            visit.painted=(!f.changed).then_some(f.frame);
+            if f.accepted_back{Some(nav_sound::Cue::Back)}else if f.accepted{Some(nav_sound::Cue::Confirm)}else{None}
+        }else{
+            visit.visible.clear();visit.painted=None;visit.focused=None;None
+        };
+        ctx.data_mut(|d|d.insert_temp(visit_key,visit));cue
+    }
+
     /// The right stick remains a native wheel; the family D-pad belongs exclusively to egui.
     fn embedded_wheel(page: &str, dir: &mut Option<Dir>, stick: &mut f32, scale: f32) -> f32 {
         let mut delta = -std::mem::take(stick);
@@ -6472,6 +6711,13 @@ impl BigPicture {
         };
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_frame = false;
+        if let Some(cue)=self.capture_running_achievement(&ctx,app,&mut presses,
+            drawer_open||osk_active||conflict_open||activate_open||pin_open||self.launch_dialog
+            ||self.launch_modal_owns_input()||self.guide_chord_sheet||self.shortcut_picker.is_some()
+            ||settings_dropdown_frame.blocks_background||view_layout_frame||private_beta_fenced,
+            now,s){
+            nav_sound::play_with_policy(cue,nav_sounds);
+        }
         let mut dir = None;
         let mut press = false;
         let mut deferred_settings_body_confirm = false;
@@ -6522,9 +6768,7 @@ impl BigPicture {
                             Press::Move(_) => {
                                 nav_sound::play_with_policy(nav_sound::Cue::FocusMove, nav_sounds);
                             }
-                            Press::A => {
-                                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
-                            }
+                            // A is only a request: the drawn row owns acceptance.
                             Press::B | Press::Start => {
                                 nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
                             }
@@ -7168,7 +7412,12 @@ impl BigPicture {
             // Drop any stale producer state before drawing this visit.
             let _ = w21_take_settings_body_confirm(&ctx);
         }
+        self.publish_running_achievement_frame(&ctx,f.app,!overlay_blocks_bg&&!top_block_body
+            && content.is_enabled()&&content.is_visible()&&handoff::focused(&ctx));
         let height = screens::draw(self, &mut content, &mut f, pos);
+        if let Some(cue)=self.finish_running_achievement_frame(&ctx){
+            nav_sound::play_with_policy(cue,nav_sounds);
+        }
         self.finish_controller_property_return(ctx.will_discard());
         if let Some(row) = restored_note_focus
             && !overlay_blocks_bg && !top_block_body && content.is_enabled()
@@ -7433,6 +7682,7 @@ impl BigPicture {
                     self, ui, drawer_screen, gear_scale, now, &gear,
                 );
             }
+            gear.observe_login(f.app.state.steam_id, f.app.state.launch_epoch);
             let (action, close) = steam_ui::game_menus::draw_gear_menu(
                 &mut gear,
                 ui,
@@ -7442,6 +7692,11 @@ impl BigPicture {
                 0.0,
                 &gear_model,
             );
+            // The provider grants one receipt only to an actually accepted
+            // controller action; pointer confirmation is already local.
+            if gear.take_accepted_confirm() {
+                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+            }
             if close {
                 self.apply_focus_event(focus_arbitrator::FocusEvent::CloseTopOverlay);
                 ctx.request_repaint();

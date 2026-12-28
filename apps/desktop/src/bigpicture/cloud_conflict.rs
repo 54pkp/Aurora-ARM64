@@ -22,7 +22,7 @@ use i18n::t;
 use model::{AppId, CloudReport, SteamId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use ui::{icons, widgets as w};
 
 /// Whether the game's local saves/install live on internal storage or an SD card.
@@ -572,6 +572,10 @@ pub(crate) struct ResolvingState {
     pub error: Option<String>,
 }
 
+// A new review in the same frame may have the same owner/app and allocator
+// address. A process-local visit distinguishes it without storing save data.
+static REVIEW_VISITS: AtomicU64 = AtomicU64::new(1);
+
 /// Active conflict review state for a single observed cloud receipt.
 #[derive(Clone)]
 pub(crate) struct ReviewSession {
@@ -590,6 +594,7 @@ pub(crate) struct ReviewSession {
     hold_cancel_failed: bool,
     hold_cancel_rejected: bool,
     opened_frame: u64,
+    presentation_visit: u64,
     confirm_latched: bool,
     last_confirm_frame: Option<u64>,
     continue_focused: bool,
@@ -621,6 +626,7 @@ impl ReviewSession {
             login_epoch: 0, origin: None, watch: None,
             hold_cancel: None, hold_cancel_failed: false, hold_cancel_rejected: false,
             opened_frame: frame,
+            presentation_visit: REVIEW_VISITS.fetch_add(1, Ordering::Relaxed),
             confirm_latched: false,
             last_confirm_frame: None,
             continue_focused: false,
@@ -682,6 +688,22 @@ impl ReviewSession {
         self.resolving = Some(ResolvingState { action, error: None });
         self.pending_source = None;
         self.reset_focus();
+    }
+
+    fn presentation_identity(&self, page_visit: u64, live_owner: SteamId,
+        live_epoch: u64, card: Rect, scale: f32, active: bool) -> Id {
+        // The manual source is already exact-equated by open_manual_scoped
+        // and independently revalidated by manual_copy_current. Its read
+        // generation and visit identify the capability without hashing paths.
+        let copy = self.manual_copy.as_ref().map(|(_, read, visit)| (*read, *visit));
+        let receipt = self.report.review.as_ref().map(|r| Arc::as_ptr(r) as usize);
+        Id::new(("cloud-review-d01", self.presentation_visit, self.opened_frame,
+            self.owner, self.login_epoch, self.app_id, live_owner, live_epoch, page_visit))
+            .with((self.held_launch.is_some(), self.origin, receipt, copy,
+                self.watch.is_some(), self.resolving.is_some(), self.hold_cancel.is_some(),
+                self.manual_retry.as_ref().map(|(read, _)| *read), active))
+            .with((card.left().to_bits(), card.top().to_bits(), card.width().to_bits(),
+                card.height().to_bits(), scale.to_bits()))
     }
 
     pub(crate) fn armed(&self, frame: u64) -> bool {
@@ -850,6 +872,29 @@ impl ReviewSession {
         }
         self.set_focus(control);
         self.activate_control(control, frame)
+    }
+
+    fn choose_presented_frame_press(
+        &mut self, presses: &[(Press, bool)], frame: u64,
+        ready: bool, visible: Option<&[ReviewControl]>, mut focus_moved: impl FnMut(),
+    ) -> Option<ConflictAction> {
+        // B/Escape is never delayed by animation, nor can a same-frame A win.
+        if presses.iter().any(|&(press, _)| press == Press::B) {
+            return self.handle_press(Press::B, frame);
+        }
+        if !ready { return None; } // consume, do not queue opener/held presses
+        let moved = presses.iter().any(|(press, _)| matches!(press, Press::Move(_)));
+        for &(press, repeated) in presses {
+            if press == Press::A && (repeated
+                || (moved && self.continue_focused)
+                || visible.is_some_and(|controls| !controls.contains(&self.focused_control()))) {
+                continue;
+            }
+            let before = self.focused_control();
+            if let Some(action) = self.handle_press(press, frame) { return Some(action); }
+            if matches!(press, Press::Move(_)) && before != self.focused_control() { focus_moved(); }
+        }
+        None
     }
 
     pub(crate) fn handle_press(&mut self, press: Press, frame: u64) -> Option<ConflictAction> {
@@ -1073,31 +1118,14 @@ impl ReviewModal {
     }
 
 
+    #[cfg(test)]
     fn choose_frame_press(
         &mut self,
         presses: &[(Press, bool)],
         frame: u64,
-        mut focus_moved: impl FnMut(),
+        focus_moved: impl FnMut(),
     ) -> Option<ConflictAction> {
-        // Inspect the whole frame before letting an A latch a destructive action.
-        // Back/Escape stays valid even before the first armed frame.
-        if presses.iter().any(|&(press, _)| press == Press::B) {
-            return self.handle_press(Press::B, frame);
-        }
-        let moved = presses.iter().any(|(press, _)| matches!(press, Press::Move(_)));
-        for &(press, _) in presses {
-            // A move onto Continue cannot immediately submit in the same frame.
-            if moved && press == Press::A && self.session.as_ref().is_some_and(|s| s.continue_focused) { continue; }
-            let before = self.session.as_ref().map(ReviewSession::focused_control);
-            if let Some(action) = self.handle_press(press, frame) {
-                return Some(action);
-            }
-            let after = self.session.as_ref().map(ReviewSession::focused_control);
-            if matches!(press, Press::Move(_)) && before != after {
-                focus_moved();
-            }
-        }
-        None
+        self.session.as_mut()?.choose_presented_frame_press(presses, frame, true, None, focus_moved)
     }
 }
 
@@ -1403,6 +1431,12 @@ fn apply_review_pointer(
     clicked.and_then(|control| session.click_control(control, frame))
 }
 
+// An affirmative action must refer to the actual fully visible, translated
+// target from the reviewed card, not a final-position or partially clipped hit.
+fn review_fully_visible(rect: Rect, clip: Rect) -> bool {
+    rect.is_finite() && clip.is_finite() && rect.is_positive() && rect.intersect(clip) == rect
+}
+
 /// Draw the Big Picture Cloud Save Conflict Review modal overlay and apply any
 /// explicit user confirmation.
 pub(crate) fn show(
@@ -1420,20 +1454,18 @@ pub(crate) fn show(
         return;
     }
     let frame = ui.ctx().cumulative_frame_nr();
-    let window_focused = handoff::focused(ui.ctx()) && !bp.launch_dialog && !f.app.exiting;
+    let window_focused = handoff::focused(ui.ctx()) && !bp.launch_dialog
+        && !bp.is_lock_screen_active() && !f.app.exiting;
+    let input_pass = ui.ctx().current_pass_index() == 0;
+    let input_visible = window_focused && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99;
     let nav_sounds = bp.nav_sound_policy(f.app);
-    let mut chosen = if window_focused {
-        bp.cloud_conflict.choose_frame_press(presses, frame, || {
-            nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
-        })
-    } else {
-        None
-    };
+    let page_visit = bp.page_focus_epoch;
 
     let Some(session) = bp.cloud_conflict.session.as_mut() else { return };
-    if !window_focused {
+    if !input_visible {
         session.reset_controls(frame);
     }
+    session.retire_stale_source(frame);
     let armed = session.armed(frame);
     if session.manual_retry.is_some() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
@@ -1441,17 +1473,18 @@ pub(crate) fn show(
     if !armed {
         ui.ctx().request_repaint();
     }
-    // Do not change focus while a Continue dispatch chosen earlier in this
-    // frame is being revalidated. Otherwise retain a valid control only.
-    if chosen.is_none() && !session.control_enabled(session.focused_control()) {
+    // No hardware action is chosen until the presentation gate and actual
+    // control rectangles have been established.
+    if !session.control_enabled(session.focused_control()) {
         session.reset_focus();
     }
     let footer = session.footer_controls();
     let hardware_activation = presses.iter()
         .any(|&(press, _)| matches!(press, Press::A | Press::B | Press::Move(_)));
-    let pointer_focus = window_focused && armed && !hardware_activation
+    let pointer_focus = window_focused && input_pass && armed && !hardware_activation
         && ui.input(|i| i.pointer.delta().length_sq() > 0.0);
     let mut clicked = None;
+    let mut visible_controls = Vec::new();
     let summary = session.summary();
     let app_id = session.app_id;
     let game_name = f
@@ -1618,12 +1651,28 @@ pub(crate) fn show(
         + needed_btn_h)
         .min((screen.height() - 64.0 * s).max(400.0 * s));
 
-    let card = Rect::from_center_size(
+    let mut card = Rect::from_center_size(
         pos2(screen.center().x, screen.center().y - 16.0 * s),
         vec2(card_w, total_h),
     );
+    let active = input_visible && review_fully_visible(card, screen.intersect(ui.clip_rect()))
+        && f.app.state.steam_id == session.owner
+        && (session.login_epoch == 0 || f.app.state.launch_epoch == session.login_epoch);
+    if steam_skin && !active && input_visible {
+        session.reset_controls(frame);
+    }
+    let identity = session.presentation_identity(page_visit, f.app.state.steam_id,
+        f.app.state.launch_epoch, card, s, active);
+    let mut entrance = None;
+    let mut ready = !steam_skin;
     if steam_skin {
-        let _ = zoo::paint_d01_modal_shell(ui, screen, card, 1.0, s, window_focused);
+        let (shown, _, guard) = zoo::paint_d01_entrance_gated(ui, screen, card, s,
+            active, identity, true, 1.0);
+        card = shown;
+        ready = guard.confirmation_allowed() && review_fully_visible(card, screen.intersect(ui.clip_rect()));
+        // Keep the guard through the complete actual content and footer, so
+        // the shell, rows, warning and controls fade together as one object.
+        entrance = Some(guard);
     } else {
         let card_r = paint::radius(18.0 * s);
         paint::shadow(p, card, 18.0 * s, s, 0.9, Color32::from_black_alpha(220));
@@ -1636,6 +1685,7 @@ pub(crate) fn show(
         );
     }
 
+    let ready = input_visible && input_pass && armed && ready && !ui.ctx().will_discard();
     let inner = card.shrink(inner_pad);
     let mut y = inner.top();
 
@@ -1707,11 +1757,12 @@ pub(crate) fn show(
         paint_meta_card(p, t, s, steam_skin, rect, icon, title, rows, accent);
         let control = ReviewControl::Action(action);
         let enabled = session.control_enabled(control);
-        let hit_rect = rect.intersect(ui.clip_rect());
-        if window_focused && armed && enabled && hit_rect.is_positive() {
+        let hit_rect = rect.intersect(ui.clip_rect()).intersect(screen).intersect(card);
+        let visible = if steam_skin { review_fully_visible(rect, hit_rect) } else { hit_rect.is_positive() };
+        if enabled && visible { visible_controls.push(control); }
+        if ready && enabled && visible {
             let response = ui.interact(hit_rect,
-                Id::new(("bp-cloud-conflict-source", session.owner, app_id, session.opened_frame, action)),
-                Sense::click());
+                identity.with(("source", action)), Sense::click());
             if pointer_focus && response.hovered() {
                 session.focus_control_pointer(control, armed);
             }
@@ -1777,11 +1828,11 @@ pub(crate) fn show(
             by += btn_h + btn_gap;
         }
         let rect = Rect::from_min_size(pos2(bx, by), vec2(bw, btn_h));
-        let hit_rect = rect.intersect(ui.clip_rect());
-        let response = (window_focused && armed && enabled && hit_rect.is_positive()).then(|| {
-            ui.interact(hit_rect,
-                Id::new(("bp-cloud-conflict-btn", session.owner, app_id, session.opened_frame, control)),
-                Sense::click())
+        let hit_rect = rect.intersect(ui.clip_rect()).intersect(screen).intersect(card);
+        let visible = if steam_skin { review_fully_visible(rect, hit_rect) } else { hit_rect.is_positive() };
+        if enabled && visible { visible_controls.push(control); }
+        let response = (ready && enabled && visible).then(|| {
+            ui.interact(hit_rect, identity.with(("footer", control)), Sense::click())
         });
         let hovered = response.as_ref().is_some_and(|response| response.hovered());
         if pointer_focus && hovered {
@@ -1827,7 +1878,20 @@ pub(crate) fn show(
         }
         bx = rect.right() + btn_gap;
     }
-    chosen = apply_review_pointer(session, chosen, hardware_activation, clicked, frame);
+    // Fade only the actual modal paint range and let the end-pass observer
+    // credit it; no affirmative input is deferred or retried after discard.
+    drop(entrance);
+    let discarded = ui.ctx().will_discard();
+    if discarded && steam_skin { session.reset_controls(frame); }
+    let ready = ready && !discarded;
+    let hardware = if window_focused && input_pass {
+        session.choose_presented_frame_press(presses, frame, ready,
+            steam_skin.then_some(visible_controls.as_slice()), || {
+                nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
+            })
+    } else { None };
+    let clicked = if ready { clicked } else { None };
+    let chosen = apply_review_pointer(session, hardware, hardware_activation, clicked, frame);
     if clicked.is_some() || hardware_activation {
         ui.ctx().request_repaint();
     }
@@ -2124,6 +2188,164 @@ fn paint_meta_card(
 mod tests {
     use super::*;
     use model::{CloudConflict, CloudFile};
+
+    #[test]
+    fn w29_cloud_entrance_fences_positive_input_but_cancel_is_immediate() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let mut modal = inert_launch_review();
+        let session = modal.session.as_mut().unwrap();
+        session.set_focus(Action(KeepLocalUpload));
+        let src = [Action(KeepLocalUpload)];
+        assert_eq!(session.choose_presented_frame_press(&[(Press::A, false)], 11, false, Some(&src), || {}), None);
+        assert!(session.selected_source().is_none());
+        assert_eq!(session.choose_presented_frame_press(&[(Press::A, true)], 12, true, Some(&src), || {}), None);
+        assert!(session.selected_source().is_none(), "repeat of opening key cannot stage");
+        assert_eq!(session.choose_presented_frame_press(&[(Press::A, false)], 13, true, Some(&[]), || {}), None);
+        assert!(session.selected_source().is_none(), "clipped target must not stage");
+        assert_eq!(session.choose_presented_frame_press(&[(Press::A, false)], 14, true, Some(&src), || {}), None);
+        assert_eq!(session.selected_source(), Some(KeepLocalUpload));
+        let controls = [Action(KeepLocalUpload), Continue];
+        assert_eq!(session.choose_presented_frame_press(&[(Press::Move(Dir::Down), false), (Press::A, false)], 15, true, Some(&controls), || {}), None);
+        assert_eq!(session.focused_control(), Continue);
+        assert_eq!(session.choose_presented_frame_press(&[(Press::A, true)], 16, true, Some(&controls), || {}), None);
+        assert_eq!(session.choose_presented_frame_press(&[(Press::A, false)], 17, true, Some(&controls), || {}), Some(KeepLocalUpload));
+
+        let mut another = inert_launch_review();
+        let s = another.session.as_mut().unwrap();
+        assert_eq!(s.choose_presented_frame_press(&[(Press::A,false),(Press::B,false)], 10, false, Some(&[]), || {}), Some(Cancel));
+        assert!(s.selected_source().is_none());
+    }
+
+    #[test]
+    fn w29_cloud_presentation_identity_retires_epoch_receipt_visit_and_bounds() {
+        let mut modal = inert_launch_review();
+        let s = modal.session.as_mut().unwrap();
+        let card = Rect::from_min_size(pos2(100.0,100.0),vec2(500.0,240.0));
+        let first = s.presentation_identity(4, s.owner, s.login_epoch, card, 1.0, true);
+        assert_ne!(first, s.presentation_identity(5, s.owner, s.login_epoch, card, 1.0, true));
+        assert_ne!(first, s.presentation_identity(4, s.owner, s.login_epoch + 1, card, 1.0, true));
+        assert_ne!(first, s.presentation_identity(4, s.owner, s.login_epoch, card.translate(vec2(2.0,0.0)), 1.0, true));
+        assert_ne!(first, s.presentation_identity(4, s.owner, s.login_epoch, card, 1.0, false));
+        let mut reopened = ReviewSession::open(s.owner, s.app_id, s.install_dir.clone(),
+            s.report.clone(), s.held_launch.clone(), s.drive, s.opened_frame);
+        reopened.login_epoch = s.login_epoch;
+        reopened.origin = s.origin;
+        reopened.manual_copy = s.manual_copy.clone();
+        assert_ne!(first, reopened.presentation_identity(4, reopened.owner, reopened.login_epoch, card, 1.0, true),
+            "reopening the exact same report in the same frame still requires fresh presentation");
+        let prior_origin = s.origin;
+        s.origin = Some(client::LaunchScope { owner:s.owner, login_epoch:7, app_id:s.app_id,
+            turn:9, phase:client::LaunchPhase::Cloud });
+        assert_ne!(first, s.presentation_identity(4, s.owner, s.login_epoch, card, 1.0, true));
+        s.origin = prior_origin;
+        s.report.review = Some(Arc::new(()));
+        assert_ne!(first, s.presentation_identity(4, s.owner, s.login_epoch, card, 1.0, true));
+        assert!(review_fully_visible(card, card));
+        assert!(!review_fully_visible(card, card.shrink(1.0)));
+    }
+
+    #[test]
+    fn w29_cloud_d01_entire_content_uses_completed_shown_card_and_fake_clock() {
+        let ctx=egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,false);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,540.0));
+        let card=Rect::from_center_size(screen.center(),vec2(500.0,220.0));
+        let color=Color32::from_rgb(120,80,40);
+        let identity=Id::new("synthetic-cloud-entrance");
+        let run=|time| {
+            let mut result=None;
+            let mut out=ctx.run_ui(egui::RawInput { screen_rect:Some(screen),time:Some(time),focused:true,..Default::default() }, |ui| {
+                let (shown,_,guard)=zoo::paint_d01_entrance_gated(ui,screen,card,1.0,true,identity,true,1.0);
+                let target=Rect::from_center_size(shown.center(),vec2(140.0,44.0));
+                assert!(review_fully_visible(target, shown.intersect(screen)));
+                ui.painter().rect_filled(target,0.0,color);
+                result=Some((shown,target,guard.confirmation_allowed()));
+            });
+            let (shown,target,ready)=result.unwrap();
+            let alpha=out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(r) if r.rect==target => Some(r.fill.a()),
+                _=>None,
+            }).unwrap_or(0); // At zero alpha the production helper replaces the body shape with Noop.
+            out.textures_delta.clear();
+            (shown,ready,alpha)
+        };
+        let first=run(1.0);
+        assert!(!first.1);
+        if first.0 != card {
+            assert!(first.0.top()>card.top() && first.2==0);
+            let mid=run(1.25);
+            assert!(mid.0.top()<first.0.top() && !mid.1 && mid.2>0 && mid.2<255);
+            let settled=run(1.5);
+            assert_eq!(settled.0,card);
+            assert!(!settled.1 && settled.2==255,"settled geometry needs completed presentation first");
+            assert!(run(1.516).1);
+        } else {
+            // Eco/low-power uses the same genuine completed-frame gate.
+            run(1.016);
+            assert!(run(1.032).1);
+        }
+    }
+
+    #[test]
+    fn w29_cloud_reduced_motion_drains_opening_release_and_fences_new_identity() {
+        let ctx=egui::Context::default();
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,540.0));
+        let card=Rect::from_center_size(screen.center(),vec2(500.0,220.0));
+        let point=card.center();
+        let event=|pressed| egui::Event::PointerButton {pos:point,button:egui::PointerButton::Primary,
+            pressed,modifiers:egui::Modifiers::NONE};
+        let identity=Id::new("synthetic-cloud-old");
+        let run=|time, active, id: Id, events| {
+            let mut result=(false,false);
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(time),
+                focused:true,events,..Default::default()}, |ui| {
+                let (shown,_,guard)=zoo::paint_d01_entrance_gated(ui,screen,card,1.0,active,id,true,1.0);
+                assert_eq!(shown,card);
+                let target=Rect::from_center_size(shown.center(),vec2(140.0,44.0));
+                let ready=guard.confirmation_allowed() && review_fully_visible(target,shown.intersect(screen));
+                let click=ready && ui.interact(target,id.with("affirmative"),Sense::click()).clicked();
+                result=(ready,click);
+            });
+            out.textures_delta.clear(); result
+        };
+        assert_eq!(run(1.0,true,identity,vec![egui::Event::PointerMoved(point),event(true)]),(false,false));
+        assert!(!run(1.016,true,identity,vec![]).1);
+        assert!(!run(1.032,true,identity,vec![event(false)]).1);
+        run(1.048,true,identity,vec![]);
+        assert!(!run(1.064,true,identity,vec![event(true)]).1);
+        assert!(run(1.080,true,identity,vec![event(false)]).1);
+        assert!(!run(1.096,false,identity,vec![]).0);
+        let replacement=Id::new("synthetic-cloud-replacement");
+        assert!(!run(1.112,true,replacement,vec![]).0);
+        assert!(run(1.128,true,replacement,vec![]).0);
+    }
+
+    #[test]
+    fn w29_cloud_discarded_entrance_presentation_does_not_arm() {
+        let ctx=egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes=std::num::NonZeroUsize::new(2).unwrap());
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,540.0));
+        let card=Rect::from_center_size(screen.center(),vec2(500.0,220.0));
+        let id=Id::new("synthetic-cloud-discard");
+        let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(1.0),focused:true,..Default::default()}, |ui| {
+            if ui.ctx().current_pass_index()==0 {
+                let (_,_,guard)=zoo::paint_d01_entrance_gated(ui,screen,card,1.0,true,id,true,1.0);
+                assert!(!guard.confirmation_allowed());
+                ui.ctx().request_discard("synthetic cloud frame invalidated");
+            }
+        });
+        out.textures_delta.clear();
+        let mut ready=true;
+        let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(1.016),focused:true,..Default::default()}, |ui| {
+            let (_,_,guard)=zoo::paint_d01_entrance_gated(ui,screen,card,1.0,true,id,true,1.0);
+            ready=guard.confirmation_allowed();
+        });
+        out.textures_delta.clear();
+        assert!(!ready, "discarded pass cannot credit complete presentation");
+    }
 
     #[test]
     fn review_file_viewport_can_scroll_past_preview_without_truncating_rows() {
