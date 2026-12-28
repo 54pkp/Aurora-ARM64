@@ -59,4 +59,26 @@
       <arg name="width" type="uint"/><arg name="height" type="uint"/><arg name="commit" type="uint"/>
     </event>
   </interface>
+  <interface name="aurora_game_sampling_v1" version="1">
+    <description summary="optional companion for an existing exclusive native scaling lease">
+      No independent observe or target selection. The lease must be the same live
+      scaling object on this connection. A separate monotonically increasing seq
+      lets the original v1/v2 geometry and render-size commands work unchanged.
+      Filter 0 releases to Sway policy; 1 is bilinear and 2 nearest. No shaders.
+      frame reports this root's composited texture sample on the named successful
+      output buffer commit, not presentation. Observed 0 withdraws evidence
+      (including direct scanout). No frame or failed output is not an applied filter.
+    </description>
+    <request name="destroy" type="destructor"/>
+    <request name="select">
+      <arg name="lease" type="object" interface="aurora_game_scaling_v1"/>
+      <arg name="epoch" type="uint"/><arg name="output_generation" type="uint"/>
+      <arg name="seq" type="uint"/><arg name="filter" type="uint"/>
+    </request>
+    <event name="frame">
+      <arg name="epoch" type="uint"/><arg name="output_generation" type="uint"/>
+      <arg name="seq" type="uint"/><arg name="filter" type="uint"/>
+      <arg name="observed" type="uint"/><arg name="commit" type="uint"/>
+    </event>
+  </interface>
 </protocol>
