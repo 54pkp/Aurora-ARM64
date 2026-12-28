@@ -237,6 +237,7 @@ struct PadAlertCache {
     seen_at: Option<std::time::Instant>,
     measured_at: Option<std::time::Instant>,
     sampled_at: Option<std::time::Instant>,
+    notice_feed: super::super::system::notif_rules::ControllerNoticeFeed,
 }
 impl PadAlertCache {
     fn invalidate(&mut self) {
@@ -314,9 +315,10 @@ fn accept_header_inventory(
     // if the previous and next samples both described a low battery.
     let was_visible = cache.remaining(now).is_some();
     let had_low = !cache.low_instances.is_empty();
+    let notices_changed = cache.notice_feed.observe(sample, now);
     cache.observe(sample, now);
     let visible = cache.remaining(now).is_some();
-    visible != was_visible || (!visible && had_low)
+    notices_changed || visible != was_visible || (!visible && had_low)
 }
 
 pub(crate) type HeaderControllerScope = (model::SteamId, u64, u64);
@@ -335,6 +337,20 @@ impl HeaderControllerObserver {
     pub(crate) fn remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
         self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.remaining(now)
     }
+
+    pub(crate) fn take_notices(&self, now: std::time::Instant)
+        -> Vec<super::super::system::notif_rules::ControllerNotice>
+    {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            .map_or_else(Vec::new, |cache| cache.notice_feed.take_pending(now))
+    }
+
+    pub(crate) fn keeps_notice(&self, notice: super::super::system::notif_rules::ControllerNotice,
+        now: std::time::Instant) -> bool
+    {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            .is_some_and(|cache| cache.notice_feed.keeps_visible(notice, now))
+    }
 }
 
 impl Drop for HeaderControllerObserver {
@@ -350,8 +366,10 @@ pub(crate) fn observe_header_controller_alert(
     scope: HeaderControllerScope,
 ) -> HeaderControllerObserver {
     let ctx = ctx.clone();
+    let now = std::time::Instant::now();
     let cache = std::sync::Arc::new(std::sync::Mutex::new(Some(PadAlertCache {
-        seen_at: Some(std::time::Instant::now()),
+        seen_at: Some(now),
+        notice_feed: super::super::system::notif_rules::ControllerNoticeFeed::new(now),
         ..PadAlertCache::default()
     })));
     let callback_cache = cache.clone();

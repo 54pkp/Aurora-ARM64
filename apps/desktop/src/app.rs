@@ -1339,7 +1339,9 @@ pub struct Activate {
     pub result: Option<Result<Vec<String>, String>>,
 }
 
-use crate::bigpicture::system::notif_rules::{FriendPresenceFeed, FriendPresenceKind, FriendPresenceNotice};
+use crate::bigpicture::system::notif_rules::{
+    ControllerNotice, ControllerNoticeKind, FriendPresenceFeed, FriendPresenceKind, FriendPresenceNotice,
+};
 
 #[derive(Clone, Copy)]
 enum ToastKind {
@@ -1348,11 +1350,12 @@ enum ToastKind {
     DownloadComplete,
     Chat,
     FriendPresence(FriendPresenceNotice),
+    Controller(ControllerNotice),
     Steam(i32, u64), // notification type and stable inbox ID, or zero
 }
 
 #[derive(Clone, Copy, Default)]
-struct FriendPresentation {
+struct EventPresentation {
     popup: bool,
     sound: bool,
 }
@@ -1363,8 +1366,11 @@ pub(crate) struct PopupPolicy {
     download_complete: bool,
     download_sound: bool,
     chat_sound: bool,
-    friend_online: FriendPresentation,
-    friend_ingame: FriendPresentation,
+    friend_online: EventPresentation,
+    friend_ingame: EventPresentation,
+    controller_connected: EventPresentation,
+    controller_disconnected: EventPresentation,
+    controller_low_battery: EventPresentation,
     pub(crate) steam: bool,
     sound: bool,
     pub(crate) achievements: bool,
@@ -1381,8 +1387,11 @@ impl PopupPolicy {
             download_complete: steam && !quiet,
             download_sound: steam && !quiet,
             chat_sound: chat && steam && !quiet,
-            friend_online: FriendPresentation::default(),
-            friend_ingame: FriendPresentation::default(),
+            friend_online: EventPresentation::default(),
+            friend_ingame: EventPresentation::default(),
+            controller_connected: EventPresentation::default(),
+            controller_disconnected: EventPresentation::default(),
+            controller_low_battery: EventPresentation::default(),
             steam: steam && !quiet,
             sound: !quiet,
             achievements: steam && !quiet,
@@ -1406,7 +1415,7 @@ impl PopupPolicy {
             && !effective_quiet
             && rules.allows_category(NotificationCategory::ChatMessage, in_game);
         let steam_allowed = steam && !effective_quiet;
-        let friend = |category| FriendPresentation {
+        let local_event = |category| EventPresentation {
             popup: steam_allowed && rules.allows_category(category, in_game),
             sound: steam_allowed && rules.allows_sound(category, in_game),
         };
@@ -1428,8 +1437,11 @@ impl PopupPolicy {
             // own toast toggle is not an audio gate.
             chat_sound: chat && steam_allowed
                 && rules.allows_sound(NotificationCategory::ChatMessage, in_game),
-            friend_online: friend(NotificationCategory::FriendOnline),
-            friend_ingame: friend(NotificationCategory::FriendInGame),
+            friend_online: local_event(NotificationCategory::FriendOnline),
+            friend_ingame: local_event(NotificationCategory::FriendInGame),
+            controller_connected: local_event(ControllerNoticeKind::Connected.category()),
+            controller_disconnected: local_event(ControllerNoticeKind::Disconnected.category()),
+            controller_low_battery: local_event(ControllerNoticeKind::LowBattery.category()),
             steam: steam_allowed,
             sound,
             achievements,
@@ -1439,10 +1451,18 @@ impl PopupPolicy {
         }
     }
 
-    fn friend_presentation(self, kind: FriendPresenceKind) -> FriendPresentation {
+    fn friend_presentation(self, kind: FriendPresenceKind) -> EventPresentation {
         match kind {
             FriendPresenceKind::Online => self.friend_online,
             FriendPresenceKind::InGame(_) => self.friend_ingame,
+        }
+    }
+
+    fn controller_presentation(self, kind: ControllerNoticeKind) -> EventPresentation {
+        match kind {
+            ControllerNoticeKind::Connected => self.controller_connected,
+            ControllerNoticeKind::Disconnected => self.controller_disconnected,
+            ControllerNoticeKind::LowBattery => self.controller_low_battery,
         }
     }
 
@@ -1453,6 +1473,7 @@ impl PopupPolicy {
             ToastKind::DownloadComplete => self.download_complete,
             ToastKind::Chat => self.chat,
             ToastKind::FriendPresence(notice) => self.friend_presentation(notice.kind).popup,
+            ToastKind::Controller(notice) => self.controller_presentation(notice.kind).popup,
             // The Steam inbox can also announce the sender of a new message.
             ToastKind::Steam(13, _) => self.steam && self.chat,
             ToastKind::Steam(..) => self.steam,
@@ -1465,6 +1486,7 @@ impl PopupPolicy {
             ToastKind::DownloadComplete => self.download_sound,
             ToastKind::Chat => self.chat_sound,
             ToastKind::FriendPresence(notice) => self.friend_presentation(notice.kind).sound,
+            ToastKind::Controller(notice) => self.controller_presentation(notice.kind).sound,
             // Only the live direct-message event owns its cue; inbox copies
             // (including late/replayed type 13) cannot sound it again.
             ToastKind::Steam(13, _) => false,
@@ -2071,6 +2093,40 @@ mod popup_policy_tests {
         other.apply(&client::Event::LoggedOut { reason: "fixture".into() });
         assert!(super::notification_owner(&other).is_none());
         assert!(!w32_consume_group(&mut other, &w32_group_message(8, 10, 9, 1), policy, false, false));
+    }
+
+    #[test]
+    fn w46_controller_toast_and_cue_are_independent_under_live_local_policy() {
+        use crate::bigpicture::system::notif_rules::{CategoryNotifRule, ControllerNoticeKind, NotificationCategory, NotificationPolicy};
+        use super::{NotificationEffect::{Popup, Sound}, PopupPolicy, ToastKind};
+        let base = std::time::Instant::now();
+        let sample = |at, devices| client::pads::PadInventorySnapshot { valid: true, sampled_at: Some(at), devices };
+        let pad = |generation| client::pads::PadInventoryEntry { instance_generation: generation,
+            connection: client::pads::ConnectionKind::Wireless, battery_percent: Some(50) };
+        let mut feed = crate::bigpicture::system::notif_rules::ControllerNoticeFeed::new(base);
+        let first = base + std::time::Duration::from_millis(1);
+        feed.observe(&sample(first, vec![]), first);
+        let second = first + std::time::Duration::from_millis(1);
+        feed.observe(&sample(second, vec![pad(7)]), second);
+        let notice = feed.take_pending(second).pop().unwrap();
+        assert_eq!(notice.kind, ControllerNoticeKind::Connected);
+        let kind = ToastKind::Controller(notice);
+        let mut rules = NotificationPolicy::default();
+        for popup in [false, true] {
+            for sound in [false, true] {
+                rules.rules.insert(NotificationCategory::ControllerConnected,
+                    CategoryNotifRule { show_toast: popup, play_sound: sound, show_in_game: true });
+                let policy = PopupPolicy::from_flags_and_rules(false, false, true, false, false, &rules);
+                let expected: Vec<_> = [popup.then_some(Popup), sound.then_some(Sound)].into_iter().flatten().collect();
+                assert_eq!(notification_effects(policy, kind, audible_notification()), expected);
+                let muted = crate::bigpicture::nav_sound::PlaybackPolicy { system_muted: true, ..audible_notification() };
+                assert_eq!(notification_effects(policy, kind, muted), popup.then_some(Popup).into_iter().collect::<Vec<_>>());
+                let master_off = PopupPolicy::from_flags_and_rules(false, true, false, false, false, &rules);
+                let quiet = PopupPolicy::from_flags_and_rules(true, true, true, false, false, &rules);
+                assert!(notification_effects(master_off, kind, audible_notification()).is_empty());
+                assert!(notification_effects(quiet, kind, audible_notification()).is_empty());
+            }
+        }
     }
 
     #[test]
@@ -4261,8 +4317,14 @@ impl SteamApp {
         // queued presence toast to either the launcher or game overlay.
         let presence = &self.friend_presence;
         let state = &self.state;
+        let (login, game) = self.qam_identity_epochs();
+        let scope = (state.steam_id, login, game);
+        let controller = self.header_controller_observer.as_ref()
+            .filter(|observer| !self.demo && !self.hidden && !self.exiting && observer.belongs_to(scope));
+        let now = std::time::Instant::now();
         self.toasts.retain(|toast| match toast.kind {
             ToastKind::FriendPresence(notice) => presence.keeps_visible(state, notice),
+            ToastKind::Controller(notice) => controller.is_some_and(|observer| observer.keeps_notice(notice, now)),
             _ => true,
         });
         // Remove already visible details before either renderer reads the queue.
@@ -7964,9 +8026,45 @@ impl SteamApp {
             .is_some_and(|observer| scope.is_none_or(|scope| !observer.belongs_to(scope)))
         {
             drop(self.header_controller_observer.take());
+            self.toasts.retain(|toast| !matches!(toast.kind, ToastKind::Controller(_)));
         }
         if let Some(scope) = scope.filter(|_| self.header_controller_observer.is_none()) {
             self.header_controller_observer = Some(chrome::observe_header_controller_alert(ctx, scope));
+        }
+    }
+
+    // Consume the existing inventory callback once at the current root logic
+    // boundary. Never register another device observer or queue a replay on
+    // later consent, on focus loss, or after a replaced observation.
+    fn poll_controller_notices(&mut self, ctx: &egui::Context) {
+        let Some(scope) = self.header_controller_scope(ctx, self.bigpicture.active) else { return; };
+        let now = std::time::Instant::now();
+        let notices = self.header_controller_observer.as_ref()
+            .filter(|observer| observer.belongs_to(scope))
+            .map_or_else(Vec::new, |observer| observer.take_notices(now));
+        if notices.is_empty() { return; }
+        let policy = self.refresh_popups();
+        let playback = self.notification_playback_policy();
+        let time = ctx.input(|i| i.time);
+        for notice in notices {
+            if !self.header_controller_observer.as_ref().is_some_and(|observer|
+                observer.belongs_to(scope) && observer.keeps_notice(notice, std::time::Instant::now()))
+            { continue; }
+            let kind = ToastKind::Controller(notice);
+            policy.dispatch_notification(kind, playback, |effect| match effect {
+                NotificationEffect::Popup => {
+                    let title = match notice.kind {
+                        ControllerNoticeKind::Connected => t!("Controller connected"),
+                        ControllerNoticeKind::Disconnected => t!("Controller disconnected"),
+                        ControllerNoticeKind::LowBattery => t!("Controller battery low"),
+                    };
+                    self.push_toast(kind, time, title, "");
+                }
+                NotificationEffect::Sound => {
+                    use crate::bigpicture::nav_sound::{self, Cue};
+                    nav_sound::play_with_policy(Cue::Confirm, playback);
+                }
+            });
         }
     }
 
@@ -8120,6 +8218,7 @@ impl eframe::App for SteamApp {
         self.poll_client_lifecycle(ctx, frame.is_window_attached());
         if self.exiting { return; }
         self.sync_header_controller_observer(ctx, frame);
+        self.poll_controller_notices(ctx);
         self.tick_power_and_battery_policies(ctx);
         self.publish_standalone_hud_launch(ctx);
         crate::overlay::logic(self, ctx);
