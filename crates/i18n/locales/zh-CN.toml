@@ -6764,3 +6764,5 @@
 "Invalid or duplicate action-set title" = "动作集名称无效或重复"
 "Rename Action Set" = "重命名动作集"
 "Power limit" = "功耗上限"
+"Network unreachable" = "无法连接到网络"
+"Steam Controller" = "Steam 控制器"

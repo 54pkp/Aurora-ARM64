@@ -6774,3 +6774,5 @@
 "{name} and other tools are not compatible with this device." = "{name} y otras herramientas no son compatibles con este dispositivo."
 "{name} is not compatible with this device." = "{name} no es compatible con este dispositivo."
 "Power limit" = "Límite de potencia"
+"Network unreachable" = "No se puede acceder a la red"
+"Steam Controller" = "Mando de Steam"
