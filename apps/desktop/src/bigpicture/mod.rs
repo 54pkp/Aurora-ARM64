@@ -4466,9 +4466,9 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     for queued in replay_requests {
-        let now = ctx.input(|i| i.time);
-        let uncovered = recording_identity(app).is_some_and(|(_, id, _)| recording_uncovered(app, id, now));
-        trigger_scoped_replay(app, now, uncovered, queued);
+        // Native Guard and SDL edges enter one dispatch window. A Guide/QAM
+        // opener from either source must win over a same-drain replay.
+        app.bigpicture.odin.enqueue_scoped_replay(queued);
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     if save_clip_requested {
@@ -5076,6 +5076,7 @@ fn replay_queue_owner() -> &'static std::sync::Mutex<ReplayQueueOwner> {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn replay_queue_target(app: &SteamApp) -> Option<ReplayQueueTarget> {
+    if !crate::odin_session::is_drm_session() { return None; }
     let launch = recording_identity(app)?;
     let launch_epoch = app.state.launch_epoch;
     if !app.recording_ui.matches_session(launch.0, launch_epoch, Some(launch)) {
@@ -5142,8 +5143,9 @@ fn w37_replay_queue_rejects_owner_cover_output_and_repeated_edge() {
     assert!(!q.admit(&fresh, Some(&b), t0 + Duration::from_millis(301)));
     b = a.clone(); b.scope.output = "other".into();
     assert!(!q.admit(&fresh, Some(&b), t0 + Duration::from_millis(301)));
-    assert!(!q.admit(&fresh, Some(&a), t0 + Duration::from_secs(2)));
     assert!(q.admit(&fresh, Some(&a), t0 + Duration::from_millis(301)));
+    let stale = q.stamp(t0 + Duration::from_millis(500)).unwrap();
+    assert!(!q.admit(&stale, Some(&a), t0 + Duration::from_secs(2)));
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5780,13 +5782,15 @@ fn request_recording_control_inner(app: &mut SteamApp, surface: RecordingSurface
             if app.recording_ui.recent_busy(launch) {
                 return Err("Replay save is busy");
             }
-            if surface != RecordingSurface::Hotkey {
+            if surface != RecordingSurface::Hotkey
+                || cfg!(all(target_os = "linux", target_arch = "aarch64")) && replay_scope.is_none()
+            {
                 return Err("No authorized saved replay is available");
             }
             // Only a current, uncovered game admits a new background save.
             let scope = manager.active_scope().filter(|scope| {
                 Some(recording_scope_identity(scope)) == launch
-                    && replay_scope.is_none_or(|expected| expected == *scope)
+                    && replay_scope.is_none_or(|expected| expected == scope)
                     && manager.running_scope().as_ref() == Some(scope)
             }).ok_or("Recording scope changed or expired")?;
             let admission = manager.save_recent_clip_scoped(&scope, 30)?;
@@ -5828,6 +5832,7 @@ pub(crate) fn trigger_save_clip(app: &mut SteamApp, now: f64) {
     trigger_save_clip_after_cover_check(app, now, false);
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn trigger_save_clip_after_cover_check(app: &mut SteamApp, now: f64, live: bool) {
     if app.demo || client::store::qa_transfers_active() { return; }
     // Covered hotkeys cannot create a new background replay save. Only an
