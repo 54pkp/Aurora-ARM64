@@ -111,6 +111,9 @@ pub struct State {
     pub card_sets: HashMap<(SteamId, AppId, bool), Result<model::CardSet, String>>,
     pub notifications: Option<model::Notifications>,
     pub notification_access: Option<std::sync::Weak<()>>,
+    #[doc(hidden)] pub notification_refresh: u64,
+    #[doc(hidden)] pub notification_pending: Vec<crate::NotificationReadRequest>,
+    #[doc(hidden)] pub notification_failed: Vec<crate::NotificationReadRequest>,
     pub support_tickets: Option<Result<Vec<model::SupportTicket>, String>>,
     pub account_security: Option<Result<model::AccountSecurity, String>>,
     /// Purchase history loaded so far (pages appended).
@@ -227,6 +230,8 @@ pub struct State {
     #[doc(hidden)] pub cloud_pending_paired: Option<crate::cloud::CloudPendingReadout>,
     /// Games currently being moved between library folders.
     pub moving: HashMap<AppId, TransferProgress>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[doc(hidden)] pub move_snapshots: HashMap<AppId, crate::odin_storage::MoveSnapshot>,
     /// Games currently being backed up.
     pub backing_up: HashMap<AppId, TransferProgress>,
     /// Backup currently being restored into a library folder.
@@ -623,8 +628,17 @@ impl State {
             || matches!(e, Event::LaunchEpoch { owner, epoch } if *owner == self.steam_id && *epoch > self.launch_epoch)
         {
             self.launch_preparation = None;
+            self.retire_notification_reads();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            { self.launch_copy_receipt = None; }
+            {
+                self.launch_copy_receipt = None;
+                // A local move may continue while the same authenticated
+                // session is offline. Retire only when its owner/login changes.
+                if !matches!(e, Event::Link(_)) {
+                    for app in self.move_snapshots.keys() { self.moving.remove(app); }
+                    self.move_snapshots.clear();
+                }
+            }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(e, Event::ConnectionError { .. }) { self.launch_copy_receipt = None; }
@@ -943,16 +957,37 @@ impl State {
                 self.cloud.insert(id, report.clone());
             }
             Event::NotificationAccess { owner, ticket } => {
-                if self.steam_id == *owner && self.signed_in_for_notifications() && ticket.strong_count() != 0 {
+                if self.launch_epoch == 0 && self.steam_id == *owner && self.signed_in_for_notifications() && ticket.strong_count() != 0 {
                     self.notification_access = Some(ticket.clone());
                 }
             }
             Event::Notifications(n) => {
-                self.notification_access = None;
-                let mut notifications = n.clone();
-                dedup_notifications(&mut notifications);
-                self.notifications = Some(notifications);
+                // Legacy/cache/demo fixture views cannot replace a bound
+                // authenticated inbox (the production actor sends a stamped snapshot).
+                if self.launch_epoch == 0 || self.account == "demo" {
+                    self.retire_notification_reads();
+                    let mut notifications = n.clone();
+                    dedup_notifications(&mut notifications);
+                    self.notifications = Some(notifications);
+                }
             }
+            Event::NotificationSnapshot { owner, login_epoch, refresh, ticket, data } => {
+                if self.online() && self.phase == Phase::LoggedIn && self.account != "demo"
+                    && *owner != 0 && *owner == self.steam_id && *login_epoch != 0
+                    && *login_epoch == self.launch_epoch && *refresh > self.notification_refresh
+                    && ticket.strong_count() != 0 {
+                    let mut data = data.clone();
+                    dedup_notifications(&mut data);
+                    self.notification_refresh = *refresh;
+                    self.notification_access = Some(ticket.clone());
+                    self.notification_failed.retain(|request| !request.confirmed_by(&data)
+                        && (request.ids.is_empty() || request.ids.iter().any(|id| data.items.iter().any(|n| n.id == *id))));
+                    self.notifications = Some(data);
+                }
+            }
+            Event::NotificationReadPending(request) => self.note_notification_queued(request.clone()),
+            Event::NotificationReadReceipt { request, confirmed } =>
+                self.note_notification_receipt(request.clone(), *confirmed),
             Event::NotificationsArrived(_) => {}
             Event::SupportTickets(r) => self.support_tickets = Some(r.clone()),
             Event::AccountSecurity(r) => self.account_security = Some(r.clone()),
@@ -1567,11 +1602,21 @@ impl State {
                 }
             }
             Event::MoveProgress { app_id, done_bytes, total_bytes } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if self.move_snapshots.contains_key(app_id) { return; }
                 self.moving.insert(*app_id, TransferProgress { done_bytes: *done_bytes, total_bytes: *total_bytes });
             }
             Event::MoveFinished { app_id, .. } => {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if self.move_snapshots.contains_key(app_id) { return; }
                 self.moving.remove(app_id);
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::MoveAccepted(snapshot) => self.apply_move_snapshot(snapshot, true, false),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::MoveProgressScoped(snapshot) => self.apply_move_snapshot(snapshot, false, false),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::MoveTerminal { snapshot, .. } => self.apply_move_snapshot(snapshot, false, true),
             Event::BackupProgress { app_id, done_bytes, total_bytes } => {
                 self.backing_up.insert(*app_id, TransferProgress { done_bytes: *done_bytes, total_bytes: *total_bytes });
             }
@@ -1644,6 +1689,9 @@ impl State {
                             self.voice_ended = None;
                         }
                         self.voice = state.clone();
+                        let session = self.voice_session_scope.unwrap();
+                        self.voice.incoming_tickets.retain(|ticket|
+                            ticket.identifies(session) && self.friends.get(&ticket.peer) == Some(&Relationship::Friend));
                         self.voice_problem = None;
                     }
                     VoiceEvent::State(_) => {}
@@ -1898,44 +1946,95 @@ impl State {
         id != 0 && self.notifications.as_ref().is_some_and(|d| d.items.iter().any(|n| n.id == id))
     }
 
-    /// Only an explicit "mark all" may produce an empty ID list.
-    pub fn notification_read(&self, id: Option<u64>) -> Option<crate::Command> {
-        if !self.notification_live() { return None; }
-        let ticket = self.notification_access.clone()?;
-        let data = self.notifications.as_ref()?;
-        let ids = match id {
-            Some(id) if id != 0 && data.items.iter().any(|n| n.id == id && !n.read) => vec![id],
-            None if data.unread > 0 => Vec::new(),
-            _ => return None,
-        };
-        Some(crate::Command::MarkNotificationsRead { ticket, ids })
+    fn retire_notification_reads(&mut self) {
+        self.notification_access = None;
+        self.notification_refresh = 0;
+        self.notification_pending.clear();
+        self.notification_failed.clear();
     }
 
-    /// Authorize a read command and immediately update local unread state so
-    /// the badge and row indicators clear without waiting for the server refresh.
-    pub fn mark_notification_read(&mut self, id: Option<u64>) -> Option<crate::Command> {
-        let cmd = self.notification_read(id)?;
-        if let Some(data) = &mut self.notifications {
-            match id {
-                Some(target_id) => {
-                    let mut cleared = 0u32;
-                    for item in &mut data.items {
-                        if item.id == target_id && !item.read {
-                            item.read = true;
-                            cleared += 1;
-                        }
-                    }
-                    data.unread = data.unread.saturating_sub(cleared);
-                }
-                None => {
-                    for item in &mut data.items {
-                        item.read = true;
-                    }
-                    data.unread = 0;
-                }
-            }
+    pub fn notification_read_status(&self, id: Option<u64>) -> crate::NotificationReadStatus {
+        use crate::NotificationReadStatus as R;
+        if !self.notification_live() || self.launch_epoch == 0 || self.notification_refresh == 0 {
+            return R::Unknown;
         }
-        Some(cmd)
+        let Some(data) = &self.notifications else { return R::Unknown; };
+        let unread = match id {
+            Some(id) if id != 0 && data.items.iter().any(|n| n.id == id) =>
+                data.items.iter().any(|n| n.id == id && !n.read),
+            None => data.unread != 0 || data.items.iter().any(|n| !n.read),
+            _ => return R::Unknown,
+        };
+        if !unread { return R::Read; }
+        if self.notification_pending.iter().any(|r| id.is_none() || r.covers(id)) { return R::Pending; }
+        if self.notification_failed.iter().any(|r| id.is_none() || r.covers(id)) { return R::Failed; }
+        R::Unread
+    }
+
+    /// Only an explicit "mark all" may produce an empty ID list.
+    pub fn notification_read(&self, id: Option<u64>) -> Option<crate::Command> {
+        use crate::NotificationReadStatus as R;
+        if !matches!(self.notification_read_status(id), R::Unread | R::Failed) { return None; }
+        static NEXT_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        use std::sync::atomic::Ordering;
+        let request = NEXT_READ.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)).ok()? + 1;
+        let ticket = self.notification_access.clone()?;
+        let ids: Vec<_> = id.into_iter().collect();
+        let read = crate::NotificationReadRequest {
+            owner: self.steam_id, login_epoch: self.launch_epoch, request, refresh: self.notification_refresh, ids: ids.clone(),
+        };
+        Some(crate::Command::MarkNotificationsRead { ticket, ids, read })
+    }
+
+    /// Legacy callers only construct the nonoptimistic command. The Client
+    /// admission helper records pending after a successful engine enqueue.
+    pub fn mark_notification_read(&mut self, id: Option<u64>) -> Option<crate::Command> {
+        self.notification_read(id)
+    }
+
+    pub(crate) fn note_notification_queued(&mut self, request: crate::NotificationReadRequest) {
+        if !self.online() || !request.identifies(self.steam_id, self.launch_epoch)
+            || request.refresh != self.notification_refresh
+            || self.notification_pending.iter().any(|old| old.overlaps(&request)) { return; }
+        self.notification_failed.retain(|old| !old.overlaps(&request));
+        self.notification_pending.push(request);
+    }
+
+    pub(crate) fn note_notification_receipt(&mut self, request: crate::NotificationReadRequest, confirmed: bool) {
+        if !self.online() || !request.identifies(self.steam_id, self.launch_epoch) { return; }
+        let pending = self.notification_pending.iter().position(|old| *old == request);
+        if let Some(i) = pending { self.notification_pending.remove(i); }
+        else if request.refresh != self.notification_refresh
+            || self.notification_pending.iter().any(|old| old.overlaps(&request))
+            || self.notification_failed.iter().any(|old| old.overlaps(&request) && old.request > request.request) { return; }
+        if confirmed && self.notifications.as_ref().is_some_and(|data| request.confirmed_by(data))
+            && self.notification_refresh > request.refresh {
+            self.notification_failed.retain(|old| !old.overlaps(&request));
+        } else if !self.notifications.as_ref().is_some_and(|data| request.confirmed_by(data)) {
+            self.notification_failed.retain(|old| !old.overlaps(&request));
+            self.notification_failed.push(request);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn move_status(&self, app_id: AppId) -> Option<&crate::odin_storage::MoveSnapshot> {
+        self.move_snapshots.get(&app_id).filter(|snapshot|
+            snapshot.ticket.owner() == self.steam_id && snapshot.ticket.login_epoch() == self.launch_epoch)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn apply_move_snapshot(&mut self, snapshot: &crate::odin_storage::MoveSnapshot, accepted: bool, terminal: bool) {
+        let ticket = &snapshot.ticket;
+        if self.phase != Phase::LoggedIn || self.steam_id == 0 || self.launch_epoch == 0
+            || ticket.owner() != self.steam_id || ticket.login_epoch() != self.launch_epoch || ticket.job() == 0 { return; }
+        let app = ticket.app();
+        if accepted {
+            if self.move_snapshots.get(&app).is_some_and(|old| old.ticket.job() >= ticket.job()) { return; }
+        } else if self.move_snapshots.get(&app).is_none_or(|old| old.ticket != *ticket)
+            || !self.moving.contains_key(&app) { return; }
+        if terminal { self.moving.remove(&app); }
+        else { self.moving.insert(app, TransferProgress { done_bytes: snapshot.done_bytes, total_bytes: snapshot.total_bytes }); }
+        self.move_snapshots.insert(app, snapshot.clone());
     }
 
     // A disconnected view may still display this account's package and price.
@@ -2764,43 +2863,55 @@ mod notification_tests {
     }
 
     #[test]
-    fn mark_single_and_all_read_clear_unread_badge_count() {
+    fn ui_w18_notification_reads_wait_for_same_owner_refresh_and_can_retry() {
+        use crate::NotificationReadStatus as R;
         let mut state = State::default();
-        let owner = 42u64;
+        let owner = 42;
         let ticket = Arc::new(());
         state.apply(&Event::Link(crate::Link::Online));
-        state.apply(&Event::LoggedIn { steam_id: owner, account: "alice".into() });
-        state.apply(&Event::Notifications(Notifications {
-            unread: 3,
-            items: vec![
-                Notification { id: 1, kind: 5, time: 10, read: false, ..Default::default() },
-                Notification { id: 2, kind: 13, time: 20, read: false, ..Default::default() },
-                Notification { id: 3, kind: 8, time: 30, read: false, ..Default::default() },
-            ],
-            ..Default::default()
-        }));
-        state.apply(&Event::NotificationAccess { owner, ticket: Arc::downgrade(&ticket) });
-
-        // Mark single notification as read immediately decrements unread count.
-        let cmd = state.mark_notification_read(Some(2));
-        assert!(matches!(cmd, Some(crate::Command::MarkNotificationsRead { ref ids, .. }) if ids == &[2]));
-        let data = state.notifications.as_ref().unwrap();
-        assert_eq!(data.unread, 2);
-        assert!(data.items.iter().find(|n| n.id == 2).unwrap().read);
-
-        // Marking the same already-read notification again is a no-op.
-        assert!(state.mark_notification_read(Some(2)).is_none());
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch: 8 });
+        let snap = |epoch, refresh, unread, read_ids: &[u64]| Event::NotificationSnapshot {
+            owner, login_epoch: epoch, refresh, ticket: Arc::downgrade(&ticket),
+            data: Notifications { unread, items: (1..=3).map(|id| Notification {
+                id, read: read_ids.contains(&id), ..Default::default()
+            }).collect(), ..Default::default() },
+        };
+        state.apply(&snap(8, 1, 3, &[]));
+        let Some(crate::Command::MarkNotificationsRead { read: first, .. }) = state.mark_notification_read(Some(2)) else { panic!() };
+        state.note_notification_queued(first.clone());
+        assert_eq!(state.notification_read_status(Some(2)), R::Pending);
+        assert!(state.notification_read(Some(2)).is_none());
+        assert_eq!(state.notifications.as_ref().unwrap().unread, 3);
+        let Some(crate::Command::MarkNotificationsRead { read: second, .. }) = state.notification_read(Some(1)) else { panic!() };
+        state.note_notification_queued(second.clone());
+        assert!(state.notification_read(None).is_none());
+        state.apply(&snap(8, 2, 2, &[2]));
+        state.apply(&Event::NotificationReadReceipt { request: first, confirmed: true });
+        state.apply(&Event::NotificationReadReceipt { request: second, confirmed: false });
+        assert_eq!(state.notification_read_status(Some(2)), R::Read);
+        assert_eq!(state.notification_read_status(Some(1)), R::Failed);
         assert_eq!(state.notifications.as_ref().unwrap().unread, 2);
-
-        // Mark all as read clears every item and sets unread badge count to 0.
-        let cmd_all = state.mark_notification_read(None);
-        assert!(matches!(cmd_all, Some(crate::Command::MarkNotificationsRead { ref ids, .. }) if ids.is_empty()));
-        let data = state.notifications.as_ref().unwrap();
-        assert_eq!(data.unread, 0);
-        assert!(data.items.iter().all(|n| n.read));
-
-        // Subsequent mark-all is a no-op when unread is already 0.
-        assert!(state.mark_notification_read(None).is_none());
+        let Some(crate::Command::MarkNotificationsRead { read: all, ids, .. }) = state.notification_read(None) else { panic!() };
+        assert!(ids.is_empty());
+        state.note_notification_queued(all.clone());
+        state.apply(&snap(7, 99, 0, &[1,2,3]));
+        state.apply(&snap(8, 1, 0, &[1,2,3]));
+        assert_eq!(state.notifications.as_ref().unwrap().unread, 2);
+        state.apply(&snap(8, 3, 0, &[1,2,3]));
+        state.apply(&Event::NotificationReadReceipt { request: all.clone(), confirmed: true });
+        assert_eq!(state.notification_read_status(None), R::Read);
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch: 9 });
+        state.apply(&snap(8, 4, 3, &[]));
+        state.apply(&Event::NotificationReadReceipt { request: all, confirmed: false });
+        assert_eq!(state.notification_read_status(Some(1)), R::Unknown);
+        assert!(state.notification_pending.is_empty());
+        state.apply(&snap(9, 1, 1, &[2,3]));
+        assert_eq!(state.notification_read_status(Some(1)), R::Unread);
+        state.apply(&Event::Link(crate::Link::Offline));
+        assert_eq!(state.notifications.as_ref().unwrap().unread, 1);
+        assert_eq!(state.notification_read_status(Some(1)), R::Unknown);
     }
 }
 
@@ -3463,7 +3574,7 @@ mod ui_w08_j1_voice_state_tests {
     }
     fn fixture_call(target: CallTarget) -> VoiceState {
         VoiceState { call: Some(Call { target, phase: CallPhase::InCall, people: vec![], muted: true,
-            deaf: false, mic_problem: None, speaker_problem: None }), incoming: vec![] }
+            deaf: false, mic_problem: None, speaker_problem: None }), incoming: vec![], incoming_tickets: vec![] }
     }
 
     #[test]
@@ -3739,4 +3850,41 @@ mod w16_scoped_launch_preparation {
         state.apply(&Event::LaunchPreparation(failed));
         assert!(state.launch_preparation_for(42, &a).is_none());
     }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn ui_w18_move_snapshots_ignore_old_tick_terminal_and_login_after_successor() {
+    use crate::odin_storage::MoveSnapshot;
+    use local::manage::{MovePhase, Progress};
+    let a = crate::session::ui_w18_move_fixture(9, 3);
+    let b = crate::session::ui_w18_move_fixture(10, 3);
+    let next = crate::session::ui_w18_move_fixture(11, 4);
+    let make = |ticket, phase, done_bytes| {
+        let mut snapshot = MoveSnapshot::read(ticket, &Progress::default());
+        snapshot.phase = phase;
+        snapshot.done_bytes = done_bytes;
+        snapshot.total_bytes = 32;
+        snapshot
+    };
+    let mut state = State { steam_id: 10, launch_epoch: 3, phase: Phase::LoggedIn,
+        link: crate::Link::Online, account: "fixture".into(), ..Default::default() };
+    state.apply(&Event::MoveAccepted(make(a.clone(), MovePhase::Preparing, 0)));
+    state.apply(&Event::MoveProgressScoped(make(a.clone(), MovePhase::Copying, 10)));
+    assert_eq!(state.move_status(42).unwrap().done_bytes, 10);
+    state.apply(&Event::MoveTerminal { snapshot: make(a.clone(), MovePhase::Cancelled, 10), result: Err("fixture stop".into()) });
+    assert!(!state.moving.contains_key(&42));
+    state.apply(&Event::MoveAccepted(make(b.clone(), MovePhase::Preparing, 0)));
+    state.apply(&Event::MoveProgressScoped(make(a.clone(), MovePhase::Copying, 18)));
+    state.apply(&Event::MoveTerminal { snapshot: make(a, MovePhase::Failed, 18), result: Err("fixture old".into()) });
+    assert_eq!(state.move_status(42).unwrap().ticket, b);
+    assert_eq!(state.move_status(42).unwrap().done_bytes, 0);
+    state.apply(&Event::Link(crate::Link::Offline));
+    assert!(state.move_status(42).is_some()); // same local authenticated session
+    state.apply(&Event::LoggedIn { steam_id: 10, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 10, epoch: 4 });
+    state.apply(&Event::MoveAccepted(make(b, MovePhase::Preparing, 0)));
+    assert!(state.move_status(42).is_none());
+    state.apply(&Event::MoveAccepted(make(next.clone(), MovePhase::Preparing, 0)));
+    assert_eq!(state.move_status(42).unwrap().ticket, next);
 }

@@ -1186,6 +1186,17 @@ impl ManagedHudProfile {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct QamPresetFrameScope {
+    owner: SteamId,
+    launch_epoch: u64,
+    playing: Option<AppId>,
+    revision: u64,
+    page_epoch: u64,
+    wake_epoch: u64,
+    viewport: egui::ViewportId,
+}
+
 pub struct QuickAccess {
     pub section: Section,
     tabs: &'static [Section],
@@ -1224,6 +1235,7 @@ pub struct QuickAccess {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     controls: host_controls::Panel,
     perf_profile: perf_profile::Panel,
+    preset_frame_scope: Option<QamPresetFrameScope>,
     perf_status: perf_status::Panel,
     recording_notice: Option<String>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1334,6 +1346,7 @@ impl QuickAccess {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             controls: host_controls::Panel::default(),
             perf_profile: perf_profile::Panel::default(),
+            preset_frame_scope: None,
             perf_status: perf_status::Panel::default(),
             recording_notice: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1831,6 +1844,20 @@ impl QuickAccess {
 
     fn preset_owns_input(&self) -> bool {
         self.perf_profile.preset_preview.is_open() || self.pending.preset_back
+    }
+
+    fn paint_preset_frame(&mut self, ui: &Ui, screen: Rect, s: f32, labels: [&str; 3]) -> bool {
+        if !self.perf_profile.preset_preview.is_open() {
+            return false;
+        }
+        self.pending = PendingInput::default();
+        self.tab_motion = QamTabMotion::default();
+        self.stop.0 = None;
+        if self.perf_profile.preset_preview.draw(ui, screen, s, labels) {
+            self.block_navigation_activation();
+            ui.ctx().request_repaint();
+        }
+        true
     }
 
     /// Consume a press while a newly selected body lacks an aligned visible
@@ -2405,6 +2432,39 @@ fn preset_preview_back_leaves_drawer_and_blocks_same_drain_confirm() {
 }
 
 #[test]
+fn w18_qam_preset_frame_uses_modal_painter_preserves_parent_and_retires_click() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 720.0));
+    let mut drawer = QuickAccess::new(0.0, Section::Performance);
+    drawer.steam_mode = true;
+    let row = qa_id("perf-armada-profile");
+    let parent = &mut drawer.sections[Section::Performance.index()];
+    parent.focus.current = Some(row);
+    parent.scroll.pos = 115.0;
+    let labels = ["Synthetic Eco", "Synthetic Balanced", "Synthetic Performance"];
+    let click = |pressed| egui::Event::PointerButton {
+        pos: pos2(24.0, 24.0),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let mut normal_frames = 0;
+    drawer.perf_profile.preset_preview.open(1);
+    for events in [vec![], vec![egui::Event::PointerMoved(pos2(24.0, 24.0)), click(true)], vec![click(false)]] {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            if !drawer.paint_preset_frame(ui, screen, 1.0, labels) { normal_frames += 1; }
+        });
+        assert!(!output.shapes.is_empty(), "use the actual dropdown painter");
+        output.textures_delta.clear();
+    }
+    assert_eq!(normal_frames, 0, "outside release is still modal-owned");
+    assert!(!drawer.perf_profile.preset_preview.is_open());
+    assert!(drawer.pending.block_activate);
+    assert_eq!(drawer.active_focus().current, Some(row));
+    assert_eq!(drawer.sections[Section::Performance.index()].scroll.pos, 115.0);
+}
+
+#[test]
 fn preset_preview_return_keeps_the_dedicated_quick_access_close() {
     let edges = [(Press::B, false), (Press::QuickAccess, false)];
     for split in [false, true] {
@@ -2882,23 +2942,6 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         }
     }
     if let Some(wait) = qam_wake_delay(animating, false) { ui.ctx().request_repaint_after(wait); }
-    let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
-        let is_ingame = bp.in_game() || drawer_surface;
-        paint_steam_qam_outer_backdrop(
-            ui.painter(),
-            layout.bounds,
-            layout.panel_rect.left(),
-            s,
-            e,
-            is_ingame,
-            acc_high_contrast,
-        );
-        let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e, is_ingame);
-        (layout.panel_rect, clicked, layout.content_pane)
-    } else {
-        let (panel, clicked) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
-        (panel, clicked, panel)
-    };
     #[cfg(target_os="linux")]
     let editing = drawer.report.owns_input() || drawer.receipt_text_shield || drawer.decky.has_receipt_text()
         || (!drawer.help_active && drawer.decky.editing());
@@ -2926,14 +2969,61 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     if !matches!(drawer.help_visit, HelpVisit::Report { preview: false, .. }) {
         ui.ctx().memory_mut(|m| m.surrender_focus(qa_id("help-draft-edit")));
     }
+    let preset_scope = QamPresetFrameScope {
+        owner: f.app.state.steam_id,
+        launch_epoch: f.app.state.launch_epoch,
+        playing: f.app.state.playing,
+        revision: f.app.state.playing_revision,
+        page_epoch: bp.page_focus_epoch,
+        wake_epoch: current_wake_epoch(),
+        viewport: ui.ctx().viewport_id(),
+    };
     let allow_preset_preview = steam_skin && focused && bp.active && !editing
+        && !drawer.pending.help_back
+        && drawer.preset_frame_scope.is_none_or(|previous| previous == preset_scope)
         && !drawer.body_input_gate.blocked() && !drawer.protect_decky && !drawer.help_active && drawer.section == Section::Performance
         && drawer.closing.is_none() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
-        && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none();
+        && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none()
+        && !bp.osk_open() && !f.app.exiting
+        && bp.game_gear_menu.is_none() && bp.shortcut_picker.is_none();
     if !allow_preset_preview {
+        if drawer.perf_profile.preset_preview.is_open() || drawer.preset_frame_scope.is_some() {
+            drawer.block_navigation_activation();
+            drawer.pending.preset_back = true;
+        }
         drawer.perf_profile.preset_preview.dismiss();
+        drawer.preset_frame_scope = None;
     }
+    // The modal owns this frame, not merely its input. Do not paint or
+    // register any of the drawer behind the dropdown's own glass. The
+    // opening frame only queues the modal; normal focus and scroll are
+    // still in the drawer when the next fresh input returns to it.
+    if allow_preset_preview && drawer.perf_profile.preset_preview.is_open() {
+        let labels = super::system::armada_power::ArmadaPowerProfile::ALL
+            .map(|preset| preset.label(i18n::language()));
+        if drawer.paint_preset_frame(ui, screen, s, labels) {
+            bp.quick_access = Some(drawer);
+            return;
+        }
+    }
+    let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
+        let is_ingame = bp.in_game() || drawer_surface;
+        paint_steam_qam_outer_backdrop(
+            ui.painter(),
+            layout.bounds,
+            layout.panel_rect.left(),
+            s,
+            e,
+            is_ingame,
+            acc_high_contrast,
+        );
+        let clicked = draw_steam_qam_panel(ui, layout, &palette, s, e, is_ingame);
+        (layout.panel_rect, clicked, layout.content_pane)
+    } else {
+        let (panel, clicked) = drawer_panel(ui, &theme, screen, width, s, e, "bp-qa");
+        (panel, clicked, panel)
+    };
     let preset_owns_frame = drawer.preset_owns_input();
     if outside && !preset_owns_frame && drawer.dismiss_outside(now, focused, editing) {
         if let Some(cue) = drawer.pending_sound.take() {
@@ -3676,7 +3766,7 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         ));
         let visible = active && !close && !animating && ui.is_visible() && ui.opacity() >= 0.99
             && body_clip.is_positive() && body_clip.is_finite() && body_ui.is_rect_visible(body_clip)
-            && bp.page_focus_epoch == motion_epoch && !bp.osk_open()
+            && bp.page_focus_epoch == motion_epoch && !drawer.preset_owns_input() && !bp.osk_open()
             && !bp.pin_modal_open() && !bp.is_lock_screen_active()
             && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
             && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none()
@@ -3740,16 +3830,10 @@ pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
         }
         drawer.receipt_text_shield = false;
     }
-    if allow_preset_preview && drawer.closing.is_none() && drawer.perf_profile.preset_preview.is_open() {
-        let labels = super::system::armada_power::ArmadaPowerProfile::ALL
-            .map(|preset| preset.label(i18n::language()));
-        if drawer.perf_profile.preset_preview.draw(ui, screen, s, labels) {
-            drawer.block_navigation_activation();
-            ui.ctx().request_repaint();
-        }
-    } else if !allow_preset_preview || drawer.closing.is_some() {
+    if !allow_preset_preview || drawer.closing.is_some() {
         drawer.perf_profile.preset_preview.dismiss();
     }
+    drawer.preset_frame_scope = drawer.perf_profile.preset_preview.is_open().then_some(preset_scope);
     if drawer.report.owns_input() {
         let valid = focused && bp.active && !close && !animating && drawer.help_active
             && drawer.closing.is_none() && !body_input_blocked && modal_clear && !f.app.exiting
@@ -6091,6 +6175,24 @@ fn observed_mic_mute(source: Option<&str>, muted: Option<bool>) -> Option<(&str,
     source.filter(|name| !name.is_empty()).zip(muted)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn qam_wifi_radio_readback(
+    c: &super::system::controls::Controls,
+    demo: bool,
+) -> quick_settings::WifiRadioView {
+    use super::system::controls::RadioState;
+    let known = |state| match state {
+        RadioState::On => Some(true),
+        RadioState::Off => Some(false),
+        RadioState::Unknown | RadioState::Unavailable => None,
+    };
+    quick_settings::WifiRadioView::from_readback(
+        known(c.radios.wifi), known(c.radios.airplane_mode),
+        demo || c.unavailable || c.loading, c.pending_radio || c.wifi_busy,
+        c.radios.ssh_active,
+    )
+}
+
 /// Microphone gain is the provider value, not the mute state or a previous
 /// device's cached percentage. Muted gain remains visible and editable;
 /// missing gain must not look like zero or a late successful write.
@@ -6183,6 +6285,8 @@ fn steam_quick_settings_rows(
     );
     let sys = &bp.sys_status;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let wifi_radio = qam_wifi_radio_readback(&sys.controls, f.app.demo);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (
         airplane_mode,
         wifi_enabled,
@@ -6190,10 +6294,13 @@ fn steam_quick_settings_rows(
         can_set_volume,
         can_set_mic,
     ) = (
-        if !sys.controls.unavailable { sys.airplane_mode_is_on() } else { None },
+        if !f.app.demo && !sys.controls.unavailable && !sys.controls.loading {
+            sys.airplane_mode_is_on()
+        } else { None },
         match sys.controls.radios.wifi {
-            super::system::RadioState::On if !sys.controls.unavailable => Some(true),
-            super::system::RadioState::Off if !sys.controls.unavailable => Some(false),
+            super::system::RadioState::On | super::system::RadioState::Off
+                if !f.app.demo && !sys.controls.unavailable && !sys.controls.loading =>
+                Some(wifi_radio.enabled()),
             _ => None,
         },
         accepts_quick_writes && !sys.controls.unavailable && !sys.controls.pending_light
@@ -6271,7 +6378,9 @@ fn steam_quick_settings_rows(
         (
             denied(airplane_mode.is_none() || !matches!(c.radios.airplane_mode, RadioState::On | RadioState::Off),
                 busy, airplane_mode == Some(false) && c.radios.ssh_active),
-            denied(c.wifi_toggle_target().is_none(), busy, wifi_enabled == Some(true) && c.radios.ssh_active),
+            denied(false, busy, wifi_enabled == Some(true) && c.radios.ssh_active)
+                .or_else(|| wifi_radio.disabled_reason())
+                .or_else(|| denied(c.wifi_toggle_target().is_none() || wifi_radio.target().is_none(), false, false)),
             if restricted || c.radios.bluetooth == RadioState::Unavailable { Some(t!("Unavailable")) }
             else if c.pending_radio || c.loading { Some(t!("Busy")) }
             else if bluetooth_enabled.is_none() || !matches!(c.radios.bluetooth, RadioState::On | RadioState::Off) { Some(t!("Unknown")) }
@@ -6487,15 +6596,16 @@ fn steam_quick_settings_rows(
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
                 let controls = &bp.sys_status.controls;
-                // The native radio actuator rechecks identity, pending state and
-                // remote-administration safety. Never select a saved profile,
-                // and never reinterpret an unobserved Wi-Fi state as connected.
-                if !f.app.demo && !f.app.exiting && rows.active
-                    && super::handoff::focused(&ctx)
+                // Intent never selects an access point. Both readback view and
+                // native actuator must authorize this exact real target anew.
+                if accepts_quick_writes && input_clear && rows.active && !ctx.will_discard()
+                    && availability.wifi_disabled.is_none()
+                    && steam_radio_toggle_allowed(!desired, controls.radios.ssh_active)
+                    && qam_wifi_radio_readback(controls, f.app.demo).target() == Some(desired)
                     && controls.wifi_toggle_target() == Some(desired)
                 {
-                    play_sound(bp, f, Cue::Confirm);
                     bp.system.set_wifi(desired, &ctx);
+                    play_sound(bp, f, Cue::Confirm);
                     ctx.request_repaint();
                 }
             }
@@ -7498,6 +7608,77 @@ enum QamNoticeEffect {
     OpenRow { id: u64, index: usize, mark_one: bool },
 }
 
+#[derive(Clone, Copy)]
+struct QamChatPrivacy {
+    requested: bool,
+    // Keep the writable preference distinct from the saved/protected policy.
+    policy_locked: bool,
+}
+
+impl QamChatPrivacy {
+    fn current(requested: bool) -> Self {
+        Self {
+            requested,
+            policy_locked: super::system::notif_rules::live_policy().hide_chat_previews,
+        }
+    }
+
+    fn hidden(self) -> bool { self.requested || self.policy_locked }
+
+    fn hides_preview(self, kind: i32) -> bool { kind == 13 && self.hidden() }
+
+    fn may_change(self) -> bool { !self.policy_locked }
+
+    fn preview(self, kind: i32, reveal: impl FnOnce() -> (&'static str, String)) -> (&'static str, String) {
+        if self.hides_preview(kind) {
+            (icons::CHATS, t!("New chat messages").to_owned())
+        } else {
+            reveal()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct QamNotificationReadScope {
+    owner: SteamId,
+    launch_epoch: u64,
+}
+
+impl QamNotificationReadScope {
+    fn capture(state: &client::State) -> Self {
+        Self { owner: state.steam_id, launch_epoch: state.launch_epoch }
+    }
+
+    fn current(self, state: &client::State) -> bool {
+        self.owner != 0 && self.launch_epoch != 0
+            && self.owner == state.steam_id && self.launch_epoch == state.launch_epoch
+            && state.notification_live()
+    }
+}
+
+fn qam_notification_read_ready(state: &client::State, id: Option<u64>) -> bool {
+    use client::NotificationReadStatus::{Failed, Unread};
+    matches!(state.notification_read_status(id), Unread | Failed)
+}
+
+fn qam_request_notification_read(
+    f: &mut Frame<'_>, ctx: &egui::Context, scope: QamNotificationReadScope, id: Option<u64>,
+) -> bool {
+    // Client::request_notification_read revalidates the live ticket and
+    // reports actual enqueue. The UI does not send or mutate the inbox directly.
+    !f.app.demo && !f.app.exiting && !ctx.will_discard()
+        && scope.current(&f.app.state) && qam_notification_read_ready(&f.app.state, id)
+        && f.app.client.request_notification_read(&mut f.app.state, id)
+}
+
+fn qam_notification_read_note(state: &client::State, id: Option<u64>) -> Option<&'static str> {
+    match state.notification_read_status(id) {
+        client::NotificationReadStatus::Pending => Some(t!("Busy")),
+        client::NotificationReadStatus::Failed => Some(t!("Readback unavailable")),
+        _ => None,
+    }
+}
+
 /// Revalidate against the account-scoped current snapshot immediately
 /// before reaching the old receiver. The view only supplies typed intent.
 fn qam_notice_effect(
@@ -7514,7 +7695,7 @@ fn qam_notice_effect(
         A::MarkAllRead if activity::mark_all_allowed(
             actor == state.steam_id, state.notification_live(), demo,
             state.notifications.as_ref().map_or(0, |inbox| inbox.unread),
-        ) =>
+        ) && qam_notification_read_ready(state, None) =>
         {
             QamNoticeEffect::MarkAll
         }
@@ -7541,7 +7722,8 @@ fn qam_notice_effect(
             QamNoticeEffect::OpenRow {
                 id,
                 index,
-                mark_one: id != 0 && !notice.read && !demo && state.notification_live(),
+                mark_one: id != 0 && !notice.read && !demo && state.notification_live()
+                    && qam_notification_read_ready(state, Some(id)),
             }
         }
         _ => return None,
@@ -7560,29 +7742,42 @@ fn steam_notification_rows(
     let actor = state.steam_id;
     let data = state.notifications.as_ref();
     let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
+    let privacy = QamChatPrivacy::current(flags.hide_chat_previews);
+    let read_scope = QamNotificationReadScope::capture(state);
     let unread = data.map_or(0, |inbox| inbox.unread);
+    if *preferences_open {
+        if privacy.policy_locked {
+            rows.note(t!("Chat previews are hidden by notification settings."));
+        }
+        if let Some(note) = qam_notification_read_note(state, None) {
+            rows.note(note);
+        }
+    }
     let model = NotificationsModel {
         unread,
-        can_mark_all: activity::mark_all_allowed(actor == state.steam_id, state.notification_live(), f.app.demo, unread),
+        can_mark_all: activity::mark_all_allowed(read_scope.current(state), state.notification_live(), f.app.demo, unread)
+            && qam_notification_read_ready(state, None),
         do_not_disturb: flags.do_not_disturb,
         toast_messages: flags.toast_messages,
-        hide_chat_previews: flags.hide_chat_previews,
+        hide_chat_previews: privacy.hidden(),
         pending_gifts: data.map_or(0, |inbox| inbox.pending_gifts),
         pending_friends: data.map_or(0, |inbox| inbox.pending_friends),
         confirmations: data.map_or(0, |inbox| inbox.confirmations),
         items: data.into_iter().flat_map(|inbox| &inbox.items).take(activity::MAX_NOTIFICATIONS).enumerate()
             .map(|(index, notice)| {
-                let preview_text = if flags.hide_chat_previews && notice.kind == 13 {
-                    t!("New chat messages").to_owned()
-                } else {
-                    crate::shell::notification_preview_text(state, notice, flags.hide_chat_previews).1
-                };
+                let (_, preview_text) = privacy.preview(notice.kind, || {
+                    crate::shell::notification_preview_text(state, notice, false)
+                });
+                let age = ui::ago(notice.time);
                 NotificationRowItem {
                     id: notice.id,
                     index,
                     is_chat: notice.kind == 13,
                     preview_text,
-                    age_label: ui::ago(notice.time),
+                    age_label: match qam_notification_read_note(state, Some(notice.id)) {
+                        Some(note) if !notice.read => format!("{age} · {note}"),
+                        _ => age,
+                    },
                     read: notice.read,
                 }
             })
@@ -7597,11 +7792,11 @@ fn steam_notification_rows(
         |ui, id, index, rect| {
             if let Some(notice) = data.and_then(|inbox| activity::matching_notice(
                 actor == state.steam_id, &inbox.items, id, index, |n| n.id,
-            )).filter(|notice| !(flags.hide_chat_previews && notice.kind == 13))
+            )).filter(|notice| !privacy.hides_preview(notice.kind))
             {
-                let (icon, _) = crate::shell::notification_preview_text(state, notice, flags.hide_chat_previews);
+                let (icon, _) = crate::shell::notification_preview_text(state, notice, false);
                 crate::shell::notification_picture_scaled(
-                    ui, theme, state, notice, icon, rect, scale, flags.hide_chat_previews,
+                    ui, theme, state, notice, icon, rect, scale, false,
                 );
             }
         },
@@ -7620,19 +7815,24 @@ fn steam_notification_rows(
             false
         }
         QamNoticeEffect::MarkAll => {
-            play_sound(bp, f, Cue::Confirm);
-            if let Some(cmd) = f.app.state.mark_notification_read(None) {
-                f.app.client.send(cmd);
+            if qam_request_notification_read(f, rows.ui.ctx(), read_scope, None) {
+                play_sound(bp, f, Cue::Confirm);
+                rows.ui.ctx().request_repaint();
             }
             false
         }
         QamNoticeEffect::ToggleDnd | QamNoticeEffect::ToggleChatToast | QamNoticeEffect::TogglePrivacy => {
+            if effect == QamNoticeEffect::TogglePrivacy
+                && (!privacy.may_change() || !QamChatPrivacy::current(privacy.requested).may_change())
+            {
+                return false;
+            }
             {
                 let mut current = shared.lock().unwrap_or_else(|e| e.into_inner());
                 match effect {
                     QamNoticeEffect::ToggleDnd => current.do_not_disturb = !flags.do_not_disturb,
                     QamNoticeEffect::ToggleChatToast => current.toast_messages = !flags.toast_messages,
-                    QamNoticeEffect::TogglePrivacy => current.hide_chat_previews = !flags.hide_chat_previews,
+                    QamNoticeEffect::TogglePrivacy => current.hide_chat_previews = !current.hide_chat_previews,
                     _ => unreachable!(),
                 }
             }
@@ -7663,8 +7863,8 @@ fn steam_notification_rows(
                 f.actions.remove(queued);
                 bp.open(Page::Chat(ChatTarget::Friend(id)), f.now);
             }
-            if mark_one && let Some(cmd) = f.app.state.mark_notification_read(Some(id)) {
-                f.app.client.send(cmd);
+            if mark_one && qam_request_notification_read(f, rows.ui.ctx(), read_scope, Some(id)) {
+                rows.ui.ctx().request_repaint();
             }
             navigated
         }
@@ -7679,6 +7879,7 @@ fn m4_notifications_host_resolves_current_actor_index_permissions_and_summary() 
     let actor = 76561197965010010;
     let mut state = client::State::default();
     state.steam_id = actor;
+    state.launch_epoch = 3;
     state.phase = Phase::LoggedIn;
     state.account = "synthetic-notification-fixture".to_owned();
     state.link = client::Link::Online;
@@ -7690,6 +7891,11 @@ fn m4_notifications_host_resolves_current_actor_index_permissions_and_summary() 
                     model::Notification { id: 8, read: true, ..Default::default() }],
     });
     assert!(state.notification_live());
+    let scope = QamNotificationReadScope::capture(&state);
+    assert!(scope.current(&state));
+    state.launch_epoch += 1;
+    assert!(!scope.current(&state));
+    state.launch_epoch -= 1;
     let row = A::OpenNotification { id: 7, index: 0 };
     let real = |id, index, mark_one| Some(QamNoticeEffect::OpenRow { id, index, mark_one });
     assert_eq!(qam_notice_effect(actor, &state, false, row), real(7, 0, true));
@@ -7727,6 +7933,33 @@ fn m4_notifications_host_resolves_current_actor_index_permissions_and_summary() 
     assert!(!state.notifications.as_ref().unwrap().items[1].read, "the fixture never sends or marks anything");
 }
 
+#[cfg(test)]
+#[test]
+fn w18_qam_chat_privacy_masks_at_the_source_without_building_chat_preview() {
+    use std::cell::Cell;
+    for (requested, policy_locked) in [(true, false), (false, true), (true, true), (false, false)] {
+        let policy = QamChatPrivacy { requested, policy_locked };
+        let built = Cell::new(0);
+        let reveal = || {
+            built.set(built.get() + 1);
+            (icons::CHATS, "synthetic sender only".to_owned())
+        };
+        let (_, label) = policy.preview(13, reveal);
+        assert_eq!(policy.may_change(), !policy_locked);
+        assert_eq!(policy.hides_preview(13), requested || policy_locked);
+        if requested || policy_locked {
+            assert_eq!(built.get(), 0);
+            assert_eq!(label, t!("New chat messages"));
+        } else {
+            assert_eq!(built.get(), 1);
+            assert_eq!(label, "synthetic sender only");
+        }
+        let (_, label) = policy.preview(5, reveal);
+        assert_eq!(label, "synthetic sender only");
+        assert!(!policy.hides_preview(5));
+    }
+}
+
 fn notification_rows(
     rows: &mut DrawerRows<'_>,
     bp: &mut BigPicture,
@@ -7739,14 +7972,20 @@ fn notification_rows(
         return steam_notification_rows(rows, bp, f, preferences_open);
     }
     let unread = f.app.state.notifications.as_ref().map_or(0, |n| n.unread);
+    let read_scope = QamNotificationReadScope::capture(&f.app.state);
     rows.heading(&t!("{n} unread", n = unread));
     rows.gap(4.0);
-    if unread > 0 && !f.app.demo && f.app.state.notification_live() && qa_button(rows, qa_id("mark-all"), icons::CHECK, t!("Mark all as read"), "", false) {
+    if unread > 0 && !f.app.demo && read_scope.current(&f.app.state)
+        && qam_notification_read_ready(&f.app.state, None)
+        && qa_button(rows, qa_id("mark-all"), icons::CHECK, t!("Mark all as read"), "", false)
+        && qam_request_notification_read(f, rows.ui.ctx(), read_scope, None)
+    {
         play_sound(bp, f, Cue::Confirm);
-        if let Some(cmd) = f.app.state.mark_notification_read(None) { f.app.client.send(cmd); }
+        rows.ui.ctx().request_repaint();
     }
     let shared = f.app.shared_flags();
     let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
+    let mut privacy = QamChatPrivacy::current(flags.hide_chat_previews);
     if toggle_row(
         rows,
         steam_skin,
@@ -7782,12 +8021,20 @@ fn notification_rows(
         qa_id("hide-chat-previews"),
         icons::EYE_SLASH,
         t!("Hide chat previews"),
-        flags.hide_chat_previews,
-    ) {
-        shared.lock().unwrap_or_else(|e| e.into_inner()).hide_chat_previews = !flags.hide_chat_previews;
+        privacy.hidden(),
+    ) && privacy.may_change() && QamChatPrivacy::current(privacy.requested).may_change() {
+        let requested = {
+            let mut current = shared.lock().unwrap_or_else(|e| e.into_inner());
+            current.hide_chat_previews = !current.hide_chat_previews;
+            current.hide_chat_previews
+        };
+        privacy = QamChatPrivacy::current(requested);
         play_sound(bp, f, Cue::Confirm);
         f.app.refresh_popups();
         rows.ui.ctx().request_repaint();
+    }
+    if privacy.policy_locked {
+        rows.note(t!("Chat previews are hidden by notification settings."));
     }
     if qa_button(rows, qa_id("notifications-page"), icons::BELL, t!("Notifications"), icons::CARET_RIGHT, false) {
         play_sound(bp, f, Cue::Confirm);
@@ -7822,7 +8069,9 @@ fn notification_rows(
         let mut mark_read_id: Option<u64> = None;
         let s = rows.s;
         for (idx, n) in data.items.iter().take(15).enumerate() {
-            let (icon, text) = crate::shell::notification_preview_text(&f.app.state, n, flags.hide_chat_previews);
+            let (icon, text) = privacy.preview(n.kind, || {
+                crate::shell::notification_preview_text(&f.app.state, n, false)
+            });
             let rect = rows.next_rect(82.0);
             let (hit, is_steam) = qa_tile(rows, Id::unique(("bp-qa-notification", n.id, idx)), rect);
             if rect.intersects(rows.clip) {
@@ -7835,8 +8084,12 @@ fn notification_rows(
                 };
                 let time_fg = if is_steam && hit.focused { palette.focus_subtext } else { rows.theme.text_faint };
                 let pic = Rect::from_center_size(rect.left_center() + vec2(38.0 * s, 0.0), vec2(50.0 * s, 50.0 * s));
-                crate::shell::notification_picture_scaled(rows.ui, rows.theme, &f.app.state, n, icon, pic, s, flags.hide_chat_previews);
                 let p = rows.ui.painter();
+                if privacy.hides_preview(n.kind) {
+                    p.text(pic.center(), Align2::CENTER_CENTER, icons::CHATS, w::font(20.0 * s), rows.theme.text_dim);
+                } else {
+                    crate::shell::notification_picture_scaled(rows.ui, rows.theme, &f.app.state, n, icon, pic, s, false);
+                }
                 let x = pic.right() + 16.0 * s;
                 let text_w = (rect.right() - x - 26.0 * s).max(40.0);
                 paint::wrapped(
@@ -7874,10 +8127,10 @@ fn notification_rows(
                 }
             }
         }
-        if let Some(id) = mark_read_id {
-            if let Some(cmd) = f.app.state.mark_notification_read(Some(id)) {
-                f.app.client.send(cmd);
-            }
+        if let Some(id) = mark_read_id
+            && qam_request_notification_read(f, rows.ui.ctx(), read_scope, Some(id))
+        {
+            rows.ui.ctx().request_repaint();
         }
         navigated
     } else {

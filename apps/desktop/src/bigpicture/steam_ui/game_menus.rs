@@ -4565,7 +4565,19 @@ fn paint_launch_preview_section_inner(
     (y, action)
 }
 
-type UninstallReview = (model::SteamId, (std::path::PathBuf, std::path::PathBuf), u64);
+#[derive(Clone)]
+struct UninstallReview {
+    scope: Id,
+    shown: u64,
+}
+
+fn uninstall_copy_scope(
+    owner: model::SteamId, login_epoch: impl std::hash::Hash,
+    visit: (u64, u64), game: &model::InstalledGame,
+) -> Id {
+    Id::new(("steam-uninstall-copy", owner, login_epoch, visit, game.app_id,
+        &game.library, &game.install_dir))
+}
 
 fn uninstall_review_key(id: AppId) -> Id {
     Id::unique(("bp-steam-uninstall-review", id))
@@ -4601,28 +4613,28 @@ fn arm_gear_uninstall_for_properties(
 /// A new review is painted inactive, even if Accept opened it.
 fn prepare_uninstall_dialog(
     ctx: &egui::Context, focus: &mut Focus, game: &model::InstalledGame,
-    owner: model::SteamId, cancel_id: Id,
-) -> Option<bool> {
+    scope: Id, cancel_id: Id,
+) -> Option<(bool, Id)> {
     let id = game.app_id;
     let key = uninstall_review_key(id);
     let frame = ctx.cumulative_frame_nr();
-    match ctx.data(|data| data.get_temp::<UninstallReview>(key)) {
-        Some((old_owner, (library, install_dir), shown)) => {
-            if old_owner != owner || library != game.library || install_dir != game.install_dir {
-                return None;
-            }
-            Some(shown < frame && super::super::handoff::focused(ctx))
-        }
+    let (ready, shown) = match ctx.data(|data| data.get_temp::<UninstallReview>(key)) {
+        Some(review) if review.scope == scope => (
+            review.shown < frame && super::super::handoff::focused(ctx), review.shown,
+        ),
+        Some(_) => return None,
         None => {
             ctx.data_mut(|data| {
-                data.insert_temp(key, (owner, (game.library.clone(), game.install_dir.clone()), frame));
+                data.insert_temp(key, UninstallReview { scope, shown: frame });
                 data.remove::<Id>(uninstall_pending_focus_key(id));
             });
             focus.current = Some(cancel_id);
             ctx.request_repaint();
-            Some(false)
+            (false, frame)
         }
-    }
+    };
+    // A reopened review of the same installed copy never reuses its old touch.
+    Some((ready, scope.with(shown)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5071,8 +5083,10 @@ fn draw_properties_inner(
                 id, &name, &ui::bytes(game.size_on_disk), game.install_dir.display().to_string(), locked,
             );
             let ctx = ui.ctx().clone();
-            let Some(ready) = prepare_uninstall_dialog(
-                &ctx, &mut bp.focus, game, f.app.state.steam_id, spec.cancel_id,
+            let scope = uninstall_copy_scope(f.app.state.steam_id, f.app.state.launch_epoch,
+                (bp.page_focus_epoch, bp.page_since.to_bits()), game);
+            let Some((ready, touch_review)) = prepare_uninstall_dialog(
+                &ctx, &mut bp.focus, game, scope, spec.cancel_id,
             ) else {
                 bp.manage.cancel_inline_confirm(&mut bp.focus);
                 bp.preferred = Some(uninst_id);
@@ -5102,8 +5116,9 @@ fn draw_properties_inner(
             let mut modal_ui = menu::clipped_child(ui, screen, screen);
             if !ready { modal_ui.disable(); }
             let wheel = ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
-            let outcome = super::modals::draw_uninstall_confirm_modal(
-                &mut modal_ui, &mut bp.focus, &mut scroll, screen, s, 1.0, f.stick_scroll - wheel, ready, &spec,
+            let outcome = super::modals::draw_scoped_uninstall_confirm_modal(
+                &mut modal_ui, &mut bp.focus, &mut scroll, screen, s, 1.0, f.stick_scroll - wheel,
+                ready, &spec, touch_review,
             );
             // Focus.item can activate offscreen rows. Do not dispatch until the
             // actual focused confirmation is fully in the measured hit viewport.
@@ -8568,10 +8583,11 @@ mod tests {
             ..Default::default()
         }, |ui| {
             bp.focus.begin(ui, dir, accepted);
-            let ready = prepare_uninstall_dialog(ctx, &mut bp.focus, game, owner, spec.cancel_id)
+            let scope = uninstall_copy_scope(owner, 0_u64, (bp.page_focus_epoch, bp.page_since.to_bits()), game);
+            let (ready, review) = prepare_uninstall_dialog(ctx, &mut bp.focus, game, scope, spec.cancel_id)
                 .expect("fixture still identifies the reviewed copy");
-            let outcome = super::super::modals::draw_uninstall_confirm_modal(
-                ui, &mut bp.focus, &mut scroll, screen, 1.0, 1.0, 0.0, ready, &spec,
+            let outcome = super::super::modals::draw_scoped_uninstall_confirm_modal(
+                ui, &mut bp.focus, &mut scroll, screen, 1.0, 1.0, 0.0, ready, &spec, review,
             );
             let intent = uninstall_dialog_intent(outcome, ready, bp.focus.last_dir, locked);
             if intent == UninstallDialogIntent::Submit {
@@ -8626,8 +8642,9 @@ mod tests {
         // Don't probe actual installs; prime only the same app-changed reset.
         bp.manage.refresh_if_needed(id, None, &[], false);
         assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
-        ctx.data_mut(|data| data.insert_temp(uninstall_review_key(id),
-            (owner, (game.library.clone(), game.install_dir.clone()), 0_u64)));
+        ctx.data_mut(|data| data.insert_temp(uninstall_review_key(id), UninstallReview {
+            scope: uninstall_copy_scope(owner, 0_u64, (0, 0), &game), shown: 0,
+        }));
         assert!(arm_gear_uninstall_for_properties(&ctx, &mut bp.manage, owner, id, Some(&game)));
         assert!(bp.manage.confirm_uninstall);
         assert_eq!(bp.manage.property_tab, GamePropertiesTab::InstalledFiles);
@@ -8823,8 +8840,15 @@ mod tests {
             UninstallDialogIntent::Locked);
         let mut swapped = game.clone();
         swapped.library = "w20-fixture-other-library".into();
-        assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, &swapped, 7, cancel), None);
-        assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, &game, 8, cancel), None);
+        let visit = (bp.page_focus_epoch, bp.page_since.to_bits());
+        for (copy, scope) in [
+            (&swapped, uninstall_copy_scope(7, 0_u64, visit, &swapped)),
+            (&game, uninstall_copy_scope(8, 0_u64, visit, &game)),
+            (&game, uninstall_copy_scope(7, 1_u64, visit, &game)),
+            (&game, uninstall_copy_scope(7, 0_u64, (visit.0 + 1, visit.1), &game)),
+        ] {
+            assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, copy, scope, cancel), None);
+        }
         assert!(dispatch.is_empty());
         assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 8, None, true, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
@@ -8967,7 +8991,8 @@ mod tests {
             let a = cached_gear_rows(ui, &model, GearMenuView::Manage);
             let b = cached_gear_rows(ui, &model, GearMenuView::Manage);
             assert!(std::sync::Arc::ptr_eq(&a, &b));
-            assert_eq!(prepare_uninstall_dialog(ui.ctx(), &mut focus, &game, model.steam_account, cancel), Some(false));
+            let scope = uninstall_copy_scope(model.steam_account, 0_u64, (0, 0), &game);
+            assert_eq!(prepare_uninstall_dialog(ui.ctx(), &mut focus, &game, scope, cancel).map(|(ready, _)| ready), Some(false));
             assert_eq!(focus.current, Some(cancel));
         });
         out.textures_delta.clear();
