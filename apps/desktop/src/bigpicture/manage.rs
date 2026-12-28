@@ -167,7 +167,7 @@ pub(crate) fn build_beta_switch_preview(
     })
 }
 
-use crate::builtin::library::{DlcDraftScope,DlcDraft,FrozenDlcReview};
+use crate::builtin::library::{DlcDraftScope,DlcDraft,DlcReviewError,FrozenDlcReview};
 
 pub(crate) fn sync_dlc_draft(bp:&mut BigPicture,f:&Frame,id:AppId,installed:Option<&model::InstalledGame>,
     snap:&crate::builtin::library::GameManageSnapshot,native:bool,frame:u64) {
@@ -194,7 +194,17 @@ pub(crate) fn review_dlc(bp:&mut BigPicture,f:&mut Frame,id:AppId,g:&model::Inst
     let (enabled,disabled)=draft.as_ref().map(|d|(&d.enabled,&d.disabled)).unwrap_or((&snap.enabled_dlc,&snap.disabled_dlc));
     let branch=crate::builtin::library::display_branch(&snap.branch,&bp.manage.installed_build.1);
     let mut preview=build_dlc_change_plan(id,owned,dlcs,&bp.manage.installed_depots,enabled,disabled,branch,g);
-    bp.manage.frozen_dlc=draft.as_ref().and_then(|d|with_library(f.app,f.actions,|lib,cx|lib.freeze_dlc_review(cx,d,g)).flatten());
+    let reviewed=draft.as_ref().and_then(|d|with_library(f.app,f.actions,|lib,cx|lib.freeze_dlc_review(cx,d,g)));
+    bp.manage.frozen_dlc=match reviewed {
+        Some(Ok(frozen))=>Some(frozen),
+        Some(Err(DlcReviewError::Ineligible(id)))=>{
+            let name=dlcs.iter().find(|(dlc,_)| *dlc==id).map(|(_,name)|name.clone())
+                .unwrap_or_else(||format!("{} {}",t!("DLC"),id));
+            notify_locked(bp,f,&format!("{name}: {}",t!("The reviewed content is unavailable. Return to the game and try again.")));
+            None
+        }
+        _=>None,
+    };
     if let Some(frozen)=bp.manage.frozen_dlc.as_ref(){
         // Review counts and byte sums come from exactly the chosen manifests,
         // not all platform/language variants listed in app metadata.
@@ -209,9 +219,37 @@ pub(crate) fn review_dlc(bp:&mut BigPicture,f:&mut Frame,id:AppId,g:&model::Inst
         preview.to_remove=delta(&frozen.installed_depots,&frozen.target_depots);
         preview.add_bytes=preview.to_install.iter().fold(0u64,|sum,d|sum.saturating_add(d.bytes));
         preview.remove_bytes=preview.to_remove.iter().fold(0u64,|sum,d|sum.saturating_add(d.bytes));
+    } else {
+        // An ineligible mixed draft has no partially actionable preview.
+        preview.to_install.clear();
+        preview.to_remove.clear();
+        preview.add_bytes=0;
+        preview.remove_bytes=0;
     }
     preview
 }
+
+pub(crate) fn dlc_review_failed_note() -> &'static str {
+    match i18n::language() {
+        i18n::Lang::English => "Could not verify the DLC list. Nothing was queued.",
+        i18n::Lang::SimplifiedChinese => "无法核验 DLC 清单，未提交任何下载。",
+        i18n::Lang::Russian => "Не удалось проверить список DLC. Загрузки не поставлены в очередь.",
+        i18n::Lang::French => "Impossible de vérifier la liste des DLC. Aucun téléchargement n’a été mis en file d’attente.",
+        i18n::Lang::Spanish => "No se pudo verificar la lista de DLC. No se puso ninguna descarga en cola.",
+    }
+}
+
+pub(crate) fn dlc_preference_only_note(count:usize) -> String {
+    let label=match i18n::language() {
+        i18n::Lang::English => "Preference only (no file changes)",
+        i18n::Lang::SimplifiedChinese => "仅改偏好（不改文件）",
+        i18n::Lang::Russian => "Только настройки (без изменения файлов)",
+        i18n::Lang::French => "Préférences uniquement (sans modifier les fichiers)",
+        i18n::Lang::Spanish => "Solo preferencias (sin cambiar archivos)",
+    };
+    format!("{label}: {count}")
+}
+
 pub(crate) fn confirm_frozen_dlc(bp:&mut BigPicture,f:&mut Frame,g:&model::InstalledGame) -> bool {
     let Some(frozen)=bp.manage.frozen_dlc.clone() else {
         notify_locked(bp,f,t!("The reviewed content is unavailable. Return to the game and try again."));return false;
@@ -223,7 +261,9 @@ pub(crate) fn confirm_frozen_dlc(bp:&mut BigPicture,f:&mut Frame,g:&model::Insta
     if !live {bp.manage.clear_dlc_draft();notify_locked(bp,f,t!("The game or its installation has changed. Return to the game and try again."));return false;}
     let client=f.app.client.clone();
     let result=with_library(f.app,f.actions,|lib,cx|lib.submit_frozen_dlc(cx,&client,&frozen,g));
-    // Transport enqueue is not admission. Preserve the draft until receipt.
+    // Transport enqueue is not admission. A stale/rejected review is disarmed,
+    // but the current visit's draft remains available for correction.
+    if result!=Some(true) { bp.manage.frozen_dlc=None; }
     result==Some(true)
 }
 
@@ -1115,7 +1155,9 @@ impl ManageState {
             return true;
         }
         if let Some(plan) = self.dlc_plan.take() {
-            self.dlc_draft=None;self.frozen_dlc=None;
+            // Dismissing an unavailable review must not discard the user's
+            // mix. A valid Cancel still abandons its unapplied draft.
+            if self.frozen_dlc.take().is_some() { self.dlc_draft=None; }
             let target = Id::unique(("bp-manage-dlc-apply", plan.app_id));
             self.cancel_to(target);
             self.restore_focus = Some(target);
@@ -2667,10 +2709,16 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         }
         if let Some(g) = &installed {
             let dlc_apply_id = Id::unique(("bp-manage-dlc-apply", id));
+            let can_confirm=bp.manage.frozen_dlc.as_ref().is_some_and(FrozenDlcReview::has_choices);
+            let local_only=can_confirm && bp.manage.frozen_dlc.as_ref().is_some_and(|r|!r.has_file_changes());
             let dlc_label = if snap.dlc_pending { t!("Download requested") } else if defer_copy {
                 t!("Busy")
             } else if offline_apply {
                 t!("Go online to apply changes")
+            } else if bp.manage.dlc_plan.is_some() && bp.manage.frozen_dlc.is_none() {
+                t!("Unavailable")
+            } else if local_only {
+                t!("Save")
             } else {
                 t!("Apply DLC changes")
             };
@@ -2714,7 +2762,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                     inner.width(),
                 );
                 py += 26.0 * s;
-                let summary = format!(
+                let mut summary = format!(
                     "{} {} ({}) · {} {} ({})",
                     t!("Install"),
                     plan.to_install.len(),
@@ -2723,6 +2771,12 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                     plan.to_remove.len(),
                     ui::bytes(plan.remove_bytes),
                 );
+                if let Some(frozen)=bp.manage.frozen_dlc.as_ref() {
+                    let count=frozen.preference_only_count();
+                    if count!=0 { summary.push_str(&format!(" · {}",dlc_preference_only_note(count))); }
+                } else if !snap.dlc_pending {
+                    summary=dlc_review_failed_note().into();
+                }
                 paint::line(
                     ui.painter(),
                     pos2(inner.left(), py),
@@ -2805,7 +2859,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                     0.0,
                     Some(icons::DOWNLOAD),
                     dlc_label,
-                    if defer_copy || offline_apply || !plan.has_changes() { Kind::Muted } else { Kind::Primary },
+                    if defer_copy || offline_apply || snap.dlc_pending || !can_confirm { Kind::Muted } else { Kind::Primary },
                     None,
                 );
                 if cancel.activated {
@@ -2816,7 +2870,9 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                         notify_locked(bp, f, busy_message());
                     } else if offline_apply {
                         notify_locked(bp, f, t!("Go online to apply changes"));
-                    } else if !plan.has_changes() {
+                    } else if bp.manage.frozen_dlc.is_none() {
+                        notify_locked(bp, f, dlc_review_failed_note());
+                    } else if !can_confirm {
                         notify_locked(bp, f, t!("No DLC changes to apply."));
                     } else {
                         confirm_frozen_dlc(bp,f,g);
