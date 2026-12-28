@@ -1045,6 +1045,8 @@ pub struct BigPicture {
     controller_property_returns: HashMap<usize, ControllerPropertyReturn>,
     controller_property_pending: Option<ControllerPropertyPending>,
     controller_property_paint: Option<ControllerPropertyPaint>,
+    running_controller_return: Option<menu::RunningControllerOrigin>,
+    running_controller_pending: Option<(menu::RunningControllerOrigin,u64)>,
     // A short placeholder must not clamp a saved reader's scroll to zero.
     news_body_unavailable: bool,
     pub(crate) focus: Focus,
@@ -2830,6 +2832,10 @@ impl BigPicture {
         self.controller_property_returns.clear();
         self.controller_property_pending = None;
         self.controller_property_paint = None;
+        // Global navigation or identity reset invalidates both independent
+        // Controller-origin tickets. Normal Back does not mix their restores.
+        self.running_controller_return=None;
+        self.running_controller_pending=None;
     }
 
     fn sync_controller_property_returns(&mut self, live: Option<(SteamId, u64)>) {
@@ -3278,6 +3284,10 @@ impl BigPicture {
         if !self.try_chat_navigation(page.chat_target()) {
             return;
         }
+        self.running_controller_pending=None;
+        if self.running_controller_return.as_ref().is_some_and(|origin|!origin.next_in_scope(&page)) {
+            self.running_controller_return=None;
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(page, Page::Game(_))
             || (matches!(page, Page::GameManage(_)) && self.page() == Page::Tab(Tab::Home))
@@ -3454,7 +3464,12 @@ impl BigPicture {
             }
             self.remember();
             self.retire_news_entries_from(self.stack.len() - 1);
+            let running_pop=self.running_controller_return.as_ref().is_some_and(|origin|origin.root_child_current(self));
             let popped = self.stack.pop();
+            let running_restore=if running_pop {
+                self.running_controller_return.take().filter(|origin|
+                    popped==Some(Page::Controller(origin.app)) && origin.parent_is_current(self))
+            } else {None};
             // Only a real Controller pop can arm its own direct parent's
             // ticket. Popping inner Properties has a different stack index.
             let restore = self.controller_property_returns.remove(&self.stack.len()).filter(|origin| {
@@ -3466,6 +3481,10 @@ impl BigPicture {
             self.controller_property_pending = restore.map(|origin| ControllerPropertyPending {
                 origin, returned_visit: self.page_focus_epoch, refresh_waited: false,
             });
+            // Only the exact AppRunning-origin Controller pop may remake its
+            // original left drawer. A nested Properties return has its own ticket.
+            self.running_controller_pending=running_restore.filter(|_|self.controller_property_pending.is_none())
+                .map(|origin|(origin,self.page_focus_epoch));
             if matches!(popped, Some(Page::Settings))
                 && !matches!(self.stack.last(), Some(Page::Settings))
                 && let Some(section) = self.qam_return_section.take()
@@ -6748,6 +6767,7 @@ impl BigPicture {
         let launch_menu_input = self.launch_menu_input_block(&ctx);
         let _nav_frame = nav_sound::input_frame(&ctx);
         let now = ctx.input(|i| i.time);
+        let restoring_running_controller=menu::sync_running_controller_return(self,app,&ctx,now);
         self.sync_voice_routes(&app.state, now);
         self.drafts.select(self.stack.last().and_then(Page::chat_target));
         self.poll_clock_sync(&ctx);
@@ -7031,6 +7051,10 @@ impl BigPicture {
             let presses = self.drain_pad_and_keys(&ctx, typing || private_beta_owned);
             presses
         };
+        if restoring_running_controller {
+            // No old child input may be replayed into the fresh drawer.
+            presses.clear();
+        }
 
         if !self.in_game() {
             let qam = self.quick_access.is_some();
