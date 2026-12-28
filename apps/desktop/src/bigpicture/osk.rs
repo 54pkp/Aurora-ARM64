@@ -98,6 +98,80 @@ const EMOJI_PAGE_CAPACITY: usize = 24; // viewport capacity, not inventory size
 const EMOJI_RECENT_CAPACITY: usize = 48;
 pub(super) const EMOJI_TEXT_SYMBOL_CATEGORY: usize = 3;
 const EMOJI_SYMBOL_CATEGORY: usize = 11;
+const EMOJI_OWNED_EMOTICONS: usize = 1;
+const EMOJI_OWNED_STICKERS: usize = 2;
+
+/// Borrowed from the signed-in chat owner for this draw only.
+#[derive(Clone, Copy)]
+pub(super) struct ChatOskAssets<'a> {
+    pub scope: Id,
+    pub inventory: Option<(&'a [String], &'a [String])>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatAssetKind {
+    Emoticon,
+    Sticker,
+}
+
+impl ChatAssetKind {
+    fn category(index: usize) -> Option<Self> {
+        match index {
+            EMOJI_OWNED_EMOTICONS => Some(Self::Emoticon),
+            EMOJI_OWNED_STICKERS => Some(Self::Sticker),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatAssetView<'a> {
+    Unavailable,
+    Unknown,
+    Empty,
+    Invalid,
+    Items(&'a [String]),
+}
+
+impl<'a> ChatAssetView<'a> {
+    fn from_frame(frame: Option<ChatOskAssets<'a>>, kind: ChatAssetKind) -> Self {
+        let Some(frame) = frame else { return Self::Unavailable; };
+        let Some((emoticons, stickers)) = frame.inventory else { return Self::Unknown; };
+        let names = match kind {
+            ChatAssetKind::Emoticon => emoticons,
+            ChatAssetKind::Sticker => stickers,
+        };
+        if names.is_empty() {
+            Self::Empty
+        } else if names.iter().any(|name| !valid_chat_asset_name(name)) {
+            // Never construct a cache URL or draft token from invalid paths.
+            Self::Invalid
+        } else {
+            Self::Items(names)
+        }
+    }
+
+    fn items(self) -> &'a [String] {
+        match self {
+            Self::Items(names) => names,
+            _ => &[],
+        }
+    }
+}
+
+fn valid_chat_asset_name(name: &str) -> bool {
+    (2..=64).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        && name.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn own_inventory_page_direction(delta: egui::Vec2, minimum: f32) -> Option<bool> {
+    // Upward content motion advances the paged grid. Ignore horizontal
+    // gestures, small movements and non-finite input.
+    (delta.x.is_finite() && delta.y.is_finite()
+        && delta.y.abs() >= minimum && delta.y.abs() > delta.x.abs())
+        .then_some(delta.y < 0.0)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct EmojiItem(&'static str, &'static str);
@@ -611,6 +685,8 @@ pub struct OskState {
     steam_extra_entry: Option<Id>,
     steam_emoji_category: usize,
     steam_emoji_page: usize,
+    owned_asset_view: Option<Id>,
+    owned_asset_drag: Option<(Id, Rect, Pos2)>,
     steam_emoji_recent: Vec<EmojiItem>,
     steam_emoji_recent_owner: Option<Id>,
     emoji_learning: bool,
@@ -694,6 +770,8 @@ impl Default for OskState {
             steam_extra_entry: None,
             steam_emoji_category: 0,
             steam_emoji_page: 0,
+            owned_asset_view: None,
+            owned_asset_drag: None,
             steam_emoji_recent: Vec::new(),
             steam_emoji_recent_owner: None,
             emoji_learning: false,
@@ -786,6 +864,7 @@ impl OskState {
         self.pad_holds = [None; 2];
         self.pointer_hold = None;
         self.emoji_pointer_nav = None;
+        self.owned_asset_drag = None;
         self.game_cancel_pointer_pending = false;
         self.confirm_hold = None;
         self.extended_release_fence |= self.extended_popup.is_some();
@@ -968,6 +1047,21 @@ impl OskState {
         self.last_caps.clear();
         self.focus = Focus::default();
         self.focus.current = Some(focus);
+    }
+
+    pub(super) fn sync_owned_asset_view(&mut self, next: Option<Id>) {
+        if self.owned_asset_view == next {
+            return;
+        }
+        self.owned_asset_view = next;
+        self.discard_presses();
+        self.cancel_confirm();
+        self.last_caps.clear();
+        if ChatAssetKind::category(self.steam_emoji_category).is_some() {
+            self.steam_emoji_page = 0;
+            self.focus.current = Some(emoji_category_id(self.steam_emoji_category));
+            self.focus.by_pointer = false;
+        }
     }
 
     fn emoji_items(&self) -> Vec<EmojiItem> {
@@ -1386,6 +1480,8 @@ impl OskState {
 
     /// Clear transient focus so opening the overlay starts at the center home key.
     pub fn reset_focus(&mut self) {
+        self.owned_asset_view = None;
+        self.owned_asset_drag = None;
         self.launcher_caret = LauncherCaretTap::default();
         self.clear_emoji_recent();
         self.emoji_learning = false;
@@ -1397,6 +1493,81 @@ impl OskState {
         self.launcher_motion_settled = false;
         self.reveal_pending = true;
         self.last_caps.clear();
+    }
+}
+
+
+#[cfg(test)]
+mod w35_owned_asset_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_owner_unknown_empty_and_invalid_and_preserves_order() {
+        let scope = Id::unique(("synthetic-chat", 1));
+        let view = |inventory| Some(ChatOskAssets { scope, inventory });
+        let e = ChatAssetKind::Emoticon;
+        let s = ChatAssetKind::Sticker;
+        let names = ["fixture_two".into(), "fixture_one".into()];
+        let stickers = ["Sticker_Fixture".into()];
+        assert_eq!(ChatAssetView::from_frame(None, e), ChatAssetView::Unavailable);
+        assert_eq!(ChatAssetView::from_frame(view(None), s), ChatAssetView::Unknown);
+        assert_eq!(ChatAssetView::from_frame(view(Some((&[], &[]))), e), ChatAssetView::Empty);
+        assert_eq!(ChatAssetView::from_frame(view(Some((&names, &stickers))), e).items(), &names);
+        assert_eq!(ChatAssetView::from_frame(view(Some((&names, &stickers))), s).items(), &stickers);
+        let invalid = ["../fixture".into()];
+        assert_eq!(ChatAssetView::from_frame(view(Some((&invalid, &stickers))), e), ChatAssetView::Invalid);
+        assert_eq!(ChatAssetView::from_frame(view(Some((&invalid, &stickers))), s).items(), &stickers);
+    }
+
+    #[test]
+    fn retires_old_contact_on_account_or_inventory_change() {
+        let mut osk = OskState::default();
+        osk.select_emoji_category(EMOJI_OWNED_EMOTICONS);
+        let prior = Id::unique(("synthetic-owner", 1, "list-a"));
+        let newer = Id::unique(("synthetic-owner", 1, "list-b"));
+        osk.sync_owned_asset_view(Some(prior));
+        osk.steam_emoji_page = 2;
+        osk.owned_asset_drag = Some((prior, Rect::EVERYTHING, pos2(20.0, 20.0)));
+        osk.sync_owned_asset_view(Some(prior));
+        assert_eq!(osk.steam_emoji_page, 2);
+        assert!(osk.owned_asset_drag.is_some());
+        osk.sync_owned_asset_view(Some(newer));
+        assert_eq!(osk.steam_emoji_page, 0);
+        assert_eq!(osk.focus.current, Some(emoji_category_id(EMOJI_OWNED_EMOTICONS)));
+        assert!(osk.owned_asset_drag.is_none());
+        assert!(osk.ignore_pointer_release);
+        osk.sync_owned_asset_view(None);
+        assert_eq!(osk.owned_asset_view, None);
+        assert_eq!(own_inventory_page_direction(vec2(0.0, -40.0), 24.0), Some(true));
+        assert_eq!(own_inventory_page_direction(vec2(0.0, 40.0), 24.0), Some(false));
+        assert_eq!(own_inventory_page_direction(vec2(60.0, 30.0), 24.0), None);
+        assert_eq!(own_inventory_page_direction(vec2(0.0, -5.0), 24.0), None);
+    }
+
+    #[test]
+    fn inserts_one_text_emoticon_without_splitting_unicode_or_existing_token() {
+        let mut osk = OskState::default();
+        for grapheme in ["\u{2764}\u{FE0F}", "\u{1F469}\u{200D}\u{1F4BB}", ":old_fixture:"] {
+            let mut draft = format!("{grapheme}!");
+            osk.caret = 1;
+            assert!(insert_owned_emoticon(&mut osk, &mut draft, "fixture_one"));
+            assert_eq!(draft, format!("{grapheme}:fixture_one:!"));
+        }
+        let mut draft = "hi".to_owned();
+        osk.caret = 2;
+        assert!(insert_owned_emoticon(&mut osk, &mut draft, "fixture_one"));
+        assert_eq!(draft, "hi :fixture_one:");
+        assert!(!insert_owned_emoticon(&mut osk, &mut draft, "../bad"));
+        assert_eq!(draft, "hi :fixture_one:");
+        let mut full = "a".repeat(4095);
+        osk.caret = full.len();
+        assert!(!insert_owned_emoticon(&mut osk, &mut full, "fixture_one"));
+        assert_eq!(full.len(), 4095);
+        assert_eq!(osk.caret, 4095);
+        osk.selected_all = true;
+        assert!(insert_owned_emoticon(&mut osk, &mut full, "fixture_one"));
+        assert_eq!(full, ":fixture_one:");
+        assert!(!osk.selected_all);
     }
 }
 
@@ -1856,6 +2027,41 @@ pub(super) fn insert_text_at_caret_with_linebreaks(
     text.insert_str(byte, &cleaned[..char_to_byte(&cleaned, added)]);
     state.caret = osk_snap_caret(text, state.caret + added);
     true
+}
+
+/// A single validated chat emoticon, never a submit or generic text event.
+pub(super) fn insert_owned_emoticon(state: &mut OskState, text: &mut String, name: &str) -> bool {
+    const LIMIT: usize = 4096; // The existing Big Picture chat draft bound.
+    if !valid_chat_asset_name(name) {
+        return false;
+    }
+    let used = if state.selected_all { 0 } else { text.chars().count() };
+    let mut caret = state.caret.min(used);
+    if !state.selected_all {
+        if let Some((start, end)) = osk_cluster(text, caret, false)
+            && caret > start
+        {
+            caret = end;
+        }
+        // Joined emoji and an existing Steam text token are indivisible.
+        let mut pos = 0;
+        let mut rest = text.as_str();
+        while pos < caret {
+            let Some(ch) = rest.chars().next() else { break; };
+            let size = crate::builtin::chat_render::chat_token_len(rest).unwrap_or(ch.len_utf8());
+            pos += rest[..size].chars().count();
+            rest = &rest[size..];
+        }
+        caret = pos;
+    }
+    // The native chat parser requires a boundary after an ASCII word.
+    let separator = caret > 0 && text.chars().nth(caret - 1).is_some_and(|ch| ch.is_ascii_alphanumeric());
+    if name.len() + 2 + usize::from(separator) > LIMIT.saturating_sub(used) {
+        return false;
+    }
+    let token = format!("{}:{name}:", if separator { " " } else { "" });
+    state.caret = caret;
+    insert_text_at_caret(state, text, &token, Some(LIMIT), false)
 }
 
 /// Delete one character (or one whitespace-delimited word if `word` is true) before `state.caret`.
@@ -2378,6 +2584,7 @@ enum KeyOp {
     EmojiCategory(usize),
     EmojiPage(bool),
     EmojiItem(EmojiItem),
+    OwnedEmoticon(usize),
     ToggleMasterBar,
     ToggleCtrl,
     ToggleAlt,
@@ -3187,14 +3394,42 @@ pub fn draw_overlay(
     go_label: &str,
     input: OskInput,
 ) -> Vec<OverlayAction> {
+    draw_overlay_for_chat(state, ui, t, s, screen, now, go_label, input, None).0
+}
+
+/// The explicit chat caller is the only source of account assets. The result
+/// is separate from generic OSK actions (including Submit and game injection).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_overlay_for_chat<'a>(
+    state: &mut OskState,
+    ui: &Ui,
+    t: &Theme,
+    s: f32,
+    screen: Rect,
+    now: f64,
+    go_label: &str,
+    input: OskInput,
+    assets: Option<ChatOskAssets<'a>>,
+) -> (Vec<OverlayAction>, Option<&'a str>) {
+    let assets = assets.filter(|_| !state.cancel_owner && !state.game_layer_back);
+    let snapshot = assets
+        .filter(|_| state.steam_extra_page == SteamExtraPage::Emoji
+            && ChatAssetKind::category(state.steam_emoji_category).is_some())
+        .map(|a| a.scope.with(a.inventory));
+    state.sync_owned_asset_view(snapshot);
+    let mut picked = None;
     let mut scratch = std::mem::take(&mut state.pass_scratch);
-    let actions = draw_overlay_pass(state, ui, t, s, screen, now, go_label, input, &mut scratch);
+    let actions = draw_overlay_pass(state, ui, t, s, screen, now, go_label, input, assets, &mut picked, &mut scratch);
     // Every exit (including an unarmed pass, popup or page change) returns
     // empty buffers. Only last_caps owns prior layout for focus/navigation.
     scratch.caps.clear();
     scratch.navigation_caps.clear();
     state.pass_scratch = scratch;
-    actions
+    let emoticon = picked.and_then(|index| {
+        let (names, _) = assets?.inventory?;
+        names.get(index).map(String::as_str).filter(|name| valid_chat_asset_name(name))
+    });
+    (actions, emoticon)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3207,6 +3442,8 @@ fn draw_overlay_pass(
     now: f64,
     go_label: &str,
     mut input: OskInput,
+    assets: Option<ChatOskAssets<'_>>,
+    picked: &mut Option<usize>,
     scratch: &mut OskPassScratch,
 ) -> Vec<OverlayAction> {
     let _own_cues = super::nav_sound::mute_generic_focus_cues(ui.ctx());
@@ -3465,7 +3702,7 @@ fn draw_overlay_pass(
             }
             draw_panel(
                 state, panel_ui, t, effective_s, screen, panel, dock_top, key_h, master_h, gap, pad_y, steam_metrics,
-                now, go_label, input, shortcut, armed, physical_draft, passive_offset,
+                now, go_label, input, shortcut, armed, physical_draft, passive_offset, assets, picked,
             )
         })
         .inner
@@ -3525,6 +3762,8 @@ fn draw_panel(
     // The same frame sampled at draw_overlay before controller dispatch.
     physical_draft: bool,
     passive_offset: Option<egui::Vec2>,
+    assets: Option<ChatOskAssets<'_>>,
+    picked: &mut Option<usize>,
 ) -> Vec<OverlayAction> {
     let (grid_left, grid_w, bottom_pad, gap_x) = if let Some(g) = steam_metrics {
         (panel.left() + g.scale, (panel.width() - 4.0 * g.scale).max(0.0), g.bottom, 2.0 * g.scale)
@@ -3904,14 +4143,23 @@ fn draw_panel(
     } else {
         Vec::new()
     };
-    let emoji_page = state.steam_emoji_page.min(
-        emoji_items.len().saturating_sub(1) / EMOJI_PAGE_CAPACITY,
-    );
     let emoji_category = state.steam_emoji_category;
+    let owned_kind = ChatAssetKind::category(emoji_category)
+        .filter(|_| extra_page == SteamExtraPage::Emoji);
+    let owned_view = owned_kind.map(|kind| ChatAssetView::from_frame(assets, kind));
+    let owned_items = owned_view.map_or(&[][..], |view| view.items());
+    let page_count = owned_view.map_or(emoji_items.len(), |_| owned_items.len());
+    let emoji_page = state.steam_emoji_page.min(
+        page_count.saturating_sub(1) / EMOJI_PAGE_CAPACITY,
+    );
     let emoji_start = emoji_page * EMOJI_PAGE_CAPACITY;
     let emoji_prev = emoji_page > 0;
-    let emoji_next = emoji_start + EMOJI_PAGE_CAPACITY < emoji_items.len();
-    let emoji_slice = &emoji_items[emoji_start..emoji_items.len().min(emoji_start + EMOJI_PAGE_CAPACITY)];
+    let emoji_next = emoji_start + EMOJI_PAGE_CAPACITY < page_count;
+    let emoji_slice = emoji_items.get(emoji_start..emoji_items.len().min(emoji_start + EMOJI_PAGE_CAPACITY))
+        .unwrap_or_default();
+    let owned_slice = owned_items.get(emoji_start..owned_items.len().min(emoji_start + EMOJI_PAGE_CAPACITY))
+        .unwrap_or_default();
+    let owned_snapshot = state.owned_asset_view;
 
     // Register & paint calibrated Steam Emoji category bar before creating `push_cap`
     // so `state`, `caps`, `op_triggered`, and `pointer_down_cap` have disjoint borrows.
@@ -3946,10 +4194,28 @@ fn draw_panel(
             focused_category,
             g.scale,
         );
-        if emoji_slice.is_empty() && matches!(emoji_category, 1 | 2) {
-            // Steam-owned emoticons/stickers require their actual owner data;
-            // Unicode surrogates must not pose as available account assets.
-            steam_osk::paint_emoji_unavailable(&panel_ui.painter().with_clip_rect(key_clip), emoji_layout.grid_rect, g.scale);
+        let asset_painter = panel_ui.painter().with_clip_rect(key_clip);
+        match owned_view {
+            Some(ChatAssetView::Unavailable) => {
+                steam_osk::paint_emoji_unavailable(&asset_painter, emoji_layout.grid_rect, g.scale);
+            }
+            Some(ChatAssetView::Unknown) => {
+                steam_osk::paint_owned_asset_notice(&asset_painter, emoji_layout.grid_rect, g.scale,
+                    t!("Steam chat assets not loaded"));
+            }
+            Some(ChatAssetView::Empty) => {
+                let label = if owned_kind == Some(ChatAssetKind::Sticker) {
+                    t!("No owned stickers")
+                } else {
+                    t!("No owned emoticons")
+                };
+                steam_osk::paint_owned_asset_notice(&asset_painter, emoji_layout.grid_rect, g.scale, label);
+            }
+            Some(ChatAssetView::Invalid) => {
+                steam_osk::paint_owned_asset_notice(&asset_painter, emoji_layout.grid_rect, g.scale,
+                    t!("Steam chat assets are unavailable"));
+            }
+            _ => {}
         }
         Some(emoji_layout)
     } else {
@@ -3980,6 +4246,8 @@ fn draw_panel(
     };
 
     let first_key_row_y = y;
+    let owned_grid = steam_emoji_layout.as_ref().filter(|_| !owned_slice.is_empty())
+        .map(|layout| layout.grid_rect);
     let mut painted_steam_emoji_panel = false;
     let home_id = if let Some(emoji_layout) = steam_emoji_layout {
         let row_h = emoji_layout.grid_rect.height() / 3.0;
@@ -4000,6 +4268,35 @@ fn draw_panel(
                     item.id(), rect, item.0, None, None, CapStyle::ExtraCharacter(Some(item.1)),
                     KeyOp::EmojiItem(item), None, None,
                 );
+            }
+        }
+        if let (Some(kind), Some(snapshot)) = (owned_kind, owned_snapshot) {
+            let mut grid = emoji_layout.grid_rect;
+            let sticker = kind == ChatAssetKind::Sticker;
+            if sticker && !owned_slice.is_empty() {
+                let notice_h = (24.0 * s).min(grid.height() / 5.0);
+                let notice = Rect::from_min_max(pos2(grid.left(), grid.bottom() - notice_h), grid.max);
+                steam_osk::paint_owned_asset_notice(panel_ui.painter(), notice, s,
+                    t!("Sticker preview only"));
+                grid.max.y = notice.top();
+            }
+            let owned_row_h = grid.height() / 3.0;
+            for (i, name) in owned_slice.iter().enumerate() {
+                let ri = i / EMOJI_COLS;
+                let ci = i % EMOJI_COLS;
+                let center = pos2(grid.left() + (ci as f32 + 0.5) * col_w,
+                    grid.top() + (ri as f32 + 0.5) * owned_row_h);
+                let rect = Rect::from_center_size(center,
+                    vec2((col_w - gap_x).max(paint::MIN_HIT_TARGET_PX), owned_row_h))
+                    .intersect(grid);
+                if !rect.is_positive() { continue; }
+                let index = emoji_start + i;
+                let id = snapshot.with(("bp-osk-owned-asset", emoji_category, index, name));
+                if !sticker {
+                    push_cap(id, rect, "", None, None, CapStyle::ExtraCharacter(None),
+                        KeyOp::OwnedEmoticon(index), None, None);
+                }
+                steam_osk::paint_owned_asset(&panel_ui, rect, name, sticker, s);
             }
         }
         // Bottom 7-key calibrated Emoji action row (`ABC`, `Space`, `Delete`, `Done`, `◀`, `▶`, `Back/Cancel`).
@@ -4484,6 +4781,40 @@ fn draw_panel(
         i.pointer.button_released(egui::PointerButton::Primary),
     ));
     let pointer_scrolled = osk_pointer_scrolled(&panel_ui);
+    let mut asset_page_turn = None;
+    if let (Some(grid), Some(snapshot)) = (owned_grid, owned_snapshot)
+        && panel_ui.is_enabled() && !popup_at_start && !modifier_transition
+        && panel_ui.ctx().current_pass_index() == 0 && !panel_ui.ctx().will_discard()
+    {
+        let grid = grid.intersect(live_clip);
+        let pointer = panel_ui.input(|i| i.pointer.interact_pos());
+        let contains = grid.is_positive() && panel_ui.rect_contains_pointer(grid);
+        if pointer_scrolled {
+            state.owned_asset_drag = None;
+            if contains {
+                // Raw wheel input is one page request, not a smooth-tail
+                // event that could advance more pages after the edge.
+                let delta = panel_ui.input(|i| i.raw.events.iter().fold(egui::Vec2::ZERO, |sum, event| {
+                    if let egui::Event::MouseWheel { delta, .. } = event { sum + *delta } else { sum }
+                }));
+                asset_page_turn = own_inventory_page_direction(delta, f32::EPSILON);
+            }
+        } else if pressed && !released && contains {
+            state.owned_asset_drag = pointer.map(|pos| (snapshot, grid, pos));
+        } else if released {
+            let capture = state.owned_asset_drag.take();
+            if !pressed && !state.ignore_pointer_release
+                && let (Some((prior, clip, start)), Some(end)) = (capture, pointer)
+                && prior == snapshot && clip == grid && grid.contains(end)
+            {
+                asset_page_turn = own_inventory_page_direction(end - start, 24.0 * s);
+            }
+        } else if !down || pressed {
+            state.owned_asset_drag = None;
+        }
+    } else {
+        state.owned_asset_drag = None;
+    }
     if pointer_scrolled {
         let retiring = pressed || down || released || state.pointer_hold.is_some()
             || state.emoji_pointer_nav.is_some();
@@ -5064,10 +5395,10 @@ fn draw_panel(
         ui.ctx().request_repaint();
         return actions;
     }
-    if let Some(next) = operations.iter().find_map(|&(_, op)| match op {
+    if let Some(next) = asset_page_turn.or_else(|| operations.iter().find_map(|&(_, op)| match op {
         KeyOp::EmojiPage(next) => Some(next),
         _ => None,
-    }) {
+    })) {
         let changed = if next { emoji_next } else { emoji_prev };
         if changed {
             state.steam_emoji_page = if next { emoji_page + 1 } else { emoji_page - 1 };
@@ -5077,6 +5408,26 @@ fn draw_panel(
         }
         state.discard_presses();
         ui.ctx().request_repaint();
+        return actions;
+    }
+    if let Some((id, index)) = operations.iter().find_map(|&(id, op)| match op {
+        KeyOp::OwnedEmoticon(index) => Some((id, index)),
+        _ => None,
+    }) {
+        // This frame may edit the draft once, but never share Submit,
+        // clipboard operations or a second release.
+        if owned_kind == Some(ChatAssetKind::Emoticon)
+            && owned_slice.get(index.saturating_sub(emoji_start)).is_some()
+            && index >= emoji_start && panel_ui.ctx().current_pass_index() == 0
+            && !panel_ui.ctx().will_discard()
+        {
+            state.cancel_preedit();
+            state.discard_presses();
+            state.cancel_confirm();
+            state.key_pop = Some((id, now));
+            *picked = Some(index);
+            ui.ctx().request_repaint();
+        }
         return actions;
     }
     if let Some((id, item)) = operations.iter().find_map(|&(id, op)| match op {
@@ -5175,7 +5526,7 @@ fn draw_panel(
             }
             // Steam page actions are retired before processing edit operations.
             KeyOp::SteamPage(_) => {}
-            KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_) | KeyOp::EmojiItem(_) => {}
+            KeyOp::EmojiCategory(_) | KeyOp::EmojiPage(_) | KeyOp::EmojiItem(_) | KeyOp::OwnedEmoticon(_) => {}
             KeyOp::ToggleMasterBar => {
                 state.master_bar = !state.master_bar;
                 state.reveal_pending = true;

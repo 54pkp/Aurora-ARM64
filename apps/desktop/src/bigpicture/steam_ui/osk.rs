@@ -481,9 +481,43 @@ fn idle_reference_modifier_key(cap: &SteamOskHostKey<'_>, localize: impl Fn(&str
 }
 
 pub(crate) fn paint_emoji_unavailable(p: &Painter, rect: Rect, s: f32) {
+    paint_owned_asset_notice(p, rect, s, t!("Unavailable"));
+}
+
+pub(crate) fn paint_owned_asset_notice(p: &Painter, rect: Rect, s: f32, label: &str) {
     let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
-    p.text(rect.center(), Align2::CENTER_CENTER, t!("Unavailable"),
+    p.text(rect.center(), Align2::CENTER_CENTER, label,
         w::font_medium((16.0 * sanitize_scale(s)).clamp(12.0, 23.0)), Color32::from_white_alpha(184));
+}
+
+/// The host supplies only validated, account-owned names, never raw URLs.
+/// The same managed texture/decode cache as native chat does the loading.
+pub(crate) fn paint_owned_asset(ui: &egui::Ui, rect: Rect, name: &str, sticker: bool, s: f32) {
+    let clip = ui.clip_rect().intersect(rect);
+    if !rect_is_finite(rect) || !clip.is_positive() || !ui.is_visible() {
+        return;
+    }
+    let s = sanitize_scale(s);
+    let painter = ui.painter().with_clip_rect(clip);
+    if sticker {
+        // Passive preview, deliberately not a numeric or synthetic glyph
+        // and not registered as a selectable chat insertion key.
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, Color32::from_white_alpha(16));
+    }
+    let url = if sticker { ui::steam_text::sticker_url(name) }
+        else { ui::steam_text::emoticon_url(name, true) };
+    let inset = (8.0 * s).min(rect.width().min(rect.height()) / 4.0);
+    if !w::paint_contain(ui, rect.shrink(inset), &url, Align2::CENTER_CENTER) {
+        // A concrete owned name remains legible while its art is unavailable.
+        // It never looks like the generic Unicode tab.
+        let label = if sticker { format!("[{name}]") } else { format!(":{name}:") };
+        let caption = Rect::from_center_size(rect.center(),
+            vec2((rect.width() - 2.0 * inset).max(1.0), (24.0 * s).min(rect.height())));
+        painter.rect_filled(caption, paint::radius(3.0 * s), Color32::from_black_alpha(180));
+        paint::line(&painter, caption.center(), Align2::CENTER_CENTER, &label,
+            w::font_medium((14.0 * s).clamp(10.0, 22.0)),
+            Color32::from_white_alpha(226), (caption.width() - 4.0 * s).max(1.0));
+    }
 }
 
 pub(crate) fn paint_emoji_inactive_arrow(p: &Painter, rect: Rect, label: &str, s: f32, colors: &OskSkinColors) {
