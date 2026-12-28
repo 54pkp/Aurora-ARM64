@@ -356,6 +356,18 @@ pub(super) fn play_input_cue(ctx: &egui::Context, cue: Cue, local_enabled: bool)
     local_enabled && current_input(ctx).is_some_and(|input| play_for_input(ctx, cue, input))
 }
 
+/// Generic focus clicks need both the exact drawing viewport's current-pass
+/// owner and compatibility opt-in. Never use play_with_policy's unowned
+/// fallback from a stale overlay/context snapshot. Owned widgets still use
+/// their explicit cue API; the same per-pass mask coalesces both.
+pub(super) fn play_generic_focus_confirm(ctx: &egui::Context) -> bool {
+    let Some(input) = current_input(ctx) else { return false; };
+    if ctx.data(|d| d.get_temp::<PlaybackPolicy>(generic_focus_policy_id())) != Some(input.policy) {
+        return false;
+    }
+    play_for_input(ctx, Cue::Confirm, input)
+}
+
 fn play_for_input(ctx: &egui::Context, cue: Cue, input: InputPolicy) -> bool {
     if !input.policy.allows_playback() || !input.permit.current() { return false; }
     let id = egui::Id::new(("w19-nav-cue-mask", input.viewport));
@@ -1154,6 +1166,37 @@ mod tests {
             }
         });
         assert_eq!(cues, [Cue::Confirm, Cue::TabSwitch, Cue::Confirm, Cue::TabSwitch]);
+    }
+
+    #[test]
+    fn w41_generic_focus_requires_exact_live_draw_owner_and_never_borrows_compatibility_policy() {
+        let owner = egui::Context::default();
+        let other = egui::Context::default();
+        let (_, cues) = record_test_cues(|| {
+            owner.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                let _frame = input_frame(ctx);
+                set_input_policy(ctx, audible());
+                assert!(play_generic_focus_confirm(ctx));
+                assert!(!play_input_cue(ctx, Cue::Confirm, true));
+                clear_input_policy(ctx);
+                // An old compatibility-only snapshot cannot revive it.
+                ctx.data_mut(|d| d.insert_temp(generic_focus_policy_id(), audible()));
+                assert!(!play_generic_focus_confirm(ctx));
+            }).textures_delta.clear();
+            other.run_ui(Default::default(), |ui| {
+                let ctx = ui.ctx();
+                ctx.data_mut(|d| d.insert_temp(generic_focus_policy_id(), audible()));
+                assert!(!play_generic_focus_confirm(ctx));
+                let _frame = input_frame(ctx);
+                set_input_policy(ctx, audible());
+                let mute = mute_generic_focus_cues(ctx);
+                assert!(!play_generic_focus_confirm(ctx));
+                drop(mute);
+                assert!(play_generic_focus_confirm(ctx));
+            }).textures_delta.clear();
+        });
+        assert_eq!(cues, [Cue::Confirm, Cue::Confirm]);
     }
 
     #[test]
