@@ -21,12 +21,61 @@ pub(crate) mod controller_calibration_paint;
 use controller_calibration_paint::controller_deep_bridge::{
     self, CalibrationPage, ConfiguratorPage, DeepPage, PageReadback, PanelLabels, PanelRows,
     ReadbackRow, ReadbackScope, ReadbackValue, SavedConfiguration, SavedConfigurationKey,
-    SavedSelectionKind, SavedSummaryFacts, SavedSummaryLabels,
+    SavedSelectionKind, SavedSummaryFacts, SavedSummaryLabels, RuntimeSummaryLabels,
 };
 const MAX_VISIBLE_PADS: usize = 4;
 const CALIBRATION_READBACK: &str = "calibration-readback";
 const ROUTE_CFG_SUMMARY: &str = "controller.cfg.summary";
 const ROUTE_CAL_LEFT_INPUTS: &str = "controller.cal.linputs";
+const ROUTE_CAL_RIGHT_INPUTS: &str = "controller.cal.rinputs";
+
+pub(crate) use controller_calibration_paint::controller_deep_bridge::{
+    RuntimeActionFacts, RuntimeLayoutFacts,
+};
+
+/// One current editor visit and its exact saved document identity. Login
+/// generations and the chosen install copy are not inferred by the painter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedLayoutOrigin {
+    pub owner: model::SteamId,
+    pub app: AppId,
+    pub visit: u64,
+    pub actor_login: u64,
+    pub login: u64,
+    pub preferences: u64,
+    pub revision: u64,
+    pub root: std::path::PathBuf,
+    pub selected_copy: Option<std::path::PathBuf>,
+    pub choice: client::BindingChoice,
+    pub digest: String,
+}
+
+impl SavedLayoutOrigin {
+    fn scope(&self) -> ReadbackScope {
+        ReadbackScope::Configuration {
+            owner: self.owner, app: self.app, visit: self.visit, revision: self.revision,
+        }
+    }
+}
+
+pub(crate) struct ControllerSavedLayout {
+    pub current: SavedLayoutOrigin,
+    pub source: SavedLayoutOrigin,
+    pub document: client::LayoutDocument,
+    pub runtime: Option<RuntimeLayoutFacts>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ControllerAxesReadback {
+    pub owner: model::SteamId,
+    pub app: AppId,
+    pub visit: u64,
+    pub instance: u32,
+    pub observation: u64,
+    /// Screen coordinates, not calibrated virtual output and not game response.
+    pub left: Option<(f32, f32)>,
+    pub right: Option<(f32, f32)>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ControllerInputPreference {
@@ -53,6 +102,7 @@ pub(crate) struct ControllerQuickSummary {
     pub gyro_mode: &'static str,
     pub action_sets: Vec<String>,
     pub active_action_set: Option<usize>,
+    pub saved_layout: Option<ControllerSavedLayout>,
 }
 
 pub(crate) const OVERVIEW_PADDLES: [&str; 4] = ["L4", "R4", "L5", "R5"];
@@ -315,6 +365,7 @@ fn observed_capability(has_live_input: bool, supported: bool) -> ReadbackValue<'
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn paint_saved_layout_summary_section(
     p: &egui::Painter,
@@ -360,6 +411,56 @@ fn paint_saved_layout_summary_section(
         view, left, width, rows_top, s,
     );
     layout.paint_saved_summary(p, summary, &saved_summary_labels())
+}
+
+
+fn scoped_saved_layout_rows(
+    saved: Option<&ControllerSavedLayout>,
+) -> Vec<(&'static str, String)> {
+    let labels = SavedSummaryLabels { saved_only: t!("Saved"), ..saved_summary_labels() };
+    let Some(saved) = saved else {
+        return labels.display_rows(controller_deep_bridge::SavedSummary::Missing);
+    };
+    let current = &saved.current;
+    let source = &saved.source;
+    if current.login == 0 || current.digest.is_empty() {
+        return labels.display_rows(controller_deep_bridge::SavedSummary::InvalidScope);
+    }
+    let summary = controller_deep_bridge::saved_summary(
+        DeepPage::Configurator(ConfiguratorPage::Summary),
+        &SavedConfigurationKey {
+            scope: current.scope(), origin: current, choice: &current.choice,
+            kind: saved_selection_kind(&current.choice),
+        },
+        Some(&SavedConfiguration {
+            key: SavedConfigurationKey {
+                scope: source.scope(), origin: source, choice: &source.choice,
+                kind: saved_selection_kind(&source.choice),
+            },
+            document: &saved.document,
+        }),
+        |doc| SavedSummaryFacts {
+            title: doc.title(),
+            native_action_pairs: doc.native_actions().len(),
+            legacy_mapped_controls: doc.legacy_map().0.len(),
+        },
+    );
+    let names = if i18n::language().code() == "zh-CN" {
+        RuntimeSummaryLabels {
+            native_set: "原生输入动作集", native_layers: "原生输入动作层",
+            legacy_set: "旧接口动作集", legacy_layers: "旧接口动作层",
+            virtual_kernel_write: "虚拟手柄内核写入", game_response: "游戏实际响应",
+            empty: t!("None"), observed: "已观测",
+        }
+    } else {
+        RuntimeSummaryLabels {
+            native_set: t!("Native input action set"), native_layers: t!("Native input action layers"),
+            legacy_set: t!("Legacy input action set"), legacy_layers: t!("Legacy input action layers"),
+            virtual_kernel_write: t!("Virtual controller kernel write"), game_response: t!("Game response"),
+            empty: t!("None"), observed: t!("Observed"),
+        }
+    };
+    labels.display_scoped_rows(summary, &names, saved.runtime.as_ref())
 }
 
 fn paint_calibration_deep_section(
@@ -662,7 +763,12 @@ pub(crate) fn draw_controller_overview(
     let target_rows_h = if edit_target { step * (1 + usize::from(model.virtual_face_label.is_some())) as f32 }
         else if model.virtual_target_label.is_some() { 28.0 * s } else { 0.0 };
     let target_h = target_rows_h + target_hint.as_ref().map_or(0.0, |hint| hint.size().y + 8.0 * s);
-    let saved_summary_h = (if section_w < 300.0 * s { 50.0 } else { 42.0 } + 18.0) * s;
+    let saved_rows = scoped_saved_layout_rows(model.quick.as_ref().and_then(|q| q.saved_layout.as_ref())
+        .filter(|saved| saved.current.app == model.app_id));
+    let summary_measure = controller_calibration_paint::CalibrationReadbackLayout::for_section(
+        view, left, section_w, 0.0, s,
+    );
+    let saved_summary_h = summary_measure.paint_rows(&p.with_clip_rect(Rect::NOTHING), &saved_rows);
     let bottom_layout_h = (100.0 + 44.0 * shown as f32) * s + step * quick_rows as f32
         + target_h + saved_summary_h + actual_quick_h;
     overview_paint::paint_overview_shell(
@@ -808,15 +914,9 @@ pub(crate) fn draw_controller_overview(
         }
     }
 
-    let summary_scope = ReadbackScope::Configuration {
-        owner: 0,
-        app: model.app_id,
-        visit: 0,
-        revision: client::preferences_revision(),
-    };
-    let summary_h = paint_saved_layout_summary_section(
-        &p, view, left, section_w, y, s, summary_scope, &choice, None,
-    );
+    let summary_h = controller_calibration_paint::CalibrationReadbackLayout::for_section(
+        view, left, section_w, y, s,
+    ).paint_rows(&p, &saved_rows);
     let total_h = (y - top + summary_h).max(layout.top_h + bottom_layout_h);
 
     (total_h, intent)
@@ -856,9 +956,10 @@ fn calibration_rows(values: Option<client::PadCalibration>) -> [(&'static str, S
 
 /// Native Steam-skin view of the current global settings. The only emitted
 /// intent is Back. There are no sliders, edit handles, or device callbacks.
-pub(crate) fn draw_calibration_readback(
+pub(crate) fn draw_calibration_with_axes(
     ui: &Ui, focus: &mut Focus, view: Rect, top: f32, scale: f32, app_id: AppId,
     values: Option<client::PadCalibration>,
+    axes: Option<ControllerAxesReadback>,
 ) -> (f32, bool) {
     if !primitives::rect_is_finite(view) || !view.is_positive() || !top.is_finite() {
         return (0.0, false);
@@ -873,22 +974,43 @@ pub(crate) fn draw_calibration_readback(
         Some(icons::CARET_LEFT), t!("Back"), SpButtonKind::Neutral, true, s);
     let rows = calibration_rows(values);
     let _ = layout.paint_rows(&p, &rows);
-    // Global PadCalibration preferences are distinct from a live physical device
-    // calibration observation; keep the device scope unverified until a host proves one.
-    let device_scope = ReadbackScope::Device {
-        owner: 0,
-        app: app_id,
-        visit: 0,
-        instance: 0,
-        observation: 0,
+    // The saved global deadzones above neither select a physical stick nor
+    // prove motion. A fresh scoped sample alone permits drawing its marker.
+    let axes = axes.filter(|a| a.app == app_id
+        && a.owner != 0 && a.visit != 0 && a.instance != 0 && a.observation != 0);
+    let lc = i18n::language().code() == "zh-CN";
+    let left_label = if lc { "左摇杆输入" } else { t!("Left Inputs") };
+    let right_label = if lc { "右摇杆输入" } else { t!("Right Inputs") };
+    let draw_axis = |layout: &controller_calibration_paint::CalibrationReadbackLayout,
+        route, label, reading: Option<(f32, f32)>| {
+        let x = reading.map(|(x, _)| format!("{x:+.3}"));
+        // The printed value is the controller axis (up is positive).
+        let y = reading.map(|(_, y)| format!("{:+.3}", -y));
+        let axis_rows = [
+            ReadbackRow { label, value: if lc { ReadbackValue::Observed("原始轴") }
+                else { ReadbackValue::Observed(t!("Raw axes")) } },
+            ReadbackRow { label: "X",
+                value: x.as_deref().map_or(ReadbackValue::Unknown, ReadbackValue::Observed) },
+            ReadbackRow { label: "Y",
+                value: y.as_deref().map_or(ReadbackValue::Unknown, ReadbackValue::Observed) },
+        ];
+        if let Some(a) = axes {
+            let scope = ReadbackScope::Device {
+                owner: a.owner, app: a.app, visit: a.visit,
+                instance: u64::from(a.instance), observation: a.observation,
+            };
+            paint_calibration_deep_section(&p, layout, route, scope, Some((scope, &axis_rows)))
+        } else {
+            let unavailable = t!("Unknown");
+            layout.paint_rows(&p, &[(label, unavailable), ("X", unavailable), ("Y", unavailable)])
+        }
     };
-    let deep_layout = layout.after_rows(rows.len());
-    let mut total_h = paint_calibration_deep_section(
-        &p, &deep_layout, ROUTE_CAL_LEFT_INPUTS, device_scope, None,
-    );
-    // On full handheld/desktop viewports, render passive concentric deadzone rings
-    // visualizing the saved global left/right deadzone settings (zero fake live stick motion).
-    if let Some(cal) = values
+    let _ = draw_axis(&layout.after_rows(rows.len()), ROUTE_CAL_LEFT_INPUTS,
+        left_label, axes.and_then(|a| a.left));
+    let mut total_h = draw_axis(&layout.after_rows(rows.len() + 3), ROUTE_CAL_RIGHT_INPUTS,
+        right_label, axes.and_then(|a| a.right));
+    if let (Some(cal), Some(sample)) = (values, axes)
+        && (sample.left.is_some() || sample.right.is_some())
         && view.width() >= 900.0 * s
         && view.height() >= 600.0 * s
     {
@@ -900,24 +1022,34 @@ pub(crate) fn draw_calibration_readback(
         let gauge_h = (half_w * (controller_calibration_paint::CALIBRATION_STAGE_H_CSS
             / controller_calibration_paint::CALIBRATION_STAGE_W_CSS))
             .min(controller_calibration_paint::CALIBRATION_STAGE_H_CSS * s);
-        for (idx, (side, dz_frac)) in [
-            (controller_calibration_paint::StickCalibrationSide::Left, cal.left_deadzone),
-            (controller_calibration_paint::StickCalibrationSide::Right, cal.right_deadzone),
+        for (idx, (side, dz_frac, reading)) in [
+            (controller_calibration_paint::StickCalibrationSide::Left, cal.left_deadzone, sample.left),
+            (controller_calibration_paint::StickCalibrationSide::Right, cal.right_deadzone, sample.right),
         ]
         .into_iter()
         .enumerate()
         {
+            let Some(stick) = reading else { continue };
+            if !dz_frac.is_finite() || !(0.0..=0.5).contains(&dz_frac) { continue; }
             let stage = Rect::from_min_size(
                 pos2(section_left + idx as f32 * (half_w + gap), gauge_top),
                 vec2(half_w, gauge_h),
             );
             let gauge = controller_calibration_paint::StickDeadzoneGaugeLayout::compute(stage, side, s);
             let raw = controller_calibration_paint::calibration_deadzone_raw_from_fraction(dz_frac);
-            controller_calibration_paint::paint_stick_deadzone_gauge(&p, &gauge, side, raw, (0.0, 0.0));
+            controller_calibration_paint::paint_stick_deadzone_gauge(&p, &gauge, side, raw, stick);
         }
         total_h += gauge_h + 24.0 * s;
     }
     (total_h, close)
+}
+
+#[cfg(test)]
+fn draw_calibration_readback(
+    ui: &Ui, focus: &mut Focus, view: Rect, top: f32, scale: f32, app_id: AppId,
+    values: Option<client::PadCalibration>,
+) -> (f32, bool) {
+    draw_calibration_with_axes(ui, focus, view, top, scale, app_id, values, None)
 }
 
 #[cfg(test)]
@@ -976,7 +1108,7 @@ mod tests {
             quick: Some(ControllerQuickSummary {
                 extended_buttons_enabled: true,
                 rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
-                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(2),
+                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(2), saved_layout: None,
             }),
         };
         for (point, expected) in [
@@ -1055,7 +1187,7 @@ mod tests {
             device_preset_label: None, observed: None, layout_name: "Fixture layout",
             can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
             quick: Some(ControllerQuickSummary { extended_buttons_enabled: true, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
-                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0) }),
+                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0), saved_layout: None, }),
         };
         for (target, expected) in [
             (overview_paddle_id(42, 2, false), Some(Action::OpenPaddle(2, PaddleSource::Binding))),
@@ -1093,7 +1225,7 @@ mod tests {
                 can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false,
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
                     extended_buttons_enabled: enabled, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
-                    gyro_mode: "Off", action_sets: ["Default","Combat","Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0),
+                    gyro_mode: "Off", action_sets: ["Default","Combat","Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0), saved_layout: None,
                 }),
             };
             let ctx = egui::Context::default();
@@ -1212,7 +1344,7 @@ mod tests {
                 focus.begin(ui, None, press);
                 let (height, close) = draw_calibration_readback(ui, &mut focus, view, 0.0, 1.0, 42,
                     Some(client::PadCalibration::default()));
-                assert!(height <= view.height());
+                assert!(height > view.height()); // Both passive sections extend into the scroller.
                 assert_eq!(close, expected);
                 assert!(focus.exists(calibration_back_id(42)));
                 assert!(!focus.exists(calibration_entry_id(42)));
@@ -1398,6 +1530,49 @@ mod tests {
         assert_eq!(denied, vec![t!("Status"), t!("Unavailable")]);
     }
 
+
+    #[test]
+    fn w22_saved_layout_scope_rejects_app_login_copy_revision_and_digest_rotation() {
+        let document = client::LayoutDocument::parse(r#""controller_mappings" {
+            "version" "3" "title" "W22 fixture A" "controller_type" "controller_xboxone"
+        }"#).unwrap();
+        let origin = SavedLayoutOrigin {
+            owner: 76561197960265729, app: 42, visit: 4, actor_login: 5, login: 6,
+            preferences: 7, revision: 8, root: "fixture-root".into(),
+            selected_copy: Some("fixture-copy-a".into()),
+            choice: client::BindingChoice::LocalFile("fixture.vdf".into()),
+            digest: "fixture-canonical-digest".into(),
+        };
+        let mut saved = ControllerSavedLayout { current: origin.clone(), source: origin.clone(),
+            document, runtime: Some(RuntimeLayoutFacts { native: Some(RuntimeActionFacts {
+                set: Some("Fixture Native".into()), layers: vec!["Fixture Layer".into()],
+            }), legacy: None, virtual_kernel_write: true }) };
+        let known = scoped_saved_layout_rows(Some(&saved));
+        assert!(known.iter().any(|(_, value)| value == "W22 fixture A"));
+        assert!(known.iter().any(|(_, value)| value == "Fixture Native"));
+        let none = scoped_saved_layout_rows(None);
+        assert_eq!(none.len(), 1);
+        let changes: [fn(&mut SavedLayoutOrigin); 10] = [
+            |o: &mut SavedLayoutOrigin| o.app += 1,
+            |o: &mut SavedLayoutOrigin| o.visit += 1,
+            |o: &mut SavedLayoutOrigin| o.owner += 1,
+            |o: &mut SavedLayoutOrigin| o.login += 1,
+            |o: &mut SavedLayoutOrigin| o.actor_login += 1,
+            |o: &mut SavedLayoutOrigin| o.preferences += 1,
+            |o: &mut SavedLayoutOrigin| o.revision += 1,
+            |o: &mut SavedLayoutOrigin| o.selected_copy = Some("fixture-copy-b".into()),
+            |o: &mut SavedLayoutOrigin| o.choice = client::BindingChoice::Auto,
+            |o: &mut SavedLayoutOrigin| o.digest.push('b'),
+        ];
+        for alter in changes {
+            saved.current = origin.clone();
+            alter(&mut saved.current);
+            let rows = scoped_saved_layout_rows(Some(&saved));
+            assert_eq!(rows.len(), 1);
+            assert!(!rows.iter().any(|(_, value)| value.contains("Fixture")));
+        }
+    }
+
     #[test]
     fn production_controller_surfaces_use_single_142_scale_at_odin3_130_percent() {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
@@ -1550,7 +1725,13 @@ mod tests {
         let mut focus = Focus::default();
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             focus.begin(ui, None, false);
-            draw_calibration_readback(ui, &mut focus, view, view.top(), 1.42, 42, Some(cal));
+            let top = view.top() - 320.0; // Scroll to the measured long-page bottom.
+            let sample = ControllerAxesReadback {
+                owner: 76561197960265729, app: 42, visit: 4, instance: 7, observation: 12,
+                left: Some((0.25, -0.40)), right: Some((-0.33, 0.10)),
+            };
+            let (_, back) = draw_calibration_with_axes(ui, &mut focus, view, top, 1.42, 42, Some(cal), Some(sample));
+            assert!(!back);
         });
         out.textures_delta.clear();
         let outer_circles = out.shapes.iter().filter(|sh| {

@@ -329,6 +329,8 @@ impl GameControllerConfigStore {
 #[derive(Clone)]
 struct ActionSetContext {
     document: LayoutDocument,
+    digest: String,
+    device: Option<CalDevice>,
     sets: Vec<client::ActionSetSummary>,
     choice: BindingChoice,
     revision: u64,
@@ -369,9 +371,9 @@ impl ActionSetContext {
         use sha2::{Digest, Sha256};
         let digest = format!("{:x}", Sha256::digest(document.write().as_bytes()));
         let mut binding_scope = serde_json::json!({
-            "account": account, "game": scope.game, "choice": saved, "layout_sha256": digest,
+            "account": account, "game": scope.game, "choice": saved, "layout_sha256": &digest,
         });
-        if let Some(d) = device {
+        if let Some(d) = &device {
             binding_scope["device"] = serde_json::json!({
                 "id": d.id, "backend": d.backend, "vendor": d.vendor,
                 "product": d.product, "slot": d.slot, "transport": format!("{:?}", d.transport),
@@ -383,8 +385,8 @@ impl ActionSetContext {
             || (if f.app.state.online() { f.app.state.launch_epoch } else { 0 }) != actor_login
             || f.app.qam_identity_epochs().0 != ui_login || f.app.state.steam_id != scope.owner
             || super::controller_view::selected_installation(bp, f, scope.game) != install { return None; }
-        Some(Self { document, sets, choice: saved.clone(), revision, scope: binding_scope, install, root, preferences,
-            actor_login, ui_login })
+        Some(Self { document, digest, device, sets, choice: saved.clone(), revision, scope: binding_scope, install, root,
+             preferences, actor_login, ui_login })
     }
     fn selectable(&self, index: usize) -> bool {
         self.scope.get("device").is_some()
@@ -2473,6 +2475,147 @@ impl CalPad {
     }
 }
 
+
+/// One source-beat, four raw axes. A UI frame may renew permission to observe,
+/// but only the passive client callback assigns a new observation number.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ReadOnlyStickSample {
+    pub instance: u32,
+    pub observation: u64,
+    pub left: Option<(f32, f32)>,
+    pub right: Option<(f32, f32)>,
+}
+
+struct ReadOnlyStickFeed {
+    permitted_at: std::time::Instant,
+    bound: Option<(String, u32)>,
+    retired: bool,
+    next_observation: u64,
+    sample: Option<(std::time::Instant, ReadOnlyStickSample)>,
+}
+
+impl ReadOnlyStickFeed {
+    fn new(now: std::time::Instant) -> Self {
+        Self { permitted_at: now, bound: None, retired: false, next_observation: 0, sample: None }
+    }
+
+    fn fresh(now: std::time::Instant, then: std::time::Instant) -> bool {
+        now.checked_duration_since(then).is_some_and(|age| age <= CAL_SAMPLE_MAX_AGE)
+    }
+
+    fn revoke(&mut self) {
+        self.sample = None;
+        self.retired = true;
+    }
+
+    fn ingest(
+        &mut self, snapshot: &client::DetectionSnapshot, now: std::time::Instant,
+        generation: impl FnOnce(&str) -> Option<u32>,
+    ) {
+        self.sample = None;
+        if self.retired || !Self::fresh(now, self.permitted_at) {
+            return;
+        }
+        let [pad] = snapshot.controllers.as_slice() else {
+            if self.bound.is_some() { self.revoke(); }
+            return;
+        };
+        let Some(device) = CalDevice::from_pad(pad) else {
+            if self.bound.is_some() { self.revoke(); }
+            return;
+        };
+        let Some(instance) = generation(&device.id).filter(|&g| g != 0) else { return };
+        if self.bound.as_ref().is_some_and(|(id, g)| id != &device.id || *g != instance) {
+            self.revoke();
+            return;
+        }
+        self.bound.get_or_insert((device.id.clone(), instance));
+        let pad = CalPad { device, axes: [pad.live.raw_lx, pad.live.raw_ly, pad.live.raw_rx, pad.live.raw_ry] };
+        let left = pad.stick(cal_paint::StickCalibrationSide::Left);
+        let right = pad.stick(cal_paint::StickCalibrationSide::Right);
+        if left.is_none() && right.is_none() { return; }
+        let Some(observation) = self.next_observation.checked_add(1) else {
+            self.revoke();
+            return;
+        };
+        self.next_observation = observation;
+        self.sample = Some((now, ReadOnlyStickSample { instance, observation, left, right }));
+    }
+
+    fn read(
+        &self, now: std::time::Instant, generation: impl FnOnce(&str) -> Option<u32>,
+    ) -> Option<ReadOnlyStickSample> {
+        if self.retired || !Self::fresh(now, self.permitted_at) { return None; }
+        let (at, sample) = self.sample?;
+        let (id, expected) = self.bound.as_ref()?;
+        (Self::fresh(now, at) && generation(id) == Some(*expected)).then_some(sample)
+    }
+}
+
+type PassiveStickSubscription = Box<dyn Send + Sync>;
+const READ_ONLY_STICKS_ID: &str = "controller-calibration-readonly-sticks";
+
+struct ReadOnlyStickSession {
+    feed: std::sync::Arc<Mutex<ReadOnlyStickFeed>>,
+    _subscription: std::sync::Arc<Mutex<Option<PassiveStickSubscription>>>,
+}
+
+impl ReadOnlyStickSession {
+    fn new() -> Self {
+        use std::sync::Arc;
+        use std::time::Instant;
+        let feed = Arc::new(Mutex::new(ReadOnlyStickFeed::new(Instant::now())));
+        let subscription = Arc::new(Mutex::new(None::<PassiveStickSubscription>));
+        let stop = Arc::downgrade(&subscription);
+        let samples = feed.clone();
+        let guard = client::DetectionSnapshot::observe_inputs(move |snapshot| {
+            let mut feed = samples.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if !ReadOnlyStickFeed::fresh(now, feed.permitted_at) {
+                feed.revoke();
+                drop(feed);
+                if let Some(stop) = stop.upgrade() {
+                    stop.lock().unwrap_or_else(|e| e.into_inner()).take();
+                }
+                return;
+            }
+            feed.ingest(snapshot, now, client::ActionSetSummary::input_action_device_generation);
+        });
+        *subscription.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(guard));
+        Self { feed, _subscription: subscription }
+    }
+}
+
+pub(super) fn clear_read_only_sticks(ui: &egui::Context) {
+    ui.data_mut(|data| data.remove::<std::sync::Arc<ReadOnlyStickSession>>(Id::unique(READ_ONLY_STICKS_ID)));
+}
+
+pub(super) fn read_only_sticks(ui: &egui::Context) -> Option<ReadOnlyStickSample> {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    let id = Id::unique(READ_ONLY_STICKS_ID);
+    let previous = ui.data(|data| data.get_temp::<Arc<ReadOnlyStickSession>>(id));
+    let state = previous.unwrap_or_else(|| {
+        let state = Arc::new(ReadOnlyStickSession::new());
+        ui.data_mut(|data| data.insert_temp(id, state.clone()));
+        state
+    });
+    let mut feed = state.feed.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if !ReadOnlyStickFeed::fresh(now, feed.permitted_at) {
+        feed.revoke();
+        drop(feed);
+        state._subscription.lock().unwrap_or_else(|e| e.into_inner()).take();
+        return None;
+    }
+    feed.permitted_at = now;
+    // Let a quiet-source sample expire on screen even if there is no callback.
+    let reading = feed.read(now, client::ActionSetSummary::input_action_device_generation);
+    drop(feed);
+    ui.request_repaint_after(Duration::from_millis(50));
+    reading
+}
+
 #[derive(Default)]
 struct CalFeed {
     at: Option<std::time::Instant>,
@@ -3820,24 +3963,102 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
         cfg.r5_program.map(|p| p.main.label()).unwrap_or(cfg.back_paddles.r5.as_str()),
     ].map(|binding| preset_action_label(binding).to_owned());
     ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: cfg.gyro_behavior.label(),
-        action_sets: Vec::new(), active_action_set: None,
+        action_sets: Vec::new(), active_action_set: None, saved_layout: None,
     }
 }
 
 /// Explicit owner/document/device-bound overview. The old unscoped caller
 /// truthfully renders Browse Action Sets without fabricated names. The page
 /// owner should call this overload where its authenticated Frame is available.
-pub(super) fn overview_summary_scoped(bp:&BigPicture,f:&Frame,id:AppId)->super::super::steam_ui::controller::ControllerQuickSummary {
-    let mut out=overview_summary(id);
-    if let Some(scope)=visit(bp,f,id) {
-        let saved=client::app_binding(id);
-        if let Some(ctx)=ActionSetContext::read(bp, f, scope,&saved) {
-            let eligible:Vec<_>=(0..ctx.sets.len()).filter(|&i|ctx.selectable(i)).collect();
-            out.action_sets=eligible.iter().map(|&i|summary_caption(&ctx.sets[i].title)).collect();
-            out.active_action_set=ctx.selected(&controller_config(id)).and_then(|i|eligible.iter().position(|&v|v==i));
+pub(super) fn overview_summary_scoped(
+    bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId,
+) -> super::super::steam_ui::controller::ControllerQuickSummary {
+    let mut out = overview_summary(id);
+    if let Some(scope) = visit(bp, f, id) {
+        let saved = client::app_binding(id);
+        if let Some(ctx) = ActionSetContext::read(bp, f, scope, &saved) {
+            let eligible: Vec<_> = (0..ctx.sets.len()).filter(|&i| ctx.selectable(i)).collect();
+            out.action_sets = eligible.iter().map(|&i| summary_caption(&ctx.sets[i].title)).collect();
+            out.active_action_set = ctx.selected(&controller_config(id))
+                .and_then(|i| eligible.iter().position(|&v| v == i));
+            out.saved_layout = saved_layout_readback(bp, ui, f, scope, &ctx);
         }
     }
     out
+}
+
+/// The selection preference / inspected view / runtime publication can all
+/// exist without the current saved file. Reread the actual explicit document
+/// here; never retain the editor's draft, its ACK, or a guessed built-in.
+fn saved_layout_readback(
+    bp: &BigPicture, ui: &Ui, f: &Frame, scope: Visit, ctx: &ActionSetContext,
+) -> Option<super::super::steam_ui::controller::ControllerSavedLayout> {
+    use super::super::steam_ui::controller::{
+        ControllerSavedLayout, RuntimeActionFacts, RuntimeLayoutFacts, SavedLayoutOrigin,
+    };
+    use super::super::system::family_pin::RestrictedSurface;
+    use sha2::{Digest, Sha256};
+    let allowed = || overview_interactive(bp, ui, f, scope.game)
+        && !bp.is_surface_pin_restricted(RestrictedSurface::Settings)
+        && !bp.pin_modal_open() && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+        && visit(bp, f, scope.game) == Some(scope);
+    let make_origin = |install: Option<&super::controller_view::SelectedInstallation>,
+        actor_login, login, preferences, revision, root, choice, digest| SavedLayoutOrigin {
+        owner: scope.owner, app: scope.game, visit: scope.opened, actor_login, login,
+        preferences, revision, root, selected_copy: install.map(|entry| entry.path.clone()),
+        choice, digest,
+    };
+    if !allowed() || ctx.ui_login == 0 || ctx.revision == 0 || ctx.root.as_os_str().is_empty()
+        || !(is_file_layout(&ctx.choice) || matches!(&ctx.choice, BindingChoice::LocalFile(_)))
+    {
+        return None;
+    }
+    let account = model::account_id(scope.owner);
+    let document = client::binding_document(&ctx.choice, &ctx.root, account, scope.game)?;
+    let digest = format!("{:x}", Sha256::digest(document.write().as_bytes()));
+    if digest != ctx.digest || document != ctx.document {
+        return None;
+    }
+    let source = make_origin(ctx.install.as_ref(), ctx.actor_login, ctx.ui_login, ctx.preferences,
+        ctx.revision, ctx.root.clone(), ctx.choice.clone(), digest);
+    let runtime = (ctx.actor_login != 0
+        && bp.playback == super::super::Playback::Steam(scope.game)
+        && f.app.state.playing == Some(scope.game)
+        && f.app.state.playing_revision != 0
+        && f.app.state.launching.is_none()
+        // The signed runtime getter does not expose the launch's install path.
+        // Do not attribute its receipt to a different selectable copy.
+        && ctx.install.is_some()
+        && f.app.local.games.iter().filter(|g| g.app_id == scope.game).take(2).count() == 1)
+        .then(|| {
+            let device = ctx.device.as_ref()?;
+            let generation = client::ActionSetSummary::input_action_device_generation(&device.id)?;
+            let receipt = client::ActionSetSummary::input_action_readout(
+                scope.game, account, ctx.revision, &ctx.digest, generation,
+            )?;
+            let observed = client::poll_controllers();
+            if !matches!(observed.controllers.as_slice(), [pad] if CalDevice::from_pad(pad).as_ref() == Some(device))
+                || client::ActionSetSummary::input_action_device_generation(&device.id) != Some(generation)
+            {
+                return None;
+            }
+            Some(RuntimeLayoutFacts {
+                native: receipt.native.map(|r| RuntimeActionFacts { set: r.set, layers: r.layers }),
+                legacy: receipt.legacy.map(|r| RuntimeActionFacts { set: r.set, layers: r.layers }),
+                virtual_kernel_write: receipt.virtual_output_verified,
+            })
+        }).flatten();
+    let install = super::controller_view::selected_installation(bp, f, scope.game);
+    let current = make_origin(install.as_ref(),
+        if f.app.state.online() { f.app.state.launch_epoch } else { 0 },
+        f.app.qam_identity_epochs().0, client::preferences_revision(),
+        client::ActionSetSummary::selection_revision(scope.game), f.app.local.steam_root.clone(),
+        client::app_binding(scope.game), ctx.digest.clone());
+    if !allowed() || install != ctx.install || source != current {
+        return None;
+    }
+    Some(ControllerSavedLayout { current, source, document, runtime })
 }
 
 /// Target only the values this runtime accepts. Legacy stored values remain untouched
@@ -5796,6 +6017,54 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w22_passive_sticks_use_source_time_and_reject_reconnect_or_ambiguity() {
+        use super::*;
+        use std::time::{Duration, Instant};
+        fn fixture() -> client::DetectedController {
+            client::DetectedController {
+                id: "offline-instance".into(), name: "Offline Pad".into(),
+                family: client::ControllerFamily::Xbox, vendor_id: 1, product_id: 2,
+                connection: client::ConnectionKind::Unknown, slot: Some(0), battery_percent: None,
+                backend: "SDL3", has_rumble: false, has_gyro: false,
+                live: client::LiveInput { raw_lx: 0.25, raw_ly: -0.5, raw_rx: -0.2, raw_ry: 0.9,
+                    ..Default::default() },
+            }
+        }
+        let begin = Instant::now();
+        let stamp = |ms| begin + Duration::from_millis(ms);
+        let mut feed = ReadOnlyStickFeed::new(begin);
+        let mut snapshot = client::DetectionSnapshot {
+            backend: "SDL3", controllers: vec![fixture()], note: None,
+        };
+        let make: fn(&str) -> Option<u32> = |_| Some(31);
+        assert_eq!(feed.read(begin, make), None);
+        feed.ingest(&snapshot, begin, make);
+        let reading = feed.read(begin, make).unwrap();
+        assert_eq!(reading.observation, 1);
+        assert_eq!(reading.left, Some((0.25, 0.5)));
+        assert_eq!(reading.right, Some((-0.2, -0.9)));
+        assert_eq!(feed.read(stamp(500), make), Some(reading));
+        feed.permitted_at = stamp(500); // Repaint did not increment the source generation.
+        assert_eq!(feed.read(stamp(501), make), None);
+        assert_eq!(feed.read(stamp(501), |_| Some(32)), None);
+        snapshot.controllers[0].live.raw_lx = f32::NAN;
+        feed.ingest(&snapshot, stamp(510), make);
+        let partial = feed.read(stamp(510), make).unwrap();
+        assert_eq!(partial.observation, 2);
+        assert_eq!(partial.left, None);
+        assert_eq!(partial.right, reading.right);
+        feed.ingest(&snapshot, stamp(520), |_| Some(32)); // Same printed ID, new physical generation.
+        assert_eq!(feed.read(stamp(520), |_| Some(32)), None);
+        assert!(feed.retired);
+        let mut another = ReadOnlyStickFeed::new(stamp(520));
+        another.ingest(&snapshot, stamp(520), |_| Some(32));
+        snapshot.controllers.push(fixture());
+        another.ingest(&snapshot, stamp(521), |_| panic!("ambiguous device must not resolve"));
+        assert_eq!(another.read(stamp(521), |_| Some(32)), None);
+        assert!(another.retired);
+    }
+
     #[test]
     fn rear15_legacy_default_true_reopen_and_rollback_keep_all_game_bindings() {
         let mut store: GameControllerConfigStore = serde_json::from_str(
