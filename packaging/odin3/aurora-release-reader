@@ -1,0 +1,50 @@
+// Compiled into the ARM64 executable by update_channels/providers.rs. It is
+// not installed as a script, writable sidecar, service or additional tar entry.
+// Only OpenSSL's standard one-shot Ed25519 verifier is used. No private key.
+mod release_signature {
+    use std::ffi::{c_char, c_int, c_uchar, c_void};
+    use std::ptr::{NonNull, null_mut};
+
+    #[link(name = "crypto")]
+    unsafe extern "C" {
+        fn OBJ_sn2nid(name: *const c_char) -> c_int;
+        fn EVP_PKEY_new_raw_public_key(
+            ty: c_int, engine: *mut c_void, key: *const c_uchar, keylen: usize,
+        ) -> *mut c_void;
+        fn EVP_PKEY_free(key: *mut c_void);
+        fn EVP_MD_CTX_new() -> *mut c_void;
+        fn EVP_MD_CTX_free(ctx: *mut c_void);
+        fn EVP_DigestVerifyInit(
+            ctx: *mut c_void, pkctx: *mut *mut c_void, digest: *mut c_void,
+            engine: *mut c_void, key: *mut c_void,
+        ) -> c_int;
+        fn EVP_DigestVerify(
+            ctx: *mut c_void, sig: *const c_uchar, siglen: usize,
+            msg: *const c_uchar, msglen: usize,
+        ) -> c_int;
+    }
+
+    pub(super) fn verify(key: &[u8; 32], payload: &[u8], signature: &[u8; 64]) -> bool {
+        // OpenSSL takes borrowed, length-delimited byte slices. Each allocated
+        // opaque object remains live through verify and is freed exactly once.
+        unsafe {
+            let nid = OBJ_sn2nid(c"ED25519".as_ptr());
+            if nid == 0 { return false; }
+            let Some(key) = NonNull::new(EVP_PKEY_new_raw_public_key(
+                nid, null_mut(), key.as_ptr(), key.len(),
+            )) else { return false; };
+            let valid = if let Some(ctx) = NonNull::new(EVP_MD_CTX_new()) {
+                let result = EVP_DigestVerifyInit(
+                    ctx.as_ptr(), null_mut(), null_mut(), null_mut(), key.as_ptr(),
+                ) == 1 && EVP_DigestVerify(
+                    ctx.as_ptr(), signature.as_ptr(), signature.len(),
+                    payload.as_ptr(), payload.len(),
+                ) == 1;
+                EVP_MD_CTX_free(ctx.as_ptr());
+                result
+            } else { false };
+            EVP_PKEY_free(key.as_ptr());
+            valid
+        }
+    }
+}

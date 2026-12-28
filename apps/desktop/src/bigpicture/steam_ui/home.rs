@@ -3474,7 +3474,9 @@ fn draw_home_friends(
     let (favorites_h, favorite_action) =
         draw_home_friend_favorites(bp, ui, left, top, width, clip, &model.friend_favorites, scale);
     let live_top = top + favorites_h;
-    let (live_h, live_action) = if !model.friends.is_empty() || model.friend_favorites.is_empty() {
+    let (live_h, live_action) = if matches!(model.friend_activity, HomeFriendActivity::Offline) {
+        (paint_lower_empty_notice(ui.painter(), left, live_top, width, t!("Unavailable"), scale), None)
+    } else if !model.friends.is_empty() || model.friend_favorites.is_empty() {
         if let Some(css) = css {
             draw_friends_panel_calibrated(bp, ui, left, live_top, width, clip, model, css, portrait_art)
         } else {
@@ -3634,7 +3636,7 @@ fn draw_friends_panel_calibrated(
 ) -> (f32, Option<HomeAction>) {
     if model.friends.is_empty() {
         return (
-            paint_lower_empty_notice(ui.painter(), left, top, width, t!("No friends online"), css),
+            paint_lower_empty_notice(ui.painter(), left, top, width, if matches!(model.friend_activity, HomeFriendActivity::Offline) { t!("Unavailable") } else { t!("No friends online") }, css),
             None,
         );
     }
@@ -3889,7 +3891,7 @@ fn draw_friends_panel(
 ) -> (f32, Option<HomeAction>) {
     if model.friends.is_empty() {
         return (
-            paint_lower_empty_notice(ui.painter(), left, top, width, t!("No friends online"), s),
+            paint_lower_empty_notice(ui.painter(), left, top, width, if matches!(model.friend_activity, HomeFriendActivity::Offline) { t!("Unavailable") } else { t!("No friends online") }, s),
             None,
         );
     }

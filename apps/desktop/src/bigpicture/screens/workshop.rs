@@ -319,6 +319,7 @@ pub(crate) struct History {
     active_tab: WorkshopTab,
     sort: WorkshopSort,
     catalog_app: AppId,
+    // Private draft; only explicit Submit or Clear may change the query ticket.
     search_text: String,
     submitted_search: String,
     search_osk_open: bool,
@@ -762,6 +763,12 @@ impl History {
         self.sub_total = 0;
         self.sub_items.clear();
         self.sub_receipt = CatalogReceipt::default();
+    }
+
+    /// List UI is labeled only by the term used by its scoped receipt. A
+    /// retained draft is visible in the editor, not in the closed list field.
+    fn displayed_search(&self) -> &str {
+        if self.search_osk_open { &self.search_text } else { &self.submitted_search }
     }
 
     // The two tabs share one committed term, not their page numbers.
@@ -1498,7 +1505,7 @@ fn draw_search_bar(
 ) -> Option<CatalogSearchAction> {
     let s = f.s;
     let row_h = (60.0 * s).max(44.0);
-    let can_clear = !bp.workshop.search_text.is_empty() || !bp.workshop.submitted_search.is_empty();
+    let can_clear = !bp.workshop.displayed_search().is_empty() || !bp.workshop.submitted_search.is_empty();
     let clear_w = if can_clear {
         paint::pill_width(ui, true, t!("Clear"), s) + 12.0 * s
     } else {
@@ -1549,7 +1556,7 @@ fn draw_search_bar(
     let caret = if editing {
         bp.osk.caret
     } else {
-        bp.workshop.search_text.chars().count()
+        bp.workshop.displayed_search().chars().count()
     };
     let field_theme = if active_steam {
         let mut t = f.t.clone();
@@ -1569,7 +1576,7 @@ fn draw_search_bar(
     osk::paint_single_line_field(
         p,
         inner,
-        &bp.workshop.search_text,
+        bp.workshop.displayed_search(),
         t!("Search the Workshop"),
         w::font_semibold(18.0 * s),
         field_theme.as_ref().unwrap_or(&f.t),
@@ -3835,4 +3842,25 @@ mod tests {
         assert!(h.sub_items.is_empty());
         assert!(h.submitted_search.is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ui_w15_workshop_closed_field_cannot_claim_an_unsubmitted_draft() {
+    let mut h = History {
+        owner: 42, catalog_app: 73, search_text: "beta".into(),
+        submitted_search: "alpha".into(), search_osk_open: true, ..Default::default()
+    };
+    assert_eq!(h.displayed_search(), "beta");
+    h.search_osk_open = false;
+    assert_eq!(h.displayed_search(), "alpha");
+    for tab in [WorkshopTab::Browse, WorkshopTab::Subscribed] {
+        assert!(matches!(h.build_query_command(73, tab, "english"),
+            Some(Command::QueryNativeWorkshop { search, .. }) if search == "alpha"));
+    }
+    h.search_osk_open = true;
+    h.apply_catalog_search(CatalogSearchAction::Submit);
+    assert_eq!(h.displayed_search(), "beta");
+    assert!(matches!(h.build_query_command(73, WorkshopTab::Browse, "english"),
+        Some(Command::QueryNativeWorkshop { search, .. }) if search == "beta"));
 }

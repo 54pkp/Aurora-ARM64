@@ -24,6 +24,11 @@ pub(super) fn enabled(ctx: &Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(enabled_key()).unwrap_or(false))
 }
 
+/// Only same selected single-sample drawable pixels can be the current Home underlay.
+fn same_home_buffer(read: u32, draw: u32) -> bool {
+    read == draw && matches!(draw, glow::BACK | glow::FRONT | glow::BACK_LEFT | glow::BACK_RIGHT | glow::FRONT_LEFT | glow::FRONT_RIGHT)
+}
+
 pub(super) fn paint(p: &Painter, bar: Rect) {
     if !enabled(p.ctx())
         || p.opacity() < 0.999
@@ -52,6 +57,8 @@ pub(super) fn paint(p: &Painter, bar: Rect) {
                     || gl
                         .get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING)
                         .is_some()
+                    || !same_home_buffer(gl.get_parameter_i32(glow::READ_BUFFER) as u32,
+                        gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32)
                     || gl.get_parameter_i32(glow::SAMPLES) != 0
                     || gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) < region.width
                 {
@@ -207,6 +214,14 @@ impl Glass {
                 }
                 self.size = [region.width, region.height];
             }
+            // Recheck immediately before sampling; never relocate the read selector
+            // or use a previous frame on split/ambiguous/default multisample buffers.
+            if gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING).is_some()
+                || gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING).is_some()
+                || gl.get_parameter_i32(glow::SAMPLES) != 0
+                || !same_home_buffer(gl.get_parameter_i32(glow::READ_BUFFER) as u32,
+                    gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32)
+            { return; }
             // Copy current, already painted application pixels to a GL texture.
             gl.bind_texture(glow::TEXTURE_2D, Some(source));
             gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, region.width, region.height);
@@ -351,4 +366,13 @@ fn compile(gl: &glow::Context) -> Option<glow::Program> {
             None
         }
     }
+}
+
+#[test]
+fn home_underlay_never_samples_a_different_or_ambiguous_buffer() {
+    assert!(same_home_buffer(glow::BACK, glow::BACK));
+    assert!(!same_home_buffer(glow::FRONT, glow::BACK));
+    assert!(!same_home_buffer(glow::FRONT, glow::NONE));
+    assert!(!same_home_buffer(glow::NONE, glow::NONE));
+    assert!(!same_home_buffer(glow::FRONT_AND_BACK, glow::FRONT_AND_BACK));
 }

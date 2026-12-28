@@ -5,10 +5,46 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// Real identity attested by the same background scan as the capacity/cards.
+/// A mountinfo row alone is insufficient: the verified canonical root and
+/// inode/device retire a replacement even at the same display spelling.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct MountInstance {
+    pub(super) canonical: PathBuf,
+    pub(super) dev: u64,
+    pub(super) inode: u64,
+    pub(super) mount: String,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct VolumeKey {
+    pub(super) root: PathBuf,
+    pub(super) mount: MountInstance,
+    pub(super) receipt: Instant,
+}
+
+impl VolumeKey {
+    pub(super) fn same_instance(&self, other: &Self) -> bool {
+        self.root == other.root && self.mount == other.mount
+    }
+
+    pub(super) fn tab_id(&self) -> Id {
+        Id::unique(("bp-storage-volume-tab", self))
+    }
+}
+
+pub(super) struct VolumeTab {
+    pub(super) key: VolumeKey,
+    pub(super) title: String,
+    pub(super) capacity: String,
+    pub(super) preferred: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ReadOnlyLibrarySelection {
     receipt: Instant,
     root: PathBuf,
+    volume: Option<VolumeKey>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,8 +60,34 @@ impl ReadOnlyLibrarySelection {
         Self {
             receipt,
             root: authoritative_root.to_owned(),
+            volume: None,
         }
     }
+
+    pub(super) fn from_volume(volume: &VolumeKey) -> Self {
+        Self {
+            receipt: volume.receipt,
+            root: volume.root.clone(),
+            volume: Some(volume.clone()),
+        }
+    }
+
+    pub(super) fn volume(&self) -> Option<&VolumeKey> {
+        self.volume.as_ref()
+    }
+
+    pub(super) fn row_key(&self) -> String {
+        match &self.volume {
+            Some(key) => format!("{}-{:x}", entry_key(&self.root), key.tab_id().value()),
+            None => entry_key(&self.root),
+        }
+    }
+
+    pub(super) fn row_id(&self) -> Id {
+        Id::unique(("bp-set-row", STORAGE, self.row_key().as_str()))
+    }
+
+    pub(super) fn receipt(&self) -> Instant { self.receipt }
 
     pub(super) fn root(&self) -> &Path {
         &self.root
@@ -85,6 +147,30 @@ pub(super) fn entry_id(root: &Path) -> Id {
     Id::unique(("bp-set-row", STORAGE, entry_key(root).as_str()))
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct StorageCopyRow {
+    pub(super) volume: ReadOnlyLibrarySelection,
+    pub(super) app_id: model::AppId,
+    pub(super) install_dir: PathBuf,
+}
+
+impl StorageCopyRow {
+    pub(super) fn row_key(&self) -> String {
+        format!("{}-game-{}-{:x}", self.volume.row_key(), self.app_id,
+            Id::unique(&self.install_dir).value())
+    }
+
+    pub(super) fn row_id(&self) -> Id {
+        Id::unique(("bp-set-row", STORAGE, self.row_key().as_str()))
+    }
+
+    pub(super) fn same_card(&self, current: &Self) -> bool {
+        self.app_id == current.app_id && self.install_dir == current.install_dir
+            && self.volume.volume().zip(current.volume.volume())
+                .is_some_and(|(old, new)| old.same_instance(new))
+    }
+}
+
 pub(super) fn back_id() -> Id {
     Id::unique(("bp-storage-details", "back"))
 }
@@ -113,6 +199,7 @@ pub(super) struct DetailView {
 pub(super) struct BodyResult {
     pub next_y: f32,
     pub back: bool,
+    pub manage: bool,
 }
 
 /// A root-page receipt, not an index into a sorted list or stale cache.
@@ -235,9 +322,9 @@ fn volume_segments(values: [Option<u64>; 6], total: u64) -> Vec<(f32, egui::Colo
 pub(super) fn append_observed_rows(
     out: &mut Vec<super::Row>, ctx: &egui::Context, selected: &ReadOnlyLibrarySelection,
     snapshot: VolumeSnapshot<'_>,
-    manage: fn(&mut super::BigPicture, &mut super::Frame, &egui::Context, Instant, &Path, model::AppId),
+    copy_row: fn(&StorageCopyRow) -> super::Act,
 ) -> bool {
-    use super::{Row, act, choice, menu_step};
+    use super::{Row, choice, menu_step};
     use storage_top_apps::RootOrder;
 
     let path = selected.root();
@@ -260,7 +347,7 @@ pub(super) fn append_observed_rows(
         segments: volume_segments(usage.observed, entry.mount_summary.total_bytes),
     });
 
-    let key = sort_id(path).with("root-order");
+    let key = sort_id(path).with(("root-order", selected.volume().map(|k| &k.mount)));
     let order = ctx.data(|d| d.get_temp::<RootOrder>(key)).unwrap_or_default();
     let count = view.games.len();
     let title = format!("{} {count}", t!("Items"));
@@ -281,14 +368,15 @@ pub(super) fn append_observed_rows(
     let mut games = view.games;
     storage_top_apps::sort_volume_games(&mut games, order);
     for game in games {
-        let root = path.to_owned();
-        let receipt = selected.receipt;
-        let id = game.app_id;
+        let Some(copy) = storage_top_apps::unambiguous_copy(entry, game.app_id) else { continue };
+        let target = StorageCopyRow {
+            volume: selected.clone(), app_id: copy.app_id, install_dir: copy.install_dir.clone(),
+        };
         out.push(Row::Button {
-            key: format!("{}-game-{id}", entry_key(path)), icon: icons::DRIVES,
+            key: target.row_key(), icon: icons::DRIVES,
             label: format!("{} · {}", game.name, ui::bytes(game.bytes)),
             danger: false, checked: false,
-            act: act(move |bp, f, ctx| manage(bp, f, ctx, receipt, &root, id)),
+            act: copy_row(&target),
         });
     }
     true
@@ -318,11 +406,22 @@ pub(super) fn observed_view_for_test(
 pub(super) fn draw_observed(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, active: bool,
     selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>,
-    summarize: impl FnOnce(&StorageEntry) -> String,
+    copy: Option<&StorageCopyRow>, can_manage: bool, summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> BodyResult {
+    let copy_valid = copy.is_none_or(|copy| match &snapshot {
+        VolumeSnapshot::Ready { receipt, entries } => selected.resolve(Some(*receipt), entries, |row| row.path.as_path()).ok()
+            .and_then(|entry| storage_top_apps::unambiguous_copy(entry, copy.app_id))
+            .is_some_and(|observed| observed.install_dir == copy.install_dir),
+        _ => false,
+    });
     match observed_detail(selected, snapshot, summarize) {
-        Ok((view, use_)) => draw_detail(ui, focus, clip, origin, s, active, selected.root(), Some(&view), Some(use_), None),
-        Err(issue) => draw_detail(ui, focus, clip, origin, s, active, selected.root(), None, None, Some(issue)),
+        Ok((mut view, use_)) if copy_valid => {
+            if let Some(copy) = copy { view.games.retain(|game| game.app_id == copy.app_id); }
+            draw_detail(ui, focus, clip, origin, s, active, selected.root(), Some(&view),
+                Some(use_), None, copy.filter(|_| can_manage))
+        }
+        Err(issue) => draw_detail(ui, focus, clip, origin, s, active, selected.root(), None, None, Some(issue), None),
+        _ => draw_detail(ui, focus, clip, origin, s, active, selected.root(), None, None, Some(VolumeIssue::Unavailable), None),
     }
 }
 
@@ -391,14 +490,14 @@ fn draw(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32,
     active: bool, requested_root: &Path, view: Option<&DetailView>,
 ) -> BodyResult {
-    draw_detail(ui, focus, clip, origin, s, active, requested_root, view, None, None)
+    draw_detail(ui, focus, clip, origin, s, active, requested_root, view, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_detail(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32,
     active: bool, requested_root: &Path, view: Option<&DetailView>,
-    usage: Option<VolumeUsage>, issue: Option<VolumeIssue>,
+    usage: Option<VolumeUsage>, issue: Option<VolumeIssue>, management: Option<&StorageCopyRow>,
 ) -> BodyResult {
     let span = clip.x_range();
     let clip = clip.intersect(ui.clip_rect());
@@ -408,6 +507,7 @@ fn draw_detail(
     let focus = if active { focus } else { &mut passive };
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let mut y = origin;
+    let mut manage = false;
     let row = |top, height| super::settings_detail_row(span, top, height, s);
     let crumb = row(y, 52.0);
     let hit = primitives::sp_row_action(
@@ -444,6 +544,15 @@ fn draw_detail(
                 primitives::sp_row_info(&painter, rect, t!("Duplicate or unknown entries"), &value, s);
                 y = rect.bottom();
             }
+        }
+        if let Some(copy) = management {
+            let rect = row(y, 52.0);
+            let complete = active && clip.contains_rect(rect);
+            let review = primitives::sp_row_action(ui, focus, copy.row_id().with("review"),
+                rect, if complete { clip } else { Rect::NOTHING }, t!("Manage"),
+                None, Some(icons::CARET_RIGHT), false, s);
+            manage = complete && review.activated && !hit.activated;
+            y = rect.bottom();
         }
         let list_header = row(y, 48.0);
         y = list_header.bottom();
@@ -503,7 +612,7 @@ fn draw_detail(
         primitives::sp_row_info(&painter, rect, t!("Library details"), reason, s);
         y = rect.bottom();
     }
-    BodyResult { next_y: y, back: active && hit.activated }
+    BodyResult { next_y: y, back: active && hit.activated, manage }
 }
 
 #[cfg(test)]
