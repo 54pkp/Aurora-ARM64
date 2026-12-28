@@ -1166,6 +1166,17 @@ pub struct Prefs {
     /// Open an account- and session-scoped screenshot manager at game exit.
     #[serde(default)]
     pub bp_manage_screenshots_after_game: bool,
+    /// Include only the current explicitly authorized game's eligible UI.
+    /// The owner must also match the currently verified account; legacy
+    /// absent/zero owner is never consent.
+    #[serde(default)]
+    pub bp_screenshot_include_ui: bool,
+    #[serde(default)]
+    pub bp_screenshot_include_ui_owner: u64,
+    #[serde(skip)]
+    screenshot_ui_pending: Option<ScreenshotUiEdit>,
+    #[serde(skip)]
+    screenshot_ui_failed: Option<ScreenshotUiEdit>,
     pub bigpicture_swap_ab: bool,
     pub bigpicture_instant_menus: bool,
     pub(crate) display_resolution: DisplayResolutionPrefs,
@@ -1183,6 +1194,109 @@ pub struct Prefs {
     /// User-reordered Decky plugin display order in Aurora (persisted in Aurora's config without overwriting Decky Loader's `settings.json`).
     #[serde(default)]
     pub decky_plugin_order: Vec<String>,
+}
+
+/// Current authenticated owner and login/connection generation. A saved
+/// preference is not capture authorization; ROUTE independently checks all
+/// current-game/overlay/privacy gates on every requested shot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenshotUiScope {
+    owner: u64,
+    epoch: u64,
+    connection: Option<u64>,
+}
+impl ScreenshotUiScope {
+    #[cfg(test)]
+    pub(crate) fn synthetic(owner: u64, epoch: u64, connection: Option<u64>) -> Self {
+        Self { owner, epoch, connection }
+    }
+    pub(crate) fn current(state: &client::State) -> Option<Self> {
+        let owner = crate::offline_ui::session_owner(state)?;
+        (owner != 0 && state.launch_epoch != 0).then_some(Self {
+            owner, epoch: state.launch_epoch, connection: state.connection_attempt,
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScreenshotUiEdit { scope: ScreenshotUiScope, desired: bool }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScreenshotUiView {
+    pub(crate) enabled: bool,
+    pub(crate) pending: Option<bool>,
+    pub(crate) failed: bool,
+    pub(crate) retry: Option<bool>,
+}
+impl Prefs {
+    pub(crate) fn screenshot_ui_view(&self, scope: Option<ScreenshotUiScope>) -> ScreenshotUiView {
+        let Some(scope) = scope else { return ScreenshotUiView::default(); };
+        ScreenshotUiView {
+            enabled: self.bp_screenshot_include_ui && self.bp_screenshot_include_ui_owner == scope.owner
+                && scope.owner != 0,
+            pending: self.screenshot_ui_pending.filter(|p| p.scope == scope).map(|p| p.desired),
+            failed: self.screenshot_ui_failed.is_some_and(|p| p.scope == scope),
+            retry: self.screenshot_ui_failed.filter(|p| p.scope == scope).map(|p| p.desired),
+        }
+    }
+
+    /// Called only after the actual root row's focused/visible input lease
+    /// checks. A pending enable can be explicitly cancelled; disabling
+    /// revokes live permission immediately even if saving later fails.
+    pub(crate) fn request_screenshot_ui(&mut self, scope: ScreenshotUiScope,
+        shown: ScreenshotUiView) -> bool {
+        if scope.owner == 0 || scope.epoch == 0 || self.screenshot_ui_view(Some(scope)) != shown
+            || shown.pending == Some(false)
+        { return false; }
+        let desired = if shown.pending == Some(true) { false }
+            else { shown.retry.unwrap_or(!shown.enabled) };
+        self.bp_screenshot_include_ui = false;
+        self.bp_screenshot_include_ui_owner = 0;
+        self.screenshot_ui_failed = None;
+        self.screenshot_ui_pending = Some(ScreenshotUiEdit { scope, desired });
+        true
+    }
+
+    /// The normal eframe saving path supplies the same storage object and
+    /// exact serialize/get_value readback. It has no durable-flush receipt:
+    /// do not treat this as proof of physical disk persistence. True is only
+    /// exposed after exact current-scope owner + value readback. During this
+    /// synchronous self-borrow the tentative candidate cannot reach ROUTE.
+    fn save_screenshot_ui_transaction(
+        &mut self, current: Option<ScreenshotUiScope>,
+        mut write_read: impl FnMut(&mut Self, bool) -> Option<(bool, u64)>,
+    ) {
+        let request = self.screenshot_ui_pending.take();
+        let valid = request.filter(|p| Some(p.scope) == current);
+        if let Some(request) = request {
+            // Stale edits cannot save an enable under a new login.
+            self.bp_screenshot_include_ui = false;
+            self.bp_screenshot_include_ui_owner = 0;
+            self.screenshot_ui_failed = valid.is_none().then_some(request);
+        }
+        if let Some(edit) = valid {
+            self.bp_screenshot_include_ui = edit.desired;
+            self.bp_screenshot_include_ui_owner = if edit.desired { edit.scope.owner } else { 0 };
+        }
+        let expected = (self.bp_screenshot_include_ui, self.bp_screenshot_include_ui_owner);
+        // A rejected OFF remains off. A later ordinary save can confirm this
+        // safe value, but never retries a failed enable by itself.
+        let verifying_safe_off = valid.is_none() && expected == (false, 0)
+            && self.screenshot_ui_failed.is_some_and(|edit|
+                !edit.desired && Some(edit.scope) == current);
+        let observed = write_read(self, valid.is_some() || verifying_safe_off);
+        if let Some(edit) = valid {
+            if observed == Some(expected) {
+                self.screenshot_ui_failed = None;
+            } else {
+                self.bp_screenshot_include_ui = false;
+                self.bp_screenshot_include_ui_owner = 0;
+                self.screenshot_ui_failed = Some(edit);
+                // One ordinary safe rollback snapshot; not a success claim.
+                let _ = write_read(self, true);
+            }
+        } else if verifying_safe_off && observed == Some((false, 0)) {
+            self.screenshot_ui_failed = None;
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -1442,6 +1556,10 @@ impl Default for Prefs {
             bp_library_sort_revisions: Default::default(),
             bp_library_sort_demo: false,
             bp_manage_screenshots_after_game: false,
+            bp_screenshot_include_ui: false,
+            bp_screenshot_include_ui_owner: 0,
+            screenshot_ui_pending: None,
+            screenshot_ui_failed: None,
             bigpicture_swap_ab: false,
             bigpicture_instant_menus: false,
             display_resolution: DisplayResolutionPrefs::default(),
@@ -4094,6 +4212,10 @@ impl SteamApp {
         let mut startup_scheduler = crate::bigpicture::startup_scheduler::StartupScheduler::new();
         let _ = startup_scheduler.poll_due_tasks(0);
         let mut prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
+        if !prefs.bp_screenshot_include_ui || prefs.bp_screenshot_include_ui_owner == 0 {
+            prefs.bp_screenshot_include_ui = false;
+            prefs.bp_screenshot_include_ui_owner = 0;
+        }
         client::ipc::set_preferred_steam_ui_language(prefs.steam_ui_language.as_deref());
         let cfg_dir = client::store::config_dir();
         // Launch uses the separate bounded cap record, not eframe's old prefs.
@@ -9130,15 +9252,31 @@ impl eframe::App for SteamApp {
         self.refresh_popups();
         self.prefs.steam_profile_ui = self.flags.lock().unwrap().steam_profile_ui;
         self.prefs.ext_data = self.registry.save_all().into_iter().collect();
+        let screenshot_scope = (!self.demo && !self.exiting)
+            .then(|| ScreenshotUiScope::current(&self.state)).flatten();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            let flags = *self.flags.lock().unwrap();
-            self.prefs.with_save_snapshot(flags, client::shaders::precompile(), |prefs| {
-                eframe::set_value(storage, "prefs", prefs);
+        let flags = *self.flags.lock().unwrap();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let precompile = client::shaders::precompile();
+        let screenshot_before = (self.prefs.bp_screenshot_include_ui, self.prefs.bp_screenshot_include_ui_owner);
+        let screenshot_edit = self.prefs.screenshot_ui_pending.is_some();
+        if screenshot_edit { crate::overlay::revoke_pending_screenshot(); }
+        self.prefs.save_screenshot_ui_transaction(screenshot_scope, |prefs, verify| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            prefs.with_save_snapshot(flags, precompile, |snapshot| {
+                eframe::set_value(storage, "prefs", snapshot);
             });
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            eframe::set_value(storage, "prefs", prefs);
+            if verify {
+                eframe::get_value::<Prefs>(storage, "prefs")
+                    .map(|observed| (observed.bp_screenshot_include_ui,
+                        observed.bp_screenshot_include_ui_owner))
+            } else { None }
+        });
+        if screenshot_before != (self.prefs.bp_screenshot_include_ui, self.prefs.bp_screenshot_include_ui_owner) {
+            crate::overlay::revoke_pending_screenshot();
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        eframe::set_value(storage, "prefs", &self.prefs);
         // eframe restores its own "window" entry even with persist_window
         // off; an old maximized one reopened sign-in full screen. Blank it.
         storage.set_string("window", String::new());
@@ -9633,6 +9771,98 @@ mod tests {
         let old: Prefs = serde_json::from_str(r#"{"zoom":1.25}"#).unwrap();
         assert_eq!(old.zoom, 1.25);
         assert_eq!(old.bp_library_sort_names(1001), None);
+    }
+
+    #[derive(Default)]
+    struct ShotPrefMemoryStorage {
+        strings: std::collections::BTreeMap<String, String>,
+        reject: bool,
+    }
+    impl eframe::Storage for ShotPrefMemoryStorage {
+        fn get_string(&self, key: &str) -> Option<String> { self.strings.get(key).cloned() }
+        fn set_string(&mut self, key: &str, value: String) {
+            if !self.reject { self.strings.insert(key.into(), value); }
+        }
+        fn remove_string(&mut self, key: &str) { self.strings.remove(key); }
+        fn flush(&mut self) {}
+    }
+    fn shot_pref_save(prefs: &mut Prefs, storage: &mut ShotPrefMemoryStorage,
+        scope: Option<ScreenshotUiScope>) {
+        prefs.save_screenshot_ui_transaction(scope, |snapshot, verify| {
+            eframe::set_value(storage, "prefs", snapshot);
+            if verify {
+                eframe::get_value::<Prefs>(storage, "prefs").map(|saved|
+                    (saved.bp_screenshot_include_ui, saved.bp_screenshot_include_ui_owner))
+            } else { None }
+        });
+    }
+    #[test]
+    fn w50_shot_pref_legacy_default_owner_bound_real_save_and_safe_failure() {
+        let mut prefs: Prefs = serde_json::from_str("{}").unwrap();
+        let a = ScreenshotUiScope::synthetic(1001, 7, Some(9));
+        let b = ScreenshotUiScope::synthetic(1002, 8, Some(10));
+        assert!(!prefs.bp_screenshot_include_ui);
+        assert_eq!(prefs.bp_screenshot_include_ui_owner, 0);
+        let invalid: Prefs = serde_json::from_str(r#"{"bp_screenshot_include_ui":true}"#).unwrap();
+        assert!(!invalid.screenshot_ui_view(Some(a)).enabled);
+        let visible_off = prefs.screenshot_ui_view(Some(a));
+        assert!(prefs.request_screenshot_ui(a, visible_off));
+        assert!(!prefs.bp_screenshot_include_ui); // never optimistic authorization
+        assert_eq!(prefs.screenshot_ui_view(Some(a)).pending, Some(true));
+        assert!(!prefs.request_screenshot_ui(a, visible_off)); // old A/receipt
+        let mut storage = ShotPrefMemoryStorage::default();
+        shot_pref_save(&mut prefs, &mut storage, Some(a));
+        assert!(prefs.bp_screenshot_include_ui);
+        assert_eq!(prefs.bp_screenshot_include_ui_owner, 1001);
+        assert!(!prefs.screenshot_ui_view(Some(b)).enabled);
+        let restored: Prefs = eframe::get_value(&storage, "prefs").unwrap();
+        assert!(restored.screenshot_ui_view(Some(a)).enabled);
+        assert!(!restored.screenshot_ui_view(Some(b)).enabled);
+        assert_eq!(restored.screenshot_ui_view(Some(a)).pending, None);
+        let visible_on = prefs.screenshot_ui_view(Some(a));
+        assert!(prefs.request_screenshot_ui(a, visible_on));
+        assert!(!prefs.bp_screenshot_include_ui); // revoke immediately
+        assert_eq!(prefs.bp_screenshot_include_ui_owner, 0);
+        storage.reject = true;
+        shot_pref_save(&mut prefs, &mut storage, Some(a));
+        assert!(!prefs.bp_screenshot_include_ui && prefs.screenshot_ui_view(Some(a)).failed);
+        assert_eq!(prefs.screenshot_ui_view(Some(a)).retry, Some(false));
+        assert_eq!(prefs.bp_screenshot_include_ui_owner, 0);
+        // A failed save is not a durable disable claim; next ordinary save
+        // persists live safe OFF once the backing storage accepts again.
+        storage.reject = false;
+        shot_pref_save(&mut prefs, &mut storage, Some(a));
+        assert!(!prefs.screenshot_ui_view(Some(a)).failed);
+        let restored: Prefs = eframe::get_value(&storage, "prefs").unwrap();
+        assert!(!restored.screenshot_ui_view(Some(a)).enabled);
+    }
+
+    #[test]
+    fn w50_shot_pref_pending_enable_rejects_stale_login_and_explicit_cancel() {
+        let mut prefs = Prefs::default();
+        let a = ScreenshotUiScope::synthetic(1001, 7, Some(9));
+        let stale = ScreenshotUiScope::synthetic(1001, 8, Some(10));
+        let mut storage=ShotPrefMemoryStorage::default();
+        let off=prefs.screenshot_ui_view(Some(a));
+        assert!(prefs.request_screenshot_ui(a,off));
+        shot_pref_save(&mut prefs,&mut storage,Some(stale));
+        assert!(!prefs.bp_screenshot_include_ui);
+        assert_eq!(prefs.bp_screenshot_include_ui_owner,0);
+        assert!(!prefs.screenshot_ui_view(Some(stale)).failed);
+        let off=prefs.screenshot_ui_view(Some(stale));
+        assert!(prefs.request_screenshot_ui(stale,off));
+        let pending=prefs.screenshot_ui_view(Some(stale));
+        assert_eq!(pending.pending,Some(true));
+        assert!(prefs.request_screenshot_ui(stale,pending)); // cancel not enable
+        assert_eq!(prefs.screenshot_ui_view(Some(stale)).pending,Some(false));
+        shot_pref_save(&mut prefs,&mut storage,Some(stale));
+        assert!(!prefs.bp_screenshot_include_ui);
+        assert_eq!(prefs.bp_screenshot_include_ui_owner,0);
+        let off=prefs.screenshot_ui_view(Some(stale));
+        assert!(prefs.request_screenshot_ui(stale,off));
+        storage.reject=true;
+        shot_pref_save(&mut prefs,&mut storage,Some(stale));
+        assert!(!prefs.bp_screenshot_include_ui && prefs.screenshot_ui_view(Some(stale)).failed);
     }
 
     #[test]
