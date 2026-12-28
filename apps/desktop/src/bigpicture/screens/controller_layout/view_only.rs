@@ -1,13 +1,16 @@
 //! Isolated M5 View Layout candidate. Host wiring is deliberately separate.
 //! The sheet borrows UI focus and immutable display data only; no editor is reachable.
 
+#[path = "view_device.rs"]
+mod view_device;
+
 use super::{ViewConfig, ViewMenu, ViewVisit, paint, w};
 use crate::bigpicture::{
     focus::{Focus, Place},
     steam_skin::SpPalette,
     steam_ui::{
         controller_overview_paint::configurator as cfg_paint,
-        glyphs::SteamGlyph,
+        glyphs::{self, GlyphStyle, SteamGlyph},
     },
 };
 use crate::odin_resume::InputStamp;
@@ -56,6 +59,9 @@ pub(super) struct ViewLayoutSnapshot {
     wake: Option<InputStamp>,
     choice: BindingChoice,
     rows: Vec<Row>,
+    // Only real saved preview/template/menu content, separate from internal
+    // status diagnostics. Never shown for an unresolved Desktop surface.
+    details: Vec<Row>,
     document: Option<DocumentView>,
 }
 
@@ -91,6 +97,8 @@ struct DocumentView {
     kind: Option<SummaryDeviceKind>,
     controller_type: String,
     groups: Vec<DocumentGroup>,
+    gamepad_groups: Vec<usize>,
+    desktop_group: Option<usize>,
 }
 
 fn binding_caption(value: &str) -> String {
@@ -110,10 +118,21 @@ impl DocumentView {
             "controller_xboxone" | "controller_xbox360" => Some(SummaryDeviceKind::Xbox),
             _ => None,
         };
-        let definitions: std::collections::HashMap<_, _> = mappings.iter()
-            .filter(|(key, _)| key.eq_ignore_ascii_case("group"))
-            .filter_map(|(_, value)| { let group = value.as_obj()?; Some((group.str("id")?, group)) })
-            .collect();
+        let mut definitions = std::collections::HashMap::new();
+        let mut duplicate_ids = std::collections::HashSet::new();
+        for (_, value) in mappings.iter().filter(|(key, _)| key.eq_ignore_ascii_case("group")) {
+            if let Some(group) = value.as_obj() {
+                if let Some(id) = group.str("id") {
+                    if definitions.insert(id, group).is_some() { duplicate_ids.insert(id); }
+                }
+            }
+        }
+        // The strict existing validator verifies base preset machine keys,
+        // duplicate IDs/names/definitions and excludes layers. We never use a
+        // localized caption or title to infer Desktop.
+        let verified = doc.editable_action_sets().ok();
+        let mut desktop_candidates = Vec::new();
+        let mut gamepad_groups = Vec::new();
         let (_, summaries) = client::parse_vdf_summary(&doc.write());
         let mut groups = Vec::new();
         for (index, preset) in mappings.iter().filter(|(key, _)| key.eq_ignore_ascii_case("preset"))
@@ -125,12 +144,15 @@ impl DocumentView {
                 .unwrap_or_else(|| format!("{} {}", t!("Game actions"), index + 1));
             let mut bindings = Vec::new();
             let mut seen = std::collections::HashSet::new();
+            let mut active_proven = preset.iter().filter(|(key,_)|
+                key.eq_ignore_ascii_case("group_source_bindings")).count() == 1;
             for (id, raw) in preset.obj("group_source_bindings").into_iter().flat_map(|o| o.iter()) {
-                if !seen.insert(id) { continue; }
+                if !seen.insert(id) { active_proven = false; continue; }
                 let mut words = raw.as_str().unwrap_or_default().split_whitespace();
-                let Some(source) = words.next() else { continue };
+                let Some(source) = words.next() else { active_proven = false; continue };
                 if words.next() != Some("active") { continue; }
-                let Some(group) = definitions.get(&*id) else { continue; };
+                if duplicate_ids.contains(&*id) || words.next().is_some() { active_proven = false; }
+                let Some(group) = definitions.get(&*id) else { active_proven = false; continue; };
                 if let Some(actions) = group.obj("gameactions") {
                     for (set, action) in actions.iter().filter_map(|(set, v)| Some((set, v.as_str()?))) {
                         bindings.push(DocumentBinding { source: binding_caption(source),
@@ -157,6 +179,15 @@ impl DocumentView {
                     }
                 }
             }
+            let group_index = groups.len();
+            if name.eq_ignore_ascii_case("Desktop") {
+                let unique_base = verified.as_ref().is_some_and(|keys| keys.iter().any(|(key,_)| key == name));
+                let defined = mappings.obj("actions").is_some_and(|actions|
+                    actions.iter().any(|(key,value)| key == name && value.as_obj().is_some()));
+                desktop_candidates.push((group_index, unique_base && defined && active_proven && !bindings.is_empty()));
+            } else {
+                gamepad_groups.push(group_index);
+            }
             groups.push(DocumentGroup { title, bindings });
         }
         // Overrides have their own stored scope, not an invented binding in
@@ -166,12 +197,34 @@ impl DocumentView {
             DocumentBinding { source: source.into(), input: input.into(), label: output.display_label(), control: Some(control) }
         }).collect();
         if !overrides.is_empty() {
+            gamepad_groups.push(groups.len());
             groups.push(DocumentGroup { title: t!("Mappings").into(), bindings: overrides });
         }
         if groups.is_empty() {
+            gamepad_groups.push(0);
             groups.push(DocumentGroup { title: t!("Mappings").into(), bindings: Vec::new() });
         }
-        Self { kind, controller_type, groups }
+        let desktop_group = match desktop_candidates.as_slice() {
+            [(index, true)] => Some(*index),
+            _ => None,
+        };
+        Self { kind, controller_type, groups, gamepad_groups, desktop_group }
+    }
+
+    fn group(&self, selection: ViewSelection) -> Option<&DocumentGroup> {
+        let index = match selection.surface {
+            ViewSurface::Desktop if selection.group == 0 => self.desktop_group?,
+            ViewSurface::Desktop => return None,
+            ViewSurface::Gamepad => *self.gamepad_groups.get(selection.group)?,
+        };
+        self.groups.get(index)
+    }
+
+    fn group_count(&self, surface: ViewSurface) -> usize {
+        match surface {
+            ViewSurface::Desktop => usize::from(self.desktop_group.is_some()),
+            ViewSurface::Gamepad => self.gamepad_groups.len(),
+        }
     }
 }
 
@@ -208,7 +261,7 @@ impl ViewLayoutSnapshot {
         }
         let game_title = game_title.trim();
         let mut out = Self { key: scope.back_id(), wake: scope.wake, choice: saved_choice.clone(), rows: Vec::new(),
-            document: resolved_document.map(DocumentView::from_document) };
+            details: Vec::new(), document: resolved_document.map(DocumentView::from_document) };
         out.section(format!("{} · {}", t!("Local layouts"), t!("Read-only")));
         out.row(if game_title.is_empty() { format!("#{id}") } else { format!("#{id} · {game_title}") });
 
@@ -234,6 +287,7 @@ impl ViewLayoutSnapshot {
             out.row(super::layout_unresolved());
             out.section(t!("Preview"));
         }
+        let document_start = out.rows.len();
         match local_doc {
             None => out.row(super::layout_unresolved()),
             Some(doc) => {
@@ -285,6 +339,11 @@ impl ViewLayoutSnapshot {
             }
         }
 
+        if resolved_document.is_none() && local_doc.is_some() {
+            out.details.push(Row { section: true, text: t!("Preview").into() });
+            out.details.extend(out.rows[document_start..].iter().cloned());
+        }
+        let template_start = out.rows.len();
         out.section(t!("Template"));
         // A saved per-game template and its overrides are different from
         // client::BindingChoice::Template and from a runtime applied VDF.
@@ -309,11 +368,21 @@ impl ViewLayoutSnapshot {
             // described as selected or data from a different game displayed.
             out.row(t!("Unavailable"));
         }
-
+        if stored_template.is_some_and(|tpl| tpl.app_id == id) {
+            out.details.extend(out.rows[template_start..].iter().cloned());
+        }
+        let radial_start = out.rows.len();
         out.section(t!("Radial menu"));
         if let Some(cfg) = cfg { out.virtual_menu(&cfg.radial_menu); } else { out.row(t!("Unknown")); }
+        if cfg.is_some_and(|c| c.radial_menu.enabled && !c.radial_menu.slots.is_empty()) {
+            out.details.extend(out.rows[radial_start..].iter().cloned());
+        }
+        let touch_start = out.rows.len();
         out.section(t!("Touch menu"));
         if let Some(cfg) = cfg { out.virtual_menu(&cfg.touch_menu); } else { out.row(t!("Unknown")); }
+        if cfg.is_some_and(|c| c.touch_menu.enabled && !c.touch_menu.slots.is_empty()) {
+            out.details.extend(out.rows[touch_start..].iter().cloned());
+        }
         Some(out)
     }
 
@@ -322,8 +391,7 @@ impl ViewLayoutSnapshot {
     }
 
     pub(super) fn group_count(&self, selection: ViewSelection) -> usize {
-        if selection.surface == ViewSurface::Desktop { return 0; }
-        self.document.as_ref().map_or(0, |doc| doc.groups.len())
+        self.document.as_ref().map_or(0, |doc| doc.group_count(selection.surface))
     }
 
     pub(super) fn shoulder_target(&self, selection: ViewSelection, delta: isize) -> ViewSelection {
@@ -453,7 +521,183 @@ fn document_callouts(group: &DocumentGroup, device: SummaryDeviceKind) -> [Vec<(
     labels
 }
 
+#[derive(Clone, Copy)]
+enum DeckKey {
+    Cap(&'static str),
+    Glyph(SteamGlyph),
+    Direction(i8, i8),
+}
+
+struct DeckLine {
+    key: Option<DeckKey>,
+    text: String,
+    heading: bool,
+}
+
+fn deck_control_rows(group: Option<&DocumentGroup>, controls: &[(Control, DeckKey)]) -> Vec<DeckLine> {
+    let mut rows = Vec::new();
+    for &(control, key) in controls {
+        let matched: Vec<_> = group.into_iter().flat_map(|g| &g.bindings)
+            .filter(|b| b.control == Some(control)).collect();
+        if matched.is_empty() {
+            rows.push(DeckLine { key: Some(key), text: if group.is_some() { t!("Unassigned") } else { t!("Unknown") }.into(), heading: false });
+        } else {
+            for binding in matched {
+                rows.push(DeckLine { key: Some(key),
+                    text: format!("{} · {}", control.name(), binding.label), heading: false });
+            }
+        }
+    }
+    rows
+}
+
+fn optional_deck_control(group: Option<&DocumentGroup>, control: Control, key: DeckKey, rows: &mut Vec<DeckLine>) {
+    if group.is_some_and(|g| g.bindings.iter().any(|b| b.control == Some(control))) {
+        rows.extend(deck_control_rows(group, &[(control, key)]));
+    }
+}
+
+fn trackpad_rows(group: Option<&DocumentGroup>, left: bool) -> Vec<DeckLine> {
+    let mut rows = vec![DeckLine { key: None, text: if left { t!("Left Trackpad") } else { t!("Right Trackpad") }.into(), heading: true }];
+    let source = if left { "left_trackpad" } else { "right_trackpad" };
+    let key = DeckKey::Cap(if left { "L" } else { "R" });
+    for binding in group.into_iter().flat_map(|g| &g.bindings).filter(|b| b.source == source) {
+        rows.push(DeckLine { key: Some(key), heading: false,
+            text: if binding.input.is_empty() { binding.label.clone() } else { format!("{} · {}", binding.input, binding.label) } });
+    }
+    if rows.len() == 1 {
+        rows.push(DeckLine { key: Some(key), text: if group.is_some() { t!("Unassigned") } else { t!("Unknown") }.into(), heading: false });
+    }
+    rows
+}
+
+fn deck_key(p: &egui::Painter, rect: Rect, key: DeckKey, s: f32) {
+    if !rect.is_positive() || !rect.is_finite() { return; }
+    match key {
+        DeckKey::Glyph(glyph) => glyphs::paint_glyph(p, rect, glyph, paint::GlyphFamily::SteamDeck, GlyphStyle::FooterLight, s),
+        DeckKey::Cap(label) => {
+            p.rect_filled(rect, paint::radius((2.0 * s).max(1.0)), SpPalette::HIGH_EMPHASIS);
+            paint::line(p, rect.center(), egui::Align2::CENTER_CENTER, label,
+                w::font_bold((rect.height() * 0.53).max(1.0)), SpPalette::FOCUS_INK, rect.width());
+        }
+        DeckKey::Direction(dx, dy) => {
+            let c = rect.center();
+            let side = rect.width().min(rect.height());
+            p.rect_filled(Rect::from_center_size(c, vec2(side * 0.90, side * 0.32)), paint::radius(1.0), SpPalette::HIGH_EMPHASIS);
+            p.rect_filled(Rect::from_center_size(c, vec2(side * 0.32, side * 0.90)), paint::radius(1.0), SpPalette::HIGH_EMPHASIS);
+            let direction = vec2(dx as f32, dy as f32);
+            let across = vec2(-direction.y, direction.x) * side * 0.10;
+            let tip = c + direction * side * 0.39;
+            let base = c + direction * side * 0.18;
+            p.add(egui::Shape::convex_polygon(vec![tip, base + across, base - across],
+                SpPalette::FOCUS_INK, egui::Stroke::NONE));
+        }
+    }
+}
+
+/// Column height follows actual wrapped galleys; nothing can enter a
+/// neighbour lane. The complete focusable binding list below remains intact.
+fn paint_deck_lines(p: &egui::Painter, x: f32, top: f32, width: f32, s: f32,
+    rows: &[DeckLine], align_right: bool) -> f32
+{
+    let mut y = top;
+    let width = width.max(1.0);
+    let gap = (8.0 * s).min(width * 0.07).max(1.0);
+    let cap = (24.0 * s).min(width * 0.26).max(1.0);
+    for row in rows {
+        let budget = if row.key.is_some() { cap + gap } else { 0.0 };
+        let label_w = (width - budget).max(1.0);
+        let ink = if row.heading { SpPalette::GREYNEUTRAL_11 } else { SpPalette::FIELD_LABEL };
+        let text = cfg_paint::summary_text(p, &row.text, label_w, (16.0 * s).max(1.0), ink);
+        let height = text.size().y.max(if row.key.is_some() { cap } else { 0.0 });
+        let row_rect = Rect::from_min_size(pos2(x, y), vec2(width, height));
+        let clipped = p.with_clip_rect(p.clip_rect().intersect(row_rect));
+        let label_x = if align_right { x + label_w } else { x + budget };
+        let align = if align_right && !row.heading { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER };
+        let label_x = if align_right && row.heading { x } else { label_x };
+        paint::line_galley(&clipped, pos2(label_x, y + height * 0.5), align, &row.text, text, ink);
+        if let Some(key) = row.key {
+            let cap_x = if align_right { x + width - cap } else { x };
+            deck_key(&clipped, Rect::from_min_size(pos2(cap_x, y + (height - cap) * 0.5), vec2(cap, cap)), key, s);
+        }
+        y += height + (5.0 * s).max(2.0);
+    }
+    y
+}
+
+fn paint_handheld_diagram(ui: &Ui, rect: Rect, s: f32, group: Option<&DocumentGroup>) -> f32 {
+    use Control::*;
+    use DeckKey as K;
+    let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(
+        pos2(rect.left(), ui.clip_rect().top()), pos2(rect.right(), ui.clip_rect().bottom()))));
+    let mut left = deck_control_rows(group, &[(LB,K::Cap("L1")),(LT,K::Cap("L2")),
+        (L4,K::Cap("L4")),(L5,K::Cap("L5")),(Back,K::Glyph(SteamGlyph::View))]);
+    left.extend(trackpad_rows(group, true));
+    let mut right = deck_control_rows(group, &[(RB,K::Cap("R1")),(RT,K::Cap("R2")),
+        (R4,K::Cap("R4")),(R5,K::Cap("R5")),(Start,K::Glyph(SteamGlyph::Menu))]);
+    right.extend(trackpad_rows(group, false));
+    let dpad = deck_control_rows(group,&[(Up,K::Direction(0,-1)),(Down,K::Direction(0,1)),
+        (Left,K::Direction(-1,0)),(Right,K::Direction(1,0))]);
+    let mut ls = Vec::new();
+    optional_deck_control(group, LeftStick,K::Glyph(SteamGlyph::LStick),&mut ls);
+    ls.extend(deck_control_rows(group,&[(LeftStickUp,K::Cap("L↑")),(LeftStickDown,K::Cap("L↓")),
+        (LeftStickLeft,K::Cap("L←")),(LeftStickRight,K::Cap("L→")),(L3,K::Glyph(SteamGlyph::L3))]));
+    let mut rs = Vec::new();
+    optional_deck_control(group, RightStick,K::Glyph(SteamGlyph::RStick),&mut rs);
+    rs.extend(deck_control_rows(group,&[(RightStickUp,K::Cap("R↑")),(RightStickDown,K::Cap("R↓")),
+        (RightStickLeft,K::Cap("R←")),(RightStickRight,K::Cap("R→")),(R3,K::Glyph(SteamGlyph::R3))]));
+    let gyro = deck_control_rows(group,&[(Gyro,K::Cap("G"))]);
+    let face = deck_control_rows(group,&[(A,K::Glyph(SteamGlyph::FaceConfirm)),(B,K::Glyph(SteamGlyph::FaceBack)),
+        (X,K::Glyph(SteamGlyph::FaceX)),(Y,K::Glyph(SteamGlyph::FaceY))]);
+    let width = rect.width();
+    let gap = (16.0 * s).min(width * 0.04).max(1.0);
+    let wide = width >= 760.0 * s;
+    let device_w = if wide { width * 0.475 } else { width * 0.88 };
+    let device_top = rect.top() + if wide { 32.0 * s } else { gap };
+    let device = Rect::from_min_size(pos2(rect.center().x-device_w*0.5,device_top),
+        vec2(device_w, device_w * 342.0 / 850.0));
+    view_device::paint_handheld(&p,device);
+    let side_bottom = if wide {
+        let side_w = ((width-device_w)*0.5-gap).max(1.0);
+        paint_deck_lines(&p,rect.left(),rect.top(),side_w,s,&left,true)
+            .max(paint_deck_lines(&p,device.right()+gap,rect.top(),side_w,s,&right,false))
+            .max(device.bottom())
+    } else if width >= 260.0 * s {
+        let lane = ((width-gap)*0.5).max(1.0);
+        let top = device.bottom()+gap;
+        paint_deck_lines(&p,rect.left(),top,lane,s,&left,false)
+            .max(paint_deck_lines(&p,rect.left()+lane+gap,top,lane,s,&right,false))
+    } else {
+        let top = paint_deck_lines(&p,rect.left(),device.bottom()+gap,width,s,&left,false);
+        paint_deck_lines(&p,rect.left(),top+gap,width,s,&right,false)
+    };
+    let mut bottom = side_bottom + gap * 2.0;
+    if wide { bottom = bottom.max(rect.top()+width*0.30); }
+    // Official five lower positions; only narrow layouts reflow into rows,
+    // never compressing the text into overlapping columns.
+    let groups = [(t!("D-Pad"), dpad),(t!("Left Stick"),ls),(t!("Gyro"),gyro),
+        (t!("Right Stick"),rs),(t!("Face Buttons"),face)];
+    let cols = if wide { 5 } else if width >= 390.0*s { 3 } else if width >= 260.0*s { 2 } else { 1 };
+    let inset = if wide { width * 0.075 } else { 0.0 };
+    let usable = width-inset;
+    let col_w = ((usable-gap*(cols-1) as f32)/cols as f32).max(1.0);
+    for chunk in groups.chunks(cols) {
+        let mut end = bottom;
+        for (index,(heading,rows)) in chunk.iter().enumerate() {
+            let x = rect.left()+inset+index as f32*(col_w+gap);
+            let head = DeckLine { key: None, text: (*heading).into(), heading: true };
+            let next = paint_deck_lines(&p,x,bottom,col_w,s,std::slice::from_ref(&head),false);
+            end = end.max(paint_deck_lines(&p,x,next,col_w,s,rows,false));
+        }
+        bottom = end + gap;
+    }
+    bottom.max(rect.bottom())
+}
+
 fn paint_document_diagram(ui: &Ui, rect: Rect, scale: f32, device: SummaryDeviceKind, group: &DocumentGroup) -> f32 {
+    if device == SummaryDeviceKind::SteamDeck {
+        return paint_handheld_diagram(ui, rect, scale, Some(group));
+    }
     let labels = document_callouts(group, device);
     let rows: [Vec<SummaryCalloutRow<'_>>; 6] = std::array::from_fn(|bucket| {
         labels[bucket].iter().map(|(glyph, label)| SummaryCalloutRow {
@@ -494,10 +738,11 @@ fn pill(
 ) -> bool {
     let hit = focus.item(ui, id, rect, ui.clip_rect(), Place::Page);
     let ink = if hit.focused || active { Color32::BLACK } else { SpPalette::HIGH_EMPHASIS };
-    let fill = if hit.focused || active { SpPalette::FOCUS_BG } else { SpPalette::GREYNEUTRAL_6 };
-    ui.painter().rect_filled(rect, paint::radius(4.0 * scale), fill);
-    paint::line(ui.painter(), rect.center(), egui::Align2::CENTER_CENTER,
-        label, w::font(15.0 * scale), ink, (rect.width() - 12.0 * scale).max(1.0));
+    if hit.focused || active {
+        ui.painter().rect_filled(rect, paint::radius(rect.height()*0.5), SpPalette::FOCUS_BG);
+    }
+    let text = cfg_paint::summary_text(ui.painter(), label, (rect.width() - 8.0 * scale).max(1.0), 15.0 * scale, ink);
+    paint::line_galley(ui.painter(), rect.center(), egui::Align2::CENTER_CENTER, label, text, ink);
     if hit.focused { focus.hide_ring(); }
     armed && ui.is_enabled() && ui.ctx().current_pass_index() == 0
         && ui.clip_rect().contains_rect(rect) && !focus.moved && hit.activated
@@ -554,98 +799,109 @@ pub(super) fn draw_selected(
         ui.input_mut(|input| input.smooth_scroll_delta.y += dy);
         ui.ctx().request_repaint();
     }
-    let mut y = top + 12.0 * s;
-    let back = Rect::from_min_size(pos2(left, y), vec2(width.min(260.0 * s), (46.0 * s).max(44.0)));
-    let hit = focus.item(ui, scope.back_id(), back, ui.clip_rect(), Place::Page);
+    let mut y = top + 8.0 * s;
     let p = ui.painter();
-    if hit.focused {
-        p.rect_filled(back, paint::radius(4.0 * s), SpPalette::FOCUS_BG);
-        focus.hide_ring();
-    }
-    let color = if hit.focused { Color32::BLACK } else { SpPalette::HIGH_EMPHASIS };
-    paint::line(p, back.left_center() + vec2(10.0 * s, 0.0), egui::Align2::LEFT_CENTER,
-        t!("Back"), w::font(19.0 * s), color, (back.width() - 20.0 * s).max(1.0));
-    if armed && !drag_owned && clip.contains_rect(back) && !focus.moved && hit.activated {
-        return (back.bottom() - top, Some(ViewLayoutIntent::Back));
-    }
-    // Scrolling the read-only sheet must not switch the surface or group
-    // from the release of the very same gesture.
-    let armed = armed && !drag_owned;
-    y = back.bottom() + 12.0 * s;
-    let gap = 8.0 * s;
-    let half = ((width - gap) * 0.5).max(1.0);
-    let h = (42.0 * s).max(44.0);
-    for (i, (surface, label)) in [(ViewSurface::Gamepad, t!("Gamepad")), (ViewSurface::Desktop, t!("Desktop"))].into_iter().enumerate() {
-        let r = Rect::from_min_size(pos2(left + i as f32 * (half + gap), y), vec2(half, h));
-        if pill(ui, focus, scope.surface_id(surface), r, label, selection.surface == surface, armed, s)
-            && selection.surface != surface
-        {
-            return (r.bottom() - top, Some(ViewLayoutIntent::SelectSurface(surface)));
-        }
-    }
-    y += h + gap;
-    if selection.surface == ViewSurface::Desktop {
-        // No trusted, explicit desktop assignment supplied by the backend.
-        // Never display the selected game's mappings or general templates here.
-        let text = format!("{} · {}", t!("Desktop"), super::layout_unresolved());
-        let layout = paint::wrapped(p, pos2(left + 8.0 * s, y), &text, w::font(18.0 * s),
-            SpPalette::HIGH_EMPHASIS, (width - 16.0 * s).max(1.0), usize::MAX);
-        return (y + layout.height() + gap - top, None);
-    }
-
-    let mut selected_rows: Vec<Row> = Vec::new();
-    if let Some(doc) = &snapshot.document {
-        let read_only = paint::wrapped(p, pos2(left, y), t!("Saved layout. Runtime bindings not verified."),
-            w::font(16.0 * s), SpPalette::GREYNEUTRAL_12, width, usize::MAX);
-        y += read_only.height() + gap;
-        let device = if doc.controller_type.is_empty() { t!("Unknown") } else { doc.controller_type.as_str() };
-        let caption = format!("{} · {device}", t!("Controller"));
-        let device_info = paint::wrapped(p, pos2(left, y), &caption, w::font(18.0 * s),
-            SpPalette::HIGH_EMPHASIS, width, usize::MAX);
-        y += device_info.height() + gap;
-        if let Some(group) = doc.groups.get(selection.group) {
-            let side = (width * 0.25).max(1.0);
-            let group_count = doc.groups.len();
-            if group_count > 1 {
-                for (next, label, x) in [(false, "LB", left), (true, "RB", left + width - side)] {
-                    let r = Rect::from_min_size(pos2(x, y), vec2(side, h));
-                    let next_sel = snapshot.shoulder_target(selection, if next { 1 } else { -1 });
-                    if pill(ui, focus, scope.group_button(next), r, label, false, armed, s) && selection != next_sel {
-                        return (r.bottom() - top, Some(ViewLayoutIntent::SelectGroup(next_sel.group, next)));
-                    }
-                }
-            }
-            let progress = format!("{} / {}  ·  {}", selection.group + 1, group_count, group.title);
-            let title_w = (if group_count > 1 { width - 2.0 * side - gap } else { width - gap }).max(1.0);
-            let ink = SpPalette::HIGH_EMPHASIS;
-            let title = cfg_paint::summary_text(p, &progress, title_w, 16.0 * s, ink);
-            let title_h = h.max(title.size().y + 4.0 * s);
-            paint::line_galley(p, pos2(left + width * 0.5, y + title_h * 0.5), egui::Align2::CENTER_CENTER,
-                &progress, title, ink);
-            y += title_h + gap;
-            if let Some(kind) = doc.kind {
-                let rect = Rect::from_min_size(pos2(left, y), vec2(width, (width * 468.5 / 833.0).min(460.0 * s)));
-                let bottom = paint_document_diagram(ui, rect, s, kind, group);
-                y = bottom + gap;
-            } else {
-                let notice = paint::wrapped(p, pos2(left, y), t!("Unavailable"), w::font(16.0 * s),
-                    SpPalette::GREYNEUTRAL_12, width, usize::MAX);
-                y += notice.height() + gap;
-            }
-            selected_rows.push(Row { text: group.title.clone(), section: true });
-            if group.bindings.is_empty() {
-                selected_rows.push(Row { text: format!("{} · 0", t!("Mappings")), section: false });
-            }
-            for binding in &group.bindings {
-                let source = binding.control.map_or_else(|| {
-                    if binding.input.is_empty() { binding.source.clone() } else { format!("{} · {}", binding.source, binding.input) }
-                }, |control| control.name().into());
-                selected_rows.push(Row { text: format!("{source}  →  {}", binding.label), section: false });
-            }
-        }
-    }
     let steam_skin = paint::is_steam_skin_ctx(ui.ctx());
-    for (index, row) in selected_rows.iter().chain(&snapshot.rows).enumerate() {
+    let backdrop = Rect::from_min_max(pos2(clip.left(), top.max(clip.top())), clip.max);
+    // The host owns the chrome. Fill only this actually clipped view body;
+    // preserve any real save-failure notice painted immediately above top.
+    if steam_skin && backdrop.is_positive() {
+        p.rect_filled(backdrop, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_2);
+    }
+    let gap = (8.0*s).min(width*0.04).max(1.0);
+    let cap_w = (46.0*s).min(width*0.15).max(1.0);
+    let pill_w = (150.0*s).min(((width-2.0*cap_w-4.0*gap)*0.5).max(1.0));
+    let pill_h = [t!("Desktop"),t!("Gamepad")].iter().map(|label|
+        cfg_paint::summary_text(p,label,(pill_w-8.0*s).max(1.0),15.0*s,SpPalette::HIGH_EMPHASIS).size().y+8.0*s
+    ).fold((42.0*s).max(44.0),f32::max);
+    // Official order F6 / Desktop / Gamepad / F7. The host owns actual
+    // keyboard navigation, and the two existing generation-bound pills own
+    // touch/controller activation. Keycaps here are explanatory only.
+    let center_left = left+(width-2.0*pill_w-gap)*0.5;
+    for (key,x) in [("F6",left),("F7",left+width-cap_w)] {
+        let cap_h = (28.0*s).min(pill_h).max(1.0);
+        deck_key(p,Rect::from_min_size(pos2(x,y+(pill_h-cap_h)*0.5),vec2(cap_w,cap_h)),DeckKey::Cap(key),s);
+    }
+    let armed = armed && !drag_owned;
+    for (i,(surface,label)) in [(ViewSurface::Desktop,t!("Desktop")),(ViewSurface::Gamepad,t!("Gamepad"))].into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(center_left+i as f32*(pill_w+gap),y),vec2(pill_w,pill_h));
+        if pill(ui,focus,scope.surface_id(surface),r,label,selection.surface==surface,armed,s)
+            && selection.surface!=surface {
+            return (r.bottom()-top,Some(ViewLayoutIntent::SelectSurface(surface)));
+        }
+    }
+    y += pill_h+gap;
+    let doc = snapshot.document.as_ref();
+    let group = doc.and_then(|doc| doc.group(selection));
+    let status = if group.is_some() {
+        format!("{} · {}",t!("Read-only"),t!("Saved layout. Runtime bindings not verified."))
+    } else {
+        format!("{} · {}",t!("Read-only"),super::layout_unresolved())
+    };
+    let back_w = (108.0*s).min(width*0.30).max(1.0);
+    let status_w = (width-back_w-gap).max(1.0);
+    let info = cfg_paint::summary_text(p,&status,status_w,14.0*s,SpPalette::GREYNEUTRAL_12);
+    let row_h = (36.0*s).max(44.0).max(info.size().y+4.0*s);
+    let back = Rect::from_min_size(pos2(left,y),vec2(back_w,row_h));
+    let hit = focus.item(ui,scope.back_id(),back,clip,Place::Page);
+    let color = if hit.focused { Color32::BLACK } else { SpPalette::HIGH_EMPHASIS };
+    if hit.focused { p.rect_filled(back,paint::radius(4.0*s),SpPalette::FOCUS_BG); focus.hide_ring(); }
+    paint::line(p,back.center(),egui::Align2::CENTER_CENTER,t!("Back"),w::font(15.0*s),color,(back_w-8.0*s).max(1.0));
+    if armed && clip.contains_rect(back) && !focus.moved && hit.activated {
+        return (back.bottom()-top,Some(ViewLayoutIntent::Back));
+    }
+    paint::line_galley(p,pos2(left+back_w+gap+status_w*0.5,y+row_h*0.5),
+        egui::Align2::CENTER_CENTER,&status,info,SpPalette::GREYNEUTRAL_12);
+    y += row_h+gap;
+    let group_count = snapshot.group_count(selection);
+    if let Some(group) = group.filter(|_| group_count>1) {
+        let progress=format!("{} / {} · {}",selection.group+1,group_count,group.title);
+        let side=(76.0*s).min(width*0.20).max(1.0);
+        let title_w=(width-2.0*side-2.0*gap).max(1.0);
+        let title=cfg_paint::summary_text(p,&progress,title_w,15.0*s,SpPalette::HIGH_EMPHASIS);
+        let h=(38.0*s).max(44.0).max(title.size().y+4.0*s);
+        for (next,label,x) in [(false,"LB",left),(true,"RB",left+width-side)] {
+            let r=Rect::from_min_size(pos2(x,y),vec2(side,h));
+            let target=snapshot.shoulder_target(selection,if next {1}else{-1});
+            if pill(ui,focus,scope.group_button(next),r,label,false,armed,s) && selection!=target {
+                return (r.bottom()-top,Some(ViewLayoutIntent::SelectGroup(target.group,next)));
+            }
+        }
+        paint::line_galley(p,pos2(left+width*0.5,y+h*0.5),egui::Align2::CENTER_CENTER,
+            &progress,title,SpPalette::HIGH_EMPHASIS);
+        y += h+gap;
+    }
+    let diagram=Rect::from_min_size(pos2(left,y+gap),vec2(width,(width*0.30).max(1.0)));
+    y = match doc.and_then(|doc| doc.kind) {
+        Some(kind) if group.is_some() => paint_document_diagram(ui,diagram,s,kind,group.unwrap()),
+        Some(SummaryDeviceKind::Xbox) => {
+            // A known other device retains its real silhouette even when its
+            // Desktop surface is unresolved, without borrowing any bindings.
+            let unknown = DocumentGroup { title: t!("Unknown").into(), bindings: Vec::new() };
+            paint_document_diagram(ui,diagram,s,SummaryDeviceKind::Xbox,&unknown)
+        }
+        // No verified mapping/device: preserve the reference handheld key
+        // positions but show Unknown, never invent its actual hardware or
+        // borrow the game's bindings for Desktop.
+        _ => paint_handheld_diagram(ui,diagram,s,None),
+    } + gap;
+    let mut selected_rows: Vec<Row> = Vec::new();
+    if let Some(group) = group {
+        selected_rows.push(Row { text: group.title.clone(), section:true });
+        if group.bindings.is_empty() {
+            selected_rows.push(Row { text: t!("Unassigned").into(), section:false });
+        }
+        for binding in &group.bindings {
+            let source=binding.control.map_or_else(|| {
+                if binding.input.is_empty() { binding.source.clone() } else { format!("{} · {}",binding.source,binding.input) }
+            },|control|control.name().into());
+            selected_rows.push(Row { text:format!("{source}  →  {}",binding.label),section:false });
+        }
+    }
+    if selection.surface==ViewSurface::Gamepad {
+        selected_rows.extend(snapshot.details.iter().cloned());
+    }
+    for (index, row) in selected_rows.iter().enumerate() {
         let size = (if row.section { 22.0 } else { 18.0 }) * s;
         let max_w = (width - 16.0 * s).max(1.0);
         let text_pos = pos2(left + 8.0 * s, y + 6.0 * s);
@@ -822,6 +1078,93 @@ mod tests {
     }
 
     #[test]
+    fn w50_desktop_requires_unique_same_document_machine_key_and_active_bindings() {
+        let source = r#""controller_mappings" {
+            "controller_type" "controller_neptune"
+            "actions" { "Desktop" { "title" "Renamed machine set" } "Gamepad" { "title" "Desktop" } }
+            "group" { "id" "11" "mode" "four_buttons" "inputs" {
+                "button_a" { "activators" { "press" { "bindings" { "binding" "key_press VK_20" } } } }
+            } }
+            "group" { "id" "12" "mode" "four_buttons" "inputs" {
+                "button_b" { "activators" { "press" { "bindings" { "binding" "game_action Gamepad GAME_ONLY" } } } }
+            } }
+            "preset" { "id" "0" "name" "Desktop" "group_source_bindings" { "11" "button_diamond active" } }
+            "preset" { "id" "1" "name" "Gamepad" "group_source_bindings" { "12" "button_diamond active" } }
+        }"#;
+        let doc = LayoutDocument::parse(source).unwrap();
+        let desktop = ViewSelection { surface: ViewSurface::Desktop, group: 0 };
+        let gamepad = ViewSelection::default();
+        let read = DocumentView::from_document(&doc);
+        assert_eq!(read.group_count(ViewSurface::Desktop), 1);
+        assert_eq!(read.group(desktop).unwrap().bindings[0].control, Some(Control::A));
+        assert_eq!(read.group(gamepad).unwrap().bindings[0].control, Some(Control::B));
+        assert!(!read.group(desktop).unwrap().bindings.iter().any(|b| b.label.contains("GAME_ONLY")));
+        let only_display_caption = source.replace(r#""Desktop" { "title" "Renamed machine set" }"#,
+            r#""Other" { "title" "Desktop" }"#).replace(r#""name" "Desktop""#, r#""name" "Other""#);
+        let unknown = DocumentView::from_document(&LayoutDocument::parse(&only_display_caption).unwrap());
+        assert!(unknown.group(desktop).is_none());
+        let duplicate = source.replace(r#""name" "Gamepad""#, r#""name" "Desktop""#);
+        let ambiguous = DocumentView::from_document(&LayoutDocument::parse(&duplicate).unwrap());
+        assert!(ambiguous.group(desktop).is_none());
+        assert!(ambiguous.group(gamepad).is_none());
+        let inactive = source.replace(r#""11" "button_diamond active""#, r#""11" "button_diamond inactive""#);
+        let unresolved = DocumentView::from_document(&LayoutDocument::parse(&inactive).unwrap());
+        assert!(unresolved.group(desktop).is_none());
+        assert_eq!(DocumentView::from_document(&doc), read);
+    }
+
+    #[test]
+    fn w50_unknown_and_long_handheld_layouts_keep_five_real_lanes_and_complete_scroll() {
+        let snapshot = ViewLayoutSnapshot::from_snapshot(visit(),"Diagnostic identity",&BindingChoice::Auto,
+            None,None,None,"en").unwrap();
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
+        let mut focus=Focus::default();
+        let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+            focus.begin(ui,None,false);
+            let (_,intent)=draw_selected(ui,&mut focus,66.0,90.0,1788.0,1.42,visit(),&snapshot,
+                &BindingChoice::Auto,ViewSelection::default(),false,true);
+            assert_eq!(intent,None);
+        });
+        out.textures_delta.clear();
+        let text_shapes=out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t)=>Some(t), _=>None
+        }).collect::<Vec<_>>();
+        let heading_pos = |heading:&str| text_shapes.iter().find(|shape|shape.galley.text()==heading).map(|shape|shape.pos);
+        let positions=[t!("D-Pad"),t!("Left Stick"),t!("Gyro"),t!("Right Stick"),t!("Face Buttons")]
+            .map(|h| heading_pos(h).expect("actual five headings"));
+        assert!(positions.windows(2).all(|pair|pair[0].x<pair[1].x && (pair[0].y-pair[1].y).abs()<0.1));
+        assert!(text_shapes.iter().any(|t|t.galley.text()==i18n::t!("Unknown")));
+        assert!(!text_shapes.iter().any(|t|t.galley.text().contains("Diagnostic identity")));
+        for scale in [1.0,1.5] {
+            let ctx=egui::Context::default();
+            ui::install_fonts(&ctx);
+            let narrow=Rect::from_min_size(pos2(0.0,0.0),vec2(360.0,8000.0));
+            let group=DocumentGroup {title:"Actual group".into(),bindings:vec![
+                DocumentBinding {source:"button_diamond".into(),input:"button_a".into(),
+                    control:Some(Control::A),label:format!("{} END-OF-REAL-BINDING", "long command ".repeat(80))},
+                DocumentBinding {source:"left_trackpad".into(),input:"touch".into(),control:None,label:"Genuine pad".into()}
+            ]};
+            let mut end=0.0;
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(narrow),..Default::default()},|ui| {
+                end=paint_handheld_diagram(ui,Rect::from_min_size(pos2(10.0,0.0),vec2(340.0,200.0)),scale,Some(&group));
+            });
+            out.textures_delta.clear();
+            assert!(end>600.0);
+            assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.text().contains("END-OF-REAL-BINDING"))));
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t)=&shape.shape {
+                    assert!(shape.clip_rect.left()>=9.9 && shape.clip_rect.right()<=350.1);
+                    assert!(t.pos.x>=shape.clip_rect.left()-1.0);
+                    assert!(t.pos.x+t.galley.size().x<=shape.clip_rect.right()+1.0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w26_focus_on_group_control_changes_only_displayed_group() {
         let doc = LayoutDocument::parse(W26_LAYOUT).unwrap();
         let snapshot = ViewLayoutSnapshot::from_resolved_snapshot(
@@ -969,16 +1312,10 @@ mod tests {
 
     #[test]
     fn w94_b6_view_only_row_focus_guards_ring_behind_not_steam_skin() {
-        let sheet = ViewLayoutSnapshot::from_snapshot(
-            visit(),
-            "TUNIC",
-            &BindingChoice::Auto,
-            None,
-            None,
-            None,
-            "en",
-        )
-        .unwrap();
+        let doc = LayoutDocument::parse(&W26_LAYOUT.replace("different_action", "TUNIC")).unwrap();
+        let sheet = ViewLayoutSnapshot::from_resolved_snapshot(
+            visit(), "Fixture", &BindingChoice::Auto, Some(&doc), None, None, None, "en",
+        ).unwrap();
         let old = visit();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 600.0));
         for steam_skin in [false, true] {
@@ -994,24 +1331,23 @@ mod tests {
                 );
             });
             let mut focus = Focus::default();
+            let selected = ViewSelection { surface: ViewSurface::Gamepad, group: 1 };
+            let mut height = 0.0;
+            let mut measure = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
+                focus.begin(ui,None,false);
+                height = draw_selected(ui,&mut focus,10.0,0.0,340.0,1.0,old,&sheet,
+                    &BindingChoice::Auto,selected,false,true).0;
+            });
+            measure.textures_delta.clear();
+            // Scroll the actual full list into view through the same host
+            // offset. The removed diagnostic identity is never a target.
             focus.current = Some(old.key(2));
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
                     focus.begin(ui, None, false);
-                    let _ = draw(
-                        ui,
-                        &mut focus,
-                        10.0,
-                        0.0,
-                        340.0,
-                        1.0,
-                        old,
-                        &sheet,
-                        &BindingChoice::Auto,
-                        false,
-                        true,
-                    );
+                    let _ = draw_selected(ui,&mut focus,10.0,300.0-height,340.0,1.0,
+                        old,&sheet,&BindingChoice::Auto,selected,false,true);
                 },
             );
             output.textures_delta.clear();
