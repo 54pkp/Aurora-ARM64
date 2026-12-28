@@ -4291,12 +4291,6 @@ fn news_video_card(
     let inset = (14.0 * s).min(width * 0.15);
     let inner = (width - 2.0 * inset).max(1.0);
     let row = |top| Rect::from_min_size(pos2(left + inset, top), vec2(inner, row_h));
-    let copy_row = row(y + 52.0 * s);
-    let open_row = row(copy_row.bottom() + 6.0 * s);
-    let card_r = Rect::from_min_max(
-        pos2(left, y),
-        pos2(left + width, open_row.bottom() + 49.0 * s),
-    );
     let (bg, border, title, muted) = if steam_skin {
         use super::steam_skin::SpPalette;
         (SpPalette::GREYNEUTRAL_6, SpPalette::FIELD_SEPARATOR,
@@ -4305,13 +4299,26 @@ fn news_video_card(
         (f.t.surface, f.t.border, f.t.text, f.t.text_dim)
     };
     let p = ui.painter();
+    let brand = format!("{} · YouTube", t!("Video"));
+    let brand_at = pos2(left + inset, y + 12.0 * s);
+    let brand_job = news_reading_text(&brand, w::font_semibold(22.0 * s), title, inner);
+    let brand_galley = p.layout_job(brand_job);
+    let brand_bottom = (brand_at.y + brand_galley.size().y + 10.0 * s).max(y + 52.0 * s);
+    let copy_row = row(brand_bottom);
+    let open_row = row(copy_row.bottom() + 6.0 * s);
+    let note = current.notice
+        .filter(|(source, _)| *source == card)
+        .map(|(_, note)| note)
+        .unwrap_or_else(|| if blocked { t!("Not available in Aurora") } else { t!("Opens in your browser") });
+    let note_at = pos2(left + inset, open_row.bottom() + 7.0 * s);
+    let note_job = news_reading_text(note, w::font(16.0 * s), muted, inner);
+    let note_galley = p.layout_job(note_job);
+    let note_bottom = (note_at.y + note_galley.size().y + 10.0 * s).max(open_row.bottom() + 49.0 * s);
+    let card_r = Rect::from_min_max(pos2(left, y), pos2(left + width, note_bottom));
     let rad = paint::radius(if steam_skin { 4.0 * s } else { 12.0 * s });
     p.rect_filled(card_r, rad, bg);
     p.rect_stroke(card_r, rad, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
-    paint::line(
-        p, pos2(left + inset, y + 12.0 * s), Align2::LEFT_TOP,
-        &format!("{} · YouTube", t!("Video")), w::font_semibold(22.0 * s), title, inner,
-    );
+    p.galley(brand_at, brand_galley, title);
 
     let copy_id = card.with(NewsVideoAction::Copy);
     let open_id = card.with(NewsVideoAction::Open);
@@ -4338,7 +4345,7 @@ fn news_video_card(
     let owns_input = ui.is_enabled() && ui.is_visible() && ui.ctx().current_pass_index() == 0
         && !f.app.demo && !f.app.exiting && !bp.launch_dialog && bp.menu.is_none()
         && bp.quick_access.is_none() && super::handoff::focused(ui.ctx());
-    let ready = owns_input && !bp.focus.moved;
+    let ready = owns_input && !bp.focus.moved && bp.focus.last_dir.is_none();
     let shown = |rect: Rect| owns_input && rect.is_positive() && clip.contains_rect(rect);
     let action = if current.approve(previous, copy_id, copy_row, shown(copy_row), ready, copy.activated) {
         if !blocked {
@@ -4371,12 +4378,7 @@ fn news_video_card(
         }
         ui.ctx().request_repaint();
     }
-    let note = current.notice
-        .filter(|(source, _)| *source == card)
-        .map(|(_, note)| note)
-        .unwrap_or_else(|| if blocked { t!("Not available in Aurora") } else { t!("Opens in your browser") });
-    paint::wrapped(p, pos2(left + inset, open_row.bottom() + 7.0 * s),
-        note, w::font(16.0 * s), muted, inner, 2);
+    p.galley(note_at, note_galley, muted);
     card_r.bottom() + 20.0 * s
 }
 
@@ -4479,10 +4481,79 @@ mod w26_news_sources {
     }
 }
 
+// The article uses the measured height of every complete galley. Only the
+// paint/input region is clipped; clipped rows still count toward page scroll.
+fn news_reading_job(width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = None;
+    job
+}
+
+fn news_reading_text(
+    text: &str, font: egui::FontId, color: Color32, width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = news_reading_job(width);
+    job.append(text, 0.0, egui::TextFormat { font_id: font, color, ..Default::default() });
+    job
+}
+
+fn news_reading_runs(
+    runs: &[(String, bool)], bullet: bool, width: f32, scale: f32, color: Color32,
+) -> Option<egui::text::LayoutJob> {
+    let mut runs = runs.iter().filter_map(|(text, bold)| {
+        let text = text.trim();
+        (!text.is_empty()).then_some((text, *bold))
+    }).peekable();
+    runs.peek()?;
+    let mut job = news_reading_job(width);
+    let size = if bullet { 20.0 } else { 21.0 } * scale;
+    let format = |bold| egui::TextFormat {
+        font_id: if bold { w::font_semibold(size) } else { w::font(size) },
+        color,
+        ..Default::default()
+    };
+    if bullet {
+        job.append("•  ", 0.0, format(false));
+    }
+    for (i, (text, bold)) in runs.enumerate() {
+        // The BBCode decoder normalizes and trims each styled run separately.
+        // As with the existing summary projection, preserve its word boundaries
+        // instead of welding the end of one run onto the next.
+        if i != 0 {
+            job.append(" ", 0.0, format(false));
+        }
+        job.append(text, 0.0, format(bold));
+    }
+    Some(job)
+}
+
+fn news_reading_galley(p: &egui::Painter, at: egui::Pos2, job: egui::text::LayoutJob, ink: Color32) -> Rect {
+    let galley = p.layout_job(job);
+    let rect = Rect::from_min_size(at, galley.size());
+    if rect.intersect(p.clip_rect()).is_positive() {
+        p.galley(at, galley, ink);
+    }
+    rect
+}
+
+fn news_visible_action(ids: &[Id], source: Id, dir: super::focus::Dir) -> Option<Id> {
+    use super::focus::Dir;
+    match (ids.iter().position(|id| *id == source), dir) {
+        (Some(i), Dir::Left) => i.checked_sub(1).and_then(|i| ids.get(i)).copied(),
+        (Some(i), Dir::Right) => ids.get(i + 1).copied(),
+        (None, Dir::Left) => ids.last().copied(),
+        (None, Dir::Right) => ids.first().copied(),
+        _ => None,
+    }
+}
+
 fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, index: usize) -> f32 {
     let s = f.s;
     let left = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).min(1100.0 * s);
+    let width = (f.view.width() - 2.0 * f.pad).clamp(1.0, (1100.0 * s).max(1.0));
     let mut y = top + 20.0 * s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
     let scope = news_scope(f.app);
@@ -4512,18 +4583,6 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
     bp.bg_want = Some(id);
 
-    let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
-    let (r, open_hit) = button(bp, ui, f, Id::unique(("bp-news-open-game", id)), pos2(left, y), 0.0, Some(icons::CONTROLLER), &game_name, Kind::Secondary, None);
-    bp.preferred = Some(Id::unique(("bp-news-open-game", id)));
-    if open_hit.activated {
-        open_game(bp, f, id);
-    }
-    let _ = r;
-    y += 92.0 * s;
-    if bp.page() != Page::News(id, index) {
-        return y - top;
-    }
-
     let mut video = NewsVideoFrame {
         visit: private_ui_id(("bp-news-video", bp.page_state_key(), bp.page_focus_epoch,
             &scope, id, event.gid.as_str(), event.time)),
@@ -4532,6 +4591,48 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         notice: None,
         issued: false,
     };
+    let clip = ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
+    let mut body = ui.new_child(egui::UiBuilder::new().max_rect(clip));
+    body.set_clip_rect(clip);
+    let ui = &mut body;
+    let focused_reader = clip.is_positive() && ui.is_enabled() && ui.is_visible()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && !f.app.exiting && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+        && super::handoff::focused(ui.ctx()) && !super::reader_frame_marked(ui.ctx(), "covered");
+    // Register the drag behind the real buttons: a tap still goes to the
+    // existing control, while a content drag moves the same scroller as D-pad.
+    let drag = focused_reader.then(|| ui.interact(clip, video.visit.with("news-drag"), egui::Sense::drag()));
+    if let Some(drag) = drag.filter(|r| r.dragged_by(egui::PointerButton::Primary))
+        && !super::reader_frame_marked(ui.ctx(), "news-drag")
+        && ui.input(|input| input.smooth_scroll_delta.y == 0.0)
+    {
+        let dy = drag.drag_delta().y;
+        if dy.is_finite() && dy != 0.0 {
+            super::mark_reader_frame(ui.ctx(), "news-drag");
+            bp.scroller("page").target -= dy;
+            ui.ctx().request_repaint();
+        }
+    }
+    let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
+    let game_id = Id::unique(("bp-news-open-game", id));
+    let game_width = paint::pill_width(ui, true, &game_name, s);
+    let (r, open_hit) = if game_width > width {
+        let r = Rect::from_min_size(pos2(left, y), vec2(width, (72.0 * s).max(paint::MIN_HIT_TARGET_PX)));
+        (r, compact_row(bp, ui, f, game_id, r, icons::CONTROLLER, &game_name, ""))
+    } else {
+        button(bp, ui, f, game_id, pos2(left, y), 0.0, Some(icons::CONTROLLER), &game_name, Kind::Secondary, None)
+    };
+    bp.preferred = Some(game_id);
+    if open_hit.activated && focused_reader && !bp.focus.moved && bp.focus.last_dir.is_none()
+        && super::recording_full_rect(r, clip)
+    {
+        open_game(bp, f, id);
+    }
+    y += (92.0 * s).max(r.height() + 12.0 * s);
+    if bp.page() != Page::News(id, index) {
+        return y - top;
+    }
+
     let last = ui.ctx().data(|data| data.get_temp::<NewsVideoFrame>(news_video_frame_store()));
     video.notice = last.as_ref()
         .filter(|old| old.immediately_before(&video)
@@ -4540,7 +4641,8 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let previous = last.filter(|old| old.immediately_before(&video));
 
     let p = ui.painter().clone();
-    let title_r = paint::wrapped(&p, pos2(left, y), &event.title, w::font_bold(38.0 * s), f.t.text, width, 3);
+    let title_job = news_reading_text(&event.title, w::font_bold(38.0 * s), f.t.text, width);
+    let title_r = news_reading_galley(&p, pos2(left, y), title_job, f.t.text);
     y = title_r.bottom() + 10.0 * s;
     p.text(pos2(left, y), Align2::LEFT_TOP, ui::date(news_local_wall_time(event.time).unwrap_or(event.time)), w::font_medium(19.0 * s), f.t.text_dim);
     y += 38.0 * s;
@@ -4551,28 +4653,24 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
 
     if event.body.is_empty() && !event.summary.is_empty() {
-        let r = paint::wrapped(&p, pos2(left, y), &event.summary, w::font(22.0 * s), f.t.text, width, usize::MAX);
+        let job = news_reading_text(&event.summary, w::font(22.0 * s), f.t.text, width);
+        let r = news_reading_galley(&p, pos2(left, y), job, f.t.text);
         y = r.bottom() + 20.0 * s;
     } else {
         for (ordinal, block) in event.body.iter().enumerate() {
             match block {
                 store::html::Block::Heading(h) => {
                     y += 10.0 * s;
-                    let r = paint::wrapped(&p, pos2(left, y), h, w::font_bold(27.0 * s), f.t.text, width, 4);
+                    let job = news_reading_text(h, w::font_bold(27.0 * s), f.t.text, width);
+                    let r = news_reading_galley(&p, pos2(left, y), job, f.t.text);
                     y = r.bottom() + 14.0 * s;
                 }
-                store::html::Block::Paragraph(runs) => {
-                    let text: String = runs.iter().map(|(t, _)| t.as_str()).collect();
-                    if !text.trim().is_empty() {
-                        let r = paint::wrapped(&p, pos2(left, y), text.trim(), w::font(21.0 * s), f.t.text_dim, width, usize::MAX);
-                        y = r.bottom() + 16.0 * s;
-                    }
-                }
-                store::html::Block::Bullet(runs) => {
-                    let text: String = runs.iter().map(|(t, _)| t.as_str()).collect();
-                    if !text.trim().is_empty() {
-                        let r = paint::wrapped(&p, pos2(left + 20.0 * s, y), &format!("•  {}", text.trim()), w::font(20.0 * s), f.t.text_dim, width - 20.0 * s, usize::MAX);
-                        y = r.bottom() + 10.0 * s;
+                block @ (store::html::Block::Paragraph(runs) | store::html::Block::Bullet(runs)) => {
+                    let bullet = matches!(block, store::html::Block::Bullet(_));
+                    let indent = if bullet { (20.0 * s).min(width * 0.12) } else { 0.0 };
+                    if let Some(job) = news_reading_runs(runs, bullet, width - indent, s, f.t.text_dim) {
+                        let r = news_reading_galley(&p, pos2(left + indent, y), job, f.t.text_dim);
+                        y = r.bottom() + (if bullet { 10.0 } else { 16.0 }) * s;
                     }
                 }
                 store::html::Block::Image(url) => {
@@ -4588,10 +4686,56 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             }
         }
     }
+    // Up/Down keep their existing reading scroll. Left/Right can walk actual
+    // visible actions without an offscreen or disabled video taking focus.
+    if focused_reader && !bp.focus.by_pointer
+        && let Some(dir) = bp.focus.last_dir
+        && let Some((source, Place::Page)) = bp.focus.direction_source()
+    {
+        let mut actions = Vec::with_capacity(video.visible.len() + 1);
+        if super::recording_full_rect(r, clip) {
+            actions.push(game_id);
+        }
+        actions.extend(video.visible.iter().map(|(id, _)| *id));
+        if !video.visible.is_empty() && let Some(next) = news_visible_action(&actions, source, dir) {
+            bp.focus.redirect_direction(next);
+            ui.ctx().request_repaint();
+        }
+    }
     if ui.ctx().current_pass_index() == 0 {
         ui.ctx().data_mut(|data| data.insert_temp(news_video_frame_store(), video));
     }
     y - top + 40.0 * s
+}
+
+#[test]
+fn w40_native_news_preserves_long_tail_styled_runs_and_visible_actions() {
+    use super::focus::Dir;
+    let url = format!("https://example.invalid/{}#synthetic-tail", "x".repeat(180));
+    let long_title = format!("{} {}", "Long headline ".repeat(140), url);
+    let runs = vec![("Visible first".to_owned(), false), (url.clone(), true),
+        ("  ".to_owned(), true), ("last block".to_owned(), false)];
+    let media = [Id::unique(("fixture-action", "copy")), Id::unique(("fixture-action", "open"))];
+    let offscreen = Id::unique(("fixture-action", "not-in-view"));
+    for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+        let width = 94.0 * scale;
+        let title = news_reading_text(&long_title, w::font_bold(38.0 * scale), Color32::WHITE, width);
+        assert_eq!(title.text, long_title);
+        assert_eq!(title.wrap.max_rows, usize::MAX);
+        assert!(title.wrap.break_anywhere && title.wrap.overflow_character.is_none());
+        let para = news_reading_runs(&runs, false, width, scale, Color32::WHITE).unwrap();
+        assert_eq!(para.text, format!("Visible first {url} last block"));
+        assert_eq!(para.sections[2].format.font_id, w::font_semibold(21.0 * scale));
+        let bullet = news_reading_runs(&runs, true, width, scale, Color32::WHITE).unwrap();
+        assert!(bullet.text.starts_with("•  Visible first "));
+        assert!(bullet.text.ends_with("last block"));
+    }
+    assert_eq!(news_visible_action(&media, offscreen, Dir::Right), Some(media[0]));
+    assert_eq!(news_visible_action(&media, media[0], Dir::Right), Some(media[1]));
+    assert_eq!(news_visible_action(&media, media[1], Dir::Left), Some(media[0]));
+    assert_eq!(news_visible_action(&media, media[1], Dir::Right), None);
+    assert_eq!(news_visible_action(&media, media[0], Dir::Down), None);
+    assert_eq!(news_visible_action(&[], offscreen, Dir::Left), None);
 }
 
 // ---------- Library ----------
