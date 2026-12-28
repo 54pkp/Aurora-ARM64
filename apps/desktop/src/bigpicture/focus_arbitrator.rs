@@ -313,9 +313,10 @@ impl FocusArbitratorState {
                 self.open_side_drawer(ForegroundLayer::RightQam, ForegroundLayer::LeftSteamMenu);
             }
             FocusEvent::OpenModal => {
-                if self.active_layer() != ForegroundLayer::ModalDialog {
-                    self.stack.push(ForegroundLayer::ModalDialog);
-                }
+                // The actual renderer reconciles one shared modal owner
+                // (Launch/Cloud/PIN etc.). Reclaim it above OSK without a
+                // second, phantom modal surviving the next close.
+                self.promote_single(ForegroundLayer::ModalDialog);
             }
             FocusEvent::OpenOsk => {
                 // On a fullscreen game the left drawer is replaced by the
@@ -324,9 +325,7 @@ impl FocusArbitratorState {
                 if matches!(self.stack.as_slice(), [.., ForegroundLayer::InGameActive { .. }, ForegroundLayer::LeftSteamMenu]) {
                     self.stack.pop();
                 }
-                if self.active_layer() != ForegroundLayer::OnScreenKeyboard {
-                    self.stack.push(ForegroundLayer::OnScreenKeyboard);
-                }
+                self.promote_single(ForegroundLayer::OnScreenKeyboard);
             }
             FocusEvent::OpenInGameOverlay { app_id } => {
                 let target = ForegroundLayer::InGameOverlay { app_id };
@@ -400,15 +399,16 @@ impl FocusArbitratorState {
         true
     }
 
-    fn open_side_drawer(&mut self, desired: ForegroundLayer, opposite: ForegroundLayer) {
-        if self.active_layer() == desired {
-            return;
-        }
-        if self.active_layer() == opposite && self.stack.len() > 1 {
-            self.stack.pop();
-        }
-        // Keep at most one instance of the requested side drawer in the stack.
+    fn promote_single(&mut self, desired: ForegroundLayer) {
         self.stack.retain(|&l| l != desired);
+        self.stack.push(desired);
+    }
+
+    fn open_side_drawer(&mut self, desired: ForegroundLayer, opposite: ForegroundLayer) {
+        // The production open_menu/open_quick_access caller destroys the
+        // opposite view even when a modal/OSK had covered it. Never restore
+        // that nonexistent drawer when the new foreground is closed.
+        self.stack.retain(|&l| l != opposite && l != desired);
         self.stack.push(desired);
     }
 
@@ -798,6 +798,33 @@ mod tests {
         assert!(!eff4.layer_changed);
         assert_eq!(state.active_layer(), ForegroundLayer::OnScreenKeyboard);
         assert_eq!(state.layer_stack().len(), 3);
+    }
+
+    #[test]
+    fn w41_reclaimed_shared_modal_osk_and_side_drawer_do_not_restore_retired_duplicates() {
+        for (first, second, first_layer, second_layer) in [
+            (FocusEvent::OpenModal, FocusEvent::OpenOsk,
+                ForegroundLayer::ModalDialog, ForegroundLayer::OnScreenKeyboard),
+            (FocusEvent::OpenOsk, FocusEvent::OpenModal,
+                ForegroundLayer::OnScreenKeyboard, ForegroundLayer::ModalDialog),
+        ] {
+            let mut state = FocusArbitratorState::new();
+            state.apply_event(first);
+            state.apply_event(second);
+            state.apply_event(first);
+            assert_eq!(state.layer_stack(), &[ForegroundLayer::LauncherBase, second_layer, first_layer]);
+            assert_eq!(state.apply_event(FocusEvent::CloseTopOverlay).active_layer, second_layer);
+            assert_eq!(state.apply_event(FocusEvent::CloseTopOverlay).active_layer, ForegroundLayer::LauncherBase);
+        }
+        let mut state = FocusArbitratorState::new();
+        state.apply_event(FocusEvent::OpenRightQam);
+        state.apply_event(FocusEvent::OpenModal);
+        // The actual open_menu switch destroys quick_access even if covered.
+        state.apply_event(FocusEvent::OpenLeftMenu);
+        assert_eq!(state.layer_stack(), &[ForegroundLayer::LauncherBase,
+            ForegroundLayer::ModalDialog, ForegroundLayer::LeftSteamMenu]);
+        assert_eq!(state.apply_event(FocusEvent::CloseTopOverlay).active_layer, ForegroundLayer::ModalDialog);
+        assert_eq!(state.apply_event(FocusEvent::CloseTopOverlay).active_layer, ForegroundLayer::LauncherBase);
     }
 
     #[test]
