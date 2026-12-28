@@ -10,6 +10,8 @@ use crate::bigpicture::steam_ui::settings_paint;
 
 #[path = "startup_movie_cards.rs"]
 mod startup_movie_cards;
+#[path = "../settings/in_game.rs"]
+mod in_game;
 
 pub(super) const THEME_ENTRY: &str = "appearance-open-themes";
 pub(super) const THEME_CRUMB: &str = "subpage-breadcrumb";
@@ -2982,6 +2984,13 @@ mod row_renderer {
                         y = r.bottom();
                     }
                     Row::Info { label, value } => {
+                        if section == OVERLAY && steam_launcher && super::in_game::screenshot_heading(&label, &value) {
+                            let heading = settings_paint::section_subheader_rect(pos2(x, y), width, control_scale, false);
+                            settings_paint::paint_section_subheader(&q, heading, &label,
+                                w::font_medium(16.0 * control_scale), control_scale);
+                            y = heading.bottom();
+                            continue;
+                        }
                         if section == REMOTE_READOUT && index == 0 && let Some(style) = gap_style {
                             // A read-only OFF switch must not steal the first controller focus.
                             let status = style.remote_status(&q, pos2(x, y), width, &value);
@@ -4491,7 +4500,11 @@ mod categories {
                     notifications::notification_rows(bp, f, ctx, flags, download_scanout_unreachable)
                 },
                 CONTROLLER => controller::controller_rows(bp, f, ctx, steam_skin),
-                OVERLAY => notifications::overlay_rows(flags),
+                OVERLAY => {
+                    let mut rows = notifications::overlay_rows(flags);
+                    if steam_launcher { super::in_game::append_rows(bp, f, ctx, &mut rows); }
+                    rows
+                },
                 APPEARANCE => notifications::appearance_rows(bp, f),
                 ACCOUNT => account::account_rows(bp, f, flags, steam_launcher),
                 #[cfg(target_os = "linux")]

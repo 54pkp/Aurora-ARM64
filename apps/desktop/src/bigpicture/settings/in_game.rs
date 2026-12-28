@@ -1,0 +1,182 @@
+//! In-Game screenshot preference only. No capture, global key or device hook.
+use super::host::*;
+use crate::app::{ScreenshotUiScope, ScreenshotUiView};
+
+const KEY: &str = "ov-screenshot-include-ui";
+
+pub(super) fn screenshot_heading(label: &str, value: &str) -> bool {
+    label == t!("Screenshots") && value.is_empty()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Visit {
+    owner: ScreenshotUiScope,
+    visit: u64,
+    opened: u64,
+    viewport: egui::ViewportId,
+}
+impl Visit {
+    fn current(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Self> {
+        if !bp.active || !bp.is_steam_skin() || bp.in_game() || bp.page() != Page::Settings
+            || bp.settings.section != OVERLAY || !listed_dropdown_root(bp)
+            || settings_dropdown_open(bp) || f.app.demo || f.app.exiting
+            || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+            || !crate::bigpicture::handoff::focused(ctx)
+        { return None; }
+        Some(Self { owner: ScreenshotUiScope::current(&f.app.state)?,
+            visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(), viewport: ctx.viewport_id() })
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Presented {
+    visit: Visit,
+    frame: u64,
+    view: ScreenshotUiView,
+    blocked: bool,
+}
+#[derive(Clone, Copy, Debug, Default)]
+struct Fence {
+    shown: Option<Presented>,
+    retire_pointer: bool,
+    last_action: Option<(Visit, u64)>,
+}
+impl Fence {
+    fn present(&mut self, visit: Option<Visit>, frame: u64, view: ScreenshotUiView,
+        down: bool, edge: bool) -> Option<Presented>
+    {
+        let Some(visit) = visit else {
+            self.shown = None;
+            self.retire_pointer |= down || edge;
+            return None;
+        };
+        let previous = self.shown;
+        let changed = !previous.is_some_and(|old| old.visit == visit && old.view == view
+            && frame >= old.frame && frame <= old.frame.saturating_add(1));
+        self.retire_pointer |= changed && (down || edge);
+        let blocked = changed || view.pending == Some(false)
+            || previous.is_some_and(|old| old.frame == frame && old.blocked)
+            || (self.retire_pointer && (down || edge));
+        if !down && !edge { self.retire_pointer = false; }
+        let shown = Presented { visit, frame, view, blocked };
+        self.shown = Some(shown);
+        Some(shown)
+    }
+
+    fn accept(&mut self, presented: Presented, current: ScreenshotUiView, admitted: bool) -> bool {
+        if !admitted || presented.blocked || presented.view != current
+            || self.shown != Some(presented) || self.last_action == Some((presented.visit, presented.frame))
+        { return false; }
+        self.last_action = Some((presented.visit, presented.frame));
+        true
+    }
+}
+
+fn note(view: ScreenshotUiView, available: bool) -> String {
+    if !available { t!("Unavailable").into() }
+    else if view.pending == Some(true) { format!("{} · {}", t!("Pending"), t!("Cancel")) }
+    else if view.pending == Some(false) { t!("Pending").into() }
+    else if view.failed { format!("{} · {}", t!("Failed"), t!("Try again")) }
+    else { String::new() }
+}
+
+pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+    rows: &mut Vec<Row>)
+{
+    let current_owner = (!f.app.demo && !f.app.exiting)
+        .then(|| ScreenshotUiScope::current(&f.app.state)).flatten();
+    let current = f.app.prefs.screenshot_ui_view(current_owner);
+    let visit = Visit::current(bp, f, ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let key = Id::unique(("w50-screenshot-pref-fence", ctx.viewport_id()));
+    let (down, edge) = ctx.input(|i| (i.pointer.primary_down(),
+        i.pointer.primary_pressed() || i.pointer.primary_released()));
+    let mut fence = ctx.data(|d| d.get_temp::<Fence>(key)).unwrap_or_default();
+    let presented = fence.present(visit, frame, current, down, edge);
+    ctx.data_mut(|d| d.insert_temp(key, fence));
+    if visit.is_some() && current.pending.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    } else if presented.is_some_and(|p| p.blocked) && !down {
+        ctx.request_repaint();
+    }
+    rows.push(Row::Info { label: t!("Screenshots").into(), value: String::new() });
+    rows.push(toggle_enabled(KEY, t!("Include Steam UI elements in screenshots"),
+        &note(current, visit.is_some()), current.enabled,
+        presented.is_some_and(|shown| !shown.blocked), act(move |bp, f, ctx| {
+            let Some(shown) = presented else { return; };
+            let current_visit = Visit::current(bp, f, ctx);
+            let admitted = current_visit == Some(shown.visit)
+                && shown.frame == ctx.cumulative_frame_nr()
+                && !ctx.will_discard() && ctx.current_pass_index() == 0
+                && bp.w21_settings_body_confirm_scope()
+                && bp.focus.current == Some(Id::unique(("bp-set-row", OVERLAY, KEY)));
+            let actual = f.app.prefs.screenshot_ui_view(current_visit.map(|v| v.owner));
+            let accepted = ctx.data_mut(|d| {
+                let mut live = d.get_temp::<Fence>(key).unwrap_or_default();
+                let accepted = live.accept(shown, actual, admitted);
+                d.insert_temp(key, live);
+                accepted
+            });
+            if accepted && f.app.prefs.request_screenshot_ui(shown.visit.owner, shown.view) {
+                // Editing invalidates every prior screenshot ticket. OFF
+                // then ON (even within one frame) cannot revive old work.
+                crate::overlay::revoke_pending_screenshot();
+            }
+            ctx.request_repaint();
+        })));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn visit() -> Visit {
+        Visit { owner: ScreenshotUiScope::synthetic(1001, 3, Some(4)),
+            visit: 1, opened: 2, viewport: egui::ViewportId::ROOT }
+    }
+
+    #[test]
+    fn w50_shot_pref_root_same_owner_only_and_old_touch_retires() {
+        let mut gate = Fence::default();
+        let off = ScreenshotUiView::default();
+        let shown = gate.present(Some(visit()), 1, off, false, false).unwrap();
+        assert!(!gate.accept(shown, off, true));
+        let shown = gate.present(Some(visit()), 2, off, false, false).unwrap();
+        assert!(gate.accept(shown, off, true));
+        assert!(!gate.accept(shown, off, true));
+        let pressed = gate.present(Some(visit()), 3, off, true, true).unwrap();
+        assert!(!pressed.blocked);
+        let pending = ScreenshotUiView { pending: Some(true), ..off };
+        let changed = gate.present(Some(visit()), 4, pending, true, false).unwrap();
+        assert!(changed.blocked);
+        let released = gate.present(Some(visit()), 5, pending, false, true).unwrap();
+        assert!(!gate.accept(released, pending, true));
+        let ready = gate.present(Some(visit()), 6, pending, false, false).unwrap();
+        assert!(gate.accept(ready, pending, true)); // explicit Cancel
+        let new_owner = Visit { owner: ScreenshotUiScope::synthetic(1002, 5, Some(6)), ..visit() };
+        let replaced = gate.present(Some(new_owner), 7, off, false, false).unwrap();
+        assert!(!gate.accept(ready, off, true));
+        assert!(!gate.accept(replaced, off, true));
+        let fresh = gate.present(Some(new_owner), 8, off, false, false).unwrap();
+        assert!(!gate.accept(fresh, off, false)); // not foreground
+        assert!(gate.accept(fresh, off, true));
+        gate.present(None, 9, off, false, false); // Back/leave visit
+        assert!(!gate.accept(fresh, off, true));
+    }
+
+    #[test]
+    fn w50_shot_pref_heading_and_standard_control_have_positive_room_at_all_scales() {
+        assert!(screenshot_heading(t!("Screenshots"), ""));
+        assert!(!screenshot_heading(t!("Screenshots"), "other"));
+        assert_eq!(note(ScreenshotUiView::default(), true), "");
+        for factor in [1.0, 1.25, 1.5] {
+            let scale = 1.42 * factor;
+            let width = 1429.0 / factor;
+            let h = crate::bigpicture::steam_ui::settings_paint::section_subheader_rect(
+                pos2(0.0, 0.0), width, scale, false);
+            let card = Rect::from_min_size(pos2(0.0, h.bottom()), vec2(width, 46.0 * scale));
+            let geometry = steam_skin_settings::settings_toggle_geometry(card, scale, false);
+            assert!(h.is_positive() && geometry.track.is_positive() && geometry.label.is_positive());
+            assert!(card.contains_rect(geometry.track) && card.contains_rect(geometry.label));
+            assert!(geometry.label.right() <= geometry.track.left());
+        }
+    }
+}
