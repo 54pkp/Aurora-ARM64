@@ -714,6 +714,10 @@ struct VoiceSurface {
     visit: u64,
     session: Option<VoiceSessionScope>,
     call: Option<VoiceCallScope>,
+    // Scope may remain unchanged through a media loss/recovery. The presented
+    // phase and authoritative inverse-action value are also part of the input
+    // witness, not just the call generation.
+    call_presentation: Option<(CallPhase, bool)>,
     review: Option<(Confirm, u64)>,
 }
 
@@ -911,6 +915,25 @@ fn voice_wrapped_text(ui: &Ui, text: &str, font: egui::FontId, width: f32, rows:
     ui.painter().layout_job(job)
 }
 
+// Reserve both explicit controls and the full consent disclosure before
+// measuring the identity heading. Pathological long names may wrap/elide,
+// but cannot push confirmation permanently outside the view or be scrolled
+// away independently of the text the user is confirming.
+fn voice_review_galleys(ui: &Ui, width: f32, view_height: f32, s: f32,
+    title: &str, description: &str) -> (VoiceGalley, VoiceGalley) {
+    let description = voice_wrapped_text(ui, description, w::font_medium(17.0 * s), width, usize::MAX);
+    let buttons = 2.0 * (56.0 * s).max(paint::MIN_HIT_TARGET_PX) + 5.0 * s;
+    let title_budget = view_height - description.size().y - buttons - 44.0 * s;
+    let mut rows = 8;
+    let measure = |rows| voice_wrapped_text(ui, title, w::font_bold(24.0 * s), width, rows);
+    let mut title = measure(rows);
+    while rows > 1 && title.size().y > title_budget {
+        rows -= 1;
+        title = measure(rows);
+    }
+    (title, description)
+}
+
 struct VoiceCardLayout {
     title: VoiceGalley,
     detail: Option<VoiceGalley>,
@@ -1037,6 +1060,8 @@ impl Panel {
         let gate = VoiceGate::new(ui.ctx().data(|d| d.get_temp(key)), VoiceSurface {
             view: controls.view, visit: controls.visit, session: controls.session,
             call: call_scope(&f.app.state),
+            call_presentation: call_scope(&f.app.state).and_then(|_| f.app.state.voice.call.as_ref())
+                .map(|call| (call.phase, call.deaf)),
             review: controls.pending.map(|p| (p.action, p.armed_frame)),
         }, controls.frame, ui.ctx().current_pass_index() == 0,
             !controls.enabled || !ui.is_visible() || wheel || in_scroll || f.stick_scroll != 0.0
@@ -1150,14 +1175,19 @@ impl Panel {
         self.guard_hit(bp, ui, witness_id, bounds, hit, None).is_some()
     }
 
-    fn review_description(&mut self, ui: &Ui, label: &str) -> Rect {
-        let galley = ui.painter().layout(label.to_owned(), w::font_medium(17.0 * self.scale),
-            SpPalette::GREYNEUTRAL_11, self.width);
-        let pos = pos2(self.left, self.y + 7.0 * self.scale);
-        let bounds = Rect::from_min_size(pos, galley.size());
-        self.y += bounds.height() + 22.0 * self.scale;
-        ui.painter().galley(pos, galley, SpPalette::GREYNEUTRAL_11);
-        bounds
+    fn review_content(&mut self, ui: &Ui, title: &str, description: &str) -> Rect {
+        let (title, description) = voice_review_galleys(ui, self.width, self.clip.height(),
+            self.scale, title, description);
+        let painter = ui.painter().with_clip_rect(self.clip);
+        let title_pos = pos2(self.left, self.y + 7.0 * self.scale);
+        let title_bounds = Rect::from_min_size(title_pos, title.size());
+        self.y += title_bounds.height() + 22.0 * self.scale;
+        painter.galley(title_pos, title, SpPalette::HIGH_EMPHASIS);
+        let desc_pos = pos2(self.left, self.y + 7.0 * self.scale);
+        let desc_bounds = Rect::from_min_size(desc_pos, description.size());
+        self.y += desc_bounds.height() + 22.0 * self.scale;
+        painter.galley(desc_pos, description, SpPalette::GREYNEUTRAL_11);
+        title_bounds.union(desc_bounds)
     }
 
     /// Pointer uses the actual full rail; controller gets independent focusable
@@ -1351,6 +1381,36 @@ fn return_to_row(bp: &mut BigPicture, origin: Id) {
     bp.focus.current = bp.preferred;
 }
 
+/// Physical Back runs before the panel reads the latest actor snapshot. Its
+/// old opener is only a provisional bookmark until that exact operation is
+/// confirmed still current in the receiving paint.
+#[derive(Clone, Copy)]
+enum DismissedReview {
+    Confirmation(Pending),
+    Picker(DevicePicker),
+}
+
+impl DismissedReview {
+    fn origin(self) -> Id {
+        match self { Self::Confirmation(p) => p.origin, Self::Picker(p) => p.origin }
+    }
+
+    fn current(self, view: View, session: Option<VoiceSessionScope>, visit: u64, frame: u64,
+        state: &State, requests: &VoiceRequests, live_room: impl Fn(VoiceRoomTicket) -> bool) -> bool {
+        match self {
+            Self::Confirmation(p) => p.valid(view, session, visit, frame)
+                && requests.allows_confirm(p.action) && confirm_allowed(state, p.action, live_room),
+            Self::Picker(p) => p.same_visit(view, session, visit, frame)
+                && requests.ordinary_ready() && call_settings_in_view(state, view) && p.current(state),
+        }
+    }
+}
+
+fn clear_old_origin(bp: &mut BigPicture, origin: Id) {
+    if bp.preferred == Some(origin) { bp.preferred = None; }
+    if bp.focus.current == Some(origin) { bp.focus.current = None; }
+}
+
 // Both dismiss routes keep their original same-frame fences. Do not restore
 // focus to a prior visit, but do quarantine its pointer/pad input on retirement.
 fn panel_input_fence(ctx: &egui::Context, frame: u64, old_picker: bool,
@@ -1395,6 +1455,7 @@ pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
         if !p.same_visit(view, Some(owner), visit, frame) { return None; }
         d.remove::<DevicePicker>(key);
         d.insert_temp(voice_id("device-picker-dismissed"), frame);
+        d.insert_temp(voice_id("dismissed-review-origin"), (frame, DismissedReview::Picker(p)));
         Some(p)
     });
     if let Some(picker) = picker {
@@ -1407,6 +1468,7 @@ pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
         if !p.valid(view, Some(owner), visit, frame) { return None; }
         d.remove::<Pending>(key);
         d.insert_temp(voice_id("confirmation-dismissed"), frame);
+        d.insert_temp(voice_id("dismissed-review-origin"), (frame, DismissedReview::Confirmation(p)));
         Some(p)
     });
     let Some(p) = pending else { return false; };
@@ -1433,6 +1495,21 @@ impl Controls {
             d.insert_temp(request_key, requests.clone());
         });
         let request_transition = ui.ctx().data(|d| d.get_temp::<u64>(transition_key)) == Some(frame);
+        let dismissed = ui.ctx().data_mut(|d| {
+            let key = voice_id("dismissed-review-origin");
+            let witness = d.get_temp::<(u64, DismissedReview)>(key);
+            if witness.is_some_and(|(old, _)| old != frame) {
+                d.remove::<(u64, DismissedReview)>(key);
+                None
+            } else { witness.map(|(_, review)| review) }
+        });
+        if let Some(dismissed) = dismissed
+            && !dismissed.current(view, session, visit, frame, &f.app.state, &requests,
+                |ticket| current_room_ticket(&f.app.state, &f.app.client, ticket)) {
+            // Leave ordinary focus recovery to the current list, instead of
+            // assigning a retired Accept/Join row to the replacement view.
+            clear_old_origin(bp, dismissed.origin());
+        }
         let previous = ui.ctx().data(|d| d.get_temp::<Pending>(key));
         let mut pending = previous.filter(|p| p.valid(view, session, visit, frame)
             && requests.allows_confirm(p.action)
@@ -1456,7 +1533,11 @@ impl Controls {
             && call_settings_in_view(&f.app.state, view) && p.current(&f.app.state));
         if let Some(p) = device_picker.as_mut() { p.seen = frame; }
         if let Some(p) = from_this_visit.filter(|_| device_picker.is_none()) {
-            return_to_row(bp, p.origin);
+            if p.current(&f.app.state) && call_settings_in_view(&f.app.state, view) {
+                return_to_row(bp, p.origin);
+            } else {
+                clear_old_origin(bp, p.origin);
+            }
         }
         // Keep the old picker fence even across account, call or page visits.
         // Any expired/replaced review may leave a same-frame input edge,
@@ -1501,25 +1582,17 @@ impl Controls {
 
     fn confirmation(&mut self, panel: &mut Panel, bp: &mut BigPicture, ui: &Ui, f: &Frame) {
         let Some(p) = self.pending else { return };
-        let description = match p.action {
-            Confirm::Start(target) => {
-                panel.stage_text(ui, &target_name(&f.app.state, target), true);
-                t!("Start voice in listening mode? Your microphone stays off.")
-            }
-            Confirm::JoinRoom(ticket) => {
-                panel.stage_text(ui, &target_name(&f.app.state, ticket.target()), true);
-                t!("Start voice in listening mode? Your microphone stays off.")
-            }
-            Confirm::Accept(ticket) => {
-                panel.stage_text(ui, &target_name(&f.app.state, CallTarget::Friend(ticket.peer)), true);
-                t!("Answer in listening mode? Your microphone stays off.")
-            }
-            Confirm::Microphone(..) => {
-                panel.text(ui, t!("Microphone permission"), true);
-                t!("Allow others in this call to hear your microphone?")
-            }
+        let (title, description) = match p.action {
+            Confirm::Start(target) => (target_name(&f.app.state, target),
+                t!("Start voice in listening mode? Your microphone stays off.")),
+            Confirm::JoinRoom(ticket) => (target_name(&f.app.state, ticket.target()),
+                t!("Start voice in listening mode? Your microphone stays off.")),
+            Confirm::Accept(ticket) => (target_name(&f.app.state, CallTarget::Friend(ticket.peer)),
+                t!("Answer in listening mode? Your microphone stays off.")),
+            Confirm::Microphone(..) => (t!("Microphone permission").to_owned(),
+                t!("Allow others in this call to hear your microphone?")),
         };
-        let review = panel.review_description(ui, description);
+        let review = panel.review_content(ui, &title, description);
         let cancel = panel.row(bp, ui, confirmation_id(p.action, "confirm-cancel"), t!("Cancel"), None, None, false, true);
         let label = match p.action {
             Confirm::Start(_) | Confirm::JoinRoom(_) => t!("Confirm and start listening"),
@@ -2363,6 +2436,34 @@ mod tests {
     }
 
     #[test]
+    fn w48_voice_confirmation_long_identity_disclosure_and_controls_share_one_view() {
+        let ctx = egui::Context::default();
+        let name = "SyntheticChannelLongUnbrokenTitle".repeat(30);
+        let description = "Answer in listening mode? Your microphone stays off.";
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for s in [1.0, 1.5] {
+                for width in [254.0, 684.0] {
+                    let view_height = 480.0;
+                    let (title, disclosure) = voice_review_galleys(ui, width, view_height, s, &name, description);
+                    let row_h = (56.0 * s).max(paint::MIN_HIT_TARGET_PX);
+                    let required = title.size().y + disclosure.size().y + 44.0 * s + 2.0 * row_h + 5.0 * s;
+                    assert!(required <= view_height);
+                    assert!(!disclosure.elided && title.size().x <= width && disclosure.size().x <= width);
+                    let heading = Rect::from_min_size(pos2(0.0, 0.0), title.size());
+                    let explanation = Rect::from_min_size(pos2(0.0, heading.bottom() + 22.0 * s), disclosure.size());
+                    let apply = Rect::from_min_size(pos2(0.0, explanation.bottom() + 22.0 * s + row_h + 5.0 * s),
+                        vec2(width, row_h));
+                    let review = heading.union(explanation);
+                    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, view_height));
+                    assert!(VoicePaint { rect: apply, clip, review: Some(review) }.fully_visible());
+                    let clipped_heading = clip.with_min_y(explanation.top());
+                    assert!(!VoicePaint { rect: apply, clip: clipped_heading, review: Some(review) }.fully_visible());
+                }
+            }
+        });
+    }
+
+    #[test]
     fn w44_voice_card_reveals_only_same_witness_and_rearms_after_a_fresh_paint() {
         let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 200.0));
         let paint = |y| VoicePaint { rect: Rect::from_min_size(pos2(15.0, y), vec2(260.0, 80.0)),
@@ -2375,7 +2476,8 @@ mod tests {
         assert!(!voice_card_reveal(None, below, true)); // a different visit/target
         assert!(!voice_card_reveal(Some(prior), revealed, true));
 
-        let surface = VoiceSurface { view: View::Group(22), visit: 7, session: None, call: None, review: None };
+        let surface = VoiceSurface { view: View::Group(22), visit: 7, session: None, call: None,
+            call_presentation: None, review: None };
         let id = voice_id(("synthetic-room-ticket", 8));
         let mut first = VoiceGate::new(None, surface, 5, true, false);
         assert!(!first.observe(id, prior, &[], false).ready);
@@ -2583,7 +2685,8 @@ mod tests {
         let (state, session, old) = w17_state(w36_room());
         let current = VoiceCallScope { generation: old.generation + 1, ..old };
         let view = View::Group(22);
-        let old_surface = VoiceSurface { view, visit: 11, session: Some(session), call: Some(old), review: None };
+        let old_surface = VoiceSurface { view, visit: 11, session: Some(session), call: Some(old),
+            call_presentation: Some((CallPhase::InCall, false)), review: None };
         let new_surface = VoiceSurface { call: Some(current), ..old_surface };
         let paint = w26_paint();
         let old_row = voice_id((old, "leave")).with((t!("Leave voice chat"), None::<&str>));
@@ -2613,7 +2716,7 @@ mod tests {
     fn w26_surface() -> VoiceSurface {
         let c = scope(7, 1, 1);
         VoiceSurface { view: View::Friend(Some(9)), visit: 5, session: Some(c.session),
-            call: Some(c), review: None }
+            call: Some(c), call_presentation: Some((CallPhase::InCall, false)), review: None }
     }
 
     fn w26_paint() -> VoicePaint {
@@ -2688,6 +2791,39 @@ mod tests {
         }
         let mut fresh = VoiceGate::new(Some(held.next), original, 9, true, false);
         assert!(fresh.observe(row, paint, &release, false).accepts(true, false));
+    }
+
+    #[test]
+    fn w48_same_call_phase_or_deaf_flip_retires_old_activation() {
+        use egui::TouchPhase::{End, Start};
+        let paint = w26_paint();
+        let row = voice_id("w48-deaf");
+        let original = w26_surface();
+        let mut before = VoiceGate::new(None, original, 10, true, false);
+        before.observe(row, paint, &[], false);
+        let mut down = VoiceGate::new(Some(before.next), original, 11, true, false);
+        assert!(down.observe(row, paint, &[w26_touch(1, Start, paint.rect.center())], false).held);
+        let release = [w26_touch(1, End, paint.rect.center())];
+        for changed in [
+            VoiceSurface { call_presentation: Some((CallPhase::Reconnecting, false)), ..original },
+            VoiceSurface { call_presentation: Some((CallPhase::InCall, true)), ..original },
+        ] {
+            let mut after = VoiceGate::new(Some(down.next.clone()), changed, 12, true, false);
+            let witness = after.observe(row, paint, &release, false);
+            assert!(!witness.accepts(true, false) && !witness.accepts(false, false));
+            let mut safety = VoiceGate::new(Some(after.next.clone()), changed, 13, true, false);
+            assert!(safety.observe(row, paint, &[
+                w26_touch(2, Start, paint.rect.center()), w26_touch(2, End, paint.rect.center()),
+            ], false).accepts(true, false)); // fresh Leave/revoke remains available
+            // A flip back in the immediately following frame cannot resurrect
+            // the old contact. Fresh paint + fresh touch still works.
+            let mut returned = VoiceGate::new(Some(after.next), original, 13, true, false);
+            assert!(!returned.observe(row, paint, &release, false).accepts(true, false));
+            let mut fresh = VoiceGate::new(Some(returned.next), original, 14, true, false);
+            assert!(fresh.observe(row, paint, &[
+                w26_touch(2, Start, paint.rect.center()), w26_touch(2, End, paint.rect.center()),
+            ], false).accepts(true, false));
+        }
     }
 
     #[test]
@@ -3004,6 +3140,33 @@ mod tests {
     }
 
     #[test]
+    fn w48_back_bookmark_never_claims_replaced_invitation_or_changed_view() {
+        let session = VoiceSessionScope { account: 7, epoch: 3 };
+        let a = VoiceInviteTicket { session, peer: 9, voice_chat: 44, generation: 1 };
+        let b = VoiceInviteTicket { voice_chat: 45, generation: 2, ..a };
+        let view = View::Friend(Some(9));
+        let origin = voice_id((a, "accept"));
+        let dismissed = DismissedReview::Confirmation(Pending { view, session,
+            action: Confirm::Accept(a), visit: 5, armed_frame: 10, seen_frame: 11, origin });
+        let mut state = State::default();
+        state.link = client::Link::Online;
+        state.steam_id = session.account;
+        state.voice_session_scope = Some(session);
+        state.friends.insert(a.peer, Relationship::Friend);
+        state.voice.incoming = vec![a.peer];
+        state.voice.incoming_tickets = vec![a];
+        let requests = VoiceRequests::default();
+        assert_eq!(dismissed.origin(), origin);
+        assert!(dismissed.current(view, Some(session), 5, 12, &state, &requests, |_| false));
+        assert!(!dismissed.current(View::Group(22), Some(session), 5, 12, &state, &requests, |_| false));
+        assert!(!dismissed.current(view, Some(session), 6, 12, &state, &requests, |_| false));
+        state.voice.incoming_tickets = vec![b];
+        assert!(!dismissed.current(view, Some(session), 5, 12, &state, &requests, |_| false));
+        assert_ne!(dismissed.origin(), voice_id((b, "accept")));
+        assert!(confirm_allowed(&state, Confirm::Accept(b), |_| false));
+    }
+
+    #[test]
     fn ui_w08_voice_microphone_requires_exact_current_connected_generation() {
         let original = scope(7, 1, 1);
         assert!(may_grant(original.session, Some(original.session), original, Some(original), CallPhase::InCall, true));
@@ -3096,7 +3259,8 @@ mod tests {
     fn ui_w40_microphone_refresh_needs_a_new_gesture_after_paint() {
         use egui::TouchPhase::{End, Start};
         let (mut state, session, scope, view) = w40_mic_state(w36_room());
-        let surface = VoiceSurface { view, visit: 5, session: Some(session), call: Some(scope), review: None };
+        let surface = VoiceSurface { view, visit: 5, session: Some(session), call: Some(scope),
+            call_presentation: Some((CallPhase::InCall, false)), review: None };
         let paint = w26_paint();
         let pos = paint.rect.center();
         let waiting = VoiceGate::new(None, surface, 10, true, false);
