@@ -4670,7 +4670,8 @@ pub(super) fn show_with_native_paint(
             enter_help_view(section, scoped_help_report_focus(&drawer.report));
         }
         if steam_skin { drawer.body_input_gate.selected(SteamRailTab::Help); }
-        play_sound(ui.ctx(), bp, f, if nav == HelpNav::Back { Cue::Back } else { Cue::Confirm });
+        let back = matches!(nav, HelpNav::Back | HelpNav::ReportFocus { back: true, .. });
+        play_sound(ui.ctx(), bp, f, if back { Cue::Back } else { Cue::Confirm });
         ui.ctx().request_repaint();
     }
     if !bp.active {
@@ -10809,6 +10810,7 @@ enum HelpNav {
     TogglePreview,
     ShowShortcuts,
     Back,
+    ReportFocus { id: Id, back: bool },
 }
 
 fn enter_help_view(state: &mut SectionState, id: Id) {
@@ -10841,6 +10843,16 @@ fn apply_help_nav(visit: &mut HelpVisit, state: &mut SectionState, nav: HelpNav,
             if let Some(entry) = visit.origin() {
                 *visit = HelpVisit::Root;
                 enter_help_view(state, entry.id());
+            }
+            return;
+        }
+        HelpNav::ReportFocus { id, .. } => {
+            if matches!(visit, HelpVisit::Report { .. }) {
+                // Apply after focus.end, once the old stage no longer owns
+                // the focus choice. Keep the measured scroll continuation.
+                state.focus.current = Some(id);
+                state.focus.by_pointer = false;
+                state.steam_manual_row = None;
             }
             return;
         }
@@ -11153,21 +11165,33 @@ impl HelpRoute {
 }
 
 fn help_action(rows: &mut DrawerRows<'_>, id: Id, label: &str, enabled: bool, gap12: Option<Gap12>) -> (bool, bool) {
-    let (height, gap, font) = if let Some(style) = gap12 {
-        (style.px(60.0).max(paint::MIN_HIT_TARGET_PX), style.px(30.0), style.px(24.0))
-    } else { (paint::row_height(40.0, rows.s), 20.0 * rows.s, 16.0 * rows.s) };
-    let rect = Rect::from_min_max(pos2(rows.span.min, rows.y), pos2(rows.span.max, rows.y + height));
-    rows.y = rect.bottom() + gap;
-    let full = full_row_visible(rows, rect) && enabled;
-    let hit = enabled.then(|| rows.focus.item(rows.ui, id, rect, if full { rows.clip } else { Rect::NOTHING }, rows.place));
-    let focused = hit.as_ref().is_some_and(|h| h.focused);
-    let p = rows.ui.painter().with_clip_rect(rows.clip.intersect(rect));
-    let bg = if focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(50, 55, 61) };
-    let ink = if !enabled { rows.theme.text_faint } else if focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
-    p.rect_filled(rect, paint::radius(2.0 * rows.s), bg);
-    if focused { rows.focus.hide_ring(); }
-    paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font(font), ink, (rect.width() - 20.0 * rows.s).max(1.0));
-    (full && hit.is_some_and(|h| h.activated), full)
+    let (min_height, gap, font, pad_x, pad_y) = if let Some(style) = gap12 {
+        (
+            style.px(60.0).max(paint::MIN_HIT_TARGET_PX),
+            style.px(30.0),
+            style.px(24.0),
+            style.px(10.0),
+            style.px(7.0),
+        )
+    } else {
+        (
+            paint::row_height(40.0, rows.s),
+            20.0 * rows.s,
+            16.0 * rows.s,
+            10.0 * rows.s,
+            5.0 * rows.s,
+        )
+    };
+    let style = qam::help::ActionStyle {
+        min_height,
+        gap,
+        font,
+        pad_x,
+        pad_y,
+        radius: 2.0 * rows.s,
+        emphasize_focus: false,
+    };
+    qam::help::draw_action(rows, id, label, enabled, style)
 }
 
 fn report_text(rows: &mut DrawerRows<'_>, text: &str) {
@@ -11203,7 +11227,10 @@ fn draw_scoped_help_report(
 ) -> Option<HelpNav> {
     use help_report::Stage;
     let before = rows.active;
-    rows.active &= foreground && !pending_back && !report.owns_input();
+    rows.active &= foreground
+        && !pending_back
+        && !report.owns_input()
+        && !rows.ui.ctx().will_discard();
     let frame = rows.ui.ctx().cumulative_frame_nr();
     let neutral = rows.ui.input(|i| {
         !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
@@ -11291,11 +11318,87 @@ fn draw_scoped_help_report(
         if !report.back() || report.stage == Stage::Home {
             return Some(HelpNav::Back);
         }
-        rows.focus.current = Some(scoped_help_report_focus(report));
-    } else if report.stage != stage {
-        rows.focus.current = Some(scoped_help_report_focus(report));
+        let id = if stage == Stage::Review
+            && report.stage == Stage::Editing
+            && report.scope().is_some()
+            && !report.owns_input()
+            && !report.draft().trim().is_empty()
+        {
+            qa_id("help-report-review")
+        } else {
+            scoped_help_report_focus(report)
+        };
+        return Some(HelpNav::ReportFocus { id, back: true });
     }
-    None
+    (report.stage != stage).then(|| HelpNav::ReportFocus {
+        id: scoped_help_report_focus(report),
+        back: false,
+    })
+}
+
+#[test]
+fn w37_qam_feedback_back_restores_the_control_that_opened_each_stage() {
+    use help_report::Stage;
+
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 620.0));
+    let theme = Theme::daylight();
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut state = SectionState::default();
+    let mut visit = HelpVisit::Report { draft: String::new(), preview: false };
+    let mut report = help_report::Flow::default();
+    let draft = "Private synthetic fixture, never submitted";
+    report.observe(
+        Some(help_report::Scope { account: 7, login: 2, drawer: 3, visit: 4 }),
+        true,
+    );
+    assert!(report.open());
+    report.restore_draft(draft.to_owned());
+    assert!(report.review());
+    report.presented(1, true, false, true);
+    assert!(report.confirm(2));
+
+    for (old, next, expected, target) in [
+        (Stage::Confirm, Stage::Review, "help-report-send", "help-report-confirm"),
+        (Stage::Review, Stage::Editing, "help-report-confirm", "help-report-review"),
+        (Stage::Editing, Stage::Home, "help-report-edit", "gap12-report"),
+    ] {
+        assert_eq!(report.stage, old);
+        let old_id = qa_id(expected);
+        state.focus.current = Some(old_id);
+        let mut returned = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+            |ui| {
+                let child = clipped_child(ui, screen, screen);
+                state.focus.begin(&child, None, true);
+                let mut rows = DrawerRows {
+                    ui: &child, theme: &theme, focus: &mut state.focus, clip: screen,
+                    span: Rangef::new(40.0, 315.0), y: 30.0, s: 1.495 * 1.5,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                // Even when A is pending, Cancel wins and does not submit.
+                returned = draw_scoped_help_report(&mut rows, None, &mut report, true, true, true);
+                state.focus.end(&[old_id], old_id);
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(report.stage, next);
+        assert_eq!(report.draft(), draft);
+        assert!(report.receipt().is_none());
+        let nav = returned.expect("real report view returned a Back intent");
+        assert_eq!(
+            nav,
+            if next == Stage::Home {
+                HelpNav::Back
+            } else {
+                HelpNav::ReportFocus { id: qa_id(target), back: true }
+            }
+        );
+        apply_help_nav(&mut visit, &mut state, nav, HelpSupport::Offline);
+        assert_eq!(state.focus.current, Some(qa_id(target)));
+    }
+    assert!(matches!(visit, HelpVisit::Root));
 }
 
 fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pad_mode: bool) {
