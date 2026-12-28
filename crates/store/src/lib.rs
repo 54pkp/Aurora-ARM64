@@ -377,14 +377,20 @@ impl StoreClient {
     }
 
     pub async fn search_with_total(&self, term: &str) -> Result<query::SearchPage> {
+        self.search_with_total_platforms(term).await.map(|(page, _)| page)
+    }
+
+    pub async fn search_with_total_platforms(&self, term: &str) -> Result<query::SearchPlatformEvidence> {
         // A blank query is a known empty Store result, not a not-yet-loaded page.
         if term.trim().is_empty() {
-            return Ok(query::SearchPage { store_total: Some(0), ..Default::default() });
+            return Ok((query::SearchPage { store_total: Some(0), ..Default::default() }, Default::default()));
         }
-        let Some(term) = sanitize_search_term(term) else { return Ok(query::SearchPage::default()) };
+        let Some(term) = sanitize_search_term(term) else {
+            return Ok((query::SearchPage::default(), Default::default()));
+        };
         // Legacy callers never supplied descriptor preferences. The scoped API never
         // retries an explicitly filtered request against the unfiltered legacy service.
-        match self.search_suggestions(term, 50, &[]).await {
+        match self.search_suggestions_with_platforms(term, 50, &[]).await {
             Ok(page) => return Ok(page),
             Err(Error::OfflinePreview) => return Err(Error::OfflinePreview),
             Err(_) => {}
@@ -399,21 +405,43 @@ impl StoreClient {
             .json()
             .await?;
         let store_total = resp.total;
+        let mut evidence = std::collections::HashMap::new();
+        let mut conflicted = std::collections::HashSet::new();
+        for row in &resp.items {
+            if row.kind.eq_ignore_ascii_case("app") && row.id != 0 && !conflicted.contains(&row.id) {
+                let flags = row.platforms.evidence();
+                if evidence.get(&row.id).is_some_and(|old| *old != flags) {
+                    evidence.remove(&row.id);
+                    conflicted.insert(row.id);
+                } else {
+                    evidence.insert(row.id, flags);
+                }
+            }
+        }
         let mut items = parse_search_items(resp);
+        for item in &mut items {
+            item.windows = evidence.get(&item.app_id).is_some_and(|p| p.windows == Some(true));
+        }
         self.check_free(items.iter_mut().collect()).await;
-        Ok(query::SearchPage { items, store_total, ..Default::default() })
+        Ok((query::SearchPage { items, store_total, ..Default::default() }, evidence))
     }
 
     pub async fn details(&self, id: AppId) -> Result<Details> {
+        self.details_with_platforms(id).await.map(|(details, _)| details)
+    }
+
+    /// Like details(), this may use the existing disk-cache fallback. The
+    /// witness is parsed field presence, not a new fresh-read guarantee.
+    pub async fn details_with_platforms(&self, id: AppId) -> Result<(Details, query::PlatformEvidence)> {
         self.details_with_cache(id, DETAILS_FOR).await
     }
 
     /// Reload a page on explicit retry, even if its previous response was cached.
     pub async fn refresh_details(&self, id: AppId) -> Result<Details> {
-        self.details_with_cache(id, std::time::Duration::ZERO).await
+        self.details_with_cache(id, std::time::Duration::ZERO).await.map(|(details, _)| details)
     }
 
-    async fn details_with_cache(&self, id: AppId, max_age: std::time::Duration) -> Result<Details> {
+    async fn details_with_cache(&self, id: AppId, max_age: std::time::Duration) -> Result<(Details, query::PlatformEvidence)> {
         if id == 0 {
             return Err(Error::NotFound(0));
         }
@@ -432,7 +460,8 @@ impl StoreClient {
         };
         let controller_support = parse_controller_support(d.controller_support.as_deref(), &d.categories);
         let compatibility = self.deck_compat_with_cache(id, max_age).await;
-        Ok(Details {
+        let platform_evidence = d.platforms.as_ref().map(RawPlatforms::evidence).unwrap_or_default();
+        Ok((Details {
             app_id: id,
             name: d.name,
             kind: d.kind,
@@ -463,7 +492,7 @@ impl StoreClient {
             requirements_rec: rec,
             metacritic: d.metacritic.map(|m| m.score),
             recommendations: d.recommendations.map(|r| r.total),
-            platforms: d.platforms.map(|p| (p.windows, p.mac, p.linux)).unwrap_or((true, false, false)),
+            platforms: platform_evidence.positive(),
             steam_deck: SteamDeckCompat::from_category(compatibility.resolved_category),
             steamos_resolved_category: compatibility.steamos_resolved_category,
             resolved_items: compatibility.resolved_items,
@@ -481,7 +510,7 @@ impl StoreClient {
                 .map(|s| s.packageid)
                 .or(d.packages.first().copied()),
             dlc: d.dlc,
-        })
+        }, platform_evidence))
     }
 
     fn deck_compat_request(&self, id: AppId) -> Result<reqwest::RequestBuilder> {
@@ -632,7 +661,7 @@ fn parse_search_items(resp: RawSearch) -> Vec<Item> {
             header: model::art::header(i.id),
             large: None,
             name: i.name,
-            windows: i.platforms.windows,
+            windows: i.platforms.windows == Some(true),
             price: i
                 .price
                 .map(|p| Price {
@@ -910,12 +939,15 @@ struct RawSearchPrice {
 
 #[derive(Deserialize, Default)]
 struct RawPlatforms {
-    #[serde(default, deserialize_with = "null_default")]
-    windows: bool,
-    #[serde(default, deserialize_with = "null_default")]
-    mac: bool,
-    #[serde(default, deserialize_with = "null_default")]
-    linux: bool,
+    windows: Option<bool>,
+    mac: Option<bool>,
+    linux: Option<bool>,
+}
+
+impl RawPlatforms {
+    fn evidence(&self) -> query::PlatformEvidence {
+        query::PlatformEvidence { windows: self.windows, mac: self.mac, linux: self.linux }
+    }
 }
 
 fn opt_raw_details<'de, D>(d: D) -> std::result::Result<Option<RawDetails>, D::Error>
@@ -1357,7 +1389,11 @@ mod tests {
         let sp = search.items[0].price.as_ref().unwrap();
         assert_eq!(sp.initial, 499);
         assert_eq!(sp.final_, 374);
-        assert!(!search.items[0].platforms.windows);
+        assert_eq!(search.items[0].platforms.windows, None);
+        let flags: RawPlatforms = serde_json::from_str(r#"{"windows":true,"mac":false}"#).unwrap();
+        assert_eq!(flags.evidence().positive(), (true, false, false));
+        assert_eq!(flags.evidence().mac, Some(false));
+        assert_eq!(flags.evidence().linux, None);
     }
 
     #[test]

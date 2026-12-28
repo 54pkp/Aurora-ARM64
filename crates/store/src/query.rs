@@ -199,6 +199,24 @@ fn build_query_input(f: &Filters, start: u32, count: u32, language: &str, countr
     })
 }
 
+/// Optional fields preserve missing/null values separately from explicit false.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlatformEvidence {
+    pub windows: Option<bool>,
+    pub mac: Option<bool>,
+    pub linux: Option<bool>,
+}
+
+impl PlatformEvidence {
+    /// Legacy tuple consumers only get affirmative signals; an omitted object
+    /// must never look like a Windows-only release.
+    pub fn positive(self) -> (bool, bool, bool) {
+        (self.windows == Some(true), self.mac == Some(true), self.linux == Some(true))
+    }
+}
+
+pub type SearchPlatformEvidence = (SearchPage, std::collections::HashMap<AppId, PlatformEvidence>);
+
 /// A server total is not the number of rows in a truncated page. Tags never
 /// become launchable application IDs even when their numeric IDs collide.
 #[derive(Debug, Clone, Default)]
@@ -247,17 +265,28 @@ impl StoreClient {
 
     /// Never downgrade a descriptor-filtered lookup to an unfiltered endpoint.
     pub async fn search_suggestions(&self, term: &str, limit: u32, excluded: &[u32]) -> Result<SearchPage> {
+        self.search_suggestions_with_platforms(term, limit, excluded).await.map(|(page, _)| page)
+    }
+
+    pub async fn search_suggestions_with_platforms(&self, term: &str, limit: u32, excluded: &[u32]) -> Result<SearchPlatformEvidence> {
         if term.trim().is_empty() {
-            return Ok(SearchPage { store_total: Some(0), ..Default::default() });
+            return Ok((SearchPage { store_total: Some(0), ..Default::default() }, Default::default()));
         }
-        let Some(term) = crate::sanitize_search_term(term).filter(|_| limit > 0) else { return Ok(SearchPage::default()) };
+        let Some(term) = crate::sanitize_search_term(term).filter(|_| limit > 0) else {
+            return Ok((SearchPage::default(), Default::default()));
+        };
         let envelope: Envelope = self.suggestions_request(term, limit, excluded)?
             .send().await?.error_for_status()?.json().await?;
-        Ok(decode_suggestions(envelope.response))
+        Ok(decode_suggestions_with_platforms(envelope.response))
     }
 }
 
-fn decode_suggestions(mut r: RawResponse) -> SearchPage {
+#[cfg(test)]
+fn decode_suggestions(r: RawResponse) -> SearchPage {
+    decode_suggestions_with_platforms(r).0
+}
+
+fn decode_suggestions_with_platforms(mut r: RawResponse) -> SearchPlatformEvidence {
     let (store_total, spellcheck_suggestions) = r.metadata
         .map(|m| (m.total_matching_records, m.spellcheck_suggestions)).unwrap_or_default();
     let mut tag_ids: Vec<u32> = r.ids.into_iter().filter_map(|id| id.tagid).filter(|id| *id != 0).collect();
@@ -267,10 +296,12 @@ fn decode_suggestions(mut r: RawResponse) -> SearchPage {
     let mut tags_seen = std::collections::HashSet::new();
     tag_ids.retain(|id| tags_seen.insert(*id));
     r.store_items.retain(|row| row.item_type == 0);
+    let evidence = decode_platform_evidence(&r.store_items);
     let mut seen = std::collections::HashSet::new();
     let items = decode_store_items(r.store_items).into_iter().filter(|i| seen.insert(i.app_id))
-        .map(|i| crate::Item { app_id: i.app_id, name: i.name, header: i.header, large: i.capsule, price: i.price, windows: i.platforms.0 }).collect();
-    SearchPage { items, store_total, tag_ids, spellcheck_suggestions }
+        .map(|i| crate::Item { app_id: i.app_id, name: i.name, header: i.header, large: i.capsule,
+            price: i.price, windows: evidence.get(&i.app_id).is_some_and(|p| p.windows == Some(true)) }).collect();
+    (SearchPage { items, store_total, tag_ids, spellcheck_suggestions }, evidence)
 }
 
 fn decode_query_response(resp: Envelope) -> (Vec<QueryItem>, Option<u64>) {
@@ -382,7 +413,7 @@ const MISSING_RETRY_CHUNK_SIZE: usize = 25;
 const MAX_CHUNK_ATTEMPTS: usize = 2;
 
 impl StoreClient {
-    async fn items_batch(&self, chunk: &[AppId]) -> Result<Vec<QueryItem>> {
+    async fn items_batch_raw(&self, chunk: &[AppId]) -> Result<Vec<RawItem>> {
         let input = serde_json::json!({
             "ids": chunk.iter().map(|id| serde_json::json!({ "appid": id })).collect::<Vec<_>>(),
             "context": { "language": self.language, "country_code": self.country.to_uppercase() },
@@ -397,7 +428,26 @@ impl StoreClient {
             .error_for_status()?
             .json()
             .await?;
-        Ok(decode_store_items(resp.response.store_items))
+        Ok(resp.response.store_items)
+    }
+
+    async fn items_batch(&self, chunk: &[AppId]) -> Result<Vec<QueryItem>> {
+        Ok(decode_store_items(self.items_batch_raw(chunk).await?))
+    }
+
+    /// Positive/explicit-negative witnesses from the existing GetItems
+    /// response, never an ownership or license lookup. Scope the returned
+    /// evidence to the requested AppIDs; at most 50 IDs per call.
+    pub async fn item_platform_evidence(&self, ids: &[AppId])
+        -> Result<std::collections::HashMap<AppId, PlatformEvidence>>
+    {
+        let mut requested = std::collections::HashSet::new();
+        let batch: Vec<_> = ids.iter().copied().filter(|id| *id != 0 && requested.insert(*id))
+            .take(ITEMS_CHUNK_SIZE).collect();
+        if batch.is_empty() { return Ok(Default::default()); }
+        let mut evidence = decode_platform_evidence(&self.items_batch_raw(&batch).await?);
+        evidence.retain(|id, _| requested.contains(id));
+        Ok(evidence)
     }
 
     /// Cards (price, art, reviews) for specific apps, e.g. a wishlist.
@@ -520,14 +570,43 @@ struct RawPackage {
     included_appids: Vec<AppId>,
 }
 
+fn decode_platform_evidence(raw: &[RawItem]) -> std::collections::HashMap<AppId, PlatformEvidence> {
+    let mut evidence = std::collections::HashMap::new();
+    let mut conflicted = std::collections::HashSet::new();
+    for row in raw {
+        let id = row.resolved_app_id();
+        if row.item_type != 0 || id == 0 || (row.appid == 0 && row.name.is_empty())
+            || (row.id != 0 && row.appid != 0 && row.id != row.appid) || conflicted.contains(&id)
+        {
+            continue;
+        }
+        let flags = row.platform_evidence();
+        if evidence.get(&id).is_some_and(|old| *old != flags) {
+            evidence.remove(&id);
+            conflicted.insert(id);
+        } else {
+            evidence.insert(id, flags);
+        }
+    }
+    evidence
+}
+
 fn decode_store_items(raw: Vec<RawItem>) -> Vec<QueryItem> {
+    let evidence = decode_platform_evidence(&raw);
     raw.into_iter()
         .filter_map(|i| {
             let app_id = i.resolved_app_id();
             if app_id == 0 || (i.appid == 0 && i.name.is_empty()) {
                 return None;
             }
-            Some(QueryItem::from(i))
+            let exact_app = i.item_type == 0 && (i.id == 0 || i.appid == 0 || i.id == i.appid);
+            let mut decoded = QueryItem::from(i);
+            decoded.platforms = if exact_app {
+                evidence.get(&app_id).copied().unwrap_or_default().positive()
+            } else {
+                (false, false, false)
+            };
+            Some(decoded)
         })
         .collect()
 }
@@ -760,6 +839,7 @@ where
 impl From<RawItem> for QueryItem {
     fn from(i: RawItem) -> Self {
         let app_id = i.resolved_app_id();
+        let platforms = i.platform_evidence().positive();
         let asset = |file: &Option<String>| -> Option<String> {
             let fmt = i.assets.as_ref()?.asset_url_format.as_deref();
             resolve_asset_url(fmt, file.as_deref())
@@ -788,7 +868,7 @@ impl From<RawItem> for QueryItem {
             review_percent: reviews.as_ref().map(|r| r.percent_positive).unwrap_or(0),
             review_score: reviews.as_ref().map(|r| r.review_score).unwrap_or(0),
             review_count: reviews.as_ref().map(|r| r.review_count).unwrap_or(0),
-            platforms: i.platforms.map(|p| (p.windows, p.mac, p.steamos_linux)).unwrap_or((true, false, false)),
+            platforms,
             released: i.release.as_ref().and_then(|r| r.steam_release_date.or(r.original_release_date)).unwrap_or(0),
             tags: i.tagids,
             coming_soon: i.release.as_ref().and_then(|r| r.is_coming_soon).unwrap_or(false),
@@ -855,6 +935,15 @@ struct RawItem {
 }
 
 impl RawItem {
+    fn platform_evidence(&self) -> PlatformEvidence {
+        if self.item_type != 0 || (self.id != 0 && self.appid != 0 && self.id != self.appid) {
+            return PlatformEvidence::default();
+        }
+        self.platforms.as_ref().map(|p| PlatformEvidence {
+            windows: p.windows, mac: p.mac, linux: p.steamos_linux,
+        }).unwrap_or_default()
+    }
+
     fn resolved_app_id(&self) -> AppId {
         if self.appid != 0 { self.appid } else { self.id }
     }
@@ -978,12 +1067,9 @@ struct RawSummary {
 
 #[derive(Deserialize)]
 struct RawPlatforms {
-    #[serde(default, deserialize_with = "null_default")]
-    windows: bool,
-    #[serde(default, deserialize_with = "null_default")]
-    mac: bool,
-    #[serde(default, deserialize_with = "null_default")]
-    steamos_linux: bool,
+    windows: Option<bool>,
+    mac: Option<bool>,
+    steamos_linux: Option<bool>,
 }
 
 #[cfg(test)]
@@ -1014,6 +1100,35 @@ mod package_tests {
         for (raw, expected) in [(serde_json::json!({"metadata":{}}), None), (serde_json::json!({"metadata":{"total_matching_records":0}}), Some(0))] {
             assert_eq!(super::decode_suggestions(serde_json::from_value(raw).unwrap()).store_total, expected);
         }
+    }
+
+    #[test]
+    fn store_platform_raw_presence_and_ranked_search_keep_exact_flags() {
+        let fixture = serde_json::json!({"metadata":{"total_matching_records":81},
+            "store_items":[
+            {"item_type":0,"id":101,"name":"Win","platforms":{"windows":true,"mac":false,"steamos_linux":false}},
+            {"item_type":0,"id":102,"name":"Unknown"},
+            {"item_type":0,"id":103,"name":"Mac/Linux","platforms":{"windows":null,"mac":true,"steamos_linux":true}},
+            {"item_type":0,"id":104,"name":"Duplicate","platforms":{"windows":true}},
+            {"item_type":0,"id":104,"name":"Duplicate","platforms":{"windows":false}},
+            {"item_type":4,"id":101,"name":"Tag","platforms":{"steamos_linux":true}}]});
+        let (page, evidence) = super::decode_suggestions_with_platforms(serde_json::from_value(fixture.clone()).unwrap());
+        assert_eq!(page.store_total, Some(81));
+        assert_eq!(page.items.iter().map(|i| i.app_id).collect::<Vec<_>>(), [101, 102, 103, 104]);
+        assert_eq!(evidence[&101].positive(), (true, false, false));
+        assert_eq!(evidence[&101].mac, Some(false));
+        assert_eq!(evidence[&102], PlatformEvidence::default());
+        assert_eq!(evidence[&103].windows, None);
+        assert_eq!(evidence[&103].positive(), (false, true, true));
+        assert!(!evidence.contains_key(&104));
+        assert!(!page.items[1].windows && !page.items[3].windows);
+        let rows: RawResponse = serde_json::from_value(fixture).unwrap();
+        let projected = decode_store_items(rows.store_items);
+        assert_eq!(projected[0].platforms, (true, false, false));
+        assert_eq!(projected[1].platforms, (false, false, false));
+        assert_eq!(projected[2].platforms, (false, true, true));
+        assert_eq!(projected[3].platforms, (false, false, false));
+        assert_eq!(projected[5].platforms, (false, false, false)); // numeric tag collision
     }
 
     #[test]
