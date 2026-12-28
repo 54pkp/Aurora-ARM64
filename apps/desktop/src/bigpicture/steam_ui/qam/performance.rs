@@ -815,7 +815,7 @@ mod tests {
                 let ctx = egui::Context::default();
                 ui::install_fonts(&ctx);
                 let mut rail_clip = Rect::NOTHING;
-                let out = ctx.run_ui(
+                let mut out = ctx.run_ui(
                     egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                     |ui| {
                         let caption = DisabledSliderCaption::measure(ui.painter(), width * s, s, title, reason);
@@ -826,6 +826,7 @@ mod tests {
                         caption.paint(ui.painter(), row, 1.0);
                     },
                 );
+                out.textures_delta.clear(); // Keep paint shapes; this fixture has no renderer.
                 let find = |value| out.shapes.iter().find_map(|shape| match &shape.shape {
                     Shape::Text(t) if t.galley.text() == value => {
                         Some((t.galley.rect.translate(t.pos.to_vec2()), shape.clip_rect, &t.galley))

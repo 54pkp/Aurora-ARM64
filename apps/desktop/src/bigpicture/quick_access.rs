@@ -7059,7 +7059,7 @@ fn w40_qam_color_rail_requires_current_press_and_unchanged_readback_revision() {
     let run = |revision, events: Vec<Event>| {
         let mut focus = Focus::default();
         let mut result = None;
-        let _ = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
             begin_qam_perf_edits(ui.ctx(), Id::new("w40-color-rail-owner"), bounds,
                 QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: true });
             ui.ctx().data_mut(|data| {
@@ -7075,6 +7075,7 @@ fn w40_qam_color_rail_requires_current_press_and_unchanged_readback_revision() {
                 true, revision, 5, 1);
             let _ = end_qam_perf_edits(ui.ctx());
         });
+        out.textures_delta.clear(); // No renderer consumes this input fixture.
         result
     };
     let button = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
@@ -7305,7 +7306,7 @@ fn w42_unread_performance_toggle_keeps_reason_with_title_and_no_selected_thumb()
             let right = left + units * s;
             let top = 45.0;
             let pad = steam_skin_panels::QAM_CONTENT_PAD_X * s;
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let mut focus = Focus::default();
                 focus.begin(ui, None, true);
                 let mut rows = DrawerRows {
@@ -7317,6 +7318,7 @@ fn w42_unread_performance_toggle_keeps_reason_with_title_and_no_selected_thumb()
                 assert!(rows.y >= top + 48.0 * s);
                 assert!(!rows.focus.exists(id));
             });
+            out.textures_delta.clear(); // Keep paint shapes; this fixture has no renderer.
             let find = |value| out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.text() == value => Some((t, shape.clip_rect)),
                 _ => None,
@@ -7345,12 +7347,13 @@ fn w42_pending_launcher_hud_reason_starts_in_the_title_column() {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
         let row = Rect::from_min_size(pos2(50.0, 70.0), vec2(300.0 * s, 48.0 * s));
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             paint_steam_sp_toggle_row_with_reason(
                 ui.painter(), row, qa_id("perf-launcher-hud"), "i", "Performance overlay",
                 true, true, s, &palette, Some("Enregistrement…"), 1.0,
             );
         });
+        out.textures_delta.clear(); // Keep paint shapes; this fixture has no renderer.
         let find = |value| out.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(t) if t.galley.text() == value => Some((t, shape.clip_rect)),
             _ => None,
@@ -12145,8 +12148,47 @@ fn w37_qam_feedback_back_restores_the_control_that_opened_each_stage() {
     assert!(report.open());
     report.restore_draft(draft.to_owned());
     assert!(report.review());
-    report.presented(1, true, false, true);
-    assert!(report.confirm(2));
+    let paint_report = |state: &mut SectionState, report: &mut help_report::Flow,
+                        clip: Rect, id: Id, press: bool, pending_back: bool| {
+        state.focus.current = Some(id);
+        let mut returned = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(clip), focused: true, ..Default::default() },
+            |ui| {
+                let child = clipped_child(ui, clip, clip);
+                state.focus.begin(&child, None, press);
+                let mut rows = DrawerRows {
+                    ui: &child, theme: &theme, focus: &mut state.focus, clip,
+                    span: Rangef::new(40.0, 315.0), y: 30.0, s: 1.495 * 1.5,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                returned = draw_scoped_help_report(&mut rows, None, report, true, true, pending_back);
+                if !pending_back {
+                    let (action, place) = rows.focus.focused().expect("the live Review action");
+                    assert_eq!(place, Place::Page);
+                    assert!(action.is_positive() && clip.contains_rect(action));
+                }
+                state.focus.end(&[id], id);
+            },
+        );
+        output.textures_delta.clear();
+        returned
+    };
+
+    // Give the measured Review row room to be fully visible at this scale.
+    // Its first A is not authority; paint a neutral frame, then a fresh A on
+    // that same action. The real painter records the confirmation witness.
+    let visible = Rect::from_min_size(screen.min, vec2(screen.width(), 1080.0));
+    let confirm = qa_id("help-report-confirm");
+    assert_eq!(paint_report(&mut state, &mut report, visible, confirm, true, false), None);
+    assert_eq!(report.stage, Stage::Review);
+    assert_eq!(paint_report(&mut state, &mut report, visible, confirm, false, false), None);
+    assert_eq!(
+        paint_report(&mut state, &mut report, visible, confirm, true, false),
+        Some(HelpNav::ReportFocus { id: qa_id("help-report-send"), back: false }),
+    );
+    assert_eq!(report.stage, Stage::Confirm);
+    assert!(report.receipt().is_none());
 
     for (old, next, expected, target) in [
         (Stage::Confirm, Stage::Review, "help-report-send", "help-report-confirm"),
@@ -12154,25 +12196,8 @@ fn w37_qam_feedback_back_restores_the_control_that_opened_each_stage() {
         (Stage::Editing, Stage::Home, "help-report-edit", "gap12-report"),
     ] {
         assert_eq!(report.stage, old);
-        let old_id = qa_id(expected);
-        state.focus.current = Some(old_id);
-        let mut returned = None;
-        let mut output = ctx.run_ui(
-            egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
-            |ui| {
-                let child = clipped_child(ui, screen, screen);
-                state.focus.begin(&child, None, true);
-                let mut rows = DrawerRows {
-                    ui: &child, theme: &theme, focus: &mut state.focus, clip: screen,
-                    span: Rangef::new(40.0, 315.0), y: 30.0, s: 1.495 * 1.5,
-                    active: true, place: Place::Page, open_style: true,
-                };
-                // Even when A is pending, Cancel wins and does not submit.
-                returned = draw_scoped_help_report(&mut rows, None, &mut report, true, true, true);
-                state.focus.end(&[old_id], old_id);
-            },
-        );
-        output.textures_delta.clear();
+        // Keep the original narrow viewport and simultaneous A + Cancel.
+        let returned = paint_report(&mut state, &mut report, screen, qa_id(expected), true, true);
         assert_eq!(report.stage, next);
         assert_eq!(report.draft(), draft);
         assert!(report.receipt().is_none());
