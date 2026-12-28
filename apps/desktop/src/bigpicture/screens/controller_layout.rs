@@ -2,7 +2,7 @@
 mod gap10_press;
 #[path = "gap11_r5.rs"]
 mod gap11;
-use super::{BigPicture, Frame, Page, heading, paint, template_mode_label};
+use super::{BigPicture, Frame, Page, heading, paint, summary_caption, template_mode_label};
 use crate::odin_resume::{Input, InputStamp};
 use std::path::{Path, PathBuf};
 use crate::bigpicture::{
@@ -5377,12 +5377,6 @@ fn draw_steam_choose_config(
     (y - top + cfg_paint::FOOTER_HEIGHT_CSS * cs + 16.0 * cs).max(view.height())
 }
 
-// Summary captions come from the already verified local document.
-// Explicit unassignment and absent/unparsed bindings remain distinct.
-pub(super) fn summary_caption(s: &str) -> String {
-    s.chars().filter(|c| (*c == '\n' || !c.is_control())
-        && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect()
-}
 fn summary_commands(labels: Vec<String>) -> String {
     if labels.is_empty() { return t!("Unknown").to_owned(); }
     // Keep the source order and the complete action text in the wrapped callout.

@@ -94,7 +94,7 @@ struct DocumentView {
 }
 
 fn binding_caption(value: &str) -> String {
-    super::super::controller_layout::summary_caption(value).trim().to_owned()
+    super::super::summary_caption(value).trim().to_owned()
 }
 
 fn binding_label(command: &str) -> String {
@@ -356,7 +356,7 @@ impl ViewLayoutSnapshot {
 }
 
 fn metadata_caption(value: &str) -> Option<String> {
-    let text = super::super::controller_layout::summary_caption(value);
+    let text = super::super::summary_caption(value);
     let trimmed = text.trim();
     (!trimmed.is_empty() && !trimmed.starts_with('#')).then(|| trimmed.to_owned())
 }
@@ -704,6 +704,12 @@ mod tests {
         assert_eq!(metadata_caption(caption).as_deref(), Some(expected));
         assert_eq!(metadata_caption(" \u{2066}#raw_token\u{2069}"), None);
         assert_eq!(metadata_caption(" \u{0000}\u{202e} "), None);
+        let long = format!("{}e\u{301}\nlast 👩‍💻", "界".repeat(200));
+        let marked = format!("\u{202a}\u{2067}{long}\u{2068}\u{0000}\u{202c}");
+        assert_eq!(super::super::super::summary_caption(&marked), long);
+        assert_eq!(binding_caption(&marked), long);
+        assert_eq!(metadata_caption(&marked).as_deref(), Some(long.as_str()));
+        assert_eq!(super::super::super::summary_caption("\r\t\n"), "\n");
     }
 
     #[test]
