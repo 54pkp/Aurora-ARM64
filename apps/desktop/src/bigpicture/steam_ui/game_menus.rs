@@ -9082,10 +9082,10 @@ mod tests {
                     name: "Synthetic shortcut".into(), running: false, custom_cover: None };
                 ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     let mut actions = Vec::new();
-                    let f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
+                    let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(), s: 1.0,
                         view, pad: 24.0, now: 3.1, x: false, y: false, lb: false, rb: false,
                         lt: false, rt: false, start: false, stick_scroll: 0.0 };
-                    assert!(shortcuts::open_cover_browser(&mut bp, ui, &f, &row));
+                    assert!(shortcuts::open_cover_browser(&mut bp, ui, &mut f, &row));
                     bp.back(3.2);
                     assert!(bp.shortcut_picker.is_none() && actions.is_empty());
                     assert_eq!(bp.focus.current, Some(row.key));

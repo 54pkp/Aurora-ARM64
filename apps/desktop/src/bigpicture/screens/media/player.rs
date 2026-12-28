@@ -500,8 +500,14 @@ impl Session {
             // checks the authoritative unique manifest and exact open source.
             observed.verify(deadline, &abort).is_some_and(|version| tx.send(version).is_ok())
         }).ok()?;
-        // Set silence before workers exist. new_local already disables
-        // autoplay/looping; no regular seek or mixer control is exposed below.
+        // The same verified pinned token now also carries the immutable
+        // half-open PCM boundary. This binds bounds, not sound permission.
+        let token = if let Some(preview) = &selection {
+            token.with_selection_bounds(preview.key.range.start_secs, preview.key.range.end_secs).ok()?
+        } else { token };
+        // Set silence before workers exist. The selected first frame remains
+        // paused so even a one-second range offers a fresh explicit sound
+        // choice; ordinary playback still starts on its first verified frame.
         let opts = if selection.is_some() {
             video::Options { muted: true, volume: 0.0, ..Default::default() }
         } else { video::Options::default() };
@@ -513,7 +519,7 @@ impl Session {
             player, lease, origin, scope, view_epoch, uid: recording_trim_uid(),
             login: Login::capture(&app.state), stamp, identity: identity_expected,
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
-            recheck: None, play_on_frame: true, closing: None, notice: None,
+            recheck: None, play_on_frame: selection.is_none(), closing: None, notice: None,
             seek_draft: None, volume_draft: None, preferred: true, selection,
         })
     }
@@ -620,8 +626,8 @@ impl Session {
     }
 
     fn playback_action(&mut self, action: PlaybackAction) {
-        // Selection preview runs once, silently, with only Back available. A
-        // regular seek, replay-from-zero or mixer command must never escape it.
+        // Selection actions are handled by their own visible checked controls.
+        // Ordinary seek, replay-from-zero or mixer commands cannot escape it.
         if self.selection.is_some() {
             if matches!(action, PlaybackAction::Back) { self.close(); }
             return;
@@ -802,15 +808,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     // that legitimate ordinary-playback fallback is forbidden for a selection.
     let frame = authorized.then(|| s.player.local_decoded_frame()).flatten();
     if let Some(preview) = &s.selection && s.closing.is_none() {
-        if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx())
-            || !s.player.muted() || s.player.volume() != 0.0
-        {
+        if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
             s.stop(Some(PlaybackNotice::SourceChanged));
         } else if selection_must_stop(preview.key.range, s.lease.ticket(), s.player.position(),
             s.player.status() == video::Status::Ended,
             frame.as_ref().map(|f| (f.ticket, f.pts_seconds)), authorized)
         {
             s.close();
+        } else if !s.player.local_selection_audio_active() {
+            // Revoked/failed/normal-seek epochs have no sound permit. Mirror
+            // native silent fallback; don't infer authorization from a mixer.
+            s.player.set_muted(true);
+            s.player.set_volume(0.0);
         }
     }
     if s.closing.is_some() {
@@ -858,7 +867,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     painter.rect_filled(area, 0.0, Color32::BLACK);
     if let Some(preview) = preview {
         let range = preview.key.range;
-        let text = format!("{} · {} – {}", t!("Preview selection (muted)"),
+        let mode = if s.player.local_selection_audio_active() { t!("Preview selection (with sound)") }
+            else { t!("Preview selection (muted)") };
+        let text = format!("{} · {} – {}", mode,
             playback_time(f64::from(range.start_secs)), playback_time(f64::from(range.end_secs)));
         paint::line(&painter, pos2(area.center().x, area.top() + header * 0.5),
             Align2::CENTER_CENTER, &text, w::font_bold(16.0 * scale), f.t.text, area.width());
@@ -894,23 +905,77 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     }
 
     if s.selection.is_some() {
-        // The selected interval has no ordinary seek/volume/replay affordance.
-        // System B follows Gallery::cancel_playback, exactly like this Back.
+        // Deliberate, separate local playback choices: default entry is
+        // muted and paused on the verified first picture. A sound action
+        // restarts the same bounded selection, never the entire movie.
         let back = s.control(3);
         bp.preferred = Some(back);
         if s.preferred {
             restore_focus(&mut bp.focus, back);
             s.preferred = false;
         }
-        let rect = Rect::from_min_max(pos2(area.left(), stage.bottom()), area.max).shrink(4.0 * scale);
-        let active = media_d01_visible(ui, rect, clip);
-        let hit = shelf_hit(active, || bp.focus.item(ui, back, rect, clip, Place::Page));
-        if rect.is_positive() {
-            paint::pill(ui, &f.t, rect, None, t!("Back to trim"), Kind::Secondary, &hit, scale, None);
+        let sound = s.player.local_selection_audio_active();
+        let sound_available = s.player.local_selection_audio_available();
+        let current_picture = proof.is_some() && s.closing.is_none();
+        let sound_label = if sound { t!("Preview selection (with sound)") }
+            else if current_picture && !sound_available { t!("Selection audio unavailable") }
+            else { t!("Play selection with sound") };
+        let controls = [
+            (9, t!("Play selection (muted)"), current_picture && s.player.is_paused() && !sound),
+            (10, sound_label, current_picture && sound_available && !sound),
+            (3, t!("Back to trim"), true),
+        ];
+        let width = area.width()/controls.len() as f32;
+        let mut chosen = None;
+        for (i,(slot,label,enabled)) in controls.into_iter().enumerate() {
+            let left=area.left()+i as f32*width;
+            let rect=Rect::from_min_max(pos2(left,stage.bottom()),pos2(left+width,area.bottom())).shrink(4.0*scale);
+            let active=enabled && media_d01_visible(ui,rect,clip);
+            let hit=shelf_hit(active,||bp.focus.item(ui,s.control(slot),rect,clip,Place::Page));
+            if active && hit.activated && !bp.focus.moved && (chosen.is_none() || slot==3) {
+                chosen=Some(slot);
+            }
+            if rect.is_positive() {
+                paint::pill(ui,&f.t,rect,None,label,if active {Kind::Secondary} else {Kind::Muted},&hit,scale,None);
+            }
         }
-        if active && hit.activated && !bp.focus.moved {
+        // System B follows Gallery::cancel_playback, exactly like Back.
+        if chosen == Some(3) {
             s.close();
             painter.rect_filled(stage, 0.0, Color32::BLACK);
+        } else if let Some(slot @ (9 | 10)) = chosen {
+            if !s.selected(&bp.media, f.app, bp.page_focus_epoch, ui.ctx()) {
+                s.close();
+                painter.rect_filled(stage, 0.0, Color32::BLACK);
+            } else {
+                match s.check_publication(ui.ctx(),Instant::now()) {
+                    Authorization::Ready => {
+                        if let Some((frame,version))=s.player.local_decoded_frame().zip(s.verified)
+                            && proof==Some(FrameProof::from_frame(&frame,version))
+                        {
+                            if slot==10 {
+                                // Native validates exact lease + submitted
+                                // frame again and grants a NEW decode epoch.
+                                if s.player.enable_local_selection_audio(&s.lease,&frame) {
+                                    s.play_on_frame=true;
+                                    painter.rect_filled(stage,0.0,Color32::BLACK);
+                                }
+                            } else if !s.player.local_selection_audio_active() {
+                                s.player.set_muted(true);
+                                s.player.set_volume(0.0);
+                                s.player.play();
+                            }
+                        }
+                    }
+                    Authorization::Pending => {
+                        painter.rect_filled(stage,0.0,Color32::BLACK);
+                    }
+                    Authorization::Revoked(reason) => {
+                        s.stop(Some(reason));
+                        painter.rect_filled(stage,0.0,Color32::BLACK);
+                    }
+                }
+            }
         }
         bp.media.local_player = Some(s);
         ui.ctx().request_repaint_after(SETTLE);
