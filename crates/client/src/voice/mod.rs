@@ -1165,6 +1165,42 @@ impl FriendWire {
     }
 }
 
+/// Known retired IDs belong to this authenticated CM session and must never
+/// age out while it is live. Unbound terminal notices may race a pending RPC;
+/// keep those separately bounded rather than allowing unrelated notices to
+/// evict proven retired IDs (or allocate unbounded memory).
+#[derive(Default)]
+struct RetiredChats {
+    known: BTreeSet<u64>,
+    unbound: VecDeque<u64>,
+}
+
+impl RetiredChats {
+    fn contains(&self, id: &u64) -> bool {
+        self.known.contains(id) || self.unbound.contains(id)
+    }
+
+    fn remember(&mut self, id: u64) {
+        if id != 0 {
+            self.known.insert(id);
+            self.unbound.retain(|old| *old != id);
+        }
+    }
+
+    fn observe_unbound_end(&mut self, id: u64) {
+        if id == 0 || self.contains(&id) { return; }
+        if self.unbound.len() == MAX_SUPERSEDED { self.unbound.pop_front(); }
+        self.unbound.push_back(id);
+    }
+
+    /// A fresh service receipt is necessary, but a chat ID already retired
+    /// in this epoch is not sufficient to distinguish old account notices.
+    /// Do not attach that identity to a replacement call.
+    fn admits_receipt(&self, id: u64) -> bool {
+        id != 0 && !self.contains(&id)
+    }
+}
+
 struct Runner {
     conn: Option<Connection>,
     epoch: Arc<AtomicU64>,
@@ -1186,7 +1222,7 @@ struct Runner {
     transport: Option<Transport>,
     ring: Option<Ringer>,
     pending: BTreeMap<SteamId, VoiceInviteTicket>,
-    retired: VecDeque<u64>,
+    retired: RetiredChats,
     voice_chat: Option<u64>,
     settings_saves: SettingsSaves,
     edits: SettingsEdits,
@@ -1409,6 +1445,10 @@ impl Runner {
                 RoomJoinResult::Unknown => Err("Steam did not confirm the voice room join".into()),
             };
             self.deliver(machine, call, Input::Reply(Reply::Joined(reply)));
+        } else if let RoomJoinResult::Joined(id) = result {
+            // A late successful Join still established a real remote chat ID.
+            // Keep it retired even though the scoped local call is gone.
+            self.remember_retired(id.get());
         }
     }
 
@@ -1606,11 +1646,22 @@ impl Runner {
     }
 
     fn remember_retired(&mut self, voice_chat: u64) {
-        if !self.retired.contains(&voice_chat) {
-            if self.retired.len() == MAX_SUPERSEDED {
-                self.retired.pop_front();
-            }
-            self.retired.push_back(voice_chat);
+        self.retired.remember(voice_chat);
+    }
+
+    fn terminal_chat_notice(&mut self, voice_chat: u64) -> Option<Notice> {
+        if voice_chat == 0 || self.retired.contains(&voice_chat) { return None; }
+        let invited = self.pending.values().any(|ticket| ticket.voice_chat == voice_chat);
+        if self.voice_chat == Some(voice_chat) || invited {
+            self.pending.retain(|_, ticket| ticket.voice_chat != voice_chat);
+            self.remember_retired(voice_chat);
+            Some(Notice::Ended { voice_chat })
+        } else {
+            // End may be received before its Join/Request reply. No active
+            // call or invite has yet established this ID, so do not apply it
+            // to the currently visible generation.
+            self.retired.observe_unbound_end(voice_chat);
+            None
         }
     }
 
@@ -2477,23 +2528,17 @@ impl Runner {
                 self.actions(actions, machine);
                 return;
             }
-            Wire::Call(Notice::CallResponse { voice_chat, .. })
-                if self.retired.contains(&voice_chat) =>
-            {
-                return;
-            }
+            Wire::Call(Notice::CallResponse { voice_chat, .. } | Notice::UserJoined { voice_chat, .. }
+                | Notice::UserLeft { voice_chat, .. } | Notice::Status { voice_chat, .. })
+                if voice_chat == 0 || self.retired.contains(&voice_chat) => return,
             Wire::Call(Notice::Rejoin { .. }) => return, // Only the pinned RejoinRoom message may request a move.
             Wire::Call(Notice::Ended { voice_chat }) => {
-                self.pending.retain(|_, ticket| ticket.voice_chat != voice_chat);
-                if voice_chat != 0 {
-                    self.remember_retired(voice_chat);
-                }
-                Notice::Ended { voice_chat }
+                let Some(ended) = self.terminal_chat_notice(voice_chat) else { return };
+                ended
             }
-            Wire::Call(Notice::UserLeft { voice_chat, user })
-                if user == session.account && Some(voice_chat) == self.voice_chat =>
-            {
-                Notice::Ended { voice_chat }
+            Wire::Call(Notice::UserLeft { voice_chat, user }) if user == session.account => {
+                let Some(ended) = self.terminal_chat_notice(voice_chat) else { return };
+                ended
             }
             Wire::Call(notice) => notice,
         };
@@ -2516,14 +2561,32 @@ impl Runner {
         }
     }
 
-    fn deliver(&mut self, machine: &mut Machine, call: VoiceCallScope, input: Input) {
+    fn deliver(&mut self, machine: &mut Machine, call: VoiceCallScope, mut input: Input) {
         if machine.call_scope() != Some(call) {
             return;
         }
-        match &input {
-            Input::Reply(Reply::Joined(Ok(id)) | Reply::Requested(Ok(id))) => {
-                self.voice_chat = Some(*id);
+        // Match the reducer's actual outstanding receipt, not merely its call
+        // generation, before mutating the actor's account-notice identity.
+        let chat_receipt = match &input {
+            Input::Reply(Reply::Joined(Ok(id))) => Some((true, *id)),
+            Input::Reply(Reply::Requested(Ok(id))) => Some((false, *id)),
+            _ => None,
+        };
+        if let Some((joined, id)) = chat_receipt {
+            if !machine.expects_chat_receipt(call, joined) { return; }
+            if !self.retired.admits_receipt(id) {
+                self.remember_retired(id);
+                // The existing FriendWire/RoomWire already owns the exact
+                // operation, so ordinary scoped failure/cleanup still runs.
+                let reason = "Steam returned a retired or unconfirmed voice chat identity. Reconnect or confirm a new call.".into();
+                input = Input::Reply(if joined { Reply::Joined(Err(reason)) } else { Reply::Requested(Err(reason)) });
+            } else {
+                // Must precede dispatch: an early decline may synchronously
+                // retire this accepted ID and stop the old engine.
+                self.voice_chat = Some(id);
             }
+        }
+        match &input {
             Input::Engine(voice::EngineEvent::Connected) => {
                 if let Some(t) = self.transport.as_mut().filter(|t| t.scope == call) {
                     t.engine_connected = true;
@@ -2621,7 +2684,7 @@ impl Runner {
         self.stop_engine();
         self.ring = None;
         self.pending.clear();
-        self.retired.clear();
+        self.retired = RetiredChats::default();
         self.room_wire = RoomWire::default();
         self.friend_wire = FriendWire::default();
         self.clear_groups();
@@ -2642,7 +2705,7 @@ fn eligible_invite(
     me: SteamId,
     busy: bool,
     pending: &BTreeMap<SteamId, VoiceInviteTicket>,
-    retired: &VecDeque<u64>,
+    retired: &RetiredChats,
     from: SteamId,
     voice_chat: u64,
 ) -> bool {
@@ -2685,7 +2748,7 @@ async fn run(
         transport: None,
         ring: None,
         pending: BTreeMap::new(),
-        retired: VecDeque::new(),
+        retired: RetiredChats::default(),
         voice_chat: None,
         settings_saves: SettingsSaves::default(),
         edits: SettingsEdits::default(),
@@ -3627,7 +3690,8 @@ mod tests {
     #[test]
     fn voice_runner_does_not_replace_or_accept_different_pending_caller() {
         let mut pending = BTreeMap::new();
-        let retired = VecDeque::from([88]);
+        let mut retired = RetiredChats::default();
+        retired.remember(88);
         assert!(eligible_invite(1, false, &pending, &retired, 2, 44));
         pending.insert(2, VoiceInviteTicket { session: VoiceSessionScope { account: 1, epoch: 1 }, peer: 2, voice_chat: 44, generation: 1 });
         assert!(!eligible_invite(1, false, &pending, &retired, 2, 45));
@@ -3636,6 +3700,25 @@ mod tests {
         assert!(!eligible_invite(1, false, &pending, &retired, 3, 88));
         assert!(eligible_invite(1, false, &pending, &retired, 3, 55));
         assert!(FriendResult::classify(Ok(0)).value().is_err());
+    }
+
+    #[test]
+    fn w40_proven_retired_chat_ids_survive_unrelated_terminal_noise_and_reconnect_resets() {
+        let mut retired = RetiredChats::default();
+        retired.remember(55);
+        for id in 100..100 + MAX_SUPERSEDED as u64 + 10 {
+            retired.observe_unbound_end(id);
+        }
+        assert_eq!(retired.unbound.len(), MAX_SUPERSEDED);
+        assert!(!retired.admits_receipt(55));
+        assert!(!retired.admits_receipt(173));
+        assert!(!retired.admits_receipt(0));
+        assert!(retired.admits_receipt(56));
+        retired.remember(173);
+        assert!(retired.known.contains(&173));
+        assert!(!retired.unbound.contains(&173));
+        let fresh = RetiredChats::default();
+        assert!(fresh.admits_receipt(55));
     }
 
     #[test]
