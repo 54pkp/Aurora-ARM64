@@ -55,11 +55,20 @@ impl SystemStatus {
         { self.battery_percent.map(|p| if self.battery_charging { format!("{bolt} {p}%") } else { format!("{p}%") }) }
     }
 
-    /// Distinguish an explicitly disconnected radio from missing signal telemetry.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn visible_wifi_link(&self) -> telemetry::Wifi {
+        if self.controls.loading || self.controls.unavailable || self.controls.wifi_busy || self.controls.pending_radio {
+            telemetry::Wifi::Unknown
+        } else {
+            self.health.wifi
+        }
+    }
+
+    /// Distinguish affirmative link-down evidence from a pending/missing sample.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn wifi_known_disconnected(&self) -> bool {
         matches!(
-            self.health.wifi,
+            self.visible_wifi_link(),
             telemetry::Wifi::Disconnected | telemetry::Wifi::Blocked | telemetry::Wifi::Unavailable
         )
     }

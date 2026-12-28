@@ -1466,13 +1466,31 @@ pub(super) fn format_scanout_summary_for_lang(scanout: DirectScanoutStatus, lang
     }
 }
 
+/// The same accepted read feeds the QAM rows and in-game HUD. A missing,
+/// replaced, or expired launch cannot borrow either an FPS or a count.
+fn current_layer_report(
+    snapshot: Option<&mut TelemetrySnapshot>,
+    live_launch: Option<(model::AppId, u64)>,
+    now: std::time::SystemTime,
+) -> Option<super::framegen_status::LayerReport> {
+    snapshot.and_then(|snap| snap.framegen.take_current_readout(live_launch, now))
+}
+
 fn effective_framegen_readout(
     report: Option<super::framegen_status::LayerReport>, scanout: DirectScanoutStatus, steam: bool,
 ) -> std::borrow::Cow<'static, str> {
-    if !observed_framegen(report) { return t!("Not confirmed").into(); }
-    let observed = t!("Frame generation observed in this launch");
+    effective_framegen_readout_for_lang(report, scanout, steam, i18n::language())
+}
+
+fn effective_framegen_readout_for_lang(
+    report: Option<super::framegen_status::LayerReport>, scanout: DirectScanoutStatus, steam: bool,
+    lang: i18n::Lang,
+) -> std::borrow::Cow<'static, str> {
+    let tr = |label| i18n::tr_for_language(lang, label);
+    if !observed_framegen(report) { return tr("Not confirmed").into(); }
+    let observed = tr("Frame generation observed in this launch");
     if steam && scanout.is_hardware_direct() {
-        format!("{} · {}", observed, t!("Direct scanout observed")).into()
+        format!("{} · {}", observed, tr("Direct scanout observed")).into()
     } else { observed.into() }
 }
 
@@ -2128,8 +2146,8 @@ impl Panel {
         }
 
         let current = f.app.state.playing.filter(|id| *id != 0).map(|id| (id, f.app.state.playing_revision));
-        let report = self.snapshot.as_mut().and_then(|snap|
-            snap.framegen.take_current_readout(current, std::time::SystemTime::now()));
+        let live_launch = current.filter(|_| !demo && !isolated);
+        let report = current_layer_report(self.snapshot.as_mut(), live_launch, std::time::SystemTime::now());
         let mut view = self.snapshot.clone().unwrap_or_else(|| TelemetrySnapshot {
             compositor: detect_compositor_from_env(),
             ..Default::default()
@@ -2191,10 +2209,12 @@ impl Panel {
         let display_text = format_display_summary(&view.display);
         let compositor_text = compositor_label(view.compositor);
         let scanout_text = format_scanout_summary(view.scanout);
-        let framegen_text = if self.snapshot.is_none() || demo {
+        let framegen_text = if demo || isolated {
             t!("Frame generation status unavailable").to_owned()
-        } else if f.app.state.playing.is_none() {
+        } else if current.is_none() {
             t!("No active game").to_owned()
+        } else if self.snapshot.is_none() {
+            t!("Frame generation status unavailable").to_owned()
         } else {
             format!("{} · {}", format_framegen_summary(&view.framegen), format_scanout_hint(
                 &view.framegen, view.scanout.is_hardware_direct(), view.scanout.is_virtual(),
@@ -2216,7 +2236,7 @@ impl Panel {
         if rows.active {
             use super::super::perf_hud_layout::{publish_hud_observation, HudObservation};
             let direct = view.scanout.observed_panel_direct();
-            let sample = current.filter(|_| !demo && !isolated && self.snapshot.is_some())
+            let sample = live_launch.filter(|_| self.snapshot.is_some())
                 .map(|launch| HudObservation { launch, native_mfps: report.and_then(|r| r.native_mfps),
                     output_mfps: report.and_then(|r| r.output_mfps),
                     generated: report.and_then(|r| r.generated_count), direct,
@@ -2261,7 +2281,7 @@ impl Panel {
         status_row(rows, "perf-pacing", icons::CHART_BAR, t!("Frame pacing & telemetry"), &pacing_text, false);
         status_row(rows, "perf-framegen", icons::SPARKLE, framegen_row_label(), &framegen_text, false);
         status_row(rows, "perf-decky", icons::PUZZLE, t!("Decky plugins"), &decky_text, false);
-        if let Some((app, _)) = current.filter(|_| self.snapshot.is_some() && !demo && !isolated) {
+        if let Some((app, _)) = live_launch.filter(|_| self.snapshot.is_some()) {
             #[cfg(target_os = "linux")]
             let saved = rows.ui.ctx().data(|d| d.get_temp::<(Option<model::AppId>, Option<String>)>(
                 egui::Id::unique(super::perf_profile::ACTIVE_LAUNCH_OPTIONS_CTX_KEY))
@@ -2279,6 +2299,8 @@ impl Panel {
             } else if intent.overlap() {
                 rows.note(t!("LSFG-VK and Vela are both requested. The live counters do not identify which pipeline produced a frame."));
             }
+            // Output FPS is the layer's report, not a multiplier, native FPS,
+            // panel Hz, or a requirement for a positive generation counter.
             let [native, output, count] = layer_readouts(report);
             status_row(rows, "perf-native-fps", icons::CHART_BAR, t!("Native FPS"), &native, false);
             status_row(rows, "perf-output-fps", icons::CHART_BAR, t!("Output FPS"), &output, false);
@@ -2580,6 +2602,59 @@ fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
             out.textures_delta.clear();
             assert!(focus.exists(qa_id(key)));
             assert!(out.shapes.iter().any(|s| has_line(&s.shape, value)), "{skin:?}: {value}");
+        }
+    }
+}
+
+#[test]
+fn w32_framegen_readout_never_aliases_output_in_a_short_steam_drawer() {
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Id, Rangef, Rect, Shape};
+
+    fn has_value(shape: &Shape, text: &str) -> bool {
+        match shape {
+            Shape::Text(shape) => shape.galley.job.text == text,
+            Shape::Vec(children) => children.iter().any(|child| has_value(child, text)),
+            _ => false,
+        }
+    }
+
+    let raw = br#"{"app_id":"42","launch_revision":5,"fg_active":true,"native_fps":41.3,"output_fps":81.7,"actual_gen_frames":2}"#;
+    let measured = super::framegen_status::parse_layer_report(raw, (42, 5));
+    assert!(observed_framegen(measured));
+    let [_, output, _] = layer_readouts(measured);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 340.0));
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        let full = effective_framegen_readout_for_lang(measured, DirectScanoutStatus::Unavailable, true, lang);
+        assert_eq!(full, i18n::tr_for_language(lang, "Frame generation observed in this launch"));
+        for s in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let fg_id = qa_id("perf-fg-effective");
+            let fps_id = qa_id("perf-output-fps");
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(fg_id);
+                focus.begin(ui, None, true);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(390.0, 642.0), y: 44.0, s, active: true,
+                    place: Place::Page, open_style: true,
+                };
+                // The production hover handler receives full (unelided) value.
+                status_row(&mut rows, "perf-fg-effective", icons::SPARKLE, framegen_row_label(), full.as_ref(), false);
+                status_row(&mut rows, "perf-output-fps", icons::CHART_BAR, t!("Output FPS"), &output, false);
+                assert!(rows.y < screen.bottom());
+                assert_eq!(rows.focus.current, Some(fg_id));
+            });
+            out.textures_delta.clear();
+            assert!(focus.exists(fg_id) && focus.exists(fps_id));
+            let fg_rect = ctx.read_response(fg_id).unwrap().rect;
+            let fps_rect = ctx.read_response(fps_id).unwrap().rect;
+            assert!(fg_rect.bottom() <= fps_rect.top() && fps_rect.bottom() < screen.bottom());
+            assert!(out.shapes.iter().any(|s| has_value(&s.shape, "81.7")));
         }
     }
 }
@@ -3739,6 +3814,54 @@ POWER_SUPPLY_POWER_NOW=72433729";
         let only_native = parse_layer_report(br#"{"app_id":"9","launch_revision":12,"fg_active":false,"native_fps":41.3,"output_fps":81.7}"#, key);
         assert_eq!(layer_readouts(only_native), ["41.3", t!("Not measured"), t!("Not measured")]);
         assert!(!observed_framegen(only_native));
+    }
+
+    #[test]
+    fn w32_framegen_reads_output_independently_of_observed_generation() {
+        use super::super::framegen_status::{FrameGenState, parse_layer_report};
+        use std::time::SystemTime;
+
+        let launch = (42, 8);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let mut snapshot = TelemetrySnapshot::default();
+        snapshot.framegen.launch = Some(launch);
+        snapshot.framegen.state = FrameGenState::Requested { multiplier: 2, present_mode: None };
+        let only_config = current_layer_report(Some(&mut snapshot), Some(launch), now);
+        assert_eq!(effective_framegen_readout(only_config, DirectScanoutStatus::Unavailable, true), t!("Not confirmed"));
+        assert_eq!(layer_readouts(only_config)[1], t!("Not measured"));
+
+        for (count, observed) in [(0, false), (12, true)] {
+            let raw = format!(r#"{{"app_id":"42","launch_revision":8,"fg_active":true,"native_fps":41.3,"output_fps":81.7,"actual_gen_frames":{count}}}"#);
+            let report = parse_layer_report(raw.as_bytes(), launch).unwrap();
+            snapshot.framegen.report = Some((now, report));
+            let live = current_layer_report(Some(&mut snapshot), Some(launch), now);
+            assert_eq!(observed_framegen(live), observed);
+            assert_eq!(effective_framegen_readout(live, DirectScanoutStatus::Unavailable, true),
+                if observed { t!("Frame generation observed in this launch") } else { t!("Not confirmed") });
+            let [native, output, generated] = layer_readouts(live);
+            assert_eq!((native.as_str(), output.as_str(), generated), ("41.3", "81.7", count.to_string()));
+        }
+
+        // Positive generation alone still cannot supply a made-up output FPS.
+        let count_only = br#"{"app_id":"42","launch_revision":8,"fg_active":true,"actual_gen_frames":3}"#;
+        let report = parse_layer_report(count_only, launch).unwrap();
+        snapshot.framegen.report = Some((now, report));
+        let live = current_layer_report(Some(&mut snapshot), Some(launch), now);
+        assert!(observed_framegen(live));
+        assert_eq!(layer_readouts(live)[1], t!("Not measured"));
+
+        for (target, sampled_at) in [
+            (None, now),
+            (Some((42, 9)), now),
+            (Some((43, 8)), now),
+            (Some(launch), now - Duration::from_secs(60)),
+        ] {
+            snapshot.framegen.report = Some((sampled_at, report));
+            let dropped = current_layer_report(Some(&mut snapshot), target, now);
+            assert!(!observed_framegen(dropped));
+            assert_eq!(layer_readouts(dropped)[1], t!("Not measured"));
+            assert!(current_layer_report(Some(&mut snapshot), Some(launch), sampled_at).is_none());
+        }
     }
 
     #[test]

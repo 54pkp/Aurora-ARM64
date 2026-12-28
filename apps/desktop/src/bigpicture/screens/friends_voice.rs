@@ -1351,6 +1351,19 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         return (panel.y - top).max(f.view.height());
     }
 
+    if let View::Group(group) = view {
+        let (next, expanded) = super::chat_invites::group_management(bp, ui, f,
+            super::chat_invites::GroupManagePlace::Voice(group), panel.left, panel.y, panel.width, panel.scale,
+            controls.enabled && !controls.block_panel && ui.is_enabled());
+        panel.y=next;
+        if expanded {
+            // Management editor is independent of voice consent. Do not
+            // construct a voice join/accept/mic intent while its form is open.
+            controls.finish(&mut panel, ui, f);
+            return (panel.y-top+24.0*panel.scale).max(f.view.height());
+        }
+    }
+    let state = &f.app.state;
     if let Some(call) = state.voice.call.as_ref().filter(|call| view.includes(call.target)) {
         render_call(bp, ui, f, &mut panel, &mut controls, call);
     } else if state.voice.call.is_some() {

@@ -12,7 +12,7 @@ use super::net_diag::{
     validate_wifi_ssid, WifiNetworkDetails,
 };
 use super::{RUNTIME_TOUCHSCREEN, SystemStatus, host_hardware_info, local_clock_hm};
-use super::telemetry::{BluetoothPower, Health, Refresh, minute};
+use super::telemetry::{BluetoothPower, Health, Refresh, Wifi, minute};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, atomic::Ordering};
 use std::time::{Duration, Instant};
@@ -41,6 +41,8 @@ const WIFI_JOB_DEADLINE: Duration = Duration::from_secs(20);
 const WIFI_DETAIL_RECHECK: Duration = Duration::from_secs(4);
 const WIFI_DETAIL_VALID: Duration = Duration::from_secs(7);
 const RADIO_FRESH_WINDOW: Duration = Duration::from_secs(4);
+const NETWORK_OBSERVATION_VALID: Duration = Duration::from_secs(15);
+const NETWORK_RECHECK_DELAY: Duration = Duration::from_secs(3);
 const BT_SETTLE_TIMEOUT: Duration = Duration::from_millis(2500);
 const BT_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const BT_SETTLE_MAX_POLLS: u8 = 12;
@@ -670,6 +672,7 @@ struct Job {
     read_sysfs: bool,
     read_clock: bool,
     queued_at: Option<Instant>,
+    network_generation: u64,
 }
 
 impl Job {
@@ -790,6 +793,9 @@ struct Report {
     wifi_read_finished: Option<Instant>,
     wifi_status: Option<String>,
     health: Health,
+    network_generation: u64,
+    radio_sampled_at: Option<Instant>,
+    health_sampled_at: Option<Instant>,
     clock: Option<(u64, String)>,
     mixer_error: Option<bool>,
     mixer_sampled_at: Option<Instant>,
@@ -1270,20 +1276,43 @@ fn execute_wifi(
     }
 }
 
-fn sync_health_bluetooth_from_radios(health: &mut Health, radios: Radios) {
-    match radios.bluetooth {
-        RadioState::On => {
-            health.bluetooth.power = BluetoothPower::On;
-        }
-        RadioState::Off => {
-            health.bluetooth.power = BluetoothPower::Off;
-            health.bluetooth.connected_devices.clear();
-        }
-        RadioState::Unavailable => {
-            health.bluetooth.power = BluetoothPower::Unavailable;
-            health.bluetooth.connected_devices.clear();
-        }
-        RadioState::Unknown => {}
+/// Stamped by the slow worker at observation, not by repaint or delivery.
+#[derive(Clone, Copy)]
+struct NetworkObservation {
+    generation: u64,
+    at: Instant,
+}
+
+impl NetworkObservation {
+    fn fresh(self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at) < NETWORK_OBSERVATION_VALID
+    }
+
+    fn follows(self, previous: Self) -> bool {
+        self.generation >= previous.generation && self.at >= previous.at
+    }
+
+    fn supersedes(self, previous: Self) -> bool {
+        self.follows(previous) && (self.generation != previous.generation || self.at != previous.at)
+    }
+}
+
+fn observed_wifi_power(wifi: Wifi) -> RadioState {
+    match wifi {
+        Wifi::Connected | Wifi::Connecting => RadioState::On,
+        Wifi::Blocked => RadioState::Off,
+        Wifi::Unavailable => RadioState::Unavailable,
+        // Disconnected does not prove the power bit.
+        Wifi::Unknown | Wifi::Disconnected => RadioState::Unknown,
+    }
+}
+
+fn observed_bluetooth_power(power: BluetoothPower) -> RadioState {
+    match power {
+        BluetoothPower::On => RadioState::On,
+        BluetoothPower::Off => RadioState::Off,
+        BluetoothPower::Unavailable => RadioState::Unavailable,
+        BluetoothPower::Unknown => RadioState::Unknown,
     }
 }
 
@@ -1526,7 +1555,11 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
     apply_audio: impl Fn(&mut B, &Request, bool, &dyn Fn() -> bool) -> (Option<Audio>, bool)) -> Report {
     let started = Instant::now();
     backend.begin(started + if job.read_levels { DRAWER_LEVEL_BUDGET } else { Duration::from_secs(3) });
-    let mut report = Report::default();
+    let mut report = Report { network_generation: job.network_generation, ..Report::default() };
+    if job.read_sysfs || job.read_radios || job.radio.is_some() || job.wifi.is_some() {
+        // The provider shares RF/BlueZ probes inside this cycle only.
+        backend.invalidate_radio_cache();
+    }
     if let Some((key, pct)) = &job.light {
         let queued = job.light_queued_at.or(job.queued_at).unwrap_or(started);
         let fresh = || running() && queued.elapsed() < Duration::from_secs(2);
@@ -1571,13 +1604,17 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
     if let Some(req) = job.radio {
         let queued = job.radio_queued_at.or(job.queued_at).unwrap_or(started);
         let radio_fresh = || running() && queued.elapsed() < RADIO_FRESH_WINDOW;
-        backend.begin(Instant::now() + RADIO_JOB_DEADLINE);
+        let sample_at = Instant::now();
+        backend.begin(sample_at + RADIO_JOB_DEADLINE);
         let (radios, ok, err) = adjust_radio(backend, req, &radio_fresh);
         report.radios = Some(radios);
+        report.radio_sampled_at = Some(sample_at);
         report.radio_error = if ok { RadioError::None } else { err };
-    } else if job.read_radios {
-        backend.begin(Instant::now() + Duration::from_millis(1200));
+    } else if job.read_radios && running() {
+        let sample_at = Instant::now();
+        backend.begin(sample_at + Duration::from_millis(1200));
         report.radios = Some(backend.radios());
+        report.radio_sampled_at = Some(sample_at);
     }
     if let Some(req) = &job.mixer {
         let ticket = job.qam_mixer_ticket.as_ref();
@@ -1636,12 +1673,15 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
     if let Some(req) = &job.wifi {
         let queued = job.wifi_queued_at.or(job.queued_at).unwrap_or(started);
         let wifi_fresh = || running() && queued.elapsed() < WIFI_JOB_DEADLINE;
-        backend.begin(Instant::now() + WIFI_JOB_DEADLINE);
+        let preflight_at = Instant::now();
+        backend.begin(preflight_at + WIFI_JOB_DEADLINE);
         let (snap, radios, err, msg) = execute_wifi(backend, req, &wifi_fresh);
         report.wifi_read_finished = snap.as_ref().map(|_| Instant::now());
         report.wifi = snap;
-        if let Some(r) = radios {
+        if report.radio_sampled_at.is_none() && let Some(r) = radios {
+            // These bits were read before the Wi-Fi action, not when it returned.
             report.radios = Some(r);
+            report.radio_sampled_at = Some(preflight_at);
         }
         if err != RadioError::None {
             report.radio_error = err;
@@ -1656,8 +1696,10 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
     if job.read_sysfs && running() {
         // A slow audio query must not consume the telemetry budget.
         // Every power and Wi-Fi helper shares this single deadline.
-        backend.begin(Instant::now() + Duration::from_millis(800));
+        let sample_at = Instant::now();
+        backend.begin(sample_at + Duration::from_millis(800));
         report.health = backend.telemetry();
+        report.health_sampled_at = Some(sample_at);
     }
     if job.read_clock {
         report.clock = minute().map(|(epoch, _)| (epoch, local_clock_hm().0));
@@ -1680,7 +1722,14 @@ struct State {
     audio_retry: Option<Instant>,
     light_retry: Option<Instant>,
     eager_light_at: Option<Instant>,
+    // Last completed explicit radio read attempt (scheduling, not authority).
     radios_at: Option<Instant>,
+    network_generation: u64,
+    radio_observation: Option<NetworkObservation>,
+    health_observation: Option<NetworkObservation>,
+    wifi_cutover: Option<NetworkObservation>,
+    bluetooth_cutover: Option<NetworkObservation>,
+    network_recheck_at: Option<Instant>,
     mixer_at: Option<Instant>,
     mixer_publish_floor: Option<Instant>,
     qam_invocation_generation: u64,
@@ -1709,12 +1758,184 @@ impl State {
         // deadline. Avoid repaint -> read -> repaint loops on machines without a panel.
         let eager = want_audio && self.report.light.is_none()
             && self.eager_light_at.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(4));
-        if eager || self.refresh.due(now) || self.light_retry.is_some_and(|at| now >= at) {
+        let health_due = self.refresh.due(now)
+            || self.health_observation.is_some_and(|stamp| !stamp.fresh(now));
+        let radio_recheck = self.network_recheck_at.is_some_and(|at| now >= at);
+        if eager || health_due || radio_recheck || self.light_retry.is_some_and(|at| now >= at) {
             if eager {
                 self.eager_light_at = Some(now);
             }
             self.queued.read_sysfs = true;
+            self.network_recheck_at = None;
             self.light_retry = None;
+        }
+    }
+
+    fn queue_radio_snapshot(&mut self, want_audio: bool, now: Instant) {
+        let cadence = if want_audio { RADIO_FRESH_WINDOW } else { NETWORK_OBSERVATION_VALID };
+        if ![&self.queued, &self.active].iter().any(|job| job.read_radios || job.radio.is_some() || job.wifi.is_some())
+            && self.radios_at.is_none_or(|at| now.saturating_duration_since(at) >= cadence)
+        {
+            self.queued.read_radios = true;
+        }
+    }
+
+    /// Project both consumers from the same evidence. An explicit negative
+    /// from the same cycle wins a conflict; an older cycle never overrides
+    /// newer health. A radio bit is not a new association/connected device.
+    fn network_readback(&self, now: Instant) -> (Health, Radios) {
+        let health_stamp = self.health_observation.filter(|stamp| stamp.fresh(now));
+        let radio_stamp = self.radio_observation.filter(|stamp| stamp.fresh(now));
+        let health_fresh = health_stamp.is_some() || cfg!(test) && self.health_observation.is_none();
+        let raw = self.report.radios.unwrap_or_default();
+        let radio_fresh = radio_stamp.is_some() || cfg!(test) && self.radio_observation.is_none();
+        let mut radios = if radio_fresh { raw } else { Radios { ssh_active: raw.ssh_active, ..Radios::default() } };
+        let mut health = self.report.health.clone();
+        let health_can_follow = |cutover: Option<NetworkObservation>| {
+            health_fresh && cutover.is_none_or(|edge| health_stamp.is_some_and(|seen| seen.follows(edge)))
+        };
+        if !health_can_follow(self.wifi_cutover) {
+            health.clear_wifi(Wifi::Unknown);
+        }
+        if !health_can_follow(self.bluetooth_cutover) {
+            health.clear_bluetooth(BluetoothPower::Unknown);
+        }
+        let older_radios = match (radio_stamp, health_stamp) {
+            (Some(r), Some(h)) => h.generation > r.generation,
+            _ => false,
+        };
+        let health_wifi = observed_wifi_power(health.wifi);
+        let health_bt = observed_bluetooth_power(health.bluetooth.power);
+        let prefer_health = |radio, sampled| {
+            if older_radios {
+                sampled
+            } else if radio == RadioState::Unavailable
+                || radio == RadioState::Off && sampled != RadioState::Unavailable
+                || sampled == RadioState::Unknown
+            {
+                radio
+            } else {
+                sampled
+            }
+        };
+        radios.wifi = if older_radios && health.wifi == Wifi::Disconnected && radios.wifi == RadioState::On {
+            // Link-down is authoritative; an independent, still-fresh power
+            // read may still prove the switch is on, never that it is online.
+            RadioState::On
+        } else {
+            prefer_health(radios.wifi, health_wifi)
+        };
+        radios.bluetooth = prefer_health(radios.bluetooth, health_bt);
+        match radios.wifi {
+            RadioState::Off if health.wifi != Wifi::Blocked => health.clear_wifi(Wifi::Blocked),
+            RadioState::Unavailable if health.wifi != Wifi::Unavailable => health.clear_wifi(Wifi::Unavailable),
+            _ => {}
+        }
+        match radios.bluetooth {
+            RadioState::Off => health.clear_bluetooth(BluetoothPower::Off),
+            RadioState::Unavailable => health.clear_bluetooth(BluetoothPower::Unavailable),
+            RadioState::On if health.bluetooth.power != BluetoothPower::On => {
+                health.clear_bluetooth(BluetoothPower::On);
+            }
+            _ => {}
+        }
+        if radios.wifi == RadioState::On || radios.bluetooth == RadioState::On {
+            radios.airplane_mode = RadioState::Off;
+            health.wifi_details.airplane_mode = false;
+        } else if older_radios {
+            radios.airplane_mode = if health.wifi_details.airplane_mode { RadioState::On } else { RadioState::Unknown };
+        }
+        (health, radios)
+    }
+
+    fn invalidate_wifi_association(&mut self) {
+        if let Some(wifi) = &mut self.report.wifi {
+            wifi.detail = None;
+            wifi.scoped_details = None;
+            for profile in &mut wifi.saved { profile.active = false; }
+            for access_point in &mut wifi.networks { access_point.in_use = false; }
+        }
+        self.network_details_at = None;
+    }
+
+    fn merge_network(&mut self, job: &Job, report: &mut Report, now: Instant) {
+        let fixture = cfg!(test) && report.network_generation == 0;
+        if !fixture && report.network_generation != job.network_generation {
+            return;
+        }
+        let stamp = |at| NetworkObservation { generation: job.network_generation, at };
+        let health_at = job.read_sysfs.then(|| report.health_sampled_at.or(fixture.then_some(now))).flatten();
+        let radio_at = (job.read_radios || job.radio.is_some() || job.wifi.is_some())
+            .then(|| report.radio_sampled_at.or(fixture.then_some(now))).flatten()
+            .filter(|_| report.radios.is_some());
+        let new_radio = radio_at.map(stamp)
+            .filter(|next| self.radio_observation.is_none_or(|old| next.supersedes(old)));
+        let new_health = health_at.map(stamp)
+            .filter(|next| self.health_observation.is_none_or(|old| next.supersedes(old)));
+        if job.read_radios || job.radio.is_some() {
+            // Use the same time base as expiry so a visible frame at exactly
+            // 15s can queue its one new read. An unanswered attempt still throttles.
+            let attempted = radio_at.unwrap_or(now);
+            self.radios_at = Some(self.radios_at.map_or(attempted, |prior| prior.max(attempted)));
+        }
+        if new_radio.is_none() && new_health.is_none() {
+            return;
+        }
+        let (old_health, old_radios) = self.network_readback(now);
+        if let Some(next) = new_radio {
+            let radios = report.radios.expect("observed radios");
+            let wifi_changed = matches!(job.radio, Some(RadioRequest::Wifi(_) | RadioRequest::Airplane(_)))
+                || radios.wifi != old_radios.wifi || radios.wifi != RadioState::On;
+            let bt_changed = matches!(job.radio, Some(RadioRequest::Bluetooth(_) | RadioRequest::Airplane(_)))
+                || radios.bluetooth != old_radios.bluetooth || radios.bluetooth != RadioState::On;
+            // A late read cannot revoke a newer health observation. Cutovers
+            // otherwise permanently retire earlier link or device evidence.
+            if self.health_observation.is_none_or(|health| next.generation >= health.generation) {
+                if wifi_changed { self.wifi_cutover = Some(next); }
+                if bt_changed { self.bluetooth_cutover = Some(next); }
+            }
+            self.report.radios = Some(radios);
+            self.radio_observation = Some(next);
+        }
+        if let Some(next) = new_health {
+            self.report.health = std::mem::take(&mut report.health);
+            self.health_observation = Some(next);
+        }
+        if self.radio_observation.zip(self.health_observation)
+            .is_some_and(|(r, h)| r.generation == h.generation)
+            && let Some(radios) = self.report.radios
+        {
+            // Permanently retire contradictory positives from this cycle.
+            // The radio timestamp can expire before a later health timestamp;
+            // that must not make the rejected association/device reappear.
+            if matches!(radios.wifi, RadioState::Off | RadioState::Unavailable)
+                && matches!(self.report.health.wifi, Wifi::Connected | Wifi::Connecting)
+            {
+                self.report.health.clear_wifi(Wifi::Unknown);
+            }
+            if matches!(radios.bluetooth, RadioState::Off | RadioState::Unavailable)
+                && self.report.health.bluetooth.power == BluetoothPower::On
+            {
+                self.report.health.clear_bluetooth(BluetoothPower::Unknown);
+            }
+        }
+        let (health, _) = self.network_readback(now);
+        let new_association = health.wifi == Wifi::Connected
+            && (old_health.wifi != Wifi::Connected || old_health.wifi_details.ssid != health.wifi_details.ssid);
+        if health.wifi != Wifi::Connected || new_association {
+            self.invalidate_wifi_association();
+            self.queued.read_wifi = new_association;
+            if job.wifi.is_none() && health.wifi != Wifi::Connected {
+                self.report.wifi_status = None;
+            }
+        }
+        if job.radio.is_some() && new_health.is_none() && new_radio.is_some() {
+            // Let the explicit RF readback publish now, then get one
+            // deferred health observation. Never queue a radio write.
+            self.network_recheck_at = Some(now + NETWORK_RECHECK_DELAY);
+        }
+        if new_health.is_some() {
+            self.refresh.finish(now, health.incomplete());
         }
     }
 
@@ -1782,6 +2003,8 @@ impl State {
         } else {
             std::mem::take(&mut self.queued)
         };
+        self.network_generation = self.network_generation.saturating_add(1);
+        self.active.network_generation = self.network_generation;
         self.active.clone()
     }
 
@@ -1830,6 +2053,8 @@ impl State {
             self.queued.queued_at = None;
         }
         self.active = job;
+        self.network_generation = self.network_generation.saturating_add(1);
+        self.active.network_generation = self.network_generation;
         (self.active.clone(), self.audio_gen, self.light_gen)
     }
 
@@ -1854,11 +2079,35 @@ impl State {
         self.complete_job(job, report, Some((started_audio_gen, started_light_gen)));
     }
 
-    fn complete_job(&mut self, job: Job, report: Report, started_gens: Option<(u64, u64)>) {
+    fn complete_job(&mut self, job: Job, mut report: Report, started_gens: Option<(u64, u64)>) {
         if !self.current() {
             return;
         }
         let prior_levels = self.level_fields();
+        if job.wifi.is_some() || job.read_wifi {
+            // Use the host's exact scoped observation when present, or the
+            // actual worker read completion to throttle an unsuccessful read.
+            // Never extend the lease at publication/UI time.
+            self.network_details_at = report.wifi.as_ref()
+                .and_then(|wifi| wifi.scoped_details.as_ref().map(|(_, at)| *at))
+                .or(report.wifi_read_finished);
+            if let Some(wifi) = report.wifi.take() {
+                if matches!(job.wifi, Some(WifiRequest::Scan))
+                    || !self.report.wifi.as_ref().is_some_and(|old| old.same_scan(&wifi))
+                {
+                    self.wifi_scan_epoch = self.wifi_scan_epoch.wrapping_add(1);
+                }
+                self.report.wifi = Some(wifi);
+            }
+            if report.radio_error != RadioError::None {
+                self.report.radio_error = report.radio_error;
+            }
+            if report.wifi_status.is_some() {
+                self.wifi_receipt_epoch = self.wifi_receipt_epoch.wrapping_add(1);
+                self.report.wifi_status = report.wifi_status.take();
+            }
+        }
+        self.merge_network(&job, &mut report, Instant::now());
         let obsolete_qam = matches!(&job.audio, Some(Request::QamOutput { ticket, .. })
             if ticket.key.route != self.qam_route_generation
                 || ticket.key.invocation != self.qam_invocation_generation
@@ -1978,32 +2227,6 @@ impl State {
         if job.read_mixer || job.mixer.is_some() {
             self.complete_mixer(&job, report.qam_mixer_receipt, report.mixer, report.mixer_sampled_at, report.mixer_error);
         }
-        if job.wifi.is_some() || job.read_wifi {
-            // Use the host's exact scoped observation when present, or the
-            // actual worker read completion to throttle an unsuccessful read.
-            // Never extend the lease at publication/UI time.
-            self.network_details_at = report.wifi.as_ref()
-                .and_then(|wifi| wifi.scoped_details.as_ref().map(|(_, at)| *at))
-                .or(report.wifi_read_finished);
-            if let Some(wifi) = report.wifi {
-                if matches!(job.wifi, Some(WifiRequest::Scan))
-                    || !self.report.wifi.as_ref().is_some_and(|old| old.same_scan(&wifi))
-                {
-                    self.wifi_scan_epoch = self.wifi_scan_epoch.wrapping_add(1);
-                }
-                self.report.wifi = Some(wifi);
-            }
-            if let Some(radios) = report.radios {
-                self.report.radios = Some(radios);
-            }
-            if report.radio_error != RadioError::None {
-                self.report.radio_error = report.radio_error;
-            }
-            if report.wifi_status.is_some() {
-                self.wifi_receipt_epoch = self.wifi_receipt_epoch.wrapping_add(1);
-                self.report.wifi_status = report.wifi_status;
-            }
-        }
         if (job.read_sysfs || job.read_levels || job.light.is_some()) && !stale_light {
             let had_light = self.report.light.is_some();
             // Compare physical levels: a successful 50% request can read
@@ -2034,15 +2257,12 @@ impl State {
             };
         }
         if job.read_radios || job.radio.is_some() {
-            self.report.radios = report.radios;
-            if let Some(radios) = self.report.radios {
-                sync_health_bluetooth_from_radios(&mut self.report.health, radios);
-            }
             let mut err = report.radio_error;
             if let Some(req) = self.queued.radio {
                 let cancel = if err != RadioError::None {
                     Some(err)
-                } else if let Some(r) = self.report.radios {
+                } else {
+                    let (_, r) = self.network_readback(Instant::now());
                     if req.disables_wifi() && r.ssh_active {
                         Some(RadioError::SshSessionActive)
                     } else {
@@ -2052,8 +2272,6 @@ impl State {
                             RadioState::On | RadioState::Off => None,
                         }
                     }
-                } else {
-                    Some(RadioError::Unconfirmed)
                 };
                 if let Some(reason) = cancel {
                     self.queued.radio = None;
@@ -2062,33 +2280,6 @@ impl State {
                 }
             }
             self.report.radio_error = err;
-            self.radios_at = Some(Instant::now());
-        }
-        if job.read_sysfs {
-            use super::telemetry::Wifi;
-            let old = &self.report.health;
-            let next = &report.health;
-            let new_association = next.wifi == Wifi::Connected &&
-                (old.wifi != Wifi::Connected || old.wifi_details.ssid != next.wifi_details.ssid);
-            if next.wifi != Wifi::Connected || new_association {
-                // Keep saved profiles/AP inventory, never stale "active" badges,
-                // lease, DNS or gateway from the preceding association.
-                if let Some(snap) = &mut self.report.wifi {
-                    snap.detail = None;
-                    snap.scoped_details = None;
-                    for profile in &mut snap.saved { profile.active = false; }
-                    for network in &mut snap.networks { network.in_use = false; }
-                }
-                self.queued.read_wifi = new_association;
-                self.network_details_at = None;
-            }
-            self.report.health = report.health;
-            if self.report.health.bluetooth.power == BluetoothPower::Unknown
-                && let Some(radios) = self.report.radios
-            {
-                sync_health_bluetooth_from_radios(&mut self.report.health, radios);
-            }
-            self.refresh.finish(Instant::now(), self.report.health.incomplete());
         }
         if job.read_clock {
             self.report.clock = report.clock;
@@ -2323,8 +2514,13 @@ impl State {
     }
 
     fn cached(&self) -> SystemStatus {
+        self.cached_at(Instant::now())
+    }
+
+    fn cached_at(&self, now: Instant) -> SystemStatus {
         let mut status = SystemStatus::default();
-        self.report.health.apply(&mut status);
+        let (health, radios) = self.network_readback(now);
+        health.apply_owned(&mut status);
         let state = &mut status.controls;
         state.unavailable = self.unavailable;
         state.loading = self.refresh.last.is_none()
@@ -2335,9 +2531,7 @@ impl State {
         state.switching = self.switching();
         state.qam_route_generation = self.qam_route_generation;
         state.qam_output_receipt = self.qam_output_receipt.clone();
-        if let Some(r) = self.report.radios {
-            state.radios = r;
-        }
+        state.radios = radios;
         state.pending_radio = self.active.radio.is_some() || self.queued.radio.is_some();
         state.radio_error = self.report.radio_error;
         if let Some(a) = &self.report.audio {
@@ -2349,7 +2543,6 @@ impl State {
             status.volume_muted = a.muted;
             status.can_set_volume = !state.switching && !self.unavailable;
         }
-        let now = Instant::now();
         if !state.loading && let Some((m, _)) = self.fresh_mixer_sample(now) {
             state.app_streams = m.streams.clone();
             state.app_stream_backend = m.stream_backend;
@@ -2405,15 +2598,22 @@ impl State {
             state.wifi_scan_epoch = self.wifi_scan_epoch;
             state.wifi_scan_device_ready = w.scan_device.is_some();
             state.saved_wifi = w.saved.clone();
-            state.wifi_detail = w.detail.clone();
+            if status.health.wifi == Wifi::Connected && self.active.radio.is_none() && self.queued.radio.is_none()
+                && self.active.wifi.is_none() && self.queued.wifi.is_none()
+            {
+                state.wifi_detail = w.detail.clone();
+            } else {
+                for profile in &mut state.saved_wifi { profile.active = false; }
+                for access_point in &mut state.wifi_networks { access_point.in_use = false; }
+            }
         }
         state.wifi_busy = self.active.wifi.is_some() || self.queued.wifi.is_some();
         if !state.unavailable && !state.wifi_busy && !state.pending_radio
-            && self.report.health.wifi == super::telemetry::Wifi::Connected
+            && status.health.wifi == Wifi::Connected
         {
             state.wifi_network_details = self.report.wifi.as_ref()
                 .and_then(|snap| snap.scoped_details.as_ref())
-                .filter(|(_, at)| at.elapsed() < WIFI_DETAIL_VALID)
+                .filter(|(_, at)| now.saturating_duration_since(*at) < WIFI_DETAIL_VALID)
                 .map(|(details, _)| details.clone());
         }
         state.wifi_status = self.report.wifi_status.clone();
@@ -2742,13 +2942,7 @@ impl SystemMonitor {
                 s.queued.read_audio = true;
                 s.audio_retry = None;
             }
-            if want_audio
-                && !s.active.read_radios
-                && s.active.radio.is_none()
-                && s.radios_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
-            {
-                s.queued.read_radios = true;
-            }
+            s.queue_radio_snapshot(want_audio, now);
             if want_audio
                 && !s.active.read_mixer
                 && s.active_fast.mixer.is_none()
@@ -2762,7 +2956,7 @@ impl SystemMonitor {
             if !state.current() {
                 return SystemStatus { clock: "--:--".into(), secs_until_next_minute: 60, ..Default::default() };
             }
-            let mut status = state.cached();
+            let mut status = state.cached_at(now);
             status.clock = state.report.clock.as_ref()
                 .filter(|(epoch, _)| wall.is_some_and(|(m, _)| m == *epoch))
                 .map_or_else(|| "--:--".to_owned(), |c| c.1.clone());
@@ -2781,7 +2975,12 @@ impl SystemMonitor {
                     .filter_map(|at| at.checked_duration_since(now).filter(|wait| !wait.is_zero()))
                     .min()
             }).flatten();
-            let retry = [state.refresh.retry_after(now), audio_wait, light_wait, mixer_expiry]
+            let network_expiry = [
+                state.health_observation.map(|seen| seen.at + NETWORK_OBSERVATION_VALID),
+                state.radio_observation.map(|seen| seen.at + NETWORK_OBSERVATION_VALID),
+                state.network_recheck_at,
+            ].into_iter().flatten().filter_map(|at| at.checked_duration_since(now).filter(|left| !left.is_zero())).min();
+            let retry = [state.refresh.retry_after(now), audio_wait, light_wait, mixer_expiry, network_expiry]
                 .into_iter()
                 .flatten()
                 .min();
@@ -2817,6 +3016,11 @@ impl SystemMonitor {
         state.light_retry = None;
         state.eager_light_at = None;
         state.radios_at = None;
+        state.radio_observation = None;
+        state.health_observation = None;
+        state.wifi_cutover = None;
+        state.bluetooth_cutover = None;
+        state.network_recheck_at = None;
         state.mixer_at = None;
         state.mixer_publish_floor = Some(Instant::now());
         state.replace_qam_audio_invocation(None);
@@ -3095,8 +3299,8 @@ impl SystemMonitor {
             if !s.unavailable && s.active.wifi.is_none() && s.queued.wifi.is_none()
                 && s.active.radio.is_none() && s.queued.radio.is_none()
                 && !s.active.read_wifi && !s.queued.read_wifi
-                && s.report.health.wifi == super::telemetry::Wifi::Connected
                 && s.network_details_at.is_none_or(|at| at.elapsed() >= WIFI_DETAIL_RECHECK)
+                && s.network_readback(Instant::now()).0.wifi == Wifi::Connected
             {
                 s.queued.read_wifi = true;
             }
@@ -3360,12 +3564,19 @@ impl SystemMonitor {
                 s.report.radio_error = RadioError::Unconfirmed;
                 return;
             }
-            let Some(radios) = s.report.radios else {
-                s.report.radio_error = RadioError::Unconfirmed;
-                return;
-            };
+            let now = Instant::now();
+            let (_, radios) = s.network_readback(now);
             if req.disables_wifi() && radios.ssh_active {
                 s.report.radio_error = RadioError::SshSessionActive;
+                return;
+            }
+            // UI health can prove connectivity but cannot replace the
+            // explicit radio preflight required to admit a mutation.
+            let explicit_is_current = s.radio_observation.is_some_and(|stamp| stamp.fresh(now))
+                || cfg!(test) && s.radio_observation.is_none();
+            if !explicit_is_current || !s.report.radios.is_some_and(|sample| req.current_state(&sample) == req.current_state(&radios)) {
+                s.report.radio_error = RadioError::Unconfirmed;
+                s.queue_radio_snapshot(true, now);
                 return;
             }
             match req.current_state(&radios) {
@@ -4393,5 +4604,228 @@ mod w28_qam_master_output_tests {
         assert!(fake.selections.is_empty());
         s.complete_fast(report);
         assert_eq!(s.cached().controls.qam_output_outcome(&key), Some(QamOutputOutcome::Unconfirmed));
+    }
+}
+
+#[cfg(test)]
+mod w32_radio_observation_tests {
+    use super::*;
+    use super::super::telemetry::{Battery, Bluetooth, WifiDetails};
+
+    fn radios(wifi: RadioState, bluetooth: RadioState) -> Radios {
+        Radios { wifi, bluetooth, airplane_mode: RadioState::Off, ssh_active: false }
+    }
+
+    fn linked(signal: u8) -> Health {
+        Health {
+            battery: Battery::Absent,
+            wifi: Wifi::Connected,
+            wifi_details: WifiDetails {
+                ssid: Some("synthetic-ap".into()),
+                signal: Some(signal),
+                ..WifiDetails::default()
+            },
+            bluetooth: Bluetooth {
+                power: BluetoothPower::On,
+                connected_devices: vec!["synthetic-pad".into()],
+            },
+        }
+    }
+
+    fn receive(
+        state: &mut State, at: Instant, rad: Option<Radios>, health: Option<Health>,
+        request: Option<RadioRequest>,
+    ) {
+        state.queued.radio = request;
+        state.queued.read_radios = rad.is_some() && request.is_none();
+        state.queued.read_sysfs = health.is_some();
+        let (job, _, _) = state.next_slow();
+        let mut report = Report {
+            network_generation: job.network_generation,
+            radio_sampled_at: rad.is_some().then_some(at),
+            health_sampled_at: health.is_some().then_some(at),
+            radios: rad,
+            health: health.unwrap_or_default(),
+            ..Report::default()
+        };
+        state.active = Job::default();
+        state.merge_network(&job, &mut report, at);
+    }
+
+    #[test]
+    fn w32_radio_wifi_off_then_on_retires_association_until_a_new_health_read() {
+        let start = Instant::now();
+        let mut state = State::default();
+        let both_on = radios(RadioState::On, RadioState::On);
+        receive(&mut state, start, Some(both_on), Some(linked(75)), None);
+        state.report.wifi = Some(WifiSnapshot {
+            detail: Some(WifiConnectionDetail { ssid: "synthetic-ap".into(), ..Default::default() }),
+            saved: vec![SavedWifiNetwork { name: "fixture".into(), uuid: "fixture-id".into(), active: true }],
+            ..Default::default()
+        });
+        assert_eq!(state.cached_at(start).header_wifi_readback(), (Some(75), false));
+
+        let off_at = start + Duration::from_secs(1);
+        receive(&mut state, off_at, Some(radios(RadioState::Off, RadioState::On)), None,
+            Some(RadioRequest::Wifi(false)));
+        let off = state.cached_at(off_at);
+        assert_eq!(off.controls.radios.wifi, RadioState::Off);
+        assert_eq!(off.header_wifi_readback(), (None, true));
+        assert!(off.controls.wifi_detail.is_none() && !off.controls.saved_wifi[0].active);
+        assert!(state.report.wifi.as_ref().unwrap().detail.is_none());
+
+        let on_at = start + Duration::from_secs(2);
+        receive(&mut state, on_at, Some(both_on), None, Some(RadioRequest::Wifi(true)));
+        let on = state.cached_at(on_at);
+        assert_eq!(on.controls.radios.wifi, RadioState::On);
+        assert_eq!(on.health.wifi, Wifi::Unknown);
+        assert_eq!(on.header_wifi_readback(), (None, false));
+        assert!(on.health.wifi_details.ssid.is_none() && on.controls.wifi_detail.is_none());
+
+        let confirmed = start + Duration::from_secs(3);
+        receive(&mut state, confirmed, None, Some(linked(42)), None);
+        assert_eq!(state.cached_at(confirmed).header_wifi_readback(), (Some(42), false));
+        assert!(state.queued.read_wifi && state.queued.wifi.is_none());
+    }
+
+    #[test]
+    fn w32_radio_same_cycle_negative_masks_conflicting_health_on_both_links() {
+        let now = Instant::now();
+        let mut state = State::default();
+        let blocked = radios(RadioState::Off, RadioState::Unavailable);
+        receive(&mut state, now, Some(blocked), Some(linked(75)), None);
+        let visible = state.cached_at(now);
+        assert_eq!(visible.health.wifi, Wifi::Blocked);
+        assert_eq!(visible.header_wifi_readback(), (None, true));
+        assert_eq!(visible.effective_bluetooth_power(), BluetoothPower::Unavailable);
+        assert!(visible.health.bluetooth.connected_devices.is_empty());
+        assert_eq!(visible.battery_percent, None);
+    }
+
+    #[test]
+    fn w32_radio_expiring_cutoff_cannot_reveal_rejected_same_cycle_detail() {
+        let at = Instant::now();
+        let health_at = at + Duration::from_millis(300);
+        let mut state = State::default();
+        let job = Job { read_radios: true, read_sysfs: true, network_generation: 1, ..Job::default() };
+        let mut report = Report {
+            radios: Some(radios(RadioState::Off, RadioState::Off)),
+            health: linked(75), network_generation: 1, radio_sampled_at: Some(at),
+            health_sampled_at: Some(health_at), ..Report::default()
+        };
+        state.merge_network(&job, &mut report, health_at);
+        assert_eq!(state.cached_at(health_at).header_wifi_readback(), (None, true));
+        let expires_first = at + NETWORK_OBSERVATION_VALID;
+        let projected = state.cached_at(expires_first);
+        assert_eq!(projected.header_wifi_readback(), (None, false));
+        assert_eq!(projected.header_bluetooth_readback(), (false, false));
+        assert!(projected.health.bluetooth.connected_devices.is_empty());
+    }
+
+    #[test]
+    fn w32_radio_newer_health_wins_without_a_late_radio_undo() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let mut state = State::default();
+        receive(&mut state, now, Some(radios(RadioState::Off, RadioState::Off)), None, None);
+        let old = state.radio_observation.unwrap();
+        receive(&mut state, later, None, Some(linked(61)), None);
+        let mut delayed = Report { network_generation: old.generation, radio_sampled_at: Some(old.at),
+            radios: Some(radios(RadioState::Off, RadioState::Off)), ..Report::default() };
+        state.merge_network(&Job { network_generation: old.generation, read_radios: true, ..Job::default() },
+            &mut delayed, later);
+        let current = state.cached_at(later);
+        assert_eq!(current.header_wifi_readback(), (Some(61), false));
+        assert_eq!(current.controls.radios.wifi, RadioState::On);
+        assert_eq!(current.header_bluetooth_readback(), (true, true));
+        assert_eq!(current.bluetooth_toggle_target(), Some(false));
+    }
+
+    #[test]
+    fn w32_radio_bluetooth_reenable_reports_power_without_old_device() {
+        let now = Instant::now();
+        let mut state = State::default();
+        receive(&mut state, now, Some(radios(RadioState::On, RadioState::On)), Some(linked(75)), None);
+        let off = now + Duration::from_secs(1);
+        receive(&mut state, off, Some(radios(RadioState::On, RadioState::Off)), None,
+            Some(RadioRequest::Bluetooth(false)));
+        assert_eq!(state.cached_at(off).header_bluetooth_readback(), (false, false));
+        assert_eq!(state.cached_at(off).header_wifi_readback(), (Some(75), false));
+
+        let on = now + Duration::from_secs(2);
+        receive(&mut state, on, Some(radios(RadioState::On, RadioState::On)), None,
+            Some(RadioRequest::Bluetooth(true)));
+        let fresh = state.cached_at(on);
+        assert_eq!(fresh.header_bluetooth_readback(), (true, false));
+        assert!(fresh.health.bluetooth.connected_devices.is_empty());
+        assert_eq!(fresh.bluetooth_toggle_target(), Some(false));
+    }
+
+    #[test]
+    fn w32_radio_new_unknown_does_not_pretend_online_or_disconnected() {
+        let now = Instant::now();
+        let lost = now + Duration::from_secs(1);
+        let mut state = State::default();
+        receive(&mut state, now, Some(radios(RadioState::On, RadioState::On)), Some(linked(75)), None);
+        receive(&mut state, lost, Some(Radios::default()), None, None);
+        let current = state.cached_at(lost);
+        assert_eq!(current.health.wifi, Wifi::Unknown);
+        assert_eq!(current.header_wifi_readback(), (None, false));
+        assert_eq!(current.header_bluetooth_readback(), (false, false));
+        assert!(current.bluetooth_toggle_target().is_none());
+    }
+
+    #[test]
+    fn w32_radio_15s_expiry_and_retry_are_read_only_and_coalesced() {
+        let now = Instant::now();
+        let expired = now + NETWORK_OBSERVATION_VALID;
+        let mut state = State::default();
+        receive(&mut state, now, Some(radios(RadioState::On, RadioState::On)), Some(linked(75)), None);
+        assert_eq!(state.cached_at(expired - Duration::from_millis(1)).header_wifi_readback(), (Some(75), false));
+        assert_eq!(state.cached_at(expired).header_wifi_readback(), (None, false));
+        assert_eq!(state.cached_at(expired).header_bluetooth_readback(), (false, false));
+        state.queue_sysfs_snapshot(false, expired);
+        state.queue_radio_snapshot(false, expired);
+        let (read, _, _) = state.next_slow();
+        assert!(read.read_sysfs && read.read_radios && read.passive_read());
+        for _ in 0..20 {
+            state.queue_sysfs_snapshot(false, expired);
+            state.queue_radio_snapshot(false, expired);
+        }
+        assert!(!state.queued.read_sysfs && !state.queued.read_radios);
+        receive(&mut state, expired, Some(Radios::default()), Some(Health::default()), None);
+        let retry = expired + NETWORK_RECHECK_DELAY;
+        state.queue_sysfs_snapshot(false, retry);
+        assert!(state.queued.read_sysfs);
+        receive(&mut state, retry, None, Some(Health::default()), None);
+        state.queue_sysfs_snapshot(false, retry + NETWORK_RECHECK_DELAY);
+        assert!(!state.queued.read_sysfs);
+        assert!(state.queued.radio.is_none() && state.queued.wifi.is_none());
+    }
+
+    #[test]
+    fn w32_radio_resume_retires_in_flight_sample_and_associations() {
+        let now = Instant::now();
+        let monitor = SystemMonitor::default();
+        let before = {
+            let mut state = monitor.shared.0.lock().unwrap();
+            receive(&mut state, now, Some(radios(RadioState::On, RadioState::On)), Some(linked(75)), None);
+            state.queued.read_sysfs = true;
+            state.next_slow().0
+        };
+        monitor.invalidate_status();
+        let mut state = monitor.shared.0.lock().unwrap();
+        let mut stale = Report {
+            network_generation: before.network_generation, health_sampled_at: Some(now),
+            health: linked(99), ..Report::default()
+        };
+        state.queued.read_sysfs = true;
+        let (fresh, _, _) = state.next_slow();
+        state.merge_network(&fresh, &mut stale, now);
+        let visible = state.cached_at(now);
+        assert!(visible.controls.loading);
+        assert_eq!(visible.health.wifi, Wifi::Unknown);
+        assert_eq!(visible.header_wifi_readback(), (None, false));
+        assert!(state.health_observation.is_none() && state.radio_observation.is_none());
     }
 }

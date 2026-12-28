@@ -14,8 +14,8 @@ use crate::bigpicture::{
         ControllerLayoutSummarySpec,
     },
     steam_ui::{
-        controller::controller_calibration_paint as cal_paint,
-        controller_overview_paint::{self, configurator as cfg_paint},
+        controller::{controller_calibration_paint as cal_paint, controller_scale_for_preference},
+        controller_overview_paint::configurator as cfg_paint,
         glyphs::SteamGlyph,
     },
 };
@@ -2830,19 +2830,23 @@ fn section_for_nav_tab(tab: cfg_paint::ConfiguratorNavTab) -> ControllerBindingS
     }
 }
 
-fn calibrated_controller_scale(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) -> f32 {
+fn calibrated_controller_scale(bp: &mut BigPicture, ui: &Ui, f: &Frame) -> f32 {
     let in_game = bp.in_game();
     let access = bp.settings.ensure_accessibility_loaded();
     let live_hc = ui.ctx().data(|d| {
         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
     });
     let standard = !in_game && !access.high_contrast && access.ui_text_scale_pct == 100 && !live_hc;
-    controller_overview_paint::launcher_controller_scale(
+    // BigPicture already loaded this preference before constructing Frame.s.
+    // Pass its mode, not another multiplier or a value guessed from geometry.
+    let preference = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale);
+    controller_scale_for_preference(
         ui.ctx().content_rect(),
-        view,
-        scale,
+        f.view,
+        f.s,
         ui.ctx().pixels_per_point(),
         standard,
+        preference,
     )
 }
 
@@ -3245,6 +3249,27 @@ fn cal_status(ui: &Ui, rect: Rect, text: &str, scale: f32) {
         w::font_medium(14.0 * scale), egui::Color32::from_rgb(184,188,191), (rect.width()-12.0*scale).max(1.0));
 }
 
+/// These targets extend the original viewport at enlarged view scales. Keep
+/// the footer after the measured status text, not on top of Save.
+fn calibration_action_tail(
+    view: Rect,
+    slider: Rect,
+    scale: f32,
+    status_text_height: f32,
+) -> (Rect, Rect, Rect, f32) {
+    let row = |y, h| Rect::from_min_size(pos2(slider.left(), y), vec2(slider.width(), h));
+    let select = row(slider.bottom() + 12.0 * scale, 48.0 * scale);
+    let save = row(select.bottom() + 6.0 * scale, 48.0 * scale);
+    let status = row(
+        save.bottom() + 4.0 * scale,
+        (48.0 * scale).max(status_text_height + 8.0 * scale),
+    );
+    let page_h = view.height().max(
+        status.bottom() - view.top() + (8.0 + cal_paint::CALIBRATION_FOOTER_H_CSS) * scale,
+    );
+    (select, save, status, page_h)
+}
+
 // Keep the official left/right rail and deadzone card; only a fresh bound
 // hardware instance gets a live marker and a staged editable slider.
 #[allow(clippy::too_many_arguments)]
@@ -3254,8 +3279,23 @@ fn draw_steam_calibration_page(
 ) -> (f32, bool) {
     use cal_paint::StickCalibrationSide as Side;
     use crate::bigpicture::focus::Dir;
-    let cs = calibrated_controller_scale(bp, ui, f.view, f.s);
-    let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
+    let cs = calibrated_controller_scale(bp, ui, f);
+    let viewport = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
+    let slider = cal_paint::CalibrationPageLayout::compute(viewport, cs).slider_card;
+    let status_ink = egui::Color32::from_rgb(184, 188, 191);
+    let statuses = [
+        t!("Could not confirm saved calibration. Check the controller and try again."),
+        t!("Calibration saved and read back."),
+        t!("Supported deadzone: 0–16384. Back discards unsaved changes."),
+    ].map(|text| ui.painter().layout(
+        text.to_owned(), w::font_medium(14.0 * cs), status_ink, (slider.width() - 12.0 * cs).max(1.0),
+    ));
+    let status_height = statuses.iter().map(|g| g.size().y).fold(0.0_f32, f32::max);
+    let (select_rect, save_rect, status_rect, page_h) =
+        calibration_action_tail(viewport, slider, cs, status_height);
+    // Rail/backdrop and footer share the same scrolled content extent as the
+    // controls. The outer page still provides the fixed viewport clip.
+    let view = Rect::from_min_size(viewport.min, vec2(viewport.width(), page_h));
     let family = bp.active_glyph_family(bp.pads > 0);
     let mut session = session;
     let mut side = session.as_ref().map_or(Side::Left, |s| s.side);
@@ -3348,9 +3388,6 @@ fn draw_steam_calibration_page(
     }
     // One explicit selector and one save control outside the original slider.
     // The selector changes only the inspected instance, never its configuration.
-    let action = |y:f32| Rect::from_min_size(pos2(layout.slider_card.left(),y),
-        vec2(layout.slider_card.width(),48.0*cs));
-    let select_rect = action(layout.slider_card.bottom()+12.0*cs);
     let select_id = Id::unique(("bp-cal-device",scope.owner,scope.game,scope.opened,epoch));
     let current = session.as_ref().and_then(|s| s.draft.as_ref()).and_then(|d|
         pads.iter().position(|p| p.device == d.device));
@@ -3368,9 +3405,8 @@ fn draw_steam_calibration_page(
         let next = current.map_or(0,|i|(i+1)%pads.len());
         s.select(&pads[next].device);
         ui.ctx().request_repaint();
-        return (view.height().max(f.view.height()),false);
+        return (page_h, false);
     }
-    let save_rect = action(select_rect.bottom()+6.0*cs);
     let dirty = can_write && session.as_ref().and_then(|s| s.draft.as_ref()).is_some_and(CalDraft::dirty);
     let save_id = Id::unique(("bp-cal-save",scope.owner,scope.game,scope.opened,epoch));
     let save_hit = dirty.then(||bp.focus.item(ui,save_id,save_rect,ui.clip_rect(),Place::Page));
@@ -3387,15 +3423,19 @@ fn draw_steam_calibration_page(
         s.saved = ok;
         ui.ctx().request_repaint();
     }
-    if session.as_ref().is_some_and(|s|s.failed) {
-        cal_status(ui,action(save_rect.bottom()+4.0*cs),t!("Could not confirm saved calibration. Check the controller and try again."),cs);
-    } else if can_write && !dirty && session.as_ref().is_some_and(|s|s.saved) {
-        cal_status(ui,action(save_rect.bottom()+4.0*cs),t!("Calibration saved and read back."),cs);
+    let [failed, saved, default] = statuses;
+    let status = if session.as_ref().is_some_and(|s| s.failed) {
+        failed
+    } else if can_write && !dirty && session.as_ref().is_some_and(|s| s.saved) {
+        saved
     } else {
-        cal_status(ui,action(save_rect.bottom()+4.0*cs),t!("Supported deadzone: 0–16384. Back discards unsaved changes."),cs);
-    }
+        default
+    };
+    let origin = status_rect.center() - status.size() * 0.5;
+    let p = ui.painter().with_clip_rect(status_rect.intersect(ui.clip_rect()));
+    p.galley(origin, status, status_ink);
     cal_paint::paint_calibration_footer_prompts(ui.painter(),layout.view,cs,family,t!("Menu"),t!("Select"),t!("Back"));
-    (view.height().max(f.view.height()),esc_back)
+    (page_h, esc_back)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3417,7 +3457,7 @@ fn draw_steam_configurator_editor(
     use cfg_paint::{
         ConfiguratorIcon as Icon, ConfiguratorNavTab as Tab, ControlVisualState as State,
     };
-    let cs = calibrated_controller_scale(bp, ui, f.view, f.s);
+    let cs = calibrated_controller_scale(bp, ui, f);
     let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
     let layout = cfg_paint::EditorShellLayout::compute(view, cs);
     let family = bp.active_glyph_family(bp.pads > 0);
@@ -4111,7 +4151,7 @@ fn draw_steam_choose_config(
     ready: bool,
     saved: &BindingChoice,
 ) -> f32 {
-    let cs = calibrated_controller_scale(bp, ui, f.view, f.s);
+    let cs = calibrated_controller_scale(bp, ui, f);
     let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
     let family = bp.active_glyph_family(bp.pads > 0);
     let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current"), t!("Community")];
@@ -4458,7 +4498,7 @@ fn draw_steam_summary_preview(
         ConfiguratorIcon as Icon, SummaryCalloutGroup as Group, SummaryCalloutRow as Row,
         SummaryDeviceKind as Device,
     };
-    let cs = calibrated_controller_scale(bp, ui, f.view, f.s);
+    let cs = calibrated_controller_scale(bp, ui, f);
     let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
     let observed_family = bp.active_glyph_family(bp.pads > 0);
     let (device,family,approximate) = summary_device(picker.document.as_ref().map(|d|d.controller_type.as_str()),observed_family);
@@ -7278,6 +7318,27 @@ mod tests {
         assert_eq!(again.get(43),other);
     }
 
+
+    #[test]
+    fn w32_controller_calibration_tail_keeps_save_and_wrapped_status_scrollable() {
+        for ppp in [1.0_f32, 2.0] {
+            let s = 2.07 / ppp;
+            let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 938.0) / ppp);
+            let slider = cal_paint::CalibrationPageLayout::compute(view, s).slider_card;
+            let wrapped_status_h = 64.0 * s;
+            let (select, save, status, h) = calibration_action_tail(view, slider, s, wrapped_status_h);
+            assert_eq!(select.left(), slider.left());
+            assert!((save.width() - slider.width()).abs() < 0.001);
+            assert!(slider.bottom() < select.top() && select.bottom() < save.top());
+            assert!(save.bottom() < status.top() && status.height() > wrapped_status_h);
+            assert!(status.bottom() > view.bottom());
+            let footer_top = h - cal_paint::CALIBRATION_FOOTER_H_CSS * s;
+            assert!(footer_top > status.bottom());
+            let end_scroll = vec2(0.0, view.height() - h);
+            assert!(view.contains_rect(save.translate(end_scroll)));
+            assert!(view.contains_rect(status.translate(end_scroll)));
+        }
+    }
 
     #[test]
     fn w12_first_action_set_does_not_materialize_default_calibration() {

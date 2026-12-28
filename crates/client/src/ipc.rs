@@ -1586,6 +1586,70 @@ pub async fn http_request(method: i32, url: &str, headers: &[(String, String)], 
     }
 }
 
+/// Snapshot of the exact selected installation's content records. UserConfig
+/// remains a preference and is deliberately not a mounted language receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageContent {
+    pub app_id: AppId,
+    pub owner: Option<u64>,
+    pub install_dir: std::path::PathBuf,
+    pub branch: String,
+    pub build: u64,
+    pub mounted: Option<String>,
+    pub platform: Option<String>,
+    pub depots: Vec<(u32,u64)>,
+}
+
+pub(crate) fn parse_language_content(app_id: AppId, install_dir: &std::path::Path, text: &str) -> Option<LanguageContent> {
+    let doc = vdf::parse(text).ok()?;
+    let state = doc.obj("AppState")?;
+    let folder = install_dir.file_name()?.to_str()?;
+    if app_id == 0 || state.u64("appid")? != u64::from(app_id)
+        || state.str("installdir")? != folder
+        || !matches!(model::InstallState::from_flags(state.u64("StateFlags")?),
+            model::InstallState::Installed | model::InstallState::UpdateRequired) {
+        return None;
+    }
+    let build = state.u64("buildid")?;
+    if build == 0 { return None; }
+    let mounted = state.obj("MountedConfig");
+    let user_branch = state.obj("UserConfig").and_then(|o| o.str("BetaKey"))
+        .filter(|s| !s.is_empty()).unwrap_or("public");
+    // A pending UserConfig beta can no longer masquerade as an already
+    // mounted one; legacy public records are readable, non-public records
+    // require their explicit mounted branch for language evidence.
+    let branch = mounted.and_then(|o| o.str("BetaKey")).filter(|s| !s.is_empty()).unwrap_or("public");
+    let mut records = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (id, v) in state.obj("InstalledDepots")?.iter() {
+        let id = id.parse::<u32>().ok()?;
+        let o = v.as_obj()?;
+        let gid = o.u64("manifest")?;
+        if id == 0 || gid == 0 || !seen.insert(id) { return None; }
+        if o.str("dlcappid").is_none() {
+            records.push((id,gid));
+        }
+    }
+    records.sort_unstable();
+    if records.is_empty() { return None; }
+    Some(LanguageContent { app_id, owner: state.u64("LastOwner").filter(|&v| v != 0),
+        install_dir: install_dir.to_owned(), branch: branch.to_owned(), build,
+        mounted: (user_branch == branch).then(|| mounted.and_then(|o| o.str("language"))
+            .and_then(crate::game_language::canonical_token)).flatten(),
+        platform: mounted.and_then(|o| o.str("AuroraPlatform")).map(str::to_owned),
+        depots: records })
+}
+
+pub fn manifest_language_content(app_id: AppId, install_dir: &std::path::Path) -> Option<LanguageContent> {
+    let common = install_dir.parent()?;
+    if common.file_name()?.to_str()? != "common" { return None; }
+    let steamapps = common.parent()?;
+    if steamapps.file_name()?.to_str()? != "steamapps" { return None; }
+    let m = steamapps.join(format!("appmanifest_{app_id}.acf"));
+    let text = std::fs::read_to_string(m).ok()?;
+    parse_language_content(app_id, install_dir, &text)
+}
+
 /// Game language and branch from Steam's `appmanifest_<id>.acf` next to
 /// the install (`<library>/steamapps/common/<dir>`): (language, beta, build id).
 pub fn manifest_info(app_id: AppId, install_dir: &std::path::Path) -> (Option<String>, String, u32) {
@@ -1602,6 +1666,26 @@ pub fn manifest_info(app_id: AppId, install_dir: &std::path::Path) -> (Option<St
     let beta = user.and_then(|u| u.str("BetaKey")).unwrap_or_default().to_string();
     let beta = if beta == "public" { String::new() } else { beta };
     (language, beta, state.u64("buildid").unwrap_or(0) as u32)
+}
+
+#[test]
+fn w32_language_content_parser_never_uses_preference_as_mounted_receipt() {
+    let dir=std::path::Path::new("card/steamapps/common/Demo");
+    let text=r#""AppState" { "appid" "42" "installdir" "Demo" "StateFlags" "4" "buildid" "11"
+           "LastOwner" "77" "UserConfig" { "language" "french" }
+           "MountedConfig" { "language" "english" "AuroraPlatform" "linux" }
+           "InstalledDepots" { "1" { "manifest" "11" } "2" { "manifest" "22" "dlcappid" "99" } } }"#;
+    let s=parse_language_content(42,dir,text).unwrap();
+    assert_eq!(s.mounted.as_deref(),Some("english"));
+    assert_eq!(s.depots,vec![(1,11)]);
+    assert_eq!(s.owner,Some(77));
+    assert!(parse_language_content(43,dir,text).is_none());
+    assert!(parse_language_content(42,std::path::Path::new("card/steamapps/common/Wrong"),text).is_none());
+    let legacy=text.replace(r#""language" "english""#,"");
+    assert_eq!(parse_language_content(42,dir,&legacy).unwrap().mounted,None);
+    let pending_beta=text.replace(r#""language" "french""#,r#""language" "french" "BetaKey" "other""#);
+    assert_eq!(parse_language_content(42,dir,&pending_beta).unwrap().mounted,None);
+    assert!(parse_language_content(42,dir,&text.replace(r#""manifest" "11""#,r#""manifest" "0""#)).is_none());
 }
 
 #[test]
