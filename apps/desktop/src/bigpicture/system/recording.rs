@@ -3006,10 +3006,15 @@ impl RecordingManager {
     pub(crate) fn completed_save_receipts(&self, scope: &RecordingScope) -> Vec<RecordingSaveReceipt> {
         self.async_save.lock().unwrap_or_else(|e|e.into_inner()).completed.values().filter(|r|r.scope.as_ref()==Some(scope)).cloned().collect()
     }
-    /// Caller supplies the actual currently authenticated account, not a browsing identity.
-    pub(crate) fn completed_save_receipts_for_account(&self, account: u64) -> Vec<RecordingSaveReceipt> {
-        if account==0 { return Vec::new(); }
-        self.async_save.lock().unwrap_or_else(|e|e.into_inner()).completed.values().filter(|r|r.scope.as_ref().is_some_and(|s|s.account==account)).cloned().collect()
+    /// Advisory gallery snapshot. Never wait for the recorder worker on paint.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_completed_save_receipts_for_account(account: u64) -> Option<Vec<RecordingSaveReceipt>> {
+        if account == 0 { return None; }
+        let manager = GLOBAL_MANAGER.get()?.try_lock().ok()?;
+        let status = manager.async_save.try_lock().ok()?;
+        Some(status.completed.values().rev()
+            .filter(|r| r.scope.as_ref().is_some_and(|s| s.account == account) && r.result.is_ok())
+            .take(64).cloned().collect())
     }
     pub(crate) fn save_receipt(&self, scope: &RecordingScope, job_id: u64) -> Option<RecordingSaveReceipt> {
         self.async_save.lock().unwrap_or_else(|e|e.into_inner()).completed.get(&job_id).filter(|r|r.scope.as_ref()==Some(scope)).cloned()
@@ -4558,6 +4563,13 @@ fn persist_published_asset(root:&Path,scope:&RecordingScope,job_id:u64,path:&Pat
     read_published_asset(root,scope.account,job_id).filter(|loaded|loaded==&receipt)
         .ok_or_else(||io::Error::other("asset manifest readback failed"))
 }
+#[cfg(all(test, target_os = "linux"))]
+pub(in crate::bigpicture) fn persist_fixture_recording_asset(
+    root: &Path, scope: &RecordingScope, job: u64, path: &Path, duration: u64,
+) -> io::Result<RecordingAssetReceipt> {
+    persist_published_asset(root, scope, job, path, duration)
+}
+
 #[cfg(target_os="linux")]
 fn read_published_asset(root:&Path,owner:u64,job_id:u64)->Option<RecordingAssetReceipt>{
     read_published_asset_with(root,owner,job_id,&|_|true)
@@ -4689,6 +4701,10 @@ pub(crate) fn storage_owned_recording_assets(
 pub(crate) fn owned_recording_stamp_current(asset:&RecordingAssetReceipt)->bool{
     TrimSourceStamp::read(&asset.path).ok()==Some(asset.stamp)
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn owned_recording_file_current(asset: &RecordingAssetReceipt, file: &fs::File) -> bool {
+    trim_asset_metadata_matches(file, asset.stamp) && owned_recording_stamp_current(asset)
+}
 #[cfg(target_os="linux")]
 pub(crate) fn owned_recording_asset(root:&Path,owner:u64,path:&Path)->Option<RecordingAssetReceipt>{
     let asset=owned_recording_assets(root,owner).remove(path)?;
@@ -4703,16 +4719,24 @@ pub(crate) fn trim_source_receipt(root:&Path,owner:u64,path:&Path,expected:TrimS
     (current()&&asset.stamp==expected).then_some(asset)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn checked_recording_publication(
+    root: &Path, expected: &RecordingScope, job: u64, path: &Path, current: impl Fn() -> bool,
+) -> Option<RecordingAssetReceipt> {
+    if !current() { return None; }
+    let asset = read_published_asset(root, expected.account, job)?;
+    if &asset.scope != expected || asset.path != path { return None; }
+    let mut file = open_trim_asset(&asset).ok()?;
+    let digest = digest_open_asset(&mut file, path, asset.stamp, &current).ok()?;
+    (digest == asset.sha256
+        && read_published_asset(root, expected.account, job).as_ref() == Some(&asset)
+        && current()).then_some(asset)
+}
+
 #[cfg(target_os="linux")]
 pub(crate) fn checked_trim_publication(root:&Path,expected:&RecordingScope,job:u64,path:&Path,cancelled:&AtomicBool)
     ->Option<RecordingAssetReceipt>{
-    if cancelled.load(Ordering::Acquire){return None;}
-    let asset=read_published_asset(root,expected.account,job)?;
-    if &asset.scope!=expected||asset.path!=path{return None;}
-    let mut file=open_trim_asset(&asset).ok()?;
-    let digest=digest_open_asset(&mut file,path,asset.stamp,&||!cancelled.load(Ordering::Acquire)).ok()?;
-    (digest==asset.sha256&&read_published_asset(root,expected.account,job).as_ref()==Some(&asset)
-        &&!cancelled.load(Ordering::Acquire)).then_some(asset)
+    checked_recording_publication(root, expected, job, path, || !cancelled.load(Ordering::Acquire))
 }
 
 #[cfg(target_os="linux")]
