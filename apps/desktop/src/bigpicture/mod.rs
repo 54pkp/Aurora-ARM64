@@ -2030,6 +2030,57 @@ impl BigPicture {
         self.chat_page_open(ChatTarget::Friend(friend))
     }
 
+    fn chat_back_frame(ctx: &egui::Context) -> bool {
+        ctx.data(|d| d.get_temp::<u64>(Id::unique("bp-chat-back-frame"))) == Some(ctx.cumulative_frame_nr())
+    }
+
+    fn w41_chat_back_batch(presses: &mut Vec<(Press, bool)>, native_chat: bool, replay: bool) -> bool {
+        if replay {
+            presses.clear();
+            return false;
+        }
+        if !native_chat {
+            return false;
+        }
+        let Some(back) = presses.iter().find(|(press, _)| *press == Press::B).copied() else {
+            return false;
+        };
+        presses.clear();
+        presses.push(back);
+        true
+    }
+
+    fn is_chat_escape_repeat(event: &egui::Event) -> bool {
+        matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: true, .. })
+    }
+
+    fn consume_chat_search_back(&mut self, ctx: &egui::Context, app: &SteamApp, target: ChatTarget,
+        ime_edge: bool) -> bool {
+        if !self.chat_emoticon_picker || !self.drafts.emoticon_search.editing {
+            return false;
+        }
+        let frame = ctx.cumulative_frame_nr();
+        let scope = chat_drafts::EmoticonSearch::scope(app.state.steam_id, app.qam_identity_epochs().0,
+            app.state.launch_epoch, target, self.page_focus_epoch, self.is_steam_skin());
+        if self.chat_for != Some(target) || !self.chat_visible(target, ctx)
+            || !self.drafts.emoticon_search.current(scope, frame)
+        {
+            // A vanished visit can retire its input, never close another visit.
+            self.drafts.emoticon_search = Default::default();
+            return true;
+        }
+        let editor = scope.with("emoticon-search").with("query");
+        let native = self.drafts.emoticon_search.cancel_native_preedit();
+        if native || (ime_edge && ctx.memory(|m| m.has_focus(editor))) {
+            ctx.memory_mut(|m| m.surrender_focus(editor));
+            egui::TextEdit::store_state(ctx, editor, Default::default());
+            self.drafts.emoticon_search.fence_native_cancel(frame);
+        } else {
+            self.drafts.emoticon_search.queue_back();
+        }
+        true
+    }
+
     fn chat_visible(&self, target: ChatTarget, ctx: &egui::Context) -> bool {
         self.chat_page_open(target)
             && ctx.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true)
@@ -3521,8 +3572,15 @@ impl BigPicture {
             return;
         }
         if self.chat_emoticon_picker {
-            self.chat_emoticon_picker = false;
-            self.focus.current = Some(screens::chat_input_id());
+            if self.is_steam_skin() && self.drafts.emoticon_search.editing {
+                // The real, current private search owner gets the edge on its
+                // next paint. A context-free Back never closes two layers.
+                self.drafts.emoticon_search.queue_back();
+            } else {
+                self.chat_emoticon_picker = false;
+                self.drafts.emoticon_search = Default::default();
+                self.focus.redirect_direction(screens::chat_input_id());
+            }
             return;
         }
         if settings::consume_active_settings_back(self) {
@@ -6968,6 +7026,22 @@ impl BigPicture {
                 .map(|_| (app.state.steam_id, app.state.launch_epoch))
         } else { None };
         let chat = matches!(page, Page::Chat(_));
+        let native_chat_back = chat && self.is_steam_skin();
+        // Controller B is already a button edge. Physical Esc repeats must
+        // not become subsequent Back edges, even after the tray is gone.
+        let escape_hold = Id::unique("bp-chat-escape-hold");
+        let was_escape_held = ctx.data(|d| d.get_temp::<bool>(escape_hold)).unwrap_or(false);
+        if native_chat_back || was_escape_held {
+            let held = ctx.input_mut(|i| {
+                i.events.retain(|e| !Self::is_chat_escape_repeat(e));
+                i.key_down(egui::Key::Escape)
+            });
+            ctx.data_mut(|d| d.insert_temp(escape_hold, held));
+        }
+        let chat_ime_edge = native_chat_back && self.drafts.emoticon_search.editing
+            && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(
+                egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled
+            ))));
         let editor_footer_ime_fenced = self.is_steam_skin()
             && !Self::editor_footer_bindings(&page).is_empty()
             && self.observe_editor_footer_ime(&ctx);
@@ -7238,9 +7312,34 @@ impl BigPicture {
         }
         // A simultaneous B always belongs to the current top surface. It
         // cannot also activate an A, move a selection or open a second layer.
-        if let Some(back) = presses.iter().find(|(press, _)| *press == Press::B).copied() {
+        let replay_chat_back = Self::chat_back_frame(&ctx);
+        let fresh_chat_back = Self::w41_chat_back_batch(&mut presses, native_chat_back, replay_chat_back);
+        if fresh_chat_back {
+            let frame = ctx.cumulative_frame_nr();
+            ctx.data_mut(|d| d.insert_temp(Id::unique("bp-chat-back-frame"), frame));
+        } else if !replay_chat_back && let Some(back) =
+            presses.iter().find(|(press, _)| *press == Press::B).copied()
+        {
             presses.clear();
             presses.push(back);
+        }
+        let chat_back_frame = fresh_chat_back || replay_chat_back;
+        let pointer_key = Id::unique("bp-chat-back-pointer-drain");
+        let chat_pointer_fenced = chat_back_frame || ctx.data(|d| d.get_temp::<bool>(pointer_key)).unwrap_or(false);
+        if chat_pointer_fenced {
+            ctx.stop_dragging();
+            let down = ctx.input(|i| i.pointer.any_down());
+            ctx.data_mut(|d| d.insert_temp(pointer_key, down));
+        }
+        if chat_pointer_fenced || chat_back_frame {
+            // Retire raw events from the old surface along with the mapped
+            // batch; an in-flight pointer owns its release but not new keys.
+            ctx.input_mut(|i| i.events.retain(|e| match e {
+                egui::Event::PointerButton { .. } | egui::Event::Touch { .. } => !chat_pointer_fenced,
+                egui::Event::Ime(_) | egui::Event::Text(_) | egui::Event::Paste(_)
+                | egui::Event::Copy | egui::Event::Cut | egui::Event::Key { .. } => !chat_back_frame,
+                _ => true,
+            }));
         }
         isolate_force_quit_opening(&mut presses);
         let native_reader = self.is_steam_skin() && !self.in_game() && direct_reader_page(&page);
@@ -7592,7 +7691,14 @@ impl BigPicture {
                             break;
                         }
                         let leaving_search = self.is_steam_skin() && self.page() == Page::Search;
-                        self.back(now);
+                        let search_owns_back = native_chat_back && page.chat_target()
+                            .is_some_and(|target| self.consume_chat_search_back(&ctx, app, target, chat_ime_edge));
+                        if !search_owns_back {
+                            self.back(now);
+                        }
+                        if chat_back_frame {
+                            ctx.request_repaint();
+                        }
                         nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
                         if self.controller_property_pending.is_some()
                             || (self.is_steam_skin() && (leaving_search || self.page() == Page::Search)) {
@@ -7967,9 +8073,18 @@ impl BigPicture {
             scope
         };
         let mut content=paint::faded(ui,screen,if steam_skin {1.0} else {e.max(0.0)});
+        if chat_pointer_fenced {
+            // Still register exact restored token geometry, without arming
+            // clicks or giving a moving pointer the just-restored focus.
+            self.focus.suppress_drawer_pointer();
+        }
         if overlay_blocks_bg {
             content.disable();
         } else if top_block_body || restoring_controller_parent {
+            disable_top_level_ui(&mut content);
+        } else if chat_back_frame && content.is_enabled() {
+            let paint_only = (ctx.cumulative_frame_nr(), self.page_focus_epoch);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("bp-chat-back-paint-only"), paint_only));
             disable_top_level_ui(&mut content);
         }
         let clip_top = if steam_skin {
@@ -8634,7 +8749,7 @@ impl BigPicture {
         } else {
             self.osk.sync_owned_asset_view(None);
             let mut hint_ui = ui.new_child(egui::UiBuilder::new().max_rect(screen));
-            if top_input.pointer || private_beta_fenced {
+            if top_input.pointer || private_beta_fenced || chat_pointer_fenced {
                 disable_top_level_ui(&mut hint_ui);
                 if private_beta_fenced { self.pointer_hint = None; }
             }
@@ -8661,7 +8776,9 @@ impl BigPicture {
                 self.hint_bar(&mut hint_ui, &mut f, screen);
             }
         }
-        if private_beta_fenced { self.pointer_hint = None; }
+        if private_beta_fenced || chat_pointer_fenced || Self::chat_back_frame(&ctx) {
+            self.pointer_hint = None;
+        }
         if top_block_body && self.pointer_hint.is_some_and(top_level_activation) {
             // Footer/body synthesized activation is also a stale edge. Never
             // let it enter the queued presses of the next settled frame.
@@ -8675,7 +8792,7 @@ impl BigPicture {
             let unblocked = !f.app.demo && page.chat_target() == Some(target)
                 && !was_composing && self.chat_visible(target, &ctx)
                 && f.app.state.phase == client::state::Phase::LoggedIn
-                && !ime_changed;
+                && !ime_changed && !Self::chat_back_frame(&ctx);
             if self.drafts.queue_send(f.app.state.steam_id, target, unblocked && f.app.state.online(), self.osk.composing(), &f.app.client) {
                 self.chat_follow = true;
                 ctx.request_repaint();
@@ -11925,6 +12042,29 @@ mod layout_tests {
         assert_eq!(bp.tab, Tab::Library);
         assert_eq!(bp.route_shoulder_press(-1, 4.0), (true, false));
         assert_eq!(bp.tab, Tab::Home);
+    }
+
+    #[test]
+    fn ui_w41_chat_back_batch_retires_mixed_sources_and_held_escape() {
+        let mut presses = vec![(Press::A, false), (Press::B, true), (Press::B, false),
+            (Press::Move(Dir::Down), false)];
+        assert!(BigPicture::w41_chat_back_batch(&mut presses, true, false));
+        assert_eq!(presses, [(Press::B, true)]);
+        presses.extend([(Press::B, false), (Press::A, true)]);
+        assert!(!BigPicture::w41_chat_back_batch(&mut presses, true, true));
+        assert!(presses.is_empty());
+
+        let edge = |pressed, repeat| egui::Event::Key { key: egui::Key::Escape,
+            physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
+        assert!(!BigPicture::is_chat_escape_repeat(&edge(true, false)));
+        for _ in 0..16 { assert!(BigPicture::is_chat_escape_repeat(&edge(true, true))); }
+        assert!(!BigPicture::is_chat_escape_repeat(&edge(false, false)));
+        for keyboard in [false, true, false] {
+            presses.push((Press::B, keyboard)); // fresh pad, physical Esc, then footer
+            assert!(BigPicture::w41_chat_back_batch(&mut presses, true, false));
+            assert_eq!(presses, [(Press::B, keyboard)]);
+            presses.clear();
+        }
     }
 
     #[test]
