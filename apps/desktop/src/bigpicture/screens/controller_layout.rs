@@ -3562,9 +3562,7 @@ impl Picker {
             .or_else(|| self.rear_anchor.as_ref().map(|a| &a.editor))
     }
     fn overview_rear_root(&self) -> R5Page {
-        if self.rear_anchor.as_ref().is_some_and(|a| a.source == crate::bigpicture::steam_ui::controller::PaddleSource::Binding) {
-            R5Page::Main
-        } else { R5Page::Menu }
+        self.rear_anchor.as_ref().map_or(R5Page::Menu, |a| overview_root_for(a.source))
     }
     fn open_rear_fallback(&mut self, slot: usize, gear: bool, origin: ReviewOrigin,
         scope: Visit, f: &Frame) {
@@ -6654,12 +6652,39 @@ fn controller_sheet_unit(bp: &mut BigPicture, ui: &Ui, view: Rect, scale: f32) -
     fitted_sheet_unit(view.intersect(ui.clip_rect()), scale)
 }
 
+fn overview_root_for(source: crate::bigpicture::steam_ui::controller::PaddleSource) -> R5Page {
+    use crate::bigpicture::steam_ui::controller::PaddleSource;
+    match source {
+        PaddleSource::Binding => R5Page::Main,
+        PaddleSource::Subcommand => R5Page::Sub,
+        PaddleSource::Gear | PaddleSource::Commands => R5Page::Menu,
+    }
+}
+
+// Opaque paint identity: current visit, actual device generation, saved choice,
+// selected action set, mapping and wake; never a reusable editor ticket.
+fn overview_rear_proof(editor: &R5EditorScope, program: R5Program) -> Option<Id> {
+    Some(Id::unique((
+        "w50-r5-sub-scope",
+        (editor.visit.owner, editor.visit.game, editor.visit.opened),
+        editor.login,
+        format!("{:?}", editor.wake),
+        serde_json::to_string(&editor.choice).ok()?,
+        serde_json::to_string(&editor.action).ok()?,
+        format!("{:?}", editor.devices),
+        format!("{:?}", editor.endpoint),
+        serde_json::to_string(&program).ok()?,
+        client::preferences_revision(),
+    )))
+}
+
 pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller::ControllerQuickSummary {
     use super::super::steam_ui::controller::ControllerQuickSummary;
     let cfg = controller_config(id).rear_display(id, None);
     let rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&cfg)).to_owned());
     ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Select controller")}else{cfg.gyro_behavior.label()},
         action_sets: Vec::new(), active_action_set: None, saved_layout: None,
+        r5_subcommand: None, r5_sub_proof: None, action_set_reason: Some(t!("Unavailable")),
         axes:client::STANDALONE_ARM.then(||ControllerQuickAxes::blocked(t!("Unavailable"))),
     }
 }
@@ -6673,7 +6698,9 @@ pub(super) fn overview_summary_scoped(
     let mut out = overview_summary(id);
     if let Some(scope) = visit(bp, f, id) {
         let saved = client::app_binding(id);
+        let cfg = controller_config(id);
         let display=display_context(bp,ui,f,scope,&saved,bp.settings.layout.native_endpoint.as_ref());
+        out.action_set_reason = display.action_set_reason(&cfg);
         if client::STANDALONE_ARM{
             let endpoint=selected_endpoint(&client::poll_controllers(),bp.settings.layout.native_endpoint.as_ref());
             out.axes=Some(if overview_interactive(bp,ui,f,id){
@@ -6681,11 +6708,24 @@ pub(super) fn overview_summary_scoped(
             }else{ControllerQuickAxes::blocked(t!("Read only"))});
         }
         if let Some(ctx) = display.ready() {
-            let cfg = controller_config(id);
             let selected = ctx.selected(&cfg);
             let rear_identity = ctx.rear_identity(id, &cfg);
             let rear_cfg = cfg.rear_display(id, rear_identity.as_ref());
             out.rear_bindings = RearKey::UI.map(|key| preset_action_label(key.mapping(&rear_cfg)).to_owned());
+            if overview_interactive(bp,ui,f,id) && (rear_identity.is_some() || cfg.rear_program_groups.is_empty())
+                && RearKey::R5.program_supported(&rear_cfg) {
+                let wake = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL)).as_ref().map(Input::stamp);
+                if let Some(editor) = R5EditorScope::capture(scope, catalog_login(f), wake,
+                    &client::poll_controllers(), bp.settings.layout.native_endpoint.as_ref())
+                    .filter(|editor| editor.choice == saved && editor.action == (cfg.active_action_set, cfg.action_set_scope.clone())) {
+                    let program = RearKey::R5.effective(&rear_cfg);
+                    out.r5_sub_proof = overview_rear_proof(&editor, program);
+                    if out.r5_sub_proof.is_some() {
+                        out.r5_subcommand = Some(if program.sub == R5Button::Unbound { t!("Add command") }
+                            else { preset_action_label(program.sub.label()) }.to_owned());
+                    }
+                }
+            }
             for i in 0..ctx.sets.len() {
                 if let (Some(proof), Some(label)) = (ctx.overview_set_proof(scope, i), ctx.overview_set_label(i)) {
                     if selected == Some(i) {
@@ -6693,6 +6733,9 @@ pub(super) fn overview_summary_scoped(
                     }
                     out.action_sets.push(crate::bigpicture::steam_ui::controller::ActionSetPill { proof, label });
                 }
+            }
+            if out.action_sets.is_empty() && out.action_set_reason.is_none() {
+                out.action_set_reason = Some(t!("Unavailable"));
             }
             out.saved_layout = saved_layout_readback(bp, ui, f, scope, &ctx);
             if client::STANDALONE_ARM{
@@ -7044,8 +7087,9 @@ pub(super) fn overview_control(
             let Some(editor) = R5EditorScope::capture(scope, catalog_login(f), wake, &snapshot,
                 bp.settings.layout.native_endpoint.as_ref()) else { return; };
             let devices = editor.devices.iter().map(|(d,_,_)| d.clone()).collect();
-            let gear = source != PaddleSource::Binding;
-            let view = View::R5(if gear { R5Page::Menu } else { R5Page::Main });
+            if matches!(source, PaddleSource::Subcommand | PaddleSource::Commands)
+                && overview_summary_scoped(bp,ui,f,id).r5_sub_proof.is_none() { return; }
+            let view = View::R5(overview_root_for(source));
             (view, opener, true, Some(RearOverviewAnchor { editor, visit: scope, wake, devices, slot, source }))
         },
         _ => return,
@@ -8285,10 +8329,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     };
                     if ready && hit.activated && picker.claim_r5_editor_edit(input_frame) {
                         let editor = picker.rear_scope().cloned();
+                        let direct_sub = picker.overview_r5 && picker.overview_rear_root() == R5Page::Sub
+                            && page == R5Page::Sub && matches!(edit, R5Edit::Sub(_));
                         gap9::apply(&mut picker, page, program, edit, |v| {
                             save_rear_selection(id, rear, RearSave::Program(v), &cfg, editor.as_ref(), input.as_ref(), wake,
                                 rear_identity.as_ref().map(|scope| (&*bp, &*f, scope)))
                         });
+                        if direct_sub && !picker.r5_save_failed && picker.view == View::R5(R5Page::Menu) {
+                            picker.return_to_entry = true;
+                            picker.overview_r5 = false;
+                            picker.switch(View::Closed);
+                        }
                         ui.ctx().request_repaint();
                         break;
                     }
@@ -10322,7 +10373,8 @@ mod tests {
         use crate::bigpicture::steam_ui::controller::{self, PaddleSource};
         let visit = Visit { owner: 7, game: 42, opened: 11 };
         for (source, root) in [(PaddleSource::Binding,R5Page::Main),
-            (PaddleSource::Gear,R5Page::Menu),(PaddleSource::Commands,R5Page::Menu)] {
+            (PaddleSource::Gear,R5Page::Menu),(PaddleSource::Commands,R5Page::Menu),
+            (PaddleSource::Subcommand,R5Page::Sub)] {
             let opener = source.opener(42,3).unwrap();
             let anchor = RearOverviewAnchor { editor: w42_r5_buttons_opener(R5EditorControl::Gear).scope, visit, wake: None, devices: vec![], slot: 3, source };
             assert_eq!(anchor.return_id(true),Some(opener));

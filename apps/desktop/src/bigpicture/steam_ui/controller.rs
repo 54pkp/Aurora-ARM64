@@ -341,6 +341,9 @@ pub(crate) struct ActionSetPill {
 pub(crate) struct ControllerQuickSummary {
     pub extended_buttons_enabled: bool,
     pub rear_bindings: [String; 4],
+    pub r5_subcommand: Option<String>,
+    pub r5_sub_proof: Option<Id>,
+    pub action_set_reason: Option<&'static str>,
     pub gyro_mode: &'static str,
     pub action_sets: Vec<ActionSetPill>,
     pub active_action_set: Option<usize>,
@@ -392,14 +395,16 @@ pub(crate) enum ControllerOverviewAction {
 
 /// Which actual overview cell opened the existing rear-button editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PaddleSource { Binding, Gear, Commands }
+pub(crate) enum PaddleSource { Binding, Gear, Commands, Subcommand }
 
 impl PaddleSource {
     pub(crate) fn opener(self, app: AppId, slot: usize) -> Option<Id> {
         match self {
             Self::Binding if slot < 4 => Some(overview_paddle_id(app, slot, false)),
             Self::Gear if slot < 4 => Some(overview_paddle_id(app, slot, true)),
+            // Commands is the gear of the independent sub-command row.
             Self::Commands if slot == 3 => Some(overview_r5_commands_id(app)),
+            Self::Subcommand if slot == 3 => Some(overview_r5_subcommand_id(app)),
             _ => None,
         }
     }
@@ -521,6 +526,10 @@ pub(crate) fn overview_action_set_id(app_id: AppId, proof: Option<Id>) -> Id {
 
 pub(crate) fn overview_extended_buttons_id(app_id: AppId) -> Id {
     quick_id(app_id, "extended-buttons")
+}
+
+pub(crate) fn overview_r5_subcommand_id(app_id: AppId) -> Id {
+    quick_id(app_id, "r5-subcommand")
 }
 
 pub(crate) fn overview_r5_commands_id(app_id: AppId) -> Id {
@@ -899,12 +908,64 @@ fn measured_rear_grid(p:&egui::Painter,card_w:f32,card_h:f32,gap:f32,s:f32,
     (card_h,key_h,total,inline)
 }
 
+struct R5SubGeometry {
+    card: Rect,
+    sub: Rect,
+    gear: Rect,
+    arrow: Option<Rect>,
+    badge: Option<Rect>,
+    height: f32,
+}
+
+fn r5_sub_geometry(p: &egui::Painter, left:f32, y:f32, card_w:f32, card_h:f32,
+    gap:f32, s:f32, label:&str) -> R5SubGeometry {
+    let (_,inline) = rear_card_height(card_w,card_h,gap,s);
+    let side=(40.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let inset=(12.0*s).min(card_w*0.11);
+    let key_r=card_w-inset-if inline {side+10.0*s} else {0.0};
+    let symbols=key_r-inset>=paint::MIN_HIT_TARGET_PX+86.5*s;
+    let key_l=(key_r-(200.0*s).max(paint::MIN_HIT_TARGET_PX))
+        .max(inset+if symbols {86.5*s} else {0.0});
+    let prefixed=(!symbols).then(||format!("R5 · {label}"));
+    let key_h=side.max(overview_paint::controller_label_galley(p,prefixed.as_deref().unwrap_or(label),
+        w::font(16.0*s),egui::Color32::WHITE,(key_r-key_l-12.0*s).max(1.0),Align2::CENTER_CENTER).size().y+8.0*s);
+    let card=Rect::from_min_size(pos2(left,y),vec2(card_w,card_h.max(key_h+24.0*s)));
+    let sub=Rect::from_min_max(pos2(left+key_l,card.center().y-key_h/2.0),
+        pos2(left+key_r,card.center().y+key_h/2.0));
+    let gear=if inline {
+        Rect::from_center_size(pos2(card.right()-inset-side/2.0,card.center().y),vec2(side,side))
+    } else { Rect::from_min_size(pos2(left+inset,card.bottom()+gap),vec2((card_w-2.0*inset).max(0.0),side)) };
+    let arrow=symbols.then(||Rect::from_center_size(pos2(sub.left()-71.5*s,card.center().y),vec2(24.0*s,26.0*s)));
+    let badge=symbols.then(||Rect::from_center_size(pos2(sub.left()-41.0*s,card.center().y),vec2(25.0*s,25.0*s)));
+    R5SubGeometry {card,sub,gear,arrow,badge,height:gear.bottom().max(card.bottom())-y}
+}
+
+fn r5_sub_label(quick:&ControllerQuickSummary)->&str {
+    quick.r5_subcommand.as_deref().filter(|_|quick.r5_sub_proof.is_some()).unwrap_or(t!("Unavailable"))
+}
+
+fn action_set_reason_galley(p:&egui::Painter,quick:&ControllerQuickSummary,width:f32,s:f32)
+    ->Option<std::sync::Arc<egui::Galley>> {
+    if !quick.action_sets.is_empty() { return None; }
+    quick.action_set_reason.map(|reason| overview_paint::controller_label_galley(p,reason,w::font(14.0*s),
+        SpPalette::GREYNEUTRAL_11,width.max(1.0),Align2::LEFT_TOP))
+}
+
 // Use the same card boundaries for the touch and directional-focus graph. Disabled
 // controls are drawn without adding any input item. Preserve a visible focus ring.
 #[allow(clippy::too_many_arguments)]
 fn quick_control(
     ui: &Ui, focus: &mut Focus, clip: Rect, id: Id, rect: Rect,
     label: &str, tooltip: Option<&str>, fill: egui::Color32, pill: bool, enabled: bool, s: f32,
+) -> bool {
+    quick_control_guarded(ui,focus,clip,id,rect,label,tooltip,fill,pill,enabled,s,None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quick_control_guarded(
+    ui: &Ui, focus: &mut Focus, clip: Rect, id: Id, rect: Rect,
+    label: &str, tooltip: Option<&str>, fill: egui::Color32, pill: bool, enabled: bool, s: f32,
+    proof: Option<Id>,
 ) -> bool {
     if !rect.is_positive() { return false; }
     let visible = rect.intersect(clip);
@@ -927,11 +988,37 @@ fn quick_control(
         focus.ring_around_clipped(rect, if pill { rect.height() / 2.0 } else { 2.0 * s }, clip);
     }
     let activated = hit.as_ref().is_some_and(|h| h.activated);
+    let clicked=hit.as_ref().and_then(|h|h.response.as_ref()).is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+    let stable=proof.map_or(true,|proof| rear_sub_witness(ui,id,rect,clip,proof,enabled,clicked));
     if let Some(response) = hit.and_then(|h| h.response) {
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         if let Some(label) = tooltip { response.on_hover_text(label); }
     }
-    visible.contains_rect(rect) && ui.clip_rect().contains_rect(rect) && !focus.moved && activated
+    visible.contains_rect(rect) && ui.clip_rect().contains_rect(rect) && !focus.moved && activated && stable
+}
+
+#[derive(Clone,Copy)]
+struct RearSubWitness { proof:Id, rect:Rect, clip:Rect, frame:u64, contact:Option<AxisContact> }
+
+fn rear_sub_witness(ui:&Ui,id:Id,rect:Rect,clip:Rect,proof:Id,enabled:bool,clicked:bool)->bool {
+    let key=id.with(("rear-sub-press",ui.ctx().viewport_id()));
+    let frame=ui.ctx().cumulative_frame_nr();
+    let clip=clip.intersect(ui.clip_rect());
+    let live=enabled&&clip.contains_rect(rect)&&axis_review_input_live(ui);
+    let old=ui.ctx().data(|d|d.get_temp::<RearSubWitness>(key));
+    let current=old.filter(|w|w.proof==proof&&w.rect==rect&&w.clip==clip&&w.frame.checked_add(1)==Some(frame));
+    let events=ui.input(|i|i.raw.events.clone());
+    let (contact,_,released)=axis_contact_edges(&events,rect,current.and_then(|w|w.contact),live&&current.is_some());
+    ui.ctx().data_mut(|d| {
+        if live { d.insert_temp(key,RearSubWitness{proof,rect,clip,frame,contact}); }
+        else { d.remove::<RearSubWitness>(key); }
+    });
+    // A touch/mouse click needs the witnessed same contact release; a
+    // directional activation needs a previously painted same-scope target.
+    let positional_release=events.iter().any(|event|matches!(event,
+        egui::Event::PointerButton{button:egui::PointerButton::Primary,pressed:false,..}
+        |egui::Event::Touch{phase:egui::TouchPhase::End,..}));
+    live&&current.is_some()&&(!(clicked||positional_release)||released.is_some())
 }
 
 // Only the draft is modified by the visible row. An exact proof from the
@@ -1302,6 +1389,10 @@ fn draw_overview_quick(
         }
     }
     y += sets.height;
+    if let Some(reason)=action_set_reason_galley(&p,quick,width,s) {
+        p.galley(pos2(left,y+4.0*s),reason.clone(),SpPalette::GREYNEUTRAL_11);
+        y+=reason.size().y+8.0*s;
+    }
     y += 12.0 * s;
 
     // The switch is the persisted per-game preference, not a hardware status.
@@ -1310,6 +1401,7 @@ fn draw_overview_quick(
     let toggle_id = overview_extended_buttons_id(model.app_id);
     if !quick.extended_buttons_enabled && focus.current.is_some_and(|current|
         current == overview_r5_commands_id(model.app_id)
+            || current == overview_r5_subcommand_id(model.app_id)
             || (0..4).any(|slot| [false, true].into_iter()
                 .any(|gear| current == overview_paddle_id(model.app_id, slot, gear))))
     {
@@ -1377,18 +1469,41 @@ fn draw_overview_quick(
             { intent.get_or_insert(Action::OpenPaddle(slot, PaddleSource::Gear)); }
         }
         y += (4 / cols) as f32 * (rear_h + gap);
-        let row = Rect::from_min_size(pos2(left,y),vec2(width,card_h));
-        if quick_control(ui, focus, clip, overview_r5_commands_id(model.app_id), row,
-            t!("R5 commands"), Some(t!("Edit binding")), field, false,
-            model.can_edit && width >= paint::MIN_HIT_TARGET_PX, s)
-        {
-            // Existing R5 Menu owns add/edit/remove and secondary-command policy.
-            intent.get_or_insert(Action::OpenPaddle(3, PaddleSource::Commands));
+        let label=r5_sub_label(quick);
+        let sub=r5_sub_geometry(&p,left,y,card_w,card_h,gap,s,label);
+        p.rect_filled(sub.card,paint::radius(2.0*s),bg);
+        if let Some(arrow)=sub.arrow {
+            let tip=pos2(arrow.right(),arrow.center().y+4.0*s);
+            let stroke=egui::Stroke::new(2.0*s,SpPalette::GREYNEUTRAL_11);
+            p.add(egui::Shape::line(vec![arrow.left_top()+vec2(1.0*s,2.0*s),
+                pos2(arrow.left()+1.0*s,tip.y),tip],stroke));
+            p.line_segment([tip-vec2(7.0*s,6.0*s),tip],stroke);
+            p.line_segment([tip-vec2(7.0*s,-6.0*s),tip],stroke);
         }
-        y += card_h + gap;
+        if let Some(badge)=sub.badge {
+            p.rect_filled(badge,paint::radius(2.0*s),egui::Color32::WHITE);
+            paint::line(&p,badge.center(),Align2::CENTER_CENTER,"R5",w::font_bold(13.0*s),SpPalette::FOCUS_INK,badge.width());
+        }
+        let prefixed=sub.badge.is_none().then(||format!("R5 · {label}"));
+        let proof=quick.r5_sub_proof.unwrap_or(Id::NULL);
+        let enabled=model.can_edit&&quick.r5_sub_proof.is_some()&&quick.r5_subcommand.is_some();
+        if quick_control_guarded(ui,focus,clip,overview_r5_subcommand_id(model.app_id),sub.sub,
+            prefixed.as_deref().unwrap_or(label),Some(label),field,false,
+            enabled&&sub.sub.width()>=paint::MIN_HIT_TARGET_PX,s,Some(proof)) {
+            intent.get_or_insert(Action::OpenPaddle(3,PaddleSource::Subcommand));
+        }
+        if quick_control_guarded(ui,focus,clip,overview_r5_commands_id(model.app_id),sub.gear,
+            icons::GEAR,Some(t!("Edit binding")),field,false,enabled&&sub.gear.width()>=paint::MIN_HIT_TARGET_PX,s,Some(proof)) {
+            intent.get_or_insert(Action::OpenPaddle(3,PaddleSource::Commands));
+        }
+        y += sub.height + gap;
     }
     let gyro_row = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
     p.rect_filled(gyro_row, paint::radius(2.0 * s), bg);
+    let painted_gyro=gyro_row.intersect(clip).intersect(ui.clip_rect()).intersect(p.clip_rect());
+    if ui.is_visible() && ui.opacity()>0.0 && painted_gyro.is_positive() {
+        crate::shell::protect_visible_controller_row(ui.ctx(),painted_gyro);
+    }
     let choice_w = (250.0 * s).min(width * 0.52);
     let choice = Rect::from_center_size(
         pos2(right - 12.0 * s - choice_w / 2.0, gyro_row.center().y),
@@ -1457,8 +1572,30 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     let s = controller_frame_scale(ui, view, scale, preference);
     let clip = view.intersect(ui.clip_rect());
     let p = ui.painter().with_clip_rect(clip);
-    let layout = overview_paint::overview_layout_named(&p,view,top,s,t!("Current Layout"),
+    let mut layout = overview_paint::overview_layout_named(&p,view,top,s,t!("Current Layout"),
         model.layout_name,model.can_edit);
+    // Conditional explanation only: layout provenance cannot prove official support.
+    let community_hint=model.can_edit.then(||t!("For games without official controller support, browse Community Layouts."));
+    let controller_note=model.can_edit.then(||t!("Controller-specific changes are available through the gear icon menu above."));
+    let mut community=overview_paint::community_hint_rect(&layout,s);
+    if let Some(text)=community_hint {
+        let pad=(11.0*s).min(community.width()*0.12);
+        let h=overview_paint::controller_label_galley(&p,text,w::font(12.0*s),
+            SpPalette::GREYNEUTRAL_12,(community.width()-2.0*pad).max(1.0),Align2::LEFT_CENTER).size().y+6.0*s;
+        let extra=(h-community.height()).max(0.0);
+        community.max.y+=extra;
+        layout.edit=layout.edit.translate(vec2(0.0,extra));
+        layout.inspect=layout.inspect.translate(vec2(0.0,extra));
+        layout.settings=layout.settings.translate(vec2(0.0,extra));
+        layout.top_h+=extra;
+    }
+    let note_top=layout.edit.bottom().max(layout.inspect.bottom()).max(layout.settings.bottom())+10.0*s;
+    let note_h=controller_note.map_or(24.0*s,|text| {
+        (24.0*s).max(overview_paint::controller_label_galley(&p,text,w::font(16.0*s),
+            SpPalette::HIGH_EMPHASIS,layout.width,Align2::LEFT_CENTER).size().y+4.0*s)
+    });
+    let note=Rect::from_min_size(pos2(layout.left,note_top),vec2(layout.width,note_h));
+    layout.top_h+=(note_h-24.0*s).max(0.0);
     let (left, section_w) = (layout.left, layout.width);
     let right = left + section_w;
     let state = observation(model.observed);
@@ -1484,9 +1621,11 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
         let card_w = (quick_width - gap * (cols - 1) as f32) / cols as f32;
         let (_,_,rear_card_h,_)=measured_rear_grid(&p,card_w,card_h,gap,s,&quick.rear_bindings);
         let rear_h = if quick.extended_buttons_enabled {
-            (4 / cols) as f32 * (rear_card_h + gap) + card_h + gap
+            (4 / cols) as f32 * (rear_card_h + gap)
+                + r5_sub_geometry(&p,quick_left,0.0,card_w,card_h,gap,s,r5_sub_label(quick)).height + gap
         } else { 0.0 };
-        sets.height + 12.0 * s + toggle_h + gap + rear_h + card_h + 16.0 * s
+        sets.height + action_set_reason_galley(&p,quick,quick_width,s).map_or(0.0,|g|g.size().y+8.0*s)
+            + 12.0 * s + toggle_h + gap + rear_h + card_h + 16.0 * s
             + quick.axes.map_or(0.0,|_|overview_paint::overview_axes_height(s)
                 + overview_axis_note(&p,quick_width,s).size().y+8.0*s)
     } else { 0.0 };
@@ -1506,22 +1645,21 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
         view, left, section_w, 0.0, s,
     );
     let saved_summary_h = summary_measure.paint_rows(&p.with_clip_rect(Rect::NOTHING), &saved_rows);
+    let quick_heading=if model.quick.is_some(){t!("Quick Settings by Action Set")}else{t!("Quick Settings")};
+    let heading_galley=overview_paint::controller_label_galley(&p,quick_heading,w::font_semibold(16.0*s),
+        SpPalette::HIGH_EMPHASIS,quick_width,Align2::LEFT_TOP);
+    let quick_heading_h=(34.0*s).max(heading_galley.size().y+10.0*s);
     let bottom_layout_h = (100.0 + 44.0 * shown as f32) * s + step * quick_rows as f32
-        + target_h + saved_summary_h + actual_quick_h;
+        + target_h + saved_summary_h + actual_quick_h + quick_heading_h-34.0*s;
     overview_paint::paint_overview_shell(
         &p, view, top, &layout, bottom_layout_h, s, t!("Current Button Layout"),
     );
-    // A selected custom/community layout does not prove a game's official
-    // controller support. Offer a neutral cue only with the actual catalog
-    // action, and leave the official "no support" explanation to host data.
-    let community_hint = model.can_edit.then(|| t!("Community Layouts"));
-    let catalog_cue = community_hint.map(|_| overview_paint::community_hint_rect(&layout, s));
-    let controller_note = model.can_edit.then(|| t!("Use the gear to open controller settings."));
+    let catalog_cue = community_hint.map(|_| community);
 
     let id = model.app_id;
     let mut intent = current_layout_card(ui, focus, layout.current, catalog_cue, clip, model, s)
         .then_some(Action::ChooseLayout);
-    overview_paint::paint_overview_notes(&p, &layout, s, community_hint, controller_note);
+    overview_paint::paint_overview_notes_measured(&p, community, note, s, community_hint, controller_note);
     if model.can_view && quick_control(ui, focus, clip, view_layout_id(id), layout.inspect,
         t!("View Layout"), None, egui::Color32::from_rgb(26,159,255), false, true, s)
     { intent.get_or_insert(Action::ViewLayout); }
@@ -1541,9 +1679,8 @@ pub(in crate::bigpicture) fn draw_controller_overview_mode(
     }
 
     let mut y = top + layout.top_h + 14.0 * s;
-    paint::line(&p, pos2(quick_left, y), Align2::LEFT_TOP, t!("Quick Settings"), w::font_semibold(16.0 * s),
-        SpPalette::HIGH_EMPHASIS, quick_width);
-    y += 34.0 * s;
+    p.galley(pos2(quick_left,y),heading_galley,SpPalette::HIGH_EMPHASIS);
+    y += quick_heading_h;
     if let Some((quick, sets)) = model.quick.as_ref().zip(sets.as_ref()) {
         y = draw_overview_quick(ui, focus, clip, model, quick, sets, quick_left, quick_width, y, s, &mut intent);
     }
@@ -1876,6 +2013,7 @@ mod tests {
             quick: Some(ControllerQuickSummary {
                 extended_buttons_enabled: true,
                 rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
+                r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
                 gyro_mode: "Off", action_sets: test_action_sets(), active_action_set: Some(1), saved_layout: None, axes: None,
             }),
         };
@@ -1927,8 +2065,8 @@ mod tests {
                 assert!(labels.iter().any(|s| s.contains("Fixture layout")));
                 assert!(labels.contains(&t!("Current Button Layout")));
                 assert!(!labels.contains(&t!("Controller settings")));
-                assert!(labels.contains(&t!("Community Layouts")));
-                assert!(labels.contains(&t!("Quick Settings")));
+                assert!(labels.contains(&t!("For games without official controller support, browse Community Layouts.")));
+                assert!(labels.contains(&t!("Quick Settings by Action Set")));
                 assert!(!labels.contains(&t!("Enable Steam Input")));
                 if target.is_none() {
                     let Action::SelectActionSet(proof) = expected else { unreachable!() };
@@ -1957,6 +2095,49 @@ mod tests {
     }
 
     #[test]
+    fn w50_r5_independent_sub_geometry_and_stale_contact_guard() {
+        let ctx=egui::Context::default();
+        let view=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,1080.0));
+        let mut output=ctx.run_ui(egui::RawInput {screen_rect:Some(view),..Default::default()},|ui|{
+            for s in [1.0,1.25,1.42,1.5] {
+                let card_w=387.0*s;
+                let geometry=r5_sub_geometry(ui.painter(),10.0,20.0,card_w,64.0*s,6.0*s,s,"Add command");
+                assert!((geometry.card.width()-card_w).abs()<0.01);
+                assert!(geometry.sub.right()<geometry.gear.left());
+                assert!(geometry.card.contains_rect(geometry.sub)&&geometry.card.contains_rect(geometry.gear));
+                assert!(geometry.arrow.unwrap().right()<geometry.badge.unwrap().left());
+                assert!(geometry.badge.unwrap().right()<geometry.sub.left());
+                assert!((geometry.sub.width()-200.0*s).abs()<1.0);
+                let narrow=r5_sub_geometry(ui.painter(),10.0,20.0,120.0*s,64.0*s,6.0*s,s,
+                    "A deliberately long secondary command label that must never cover its gear");
+                assert!(narrow.sub.bottom()<narrow.gear.top());
+                assert!(narrow.sub.height()>0.0&&narrow.gear.height()>=paint::MIN_HIT_TARGET_PX);
+                assert!(narrow.height>=narrow.gear.bottom()-20.0);
+            }
+        });
+        output.textures_delta.clear();
+        let id=Id::new("r5-sub-contact");
+        let a=Id::new("old-scope");
+        let b=Id::new("new-scope");
+        let rect=Rect::from_min_size(pos2(100.0,100.0),vec2(200.0,50.0));
+        let shifted=rect.translate(vec2(20.0,0.0));
+        for (proof,card,edge,want) in [
+            (a,rect,None,false),(a,rect,Some(true),true),(b,rect,Some(false),false),
+            (b,rect,None,true),(b,rect,Some(true),true),(b,shifted,Some(false),false),
+            (b,shifted,None,true),(b,shifted,Some(true),true),(b,shifted,Some(false),true),
+        ] {
+            let events=edge.map(|pressed|vec![egui::Event::PointerButton{
+                pos:card.center(),button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE
+            }]).unwrap_or_default();
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,events,..Default::default()},|ui|{
+                let actual=rear_sub_witness(ui,id,card,view,proof,true,edge==Some(false));
+                if ui.ctx().current_pass_index()==0 {assert_eq!(actual,want);}
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn w45_long_overview_labels_keep_real_set_proofs_and_rear_order_at_150_percent() {
         use ControllerOverviewAction as Action;
         let view=Rect::from_min_size(pos2(0.0,0.0),vec2(720.0,2400.0));
@@ -1973,13 +2154,16 @@ mod tests {
             virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,observed:None,
             layout_name:&long,can_edit:true,can_view:true,can_open_input:false,can_open_calibration:false,rumble_enabled:false,
             quick:Some(ControllerQuickSummary{extended_buttons_enabled:true,rear_bindings:chords.clone(),gyro_mode:"Off",
-                action_sets:names.iter().zip(proofs).map(|(label,proof)|ActionSetPill{proof,label:label.clone()}).collect(),
+                 r5_subcommand:Some(chords[3].clone()),r5_sub_proof:Some(Id::new("long-sub-proof")),action_set_reason:None,
+                 action_sets:names.iter().zip(proofs).map(|(label,proof)|ActionSetPill{proof,label:label.clone()}).collect(),
                 active_action_set:Some(1),saved_layout:None,axes:None}),
         };
         for (id,want) in [
             (overview_action_set_id(42,Some(proofs[1])),Action::SelectActionSet(Some(proofs[1]))),
             (overview_paddle_id(42,3,false),Action::OpenPaddle(3,PaddleSource::Binding)),
             (overview_paddle_id(42,3,true),Action::OpenPaddle(3,PaddleSource::Gear)),
+            (overview_r5_subcommand_id(42),Action::OpenPaddle(3,PaddleSource::Subcommand)),
+            (overview_r5_commands_id(42),Action::OpenPaddle(3,PaddleSource::Commands)),
         ] {
             let ctx=egui::Context::default();
             let mut focus=Focus::default();
@@ -2026,6 +2210,7 @@ mod tests {
             device_preset_label: None, observed: None, layout_name: "Fixture layout",
             can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
             quick: Some(ControllerQuickSummary { extended_buttons_enabled: true, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
+                r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
                 gyro_mode: "Off", action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None, }),
         };
         for (target, expected) in [
@@ -2034,11 +2219,18 @@ mod tests {
             (overview_paddle_id(42, 3, false), Some(Action::OpenPaddle(3, PaddleSource::Binding))),
             (overview_paddle_id(42, 3, true), Some(Action::OpenPaddle(3, PaddleSource::Gear))),
             (overview_r5_commands_id(42), Some(Action::OpenPaddle(3, PaddleSource::Commands))),
+            (overview_r5_subcommand_id(42), Some(Action::OpenPaddle(3, PaddleSource::Subcommand))),
             (overview_gyro_id(42), None),
         ] {
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                focus.current = Some(target);
+                focus.begin(ui, None, false);
+                assert_eq!(draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &fixture).1,None);
+            });
+            out.textures_delta.clear();
+            let mut out=ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 focus.current = Some(target);
                 focus.begin(ui, None, true);
                 assert_eq!(draw_controller_overview(ui, &mut focus, view, 0.0, 1.0, &fixture).1, expected);
@@ -2046,6 +2238,10 @@ mod tests {
                 assert!(rect_for(0, false).right() < rect_for(1, false).left());
                 assert!(rect_for(0, false).bottom() < rect_for(2, false).top());
                 assert!(rect_for(2, false).right() < rect_for(2, true).left());
+                let sub=ui.ctx().read_response(overview_r5_subcommand_id(42)).unwrap().rect;
+                let gear=ui.ctx().read_response(overview_r5_commands_id(42)).unwrap().rect;
+                assert!(sub.right()<gear.left());
+                assert!(sub.bottom()>sub.top() && gear.right()<=rect_for(0,true).right()+1.0);
                 assert!(ui.ctx().read_response(overview_gyro_id(42)).is_none());
             });
             out.textures_delta.clear();
@@ -2064,7 +2260,8 @@ mod tests {
                 can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false,
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
                     extended_buttons_enabled: enabled, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
-                    gyro_mode: "Off", action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None,
+                    r5_subcommand: Some(t!("Add command").into()), r5_sub_proof: Some(Id::new("synthetic-r5-scope")), action_set_reason: None,
+                gyro_mode: "Off", action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None,
                 }),
             };
             let ctx = egui::Context::default();

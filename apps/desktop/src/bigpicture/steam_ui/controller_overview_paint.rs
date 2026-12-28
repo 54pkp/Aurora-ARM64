@@ -236,31 +236,24 @@ pub(crate) fn paint_overview_notes(
     controller_note: Option<&str>,
 ) {
     let (community, note) = overview_note_rects(layout, s);
+    paint_overview_notes_measured(p,community,note,s,community_hint,controller_note);
+}
+
+pub(super) fn paint_overview_notes_measured(
+    p:&Painter, community:Rect, note:Rect, s:f32,
+    community_hint:Option<&str>, controller_note:Option<&str>,
+) {
     if let Some(hint) = community_hint.filter(|text| !text.trim().is_empty()) {
         let p = p.with_clip_rect(p.clip_rect().intersect(community));
         p.rect_filled(community, CornerRadius::ZERO, COMMUNITY_STRIP);
         let pad = (11.0 * s).min(community.width() * 0.12);
-        paint::line(
-            &p,
-            pos2(community.left() + pad, community.center().y),
-            Align2::LEFT_CENTER,
-            hint,
-            w::font(12.0 * s),
-            SpPalette::GREYNEUTRAL_12,
-            (community.width() - 2.0 * pad).max(1.0),
-        );
+        paint_controller_label(&p,community.shrink2(vec2(pad,0.0)),hint,
+            w::font(12.0*s),SpPalette::GREYNEUTRAL_12,Align2::LEFT_CENTER);
     }
     if let Some(text) = controller_note.filter(|text| !text.trim().is_empty()) {
         let p = p.with_clip_rect(p.clip_rect().intersect(note));
-        paint::line(
-            &p,
-            note.left_center(),
-            Align2::LEFT_CENTER,
-            text,
-            w::font(16.0 * s),
-            SpPalette::HIGH_EMPHASIS,
-            note.width(),
-        );
+        paint_controller_label(&p,note,text,w::font(16.0*s),
+            SpPalette::HIGH_EMPHASIS,Align2::LEFT_CENTER);
     }
 }
 
