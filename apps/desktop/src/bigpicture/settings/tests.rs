@@ -649,6 +649,33 @@ fn w19_wide_selector_calibrates_but_keeps_narrow_value_and_caret_separate() {
     assert!(text.clip_rect.right() < caret.points[0].x);
 }
 
+/// The production host clears page geometry on navigation and pauses it under
+/// a foreground picker. Its first restored frame only reveals the logical
+/// opener. A fresh A/Enter on a later visible frame is the action, not the
+/// edge that entered the page or closed a previous overlay.
+fn prime_visible_settings_rows(
+    ctx: &egui::Context, bp: &mut BigPicture, screen: Rect, clip: Rect,
+    selected: Id, rows: &[(Id, Rect)],
+) {
+    bp.focus.current = Some(selected);
+    let mut out = ctx.run_ui(egui::RawInput {
+        focused: true, screen_rect: Some(screen), ..Default::default()
+    }, |ui| {
+        assert!(ui.is_enabled() && ui.is_visible());
+        bp.focus.begin(ui, None, false);
+        for &(id, rect) in rows {
+            assert!(rect.is_positive() && clip.contains_rect(rect) && ui.clip_rect().contains_rect(rect));
+            let hit = bp.focus.item(ui, id, rect, clip, Place::Bar);
+            assert!(!hit.activated, "neutral restore frame cannot activate any settings row");
+            assert_eq!(hit.focused, id == selected);
+            assert!(hit.response.as_ref().is_some_and(|r| r.enabled() && r.interact_rect == rect));
+        }
+        bp.focus.end(&[selected], selected);
+        assert_eq!(bp.focus.current, Some(selected));
+    });
+    out.textures_delta.clear();
+}
+
 #[test]
 fn steam_listed_settings_real_picker_selects_exact_option_and_discards_stale_sources() {
     use super::super::Press;
@@ -682,6 +709,9 @@ fn steam_listed_settings_real_picker_selects_exact_option_and_discards_stale_sou
                     bp.focus.current = Some(source);
                     bp.focus.begin(ui, None, presses.iter().any(|&(press, _)| press == Press::A));
                     activated = bp.focus.item(ui, source, row, screen, Place::Bar).activated;
+                    bp.focus.end(&[source], source);
+                } else {
+                    bp.focus.pause_frame();
                 }
                 paint_settings_dropdown_box(ui.painter(), settings_dropdown_box(row, 1.0, settings_dropdown_columns(row.width(), 1.0, 250.0)), labels[0], true, 1.0);
                 let action = keyed_menu_step(
@@ -704,6 +734,8 @@ fn steam_listed_settings_real_picker_selects_exact_option_and_discards_stale_sou
     };
 
     assert_eq!(settings_dropdown_box(row, 1.0, settings_dropdown_columns(row.width(), 1.0, 250.0)).width(), 250.0);
+    let (pick, _, _) = frame(&mut bp, None, 0); // present the actual root before a new Enter
+    assert!(pick.is_none() && !settings_dropdown_visible(&bp));
     let (pick, _, painted) = frame(&mut bp, Some(egui::Key::Enter), 0);
     assert!(pick.is_none() && settings_dropdown_visible(&bp));
     assert!(painted.iter().any(|text| text == labels[0]));
@@ -719,12 +751,16 @@ fn steam_listed_settings_real_picker_selects_exact_option_and_discards_stale_sou
     assert!(consumed && !settings_dropdown_open(&bp));
     assert_eq!(bp.focus.current, Some(source));
 
+    let (pick, _, _) = frame(&mut bp, None, 0);
+    assert!(pick.is_none() && !settings_dropdown_visible(&bp));
     frame(&mut bp, Some(egui::Key::Enter), 0);
     assert!(settings_dropdown_visible(&bp));
     let (pick, consumed, _) = frame(&mut bp, Some(egui::Key::Escape), 0);
     assert!(pick.is_none() && consumed && !settings_dropdown_open(&bp));
     assert_eq!(bp.focus.current, Some(source));
 
+    let (pick, _, _) = frame(&mut bp, None, 0);
+    assert!(pick.is_none() && !settings_dropdown_visible(&bp));
     frame(&mut bp, Some(egui::Key::Enter), 0);
     assert!(settings_dropdown_visible(&bp));
     let (pick, consumed, _) = frame(&mut bp, Some(egui::Key::Enter), 1);
@@ -750,7 +786,11 @@ fn virtual_storage_entry(path: &str, unique: u32, bytes: u64, shader: u64) -> St
         path: path.clone(), free_bytes: Some(80), summary: local::ContentSummary {
             games: 2, game_bytes: bytes + 7, ..Default::default()
         },
-        breakdown: Default::default(),
+        // A cached copy is not a measured volume. Supply the same bounded
+        // synthetic observed-library receipt as the real worker projection.
+        breakdown: local::storage_breakdown::LibraryStorageBreakdown {
+            library: path.clone(), free_space_bytes: Some(80), ..Default::default()
+        },
         per_game: std::collections::BTreeMap::from([(
             42, local::storage_breakdown::PerGameStorageBreakdown {
                 app_id: 42, shader_cache_bytes: shader, ..Default::default()
@@ -774,6 +814,10 @@ fn virtual_storage_root(ctx: &egui::Context, receipt: Instant) -> (BigPicture, V
         virtual_storage_entry("/synthetic/internal/Steam", 100, 10, 2),
         virtual_storage_entry("/synthetic/sd/Steam", 200, 30, 5),
     ];
+    assert!(entries.iter().all(storage_details::entry_is_observed));
+    let mut unavailable = entries[0].clone();
+    unavailable.breakdown.free_space_bytes = None;
+    assert!(storage_top_apps::project(&[unavailable]).is_empty(), "a cached copy without a measured volume remains unavailable");
     let roots = entries.iter().map(|e| e.path.clone()).collect();
     bp.settings.storage_cache = Some((receipt, entries, 0));
     let scroll = bp.scroller("rows");
@@ -819,10 +863,10 @@ fn m5_storage_top_apps_host_both_skins_keep_one_app_global_manage_and_return() {
         // The production row, event, Page stack and post-open boundary are shared.
         let previous_slot = std::cell::Cell::new(Some("previous SD copy"));
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 640.0));
-        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            bp.focus.current = Some(id);
+        let row = Rect::from_min_size(pos2(220.0, 100.0), vec2(430.0, 64.0));
+        prime_visible_settings_rows(&ctx, &mut bp, screen, screen, id, &[(id, row)]);
+        let mut output = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, true);
-            let row = Rect::from_min_size(pos2(220.0, 100.0), vec2(430.0, 64.0));
             assert!(bp.focus.item(ui, id, row, screen, Place::Bar).activated);
             assert!(open_storage_top_app_with(&mut bp, target, 1.0, |opened| {
                 assert_eq!(opened.page(), Page::GameManage(42));
@@ -876,11 +920,12 @@ fn virtual_storage_pick_second(ctx: &egui::Context, bp: &mut BigPicture, roots: 
     assert_ne!(root_id, storage_details::entry_id(&roots[0]));
     let view = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
     let mut token = Some(token);
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
-        bp.focus.current = Some(root_id);
+    let first = Rect::from_min_size(pos2(180.0, 100.0), egui::vec2(400.0, 50.0));
+    let second = first.translate(egui::vec2(0.0, 85.0));
+    prime_visible_settings_rows(ctx, bp, view, view, root_id,
+        &[(storage_details::entry_id(&roots[0]), first), (root_id, second)]);
+    let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(view), ..Default::default() }, |ui| {
         bp.focus.begin(ui, None, true);
-        let first = Rect::from_min_size(pos2(180.0, 100.0), egui::vec2(400.0, 50.0));
-        let second = first.translate(egui::vec2(0.0, 85.0));
         assert!(!bp.focus.item(ui, storage_details::entry_id(&roots[0]), first, view, Place::Bar).activated);
         assert!(bp.focus.item(ui, root_id, second, view, Place::Bar).activated);
         bp.settings.last_row_index = Some(5);
@@ -1025,12 +1070,12 @@ fn virtual_bluetooth_overview_enter(ctx: &egui::Context, bp: &mut BigPicture) {
     let entry = Id::unique(("bp-set-row", BLUETOOTH, key.as_str()));
     assert_eq!(entry, bluetooth_overview::entry_id());
     let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 680.0));
+    let row = Rect::from_min_size(pos2(220.0, 90.0), vec2(420.0, 64.0));
+    prime_visible_settings_rows(ctx, bp, screen, screen, entry, &[(entry, row)]);
     let mut output = ctx.run_ui(
-        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
         |ui| {
-            bp.focus.current = Some(entry);
             bp.focus.begin(ui, None, true);
-            let row = Rect::from_min_size(pos2(220.0, 90.0), vec2(420.0, 64.0));
             assert!(bp.focus.item(ui, entry, row, screen, Place::Bar).activated);
             assert!(enter_bluetooth_overview(bp));
         },
@@ -1315,12 +1360,13 @@ fn virtual_network_enter(ctx: &egui::Context, bp: &mut BigPicture) {
     };
     assert_eq!(key, network_details::ENTRY_KEY);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
+    let row = Rect::from_min_size(pos2(220.0, 100.0), egui::vec2(380.0, 64.0));
+    let entry = network_details::entry_id();
+    prime_visible_settings_rows(ctx, bp, screen, screen, entry, &[(entry, row)]);
     let mut output = ctx.run_ui(
-        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+        egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() },
         |ui| {
-            bp.focus.current = Some(network_details::entry_id());
             bp.focus.begin(ui, None, true);
-            let row = Rect::from_min_size(pos2(220.0, 100.0), egui::vec2(380.0, 64.0));
             let action = bp.focus.item(ui, network_details::entry_id(), row, screen, Place::Bar);
             assert!(action.activated);
             assert!(enter_network_details(bp));
@@ -1430,8 +1476,8 @@ fn virtual_position_open(ctx: &egui::Context, bp: &mut BigPicture) {
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
     let id = Id::unique(("bp-set-row", KEYBOARD, key.as_str()));
     assert_eq!(id, osk_position_dropdown::root_focus_id());
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-        bp.focus.current = Some(id);
+    prime_visible_settings_rows(ctx, bp, screen, screen, id, &[(id, rect)]);
+    let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
         bp.focus.begin(ui, None, true);
         let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
         assert!(try_open_osk_position_row(bp, ctx, &key, rect.intersect(screen).is_positive(), hit.activated));
@@ -1447,7 +1493,8 @@ fn virtual_position_frame(
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
     let mut out = ctx.run_ui(egui::RawInput { events, screen_rect: Some(screen), ..Default::default() }, |ui| {
         let frame = capture_settings_dropdown(bp, ctx, &mut presses, true, true);
-        assert!(presses.is_empty());
+        assert!(frame.blocks_background && presses.is_empty());
+        bp.focus.pause_frame();
         resolve_osk_position_dropdown(bp, ui, screen, 1.0, &frame, |prefs| writes.push(prefs.position));
     });
     out.textures_delta.clear();
@@ -1501,6 +1548,35 @@ fn virtual_next_osk_caps(ctx: &egui::Context, field_y: Option<f32>, override_y: 
     let caps = osk.rendered_key_bounds().expect("real OSK registered keycaps");
     assert!(caps.is_positive() && screen.contains_rect(caps));
     (caps, screen)
+}
+
+#[test]
+fn w46_settings_restore_frame_rejects_old_confirm_then_accepts_fresh_visible_row() {
+    let ctx = egui::Context::default();
+    let mut bp = virtual_position_host(&ctx, OskPositionMode::DockBottom);
+    let id = osk_position_dropdown::root_focus_id();
+    let rect = Rect::from_min_size(pos2(260.0, 130.0), vec2(450.0, 56.0));
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
+    bp.focus.current = Some(id);
+    // Simulate the incoming page's old confirm and then an independent fresh
+    // confirm. The real focus and picker gates, not a mocked Hit, decide.
+    for fresh in [false, true] {
+        let mut out = ctx.run_ui(egui::RawInput {
+            focused: true, screen_rect: Some(screen), ..Default::default()
+        }, |ui| {
+            bp.focus.begin(ui, None, true);
+            let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
+            assert!(hit.focused);
+            assert_eq!(hit.activated, fresh);
+            assert_eq!(try_open_osk_position_row(&mut bp, &ctx, osk_position_dropdown::ROW_KEY,
+                rect.intersect(screen).is_positive(), hit.activated), fresh);
+            assert_eq!(settings_dropdown_visible(&bp), fresh);
+            bp.focus.end(&[id], id);
+        });
+        out.textures_delta.clear();
+    }
+    assert_eq!(bp.settings.osk_prefs.position, OskPositionMode::DockBottom);
+    assert_eq!(bp.focus.current, Some(id));
 }
 
 #[test]
@@ -1585,8 +1661,8 @@ fn virtual_osk_theme_open(ctx: &egui::Context, bp: &mut BigPicture) {
     let rect = Rect::from_min_size(pos2(260.0, 130.0), vec2(450.0, 56.0));
     let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 740.0));
     let id = osk_position_dropdown::theme_root_focus_id();
-    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-        bp.focus.current = Some(id);
+    prime_visible_settings_rows(ctx, bp, screen, screen, id, &[(id, rect)]);
+    let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
         bp.focus.begin(ui, None, true);
         let hit = bp.focus.item(ui, id, rect, screen, Place::Bar);
         assert!(try_open_osk_theme_row(bp, ctx, &key, rect.intersect(screen).is_positive(), hit.activated));
@@ -1604,6 +1680,7 @@ fn virtual_osk_theme_frame(
     let mut out = ctx.run_ui(egui::RawInput { events, focused, screen_rect: Some(screen), ..Default::default() }, |ui| {
         let frame = capture_settings_dropdown(bp, ctx, &mut presses, true, focused);
         assert!(frame.blocks_background && presses.is_empty());
+        bp.focus.pause_frame();
         resolve_osk_theme_dropdown(bp, ui, screen, 1.0, &frame, |prefs| writes.push(prefs.theme));
     });
     out.textures_delta.clear();
@@ -1665,6 +1742,7 @@ impl W17OskPicker {
             let should_block_confirm = presses.iter().any(|&(p, _)| matches!(p, Press::Move(_)));
             let frame = capture_settings_dropdown(bp, ctx, &mut presses, true, focused);
             assert!(frame.blocks_background && presses.is_empty(), "{self:?}: no parent input leak");
+            bp.focus.pause_frame();
             if should_block_confirm && settings_dropdown_open(bp) {
                 assert!(frame.raw_move && !frame.confirm, "{self:?}: original batch owns Move");
             }
@@ -2002,6 +2080,7 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
                         assert!(opened && settings_dropdown_visible(bp), "{case:?}: picker owns opening frame");
                     } else {
                         assert!(input.blocks_background && presses.is_empty(), "{case:?}: no keys leak");
+                        bp.focus.pause_frame();
                     }
                     assert_eq!(
                         draw_settings_dropdown_host(
@@ -2069,6 +2148,8 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
             }
         };
 
+        let root_rect = Rect::from_min_size(pos2(420.0, 125.0), vec2(450.0, 56.0));
+        prime_visible_settings_rows(&ctx, &mut bp, viewport, modal_screen, root, &[(root, root_rect)]);
         frame(&mut bp, Some(egui::Key::Enter), true, true);
         let entry = selected_rect(&frame(&mut bp, None, false, true), from, 0.35, 0.0); // actual entrance
         let settled = selected_rect(&frame(&mut bp, None, false, true), from, 1.0, 1.0);
@@ -2086,6 +2167,8 @@ fn m5_settings_picker_host_paints_both_keyboard_lists_and_routes_real_keyboard_f
         assert_eq!(bp.settings.osk_prefs.theme, OskThemePreset::SteamDeckDefault);
         assert_eq!(current_active_skin(&ctx, &mut bp.settings), ActiveSkin::SteamGameMode);
 
+        let root_rect = Rect::from_min_size(pos2(420.0, 125.0), vec2(450.0, 56.0));
+        prime_visible_settings_rows(&ctx, &mut bp, viewport, modal_screen, root, &[(root, root_rect)]);
         frame(&mut bp, Some(egui::Key::Enter), true, true);
         let entry = selected_rect(&frame(&mut bp, None, false, true), from, 0.35, 0.0);
         let settled = selected_rect(&frame(&mut bp, None, false, true), from, 1.0, 1.0);
