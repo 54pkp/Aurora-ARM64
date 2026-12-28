@@ -8,7 +8,7 @@ mod tests;
 
 use super::{Act, BigPicture, CONTROLLER, ChoiceChange, Page, Row, current_controller_panel, choice, keyed_menu_step, menu_step, step_act};
 use crate::bigpicture::{Playback, input::Press};
-use super::pad_details::{addressable, controller_label, is_sysfs};
+use super::pad_details::{addressable, controller_label, controller_test_row_key, is_sysfs};
 use super::controller_wizard::MotionFailure;
 use client::pads::{apply_gyro_calibration, gyro_calibration_snapshot, GyroCalibrationScope,
     GyroActivationCapabilities, GyroActivationCapability, GyroActivationReceipt};
@@ -1394,7 +1394,7 @@ impl TestRequest {
         item: &DetectedController, origin: TestOrigin,
         detail_visit: Option<super::controller::DeviceDetailTestVisit>,
     ) -> Self {
-        let key = test_input_key(item);
+        let key = controller_test_row_key(item);
         Self {
             pad: Device::from(item),
             transport: item.connection,
@@ -1408,10 +1408,6 @@ impl TestRequest {
     pub(super) fn display_name(&self) -> &str {
         &self.display_name
     }
-}
-
-fn test_input_key(item: &DetectedController) -> String {
-    format!("ctrl-test-{}", item.id.trim())
 }
 
 fn activate_with(
@@ -1492,7 +1488,7 @@ pub(super) fn device_rows(
                     value: (if is_sysfs(item.backend) { t!("No permissions") } else { t!("Input unavailable") }).into(),
                 };
             }
-            let key = test_input_key(item);
+            let key = controller_test_row_key(item);
             let request = TestRequest::for_pad(item, origin, None);
             Row::Button {
                 key,
@@ -2508,7 +2504,8 @@ mod selection_tests {
             Row::Button { key, .. } => Some(key.as_str()),
             _ => None,
         }).collect();
-        assert_eq!(keys, ["ctrl-test-ok-1"]);
+        let expected = controller_test_row_key(&snapshot.controllers[4]);
+        assert_eq!(keys, [expected.as_str()]);
     }
 
     #[test]

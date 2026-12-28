@@ -1916,16 +1916,18 @@ mod ui_w06_settings_controller {
     fn w36_selected_calibration_input_rows_keep_only_the_matching_key() {
         let bp = fixture_page();
         let mut snapshot = client::DetectionSnapshot { controllers: vec![fixture_pad("a"), fixture_pad("b")], ..Default::default() };
+        let key_a = pad_details::controller_test_row_key(&snapshot.controllers[0]);
+        let key_b = pad_details::controller_test_row_key(&snapshot.controllers[1]);
         let rows = selected_calibration_inputs(pad_test::device_rows(&bp, &snapshot,
-            pad_test::TestOrigin::CalibrationReadOnly), "ctrl-test-b");
-        assert!(matches!(rows.as_slice(), [Row::Button {key, act: Act::TestController(_), ..}] if key == "ctrl-test-b"));
+            pad_test::TestOrigin::CalibrationReadOnly), &key_b);
+        assert!(matches!(rows.as_slice(), [Row::Button {key, act: Act::TestController(_), ..}] if key == &key_b));
         // A duplicate ID in the full roster must remain unaddressable.
         snapshot.controllers.push(fixture_pad("b"));
         let rows = calibration_rows_with_inputs(selected_calibration_inputs(pad_test::device_rows(&bp, &snapshot,
-            pad_test::TestOrigin::CalibrationReadOnly), "ctrl-test-b"));
+            pad_test::TestOrigin::CalibrationReadOnly), &key_b));
         assert!(rows.iter().any(|row| matches!(row, Row::Info {label,value}
             if label == t!("Test Device Inputs") && value == t!("Input unavailable"))));
-        assert!(!rows.iter().any(|row| matches!(row, Row::Button {key,..} if key == "ctrl-test-a" || key == "ctrl-test-b")));
+        assert!(!rows.iter().any(|row| matches!(row, Row::Button {key,..} if key == &key_a || key == &key_b)));
     }
 
     #[test]

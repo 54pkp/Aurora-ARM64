@@ -469,7 +469,8 @@ fn motion_reason_variants_render_within_bounds_at_handheld_and_docked_sizes() {
 fn stale_or_interrupted_disconnect_exit_restores_refresh_focus() {
     let ctx = context();
     let refresh_id = Some(Id::unique(("bp-set-row", CONTROLLER, "ctrl-refresh".to_string())));
-    let stale_row = Some(Id::unique(("bp-set-row", CONTROLLER, "ctrl-test-gone".to_string())));
+    let stale_key = controller_test_row_key(&pad("gone", 0));
+    let stale_row = Some(Id::unique(("bp-set-row", CONTROLLER, stale_key.as_str())));
 
     let render = |bp: &mut BigPicture, presses: &[(Press, bool)]| {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
@@ -622,15 +623,19 @@ fn calibration_visit(ctx: &Context, bp: &mut BigPicture, snapshot: &DetectionSna
         apply_controller_calibration_transition, controller_calibration_rows, open_controller_calibration,
         controller_calibration_row_id, settings_rows_for_skin,
     };
+    let selected_key = controller_test_row_key(&pad("selected", 0));
+    let mut sysfs = pad("sysfs", 0);
+    sysfs.backend = "sysfs";
+    let sysfs_key = controller_test_row_key(&sysfs);
     let legacy_keys = device_rows(bp, snapshot, TestOrigin::ExistingRoot);
     assert!(legacy_keys.iter().any(|row| matches!(row,
         Row::Button { key, act: Act::TestController(request), .. }
-        if key == "ctrl-test-selected" && request.origin == TestOrigin::ExistingRoot)));
+        if key == &selected_key && request.origin == TestOrigin::ExistingRoot)));
     let original_skin = settings_rows_for_skin(bp, legacy_keys, false);
     assert!(!original_skin.iter().any(|row| matches!(row,
         Row::Button { key, .. } if key == CONTROLLER_CALIBRATION_ENTRY)));
     let mut root = settings_rows_for_skin(bp, original_skin, true);
-    assert!(root.iter().any(|row| matches!(row, Row::Button { key, .. } if key == "ctrl-test-selected")));
+    assert!(root.iter().any(|row| matches!(row, Row::Button { key, .. } if key == &selected_key)));
     let i = root.iter().position(|row| matches!(row, Row::Button { key, .. } if key == CONTROLLER_CALIBRATION_ENTRY)).unwrap();
     activate_real_calibration_row(ctx, bp, root.remove(i), |bp, act| {
         assert!(matches!(act, Act::OpenControllerCalibration));
@@ -641,8 +646,8 @@ fn calibration_visit(ctx: &Context, bp: &mut BigPicture, snapshot: &DetectionSna
     let mut rows = controller_calibration_rows(bp, snapshot);
     assert!(matches!(rows.first(), Some(Row::Button { act: Act::BackControllerCalibration, .. })));
     assert!(rows.iter().any(|row| matches!(row, Row::Button { key, .. } if key == "ctrl-refresh")));
-    assert!(!rows.iter().any(|row| matches!(row, Row::Button { key, .. } if key == "ctrl-test-sysfs")));
-    let i = rows.iter().position(|row| matches!(row, Row::Button { key, .. } if key == "ctrl-test-selected")).unwrap();
+    assert!(!rows.iter().any(|row| matches!(row, Row::Button { key, .. } if key == &sysfs_key)));
+    let i = rows.iter().position(|row| matches!(row, Row::Button { key, .. } if key == &selected_key)).unwrap();
     rows.remove(i)
 }
 
@@ -737,7 +742,8 @@ fn m5_calibration_test_routes_real_selected_row_through_hold_release_and_parent_
         calibration_modal(&ctx, &mut bp, &[], swap, at(2240));
         assert!(bp.settings.input_test.is_none());
         assert!(controller_calibration_active(&bp));
-        assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-test-selected")));
+        let selected_key = controller_test_row_key(&pad("selected", 0));
+        assert_eq!(bp.focus.current, Some(controller_calibration_row_id(&selected_key)));
 
         bp.back(1.0); // unified input/footer Back consumes only Calibration
         assert_eq!(bp.page(), Page::Settings);
@@ -1051,6 +1057,13 @@ fn details_read_only_retains_visit_and_back_restores_original_input_row() {
     let mut bp = calibration_root(&ctx);
     let pads = frame(vec![pad("other", 0), pad("selected", 0)]);
     let (request, visit) = detail_test_fixture(&mut bp, &ctx, &pads, &pads.controllers[1], None);
+    let key = controller_test_row_key(&pads.controllers[1]);
+    let focus = controller_calibration_row_id(&key);
+    assert_eq!(request.row_id, focus);
+    assert_eq!(request.pad.id, "selected", "UI focus IDs are not reader IDs");
+    let mut same_reader_other_transport = pads.controllers[1].clone();
+    same_reader_other_transport.connection = ConnectionKind::Wireless;
+    assert_ne!(focus, controller_calibration_row_id(&controller_test_row_key(&same_reader_other_transport)));
     assert!(current_controller_panel(&bp).is_none(), "direct Details is not Tests");
     assert!(activate_with(&mut bp, &ctx, request, || pads, inert_calibration_reader));
     assert!(!consume_active_settings_back(&mut bp));
@@ -1072,7 +1085,7 @@ fn details_read_only_retains_visit_and_back_restores_original_input_row() {
     calibration_modal(&ctx, &mut bp, &[], false, released + QUIET);
     assert!(bp.settings.input_test.is_none());
     assert!(visit.matches_host(&bp, &ctx));
-    assert_eq!(bp.focus.current, Some(controller_calibration_row_id("ctrl-test-selected")));
+    assert_eq!(bp.focus.current, Some(focus));
 }
 
 #[test]
