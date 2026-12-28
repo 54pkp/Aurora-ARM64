@@ -204,6 +204,20 @@ fn launcher_controller_overview_title(
         .then(|| t!("Controller settings"))
 }
 
+// A real read-only visit has no registered overview gear, and must not
+// borrow one from a previous paint or expose the underlying controls.
+fn launcher_controller_view_title(
+    page: &Page, group: SteamHeaderGroup, launcher_root: bool, view_active: bool,
+) -> Option<&'static str> {
+    (launcher_root && view_active && matches!(page, Page::Controller(_))
+        && group == (SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::Native }))
+        .then(|| t!("Controller settings"))
+}
+
+pub(in crate::bigpicture) fn paint_controller_view_background(p: &Painter, screen: Rect) {
+    p.rect_filled(screen, 0.0, SpPalette::GREYNEUTRAL_2);
+}
+
 /// A browser document and an explicit title are inputs, not aliases for the route name.
 /// Native Store/Community are not WebViews. No native route sets a document title here.
 fn re5_left(page: &Page, group: SteamHeaderGroup, signed_in: bool, browser: bool, title: Option<&str>) -> Re5Left {
@@ -1130,7 +1144,8 @@ fn footer_action_scope(bp: &BigPicture, ctx: &egui::Context) -> FooterScope {
         bp.library_filter_drawer.is_some(), bp.cloud_conflict.is_open(), bp.activate_product.is_open(),
         bp.pin_modal_open(), bp.shortcut_picker.is_some(), bp.launch_dialog,
         super::super::settings::settings_dropdown_visible(bp), bp.osk_open(), bp.guide_chord_sheet,
-        bp.is_lock_screen_active(), super::super::system::power::critical_countdown_rect(ctx).is_some()];
+        bp.is_lock_screen_active(), super::super::system::power::critical_countdown_rect(ctx).is_some(),
+        bp.controller_view_chrome_active()];
     let flags = owners.into_iter().enumerate().fold(0, |mask, (bit, set)| mask | ((set as u16) << bit));
     let mut qam_scope = None;
     let (focus,sublayer) = if let Some(gear) = &bp.game_gear_menu {
@@ -2032,6 +2047,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         bp.settings.gap2_session_clock()
     } else { None }.unwrap_or_else(|| bp.sys_status.clock.clone());
     let interactive = ui.is_enabled() && ui.is_visible()
+        && !bp.controller_view_chrome_active()
         && !matches!(initial_group, SteamHeaderGroup::OverlaySuppressed { .. });
     let unread = f.app.state.notification_badge();
     // Scoped current-user data only: never show another scanned profile's VAC status,
@@ -2074,9 +2090,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let frame_time = f.now;
     let launcher_root = steam_skin && !bp.in_game()
         && frame_ctx.viewport_id() == egui::ViewportId::ROOT;
-    let initial_title = launcher_controller_overview_title(
+    let initial_title = launcher_controller_view_title(
+        &route_page, initial_group, launcher_root, bp.controller_view_chrome_active(),
+    ).or_else(|| launcher_controller_overview_title(
         &route_page, initial_group, launcher_root, &bp.focus,
-    );
+    ));
     let frame_layout = |page: &Page, group, overview_title: Option<&str>| {
         let reason_width = header_reason_width(&frame_ctx, group, shell_label.as_deref(), chrome_s);
         let left = if overview_title.is_some() {
@@ -2329,10 +2347,10 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
     let suppressed = matches!(group, SteamHeaderGroup::OverlaySuppressed { .. });
     let mut appearance = appearance_for_header_group(group, &page, high_contrast);
-    let page_title = launcher_controller_overview_title(
-        &page, group, steam_skin && !bp.in_game() && frame_ctx.viewport_id() == egui::ViewportId::ROOT,
-        &bp.focus,
-    );
+    let launcher_root = steam_skin && !bp.in_game() && frame_ctx.viewport_id() == egui::ViewportId::ROOT;
+    let page_title = launcher_controller_view_title(
+        &page, group, launcher_root, bp.controller_view_chrome_active(),
+    ).or_else(|| launcher_controller_overview_title(&page, group, launcher_root, &bp.focus));
     let paint_layout = if page == route_page && group == initial_group && page_title == initial_title
         && bp.search_osk_open == search_open_before {
         layout
@@ -2825,6 +2843,28 @@ fn dropdown_footer_prompts(hints: &[(Press, String)], actual_picker: bool) -> Op
         .then(|| [(Press::A, t!("Select").to_owned()), hints[0].clone()])
 }
 
+pub(in crate::bigpicture) fn controller_view_footer_available(bp: &BigPicture, ui: &Ui) -> bool {
+    bp.controller_view_chrome_active()
+        && !footer_cover_owns_input(bp, ui.ctx())
+        && !bp.launch_modal_owns_input()
+        && !super::super::settings::quick_chat_host::fenced(ui.ctx())
+        && active_overlay_kind(bp, ui, &bp.page()) == SteamOverlayKind::None
+}
+
+fn controller_view_footer_prompts() -> [(Press, String); 2] {
+    // F6/F7 and context-sensitive LB/RB are displayed by the actual body.
+    // There is no Guide/Menu route in this view.
+    [(Press::A, t!("Select").into()), (Press::B, t!("Back").into())]
+}
+
+pub(in crate::bigpicture) fn draw_controller_view_footer(
+    bp: &mut BigPicture, ui: &mut Ui, s: f32, screen: Rect, pad_mode: bool, now: f64,
+) {
+    if controller_view_footer_available(bp, ui) {
+        draw_footer_items(bp, ui, s, screen, pad_mode, now, &controller_view_footer_prompts());
+    }
+}
+
 pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, screen: Rect) {
     let hints_mode = f.app.prefs.bigpicture_hints;
     let drawer_open =
@@ -3081,7 +3121,10 @@ pub(crate) fn draw_footer_items(
         // The picker accepts physical Select through its own current focus
         // and batch. This root chrome has no option identity or presentation
         // receipt, so its informational A glyph must not synthesize a click.
-        if picker_prompts.is_some() && *press == Press::A { continue; }
+        // The controller view's focus/phase-bound body also owns Select.
+        // Its A glyph is informational; direct row touch remains available.
+        if (picker_prompts.is_some() || controller_view_footer_available(bp, ui))
+            && *press == Press::A { continue; }
         // The D-pad badge indicates direction(s). A single footer click
         // cannot choose left vs right or acquire an audio route ticket.
         // The actual slider track retains its native pointer interaction.
@@ -4123,6 +4166,64 @@ mod tests {
             focus.begin(ui, None, false);
             assert_eq!(launcher_controller_overview_title(&page, group, true, &focus), None);
         }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w50_controller_view_chrome_is_scoped_and_paints_solid_without_art() {
+        let page = Page::Controller(42);
+        let group = SteamHeaderGroup::for_route(&page);
+        assert_eq!(launcher_controller_view_title(&page, group, true, true),
+            Some(t!("Controller settings")));
+        assert_eq!(launcher_controller_view_title(&page, group, true, false), None);
+        assert_eq!(launcher_controller_view_title(&page, group, false, true), None);
+        assert_eq!(launcher_controller_view_title(&Page::Settings, group, true, true), None);
+        for backdrop in [SteamOverlayBackdrop::LeftMenuScrim, SteamOverlayBackdrop::QamPassThrough,
+            SteamOverlayBackdrop::ModalPassThrough] {
+            assert_eq!(launcher_controller_view_title(&page,
+                SteamHeaderGroup::OverlaySuppressed { backdrop }, true, true), None);
+        }
+        assert_eq!(launcher_controller_view_title(&page, SteamHeaderGroup::Hidden, true, true), None);
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let hints = controller_view_footer_prompts();
+        assert_eq!(hints[0].0, Press::A);
+        assert_eq!(hints[1].0, Press::B);
+        assert_eq!(SteamGlyph::from_press(hints[0].0, GlyphFamily::Keyboard), SteamGlyph::KeyCap("Enter"));
+        assert_eq!(SteamGlyph::from_press(hints[1].0, GlyphFamily::Keyboard), SteamGlyph::KeyCap("Esc"));
+        for scale in [1.0, 1.25, 1.5] {
+            let screen = Rect::from_min_size(pos2(8.0, 11.0), vec2(1280.0, 720.0));
+            let top = re5_header_layout_with_reason(screen, scale, Re5Left::ControllerTitle,
+                Re5Indicators::default(), false, None);
+            let bar = launcher_footer_rect(screen, 58.0 * scale);
+            let mut status = sample_top_state();
+            status.page_title = launcher_controller_view_title(&page, group, true, true);
+            let family = GlyphFamily::Xbox;
+            let prompts = [
+                FooterPrompt { glyph: SteamGlyph::from_press(hints[0].0, family), label: &hints[0].1,
+                    align_left:false, flashed:false, hint_index:0 },
+                FooterPrompt { glyph: SteamGlyph::from_press(hints[1].0, family), label: &hints[1].1,
+                    align_left:false, flashed:false, hint_index:1 },
+            ];
+            let mut hits = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen), ..Default::default() }, |ui| {
+                paint_controller_view_background(ui.painter(), screen);
+                paint_top_bar_with_home_marks(ui.painter(), &top, &status,
+                    appearance_for_header_group(group, &page, false), None);
+                hits = paint_footer_chrome_for_home(ui.painter(), bar, &prompts, family,
+                    scale, false, false, None);
+            });
+            out.textures_delta.clear();
+            assert_eq!(hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [0, 1]);
+            assert!(hits.iter().all(|(_, rect)| bar.contains_rect(*rect)));
+            assert!(!hits[0].1.intersects(hits[1].1));
+            let shapes = collect_shapes(&out.shapes);
+            assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+                if r.rect == screen && r.fill == SpPalette::GREYNEUTRAL_2)));
+            assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+                if r.rect == bar && r.fill == SpPalette::BAR_TRANSLUCENT_BG)));
+            assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+                if r.rect == top.bar_rect && r.fill == SpPalette::BAR_TRANSLUCENT_BG)));
+        }
     }
 
     #[test]

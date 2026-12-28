@@ -6862,7 +6862,43 @@ impl Frame<'_> {
     }
 }
 
+// The preview/editor share Page::Controller, but only an actual read-only
+// layout visit (or its retiring frame) owns this dedicated chrome.
+fn controller_view_chrome_scope(page: &Page, steam_active: bool, view: bool) -> bool {
+    steam_active && view && matches!(page, Page::Controller(_))
+}
+
+#[test]
+fn w50_controller_view_chrome_does_not_follow_the_parent_or_template() {
+    let page = Page::Controller(42);
+    assert!(controller_view_chrome_scope(&page, true, true));
+    // Actual view closed/retired; a preview, overview or editor is on the
+    // same route but has no actual controller-view witness.
+    assert!(!controller_view_chrome_scope(&page, true, false));
+    assert!(!controller_view_chrome_scope(&page, false, true));
+    for other in [Page::Settings, Page::Game(42), Page::ControllerCalibration(7,42)] {
+        assert!(!controller_view_chrome_scope(&other, true, true));
+    }
+}
+
 impl BigPicture {
+    pub(in crate::bigpicture) fn controller_view_chrome_active(&self) -> bool {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        let open = screens::controller_view::is_open(self);
+        #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+        let open = false;
+        controller_view_chrome_scope(&self.page(), self.active && self.is_steam_skin(), open)
+    }
+
+    fn controller_view_chrome_frame(&self, ctx: &egui::Context) -> bool {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        let retiring = screens::controller_view::transition_frame(self, ctx);
+        #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+        let retiring = { let _ = ctx; false };
+        self.controller_view_chrome_active()
+            || controller_view_chrome_scope(&self.page(), self.active && self.is_steam_skin(), retiring)
+    }
+
     /// Returns `true` when `ActiveSkin::SteamGameMode` is active.
     pub(crate) fn is_steam_skin(&self) -> bool {
         self.skin.active_skin().is_steam_game_mode()
@@ -8763,8 +8799,10 @@ impl BigPicture {
             None
         };
         steam_ui::chrome::publish_root_launcher_geometry(&ctx, screen, chrome_mode, picture_scale);
+        let controller_layout_chrome_frame = self.controller_view_chrome_frame(&ctx);
         let top_h = if steam_skin {
-            steam_ui::chrome::reserved_header_height(self, ui, screen, s, view_layout_frame)
+            steam_ui::chrome::reserved_header_height(self, ui, screen, s,
+                view_layout_frame && !controller_layout_chrome_frame)
         } else {
             (98.0 * s).min(screen.height() * 0.32).max(0.0)
         };
@@ -9156,7 +9194,13 @@ impl BigPicture {
             || screens::controller_templates_preview::is_open(self);
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_live = false;
-        let draw_header = self.bar_hide < 0.99 && !view_layout_frame && !view_layout_live;
+        let controller_layout_chrome_live = self.controller_view_chrome_active();
+        // Reserve, backdrop and chrome must refer to the same painted visit.
+        // A view opened during body paint gets its own bars on the next pass;
+        // a closed/revoked view cannot reactivate its parent's chrome now.
+        let controller_layout_bars = controller_layout_chrome_frame && controller_layout_chrome_live;
+        let draw_header = self.bar_hide < 0.99
+            && (controller_layout_bars || (!controller_layout_chrome_frame && !view_layout_frame && !view_layout_live));
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
         {
             // Body rendering can navigate, change login or open another modal.
@@ -9172,7 +9216,11 @@ impl BigPicture {
         }
         if draw_header {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
-            if overlay_blocks_bg {
+            if controller_layout_bars {
+                // Real current status ink, no new header targets during the
+                // read-only layout visit, including pointer, B and modal edges.
+                disable_top_level_ui(&mut bar_ui);
+            } else if overlay_blocks_bg {
                 bar_ui.disable();
             } else if restoring_controller_parent || top_input.pointer
                 || steam_ui::game_menus::private_beta_input_fenced(&ctx)
@@ -9578,12 +9626,27 @@ impl BigPicture {
                 },
             ) {
                 self.sync_skin_with_ctx(&ctx);
-            } else if view_layout_live && !drawer_open && !conflict_open && !activate_open && !pin_open {
+            } else if steam_ui::chrome::controller_view_footer_available(self, &hint_ui) {
+                if controller_layout_bars {
+                    if view_layout_transition { disable_top_level_ui(&mut hint_ui); }
+                    let pad_mode = self.effective_pad_mode(hints) && !self.gap6_keyboard_hints(hints);
+                    steam_ui::chrome::draw_controller_view_footer(
+                        self, &mut hint_ui, s, screen, pad_mode, now,
+                    );
+                } else {
+                    ctx.request_repaint();
+                }
+            } else if view_layout_live && !controller_layout_chrome_live
+                && !drawer_open && !conflict_open && !activate_open && !pin_open {
+                // Existing template preview remains its own B-only rail.
                 let pad_mode = self.effective_pad_mode(f.app.prefs.bigpicture_hints);
                 steam_ui::chrome::draw_footer_items(
                     self, &mut hint_ui, s, screen, pad_mode, now, &[(Press::B, t!("Back").into())],
                 );
-            } else if !view_layout_frame {
+            } else if !view_layout_frame
+                && (!controller_layout_chrome_frame || controller_layout_chrome_live) {
+                // An existing modal/overlay owns its own footer while the
+                // layout is covered; only the retiring layout's parent is fenced.
                 if settings_dropdown_frame.blocks_background {
                     hint_ui.disable();
                 }
@@ -9759,6 +9822,12 @@ impl BigPicture {
         let (t, _s, now) = (&f.t, f.s, f.now);
         let screen = ui.max_rect();
         let p = ui.painter().clone();
+        if self.controller_view_chrome_frame(ui.ctx()) {
+            // Do not sample or dim the old Hero at all. The normal art cache
+            // remains untouched and can resume when the parent is restored.
+            steam_ui::chrome::paint_controller_view_background(&p, screen);
+            return;
+        }
         self.paint_backdrop(ui, t, screen);
         if !self.is_steam_skin() || self.page() != Page::Tab(Tab::Home) {
             if let Some(uri) = self.home_backdrop.take() {
