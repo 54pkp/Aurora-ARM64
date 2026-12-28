@@ -2699,17 +2699,13 @@ impl TrimReviewKey {
             && ClipTrimRange::checked(i64::from(self.range.start_secs),
                 i64::from(self.range.end_secs), self.total).is_some()
     }
-    fn points_ms(&self) -> (u64,u64) {
-        // End is exclusive. Preview the last interior point, never request a
-        // frame at EOF then silently substitute a frame from the beginning.
-        (u64::from(self.range.start_secs)*1000,
-         u64::from(self.range.end_secs)*1000 - 100)
+    #[cfg(test)]
+    fn bounds_ms(&self) -> (u64,u64) {
+        (u64::from(self.range.start_secs)*1000,u64::from(self.range.end_secs)*1000)
     }
 }
 
 static TRIM_PREVIEW_BUSY: AtomicBool = AtomicBool::new(false);
-
-fn seek_seconds(ms:u64)->String { format!("{}.{:03}", ms/1000,ms%1000) }
 
 fn pinned_trim_source(key:&TrimReviewKey) -> Result<File,&'static str> {
     use std::os::unix::fs::MetadataExt;
@@ -2725,22 +2721,22 @@ fn pinned_trim_source(key:&TrimReviewKey) -> Result<File,&'static str> {
     Ok(opened)
 }
 
-fn trim_seek_command(ffmpeg:&Path, source:File, point_ms:u64, out:File) -> std::process::Command {
+fn trim_seek_command(ffmpeg:&Path, source:File, frame:usize, out:File) -> std::process::Command {
     use std::process::Stdio;
     let mut cmd=recording::media_command(ffmpeg);
-    // The descriptor, not an untrusted/replaced pathname, is the sole input.
-    // FFmpeg's accurate seek on transcoding decodes to the requested timestamp.
-    // No audio decoding/output, playback, external protocol or first-frame fallback.
+    // Decode the exact presentation ordinal selected from v:0 on the same
+    // stamped input; no keyframe seek, guessed fps or end-minus-100ms.
+    let filter=format!("trim=start_frame={}:end_frame={},scale=480:270:force_original_aspect_ratio=decrease",
+        frame,frame.saturating_add(1));
     cmd.args(["-nostdin","-hide_banner","-loglevel","error","-xerror","-protocol_whitelist","file",
-        "-format_whitelist","mov,mp4,m4a,3gp,3g2,mj2,matroska,webm","-ss",&seek_seconds(point_ms),
-        "-accurate_seek","-i","/proc/self/fd/0","-map","0:v:0","-an","-sn","-dn","-frames:v","1",
-        "-vf","scale=480:270:force_original_aspect_ratio=decrease","-c:v","mjpeg",
-        "-q:v","4","-fs","2097152","-f","image2pipe","pipe:1"])
+        "-format_whitelist","mov,mp4,m4a,3gp,3g2,mj2,matroska,webm","-i","/proc/self/fd/0",
+        "-map","0:v:0","-an","-sn","-dn","-frames:v","1","-vf",&filter,"-fps_mode","passthrough",
+        "-c:v","mjpeg","-q:v","4","-fs","2097152","-f","image2pipe","pipe:1"])
         .stdin(source).stdout(out).stderr(Stdio::null());
     cmd
 }
 
-fn seek_trim_frame(key:&TrimReviewKey, ffmpeg:&Path, point_ms:u64, cancel:&AtomicBool)
+fn seek_trim_frame(key:&TrimReviewKey, ffmpeg:&Path, frame:usize, cancel:&AtomicBool)
     -> Result<egui::ColorImage,&'static str>
 {
     use std::io::{Seek,SeekFrom};
@@ -2751,9 +2747,9 @@ fn seek_trim_frame(key:&TrimReviewKey, ffmpeg:&Path, point_ms:u64, cancel:&Atomi
     {return Err(t!("Clip source changed before export"));}
     let mut output=tempfile::tempfile().map_err(|_|t!("This video can't be played"))?;
     let writer=output.try_clone().map_err(|_|t!("This video can't be played"))?;
-    let mut child=ClipChild::spawn(trim_seek_command(ffmpeg,source,point_ms,writer))
+    let mut child=ClipChild::spawn(trim_seek_command(ffmpeg,source,frame,writer))
         .map_err(|_|t!("This video can't be played"))?;
-    let deadline=std::time::Instant::now()+Duration::from_secs(5);
+    let deadline=std::time::Instant::now()+Duration::from_secs(45);
     let status=loop {
         if cancel.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
             let _=child.finish(); return Err(t!("This video can't be played"));
@@ -2774,7 +2770,7 @@ fn seek_trim_frame(key:&TrimReviewKey, ffmpeg:&Path, point_ms:u64, cancel:&Atomi
     Ok(image)
 }
 
-type TrimFrames = (egui::ColorImage,egui::ColorImage);
+type TrimFrames = (egui::ColorImage,egui::ColorImage,[i64;2]);
 struct PendingTrimReview {
     key:TrimReviewKey,
     cancel:Arc<AtomicBool>,
@@ -2785,7 +2781,7 @@ impl Drop for PendingTrimReview {
 }
 enum TrimReview {
     Pending(PendingTrimReview),
-    Ready { key:TrimReviewKey, start:egui::TextureHandle, end:egui::TextureHandle },
+    Ready { key:TrimReviewKey, start:egui::TextureHandle, end:egui::TextureHandle, pts_us:[i64;2] },
     Failed { key:TrimReviewKey, message:&'static str },
 }
 impl TrimReview {
@@ -4095,7 +4091,7 @@ impl Gallery {
                 Err(oneshot::error::TryRecvError::Closed)=>Err(t!("This video can't be played")),
             };
             self.trim_review=Some(match outcome {
-                Ok((a,b)) if key.current()=>TrimReview::Ready{key,
+                Ok((a,b,pts_us)) if key.current()=>TrimReview::Ready{key,pts_us,
                     start:ctx.load_texture("trim-start-frame",a,egui::TextureOptions::LINEAR),
                     end:ctx.load_texture("trim-end-frame",b,egui::TextureOptions::LINEAR)},
                 Ok(_)=>TrimReview::Failed{key,message:t!("Clip source changed before export")},
@@ -4119,11 +4115,14 @@ impl Gallery {
                     return Err(t!("This video can't be played"));
                 }
                 let ffmpeg=recording::ffmpeg_binary().ok_or(t!("Clip export requires ffmpeg"))?;
-                let (start,end)=worker_key.points_ms();
-                let a=seek_trim_frame(&worker_key,&ffmpeg,start,&worker_cancel)?;
+                let input=pinned_trim_source(&worker_key)?;
+                let [(first,start),(last,end)] = recording::trim_preview_endpoints(&input,worker_key.range,
+                    &|| !worker_cancel.load(Ordering::Acquire) && !tx.is_closed())
+                    .ok_or(t!("This video can't be played"))?;
+                let a=seek_trim_frame(&worker_key,&ffmpeg,first,&worker_cancel)?;
                 if tx.is_closed() {return Err(t!("This video can't be played"));}
-                let b=seek_trim_frame(&worker_key,&ffmpeg,end,&worker_cancel)?;
-                Ok((a,b))
+                let b=seek_trim_frame(&worker_key,&ffmpeg,last,&worker_cancel)?;
+                Ok((a,b,[start,end]))
             })();
             drop(lease);
             if !worker_cancel.load(Ordering::Acquire) {let _=tx.send(result);}
@@ -4827,9 +4826,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 }
             }
             y += tile_h + 4.0 * s;
-            let (a, b) = (u64::from(range.start_secs) * 1000, u64::from(range.end_secs) * 1000 - 100);
-            let start_caption = format!("{} · {}s", t!("Trim start"), seek_seconds(a));
-            let end_caption = format!("{} · {}s", t!("Trim end"), seek_seconds(b));
+            let times=match bp.media.trim_review.as_ref() {
+                Some(TrimReview::Ready{pts_us,..}) if matching=>Some(*pts_us),
+                _=>None,
+            };
+            let caption=|label:&str,n:usize| times.map_or_else(||label.to_owned(),|p|
+                format!("{} · {:.6}s",label,p[n] as f64 / 1_000_000.0));
+            let start_caption=caption(t!("Trim start"),0);
+            let end_caption=caption(t!("Trim end"),1);
             paint::line(&p, pos2(first.left(), y), Align2::LEFT_TOP, &start_caption, w::font(14.0 * s), dim_col, tile_w);
             paint::line(&p, pos2(last.left(), y), Align2::LEFT_TOP, &end_caption, w::font(14.0 * s), dim_col, tile_w);
             y += 24.0 * s;
@@ -8657,11 +8661,11 @@ mod tests {
         let visible=entry_stamp(source.file_name().unwrap(),&std::fs::symlink_metadata(&source).unwrap()).unwrap();
         let mut trim=TrimModalState::open_bound(source.clone(),"Synthetic".into(),1024,20,clip_trim_action_id(),visible).unwrap();
         let first=trim.review_key().unwrap();
-        assert!(first.current());assert_eq!(first.points_ms(),(0,19900));
+        assert!(first.current());assert_eq!(first.bounds_ms(),(0,20000));
         trim.reviewed=true;trim.step_start(5);
         assert!(!trim.reviewed);assert_ne!(first,trim.review_key().unwrap());
         let current=trim.review_key().unwrap();
-        assert_eq!(current.points_ms(),(5000,19900));
+        assert_eq!(current.bounds_ms(),(5000,20000));
         assert!(!exact_review_ready(None,&current));
         assert!(pinned_trim_source(&current).is_ok());
         std::fs::write(&source,synthetic_movie(10)).unwrap();
@@ -8674,14 +8678,14 @@ mod tests {
     fn w09_trim_actual_seek_command_is_single_frame_no_audio_or_path() {
         let input=tempfile::tempfile().unwrap();
         let output=tempfile::tempfile().unwrap();
-        let cmd=trim_seek_command(Path::new("/not-run/ffmpeg"),input,14900,output);
+        let cmd=trim_seek_command(Path::new("/not-run/ffmpeg"),input,149,output);
         let argv=cmd.get_args().map(|a|a.to_string_lossy().into_owned()).collect::<Vec<_>>();
-        assert!(argv.windows(2).any(|a|a==["-ss","14.900"]));
+        assert!(argv.windows(2).any(|a|a[0]=="-vf" && a[1].starts_with("trim=start_frame=149:end_frame=150,")));
         assert!(argv.windows(2).any(|a|a==["-i","/proc/self/fd/0"]));
         assert!(argv.windows(2).any(|a|a==["-map","0:v:0"]));
         assert!(argv.windows(2).any(|a|a==["-frames:v","1"]));
         assert!(argv.iter().any(|a|a=="-an"));
-        assert!(argv.iter().any(|a|a=="-accurate_seek"));
+        assert!(!argv.iter().any(|a|a=="-ss"));
         assert!(argv.windows(2).any(|a|a==["-protocol_whitelist","file"]));
     }
 
@@ -8700,7 +8704,10 @@ mod tests {
         assert!(ok.success());
         let key=TrimReviewKey{source:source.clone(),stamp:recording::TrimSourceStamp::read(&source).unwrap(),
             range:ClipTrimRange{start_secs:0,end_secs:4},total:4};
-        let cancel=AtomicBool::new(false);let(a,b)=key.points_ms();
+        let cancel=AtomicBool::new(false);
+        let [(a,start),(b,end)]=recording::trim_preview_endpoints(&pinned_trim_source(&key).unwrap(),
+            key.range,&||true).expect("decoded presentation bounds");
+        assert_eq!((start,end),(0,3_900_000));
         let red=seek_trim_frame(&key,&ffmpeg,a,&cancel).unwrap();
         let blue=seek_trim_frame(&key,&ffmpeg,b,&cancel).unwrap();
         let center=|im:&egui::ColorImage|im.pixels[(im.size[1]/2)*im.size[0]+im.size[0]/2];
@@ -8969,7 +8976,7 @@ mod tests {
         assert!(draft.set_cursor_endpoint(false));
         assert_eq!(draft.range, ClipTrimRange::checked(7, 14, 20).unwrap());
         assert_eq!(draft.range.duration_secs(), 7);
-        assert_eq!(draft.review_key().unwrap().points_ms(), (7000, 13900));
+        assert_eq!(draft.review_key().unwrap().bounds_ms(), (7000, 14000));
         assert!(!trim_review_presented(true, true, true, true), "drag+A has no export frame");
         assert!(!trim_review_presented(true, false, true, false), "clipped preview has no export frame");
         assert!(!trim_review_presented(true, true, false, false), "revoked source has no export frame");
