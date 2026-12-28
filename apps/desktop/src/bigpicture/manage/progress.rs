@@ -287,11 +287,17 @@ fn needs_storage(reason: Option<&Reason>, paused_on_drive: bool) -> bool {
 }
 
 fn can_act(bp: &super::BigPicture, ui: &egui::Ui, f: &super::Frame, id: model::AppId) -> bool {
+    can_act_in(bp, ui, f, super::super::Page::GameManage(id))
+}
+
+fn can_act_in(
+    bp: &super::BigPicture, ui: &egui::Ui, f: &super::Frame, page: super::super::Page,
+) -> bool {
     ui.is_enabled()
         && ui.ctx().current_pass_index() == 0
         && !bp.focus.moved
         && !f.app.exiting
-        && bp.page() == super::super::Page::GameManage(id)
+        && bp.page() == page
         && !bp.launch_dialog
         && bp.menu.is_none()
         && bp.quick_access.is_none()
@@ -307,6 +313,21 @@ pub(super) fn storage_row(
     y: &mut f32,
     width: f32,
 ) -> bool {
+    storage_row_from(bp, ui, f, id, y, width, false)
+}
+
+pub(super) fn install_storage_row(
+    bp: &mut super::BigPicture, ui: &egui::Ui, f: &super::Frame, id: model::AppId,
+    y: &mut f32, width: f32,
+) -> bool {
+    storage_row_from(bp, ui, f, id, y, width, true)
+}
+
+fn storage_row_from(
+    bp: &mut super::BigPicture, ui: &egui::Ui, f: &super::Frame, id: model::AppId,
+    y: &mut f32, width: f32, install: bool,
+) -> bool {
+    use super::super::Page;
     use super::icons;
     use egui::{Id, Rect, pos2, vec2};
     use i18n::t;
@@ -316,17 +337,25 @@ pub(super) fn storage_row(
         return false;
     }
     let rect = Rect::from_min_size(pos2(f.view.left() + f.pad, *y), vec2(width, (58.0 * f.s).max(44.0)));
+    let (page, key) = if install {
+        (Page::Install(id), Id::unique(("install-recovery-storage", state.steam_id, id,
+            state.launch_epoch, bp.page_focus_epoch)))
+    } else {
+        (Page::GameManage(id), Id::unique(("manage-recovery-storage", state.steam_id, id)))
+    };
     let hit = super::steam_or_aurora_row(
-        bp, ui, f, Id::unique(("manage-recovery-storage", state.steam_id, id)),
-        rect, icons::DRIVES, t!("Open storage settings"), "", false, false,
+        bp, ui, f, key, rect, icons::DRIVES, t!("Open storage settings"), "", false, false,
     );
     *y = rect.bottom() + 14.0 * f.s;
-    if !hit.activated || !can_act(bp, ui, f, id) {
+    if !hit.activated || !can_act_in(bp, ui, f, page)
+        || (install && (!rect.is_positive() || !ui.clip_rect().intersect(f.view).contains_rect(rect)))
+    {
         return false;
     }
+    let depth = bp.stack.len();
     bp.focus.pause_frame();
     bp.open_settings_at(super::super::settings::STORAGE, f.now);
-    true
+    bp.stack.len() > depth && bp.page() == Page::Settings
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
