@@ -207,6 +207,111 @@ fn w14_wide_slider_maps_input_to_the_rendered_track_without_replaying_current_st
     assert!(settings_wide_slider_height(WideSliderKind::TextScale, 1.9) > 170.0);
 }
 
+
+#[test]
+fn w50_reader_compact_geometry_and_same_travel_survive_zoom_and_clips() {
+    use super::dropdowns::W21BodyInput;
+    let slider = WideSlider { kind: WideSliderKind::Reader, steps: 101, enabled: true };
+    for scale in [1.0_f32, 1.42, 1.9, 2.0] {
+        let h = settings_wide_slider_row_height(slider.kind, scale, true);
+        assert!((h - 48.0 * scale).abs() < 0.01);
+        assert_eq!(settings_wide_slider_row_height(slider.kind, scale, false), h);
+        let row = Rect::from_min_size(pos2(308.5 * scale, 473.5 * scale), vec2(1007.0 * scale, h));
+        let (field, icon) = settings_wide_slider_track(row, slider.kind, scale);
+        assert!(!icon && row.contains_rect(field));
+        assert!((field.width() - 250.0 * scale).abs() < 0.02);
+        assert!((field.height() - 24.0 * scale).abs() < 0.02);
+        assert!((row.right() - field.right() - 12.0 * scale).abs() < 0.02);
+        assert!((field.center().y - row.center().y).abs() < 0.02);
+        let geometry = primitives::compute_sp_slider_geometry(field, 0.5, scale);
+        assert!((geometry.track.height() - 6.0 * scale).abs() < 0.02);
+        assert!((geometry.handle_radius - 12.0 * scale).abs() < 0.02);
+        assert!((geometry.track.left() - field.left() - geometry.handle_radius).abs() < 0.02);
+        assert!((field.right() - geometry.track.right() - geometry.handle_radius).abs() < 0.02);
+        // The real hit lane extends to 44 CSS pixels, yet the pointer
+        // reads the same inset thumb travel used for the full visual rail.
+        let touch = field.expand2(vec2(0.0, 10.0 * scale)).intersect(row);
+        assert!((touch.height() - 44.0 * scale).abs() < 0.02);
+        assert_eq!(settings_wide_slider_pick(slider, Some(0.5), field, scale, field.left()), Some(0));
+        assert_eq!(settings_wide_slider_pick(slider, Some(0.5), field, scale, field.right()), Some(100));
+        assert_eq!(settings_wide_slider_pick(slider, Some(0.5), field, scale, geometry.handle_center.x), None);
+        assert_eq!(settings_wide_slider_pick(slider, Some(0.5), field, scale,
+            geometry.track.left() + geometry.track.width() * 0.8), Some(80));
+        let body = |clip| W21BodyInput { native: true, active: true, scrolling: false,
+            direction: None, clip, reveal: std::cell::Cell::new(None) };
+        assert!(body(row).visible(row, Some(field)));
+        assert!(body(field).visible(row, Some(field))); // compact viewport, reveal actual control
+        let clipped = Rect::from_min_max(field.min, field.max - vec2(1.0 * scale, 0.0));
+        assert!(!body(clipped).visible(row, Some(field)));
+        // Disabled/unknown/overlay cannot even enter the shared edit boundary.
+        let disabled = WideSlider { enabled: false, ..slider };
+        assert!(!settings_wide_slider_can_edit(disabled, false, Some(0.5)));
+        assert!(!settings_wide_slider_can_edit(slider, true, Some(0.5)));
+        assert!(!settings_wide_slider_can_edit(slider, false, None));
+        assert!(!settings_wide_slider_can_edit(slider, false, Some(f32::NAN)));
+        assert_eq!(settings_wide_slider_pick(disabled, Some(0.5), field, scale, field.right()), None);
+        assert_eq!(settings_wide_slider_pick(slider, None, field, scale, field.right()), None);
+        assert_eq!(settings_wide_slider_pick(slider, Some(0.5), field, scale, f32::NAN), None);
+        // Narrow cards reserve label space rather than covering it with the rail.
+        let narrow = Rect::from_min_size(row.min, vec2(190.0 * scale, h));
+        let (narrow_field, _) = settings_wide_slider_track(narrow, slider.kind, scale);
+        let inset = steam_skin_settings::settings_field_inset(narrow.width(), scale);
+        assert!(narrow.contains_rect(narrow_field) && narrow_field.width() < field.width());
+        assert!(narrow_field.left() - (narrow.left() + inset) > 12.0 * scale);
+        assert!(primitives::compute_sp_slider_geometry(narrow_field, 0.5, scale).track.is_positive());
+        assert_eq!(settings_wide_slider_pick(slider, Some(0.5), narrow_field, scale, narrow_field.right()), Some(100));
+        // Independent Reader kind does not alter the other existing ranges.
+        for kind in [WideSliderKind::Brightness, WideSliderKind::TextScale,
+            WideSliderKind::ColorVibrance, WideSliderKind::ColorTemperature, WideSliderKind::NightWarmth]
+        {
+            let legacy = WideSlider { kind, steps: 101, enabled: true };
+            assert!(settings_wide_slider_can_edit(legacy, false, None));
+            let (old_field, _) = settings_wide_slider_track(row, kind, scale);
+            let line = primitives::compute_sp_slider_geometry(old_field, 0.5, scale).track;
+            assert_eq!(settings_wide_slider_pick(legacy, Some(0.5), old_field, scale, line.right()),
+                settings_wide_slider_index(line.right(), 0.5, line, legacy.steps));
+        }
+    }
+}
+
+#[test]
+fn w50_reader_paints_one_label_full_rail_and_real_disabled_readback_without_value_caption() {
+    use crate::bigpicture::steam_skin::SpPalette;
+    let ctx = egui::Context::default();
+    let scale = 1.42;
+    let card = Rect::from_min_size(pos2(100.0, 80.0), vec2(1007.0 * scale, 48.0 * scale));
+    let slider = WideSlider { kind: WideSliderKind::Reader, steps: 101, enabled: true };
+    let label = "Fixture reader control";
+    for enabled in [true, false] {
+        let mut field = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))),
+            ..Default::default()
+        }, |ui| {
+            field = paint_settings_wide_slider(ui.painter(), card, WideSlider { enabled, ..slider },
+                0.5, label, "50% fixture value", "fixture status", false, scale, true);
+        });
+        out.textures_delta.clear();
+        let geometry = primitives::compute_sp_slider_geometry(field, 0.5, scale);
+        let rail = Rect::from_min_max(pos2(field.left(),geometry.track.top()), pos2(field.right(),geometry.track.bottom()));
+        let fill = Rect::from_min_max(rail.min, pos2(geometry.handle_center.x, rail.bottom()));
+        let fill_color = if enabled { SpPalette::BLUE_8 } else { SpPalette::GREYNEUTRAL_10 };
+        let handle_color = if enabled { SpPalette::FOCUS_BG } else { SpPalette::GREYNEUTRAL_11 };
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.rect == rail && r.fill == SpPalette::SLIDER_TRACK_UNFILLED)));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Rect(r) if r.rect == fill && r.fill == fill_color)));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Circle(c) if c.center == geometry.handle_center
+                && (c.radius - geometry.handle_radius).abs() < 0.01 && c.fill == handle_color)));
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.job.text == label)).count(), 1);
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.job.text.contains("50%") || t.galley.job.text.contains("fixture status"))));
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { .. })));
+    }
+}
+
 #[test]
 fn w14_display_projection_keeps_real_color_preview_and_legacy_choices() {
     let rows = vec![

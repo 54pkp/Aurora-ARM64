@@ -141,6 +141,7 @@ pub(super) enum WideSliderKind {
     ColorVibrance,
     ColorTemperature,
     NightWarmth,
+    Reader,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,6 +305,7 @@ pub(super) fn settings_wide_slider_height(kind: WideSliderKind, scale: f32) -> f
     let logical = match kind {
         WideSliderKind::Brightness => 74.0,
         WideSliderKind::TextScale => 92.0,
+        WideSliderKind::Reader => 48.0,
         WideSliderKind::ColorVibrance | WideSliderKind::ColorTemperature | WideSliderKind::NightWarmth => 64.0,
     };
     logical * primitives::sanitize_scale(scale)
@@ -338,6 +340,17 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
     let s = primitives::sanitize_scale(scale);
     let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
     let interior = (rect.width() - 2.0 * pad).max(0.0);
+    if kind == WideSliderKind::Reader {
+        // Reader rows use the standard 250 x 24 right-aligned field inside
+        // both card insets. Keep a real left-label allocation when narrow.
+        if !rect.is_positive() || ![rect.left(), rect.right(), rect.top(), rect.bottom()].iter().all(|v| v.is_finite()) {
+            return (Rect::NOTHING, false);
+        }
+        let width = (250.0 * s).min(interior * 0.48);
+        let height = (24.0 * s).min(rect.height());
+        let right = rect.right() - pad;
+        return (Rect::from_center_size(pos2(right - width * 0.5, rect.center().y), vec2(width, height)), false);
+    }
     // Compact windows should still get a real track, even when the icon cannot fit.
     let show_icon = kind == WideSliderKind::Brightness && interior >= 80.0 * s;
     // The shared slider geometry already insets the track by one thumb
@@ -353,6 +366,69 @@ pub(super) fn settings_wide_slider_track(rect: Rect, kind: WideSliderKind, scale
     let top = rect.top() + offset.min((rect.height() - h).max(0.0));
     let bottom = (top + h).min(rect.bottom());
     (Rect::from_min_max(pos2(x0, top), pos2(x1.max(x0), bottom)), show_icon)
+}
+
+// A Reader range is never an editable optimistic zero when its readback is
+// absent. Other range kinds keep their original eligibility contract.
+pub(super) fn settings_wide_slider_can_edit(slider: WideSlider, overlay: bool, fraction: Option<f32>) -> bool {
+    slider.enabled && !overlay && (slider.kind != WideSliderKind::Reader
+        || fraction.is_some_and(|v| v.is_finite()))
+}
+
+pub(super) fn settings_wide_slider_pick(slider: WideSlider, fraction: Option<f32>,
+    field: Rect, scale: f32, x: f32) -> Option<usize> {
+    if !settings_wide_slider_can_edit(slider, false, fraction) { return None; }
+    let fraction = fraction.unwrap_or(0.0);
+    let travel = primitives::compute_sp_slider_geometry(field, fraction, scale).track;
+    settings_wide_slider_index(x, fraction, travel, slider.steps)
+}
+
+/// Reader controls have one compact label and a true full rail, no
+/// temperature ticks, endpoint captions, numeric value or shadow status.
+fn paint_settings_reader_slider(p: &Painter, rect: Rect, slider: WideSlider, fraction: Option<f32>,
+    label: &str, focused: bool, scale: f32, steam_launcher: bool,
+    motion: Option<primitives::SpSliderFocus>) -> Rect {
+    let s = primitives::sanitize_scale(scale);
+    let (field, _) = settings_wide_slider_track(rect, WideSliderKind::Reader, s);
+    if !field.is_positive() { return field; }
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let left = rect.left() + steam_skin_settings::settings_field_inset(rect.width(), s);
+    let label_width = (field.left() - left - 12.0 * s).max(0.0);
+    let enabled = settings_wide_slider_can_edit(slider, false, fraction);
+    let label_color = if enabled { steam_skin_settings::COLOR_SETTING_LABEL } else { SpPalette::GREYNEUTRAL_10 };
+    let text_factor = if steam_launcher {
+        crate::bigpicture::steam_ui::settings_paint::text_scale_factor(
+            crate::bigpicture::steam_ui::settings_paint::settings_text_scale_pct(p.ctx()))
+    } else { 1.0 };
+    if label_width > 0.0 {
+        paint::line(&p, pos2(left, rect.center().y), Align2::LEFT_CENTER, label,
+            w::font(16.0 * s * text_factor), label_color, label_width);
+    }
+    let known = fraction.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+    if enabled {
+        primitives::paint_sp_slider_control(&p, field, known.unwrap_or(0.0), None,
+            focused, false, s, true, motion);
+    } else {
+        // The screenshot's disabled control keeps its readback at the same
+        // position, with muted fill and a separate grey thumb. Do not fade
+        // enabled blue ink or invent a thumb for an unknown reading.
+        let geometry = primitives::compute_sp_slider_geometry(field, known.unwrap_or(0.0), s);
+        if geometry.track.is_positive() {
+            let rail = Rect::from_min_max(pos2(field.left(), geometry.track.top()),
+                pos2(field.right(), geometry.track.bottom()));
+            let radius = paint::radius(geometry.track_radius);
+            p.rect_filled(rail, radius, SpPalette::SLIDER_TRACK_UNFILLED);
+            if let Some(value) = known.filter(|_| geometry.active_fill.width() > 0.0) {
+                let end = if value == 1.0 { rail.right() } else { geometry.handle_center.x };
+                p.rect_filled(Rect::from_min_max(rail.min, pos2(end, rail.bottom())),
+                    radius, SpPalette::GREYNEUTRAL_10);
+            }
+        }
+        if known.is_some() && geometry.handle_radius > 0.0 {
+            p.circle_filled(geometry.handle_center, geometry.handle_radius, SpPalette::GREYNEUTRAL_11);
+        }
+    }
+    field
 }
 
 pub(super) fn paint_settings_sun(p: &Painter, center: egui::Pos2, s: f32, color: Color32) {
@@ -383,6 +459,9 @@ fn paint_settings_wide_slider_with_focus(
     label: &str, value: &str, note: &str, focused: bool, scale: f32, steam_launcher: bool,
     motion: Option<primitives::SpSliderFocus>,
 ) -> Rect {
+    if slider.kind == WideSliderKind::Reader {
+        return paint_settings_reader_slider(p, rect, slider, fraction, label, focused, scale, steam_launcher, motion);
+    }
     let s = primitives::sanitize_scale(scale);
     let (track, show_icon) = settings_wide_slider_track(rect, slider.kind, s);
     let pad = steam_skin_settings::settings_field_inset(rect.width(), s);
@@ -1772,6 +1851,29 @@ fn w06_cap_display_unknown_backlight_paints_locked_rail_and_visible_reason() {
         egui::Shape::Circle(c) if c.center == geometry.handle_center)));
 }
 
+#[cfg(test)]
+#[test]
+fn w50_reader_unknown_readback_paints_no_handle_or_value() {
+    let ctx = egui::Context::default();
+    let card = Rect::from_min_size(pos2(40.0, 40.0), vec2(900.0, 48.0));
+    let slider = WideSlider { kind: WideSliderKind::Reader, steps: 101, enabled: true };
+    let mut field = Rect::NOTHING;
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        field = paint_settings_wide_slider_with_focus(ui.painter(), card, slider, None,
+            "Fixture reader", "unknown-value", "", false, 1.0, true, None);
+    });
+    out.textures_delta.clear();
+    let geometry = primitives::compute_sp_slider_geometry(field, 0.0, 1.0);
+    let rail = Rect::from_min_max(pos2(field.left(), geometry.track.top()),
+        pos2(field.right(), geometry.track.bottom()));
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Rect(r) if r.rect == rail && r.fill == SpPalette::SLIDER_TRACK_UNFILLED)));
+    assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Circle(_))));
+    assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.job.text.contains("unknown-value"))));
+    assert!(!settings_wide_slider_can_edit(slider, false, None));
+}
+
 /// Preserve system::game_recording_rows' authoritative serial order (Off, Manual, Background)
 /// while painting the official radio order (Off, Background, Manual).
 fn recording_radio_indices() -> [(recording::RecordingMode, usize); 3] {
@@ -2313,7 +2415,6 @@ pub(super) fn draw_choice(
         return (y, picked_step);
     }
     if steam_skin && let Some(slider) = wide_slider {
-        let fraction = slider_fraction.unwrap_or(0.0);
         let height = settings_wide_slider_row_height(slider.kind, control_scale, steam_launcher);
         let r = Rect::from_min_size(pos2(x, y), vec2(width, height));
         y += height + row_gap;
@@ -2324,7 +2425,7 @@ pub(super) fn draw_choice(
             q, shown, slider, slider_fraction, &label, &value, &note, hit.focused, control_scale,
             steam_launcher, motion,
         );
-        if slider.enabled && !skin_overlay {
+        if settings_wide_slider_can_edit(slider, skin_overlay, slider_fraction) {
             bp.settings.choice_ids.insert(id);
             if !at_start {
                 bp.settings.choice_can_step_left.insert(id);
@@ -2340,8 +2441,7 @@ pub(super) fn draw_choice(
                 } else { reply.clicked() || reply.drag_stopped() };
                 if click {
                     reply.interact_pointer_pos().and_then(|pos| {
-                        let line = primitives::compute_sp_slider_geometry(track, fraction, control_scale).track;
-                        settings_wide_slider_index(pos.x, fraction, line, slider.steps)
+                        settings_wide_slider_pick(slider, slider_fraction, track, control_scale, pos.x)
                     })
                 } else { None }
             } else { None };
