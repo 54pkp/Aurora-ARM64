@@ -1367,6 +1367,41 @@ pub fn cmp_devices_for_game_mode(a: &BluetoothDeviceInfo, b: &BluetoothDeviceInf
         .then_with(|| a.mac.cmp(&b.mac))
 }
 
+/// A partial observation of an onboard Device1 must not be published as a
+/// successful empty inventory: the Settings model cannot represent unknown
+/// paired/connected flags. Foreign adapters are not part of this inventory.
+#[cfg(any(test, target_os = "linux"))]
+fn checked_native_device_state(
+    adapter: &str,
+    path: &str,
+    mac: Option<&str>,
+    paired: Option<bool>,
+    connected: Option<bool>,
+    reported_adapter: Option<&str>,
+) -> Result<Option<(String, bool, bool)>, &'static str> {
+    if !path.strip_prefix(adapter).is_some_and(|tail| tail.starts_with("/dev_")) {
+        return Ok(None);
+    }
+    let mac = mac.and_then(|value| normalize_mac(value).ok())
+        .ok_or("Incomplete Bluetooth device address")?;
+    if path != format!("{adapter}/dev_{}", mac.replace(':', "_")) {
+        return Err("Bluetooth device address does not match its object");
+    }
+    if reported_adapter.is_some_and(|value| value != adapter) {
+        return Err("Bluetooth device adapter does not match its object");
+    }
+    let paired = paired.ok_or("Cannot read Bluetooth pairing state")?;
+    let connected = connected.ok_or("Cannot read Bluetooth connection state")?;
+    Ok(Some((mac, paired, connected)))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn native_device_name(alias: Option<&str>, name: Option<&str>, mac: &str) -> String {
+    [alias, name].into_iter().flatten()
+        .find(|value| !value.trim().is_empty() && !value.chars().any(char::is_control))
+        .unwrap_or(mac).to_owned()
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) mod native {
     use super::*;
@@ -1422,23 +1457,24 @@ pub(crate) mod native {
         let mut witnesses = Vec::new();
         for (path, interfaces) in &all {
             let Some(p) = interfaces.get(DEVICE) else { continue };
-            let Some(mac) = p.get("Address").and_then(|v| <&str>::try_from(v).ok()) else { continue };
-            if device_path(&adapter, mac).as_deref() != Ok(path.as_str()) { continue; }
-            let Some(paired) = flag(p, "Paired") else { continue };
-            let Some(connected) = flag(p, "Connected") else { continue };
+            let reported_adapter = p.get("Adapter").and_then(|v| <&zbus::zvariant::ObjectPath<'_>>::try_from(v).ok())
+                .map(|path| path.as_str());
+            let Some((mac, paired, connected)) = checked_native_device_state(
+                &adapter, path.as_str(), p.get("Address").and_then(|v| <&str>::try_from(v).ok()),
+                flag(p, "Paired"), flag(p, "Connected"), reported_adapter,
+            )? else { continue };
             // Preserve read-only device visibility even if identity metadata is
             // incomplete, but don't issue a write ticket for that device.
             let address_type = p.get("AddressType").and_then(|v| <&str>::try_from(v).ok())
                 .filter(|kind| matches!(*kind, "public" | "random"));
-            let on_adapter = p.get("Adapter").and_then(|v| <&zbus::zvariant::ObjectPath<'_>>::try_from(v).ok())
-                .is_some_and(|path| path.as_str() == adapter.as_str());
+            let on_adapter = reported_adapter == Some(adapter.as_str());
             if let (Some(adapter_address), Some(address_type), true) = (&adapter_address, address_type, on_adapter) {
                 witnesses.push(BtDeviceWitness { owner: owner.as_str().into(), adapter: name.into(),
                     adapter_address: adapter_address.clone(), path: path.as_str().into(),
                     mac: mac.to_ascii_uppercase(), address_type: address_type.into(), paired, connected });
             }
-            let name = ["Alias","Name"].into_iter().find_map(|k| p.get(k).and_then(|v| <&str>::try_from(v).ok()))
-                .unwrap_or(mac).to_owned();
+            let text = |key| p.get(key).and_then(|v| <&str>::try_from(v).ok());
+            let name = native_device_name(text("Alias"), text("Name"), &mac);
             let battery_pct = interfaces.get("org.bluez.Battery1").and_then(|b| b.get("Percentage"))
                 .and_then(|v| u8::try_from(v).ok()).filter(|n| *n <= 100);
             devices.push(BluetoothDeviceInfo { mac: mac.to_ascii_uppercase(), name, paired, connected,
@@ -1823,6 +1859,40 @@ mod tests {
 \tHard blocked: no
 ",
         )
+    }
+
+    #[test]
+    fn w37_native_inventory_rejects_incomplete_onboard_device_instead_of_empty_success() {
+        let adapter = "/org/bluez/hci0";
+        let mac = "02:00:00:00:00:02";
+        let path = "/org/bluez/hci0/dev_02_00_00_00_00_02";
+        assert_eq!(checked_native_device_state(adapter, path, Some(mac), Some(false),
+            Some(true), Some(adapter)), Ok(Some((mac.into(), false, true))));
+        for (address, paired, connected, owner) in [
+            (None, Some(false), Some(false), Some(adapter)),
+            (Some(mac), None, Some(false), Some(adapter)),
+            (Some(mac), Some(false), None, Some(adapter)),
+            (Some("02:00:00:00:00:03"), Some(false), Some(false), Some(adapter)),
+            (Some(mac), Some(false), Some(false), Some("/org/bluez/hci1")),
+        ] {
+            assert!(checked_native_device_state(adapter, path, address, paired, connected, owner).is_err());
+        }
+        // Missing optional identity metadata preserves read-only visibility;
+        // the caller still withholds the write witness.
+        assert!(checked_native_device_state(adapter, path, Some(mac), Some(true),
+            Some(false), None).unwrap().is_some());
+        assert_eq!(checked_native_device_state(adapter, "/org/bluez/hci1/dev_02_00_00_00_00_02",
+            None, None, None, None), Ok(None));
+    }
+
+    #[test]
+    fn w37_native_inventory_preserves_long_audio_names_and_uses_nonblank_safe_fallback() {
+        let mac = "02:00:00:00:00:02";
+        let full = "Synthetic audio headset with a long display name 耳机 repeated words";
+        assert_eq!(native_device_name(Some(full), Some("fallback"), mac), full);
+        assert_eq!(native_device_name(Some("  "), Some(full), mac), full);
+        assert_eq!(native_device_name(Some("bad\u{001b}name"), Some(full), mac), full);
+        assert_eq!(native_device_name(Some(" "), Some(""), mac), mac);
     }
 
     #[test]

@@ -1685,6 +1685,85 @@ struct QamPresetFrameScope {
     viewport: egui::ViewportId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QamInputScope {
+    preset: QamPresetFrameScope,
+    login: u64,
+    game_instance: u64,
+    logged_in: bool,
+    drawer: u64,
+    visit: u64,
+    native_drawer: bool,
+    steam_skin: bool,
+}
+
+// A queued input must not authorize a replacement game, account, or cover.
+// The new owner must paint a separate neutral frame before accepting input.
+struct QamPresentedGate<K> {
+    scope: Option<K>,
+    last_frame: u64,
+    ready_frame: Option<u64>,
+    spent_frame: Option<u64>,
+}
+
+impl<K> Default for QamPresentedGate<K> {
+    fn default() -> Self {
+        Self { scope: None, last_frame: 0, ready_frame: None, spent_frame: None }
+    }
+}
+
+impl<K: PartialEq> QamPresentedGate<K> {
+    fn observe(&mut self, scope: Option<K>, frame: u64) -> bool {
+        if scope.is_none() || self.scope != scope || frame < self.last_frame
+            || frame > self.last_frame.saturating_add(1)
+        {
+            *self = Self { scope, last_frame: frame, ..Self::default() };
+            return false;
+        }
+        self.last_frame = frame;
+        self.ready_frame.is_some_and(|ready| frame > ready)
+            && self.spent_frame != Some(frame)
+    }
+
+    fn presented(&mut self, frame: u64, visible: bool, neutral: bool) -> bool {
+        if visible && neutral && self.scope.is_some()
+            && self.last_frame == frame && self.ready_frame.is_none()
+            && self.spent_frame != Some(frame)
+        {
+            self.ready_frame = Some(frame);
+            return true;
+        }
+        false
+    }
+
+    fn spend(&mut self, frame: u64) {
+        self.spent_frame = Some(frame);
+        self.ready_frame = None;
+    }
+}
+
+#[test]
+fn w36_qam_presented_gate_rejects_old_owner_cover_and_same_frame_repeat() {
+    let mut gate = QamPresentedGate::default();
+    assert!(!gate.observe(Some(1_u64), 10));
+    assert!(!gate.presented(10, true, false)); // held/released pointer
+    assert!(!gate.observe(Some(1), 11));
+    assert!(gate.presented(11, true, true));
+    assert!(!gate.observe(Some(1), 11)); // extra pass is not a later frame
+    assert!(gate.observe(Some(1), 12));
+    gate.spend(12);
+    assert!(!gate.observe(Some(1), 12));
+    assert!(!gate.observe(Some(2), 13)); // replacement game/login/action
+    assert!(gate.presented(13, true, true));
+    assert!(gate.observe(Some(2), 14));
+    assert!(!gate.observe(None, 15)); // cover or otherwise inert
+    assert!(!gate.observe(Some(2), 16));
+    assert!(!gate.presented(16, false, true));
+    assert!(!gate.observe(Some(2), 17));
+    assert!(gate.presented(17, true, true));
+    assert!(!gate.observe(Some(2), 20)); // missed frames cannot arm it
+}
+
 /// Identity of the actual accepting QAM layer, not the launcher root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct QamFooterScope {
@@ -1727,6 +1806,7 @@ pub struct QuickAccess {
     tab_motion: QamTabMotion,
     rail_icon_tweens: [Option<QamRailIconTween>; STEAM_RAIL_TABS.len()],
     body_input_gate: QamBodyInputGate,
+    scoped_input: QamPresentedGate<QamInputScope>,
     pending_sound: Option<Cue>,
     friend_cache: FriendRowsCache,
     voice_gesture: QamVoiceGesture,
@@ -1845,6 +1925,7 @@ impl QuickAccess {
             tab_motion: QamTabMotion::default(),
             rail_icon_tweens: [None; STEAM_RAIL_TABS.len()],
             body_input_gate: QamBodyInputGate::default(),
+            scoped_input: QamPresentedGate::default(),
             pending_sound: None,
             friend_cache: FriendRowsCache::default(),
             voice_gesture: QamVoiceGesture::default(),
@@ -1942,6 +2023,7 @@ impl QuickAccess {
         self.tab_motion = QamTabMotion::default();
         self.rail_icon_tweens.fill(None);
         self.body_input_gate = QamBodyInputGate::default();
+        self.scoped_input = QamPresentedGate::default();
         self.closing.get_or_insert(now);
         self.pending = PendingInput::default();
         self.stop.0 = None;
@@ -3859,6 +3941,7 @@ pub(super) fn show_with_native_paint(
         let labels = super::system::armada_power::ArmadaPowerProfile::ALL
             .map(|preset| preset.label(i18n::language()));
         if drawer.paint_preset_frame(ui, screen, s, labels) {
+            drawer.scoped_input = QamPresentedGate::default();
             bp.quick_access = Some(drawer);
             return None;
         }
@@ -3894,6 +3977,25 @@ pub(super) fn show_with_native_paint(
         if !bp.in_game() { drawer.system_focus(focused); }
         active && !drawer.pending.cancelled_output && drawer.controls.ready(ui.ctx())
     } else { active };
+    let (scope_login, scope_game_instance) = f.app.qam_identity_epochs();
+    let source_active = active && bp.active && native_qam_uncovered(bp, ui.ctx())
+        && !f.app.exiting && !ui.ctx().will_discard();
+    let input_scope = source_active.then_some(QamInputScope {
+        preset: preset_scope,
+        login: scope_login,
+        game_instance: scope_game_instance,
+        logged_in: f.app.state.phase == client::state::Phase::LoggedIn
+            && !f.app.login.cancelling && f.app.login.signing_in.is_none(),
+        drawer: drawer.instance,
+        visit: drawer.visit,
+        native_drawer: drawer_surface,
+        steam_skin,
+    });
+    let input_frame = ui.ctx().cumulative_frame_nr();
+    // Keep the existing non-Odin renderer and compatibility input paths.
+    let native_odin = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+    let scoped_input_active = !native_odin || drawer.scoped_input.observe(input_scope, input_frame);
+    let active = active && scoped_input_active;
     let span = if steam_skin {
         qam::panel_paint::qam_content_span(content_pane, s)
     } else {
@@ -3920,9 +4022,25 @@ pub(super) fn show_with_native_paint(
     let active = active && !input.recording_back;
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     if input.recording_back { ui.ctx().request_repaint(); }
-    if body_input_blocked {
+    if body_input_blocked || !scoped_input_active {
         input.suppress_body_actions();
     }
+    // The Press tuple's bool identifies the keyboard source, not repeat.
+    // Suppress repeated raw confirm keys without suppressing navigation.
+    let (repeat_confirm, fresh_confirm) = ui.input(|i| {
+        let mut repeated = false;
+        let mut fresh = false;
+        for event in &i.raw.events {
+            if let egui::Event::Key { key: egui::Key::Enter | egui::Key::Space,
+                pressed: true, repeat, .. } = event
+            {
+                repeated |= *repeat;
+                fresh |= !*repeat;
+            }
+        }
+        (repeated, fresh)
+    });
+    if native_odin && repeat_confirm && !fresh_confirm { input.press = false; }
     if input.preset_back {
         ui.ctx().request_repaint();
     }
@@ -4122,7 +4240,7 @@ pub(super) fn show_with_native_paint(
     let manual_scroll = input.stick != 0.0 || wheel_in_body;
     let mut pending_row_reveal = None;
     let mut revealed_row_focused = false;
-    let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked);
+    let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked || !scoped_input_active);
     let mut close = header_close;
     let mut voice_origin = None;
     if pinned {
@@ -4590,7 +4708,11 @@ pub(super) fn show_with_native_paint(
     };
     #[cfg(not(target_os = "linux"))]
     let fallback_focus: Option<Id> = None;
-    let initial_assigned = if did_reveal {
+    let initial_assigned = if !scoped_input_active && prev_focus.is_some() {
+        // The inert owner-transition paint cannot discard the former logical
+        // focus. Revalidate it on the next accepting paint against real rows.
+        false
+    } else if did_reveal {
         // The old row can scroll out before the next usable row is fully
         // visible. Preserve its logical identity, not a fallback rail/mixer.
         false
@@ -4670,11 +4792,29 @@ pub(super) fn show_with_native_paint(
             enter_help_view(section, scoped_help_report_focus(&drawer.report));
         }
         if steam_skin { drawer.body_input_gate.selected(SteamRailTab::Help); }
-        play_sound(ui.ctx(), bp, f, if nav == HelpNav::Back { Cue::Back } else { Cue::Confirm });
+        let back = matches!(nav, HelpNav::Back | HelpNav::ReportFocus { back: true, .. });
+        play_sound(ui.ctx(), bp, f, if back { Cue::Back } else { Cue::Confirm });
         ui.ctx().request_repaint();
     }
     if !bp.active {
         return None;
+    }
+    if !scoped_input_active {
+        let (neutral, released) = ui.input(|i| (
+            !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released(),
+            i.pointer.any_released(),
+        ));
+        let visible = source_active && !close && !animating && ui.is_visible() && ui.opacity() >= 0.99
+            && body_clip.is_positive() && body_clip.is_finite() && body_ui.is_rect_visible(body_clip)
+            && bp.page_focus_epoch == preset_scope.page_epoch && native_qam_uncovered(bp, ui.ctx())
+            && f.app.qam_identity_epochs() == (scope_login, scope_game_instance)
+            && f.app.state.steam_id == preset_scope.owner && f.app.state.launch_epoch == preset_scope.launch_epoch
+            && f.app.state.playing == preset_scope.playing && f.app.state.playing_revision == preset_scope.revision
+            && current_wake_epoch() == preset_scope.wake_epoch
+            && !drawer.preset_owns_input() && !ui.ctx().will_discard();
+        if drawer.scoped_input.presented(input_frame, visible, neutral) || visible && released {
+            ui.ctx().request_repaint();
+        }
     }
     if body_input_blocked {
         // This paint itself was inert. Release only for a subsequent input
@@ -5638,6 +5778,25 @@ impl QamPerfEditInput {
     }
 }
 
+#[derive(Clone, Copy)]
+struct QamPerfFpsPaint {
+    item: Id,
+    bar: Rect,
+    visible: Rect,
+    selected: u32,
+}
+
+impl QamPerfFpsPaint {
+    fn same_geometry(self, other: Self) -> bool {
+        self.item == other.item && self.bar == other.bar && self.visible == other.visible
+    }
+}
+
+enum QamPerfFpsInput {
+    Pointer(egui::Pos2),
+    Step(i32),
+}
+
 #[derive(Clone)]
 struct QamPerfEditFrame {
     number: u64,
@@ -5646,6 +5805,8 @@ struct QamPerfEditFrame {
     viewport: Rect,
     input: QamPerfEditInput,
     rows: Vec<(Id, Rect)>,
+    fps: Option<QamPerfFpsPaint>,
+    fps_keys_owned: bool,
 }
 
 #[derive(Clone, Default)]
@@ -5667,6 +5828,7 @@ fn begin_qam_perf_edits(ctx: &egui::Context, owner: Id, viewport: Rect, input: Q
         gate.reveal = None;
         gate.current = Some(QamPerfEditFrame {
             number, owner, profile: None, viewport, input, rows: Vec::new(),
+            fps: None, fps_keys_owned: false,
         });
     });
 }
@@ -5685,6 +5847,8 @@ fn qam_perf_edit_profile(
             // Do not certify rows painted under an earlier profile/view this frame.
             if frame.profile != profile {
                 frame.rows.clear();
+                frame.fps = None;
+                frame.fps_keys_owned = false;
                 frame.profile = profile;
             }
         }
@@ -5757,6 +5921,94 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         gate.used_frame = Some(number);
         if delta != 0 { delta } else { 2 }
     }))
+}
+
+// Bind the paired FPS rail to the same settled QAM frame as the regular
+// settings. Unlike a toggle, the editing surface is the visible rail band:
+// a candidate is accepted only when its *quantized* painted center is visible.
+fn qam_perf_fps_edit<T>(
+    rows: &DrawerRows<'_>, step: Step, mut paint: QamPerfFpsPaint, focused: bool,
+    resolve: impl FnOnce(QamPerfFpsInput) -> Option<(T, f32)>,
+) -> Option<(T, bool)> {
+    use egui::{Event, Key, PointerButton};
+    let ctx = rows.ui.ctx();
+    let discard = ctx.will_discard();
+    let (pointer_down, pointer_up, raw_release, horizontal_held, fresh_key, repeated_key) = rows.ui.input(|i| {
+        let horizontal = |key| matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::A | Key::D);
+        let held = [Key::ArrowLeft, Key::ArrowRight, Key::A, Key::D].into_iter().any(|key| i.key_down(key));
+        let mut fresh = false;
+        let mut repeated = false;
+        let mut release = None;
+        for event in &i.raw.events {
+            match *event {
+                Event::Key { key, pressed: true, repeat, .. } if horizontal(key) => {
+                    fresh |= !repeat;
+                    repeated |= repeat;
+                }
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                    release = Some(pos);
+                }
+                _ => {}
+            }
+        }
+        (i.pointer.primary_down(), i.pointer.primary_released(), release, held, fresh, repeated)
+    });
+    let (number, eligible, stable, touch, delta) = ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        let frame = gate.current.as_mut()?;
+        paint.visible = paint.visible.intersect(frame.viewport);
+        let eligible = rows.active && rows.ui.is_enabled() && frame.input.eligible
+            && frame.profile.is_some() && paint.visible.is_finite() && paint.visible.is_positive()
+            && paint.bar.is_finite() && paint.bar.is_positive() && !discard;
+        let before = gate.previous.as_ref().filter(|before| eligible
+            && before.number.checked_add(1) == Some(frame.number)
+            && before.owner == frame.owner && before.profile == frame.profile
+            && before.viewport == frame.viewport
+            && before.fps.is_some_and(|old| old.same_geometry(paint)));
+        let stable = before.is_some();
+        let focus_matches = focused && frame.input.focus == Some(paint.item);
+        let delta = if focus_matches && !frame.input.a { step.for_item(paint.item, false) } else { 0 };
+        // Keep ordinary same-owner D-pad navigation/repeats. A raw keyboard
+        // repeat alone may not arm a new scope or a newly focused rail.
+        let owns_keys = before.is_some_and(|before| before.fps_keys_owned);
+        let step_allowed = stable && !pointer_down && !pointer_up
+            && (!repeated_key || fresh_key || owns_keys);
+        frame.fps = eligible.then_some(paint);
+        frame.fps_keys_owned = stable && focus_matches && horizontal_held
+            && (owns_keys || (fresh_key && delta != 0 && step_allowed));
+        let touch = frame.input.touch && !frame.input.a && delta == 0
+            && before.and_then(|before| before.fps).is_some_and(|old| old.selected == paint.selected);
+        Some((frame.number, eligible, stable, touch, if step_allowed { delta } else { 0 }))
+    })?;
+
+    let grab = paint.bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(paint.visible);
+    let over_rail = grab.is_positive() && rows.ui.rect_contains_pointer(grab);
+    if eligible && !stable && (focused || over_rail) {
+        ctx.request_repaint();
+    }
+    // One bounded capture per rail. Any owner/profile/geometry interruption
+    // makes touch false and removes it instead of storing inactive owners.
+    // A drag can end without an egui click: use the raw primary release.
+    let (released, _) = primitives::visible_selection_pointer(
+        rows.ui, paint.item.with("paired-fps-rail"), grab, paint.visible, stable && touch,
+        over_rail && pointer_up && raw_release.is_some(), over_rail && pointer_down,
+    );
+    let from_pointer = released;
+    let edit = if released {
+        QamPerfFpsInput::Pointer(raw_release?)
+    } else if delta != 0 {
+        QamPerfFpsInput::Step(delta.signum())
+    } else {
+        return None;
+    };
+    let (next, fraction) = resolve(edit)?;
+    if !visible_qam_tick(paint.bar, paint.visible, fraction) { return None; }
+    ctx.data_mut(|data| {
+        let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
+        if gate.used_frame == Some(number) { return None; }
+        gate.used_frame = Some(number);
+        Some((next, from_pointer))
+    })
 }
 
 fn qa_value_step(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hit: &Hit) -> i32 {
@@ -8845,8 +9097,51 @@ fn draw_qam_replay_help(rows: &mut DrawerRows<'_>, steam_skin: bool) {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QamRecordingButtonKey {
+    session: QamRecordingSession,
+    target: Option<RecordingScope>,
+    action: super::RecordingUiAction,
+    review_flags: (bool, bool, bool),
+    drawer: u64,
+    visit: u64,
+    page: u64,
+    viewport: egui::ViewportId,
+    rect: [u32; 4],
+}
+
+#[test]
+fn w36_qam_recording_action_cannot_rebind_same_toggle_row() {
+    use super::RecordingUiAction::{Review, Revoke};
+    let mut key = QamRecordingButtonKey {
+        session: ((1, 2, 3), 4),
+        target: Some(RecordingScope { account: 1, app_id: 2, session: 3, output: "test".into() }),
+        action: Review, review_flags: (false, false, false), drawer: 1, visit: 1,
+        page: 1, viewport: egui::ViewportId::ROOT, rect: [1, 2, 3, 4],
+    };
+    let mut gate = QamPresentedGate::default();
+    assert!(!gate.observe(Some(key.clone()), 1));
+    assert!(gate.presented(1, true, true));
+    assert!(gate.observe(Some(key.clone()), 2));
+    key.action = Revoke;
+    assert!(!gate.observe(Some(key.clone()), 2)); // same row and frame, new meaning
+    assert!(!gate.presented(2, true, false)); // old touch/confirm still active
+    assert!(!gate.observe(Some(key.clone()), 3));
+    assert!(gate.presented(3, true, true));
+    assert!(gate.observe(Some(key.clone()), 4));
+    gate.spend(4);
+    assert!(!gate.presented(4, true, true));
+    assert!(!gate.observe(Some(key.clone()), 4));
+    key.target.as_mut().unwrap().session = 99;
+    assert!(!gate.observe(Some(key), 5)); // new capture scope is not the old one
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct SteamQamRecording {
+    toggle: QamPresentedGate<QamRecordingButtonKey>,
+    cancel: QamPresentedGate<QamRecordingButtonKey>,
+    confirm: QamPresentedGate<QamRecordingButtonKey>,
     review: Option<SteamQamRecordingReview>,
     notice: Option<(RecordingScope, u64, Option<crate::app::client_lifecycle::RecentRecordingState>, &'static str)>,
     manual: QamManualUi,
@@ -8857,6 +9152,9 @@ impl SteamQamRecording {
     fn cancel_review(&mut self, app: &mut crate::app::SteamApp) {
         self.review = None;
         self.manual.clear_input();
+        self.toggle = QamPresentedGate::default();
+        self.cancel = QamPresentedGate::default();
+        self.confirm = QamPresentedGate::default();
         if app.recording_ui.is_reviewing(crate::app::client_lifecycle::RecordingSurface::QuickAccess) {
             app.recording_ui.cancel_unconfirmed();
         }
@@ -8923,11 +9221,42 @@ impl SteamQamRecording {
         let ready_to_confirm = self.review.as_ref().is_some_and(|review| {
             target.as_ref().is_some_and(|scope| review.current(scope, page_epoch, frame, now))
         });
-        fn draw(rows: &mut DrawerRows<'_>, key: &'static str, icon: &str, title: &str, detail: &str, eligible: bool) -> bool {
+        let button_key = |action| session.map(|session| QamRecordingButtonKey {
+            session, target: target.clone(), action,
+            review_flags: (control.reviewing, control.awaiting_return, control.review_elsewhere),
+            drawer, visit, page: page_epoch, viewport: ctx.viewport_id(), rect: [0; 4],
+        });
+        fn draw(rows: &mut DrawerRows<'_>, key: &'static str, icon: &str, title: &str, detail: &str,
+            eligible: bool, gate: &mut QamPresentedGate<QamRecordingButtonKey>,
+            mut intent: Option<QamRecordingButtonKey>) -> bool
+        {
             let rect = steam_qam_field_rect(rows, 48.0);
             let full = rail::visible_whole_row(rect, rows.clip, rows.ui.clip_rect(), false).is_some();
-            quick_settings::draw_recording_button(rows.ui, rows.focus, rect, rows.clip, rows.s, rows.place,
-                key, icon, title, detail, eligible && full)
+            let ctx = rows.ui.ctx().clone();
+            let frame = ctx.cumulative_frame_nr();
+            let visible = eligible && full && rows.ui.is_enabled() && rows.ui.is_visible()
+                && !ctx.will_discard();
+            if let Some(intent) = &mut intent {
+                intent.rect = [rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits);
+            }
+            let armed = gate.observe(if visible { intent } else { None }, frame);
+            // Retain row ID/focus and consume clicks without transferring them.
+            let pressed = quick_settings::draw_recording_button(rows.ui, rows.focus, rect, rows.clip,
+                rows.s, rows.place, key, icon, title, detail, eligible && full);
+            if pressed && armed {
+                gate.spend(frame);
+                return true;
+            }
+            let (neutral, released) = rows.ui.input(|i| (
+                !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released(),
+                i.pointer.any_released(),
+            ));
+            if gate.presented(frame, visible, neutral && !pressed)
+                || visible && !armed && (released || pressed)
+            {
+                ctx.request_repaint();
+            }
+            false
         }
 
         rows.separator();
@@ -8944,14 +9273,21 @@ impl SteamQamRecording {
                 rows.note(t!("Record only this game, without audio"));
                 if let Some(name) = control.app_id.and_then(|id| f.app.state.app_name(id)) { rows.note(name); }
             }
-            let cancelled = draw(rows, "recording-cancel", icons::X, t!("Cancel"), "", eligible);
+            self.toggle = QamPresentedGate::default();
+            let cancelled = draw(rows, "recording-cancel", icons::X, t!("Cancel"), "", eligible,
+                &mut self.cancel, button_key(RecordingUiAction::Cancel));
             let confirmed = control.reviewing && draw(rows, "recording-confirm", icons::CHECK,
                 t!("Allow video recording for this game"), "", eligible && ready_to_confirm
                     && readback.is_some_and(|ready| ready.is_ok())
-                    && matches!(&control.state, Some(RecordingState::Idle)) && !cancelled);
+                    && matches!(&control.state, Some(RecordingState::Idle)) && !cancelled,
+                &mut self.confirm, button_key(RecordingUiAction::Confirm));
+            if !control.reviewing { self.confirm = QamPresentedGate::default(); }
             if cancelled { intent = Some(RecordingUiAction::Cancel); }
             else if confirmed { intent = Some(RecordingUiAction::Confirm); }
         } else if let Some(manual) = manual_current.as_ref() {
+            self.toggle = QamPresentedGate::default();
+            self.cancel = QamPresentedGate::default();
+            self.confirm = QamPresentedGate::default();
             rows.note(manual_text(ManualText::Stopped));
             if let Some(name) = f.app.state.app_name(manual.scope.app_id) { rows.note(name); }
             if let Some(reason) = self.manual.error { rows.note(i18n::tr(reason)); }
@@ -8987,10 +9323,14 @@ impl SteamQamRecording {
             let badge = if recording {
                 format!("{} · {}:{:02}", t!("Recording active"), control.elapsed / 60, control.elapsed % 60)
             } else { String::new() };
+            self.cancel = QamPresentedGate::default();
+            self.confirm = QamPresentedGate::default();
+            let action = if control.can_revoke { RecordingUiAction::Revoke } else { RecordingUiAction::Review };
             let pressed = draw(rows, "recording-toggle", icon, label, &badge, eligible &&
-                (control.can_revoke || control.can_review && unavailable.is_none()));
+                (control.can_revoke || control.can_review && unavailable.is_none()),
+                &mut self.toggle, button_key(action));
             if pressed {
-                intent = Some(if control.can_revoke { RecordingUiAction::Revoke } else { RecordingUiAction::Review });
+                intent = Some(action);
             }
         }
         if manual_current.is_none() {
@@ -10809,6 +11149,7 @@ enum HelpNav {
     TogglePreview,
     ShowShortcuts,
     Back,
+    ReportFocus { id: Id, back: bool },
 }
 
 fn enter_help_view(state: &mut SectionState, id: Id) {
@@ -10841,6 +11182,16 @@ fn apply_help_nav(visit: &mut HelpVisit, state: &mut SectionState, nav: HelpNav,
             if let Some(entry) = visit.origin() {
                 *visit = HelpVisit::Root;
                 enter_help_view(state, entry.id());
+            }
+            return;
+        }
+        HelpNav::ReportFocus { id, .. } => {
+            if matches!(visit, HelpVisit::Report { .. }) {
+                // Apply after focus.end, once the old stage no longer owns
+                // the focus choice. Keep the measured scroll continuation.
+                state.focus.current = Some(id);
+                state.focus.by_pointer = false;
+                state.steam_manual_row = None;
             }
             return;
         }
@@ -11153,21 +11504,33 @@ impl HelpRoute {
 }
 
 fn help_action(rows: &mut DrawerRows<'_>, id: Id, label: &str, enabled: bool, gap12: Option<Gap12>) -> (bool, bool) {
-    let (height, gap, font) = if let Some(style) = gap12 {
-        (style.px(60.0).max(paint::MIN_HIT_TARGET_PX), style.px(30.0), style.px(24.0))
-    } else { (paint::row_height(40.0, rows.s), 20.0 * rows.s, 16.0 * rows.s) };
-    let rect = Rect::from_min_max(pos2(rows.span.min, rows.y), pos2(rows.span.max, rows.y + height));
-    rows.y = rect.bottom() + gap;
-    let full = full_row_visible(rows, rect) && enabled;
-    let hit = enabled.then(|| rows.focus.item(rows.ui, id, rect, if full { rows.clip } else { Rect::NOTHING }, rows.place));
-    let focused = hit.as_ref().is_some_and(|h| h.focused);
-    let p = rows.ui.painter().with_clip_rect(rows.clip.intersect(rect));
-    let bg = if focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(50, 55, 61) };
-    let ink = if !enabled { rows.theme.text_faint } else if focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
-    p.rect_filled(rect, paint::radius(2.0 * rows.s), bg);
-    if focused { rows.focus.hide_ring(); }
-    paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font(font), ink, (rect.width() - 20.0 * rows.s).max(1.0));
-    (full && hit.is_some_and(|h| h.activated), full)
+    let (min_height, gap, font, pad_x, pad_y) = if let Some(style) = gap12 {
+        (
+            style.px(60.0).max(paint::MIN_HIT_TARGET_PX),
+            style.px(30.0),
+            style.px(24.0),
+            style.px(10.0),
+            style.px(7.0),
+        )
+    } else {
+        (
+            paint::row_height(40.0, rows.s),
+            20.0 * rows.s,
+            16.0 * rows.s,
+            10.0 * rows.s,
+            5.0 * rows.s,
+        )
+    };
+    let style = qam::help::ActionStyle {
+        min_height,
+        gap,
+        font,
+        pad_x,
+        pad_y,
+        radius: 2.0 * rows.s,
+        emphasize_focus: false,
+    };
+    qam::help::draw_action(rows, id, label, enabled, style)
 }
 
 fn report_text(rows: &mut DrawerRows<'_>, text: &str) {
@@ -11203,7 +11566,10 @@ fn draw_scoped_help_report(
 ) -> Option<HelpNav> {
     use help_report::Stage;
     let before = rows.active;
-    rows.active &= foreground && !pending_back && !report.owns_input();
+    rows.active &= foreground
+        && !pending_back
+        && !report.owns_input()
+        && !rows.ui.ctx().will_discard();
     let frame = rows.ui.ctx().cumulative_frame_nr();
     let neutral = rows.ui.input(|i| {
         !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
@@ -11291,11 +11657,87 @@ fn draw_scoped_help_report(
         if !report.back() || report.stage == Stage::Home {
             return Some(HelpNav::Back);
         }
-        rows.focus.current = Some(scoped_help_report_focus(report));
-    } else if report.stage != stage {
-        rows.focus.current = Some(scoped_help_report_focus(report));
+        let id = if stage == Stage::Review
+            && report.stage == Stage::Editing
+            && report.scope().is_some()
+            && !report.owns_input()
+            && !report.draft().trim().is_empty()
+        {
+            qa_id("help-report-review")
+        } else {
+            scoped_help_report_focus(report)
+        };
+        return Some(HelpNav::ReportFocus { id, back: true });
     }
-    None
+    (report.stage != stage).then(|| HelpNav::ReportFocus {
+        id: scoped_help_report_focus(report),
+        back: false,
+    })
+}
+
+#[test]
+fn w37_qam_feedback_back_restores_the_control_that_opened_each_stage() {
+    use help_report::Stage;
+
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 620.0));
+    let theme = Theme::daylight();
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut state = SectionState::default();
+    let mut visit = HelpVisit::Report { draft: String::new(), preview: false };
+    let mut report = help_report::Flow::default();
+    let draft = "Private synthetic fixture, never submitted";
+    report.observe(
+        Some(help_report::Scope { account: 7, login: 2, drawer: 3, visit: 4 }),
+        true,
+    );
+    assert!(report.open());
+    report.restore_draft(draft.to_owned());
+    assert!(report.review());
+    report.presented(1, true, false, true);
+    assert!(report.confirm(2));
+
+    for (old, next, expected, target) in [
+        (Stage::Confirm, Stage::Review, "help-report-send", "help-report-confirm"),
+        (Stage::Review, Stage::Editing, "help-report-confirm", "help-report-review"),
+        (Stage::Editing, Stage::Home, "help-report-edit", "gap12-report"),
+    ] {
+        assert_eq!(report.stage, old);
+        let old_id = qa_id(expected);
+        state.focus.current = Some(old_id);
+        let mut returned = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+            |ui| {
+                let child = clipped_child(ui, screen, screen);
+                state.focus.begin(&child, None, true);
+                let mut rows = DrawerRows {
+                    ui: &child, theme: &theme, focus: &mut state.focus, clip: screen,
+                    span: Rangef::new(40.0, 315.0), y: 30.0, s: 1.495 * 1.5,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                // Even when A is pending, Cancel wins and does not submit.
+                returned = draw_scoped_help_report(&mut rows, None, &mut report, true, true, true);
+                state.focus.end(&[old_id], old_id);
+            },
+        );
+        output.textures_delta.clear();
+        assert_eq!(report.stage, next);
+        assert_eq!(report.draft(), draft);
+        assert!(report.receipt().is_none());
+        let nav = returned.expect("real report view returned a Back intent");
+        assert_eq!(
+            nav,
+            if next == Stage::Home {
+                HelpNav::Back
+            } else {
+                HelpNav::ReportFocus { id: qa_id(target), back: true }
+            }
+        );
+        apply_help_nav(&mut visit, &mut state, nav, HelpSupport::Offline);
+        assert_eq!(state.focus.current, Some(qa_id(target)));
+    }
+    assert!(matches!(visit, HelpVisit::Root));
 }
 
 fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pad_mode: bool) {
