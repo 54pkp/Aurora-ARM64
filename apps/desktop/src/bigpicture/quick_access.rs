@@ -1775,6 +1775,10 @@ pub struct QuickAccess {
     pending: PendingInput,
     // Block the return frame, including pointer clicks on the underlying list.
     protect_decky: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    native_decky_returned: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    native_web_body_shield: bool,
     stop: StopConfirmation,
     instance: u64,
     visit: u64,
@@ -1891,6 +1895,10 @@ impl QuickAccess {
             closing: None,
             pending: PendingInput::default(),
             protect_decky: false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            native_decky_returned: false,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            native_web_body_shield: false,
             stop: StopConfirmation::default(),
             instance: NEXT_DRAWER_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             visit: 1,
@@ -2413,7 +2421,7 @@ impl QuickAccess {
             Press::Start | Press::Guide => ShieldPressKind::MenuHijack,
             Press::QuickAccess => ShieldPressKind::QuickAccess,
             Press::Rt => ShieldPressKind::RightTriggerFallback,
-            Press::Move(_) | Press::Lb | Press::Rb | Press::X | Press::Y | Press::Lt => {
+            Press::Move(_) | Press::Scroll(_) | Press::Lb | Press::Rb | Press::X | Press::Y | Press::Lt => {
                 ShieldPressKind::LetterNavOrShortcut
             }
             _ => ShieldPressKind::Other,
@@ -2459,6 +2467,50 @@ impl QuickAccess {
                 from_keyboard,
             )
         });
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn native_decky_back_scope(&self) -> bool {
+        self.section == Section::Decky && !self.help_active && self.closing.is_none()
+            && self.decky.in_subpage()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn take_native_decky_returned(&mut self) -> bool {
+        std::mem::take(&mut self.native_decky_returned)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn native_web_input_present(&mut self) -> bool {
+        self.section == Section::Decky && !self.help_active && self.closing.is_none()
+            && !self.protect_decky && !self.receipt_text_shield && !self.body_input_gate.blocked()
+            && (self.decky.editing() || self.decky.has_pending_keyboard_notice())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn set_native_web_body_shield(&mut self, blocked: bool) {
+        self.native_web_body_shield = blocked;
+    }
+
+    /// The native drawer must not fall through to native Decky navigation
+    /// when a still-opening Web notice cannot consume an edge yet.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn input_native_web_draft(&mut self, press: Press) {
+        if matches!(press, Press::A | Press::B | Press::Move(_) | Press::X | Press::Y
+            | Press::Lb | Press::Rb | Press::Lt | Press::Rt)
+        {
+            self.decky.input(press, self.sections[Section::Decky.index()].focus.current);
+        }
+        self.pending = PendingInput::default();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn protect_decky_after_back(&mut self) {
+        self.pending = PendingInput { block_activate: true, ..Default::default() };
+        self.stop.0 = None;
+        self.protect_decky = true;
+        #[cfg(target_arch = "aarch64")]
+        { self.native_decky_returned = true; }
     }
 
     /// Visual-only chrome eligibility. A closing drawer, preview/receipt,
@@ -2655,9 +2707,7 @@ impl QuickAccess {
                     }
                     #[cfg(target_os = "linux")]
                     Press::B if self.section == Section::Decky && self.decky.back(&mut self.sections[self.section.index()]) => {
-                        self.pending = PendingInput { block_activate: true, ..Default::default() };
-                        self.stop.0 = None;
-                        self.protect_decky = true;
+                        self.protect_decky_after_back();
                         return;
                     }
                     Press::B => {
@@ -2738,10 +2788,7 @@ impl QuickAccess {
                 Press::Rb => self.step_section(1, true),
                 #[cfg(target_os = "linux")]
                 Press::B if !self.help_active && self.section == Section::Decky && self.decky.back(&mut self.sections[self.section.index()]) => {
-                    // The game drawer dispatches each button independently.
-                    self.pending = PendingInput { block_activate: true, ..Default::default() };
-                    self.stop.0 = None;
-                    self.protect_decky = true;
+                    self.protect_decky_after_back();
                     return;
                 }
                 Press::B | Press::QuickAccess => {
@@ -3881,14 +3928,21 @@ pub(super) fn show_with_native_paint(
         (panel, clicked, panel)
     };
     let preset_owns_frame = drawer.preset_owns_input();
-    if outside && !preset_owns_frame && drawer.dismiss_outside(now, focused, editing) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_web_body_shield = drawer_surface && drawer.native_web_body_shield;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let native_web_body_shield = false;
+    if outside && !preset_owns_frame && !native_web_body_shield
+        && drawer.dismiss_outside(now, focused, editing)
+    {
         if let Some(cue) = drawer.pending_sound.take() {
             play_sound(ui.ctx(), bp, f, cue);
         }
         ui.ctx().request_repaint();
     }
     let active = focused && !std::mem::take(&mut drawer.protect_decky) && !editing
-        && drawer.closing.is_none() && !preset_owns_frame && !drawer.pending.help_back;
+        && drawer.closing.is_none() && !preset_owns_frame && !drawer.pending.help_back
+        && !native_web_body_shield;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let active = if !drawer.help_active && drawer.section == Section::System {
         if !bp.in_game() { drawer.system_focus(focused); }
@@ -4652,7 +4706,16 @@ pub(super) fn show_with_native_paint(
     }
     #[cfg(target_os = "linux")]
     if let Some(nav) = decky_nav {
-        drawer.decky.navigate(nav, section);
+        #[cfg(target_arch = "aarch64")]
+        let native_back = drawer_surface && matches!(&nav, decky::Navigation::Back | decky::Navigation::Reconnect);
+        #[cfg(not(target_arch = "aarch64"))]
+        let native_back = false;
+        if native_back {
+            #[cfg(target_arch = "aarch64")]
+            { drawer.native_decky_returned |= drawer.decky.back(section); }
+        } else {
+            drawer.decky.navigate(nav, section);
+        }
         ui.ctx().request_repaint();
     }
     if !close && steam_tab_clicked.is_none() && let Some(nav) = help_nav {
@@ -4741,6 +4804,8 @@ pub(super) fn show_with_native_paint(
                 focus.take_press();
             }
             if let Some(reason) = drawer.decky.take_web_close_reason() {
+                #[cfg(target_arch = "aarch64")]
+                if drawer_surface { drawer.native_decky_returned = true; }
                 drawer.web_shield.on_closed(
                     ui.ctx().cumulative_frame_nr(),
                     std::time::Instant::now(),
