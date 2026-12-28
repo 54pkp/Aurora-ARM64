@@ -1973,6 +1973,34 @@ mod row_renderer {
         }).textures_delta.clear();
     }
 
+    #[test]
+    fn w46_notification_matrix_wrapped_text_at_150_percent_does_not_cover_either_hit() {
+        let ctx=egui::Context::default();
+        let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
+            let width=320.0;
+            let scale=1.5;
+            let probe=settings_paint::notification_matrix_geometry(
+                Rect::from_min_size(egui::Pos2::ZERO,vec2(width,1.0)),scale).unwrap();
+            let label="Long synthetic notification about a friend's game session and a multiline localized event description";
+            let note="The master sound setting must permit this independent event.";
+            let font=|size| settings_paint::with_text_scale(egui::FontId::proportional(size),1.5);
+            let ink=steam_skin_settings::COLOR_SETTING_LABEL;
+            let title=layout_wrapped(ui.painter(),label,font(16.0),ink,probe.label.width(),usize::MAX);
+            let reason=layout_wrapped(ui.painter(),note,font(12.0),ink,probe.label.width(),usize::MAX);
+            assert!(title.rows.len()>1 && reason.rows.len()>1);
+            let h=(title.size().y+reason.size().y+24.0*scale).max(44.0*scale);
+            let rect=Rect::from_min_size(egui::Pos2::ZERO,vec2(width,h));
+            let g=settings_paint::notification_matrix_geometry(rect,scale).unwrap();
+            assert!(g.label.height()>=title.size().y+reason.size().y+6.0*scale);
+            assert!(g.label.right()<g.cells[0].left() && g.cells[0].right()<g.cells[1].left());
+            let left=g.cells[0].center(); let right=g.cells[1].center();
+            assert!(g.cells[0].contains(left)&&!g.cells[1].contains(left));
+            assert!(g.cells[1].contains(right)&&!g.cells[0].contains(right));
+            steam_skin_settings::paint_settings_toggle_text(ui.painter(),g.label,title,Some(reason),(ink,ink),scale);
+        });
+        out.textures_delta.clear();
+    }
+
     #[derive(Clone)]
     struct AudioPointerLease<T> {
         id: Id,
@@ -2207,7 +2235,100 @@ mod row_renderer {
                 );
                 *y = r.bottom();
             };
-            for (index, row) in list_rows.into_iter().enumerate() {
+            use notifications::NotificationLayoutRow as NoticeLayout;
+            let can_pair = steam_skin && section == NOTIFICATIONS
+                && settings_paint::notification_matrix_geometry(column.row(0.0,1.0),control_scale).is_some();
+            let (list_rows, matrix_paired) = notifications::notification_matrix_layout(list_rows, can_pair);
+            let mut matrix_complete = matrix_paired;
+            for (index, layout_row) in list_rows.into_iter().enumerate() {
+                let row = match layout_row {
+                    NoticeLayout::Ordinary(row) => row,
+                    NoticeLayout::Heading { label, columns } => {
+                        // Real group headings and column labels are measured but never focus stops.
+                        y += 18.0 * control_scale;
+                        let Some(geom) = settings_paint::notification_matrix_geometry(column.row(0.0,1.0),control_scale)
+                            else { matrix_complete=false; continue; };
+                        let ink = steam_skin_settings::COLOR_SETTING_LABEL;
+                        let title_width = if columns { geom.label.width() } else { width };
+                        let title = layout_wrapped(&q,&label,field_label_font.clone(),ink,title_width,usize::MAX);
+                        let headings = columns.then(|| [t!("Pop-ups"), t!("Play sound")].map(|label|
+                            layout_wrapped(&q,label,field_note_font.clone(),SpPalette::HIGH_EMPHASIS,
+                                geom.cells[0].width(),usize::MAX)));
+                        let text_height = headings.as_ref().map_or(title.size().y, |headings|
+                            headings.iter().map(|g| g.size().y).fold(title.size().y,f32::max));
+                        let rect = column.next(&mut y,text_height + 12.0*control_scale,row_gap);
+                        let Some(geom) = settings_paint::notification_matrix_geometry(rect,control_scale)
+                            else { matrix_complete=false; continue; };
+                        let title_rect = if columns { geom.label } else { rect };
+                        let title_pos = pos2(title_rect.left(),title_rect.center().y-title.size().y*0.5);
+                        q.with_clip_rect(title_rect.intersect(row_clip)).galley(title_pos,title,ink);
+                        if let Some(headings) = headings {
+                            for (galley,cell) in headings.into_iter().zip(geom.cells) {
+                                let gpos = cell.center()-galley.size()*0.5;
+                                q.with_clip_rect(cell.intersect(row_clip)).galley(gpos,galley,SpPalette::HIGH_EMPHASIS);
+                            }
+                        }
+                        continue;
+                    }
+                    NoticeLayout::Pair { label, popup, sound } => {
+                        // One shared card, two original readback/actions and stable child IDs.
+                        // Only cell rectangles are registered, never the label/background.
+                        let Some(geom) = settings_paint::notification_matrix_geometry(column.row(0.0,1.0),control_scale)
+                            else { matrix_complete=false; continue; };
+                        let ink = steam_skin_settings::COLOR_SETTING_LABEL;
+                        let note_ink = steam_skin_settings::COLOR_SETTING_SECONDARY;
+                        let label_g = layout_wrapped(&q,label,field_label_font.clone(),ink,
+                            geom.label.width(),usize::MAX);
+                        // Disabled cells retain their specific reason, with full text wrapping.
+                        // Enabled event semantics remain available from each cell's hover help.
+                        let mut reasons = Vec::new();
+                        if !popup.enabled { reasons.push(format!("{}: {}",t!("Pop-ups"),popup.note)); }
+                        if !sound.enabled && (popup.enabled || sound.note != popup.note) {
+                            reasons.push(format!("{}: {}",t!("Play sound"),sound.note));
+                        }
+                        let note_g = (!reasons.is_empty()).then(|| layout_wrapped(&q,&reasons.join("\n"),
+                            field_note_font.clone(),note_ink,geom.label.width(),usize::MAX));
+                        let h = field_height(label_g.size().y,note_g.as_ref().map_or(0.0,|g|g.size().y),note_g.is_some())
+                            .max((44.0*control_scale).max(44.0));
+                        let row = column.next(&mut y,h,row_gap);
+                        let Some(geom) = settings_paint::notification_matrix_geometry(row,control_scale)
+                            else { matrix_complete=false; continue; };
+                        steam_skin_settings::paint_settings_field_card(&q,row,false,row_scale);
+                        steam_skin_settings::paint_settings_toggle_text(&q,geom.label,label_g,note_g,(ink,note_ink),s);
+                        for (cell,rect) in [popup,sound].into_iter().zip(geom.cells) {
+                            let id = Id::unique(("bp-set-row",section,cell.key.as_str()));
+                            let bounds = (id,row.top()-row_top,row.bottom()-row_top);
+                            let row_index = rendered_rows.len();
+                            rendered_rows.push(bounds);
+                            first_row.get_or_insert(bounds);
+                            paint::qa_record_control(&q,rect.intersect(row_clip),&cell.label);
+                            let hit = body_input.focus_item(&mut bp.focus,&child,id,rect,row_clip);
+                            if hit.focused {
+                                bp.settings.last_row_index = Some(row_index);
+                                reveal = Some(bounds);
+                                steam_skin_settings::paint_settings_field_card(&q,rect,true,row_scale);
+                            }
+                            let track = primitives::toggle_track_rect(rect,control_scale);
+                            let track = track.translate(vec2(rect.center().x-track.center().x,0.0));
+                            let phase = crate::bigpicture::steam_ui::game_menus::mt38_direct_toggle_phase(
+                                &child,id.with("sp-switch"),track,q.clip_rect(),cell.on,reduced_motion||!cell.enabled,
+                            );
+                            if cell.enabled {
+                                primitives::sp_toggle(&q,track,cell.on,hit.focused,phase,control_scale);
+                            } else {
+                                steam_skin_settings::paint_locked_settings_toggle(&q,track,cell.on);
+                            }
+                            if !cell.note.is_empty() && let Some(response) = hit.response.as_ref() {
+                                response.clone().on_hover_text(&cell.note);
+                            }
+                            // Use the existing body/visible pointer gate and one-shot Act. A
+                            // left/right direction is consumed as focus only by the host.
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,rect,Some(track),true,
+                                (!cell.enabled).then_some(cell.note.as_str()),cell.act);
+                        }
+                        continue;
+                    }
+                };
                 // A group title is neither a second tab stop nor an action. Height is part of the real scroll extent.
                 if gap19_security && index == 0 && let Some(style) = gap_style {
                     if calibrated {
@@ -3352,6 +3473,14 @@ mod row_renderer {
                 picked = None;
                 picked_step = None;
                 volume_pick = None;
+            }
+            if matrix_complete && body_input.active && child.is_enabled() && !child.ctx().will_discard()
+                && !skin_overlay && !settings_dropdown_open(bp)
+            {
+                let receipt = (child.ctx().cumulative_frame_nr(),bp.page_focus_epoch,child.ctx().viewport_id());
+                let key = notification_matrix_receipt_id(receipt.2);
+                child.ctx().data_mut(|d| d.insert_temp(key,receipt));
+                bp.settings.notification_matrix_receipt = Some(receipt);
             }
             let height = y - row_top + if steam_skin { 60.0 * s } else { 0.0 };
             RenderedSettingsRows { height, first_row, reveal, rendered_rows, picked: volume_pick.or(picked), picked_step }
