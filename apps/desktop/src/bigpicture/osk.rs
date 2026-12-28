@@ -304,6 +304,47 @@ const fn extended_keys_for(base: char) -> Option<&'static [char]> {
 
 const LONG_PRESS_SECS: f64 = 0.38;
 const EXTENDED_KEY_LONG_PRESS_SECS: f64 = 0.42;
+const BACKSPACE_FIRST_REPEAT_SECS: f64 = 0.45;
+const BACKSPACE_REPEAT_SECS: f64 = 0.20;
+
+#[derive(Clone, Copy, PartialEq)]
+enum BackspaceOrigin {
+    Confirm,
+    Pointer,
+    Pad(usize),
+}
+
+/// One held, visible deletion cap. A repeat cannot transfer to a new
+/// geometry, owner, layout, preedit state or physical input stream.
+#[derive(Clone, Copy)]
+struct BackspaceRepeat {
+    origin: BackspaceOrigin,
+    id: Id,
+    rect: Rect,
+    composing: bool,
+    next_at: f64,
+    last_at: f64,
+}
+
+impl BackspaceRepeat {
+    fn new(origin: BackspaceOrigin, cap: &RenderedCap, composing: bool, now: f64) -> Self {
+        Self { origin, id: cap.id, rect: cap.rect, composing,
+            next_at: now + BACKSPACE_FIRST_REPEAT_SECS, last_at: now }
+    }
+
+    // One due deletion per sampled frame. Never burst/catch up after a stall.
+    fn tick(&mut self, now: f64) -> Option<bool> {
+        if !now.is_finite() || now < self.last_at {
+            return None;
+        }
+        self.last_at = now;
+        let due = now + 1e-9 >= self.next_at;
+        if due {
+            self.next_at = now + BACKSPACE_REPEAT_SECS;
+        }
+        Some(due)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct HoldState {
@@ -721,6 +762,10 @@ pub struct OskState {
     ignore_pointer_release: bool,
     confirm_hold: Option<HoldState>,
     confirm_down: bool,
+    backspace_repeat: Option<BackspaceRepeat>,
+    // A deletion pointer press already edited once: its eventual click must
+    // never delete again, even after the repeat itself was retired.
+    backspace_pointer_release: bool,
     extended_popup: Option<ExtendedKeysPopup>,
     extended_release_fence: bool,
     opened_at: Option<f64>,
@@ -801,6 +846,8 @@ impl Default for OskState {
             ignore_pointer_release: false,
             confirm_hold: None,
             confirm_down: false,
+            backspace_repeat: None,
+            backspace_pointer_release: false,
             extended_popup: None,
             extended_release_fence: false,
             opened_at: None,
@@ -866,6 +913,7 @@ impl OskState {
         self.owned_asset_drag = None;
         self.game_cancel_pointer_pending = false;
         self.confirm_hold = None;
+        self.backspace_repeat = None;
         self.extended_release_fence |= self.extended_popup.is_some();
         self.extended_popup = None;
         self.key_pop = None;
@@ -1004,9 +1052,12 @@ impl OskState {
         self.cancel_preedit();
     }
 
-    fn steam_extra_pages(&self, ctx: &egui::Context) -> bool {
+    fn steam_extra_layout(&self, ctx: &egui::Context) -> bool {
         is_steam_skin(ctx) && active_osk_theme(ctx, self) == OskThemePreset::SteamDeckDefault
-            && !self.composing()
+    }
+
+    fn steam_extra_pages(&self, ctx: &egui::Context) -> bool {
+        self.steam_extra_layout(ctx) && !self.composing()
     }
 
     fn set_steam_extra_page(&mut self, page: SteamExtraPage) {
@@ -1459,6 +1510,9 @@ impl OskState {
             self.pad_clicks.clear();
             self.pad_holds = [None; 2];
             self.last_hovered_key = [None; 2];
+            if self.backspace_repeat.is_some_and(|hold| matches!(hold.origin, BackspaceOrigin::Pad(_))) {
+                self.backspace_repeat = None;
+            }
         }
         self.touchpads = pads;
     }
@@ -1466,6 +1520,9 @@ impl OskState {
     pub(super) fn cancel_confirm(&mut self) {
         self.confirm_hold = None;
         self.confirm_down = false;
+        if self.backspace_repeat.is_some_and(|hold| hold.origin == BackspaceOrigin::Confirm) {
+            self.backspace_repeat = None;
+        }
     }
 
     pub fn set_confirm_down(&mut self, down: bool) {
@@ -4132,6 +4189,7 @@ fn draw_panel(
     };
     let next_lang_hint = state.next_layout_short_label();
     let multi_ime = state.allowed_layout_cycle().len() > 1;
+    let direct_steam_extra = state.steam_extra_layout(ui.ctx());
     let steam_backspace = i18n::steam_loc_or("#Key_Backspace", "Backspace");
     let steam_caps = i18n::steam_loc_or("#Key_Caps", "Caps");
     let steam_enter = i18n::steam_loc_or("#Key_Enter", "Enter");
@@ -4554,7 +4612,7 @@ fn draw_panel(
         let columns = row(y, key_h, &vec![1.0; if multi_ime { 7 } else { 6 }], &fixed);
         let space_idx = if multi_ime { 2 } else { 1 };
         let extra = if in_steam_extra { KeyOp::SteamPage(SteamExtraPage::Keyboard) }
-            else if steam_extra_pages { KeyOp::SteamPage(SteamExtraPage::Emoji) } else { KeyOp::ToggleEmoji };
+            else if direct_steam_extra { KeyOp::SteamPage(SteamExtraPage::Emoji) } else { KeyOp::ToggleEmoji };
         push_cap(SteamExtraPage::Emoji.entry_id(), columns[0], "", None, None,
             CapStyle::UtilityIcon(Icon::Emoji), extra, None, None);
         if multi_ime {
@@ -4675,11 +4733,13 @@ fn draw_panel(
     // Do not retain or dispatch a pointer/controller/trackpad event from an
     // unarmed frame. Rendering above stays live for the opening animation.
     if !armed {
+        state.backspace_repeat = None;
         state.last_caps.clear();
         state.focus.pause_frame();
         return Vec::new();
     }
     if passive_offset.is_some() {
+        state.backspace_repeat = None;
         // Retain actual moving layout for visual/position checks, but do not
         // project inputs or carry a clipped target into a live release.
         state.last_caps.clear();
@@ -4914,6 +4974,41 @@ fn draw_panel(
     state.game_cancel_pointer_pending = capture_cancel && down
         && (game_cancel_down || (previous_cancel && !pressed && !released));
 
+    // Official Backspace repeats independently of the accent/secondary
+    // hold machines. Only a fresh edge on the exact visible key arms it.
+    let can_repeat_backspace = steam_skin && !cancel_owner && !physical_draft
+        && !popup_at_start && !modifier_transition && !retired_popup_touch
+        && !pointer_scrolled && input.dir.is_none()
+        && !input.lt && !input.l3 && !input.x && !input.y && !input.lb && !input.rb && !input.rt
+        && state.preedit_edit_frame != Some(ui.ctx().cumulative_frame_nr());
+    let backspace_cap = |id| caps.iter().find(|c| c.id == id && matches!(c.op, KeyOp::Action(OverlayAction::Backspace)));
+    let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+    let mut repeat_start = None;
+    let mut repeat_conflict = false;
+    let mut offer_repeat = |hold| {
+        if repeat_start.replace(hold).is_some() { repeat_conflict = true; }
+    };
+    if pressed && !released {
+        state.backspace_pointer_release = false;
+    }
+    let suppress_backspace_release = state.backspace_pointer_release && released;
+    if !down { state.backspace_pointer_release = false; }
+    if suppress_backspace_release && !input.confirm
+        && op_triggered.is_some_and(|(_, op)| matches!(op, KeyOp::Action(OverlayAction::Backspace)))
+    {
+        op_triggered = None;
+    }
+    if can_repeat_backspace && pressed && down && !released && !stale_pointer
+        && let Some(cap) = pointer_down_cap.and_then(|id| backspace_cap(id))
+        && pointer_pos.is_some_and(|pos| cap.rect.contains(pos))
+    {
+        state.backspace_pointer_release = true;
+        operations.push((cap.id, cap.op));
+        // A pointer press commits now, not again on its eventual release.
+        if op_triggered.is_some_and(|(id, op)| id == cap.id && matches!(op, KeyOp::Action(OverlayAction::Backspace))) { op_triggered = None; }
+        offer_repeat(BackspaceRepeat::new(BackspaceOrigin::Pointer, cap, composing, now));
+    }
+
     // Pointer / touch long-press state machine.
     let mut suppress_pointer_click = false;
     if let Some(down_id) = pointer_down_cap {
@@ -4968,6 +5063,12 @@ fn draw_panel(
 
     // Controller A / pointer click activation.
     if let Some((id, op)) = op_triggered {
+        if can_repeat_backspace && input.confirm && state.confirm_down
+            && state.focus.current == Some(id)
+            && let Some(cap) = backspace_cap(id)
+        {
+            offer_repeat(BackspaceRepeat::new(BackspaceOrigin::Confirm, cap, composing, now));
+        }
         if input.confirm && state.confirm_down {
             if let Some(cap) = caps.iter().find(|c| c.id == id)
                 && let Some(sec) = cap.secondary_op.or_else(|| cap.extended_base.map(|_| op))
@@ -5061,6 +5162,11 @@ fn draw_panel(
                 // The pad is resolved after the cap paint; show the first sample next frame.
                 ui.ctx().request_repaint();
             }
+            if can_repeat_backspace && matches!(cap.op, KeyOp::Action(OverlayAction::Backspace))
+                && state.touchpads[index].click && state.touchpads[index].down
+            {
+                offer_repeat(BackspaceRepeat::new(BackspaceOrigin::Pad(index), cap, composing, now));
+            }
             if let Some(sec) = cap.secondary_op && state.touchpads[index].click {
                 // If an earlier hold was still pending, commit its primary before starting the new hold.
                 if let Some(prev) = state.pad_holds[index].take() && !prev.long_fired {
@@ -5104,6 +5210,46 @@ fn draw_panel(
                 }
             }
         }
+    }
+
+    // A cap press emits its ordinary first deletion above. Only the same
+    // live release owner may generate subsequent operations. Other edits,
+    // loss of geometry/focus/contact, or a page change retire without replay.
+    let repeat_valid = |hold: BackspaceRepeat| {
+        can_repeat_backspace && hold.composing == composing
+            && backspace_cap(hold.id).is_some_and(|cap| cap.rect == hold.rect)
+            && match hold.origin {
+                BackspaceOrigin::Confirm => state.confirm_down && state.focus.current == Some(hold.id),
+                BackspaceOrigin::Pointer => down && !released && !stale_pointer
+                    && pointer_down_cap == Some(hold.id)
+                    && pointer_pos.is_some_and(|pos| hold.rect.contains(pos)),
+                BackspaceOrigin::Pad(index) => {
+                    let finger = state.touchpads[index];
+                    finger.down && finger.click
+                        && hold.rect.contains(project_trackpad_pos_with_sensitivity(
+                            keys_rect, index, finger.x, finger.y, tp_sensitivity))
+                }
+            }
+    };
+    if repeat_conflict || !can_repeat_backspace
+        || operations.iter().any(|(_, op)| !matches!(op, KeyOp::Action(OverlayAction::Backspace)))
+    {
+        state.backspace_repeat = None;
+    } else if let Some(start) = repeat_start {
+        state.backspace_repeat = (now.is_finite() && repeat_valid(start)).then_some(start);
+    } else if let Some(mut hold) = state.backspace_repeat {
+        // A new deletion edge without the matching captured start is not
+        // permission to keep an old repeating gesture alive.
+        state.backspace_repeat = if operations.is_empty() && repeat_valid(hold) {
+            hold.tick(now).map(|due| {
+                if due { operations.push((hold.id, KeyOp::Action(OverlayAction::Backspace))); }
+                hold
+            })
+        } else { None };
+    }
+    if let Some(hold) = state.backspace_repeat {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+            (hold.next_at - now).max(0.001)));
     }
 
     // Enter was consumed by edit_physical_segment, but RT, A and touch
@@ -5364,6 +5510,13 @@ fn draw_panel(
         KeyOp::SteamPage(page) => Some(page),
         _ => None,
     }) {
+        // The visible smiley can be selected directly from a Chinese
+        // candidate frame. Cancel the old spelling once, then bind the
+        // actual Steam page/focus rather than toggling the hidden legacy flag.
+        if page != SteamExtraPage::Keyboard && state.composing() {
+            state.cancel_preedit();
+            state.emoji_mode = false;
+        }
         state.set_steam_extra_page(page);
         ui.ctx().request_repaint();
         return actions;
@@ -5463,6 +5616,7 @@ fn draw_panel(
     let held_edit = pointer_down_cap.is_some_and(|id| id != submit_id)
         || state.confirm_hold.is_some() || state.pointer_hold.is_some()
         || state.pad_holds.iter().any(Option::is_some)
+        || state.backspace_repeat.is_some()
         || (stale_pointer && (down || released));
     if (held_edit || !caps.iter().any(|cap| cap.id == submit_id))
         && shortcut == Some(OverlayAction::Submit)
@@ -9267,6 +9421,110 @@ mod tests {
         assert_eq!(w112_tail_frame(&reduced_ctx, &mut reduced, 1.0, OskInput::default(), vec![], true),
             [OverlayAction::Char('`')]);
         assert!(!reduced.launcher_motion_settled, "instant preference needs no tail latch");
+    }
+
+    #[test]
+    fn w38_backspace_confirm_repeats_on_current_cap_and_releases_without_extra_delete() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        let mut text = String::from("abcdef");
+        state.sync_target(Id::unique("w38-backspace-confirm"), &text);
+        let frame = |state: &mut OskState, now, input, events| {
+            w112_tail_frame(&ctx, state, now, input, events, true)
+        };
+        assert!(frame(&mut state, 1.0, OskInput::default(), vec![]).is_empty());
+        assert!(frame(&mut state, 1.1, OskInput::default(), vec![]).is_empty());
+        let backspace = Id::unique(("bp-osk-k", 0usize, 13usize));
+        assert!(state.last_caps.iter().any(|(id, _)| *id == backspace));
+        state.focus.current = Some(backspace);
+        state.set_confirm_down(true);
+        for (time, fresh, expected, remaining) in [
+            (2.0, true, true, "abcde"),
+            (2.449, false, false, "abcde"),
+            (2.45, false, true, "abcd"),
+            (2.649, false, false, "abcd"),
+            (2.65, false, true, "abc"),
+            (2.85, false, true, "ab"),
+        ] {
+            let actions = frame(&mut state, time, OskInput { confirm: fresh, ..Default::default() }, vec![]);
+            assert_eq!(actions, if expected { vec![OverlayAction::Backspace] } else { vec![] });
+            for action in actions { apply_overlay_action(&mut state, &mut text, action, None, false); }
+            assert_eq!(text, remaining);
+        }
+        state.set_confirm_down(false);
+        assert!(frame(&mut state, 3.05, OskInput::default(), vec![]).is_empty());
+        assert!(state.backspace_repeat.is_none());
+        // A press across a blur+refocus must not resume in a new frame.
+        state.focus.current = Some(backspace);
+        state.set_confirm_down(true);
+        assert_eq!(frame(&mut state, 3.1, OskInput { confirm: true, ..Default::default() }, vec![]),
+            [OverlayAction::Backspace]);
+        assert!(frame(&mut state, 3.55, OskInput::default(),
+            vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true)]).is_empty());
+        assert!(state.backspace_repeat.is_none());
+        assert!(frame(&mut state, 3.75, OskInput::default(), vec![]).is_empty());
+    }
+
+    #[test]
+    fn w38_backspace_pointer_repeats_only_in_captured_rectangle_and_never_on_release() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        state.sync_target(Id::unique("w38-backspace-pointer"), "abcdef");
+        let frame = |state: &mut OskState, now, events| {
+            w112_tail_frame(&ctx, state, now, OskInput::default(), events, true)
+        };
+        assert!(frame(&mut state, 1.0, vec![]).is_empty());
+        assert!(frame(&mut state, 1.1, vec![]).is_empty());
+        let id = Id::unique(("bp-osk-k", 0usize, 13usize));
+        let rect = state.last_caps.iter().find(|(key, _)| *key == id).unwrap().1;
+        let center = rect.center();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(&mut state, 2.0, vec![egui::Event::PointerMoved(center), button(center, true)]),
+            [OverlayAction::Backspace]);
+        assert!(frame(&mut state, 2.449, vec![]).is_empty());
+        assert_eq!(frame(&mut state, 2.45, vec![]), [OverlayAction::Backspace]);
+        assert_eq!(frame(&mut state, 2.65, vec![]), [OverlayAction::Backspace]);
+        let outside = pos2(rect.left() - 2.0, center.y);
+        assert!(frame(&mut state, 2.85, vec![egui::Event::PointerMoved(outside)]).is_empty());
+        assert!(state.backspace_repeat.is_none());
+        assert!(frame(&mut state, 3.05, vec![egui::Event::PointerMoved(center)]).is_empty());
+        assert!(frame(&mut state, 3.06, vec![button(center, false)]).is_empty());
+        assert_eq!(frame(&mut state, 3.2, vec![button(center, true)]), [OverlayAction::Backspace]);
+        assert!(frame(&mut state, 3.3, vec![button(center, false)]).is_empty());
+    }
+
+    #[test]
+    fn w38_first_emoji_selection_from_chinese_candidates_opens_real_rail_without_edit() {
+        let ctx = m5_steam_context();
+        let mut state = w112_tail_state(OskPositionMode::DockBottom, true);
+        state.sync_target(Id::unique("w38-emoji-from-pinyin"), "fixed suffix");
+        state.allow_pinyin(true);
+        let mut composed = Vec::new();
+        compose(&mut state, OverlayAction::Char('d'), &mut composed);
+        compose(&mut state, OverlayAction::Char('a'), &mut composed);
+        assert!(composed.is_empty() && state.composing());
+        let frame = |state: &mut OskState, now, input|
+            w112_tail_frame(&ctx, state, now, input, vec![], true);
+        assert!(frame(&mut state, 1.0, OskInput::default()).is_empty());
+        assert!(frame(&mut state, 1.1, OskInput::default()).is_empty());
+        assert!((1usize..=7).any(|i| state.focus.exists(Id::unique(("bp-osk-pinyin", i)))));
+        let emoji = SteamExtraPage::Emoji.entry_id();
+        assert!(state.focus.exists(emoji));
+        state.focus.current = Some(emoji);
+        state.set_confirm_down(true);
+        assert!(frame(&mut state, 1.2, OskInput { confirm: true, rt: true, ..Default::default() }).is_empty());
+        assert_eq!(state.steam_extra_page, SteamExtraPage::Emoji);
+        assert!(!state.composing() && !state.emoji_mode);
+        state.set_confirm_down(false);
+        assert!(frame(&mut state, 1.3, OskInput::default()).is_empty());
+        assert!(state.focus.exists(emoji_category_id(0)));
+        assert_eq!(state.focus.current, Some(emoji_category_id(0)));
+        assert!(frame(&mut state, 1.4, OskInput { back: true, ..Default::default() }).is_empty());
+        assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
+        assert!(frame(&mut state, 1.5, OskInput::default()).is_empty());
+        assert_eq!(state.focus.current, Some(emoji));
     }
 
     #[test]
