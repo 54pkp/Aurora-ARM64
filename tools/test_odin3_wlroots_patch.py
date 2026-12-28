@@ -244,12 +244,15 @@ class NativeTearLeaseTests(unittest.TestCase):
 
     def test_original_peer_and_bind_authority_precede_tear(self):
         req = self.func("odin_request")
-        order = ['!odin_color.enabled', 'SO_PEERCRED', 'peer.uid != geteuid()', '"OWNER "',
-                 'peer.pid != odin_color.owner', '!odin_alive(&odin_color.app_watch)',
-                 '"TEAR1 "', '!odin_fields(buf + 6, 7, v)', 'odin_tear_grant(client, v)',
+        gate, hdr = req.split('if (!odin_color.enabled) { return false; }', 1)
+        for token in ("!odin_color.enabled && !odin_sdr.enabled", "SO_PEERCRED",
+                      "peer.uid != geteuid()", "getppid() != odin_color.supervisor"):
+            self.assertIn(token, gate)
+        order = ['"OWNER "', 'peer.pid != odin_color.owner', '!odin_alive(&odin_color.app_watch)',
+                 '"TEAR1 "', '!odin_fields(buf + 6, 7, v)', 'odin_tear_grant(client, v, false)',
                  '"CLEAR"', '"BIND "', 'odin_watch_pid(&odin_color.game_watch',
                  'odin_color.birth = v[2]', 'odin_color.binding = client']
-        self.assertEqual(sorted(map(req.index, order)), list(map(req.index, order)))
+        self.assertEqual(sorted(map(hdr.index, order)), list(map(hdr.index, order)))
         for token in ("*p < '1'", "*p > '9'", "strtoull(p, &end, 10)", "errno || *end !="):
             self.assertIn(token, self.func("odin_fields"))
         for token in ("size > 160", "strlen(buf) != size", "getppid() != odin_color.supervisor"):
@@ -261,16 +264,18 @@ class NativeTearLeaseTests(unittest.TestCase):
         self.assertEqual(contract, list(zip("012345", ("app_id", "game", "birth", "dev",
                                                        "ino", "view_id"))))
         for guard in ("odin_tear.client ||", "client == odin_color.control",
-                      "client == odin_color.binding", "!odin_color.binding", "!v[6]",
-                      "v[6] <= odin_tear.last_ticket", "!odin_open(client)"):
+                      "client == odin_color.binding", "!v[6]", "!odin_open(client)"):
             self.assertIn(guard, grant[:grant.index("return false;")])
+        hdr_condition = grant.split("} else if (!odin_color.binding", 1)[1].split("return false;", 1)[0]
+        self.assertIn("v[6] <= odin_tear.last_ticket", hdr_condition)
+        self.assertEqual(len(re.findall(r"v\[\d\] != (?:\(uint64_t\))?odin_color\.", hdr_condition)), 6)
         self.assertIn("odin_tear.last_ticket = odin_tear.ticket = v[6]", grant)
         self.assertNotIn("last_ticket =", self.func("odin_tear_revoke"))
 
     def test_one_request_one_positive_json_preserves_incumbent(self):
         ipc = compact_c(self.ipc)
         self.assertIn("const bool first = !client->odin_seen; client->odin_seen = true;", ipc)
-        self.assertIn("if (client->odin_tear_only) { ipc_client_disconnect(client);", ipc)
+        self.assertIn("if (client->odin_tear_only || client->odin_tear_owner_only) { ipc_client_disconnect(client);", ipc)
         self.assertIn("if (tear && first) { client->odin_tear_only = true; }", ipc)
         self.assertIn("if (!ok && !tear)", ipc)
         self.assertIn(r'"[{\"success\":true,\"ticket\":%" PRIu64 "}]"', ipc)
@@ -288,15 +293,24 @@ class NativeTearLeaseTests(unittest.TestCase):
         existing = self.func("ipc_odin_game_surface")
         for guard in ("odin_open(odin_color.control)", "odin_open(odin_color.binding)",
                       "odin_alive(&odin_color.app_watch)", "odin_alive(&odin_color.game_watch)",
-                      "seat_get_focus", "focused_surface != con->view->surface",
-                      "odin_matches_view", "odin_scope()", "odin_menu_active()"):
+                      "odin_current_surface(out, odin_color.game, odin_color.owner"):
             self.assertIn(guard, existing)
+        scene = self.func("odin_current_surface")
+        for guard in ("seat_get_focus", "focused_surface != con->view->surface",
+                      "odin_matches_view_for", "odin_scope_for(game, owner, app, dev, ino)",
+                      "odin_menu_active()", "root->outputs->length != 1",
+                      "strcmp(out->wlr_output->name, \"DSI-1\")",
+                      "server.session_lock.lock", "seat->has_exclusive_layer",
+                      "con->view->saved_surface_tree", "!visible.seen || visible.other"):
+            self.assertIn(guard, scene)
         self.assertNotRegex(compact_c(self.ipc + self.output),
                             r"->(?:tearing_hint|tearing_mode|allow_tearing)\s*=(?!=)")
 
     def test_root_buffer_selected_and_output_policy_preserved(self):
         candidate = self.func("ipc_odin_tear_candidate")
-        for required in ("surface != odin_tear.surface", "WLR_OUTPUT_STATE_BUFFER",
+        for required in ("!odin_tear_live(out) || !odin_tear.surface",
+                         "struct odin_visible vis = { .surface = odin_tear.surface };",
+                         "WLR_OUTPUT_STATE_BUFFER",
                          "WLR_PRIVATE.prev_scanout", "!vis.seen || vis.other || !vis.root_buffer",
                          "cb->source->n_locks > 0", "buffer == state->buffer ? odin_tear.ticket : 0"):
             self.assertIn(required, candidate)
@@ -324,6 +338,71 @@ class NativeTearLeaseTests(unittest.TestCase):
                       "ipc_odin_headroom_topology_changed", "ipc_odin_headroom_fault"):
             self.assertIn("odin_tear_revoke()", self.func(entry))
         self.assertIn("odin_tear_live(out)", self.func("odin_tear_proof"))
+
+    def test_sdr_supervisor_gate_does_not_start_color_or_reuse_owner(self):
+        init = self.func("odin_init")
+        self.assertIn('getenv("AURORA_ODIN_MANAGED_TEARING")', init)
+        self.assertIn('odin_sdr.enabled = !odin_color.enabled && managed && !strcmp(managed, "1")', init)
+        self.assertIn("odin_color.supervisor > 1 && geteuid() != 0", init)
+        self.assertIn('(!gate || !strcmp(gate, "0")) && !getenv("WLR_ODIN_DSI_HDR")', init)
+        req = self.func("odin_request")
+        owner = req.split('if (!strncmp(buf, "TEAR_OWNER1 ", 12)) {', 1)[1].split("if (odin_sdr.enabled)", 1)[0]
+        for token in ("!odin_sdr.enabled", "!first", "odin_sdr.control", "odin_color.control",
+                      "peer.pid != odin_color.supervisor", "!odin_open(client)", "!odin_fields(buf + 12, 1, v)",
+                      "v[0] <= 1", "v[0] > INT_MAX", "v[0] == (uint64_t)getpid()",
+                      "v[0] == (uint64_t)peer.pid",
+                      "!odin_watch_pid(&odin_sdr.owner_watch, v[0], client, peer.pid, 0)",
+                      "!odin_sdr.owner_watch.birth", "client->odin_tear_owner_only = true"):
+            self.assertIn(token, owner)
+        self.assertIn("odin_sdr.owner != (pid_t)v[0] || odin_sdr.owner_birth != odin_sdr.owner_watch.birth", owner)
+        self.assertNotIn("odin_color.binding =", owner)
+        self.assertNotIn("odin_color.enabled =", owner)
+        self.assertNotIn("*granted_ticket =", owner)
+        self.assertIn(r'"[{\"success\":true}]"', compact_c(self.ipc))
+
+    def test_sdr_seven_values_and_exact_root_live_without_color_bind(self):
+        req = self.func("odin_request")
+        branch = req.split("if (odin_sdr.enabled) {", 1)[1].split("if (!odin_color.enabled)", 1)[0]
+        for guard in ('strncmp(buf, "TEAR1 ", 6)', "!first", "!odin_sdr.control",
+                      "peer.pid != odin_sdr.owner", "!odin_alive(&odin_sdr.owner_watch)",
+                      "!odin_open(odin_sdr.control)", "!odin_fields(buf + 6, 7, v)",
+                      "!odin_tear_grant(client, v, true)"):
+            self.assertIn(guard, branch)
+        self.assertNotIn("odin_color.binding", branch)
+        grant = self.func("odin_tear_grant")
+        self.assertIn("!odin_watch_pid(&odin_sdr.game_watch, v[1], client, 0, v[2])", grant)
+        sdr = grant.split("if (sdr) {", 1)[1].split("} else if (!odin_color.binding", 1)[0]
+        for guard in ("v[0] > UINT32_MAX", "v[1] <= 1", "v[1] > INT_MAX",
+                      "v[6] <= odin_sdr.last_ticket", "!v[2]", "!v[4]", "!v[5]"):
+            self.assertIn(guard, sdr)
+        for index, field in enumerate(("app_id", "game", "birth", "dev", "ino", "view_id")):
+            self.assertIn(f"odin_sdr.{field} = v[{index}]", sdr)
+        target = self.func("odin_tear_target")
+        for guard in ("!odin_sdr.enabled", "!odin_open(odin_sdr.control)",
+                      "!odin_alive(&odin_sdr.owner_watch)", "!odin_alive(&odin_sdr.game_watch)",
+                      "odin_current_surface(out, odin_sdr.game, odin_sdr.owner, odin_sdr.app_id, odin_sdr.view_id, odin_sdr.dev, odin_sdr.ino, true)"):
+            self.assertIn(guard, target)
+        self.assertIn("if (native) { return false; }", self.func("odin_matches_view_for"))
+        self.assertIn("st.st_dev == dev && st.st_ino == ino", self.func("odin_scope_for"))
+        self.assertIn("pid == game && uid == geteuid()", self.func("odin_matches_view_for"))
+        self.assertIn("odin_tear_target(out) != odin_tear.surface", self.func("odin_tear_live"))
+        self.assertIn("ipc_odin_tear_candidate(output, &pending)", compact_c(self.output))
+        self.assertNotIn("ipc_odin_tear_candidate(output, opts.odin_native_game_surface", compact_c(self.output))
+
+    def test_sdr_teardown_and_ticket_proof_are_independent(self):
+        disconnect = self.func("odin_disconnect").split("if (client == odin_sdr.control)", 1)[1].split("if (client == odin_color.control)", 1)[0]
+        self.assertIn("odin_tear_revoke()", disconnect)
+        self.assertIn("odin_unwatch(&odin_sdr.owner_watch)", disconnect)
+        self.assertNotIn("odin_color.", disconnect)
+        revoke = self.func("odin_tear_revoke")
+        for guard in ("wl_list_remove(&odin_sdr.unmap.link)", "wl_list_remove(&odin_sdr.destroy.link)",
+                      "odin_unwatch(&odin_sdr.game_watch)", "odin_tear.sdr = false"):
+            self.assertIn(guard, revoke)
+        self.assertIn("odin_tear_revoke()", self.func("odin_sdr_surface_gone"))
+        self.assertIn("wl_signal_add(&surface->events.unmap, &odin_sdr.unmap)", self.func("odin_tear_grant"))
+        self.assertIn("wl_signal_add(&surface->events.destroy, &odin_sdr.destroy)", self.func("odin_tear_grant"))
+        self.assertIn("if (!odin_tear.sdr) { odin_tear_revoke(); }", self.func("odin_native_color_clear_binding"))
+        self.assertIn("odin_sdr.last_ticket = odin_tear.ticket = v[6]", self.func("odin_tear_grant"))
 
     def test_source_present_predicate_rejects_every_missing_witness(self):
         present = self.func("ipc_odin_tear_present")
