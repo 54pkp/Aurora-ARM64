@@ -7708,23 +7708,39 @@ mod tests {
             });
             out.textures_delta.clear();
         }
-        // Do not expose stale continuation cards when the user's What's New
-        // preference is disabled, or when the model has no real news.
+        // The What's New preference gates the news feed/store entry, not
+        // independent current updates and popular shelves. Only the loss of
+        // each shelf's own source makes that row stale and unselectable.
         for disabled in [false, true] {
-            let mut filtered = model.clone();
-            if disabled { filtered.show_whats_new = false; } else { filtered.news.clear(); }
-            let ctx = egui::Context::default();
-            let mut bp = BigPicture::default();
-            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                ui.set_clip_rect(outer);
-                bp.focus.begin(ui, None, false);
-                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -500.0, 1400.0, None, Some(1.0), None, None);
-                assert_eq!(got, None);
-                assert!(!bp.focus.exists(news_store_id()));
-                assert!(!bp.focus.exists(Id::unique((NEWS_UPDATES, 42_u32))));
-                assert!(!bp.focus.exists(Id::unique((NEWS_POPULAR, 73_u32))));
-            });
-            out.textures_delta.clear();
+            for (updates, popular) in [(true, true), (true, false), (false, true), (false, false)] {
+                let mut filtered = model.clone();
+                if disabled { filtered.show_whats_new = false; } else { filtered.news.clear(); }
+                if !updates { filtered.updates.clear(); }
+                if !popular { filtered.popular.clear(); }
+                for (id, expected) in [
+                    (Id::unique((NEWS_UPDATES, 42_u32)), updates.then_some(HomeAction::OpenGame(42))),
+                    (Id::unique((NEWS_POPULAR, 73_u32)), popular.then_some(HomeAction::OpenStoreApp(73))),
+                ] {
+                    for confirm in [false, true] {
+                        let ctx = egui::Context::default();
+                        let mut bp = BigPicture::default();
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                            ui.set_clip_rect(outer);
+                            let original = ui.clip_rect();
+                            // Check idle and real A separately, on current and stale row IDs.
+                            bp.focus.current = Some(id);
+                            bp.focus.begin(ui, None, confirm);
+                            let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, -500.0, 1400.0, None, Some(1.0), None, None);
+                            assert_eq!(ui.clip_rect(), original);
+                            assert_eq!(got, if confirm { expected } else { None });
+                            assert!(!bp.focus.exists(news_store_id()));
+                            assert_eq!(bp.focus.exists(Id::unique((NEWS_UPDATES, 42_u32))), updates);
+                            assert_eq!(bp.focus.exists(Id::unique((NEWS_POPULAR, 73_u32))), popular);
+                        });
+                        out.textures_delta.clear();
+                    }
+                }
+            }
         }
     }
 

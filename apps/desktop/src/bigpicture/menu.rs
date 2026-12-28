@@ -4774,9 +4774,12 @@ mod power_tests {
         assert_eq!(menu.focus.current, Some(menu_id("controller")));
         assert_eq!(frame(&mut menu, Some(Press::A)), Some(MainMenuTarget::ControllerSettings(app_id)));
 
-        // Navigate to Exit and use its existing separate confirmation.
-        for _ in 0..5 {
+        // With Notes, Game Recording and Switch Windows unavailable, the
+        // real focus order skips those capabilities but still reaches Exit.
+        // Assert each intermediate row instead of wrapping on an old count.
+        for key in ["running-achievements", "running-guides", "game", "stop"] {
             assert_eq!(frame(&mut menu, Some(Press::Move(Dir::Down))), None);
+            assert_eq!(menu.focus.current, Some(menu_id(key)));
         }
         assert_eq!(menu.focus.current, Some(menu_id("stop")));
         let target = frame(&mut menu, Some(Press::A)).expect("Exit row selected");
