@@ -1791,8 +1791,18 @@ pub(crate) fn register_private_selection_fixtures(root: &Path, names: &[&str]) {
     assert_eq!(home.parent(), Some(Path::new("/tmp")));
     assert_eq!(home.canonicalize().unwrap(), home);
     assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(root, home.join("fixture-steam"));
-    assert_eq!(std::env::var_os("STEAM_ROOT").as_deref(), Some(root.as_os_str()));
+    // Preserve the explicit-root fixture contract for callers that exercise
+    // that mode. Private Cloud admission, however, requires STEAM_ROOT to
+    // be entirely absent; its fixture uses the actual default HOME resolver.
+    let expected = match std::env::var_os("STEAM_ROOT") {
+        Some(explicit) => {
+            let expected = home.join("fixture-steam");
+            assert_eq!(Path::new(&explicit), expected.as_path());
+            expected
+        }
+        None => home.join(".local/share/Steam"),
+    };
+    assert_eq!(root, expected.as_path());
     assert!(!root.exists(), "fixture registry must be fresh");
     let mut dirs = fs::DirBuilder::new();
     dirs.mode(0o700).recursive(true);
@@ -1874,16 +1884,20 @@ mod tests {
         const APP: AppId = 4_000_000_124;
         let Some(path) = std::env::var_os(CHILD) else {
             let root = tempfile::Builder::new().prefix("agy-qa-w124-").tempdir_in("/tmp").unwrap();
-            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let home = tempfile::Builder::new().prefix("aurora-w124-compat-home-").tempdir_in("/tmp").unwrap();
+            for path in [root.path(), home.path()] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", FILTER, "--test-threads=1", "--nocapture"])
                 .env_clear()
                 .env(CHILD, root.path())
-                .env("HOME", root.path())
-                .env("XDG_CONFIG_HOME", root.path())
-                .env("XDG_DATA_HOME", root.path().join("fixture-data"))
-                .env("STEAM_ROOT", root.path().join("fixture-steam"))
-                .env("TMPDIR", root.path())
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path())
+                .env("XDG_DATA_HOME", home.path().join("fixture-data"))
+                // Cloud mode has no Steam override, not even an empty one.
+                // Discovery uses the first default HOME Steam candidate.
+                .env("TMPDIR", home.path())
                 .env("AURORA_ODIN_SESSION", "1")
                 .env("AURORA_QA_STATE_FILE", root.path().join("state.json"))
                 .env("AURORA_PERSISTENCE_PATH", root.path().join("qa-app.ron"))
@@ -1897,12 +1911,22 @@ mod tests {
         assert!(root.file_name().unwrap().to_str().unwrap().starts_with("agy-qa-w124-"));
         assert_eq!(root.canonicalize().unwrap(), root);
         assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(std::env::var_os("HOME").as_deref(), Some(root.as_os_str()));
-        assert_eq!(std::env::var_os("XDG_CONFIG_HOME").as_deref(), Some(root.as_os_str()));
+        let home = PathBuf::from(std::env::var_os("HOME").expect("isolated fixture HOME"));
+        assert_ne!(home.as_path(), root);
+        assert_eq!(home.parent(), Some(Path::new("/tmp")));
+        assert!(home.file_name().unwrap().to_str().unwrap().starts_with("aurora-w124-compat-home-"));
+        assert_eq!(home.canonicalize().unwrap(), home);
+        assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::env::var_os("XDG_CONFIG_HOME").as_deref(), Some(home.as_os_str()));
+        assert_eq!(std::env::var_os("XDG_DATA_HOME").as_deref(), Some(home.join("fixture-data").as_os_str()));
+        assert_eq!(std::env::temp_dir(), home);
+        assert!(std::env::var_os("STEAM_ROOT").is_none());
         assert!(fs::read_dir(root).unwrap().next().is_none());
+        assert!(fs::read_dir(&home).unwrap().next().is_none());
         let base = crate::store::config_dir_for_read();
-        assert!(base.starts_with(root) && !base.exists());
-        register_private_selection_fixtures(&root.join("fixture-steam"), &["fixture-same", "fixture-private"]);
+        assert!(base.starts_with(&home) && !base.exists() && !base.starts_with(root));
+        register_private_selection_fixtures(&home.join(".local/share/Steam"), &["fixture-same", "fixture-private"]);
+        assert!(std::env::var_os("STEAM_ROOT").is_none());
 
         let action = |app_id, choice| CompatWriteAction::SelectAppTool { app_id, choice };
         let apply = |action| {
@@ -1946,6 +1970,7 @@ mod tests {
         let seed = fs::File::open(&ron).unwrap();
         assert_eq!(std::env::var_os("AURORA_PERSISTENCE_PATH").as_deref(), Some(ron.as_os_str()));
         let id = APP.to_string();
+        assert!(std::env::var_os("STEAM_ROOT").is_none()); // Cloud scope, not Transfers
         crate::store::begin_qa_transfers(Some(&seed), None, Some(cloud.as_os_str()), Some(OsStr::new(&id))).unwrap();
 
         assert!(!ordinary.allows_ordinary_cache());
