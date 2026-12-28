@@ -107,8 +107,10 @@ pub(crate) fn paint_focused_portrait_contrast_lift(p: &Painter, rect: Rect) {
 
 /// Focused Home lower-tab pill drop shadow (`home.tab.*.default.layout.json`
 /// nodes 109/111/116: `box-shadow: 0px 3px 6px 0px rgba(0, 0, 0, 0.32)`).
-pub(crate) fn paint_home_tab_pill_shadow(p: &Painter, pill: Rect, css: f32) {
-    if !pill.is_finite() || !pill.is_positive() || !css.is_finite() || css <= 0.0 {
+pub(crate) fn paint_home_tab_pill_shadow(p: &Painter, pill: Rect, css: f32, opacity: f32) {
+    if !pill.is_finite() || !pill.is_positive() || !css.is_finite() || css <= 0.0
+        || !opacity.is_finite() || opacity <= 0.0
+    {
         return;
     }
     for (expand_css, offset_y_css, alpha) in [
@@ -120,7 +122,10 @@ pub(crate) fn paint_home_tab_pill_shadow(p: &Painter, pill: Rect, css: f32) {
             .translate(vec2(0.0, offset_y_css * css))
             .expand(expand_css * css);
         let radius = CornerRadius::same((shadow.height() * 0.5).round().clamp(1.0, 255.0) as u8);
-        p.rect_filled(shadow, radius, Color32::from_black_alpha(alpha));
+        let alpha = (f32::from(alpha) * opacity.min(1.0)).round() as u8;
+        if alpha != 0 {
+            p.rect_filled(shadow, radius, Color32::from_black_alpha(alpha));
+        }
     }
 }
 
@@ -970,7 +975,7 @@ mod tests {
             assert_eq!(dimmed, count);
             paint_focused_portrait_contrast_lift(&p, portrait);
             let pill = Rect::from_min_size(pos2(644.5, 52.0), vec2(103.0, 34.0));
-            paint_home_tab_pill_shadow(&p, pill, 1.0);
+            paint_home_tab_pill_shadow(&p, pill, 1.0, 1.0);
             let sticky_strip = Rect::from_min_size(pos2(0.0, 40.0), vec2(1353.5, 58.0));
             paint_home_sticky_tab_backdrop(&p, sticky_strip, 1.0);
             paint_home_sticky_tab_fade(&p, sticky_strip, 1.0);
