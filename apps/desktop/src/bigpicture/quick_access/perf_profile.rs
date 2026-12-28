@@ -406,6 +406,85 @@ fn fps_and_observed_refresh(limit: FpsLimit, enabled: bool, refresh_mhz: Option<
     format!("{fps} ({hz})")
 }
 
+#[derive(Clone, Copy)]
+struct FpsRailEditEcho {
+    frame: u64,
+    owner: egui::Id,
+    selected: u32,
+}
+
+fn fps_rail_edit_echo_id() -> egui::Id {
+    egui::Id::unique("perf-profile-fps-rail-edit-echo")
+}
+
+fn remember_fps_rail_edit(ctx: &egui::Context, selected: FpsLimit) {
+    let Some(selected) = selected.as_u32() else { return; };
+    ctx.data_mut(|data| {
+        let receipt = data.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())
+            .and_then(|gate| gate.current)
+            .filter(|frame| frame.fps.is_some())
+            .map(|frame| FpsRailEditEcho { frame: frame.number, owner: frame.owner, selected });
+        if let Some(receipt) = receipt {
+            data.insert_temp(fps_rail_edit_echo_id(), receipt);
+        }
+    });
+}
+
+fn fps_rail_step_base_current(ctx: &egui::Context, selected: u32) -> bool {
+    ctx.data(|data| {
+        let Some(gate) = data.get_temp::<super::QamPerfEditGate>(super::qam_perf_edit_key())
+            else { return false; };
+        let (Some(before), Some(frame)) = (gate.previous, gate.current) else { return false; };
+        // Compare against what this drawer actually painted. A successful
+        // edit of that rail can explain the next value, but an external or
+        // late change must settle before a relative step can use it.
+        before.number.checked_add(1) == Some(frame.number)
+            && before.owner == frame.owner && before.profile == frame.profile
+            && before.fps.is_some_and(|paint| {
+                paint.selected == selected
+                    || data.get_temp::<FpsRailEditEcho>(fps_rail_edit_echo_id()).is_some_and(|echo| {
+                        echo.frame == before.number && echo.owner == before.owner
+                            && echo.selected == selected
+                    })
+            })
+    })
+}
+
+fn repeated_fps_toggle_key(events: &[egui::Event], delta: i32) -> bool {
+    use egui::{Event, Key};
+    if delta == 0 { return false; }
+    let mut repeated = false;
+    let mut fresh = false;
+    for event in events {
+        if let Event::Key { key, pressed: true, repeat, .. } = *event {
+            let key_delta = match key {
+                Key::ArrowLeft | Key::A => -1,
+                Key::ArrowRight | Key::D => 1,
+                _ => continue,
+            };
+            if key_delta == delta.signum() {
+                repeated |= repeat;
+                fresh |= !repeat;
+            }
+        }
+    }
+    repeated && !fresh
+}
+
+fn performance_scope_toggle(
+    rows: &mut DrawerRows<'_>, mut step: Step, item: egui::Id, icon: &str, label: &str, on: bool,
+) -> Option<bool> {
+    // These switches set a side, not a repeating numeric step. A key still
+    // held from another app/view cannot write the new target after settling.
+    // The parent still owns A/touch and the normal controller direction gate.
+    if super::is_steam_skin(rows.ui.ctx()) && step.item == Some(item)
+        && rows.ui.input(|input| repeated_fps_toggle_key(&input.raw.events, step.delta))
+    {
+        step.delta = 0;
+    }
+    qa_toggle(rows, step, item, icon, label, on)
+}
+
 // Preserve the proportional rail, existing focus key and independent observed
 // Hz label. Only a settled same-scope gesture may edit a visible tick.
 fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
@@ -443,7 +522,10 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
     );
     if !interactive || !visible.is_positive() { return None; }
     let paint = super::QamPerfFpsPaint { item, bar, visible, selected: current };
-    let (next, by_pointer) = super::qam_perf_fps_edit(rows, step, paint, focused, |edit| {
+    let stale_relative_step = step.for_item(item, false) != 0
+        && !fps_rail_step_base_current(rows.ui.ctx(), current);
+    let step = if stale_relative_step { Step { delta: 0, ..step } } else { step };
+    let edit = super::qam_perf_fps_edit(rows, step, paint, focused, |edit| {
         let next = match edit {
             super::QamPerfFpsInput::Pointer(pointer) => {
                 let x = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
@@ -454,7 +536,21 @@ fn paired_fps_slider(rows: &mut DrawerRows<'_>, step: Step, limits: &[FpsLimit],
         if next == selected { return None; }
         let center = (next.as_u32()?.checked_sub(min)? as f32) / (max - min) as f32;
         Some((next, center))
-    })?;
+    });
+    if stale_relative_step {
+        // An external readback change retires either relative-input lease.
+        let ctx = rows.ui.ctx();
+        ctx.data_mut(|data| {
+            let gate = data.get_temp_mut_or_default::<super::QamPerfEditGate>(super::qam_perf_edit_key());
+            if let Some(frame) = &mut gate.current {
+                frame.fps_keys_owned = false;
+                frame.fps_pad_hold = None;
+                frame.fps_pad_scope = None;
+            }
+        });
+        ctx.request_repaint();
+    }
+    let (next, by_pointer) = edit?;
     if by_pointer {
         rows.focus.current = Some(item);
         rows.focus.by_pointer = true;
@@ -3308,7 +3404,7 @@ impl Panel {
                 rows.note(&t!("Editing pre-launch profile for {game}", game = game));
             }
             let per_game_on = self.store.is_per_game_enabled(Some(app_id));
-            if let Some(next) = qa_toggle(
+            if let Some(next) = performance_scope_toggle(
                 rows,
                 step,
                 qa_id("perf-profile-per-game"),
@@ -3643,9 +3739,12 @@ impl Panel {
                 if let Some(chosen) = chosen {
                     if let Some(next) = paired_fps_slider(rows, step, &limits, chosen, current.is_some(), refresh) {
                         self.last_limited_fps.insert(scope_key, next);
-                        changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
+                        if self.store.update_active(active_app, |p| p.fps_limit = next) {
+                            changed = true;
+                            remember_fps_rail_edit(rows.ui.ctx(), next);
+                        }
                     }
-                    if let Some(disabled) = qa_toggle(rows, step, qa_id("perf-profile-fps-disabled"),
+                    if let Some(disabled) = performance_scope_toggle(rows, step, qa_id("perf-profile-fps-disabled"),
                         FPS_TOGGLE_ICON, t!("Disable Frame Limit"), current.is_none())
                     {
                         if disabled {
@@ -7040,7 +7139,7 @@ mod tests {
                 focus.current = Some(item);
                 focus.begin(ui, None, false);
                 begin_qam_perf_edits(ui.ctx(), egui::Id::new("w40-gpu-pending"), screen,
-                    QamPerfEditInput { eligible: active, focus: Some(item), a: false, touch: false });
+                    QamPerfEditInput { eligible: active, focus: Some(item), a: false, touch: false, ..Default::default() });
                 qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(42), false, false);
                 let mut rows = DrawerRows {
                     ui, theme: &theme, focus: &mut focus, clip: screen,
@@ -7080,7 +7179,7 @@ mod tests {
                 focus.begin(ui, None, confirm);
                 let clip = egui::Rect::from_min_max(screen.min, pos2(screen.right(), bottom));
                 begin_qam_perf_edits(ui.ctx(), egui::Id::new(("w26-test-owner", 553420)), clip,
-                    QamPerfEditInput { eligible: active, focus: Some(item), a: confirm, touch: true });
+                    QamPerfEditInput { eligible: active, focus: Some(item), a: confirm, touch: true, ..Default::default() });
                 qam_perf_edit_profile(ui.ctx(), scope, false, false);
                 let mut rows = DrawerRows {
                     ui, theme: &theme, focus: &mut focus, clip,
@@ -7819,7 +7918,7 @@ mod tests {
                     focus.current = Some(item);
                     focus.begin(ui, None, false);
                     qa::begin_qam_perf_edits(ui.ctx(), Id::new(("w37-fps", owner)), clip,
-                        qa::QamPerfEditInput { eligible, focus: Some(item), a: false, touch: delta == 0 });
+                        qa::QamPerfEditInput { eligible, focus: Some(item), a: false, touch: delta == 0, ..Default::default() });
                     qa::qam_perf_edit_profile(ui.ctx(), scope, false, false);
                     let mut rows = DrawerRows {
                         ui, theme: &theme, focus: &mut focus, clip,
@@ -7888,6 +7987,196 @@ mod tests {
             assert_eq!(frame(4, other, screen, true, true, 1, vec![key(true, false)]).0, Some(FpsLimit::Fps120));
         }
         assert_eq!(fps_and_observed_refresh(FpsLimit::Fps90, true, Some(119_880)), "90 FPS (119.88 Hz)");
+    }
+
+    #[test]
+    fn w45_paired_fps_requires_presented_value_or_immediate_own_edit() {
+        use crate::bigpicture::{focus::Place, quick_access as qa, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Id, Key, Modifiers, Rangef, RawInput, Rect};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 440.0));
+        let item = qa_id("perf-profile-fps-limit");
+        let limits = finite_fps_limits();
+        let frame = |owner, scope, basic, selected, delta, events: Vec<Event>, save| {
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let mut next = None;
+            let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                focus.current = Some(item);
+                focus.begin(ui, None, false);
+                qa::begin_qam_perf_edits(ui.ctx(), Id::new(("w45-fps", owner)), screen,
+                    qa::QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: delta == 0, ..Default::default() });
+                qa::qam_perf_edit_profile(ui.ctx(), scope, basic, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: Rangef::new(100.0, 760.0), y: 50.0, s: 1.5,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                if !basic {
+                    next = paired_fps_slider(&mut rows, Step { item: Some(item), delta },
+                        &limits, selected, true, Some(119_880));
+                    if let Some(saved) = next.filter(|_| save) {
+                        remember_fps_rail_edit(rows.ui.ctx(), saved);
+                    }
+                }
+                let _ = qa::end_qam_perf_edits(rows.ui.ctx());
+            });
+            output.textures_delta.clear();
+            next
+        };
+        let game = ProfileScope::PerGame(101);
+        let other = ProfileScope::PerGame(202);
+        let key = |pressed, repeat| Event::Key {
+            key: Key::ArrowRight, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
+        };
+
+        let f = FpsLimit::Fps40;
+        let g = FpsLimit::Fps60;
+        assert_eq!(frame(1, game, false, f, 0, vec![], false), None);
+        assert_eq!(frame(1, game, false, g, 1, vec![key(true, false)], false), None,
+            "a late value may not absorb an input aimed at the previous cap");
+        assert_eq!(frame(1, game, false, g, 1, vec![key(true, true)], false), None);
+        assert_eq!(frame(1, game, false, g, 0, vec![key(false, false)], false), None);
+
+        assert_eq!(frame(1, game, false, g, 1, vec![key(true, false)], true), Some(FpsLimit::Fps90));
+        assert_eq!(frame(1, game, false, FpsLimit::Fps90, 1, vec![key(true, true)], true),
+            Some(FpsLimit::Fps120), "a confirmed own step still allows same-rail repeats");
+
+        assert_eq!(frame(2, other, true, f, 0, vec![key(true, true)], false), None);
+        assert_eq!(frame(2, other, false, f, 1, vec![key(true, true)], false), None);
+        assert_eq!(frame(2, other, false, f, 1, vec![key(true, true)], false), None);
+        assert_eq!(frame(2, other, false, f, 0, vec![key(false, false)], false), None);
+        assert_eq!(frame(2, other, false, f, 1, vec![key(true, false)], false), Some(FpsLimit::Fps45));
+    }
+
+    #[test]
+    fn w46_paired_fps_rejects_inherited_physical_holds_and_keeps_normal_same_rail_repeat() {
+        use crate::bigpicture::{focus::{Dir, Place}, input, quick_access as qa, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Id, Key, Modifiers, Rangef, RawInput, Rect};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let mut pad = input::qam_fps_test_sender(&ctx);
+        let right = client::LauncherPadSample { id: 19, buttons: 0x0008, ..Default::default() };
+        let neutral = client::LauncherPadSample { buttons: 0, ..right };
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 440.0));
+        let item = qa_id("perf-profile-fps-limit");
+        let limits = finite_fps_limits();
+        let draw = |game: AppId, basic: bool, focused: bool, selected: FpsLimit, delta: i32, from_pad: bool, events: Vec<Event>| {
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let mut result = None;
+            let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+                focus.current = focused.then_some(item);
+                focus.begin(ui, None, false);
+                let pad_dir = (from_pad && delta != 0).then_some(if delta < 0 { Dir::Left } else { Dir::Right });
+                qa::begin_qam_perf_edits(ui.ctx(), Id::new("w46-fps"), bounds, qa::QamPerfEditInput {
+                    eligible: true, focus: focused.then_some(item), track_pad: true, pad_dir,
+                    touch: delta == 0, ..Default::default()
+                });
+                qa::qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(game), basic, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: bounds,
+                    span: Rangef::new(100.0, 760.0), y: 50.0, s: 1.5,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                if !basic {
+                    result = paired_fps_slider(&mut rows, Step { item: Some(item), delta },
+                        &limits, selected, true, Some(119_880));
+                    if let Some(saved) = result { remember_fps_rail_edit(rows.ui.ctx(), saved); }
+                }
+                let _ = qa::end_qam_perf_edits(rows.ui.ctx());
+            });
+            output.textures_delta.clear();
+            result
+        };
+
+        let forty = FpsLimit::Fps40;
+        let forty_five = FpsLimit::Fps45;
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 0, false, vec![]), None);
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), None);
+        pad(&neutral, false);
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), Some(forty_five));
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty_five, 1, true, vec![]), Some(FpsLimit::Fps60));
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), None,
+            "a late external readback must retire the held gesture");
+        assert_eq!(draw(101, false, true, forty, 0, false, vec![]), None);
+        pad(&right, true);
+        assert_eq!(draw(101, false, true, forty, 1, true, vec![]), None);
+
+        assert_eq!(draw(202, true, false, forty, 0, false, vec![]), None);
+        assert_eq!(draw(202, false, true, forty, 0, false, vec![]), None);
+        pad(&right, true);
+        assert_eq!(draw(202, false, true, forty, 1, true, vec![]), None);
+        assert_eq!(draw(202, false, false, forty, 0, false, vec![]), None);
+        assert_eq!(draw(202, false, true, forty, 0, false, vec![]), None);
+        pad(&right, true);
+        assert_eq!(draw(202, false, true, forty, 1, true, vec![]), None);
+
+        let key = Event::Key { key: Key::ArrowRight, physical_key: None, pressed: true,
+            repeat: false, modifiers: Modifiers::NONE };
+        assert_eq!(draw(202, false, true, forty, 1, false, vec![key]), Some(forty_five));
+    }
+
+    #[test]
+    fn w45_scope_and_disable_switches_require_a_new_direction_key_after_handoff() {
+        use crate::bigpicture::{focus::Place, quick_access as qa, steam_skin_switch::ActiveSkin};
+        use egui::{Event, Id, Key, Modifiers, Rangef, RawInput, Rect};
+
+        for name in ["perf-profile-per-game", "perf-profile-fps-disabled"] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 440.0));
+            let item = qa_id(name);
+            let draw = |owner, scope, basic, on, delta, events: Vec<Event>| {
+                let theme = ui::Theme::daylight();
+                let mut focus = Focus::default();
+                let mut next = None;
+                let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    focus.current = Some(item);
+                    focus.begin(ui, None, false);
+                    qa::begin_qam_perf_edits(ui.ctx(), Id::new(("w45-toggle", owner)), screen,
+                        qa::QamPerfEditInput { eligible: true, focus: Some(item), a: false, touch: delta == 0, ..Default::default() });
+                    qa::qam_perf_edit_profile(ui.ctx(), scope, basic, false);
+                    let mut rows = DrawerRows {
+                        ui, theme: &theme, focus: &mut focus, clip: screen,
+                        span: Rangef::new(100.0, 760.0), y: 50.0, s: 1.25,
+                        active: true, place: Place::Page, open_style: true,
+                    };
+                    if !basic {
+                        next = performance_scope_toggle(&mut rows, Step { item: Some(item), delta },
+                            item, icons::TAG, "Toggle test", on);
+                    }
+                    let _ = qa::end_qam_perf_edits(rows.ui.ctx());
+                });
+                output.textures_delta.clear();
+                next
+            };
+            let key = |key, pressed, repeat| Event::Key { key, physical_key: None, pressed,
+                repeat, modifiers: Modifiers::NONE };
+            let global = ProfileScope::Global;
+            let other = ProfileScope::PerGame(202);
+            assert_eq!(draw(1, global, false, false, 0, vec![]), None);
+            assert_eq!(draw(1, global, false, false, 1, vec![key(Key::ArrowRight, true, false)]), Some(true));
+            assert_eq!(draw(2, other, true, false, 1, vec![key(Key::ArrowRight, true, true)]), None);
+            assert_eq!(draw(2, other, false, false, 1, vec![key(Key::ArrowRight, true, true)]), None);
+            assert_eq!(draw(2, other, false, false, 1, vec![key(Key::ArrowRight, true, true)]), None,
+                "a repeated key still has no authority after the new row settles");
+            assert_eq!(draw(2, other, false, false, 0, vec![key(Key::ArrowRight, false, false)]), None);
+            assert_eq!(draw(2, other, false, false, 1, vec![key(Key::ArrowRight, true, false)]), Some(true));
+            assert_eq!(draw(2, other, false, true, -1, vec![key(Key::ArrowLeft, true, false)]), Some(false));
+            assert_eq!(draw(2, other, false, false, 1, vec![]), Some(true), "normal routed pad step");
+        }
     }
 
     #[test]
