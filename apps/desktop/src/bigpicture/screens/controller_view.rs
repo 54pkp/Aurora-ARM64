@@ -13,7 +13,7 @@ use model::{AppId, SteamId};
 use std::path::PathBuf;
 use ui::widgets as w;
 
-use view_only::{ReadOnlyVisit, ViewLayoutIntent, ViewLayoutSnapshot};
+use view_only::{ReadOnlyVisit, ViewLayoutIntent, ViewLayoutSnapshot, ViewSelection, ViewSurface};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ViewVisit {
@@ -82,6 +82,7 @@ struct ActiveView {
     scope: ReadOnlyVisit,
     choice: BindingChoice,
     snapshot: ViewLayoutSnapshot,
+    selection: ViewSelection,
     opened_frame: u64,
     context: Context,
     old_scroll: (f32, f32),
@@ -205,7 +206,7 @@ fn begin(
         i18n::language().code(),
     ) else { return false };
     state.active = Some(ActiveView {
-        origin, scope, choice: choice.clone(), snapshot,
+        origin, scope, choice: choice.clone(), snapshot, selection: ViewSelection::default(),
         opened_frame: ctx.cumulative_frame_nr(), context: ctx.clone(), old_scroll,
     });
     state.generation = generation;
@@ -251,6 +252,24 @@ pub(in crate::bigpicture) fn handle_direct_back(bp: &mut BigPicture) -> bool {
     close(bp)
 }
 
+fn select_view(bp: &mut BigPicture, selection: ViewSelection, focus: Id) -> bool {
+    let Some(view) = &mut bp.settings.layout_view.active else { return false; };
+    if view.selection == selection
+        || (selection.surface == ViewSurface::Gamepad && selection.group != 0
+            && selection.group >= view.snapshot.group_count(selection))
+    {
+        return false;
+    }
+    view.selection = selection;
+    view.context.request_repaint();
+    let scroll = bp.scroller("page");
+    scroll.pos = 0.0;
+    scroll.target = 0.0;
+    bp.focus.current = Some(focus);
+    bp.focus.by_pointer = false;
+    true
+}
+
 /// Isolate the entire normalized input batch before ordinary Controller page
 /// routing or any editor activity. Only direction / scroll and a single A for
 /// the focused read-only item remain; B/Escape always wins that frame.
@@ -273,7 +292,45 @@ pub(in crate::bigpicture) fn capture(
         close(bp);
         presses.clear();
     } else {
-        presses.retain(|(press, _)| matches!(press, Press::A | Press::Move(Dir::Up | Dir::Down) | Press::Scroll(_)));
+        let lb = presses.iter().any(|(press, _)| *press == Press::Lb);
+        let rb = presses.iter().any(|(press, _)| *press == Press::Rb);
+        let selected = bp.settings.layout_view.active.as_ref().and_then(|view| {
+            if lb == rb || ctx.cumulative_frame_nr() <= view.opened_frame
+                || ctx.current_pass_index() != 0 || !handoff::focused(ctx)
+            { return None; }
+            Some((view.snapshot.shoulder_target(view.selection, if rb { 1 } else { -1 }),
+                view.scope.group_button(rb)))
+        });
+        if selected.is_some_and(|(selection, focus)| select_view(bp, selection, focus)) {
+            // A in the same normalized batch must not activate a newly
+            // selected mapping or the parent editor.
+            presses.clear();
+        } else {
+            let left = presses.iter().any(|(press, _)| *press == Press::Move(Dir::Left));
+            let right = presses.iter().any(|(press, _)| *press == Press::Move(Dir::Right));
+            let lateral = bp.settings.layout_view.active.as_ref().and_then(|view| {
+                if left == right || ctx.cumulative_frame_nr() <= view.opened_frame
+                    || ctx.current_pass_index() != 0 || !handoff::focused(ctx) { return None; }
+                let focused = bp.focus.current?;
+                if focused == view.scope.surface_id(ViewSurface::Gamepad) && right {
+                    Some(view.scope.surface_id(ViewSurface::Desktop))
+                } else if focused == view.scope.surface_id(ViewSurface::Desktop) && left {
+                    Some(view.scope.surface_id(ViewSurface::Gamepad))
+                } else if view.snapshot.group_count(view.selection) > 1
+                    && focused == view.scope.group_button(!right)
+                {
+                    Some(view.scope.group_button(right))
+                } else { None }
+            });
+            if let Some(id) = lateral {
+                bp.focus.current = Some(id);
+                bp.focus.by_pointer = false;
+                presses.clear();
+                ctx.request_repaint();
+            } else {
+                presses.retain(|(press, _)| matches!(press, Press::A | Press::Move(Dir::Up | Dir::Down) | Press::Scroll(_)));
+            }
+        }
     }
     true
 }
@@ -374,11 +431,20 @@ fn draw_active(
         let _ = visit;
         0.0_f32
     };
-    let (height, intent) = view_only::draw(
-        ui, &mut bp.focus, left, top + notice_height, width, scale, scope, &view.snapshot, choice, false, armed,
+    let selection = view.selection;
+    let (height, intent) = view_only::draw_selected(
+        ui, &mut bp.focus, left, top + notice_height, width, scale, scope, &view.snapshot, choice,
+        selection, false, armed,
     );
-    if intent == Some(ViewLayoutIntent::Back) {
-        close(bp);
+    match intent {
+        Some(ViewLayoutIntent::Back) => { close(bp); }
+        Some(ViewLayoutIntent::SelectSurface(surface)) => {
+            select_view(bp, ViewSelection { surface, group: 0 }, scope.surface_id(surface));
+        }
+        Some(ViewLayoutIntent::SelectGroup(group, next)) => {
+            select_view(bp, ViewSelection { group, ..selection }, scope.group_button(next));
+        }
+        None => {}
     }
     Some(notice_height + height + 24.0 * scale)
 }
@@ -475,6 +541,35 @@ mod tests {
         assert_eq!(state.assets.as_ref().unwrap().document.as_ref().unwrap().write(), original_doc);
         assert_eq!(state.assets.as_ref().unwrap().cfg.as_ref(), Some(&live_config));
         assert_eq!(bp.page(), Page::Controller(42));
+    }
+
+    #[test]
+    fn w26_view_layout_group_batch_is_read_only_and_revocation_restores_opener() {
+        let ctx = Context::default();
+        let (mut bp, mut origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let choice = BindingChoice::Auto;
+        let doc = LayoutDocument::parse(r#""controller_mappings" {
+            "controller_type" "controller_xboxone"
+            "preset" { "id" "0" "name" "One" }
+            "preset" { "id" "1" "name" "Two" }
+        }"#).unwrap();
+        let saved = doc.write();
+        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+            assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
+        });
+        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |ui| {
+            let mut batch = vec![(Press::Rb, false), (Press::A, false), (Press::X, false)];
+            assert!(capture(&mut bp, ui.ctx(), &mut batch, true));
+            assert!(batch.is_empty());
+            let view = bp.settings.layout_view.active.as_ref().unwrap();
+            assert_eq!(view.selection.group, 1);
+            assert_eq!(bp.page(), Page::Controller(42));
+            origin.binding_revision += 1;
+            assert_eq!(draw_active(&mut bp, ui, Some(&origin), &choice, 20.0, 14.0, 860.0, 1.0), Some(0.0));
+            assert!(!is_open(&bp));
+            assert_eq!(bp.focus.current, Some(opener_id(42)));
+        });
+        assert_eq!(doc.write(), saved);
     }
 
     #[test]

@@ -84,7 +84,9 @@ pub enum Action {
     RoomEndedWithoutReceipt(VoiceCallScope),
     RequestCall(SteamId),
     AnswerCall { friend: SteamId, voice_chat: u64, accept: bool },
-    EndCall(SteamId),
+    // Peer-only End must never acquire the identity of a replacement call.
+    EndCall(VoiceCallScope),
+    FriendEndedRemotely(VoiceCallScope),
     Report { voice_chat: u64, session: Session },
     SendStatus { voice_chat: u64, muted: bool, deaf: bool, no_mic: bool },
     Acknowledge { version: u64, session: Session },
@@ -541,9 +543,9 @@ impl Machine {
         out.push(Action::StopEngine);
         if tell_steam {
             match a.target {
-                CallTarget::Friend(friend) => {
-                    if a.voice_chat.is_some() || a.join_started {
-                        out.push(Action::EndCall(friend));
+                CallTarget::Friend(_) => {
+                    if let Some(original) = old_call.filter(|_| a.voice_chat.is_some() || a.join_started) {
+                        out.push(Action::EndCall(original));
                     }
                 }
                 CallTarget::Room { .. } => {
@@ -557,6 +559,11 @@ impl Machine {
             && let Some(scope) = old_call.filter(|call| matches!(call.target, CallTarget::Room { .. }))
         {
             out.push(Action::RoomEndedWithoutReceipt(scope));
+        }
+        if !tell_steam && matches!(&why, CallEnd::Finished)
+            && let Some(original) = old_call.filter(|c| matches!(c.target, CallTarget::Friend(_)))
+        {
+            out.push(Action::FriendEndedRemotely(original));
         }
         out.push(Action::Ended(why));
     }
@@ -1004,13 +1011,37 @@ mod tests {
     }
 
     #[test]
-    fn a_declined_call_ends() {
-        let mut m = machine();
+    fn w26_friend_retire_stops_local_audio_before_peer_cleanup_without_mic_regrant() {
+        let mut m = scoped_machine();
         op(&mut m, VoiceOp::CallFriend(FRIEND));
+        let first = m.call_scope().unwrap();
+        assert!(link_up(&mut m).contains(&Action::RequestCall(FRIEND)));
+        reply(&mut m, Reply::Requested(Ok(55)));
+        notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: true });
+        reply(&mut m, Reply::Reported(Ok(())));
+        assert!(m.grant_microphone(first).contains(&Action::Transmit(true)));
+        let actions = op(&mut m, VoiceOp::Leave);
+        assert_eq!(&actions[..3], &[Action::Transmit(false), Action::StopEngine, Action::EndCall(first)]);
+        assert!(!m.microphone_authorized());
+        assert!(m.call_scope().is_none());
+        op(&mut m, VoiceOp::CallFriend(OTHER));
+        let replacement = m.call_scope().unwrap();
+        assert_ne!(first, replacement);
+        assert!(m.handle_call(first, Input::Reply(Reply::Requested(Ok(55)))).is_empty());
+        assert_eq!(m.call_scope(), Some(replacement));
+        assert!(!m.microphone_authorized());
+        assert!(m.grant_microphone(first).is_empty());
+    }
+
+    #[test]
+    fn a_declined_call_ends() {
+        let mut m = scoped_machine();
+        op(&mut m, VoiceOp::CallFriend(FRIEND));
+        let original = m.call_scope().unwrap();
         link_up(&mut m);
         reply(&mut m, Reply::Requested(Ok(55)));
         let a = notice(&mut m, Notice::CallResponse { voice_chat: 55, from: FRIEND, accepted: false });
-        assert!(a.contains(&Action::EndCall(FRIEND)));
+        assert!(a.contains(&Action::EndCall(original)));
         assert!(a.contains(&Action::StopEngine));
         assert!(a.contains(&Action::Ended(CallEnd::Declined)));
         assert!(a.contains(&Action::Ring(false)));
@@ -1019,13 +1050,14 @@ mod tests {
 
     #[test]
     fn nobody_picks_up() {
-        let mut m = machine();
+        let mut m = scoped_machine();
         op(&mut m, VoiceOp::CallFriend(FRIEND));
+        let original = m.call_scope().unwrap();
         link_up(&mut m);
         reply(&mut m, Reply::Requested(Ok(55)));
-        let a = m.handle(Input::RingTimeout);
+        let a = m.handle_call(original, Input::RingTimeout);
         assert!(a.contains(&Action::Ended(CallEnd::NoAnswer)));
-        assert!(a.contains(&Action::EndCall(FRIEND)));
+        assert!(a.contains(&Action::EndCall(original)));
     }
 
     #[test]

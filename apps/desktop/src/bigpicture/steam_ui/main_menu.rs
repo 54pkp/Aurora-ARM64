@@ -383,6 +383,91 @@ fn running_game_entry(running: &MainMenuRunningGame, opened: bool) -> MainMenuRo
     }
 }
 
+/// The host's current account, login, game launch and page identities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct MainMenuScope {
+    pub owner: model::SteamId,
+    pub login: u64,
+    pub playing_revision: u64,
+    pub page: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MenuPresentation {
+    frame: u64,
+    scope: MainMenuScope,
+    viewport: egui::ViewportId,
+    running: Option<(AppId, bool)>,
+    right_pane: bool,
+    in_game_drawer: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PresentedRow {
+    id: Id,
+    target: MainMenuTarget,
+    rect: Rect,
+}
+
+/// Local to one opened Menu, never shared with the power/quit confirmation path.
+#[derive(Default)]
+pub(crate) struct MainMenuSelection {
+    stamp: Option<MenuPresentation>,
+    previous: Vec<PresentedRow>,
+    next: Vec<PresentedRow>,
+}
+
+impl MainMenuSelection {
+    pub(crate) fn clear(&mut self) {
+        self.stamp = None;
+        self.previous.clear();
+        self.next.clear();
+    }
+
+    fn observe(&mut self, now: MenuPresentation, quiet: bool) -> RowAdmission<'_> {
+        self.next.clear();
+        let consecutive = quiet && self.stamp.is_some_and(|before| {
+            now.frame.checked_sub(before.frame) == Some(1)
+                && (MenuPresentation { frame: now.frame, ..before }) == now
+        });
+        RowAdmission {
+            scope: now.scope,
+            right_pane: now.right_pane,
+            quiet,
+            previous: if consecutive { &self.previous } else { &[] },
+            next: &mut self.next,
+        }
+    }
+
+    fn publish(&mut self, now: MenuPresentation, settled: bool) {
+        if settled {
+            self.stamp = Some(now);
+            std::mem::swap(&mut self.previous, &mut self.next);
+        } else {
+            self.clear();
+        }
+    }
+}
+
+struct RowAdmission<'a> {
+    scope: MainMenuScope,
+    right_pane: bool,
+    quiet: bool,
+    previous: &'a [PresentedRow],
+    next: &'a mut Vec<PresentedRow>,
+}
+
+impl RowAdmission<'_> {
+    fn presented(&mut self, row: &MainMenuRow, rect: Rect, fully_visible: bool) -> bool {
+        if !self.quiet || !fully_visible {
+            return false;
+        }
+        let candidate = PresentedRow { id: row.id, target: row.target, rect };
+        self.next.push(candidate);
+        self.previous.contains(&candidate)
+    }
+}
+
 fn paint_menu_row(
     ui: &Ui,
     focus: Option<&mut Focus>,
@@ -394,6 +479,7 @@ fn paint_menu_row(
     active: bool,
     icon_uri: Option<&str>,
     owner_game: Option<AppId>,
+    mut admission: Option<&mut RowAdmission<'_>>,
 ) -> bool {
     let clip = if active { body_clip } else { Rect::NOTHING };
     let (focused, glow, picked) = if let Some(focus) = focus {
@@ -402,7 +488,10 @@ fn paint_menu_row(
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
         let primary = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         let down = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
-        let visible = active && primitives::selection_row_visible(rect, clip.intersect(ui.clip_rect()));
+        let hit_clip = clip.intersect(ui.clip_rect());
+        let fully_visible = active && primitives::selection_row_visible(rect, hit_clip)
+            && hit_clip.contains_rect(rect);
+        let presented = admission.as_mut().is_some_and(|lane| lane.presented(row, rect, fully_visible));
         let frame=ui.ctx().cumulative_frame_nr();
         let switch_row=matches!(row.target,MainMenuTarget::SwitchWindows(_));
         let plan=if switch_row{
@@ -417,20 +506,27 @@ fn paint_menu_row(
             MainMenuTarget::RecordingMedia(launch) => ui.id().with((row.id, owner_game, launch)),
             _ => ui.id().with((row.id, owner_game)),
         };
-        let (pointer_ok, _) = primitives::visible_selection_pointer(ui, pointer_id, rect,
-            clip.intersect(ui.clip_rect()), visible, primary, down);
-        // Generic item still registers invisible rows so D-pad can navigate there;
-        // the menu alone refuses selection while revealing or coalescing direction+A.
-        let picked = hit.activated && visible && focus.last_dir.is_none()
-            && (!clicked || pointer_ok) && switch_ready && !ui.ctx().will_discard();
-        if let Some(stamp)=plan.filter(|_|visible&&!ui.ctx().will_discard()){
+        let pointer_id = pointer_id.with(admission.as_ref().map(|lane| (lane.scope, lane.right_pane)));
+        let selectable = presented && focus.last_dir.is_none() && !ui.ctx().will_discard();
+        let (pointer_ok, _) = primitives::visible_selection_pointer(
+            ui, pointer_id, rect, hit_clip, selectable, primary, down,
+        );
+        // The generic focus still registers invisible rows for D-pad navigation.
+        // A rejected press is consumed here; it cannot replay once the row lands.
+        let picked = hit.activated && selectable && (!clicked || pointer_ok) && switch_ready;
+        if let Some(stamp)=plan.filter(|_|fully_visible&&!ui.ctx().will_discard()){
             ui.ctx().data_mut(|d|{
                 d.insert_temp(Id::unique("w16-window-seen"),stamp);
                 if picked{d.insert_temp(Id::unique("w16-window-pick"),stamp);}
             });
         }
         if !clicked && hit.activated && hit.focused && !picked {
-            focus.moved = true;
+            if active && !fully_visible {
+                // A on a manually scrolled-away row requests reveal only,
+                // including after focus was assigned by the pointer.
+                focus.by_pointer = false;
+                focus.moved = true;
+            }
             ui.ctx().request_repaint();
         }
         if let Some(response) = hit.response { response.on_hover_cursor(egui::CursorIcon::PointingHand); }
@@ -496,11 +592,14 @@ fn record_menu_target(slot:&mut Option<MainMenuTarget>,ambiguous:&mut bool,targe
 pub(crate) fn draw(
     focus: &mut Focus,
     scroll: &mut Scroller,
+    selection: &mut MainMenuSelection,
+    scope: MainMenuScope,
     ui: &mut Ui,
     screen: Rect,
     scale: f32,
     extent: f32,
     stick_delta: f32,
+    stick_input: bool,
     active: bool,
     is_ingame_drawer: bool,
     running_panel: bool,
@@ -513,6 +612,7 @@ pub(crate) fn draw(
         layout.bounds = grid.bounds;
     }
     if !primitives::rect_is_finite(layout.bounds) {
+        selection.clear();
         return (None, false);
     }
 
@@ -619,10 +719,26 @@ pub(crate) fn draw(
     } else {
         viewport
     }.intersect(layout.bounds);
+    let before_clamp = scroll.pos;
     scroll.clamp(height, viewport.height());
     let drag_blocked = scroll.drawer_gesture(ui, focus, drag_pane, active);
     scroll.clamp(height, viewport.height());
     let scroll_pos = scroll.pos;
+    let wheel_input = ui.rect_contains_pointer(drag_pane.intersect(ui.clip_rect()))
+        && ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.raw_scroll_delta.y != 0.0);
+    let quiet = active && ui.is_visible() && ui.is_enabled()
+        && extent == 1.0 && !drag_blocked && !stick_input && stick_delta == 0.0
+        && !wheel_input && scroll_pos == before_clamp && scroll_pos == scroll.target
+        && !ui.ctx().will_discard();
+    let now = MenuPresentation {
+        frame: ui.ctx().cumulative_frame_nr(),
+        scope,
+        viewport: ui.ctx().viewport_id(),
+        running: model.running_game.as_ref().map(|game| (game.app_id, game.in_game)),
+        right_pane: running_panel,
+        in_game_drawer: is_ingame_drawer,
+    };
+    let mut admission = selection.observe(now, quiet);
     let mut y = viewport.top() + top_offset + pad_y
         - if running_panel { 0.0 } else { scroll_pos };
     let header_y = y;
@@ -635,6 +751,7 @@ pub(crate) fn draw(
         if paint_menu_row(
             &body_ui, (!running_panel).then_some(&mut *focus), &entry, MenuPane::Root,
             rect, body_clip, s, active, running.icon_uri.as_deref(), Some(running.app_id),
+            Some(&mut admission),
         ) {
             record_menu_target(&mut activated,&mut ambiguous,entry.target);
         }
@@ -648,7 +765,7 @@ pub(crate) fn draw(
         let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
         if paint_menu_row(
             &body_ui, (!running_panel).then_some(&mut *focus), row, MenuPane::Root, rect, body_clip, s, active, None,
-            model.running_game.as_ref().map(|game| game.app_id),
+            model.running_game.as_ref().map(|game| game.app_id), Some(&mut admission),
         ) {
             record_menu_target(&mut activated,&mut ambiguous,row.target);
         }
@@ -673,7 +790,7 @@ pub(crate) fn draw(
         for row in &rows {
             let rect = Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), row_h));
             if paint_menu_row(&right_ui, Some(&mut *focus), row, MenuPane::RunningControls, rect, clip, s, active, None,
-                model.running_game.as_ref().map(|game| game.app_id)) {
+                model.running_game.as_ref().map(|game| game.app_id), Some(&mut admission)) {
                 record_menu_target(&mut activated,&mut ambiguous,row.target);
             }
             y += row_h + row_gap;
@@ -703,8 +820,13 @@ pub(crate) fn draw(
         menu::scroll_body(&body_ui, focus, scroll, viewport, content_h, stick_delta, active);
     }
 
-    let dismissed=dismissed_outside&&!drag_blocked;
-    (if dismissed||ambiguous{None}else{activated},dismissed)
+    let dismissed = dismissed_outside && !drag_blocked;
+    // The row pass precedes focus-follow / wheel stepping. Recheck the
+    // scroller here too, including an instantaneous reduced-motion snap.
+    let settled = quiet && scroll.pos == scroll_pos && scroll.target == scroll_pos
+        && !dismissed && !ui.ctx().will_discard();
+    selection.publish(now, settled);
+    (if settled && !ambiguous { activated } else { None }, dismissed)
 }
 
 #[cfg(test)]
@@ -771,13 +893,19 @@ mod tests {
         let ctx = egui::Context::default();
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
+        let mut selection = MainMenuSelection::default();
         let model = sample_idle_model(MainMenuRoute::Home);
         let home = main_menu_item_id("home");
         focus.current = Some(home);
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
+            focus.begin_drawer(ui, None, false, |_| false, true);
+            assert_eq!(draw(&mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
+                ui, drawer, 1.5, 1.0, 0.0, false, true, false, false, &model, grid).0, None);
+        });
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
             focus.begin_drawer(ui, None, true, |_| false, true);
-            let (target, _) = draw(&mut focus, &mut scroll, ui, drawer, 1.5, 1.0, 0.0,
-                true, false, false, &model, grid);
+            let (target, _) = draw(&mut focus, &mut scroll, &mut selection, MainMenuScope::default(),
+                ui, drawer, 1.5, 1.0, 0.0, false, true, false, false, &model, grid);
             assert_eq!(target, Some(MainMenuTarget::Tab(Tab::Home)));
         });
         output.textures_delta.clear();
@@ -973,7 +1101,7 @@ mod tests {
                 let mut focus = Focus::default();
                 focus.current = Some(row.id);
                 focus.begin(ui, None, false);
-                paint_menu_row(ui, Some(&mut focus), row, MenuPane::Root, rect, rect, 1.0, true, None, None);
+                paint_menu_row(ui, Some(&mut focus), row, MenuPane::Root, rect, rect, 1.0, true, None, None, None);
                 let id = focus.current.unwrap();
                 assert_eq!(id, row.id);
                 assert_eq!(paint::qa_menu_label(id, rect).as_deref(), Some(row.label.as_str()));
@@ -983,7 +1111,7 @@ mod tests {
             private_row.label = "nickname or custom path".into();
             private_row.target = MainMenuTarget::OpenRunningGame(42);
             paint::qa_begin_frame(true);
-            paint_menu_row(ui, None, &private_row, MenuPane::Root, rect, rect, 1.0, true, None, None);
+            paint_menu_row(ui, None, &private_row, MenuPane::Root, rect, rect, 1.0, true, None, None, None);
             assert_eq!(paint::qa_menu_label(private_row.id, rect).as_deref(), Some(t!("Running game")));
             paint::qa_begin_frame(false);
         });
@@ -1001,7 +1129,7 @@ mod tests {
         for s in [1.0, 1.5] {
             let rect = Rect::from_min_size(pos2(12.0, 28.0), vec2(240.0, 46.0) * s);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                paint_menu_row(ui, None, &entry, MenuPane::Root, rect, rect, s, false, None, None);
+                paint_menu_row(ui, None, &entry, MenuPane::Root, rect, rect, s, false, None, None, None);
             });
             out.textures_delta.clear();
             let mut title_right = None;
@@ -1061,6 +1189,7 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let mut focus = Focus::default();
         let mut scroll = Scroller::default();
+        let mut selection = MainMenuSelection::default();
         let mut frame = |focus: &mut Focus, pane, press| {
             let mut picked = None;
             let mut out = ctx.run_ui(
@@ -1068,7 +1197,8 @@ mod tests {
                 |ui| {
                     focus.begin_drawer(ui, None, press, |_| false, true);
                     picked = draw(
-                        focus, &mut scroll, ui, screen, 1.0, 1.0, 0.0, true, true, pane, &model, None,
+                        focus, &mut scroll, &mut selection, MainMenuScope::default(),
+                        ui, screen, 1.0, 1.0, 0.0, false, true, true, pane, &model, None,
                     ).0;
                 },
             );
@@ -1087,6 +1217,7 @@ mod tests {
         };
 
         focus.current = Some(running_game_item_id());
+        assert_eq!(frame(&mut focus, false, false).0, None);
         let (picked, labels) = frame(&mut focus, false, true);
         assert_eq!(picked, Some(Target::OpenRunningGame(app)));
         let title = label_pos(&labels, "Team Fortress 2").unwrap();
@@ -1124,6 +1255,8 @@ mod tests {
         focus.current = Some(main_menu_item_id("home"));
         let mut scroll = Scroller::default();
 
+        let mut selection = MainMenuSelection::default();
+
         // Frame 1: idle draw preserves `menu_id("home")` focus and emits zero profile/exit clutter.
         let mut out1 = ctx.run_ui(
             egui::RawInput {
@@ -1135,11 +1268,14 @@ mod tests {
                 let (target, outside) = draw(
                     &mut focus,
                     &mut scroll,
+                    &mut selection,
+                    MainMenuScope::default(),
                     ui,
                     drawer_screen,
                     1.0,
                     1.0,
                     0.0,
+                    false,
                     true,
                     false,
                     false,
@@ -1198,11 +1334,14 @@ mod tests {
                 let (target, _) = draw(
                     &mut focus,
                     &mut scroll,
+                    &mut selection,
+                    MainMenuScope::default(),
                     ui,
                     drawer_screen,
                     1.0,
                     1.0,
                     0.0,
+                    false,
                     true,
                     false,
                     false,
@@ -1226,11 +1365,14 @@ mod tests {
                 let _ = draw(
                     &mut focus,
                     &mut scroll,
+                    &mut selection,
+                    MainMenuScope::default(),
                     ui,
                     drawer_screen,
                     1.0,
                     1.0,
                     0.0,
+                    false,
                     true,
                     false,
                     false,
@@ -1254,11 +1396,14 @@ mod tests {
                 let (target, _) = draw(
                     &mut focus,
                     &mut scroll,
+                    &mut selection,
+                    MainMenuScope::default(),
                     ui,
                     drawer_screen,
                     1.0,
                     1.0,
                     0.0,
+                    false,
                     true,
                     false,
                     false,

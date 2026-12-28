@@ -5,7 +5,8 @@ mod navigation;
 pub(crate) use navigation::Navigation;
 mod seat;
 pub(crate) mod text;
-use crate::odin_sway::text_target::{FloatingPlacement, Guard, Owner};
+use crate::odin_sway::text_target::{FloatingPlacement, Guard, Owner, ShortcutBatteryWindow};
+pub(crate) use crate::odin_sway::text_target::ShortcutBatteryScope;
 
 use std::{
     io::{self, Write},
@@ -58,8 +59,127 @@ pub(crate) struct ManagedHudDraw {
     pub sequence: u64,
 }
 
+/// A cancel-only witness. It cannot send an input event or acquire the
+/// Steam menu protocol. The worker may only attest the exact existing layer.
+#[derive(Clone)]
+pub(crate) struct ShortcutBatteryTicket {
+    pub scope: ShortcutBatteryScope,
+    pub input: u64,
+    inner: Arc<std::sync::Mutex<ShortcutBatteryState>>,
+}
+
+#[derive(Default)]
+struct ShortcutBatteryState {
+    ready: bool,
+    revoked: bool,
+    next: u64,
+    pending: Option<(u64, Instant)>,
+    checked: Option<Instant>,
+}
+
+const SHORTCUT_CHECK_TTL: Duration = Duration::from_millis(600);
+const SHORTCUT_RECEIPT_TTL: Duration = Duration::from_millis(180);
+
+impl ShortcutBatteryTicket {
+    pub(crate) fn new(scope: ShortcutBatteryScope, input: u64) -> Option<Self> {
+        (scope.valid() && input != 0).then(|| Self {
+            scope, input, inner: Arc::default(),
+        })
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.scope == other.scope && self.input == other.input && Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        let s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        s.ready && !s.revoked
+    }
+
+    fn mark_ready(&self) {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.revoked { s.ready = true; }
+    }
+
+    pub(crate) fn revoke(&self) {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        s.revoked = true;
+        s.ready = false;
+        s.pending = None;
+        s.checked = None;
+    }
+
+    fn begin(&self, now: Instant) -> Option<u64> {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.ready || s.revoked || s.pending.is_some() { return None; }
+        let seq = s.next.checked_add(1)?;
+        s.next = seq; s.pending = Some((seq, now)); s.checked = None;
+        Some(seq)
+    }
+
+    fn finish(&self, seq: u64, now: Instant, valid: bool) {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.ready || s.revoked || s.checked.is_some() || !s.pending.is_some_and(|(n, at)|
+            n == seq && now.checked_duration_since(at).is_some_and(|d| d < SHORTCUT_CHECK_TTL))
+        { return; }
+        if valid { s.checked = Some(now); }
+        else { s.revoked = true; s.ready = false; s.pending = None; s.checked = None; }
+    }
+
+    pub(crate) fn pending(&self, now: Instant) -> bool {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if s.pending.is_some_and(|(_, at)| now.checked_duration_since(at).is_none_or(|d| d >= SHORTCUT_CHECK_TTL)) {
+            s.pending = None; s.checked = None;
+        }
+        !s.revoked && s.pending.is_some()
+    }
+
+    /// One use; a late receipt or a replaced scope can never be replayed.
+    pub(crate) fn take_verified(&self, now: Instant) -> bool {
+        let mut s = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(checked) = s.checked.take() else { return false; };
+        let pending = s.pending.take();
+        s.ready && !s.revoked
+            && pending.is_some_and(|(_, at)| now.checked_duration_since(at).is_some_and(|d| d < SHORTCUT_CHECK_TTL))
+            && now.checked_duration_since(checked).is_some_and(|d| d < SHORTCUT_RECEIPT_TTL)
+    }
+}
+
+struct ShortcutBatteryLease {
+    ticket: ShortcutBatteryTicket,
+    window: ShortcutBatteryWindow,
+}
+impl Drop for ShortcutBatteryLease {
+    fn drop(&mut self) { self.ticket.revoke(); }
+}
+
+#[cfg(test)]
+#[test]
+fn w26_shortcut_battery_ticket_is_single_use_expiring_and_irrevocable() {
+    let scope = ShortcutBatteryScope { owner:1, login:2, account_generation:3, serial:4, pid:50, birth:6 };
+    let t = ShortcutBatteryTicket::new(scope, 7).unwrap();
+    let now = Instant::now();
+    assert!(t.begin(now).is_none()); // no worker proof, even with a valid scope
+    t.mark_ready();
+    let seq = t.begin(now).unwrap();
+    assert!(t.begin(now).is_none());
+    t.finish(seq+1, now, true); assert!(!t.take_verified(now));
+    t.finish(seq, now, true); assert!(t.take_verified(now));
+    assert!(!t.take_verified(now));
+    let seq = t.begin(now).unwrap();
+    t.finish(seq, now, true);
+    assert!(!t.take_verified(now + SHORTCUT_RECEIPT_TTL));
+    let seq = t.begin(now).unwrap();
+    t.finish(seq, now + SHORTCUT_CHECK_TTL, true);
+    assert!(!t.pending(now + SHORTCUT_CHECK_TTL));
+    assert!(!t.take_verified(now + SHORTCUT_CHECK_TTL));
+    t.revoke(); t.mark_ready();
+    assert!(!t.ready() && t.begin(now).is_none());
+}
+
 pub(crate) struct Frame {
     pub navigation: Option<Navigation>,
+    pub shortcut_battery: Option<ShortcutBatteryTicket>,
     pub input_epoch:u64,
     pub managed_hud:Option<ManagedHudDraw>,
     pub layout_size: [u32; 2],
@@ -112,6 +232,7 @@ enum Work {
     Show { trace: bool },
     WakeAt(Instant),
     Render(Frame),
+    ShortcutBatteryCheck(ShortcutBatteryTicket, u64),
     Commit(String),
     CommitFallback(String),
     Hide,
@@ -259,6 +380,16 @@ impl Host {
             self.drew_pages |= crate::bigpicture::frame_pacer::drew_drawer_page();
         }
         self.enqueue(Work::Render(frame))
+    }
+
+    /// Enqueue only a read-only proof request; no synthetic input or guard action.
+    pub(crate) fn check_shortcut_battery(&mut self, ticket: &ShortcutBatteryTicket, now: Instant) -> bool {
+        if ticket.pending(now) { return true; }
+        let Some(sequence) = ticket.begin(now) else { return false; };
+        if !self.enqueue(Work::ShortcutBatteryCheck(ticket.clone(), sequence)) {
+            ticket.revoke(); return false;
+        }
+        true
     }
 
     fn enqueue_commit(&mut self, work: Work) -> bool {
@@ -783,6 +914,7 @@ fn worker(
         // The first commit must be empty. No EGL surface until configure/ack.
         surface.commit();
         let mut has_buffer = false;
+        let mut shortcut_battery: Option<ShortcutBatteryLease> = None;
         let started = std::time::Instant::now();
         let mut shutdown = !warm;
         let mut reopen = None;
@@ -939,6 +1071,27 @@ fn worker(
                             continue;
                         }
                         Work::Render(frame) => frame,
+                        Work::ShortcutBatteryCheck(ticket, seq) => {
+                            let proven = has_buffer && namespace == "aurora-game-menu"
+                                && state.input_epoch == ticket.input && ticket.ready()
+                                && state.menu_keyboard_entered.get() && !state.menu_keyboard_revoked.get()
+                                && shortcut_battery.as_ref().is_some_and(|lease| lease.ticket.same(&ticket)
+                                    && lease.window.recheck(ticket.scope, conn.as_fd().as_raw_fd()));
+                            let checked_at = Instant::now();
+                            // Bounded compositor barrier: a newer queued command or lost seat
+                            // rejects this specific request; do not send any input. The receipt
+                            // clock starts at the actual window proof, not a delayed barrier.
+                            let valid = proven && commit_acknowledged(&conn, &mut queue, state, &wake)
+                                && checked_at.elapsed() < SHORTCUT_RECEIPT_TTL
+                                && state.input_epoch == ticket.input && !state.closed
+                                && state.menu_keyboard_entered.get() && !state.menu_keyboard_revoked.get();
+                            ticket.finish(seq, checked_at, valid);
+                            if !valid && shortcut_battery.as_ref().is_some_and(|lease| lease.ticket.same(&ticket)) {
+                                shortcut_battery = None;
+                            }
+                            state.repaint.request();
+                            continue;
+                        }
                         Work::Commit(value) => {
                             // A compositor that stops dispatching must not keep
                             // the pad captured. The barrier monitors cancellation
@@ -992,6 +1145,20 @@ fn worker(
                         if state.trace { eprintln!("aurora-layer-step: skip"); }
                         state.send(Message::Redraw);
                         continue;
+                    }
+                    // A shortcut gets a read-only cancel witness, never a Steam
+                    // navigation request. Only the FIRST valid frame can obtain it.
+                    if let Some(lease) = shortcut_battery.as_ref()
+                        && (lease.ticket.input != state.input_epoch || !frame.shortcut_battery.as_ref().is_some_and(|t| t.same(&lease.ticket)))
+                    { shortcut_battery = None; }
+                    if !has_buffer && namespace == "aurora-game-menu" && frame.navigation.is_none()
+                        && let Some(ticket) = frame.shortcut_battery.as_ref()
+                    {
+                        if ticket.input == state.input_epoch
+                            && let Some(window) = ShortcutBatteryWindow::begin(ticket.scope, conn.as_fd().as_raw_fd())
+                        {
+                            shortcut_battery = Some(ShortcutBatteryLease { ticket: ticket.clone(), window });
+                        } else { ticket.revoke(); }
                     }
                     // ACQUIRE is allowed only after the empty configure commit
                     // and before the first real buffer. A denied or absent
@@ -1059,10 +1226,15 @@ fn worker(
                     if state.trace { eprintln!("aurora-layer-step: paint"); }
                     renderer.as_mut().unwrap().paint(frame, size)?;
                     if state.trace { eprintln!("aurora-layer-step: swap"); }
+                    if !has_buffer && let Some(lease) = shortcut_battery.as_ref() {
+                        lease.ticket.mark_ready();
+                        state.repaint.request();
+                    }
                     has_buffer = true;
                 }
             }
         })();
+        drop(shortcut_battery);
         if active_result.is_err() {
             shutdown = true;
         }
@@ -1345,7 +1517,7 @@ fn fold_parked_work(current: ParkedOutcome, item: Option<&Work>) -> ParkedOutcom
         (_, Some(Work::Hide)) => ParkedOutcome::StayParked { ack_hidden: true },
         // W15.03/W15.04: Drop stale renders/commits while parked without
         // recreating wl_surface / zwlr_layer_surface_v1.
-        (other, Some(Work::WakeAt(_) | Work::Render(_) | Work::Commit(_) | Work::CommitFallback(_))) => other,
+        (other, Some(Work::WakeAt(_) | Work::Render(_) | Work::Commit(_) | Work::CommitFallback(_) | Work::ShortcutBatteryCheck(..))) => other,
     }
 }
 
@@ -1396,6 +1568,9 @@ mod tests {
     fn dummy_frame() -> Frame {
         Frame {
             navigation: None,
+            shortcut_battery: None,
+            input_epoch: 0,
+            managed_hud: None,
             layout_size: [1920, 1080],
             floating_placement: None,
             ppp: 1.5,

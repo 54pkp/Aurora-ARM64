@@ -26,7 +26,8 @@ use egui::{
 };
 use crate::builtin::store::{StoreShot, StoreShotFeed};
 use i18n::t;
-use model::{AppId, LibraryLogoAnchor, art};
+use model::{AppId, LibraryLogoAnchor, SteamId, art};
+use model::detail_social::{AppUserNewsEvent, AppUserNewsKind};
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -37,7 +38,7 @@ use super::super::identity::{FamilyDetail, FamilyRecheck, FamilyRemedy};
 use super::super::paint::{self, GlyphFamily};
 use super::super::screens::{self as game_notes, GameNotesRead, GameNotesSnapshot};
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
-use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
+use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame, Page};
 pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
 use super::detail_body_paint::{
     detail_cover_uv, detail_hero_edge_shade, detail_hero_layout_golden, detail_hero_layout_scoped,
@@ -203,7 +204,30 @@ struct Re5Friend {
     recent_minutes: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct DetailActivityTarget {
+    actor: SteamId,
+    event: Id,
+}
+
+impl DetailActivityTarget {
+    fn from_event(event: &AppUserNewsEvent) -> Self {
+        // Steam does not supply a row ID. Use typed event identity, never the
+        // displayed nickname, app title, locale string, sort index or avatar.
+        let payload = match &event.kind {
+            AppUserNewsKind::AchievementUnlocked(names) => Some(Id::new(names)),
+            AppUserNewsKind::UserStatus(text) => Some(Id::new(text)),
+            _ => None,
+        };
+        Self {
+            actor: event.actor,
+            event: Id::new((event.app_id, event.actor, event.time, std::mem::discriminant(&event.kind), payload)),
+        }
+    }
+}
+
 struct Re5Activity {
+    target: DetailActivityTarget,
     item: DetailActivityItem,
     time: u64,
     avatar: Option<String>,
@@ -367,6 +391,30 @@ fn inline_activity_icon_rect(left:f32,right:f32,y:f32,prefix_width:f32,s:f32)->O
     (x+side+4.0*s+12.0*s<=right).then(||Rect::from_min_size(pos2(x,y-side*0.5),vec2(side,side)))
 }
 
+fn detail_visible_activity(
+    state: &client::State,
+    app_id: AppId,
+) -> impl Iterator<Item = (DetailActivityTarget, &str, &AppUserNewsEvent)> {
+    let owner = crate::offline_ui::session_owner(state)
+        .filter(|_| state.online() && app_id != 0);
+    let mut seen = std::collections::HashSet::new();
+    state.app_user_news.get(&(app_id, detail_language().to_owned()))
+        .and_then(|r| r.as_ref()).and_then(|r| r.as_ref().ok())
+        .into_iter().flatten().filter_map(move |event| {
+            let owner = owner?;
+            if event.actor == 0 || event.app_id != app_id { return None; }
+            let name = if event.actor == owner {
+                state.persona_name.as_str()
+            } else {
+                if state.friends.get(&event.actor) != Some(&model::Relationship::Friend) { return None; }
+                let persona = state.personas.get(&event.actor)?;
+                persona.nickname.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&persona.name)
+            };
+            let target = DetailActivityTarget::from_event(event);
+            (!name.trim().is_empty() && seen.insert(target)).then_some((target, name, event))
+        }).take(20)
+}
+
 fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
     use model::detail_social::FriendGameplay;
     let mut result = Re5Social::default();
@@ -395,18 +443,19 @@ fn re5_social(state: &client::State, app_id: AppId) -> Re5Social {
     result.game_icon=app.and_then(|a|a.icon.as_deref()).filter(|h|valid_avatar_hash(h)).map(|h|art::icon(app_id,h));
     result.post_feedback=state.detail_status_posted.get(&app_id).map(Result::is_ok);
     let game=state.app_name(app_id).filter(|n|!n.is_empty()).unwrap_or("");
-    if let Some(Some(Ok(news)))=state.app_user_news.get(&(app_id,detail_language().to_owned())) {
-        let now=activity_now();
-        for n in news.iter().filter(|n|n.app_id==app_id && (visible_friend(n.actor)||n.actor==state.steam_id)).take(20){
-            let persona=state.personas.get(&n.actor);
-            let name=if n.actor==state.steam_id {state.persona_name.as_str()}else{persona.map(|p|p.nickname.as_deref().filter(|x|!x.trim().is_empty()).unwrap_or(&p.name)).unwrap_or("")};
-            if name.trim().is_empty(){continue;}
-            let avatar=persona.and_then(|p|DetailFriendPlaying::from_cached(p).avatar);
-            let (title,inline_game_at)=activity_row_title(&n.kind,name,game,n.time);
-            result.activity.push(Re5Activity{item:DetailActivityItem{title,subtitle:activity_date(n.time,now),open_news_index:None, news_focus: None, event_time: None,image:None},time:n.time,avatar,inline_game_at});
-        }
-        result.activity.sort_by_key(|e|std::cmp::Reverse(e.time));
+    let now = activity_now();
+    for (target, name, n) in detail_visible_activity(state, app_id) {
+        let avatar = state.personas.get(&target.actor).and_then(|p| DetailFriendPlaying::from_cached(p).avatar);
+        let (title, inline_game_at) = activity_row_title(&n.kind, name, game, n.time);
+        result.activity.push(Re5Activity {
+            target, time: n.time, avatar, inline_game_at,
+            item: DetailActivityItem {
+                title, subtitle: activity_date(n.time, now), open_news_index: None,
+                news_focus: None, event_time: None, image: None,
+            },
+        });
     }
+    result.activity.sort_by_key(|e| std::cmp::Reverse(e.time));
     result
 }
 
@@ -815,6 +864,11 @@ pub(crate) fn draw(
     let notes = game_notes::observe_game_notes(ui, note_scope);
     game_notes::begin_game_note_back_paint(ui.ctx());
     let notes_interact = detail_retry_input(bp, ui, f);
+    let navigation = DetailNavView {
+        scope: detail_nav_scope(bp, f, model),
+        interactive: notes_interact,
+        cards: detail_has_cards(f, model, steam_launcher),
+    };
     let (height, action, auxiliary) = draw_inner_observed(
         bp,
         ui,
@@ -843,6 +897,7 @@ pub(crate) fn draw(
         activity_read,
         achievement,
         notes.as_ref().map(|notes| (notes, notes_interact)),
+        navigation,
     );
 
     if action.is_none() && !open_share && auxiliary.is_none() {
@@ -875,6 +930,30 @@ pub(crate) fn draw(
             Some(DetailAuxiliary::RetryAchievements(key)) => {
                 retry_detail_achievements(bp, ui, f, model, key);
             }
+            Some(DetailAuxiliary::Navigate(intent)) => {
+                if detail_retry_input(bp, ui, f)
+                    && bp.focus.current == Some(intent.scope.focus_id(intent.target))
+                    && detail_nav_scope(bp, f, model) == Some(intent.scope)
+                {
+                    let destination = match intent.target {
+                        DetailNavTarget::Activity(target) if activity_enabled
+                            && detail_visible_activity(&f.app.state, model.app_id)
+                                .any(|(visible, _, _)| visible == target) =>
+                        {
+                            Some(Page::Profile(target.actor))
+                        }
+                        DetailNavTarget::Cards if detail_has_cards(f, model, steam_launcher) =>
+                            Some(Page::ProfileCards(intent.scope.owner, model.app_id, false)),
+                        _ => None,
+                    };
+                    if let Some(page) = destination {
+                        game_notes::clear_game_notes(ui.ctx());
+                        // The stable row ID remains the opener remembered by B.
+                        bp.open(page, f.now);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
             Some(DetailAuxiliary::RetryActivity) if personal && activity_enabled => {
                 // Reset only this failed, selected AppID/language, not successful
                 // friends/news caches or another account's visit.
@@ -897,6 +976,89 @@ enum DetailAuxiliary {
     ReviewFamilyCopies,
     RetryActivity,
     RetryAchievements(Id),
+    Navigate(DetailNavIntent),
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum DetailNavTarget {
+    Activity(DetailActivityTarget),
+    Cards,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct DetailNavScope {
+    owner: SteamId,
+    epoch: u64,
+    app: AppId,
+    visit: u64,
+    arrived: u64,
+    tab: DetailTab,
+    language: &'static str,
+}
+
+impl DetailNavScope {
+    fn focus_id(self, target: DetailNavTarget) -> Id {
+        // On B, the same row must be restorable even though the visit changed.
+        Id::unique(("detail-personal-row", self.owner, self.epoch, self.app, target))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DetailNavIntent {
+    scope: DetailNavScope,
+    target: DetailNavTarget,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DetailNavView {
+    scope: Option<DetailNavScope>,
+    interactive: bool,
+    cards: bool,
+}
+
+fn detail_nav_scope(bp: &BigPicture, f: &Frame<'_>, model: &GameDetailModel) -> Option<DetailNavScope> {
+    let state = &f.app.state;
+    let owner = crate::offline_ui::session_owner(state)?;
+    if !bp.is_steam_skin() || bp.in_game() || f.app.demo || !state.online()
+        || state.launch_epoch == 0 || model.app_id == 0 || model.is_soundtrack
+        || model.full_game.is_some() || bp.page() != Page::Game(model.app_id)
+        || bp.steam_detail_tab != model.active_tab
+        || !matches!(model.active_tab, DetailTab::Activity | DetailTab::YourStuff)
+    {
+        return None;
+    }
+    Some(DetailNavScope {
+        owner, epoch: state.launch_epoch, app: model.app_id, visit: bp.page_focus_epoch,
+        arrived: bp.page_since.to_bits(), tab: model.active_tab, language: detail_language(),
+    })
+}
+
+fn detail_has_cards(f: &Frame<'_>, model: &GameDetailModel, steam_launcher: bool) -> bool {
+    const STEAM_TRADING_CARDS: u32 = 29;
+    steam_launcher && model.active_tab == DetailTab::YourStuff
+        && !f.app.demo && !model.is_soundtrack && model.full_game.is_none() && model.app_id != 0
+        && f.app.state.apps.as_ref().and_then(|apps| apps.get(&model.app_id))
+            .is_some_and(|app| app.categories.contains(&STEAM_TRADING_CARDS))
+}
+
+fn detail_nav_row(
+    bp: &mut BigPicture, ui: &Ui, intent: DetailNavIntent, rect: Rect, clip: Rect, interactive: bool,
+) -> (super::super::focus::Hit, bool) {
+    let id = intent.scope.focus_id(intent.target);
+    // Register page geometry even when clipped (scroll-to-focus), but never
+    // turn that A press into a navigation or a click through the sticky strip.
+    let hit_rect = Rect::from_center_size(rect.center(), vec2(
+        rect.width().max(paint::MIN_HIT_TARGET_PX),
+        rect.height().max(paint::MIN_HIT_TARGET_PX),
+    ));
+    let visible = interactive && primitives::rect_is_finite(hit_rect)
+        && clip.contains_rect(hit_rect) && ui.clip_rect().contains_rect(hit_rect);
+    let hit = bp.focus.item(ui, id, rect, if visible { clip } else { Rect::NOTHING },
+        super::super::focus::Place::Page);
+    let binding = Id::new((intent.scope, intent.target));
+    let activated = observe_detail_gesture(ui, ("detail-personal-row", id), Some(binding), rect, clip,
+        &hit, visible, hit.focused);
+    (hit, activated)
 }
 
 const DETAIL_ACHIEVEMENT_TIMEOUT: f64 = 10.0;
@@ -1274,7 +1436,7 @@ pub(in crate::bigpicture) fn take_primary_release(ui: &Ui) -> Option<Id> {
     })
 }
 
-fn observe_detail_gesture(ui: &Ui, gesture: &'static str, binding: Option<Id>, rect: Rect, clip: Rect,
+fn observe_detail_gesture(ui: &Ui, gesture: impl std::hash::Hash, binding: Option<Id>, rect: Rect, clip: Rect,
     hit: &super::super::focus::Hit, eligible: bool, controller_eligible: bool) -> bool {
     let hit_rect = Rect::from_center_size(rect.center(), vec2(
         rect.width().max(paint::MIN_HIT_TARGET_PX), rect.height().max(paint::MIN_HIT_TARGET_PX)));
@@ -1476,7 +1638,7 @@ fn draw_inner(
     input: DetailDrawInput<'_>,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
-    let (height, action, _) = draw_inner_observed(bp, ui, input, model, None, None, None, None);
+    let (height, action, _) = draw_inner_observed(bp, ui, input, model, None, None, None, None, DetailNavView::default());
     (height, action)
 }
 
@@ -1489,6 +1651,7 @@ fn draw_inner_observed(
     activity_read: Option<DetailRead>,
     achievement: Option<AchievementView>,
     notes: Option<(&GameNotesSnapshot, bool)>,
+    navigation: DetailNavView,
 ) -> (f32, Option<GameDetailAction>, Option<DetailAuxiliary>) {
     // A disabled background still draws egui controls. Keep its logical opener
     // for Back, but never paint or consume the detail focus behind the Gear drawer.
@@ -1858,9 +2021,10 @@ fn draw_inner_observed(
                 auxiliary = Some(DetailAuxiliary::RetryActivity);
             }
             let allow_generic_empty = activity_read.is_none_or(|state| state == DetailRead::Ready);
-            let (body_h, event) = draw_activity_tab(
+            let (body_h, event) = draw_activity_tab_observed(
                 bp, content_ui, panel_area.translate(vec2(0.0, receipt_h)), body_clip, model, s, gap2,
                 style.native_rail && !style.high_contrast, input.social, input.share, allow_generic_empty,
+                navigation, &mut auxiliary,
             );
             (receipt_h + body_h, event)
         },
@@ -1871,6 +2035,25 @@ fn draw_inner_observed(
             );
             if action.is_none() && auxiliary.is_none() && event.is_none() {
                 auxiliary = retry.map(DetailAuxiliary::RetryAchievements);
+            }
+            if navigation.cards {
+                let rect = Rect::from_min_size(
+                    pos2(panel_area.left(), panel_area.top() + height + 10.0 * s),
+                    vec2(panel_area.width(), paint::row_height(52.0, s)),
+                );
+                let title = t!("Card collection");
+                if let Some(scope) = navigation.scope {
+                    let intent = DetailNavIntent { scope, target: DetailNavTarget::Cards };
+                    let available = navigation.interactive && !gear_owns_input;
+                    let (hit, open) = detail_nav_row(bp, content_ui, intent, rect, body_clip, available);
+                    paint_detail_profile_entry(content_ui, rect, body_clip, title, t!("Open"), hit.focused, hit.glow, s);
+                    if open && action.is_none() && auxiliary.is_none() && event.is_none() {
+                        auxiliary = Some(DetailAuxiliary::Navigate(intent));
+                    }
+                } else {
+                    primitives::sp_row_info(content_ui.painter(), rect, title, t!("This page needs a connection to Steam."), s);
+                }
+                height += 10.0 * s + rect.height();
             }
             if let Some((snapshot, interact)) = notes
                 && !matches!(action.as_ref(), Some(GameDetailAction::SelectTab(tab)) if *tab != DetailTab::YourStuff)
@@ -1905,7 +2088,8 @@ fn draw_inner_observed(
         bp.focus.current = opener;
         bp.focus.hide_ring();
         (total_height, None, None)
-    } else if auxiliary.is_some() && !gear_owns_input {
+    } else if auxiliary.is_some() && !gear_owns_input
+        && (!matches!(auxiliary, Some(DetailAuxiliary::Navigate(_))) || action.is_none()) {
         (total_height, None, auxiliary)
     } else {
         (total_height, action, None)
@@ -3390,6 +3574,7 @@ fn retire_news_press_above_tail(
     }
 }
 
+#[cfg(test)]
 fn draw_activity_tab(
     bp: &mut BigPicture,
     ui: &Ui,
@@ -3401,6 +3586,16 @@ fn draw_activity_tab(
     stock_friends_heading: bool,
     social: Option<&Re5Social>, share: Option<&mut bool>,
     allow_generic_empty: bool,
+) -> (f32, Option<GameDetailAction>) {
+    draw_activity_tab_observed(bp, ui, area, clip, model, s, gap2, stock_friends_heading,
+        social, share, allow_generic_empty, DetailNavView::default(), &mut None)
+}
+
+fn draw_activity_tab_observed(
+    bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, model: &GameDetailModel,
+    s: f32, gap2: bool, stock_friends_heading: bool, social: Option<&Re5Social>,
+    share: Option<&mut bool>, allow_generic_empty: bool, navigation: DetailNavView,
+    auxiliary: &mut Option<DetailAuxiliary>,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
@@ -3529,12 +3724,15 @@ fn draw_activity_tab(
     // Focus::item clips pointer interaction only; Page scrolling then reveals the focused row.
     let mut timeline:Vec<_>=model.activities.iter().map(|item| {
         let time = item.event_time;
-        (false,item,time,None::<&str>,None)
-    }).chain(social.into_iter().flat_map(|s|s.activity.iter()).map(|r|(true,&r.item,Some(r.time),r.avatar.as_deref(),r.inline_game_at))).collect();
+        (false, item, time, None::<&str>, None, None)
+    }).chain(social.into_iter().flat_map(|s|s.activity.iter()).map(|r| {
+        (true, &r.item, Some(r.time), r.avatar.as_deref(), r.inline_game_at, Some(r.target))
+    })).collect();
     if social.is_some(){
         timeline.sort_by(|a,b| {
-            let timeless=|x:&(bool,&DetailActivityItem,Option<u64>,Option<&str>,Option<usize>)|!x.0 && x.1.open_news_index.is_none();
-            timeless(b).cmp(&timeless(a)).then_with(||b.2.cmp(&a.2))
+            let a_timeless = !a.0 && a.1.open_news_index.is_none();
+            let b_timeless = !b.0 && b.1.open_news_index.is_none();
+            b_timeless.cmp(&a_timeless).then_with(||b.2.cmp(&a.2))
         });
     }
     let native_read_stops = ui.is_enabled()
@@ -3583,8 +3781,11 @@ fn draw_activity_tab(
     let mut previous_news = None;
     let mut last_native_date:Option<String>=None;
     let now=activity_now();
-    for (idx, (from_friend,item,time,avatar,inline_game_at)) in timeline.into_iter().enumerate() {
-        let readonly_stop = has_read_tail && idx >= first_tail;
+    for (idx, (from_friend, item, time, avatar, inline_game_at, target)) in timeline.into_iter().enumerate() {
+        let intent = navigation.scope.zip(target).map(|(scope, target)| DetailNavIntent {
+            scope, target: DetailNavTarget::Activity(target),
+        });
+        let readonly_stop = has_read_tail && idx >= first_tail && intent.is_none();
         let row_top = y;
         if let Some(u) = demo_unit {
             let id = item.open_news_index.and_then(|_| item.news_focus_id(model.app_id, idx));
@@ -3690,13 +3891,29 @@ fn draw_activity_tab(
             }
             y += h;
         } else if stock_friends_heading {
-            let card_h = 44.0 * s;
+            let card_h = if intent.is_some() { (44.0 * s).max(paint::MIN_HIT_TARGET_PX) } else { 44.0 * s };
             let card_rect = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
+            let hit = intent.map(|intent| {
+                let (hit, open) = detail_nav_row(bp, ui, intent, card_rect, clip, navigation.interactive);
+                if open && action.is_none() && auxiliary.is_none() {
+                    *auxiliary = Some(DetailAuxiliary::Navigate(intent));
+                }
+                hit
+            });
             if card_rect.intersects(clip) {
                 let p = ui.painter().with_clip_rect(clip.intersect(card_rect));
-                let ink = paint_detail_activity_event_surface(&p, card_rect, false, 0.0);
+                let focused = hit.as_ref().is_some_and(|h| h.focused);
+                let ink = paint_detail_activity_event_surface(&p, card_rect, focused, hit.as_ref().map_or(0.0, |h| h.glow));
                 let mut text_left=card_rect.left()+12.0*s;
-                let text_right=card_rect.right()-12.0*s;
+                let open_w = if focused {
+                    let label = t!("Open profile");
+                    let font = w::font(SpTypography::ACTIVITY_META * s);
+                    let width = paint::text_width(&p, label, font.clone()) + 12.0 * s;
+                    paint::line(&p, pos2(card_rect.right() - 12.0 * s, card_rect.center().y),
+                        Align2::RIGHT_CENTER, label, font, ink, width);
+                    width
+                } else { 0.0 };
+                let text_right=card_rect.right()-12.0*s-open_w;
                 if from_friend {
                     if let Some(url)=avatar {
                         let photo=Rect::from_center_size(pos2(text_left+16.0*s,card_rect.center().y),vec2(32.0*s,32.0*s));
@@ -3733,6 +3950,14 @@ fn draw_activity_tab(
                 }
             }
             y += card_h + 12.0 * s;
+        } else if let Some(intent) = intent {
+            let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+            let (hit, open) = detail_nav_row(bp, ui, intent, rect, clip, navigation.interactive);
+            paint_detail_profile_entry(ui, rect, clip, &item.title, t!("Open profile"), hit.focused, hit.glow, s);
+            if open && action.is_none() && auxiliary.is_none() {
+                *auxiliary = Some(DetailAuxiliary::Navigate(intent));
+            }
+            y += row_h;
         } else {
             primitives::sp_row_info(
                 ui.painter(),
@@ -3772,6 +3997,21 @@ fn draw_activity_tab(
     }
 
     (y - area.top(), action)
+}
+
+fn paint_detail_profile_entry(ui: &Ui, rect: Rect, clip: Rect, title: &str, hint: &str,
+    focused: bool, glow: f32, s: f32,
+) {
+    if !rect.intersects(clip) { return; }
+    let p = ui.painter().with_clip_rect(clip.intersect(rect));
+    let ink = paint_detail_activity_event_surface(&p, rect, focused, glow);
+    let pad = 12.0 * s;
+    let font = w::font(SpTypography::ACTIVITY_META * s);
+    let hint_w = paint::text_width(&p, hint, font.clone()) + pad;
+    paint::line(&p, pos2(rect.left() + pad, rect.center().y), Align2::LEFT_CENTER,
+        title, w::font(15.0 * s), ink, (rect.width() - 2.0 * pad - hint_w).max(1.0));
+    paint::line(&p, pos2(rect.right() - pad, rect.center().y), Align2::RIGHT_CENTER,
+        hint, font, ink, hint_w);
 }
 
 fn draw_your_stuff_tab(
@@ -4635,6 +4875,81 @@ mod tests {
         assert_eq!(result.activity.len(),1);assert!(result.activity[0].item.title.contains("Friend 4"));
         state.account="demo".into();let unavailable=re5_social(&state,app_id);
         assert!(unavailable.in_game.is_empty() && unavailable.recent.is_empty() && unavailable.previous.is_empty() && unavailable.wishlist.is_empty() && unavailable.activity.is_empty());
+    }
+
+
+    #[test]
+    fn w26_activity_targets_keep_actor_and_event_when_same_names_reorder() {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "viewer".into();
+        state.steam_id = 100;
+        state.link = client::Link::Online;
+        for actor in [2, 3] {
+            state.friends.insert(actor, model::Relationship::Friend);
+            state.personas.insert(actor, model::Persona { steam_id: actor, name: "Same name".into(), ..Default::default() });
+        }
+        let feed = (12, detail_language().to_owned());
+        let event = |actor, kind| AppUserNewsEvent { actor, app_id: 12, time: 99, kind };
+        let a = event(2, AppUserNewsKind::UserStatus("A".into()));
+        let b = event(3, AppUserNewsKind::UserStatus("B".into()));
+        let another_a = event(2, AppUserNewsKind::UserStatus("Another".into()));
+        let first = DetailActivityTarget::from_event(&a);
+        assert_ne!(first, DetailActivityTarget::from_event(&b));
+        assert_ne!(first, DetailActivityTarget::from_event(&another_a));
+        state.app_user_news.insert(feed.clone(), Some(Ok(vec![a.clone(), b.clone(), a.clone()])));
+        assert_eq!(detail_visible_activity(&state, 12).count(), 2);
+        state.app_user_news.insert(feed, Some(Ok(vec![b, a])));
+        assert_eq!(detail_visible_activity(&state, 12).nth(1).unwrap().0, first);
+        state.friends.insert(2, model::Relationship::Blocked);
+        assert!(!detail_visible_activity(&state, 12).any(|(target, _, _)| target == first));
+    }
+
+    #[test]
+    fn w26_activity_a_requires_visible_fresh_visit_and_b_keeps_opener() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::new(&ctx);
+        bp.open(Page::Game(12), 1.0);
+        let mut intent = DetailNavIntent {
+            scope: DetailNavScope { owner: 100, epoch: 8, app: 12, visit: bp.page_focus_epoch,
+                arrived: bp.page_since.to_bits(), tab: DetailTab::Activity, language: detail_language() },
+            target: DetailNavTarget::Activity(DetailActivityTarget { actor: 9, event: Id::new("fixture-event") }),
+        };
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        let row = Rect::from_min_size(pos2(100.0, 140.0), vec2(500.0, 52.0));
+        let focus = intent.scope.focus_id(intent.target);
+        bp.focus.current = Some(focus);
+        let tick = |bp: &mut BigPicture, intent, rect, press| {
+            let mut accepted = false;
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, press);
+                accepted = detail_nav_row(bp, ui, intent, rect, view, true).1;
+            });
+            accepted
+        };
+        assert!(!tick(&mut bp, intent, row, false));
+        assert!(!tick(&mut bp, intent, row.translate(vec2(0.0, 900.0)), true));
+        assert!(!tick(&mut bp, intent, row, true), "first visible frame cannot replay A");
+        assert!(tick(&mut bp, intent, row, true));
+        bp.open(Page::Profile(9), 2.0);
+        bp.back(3.0);
+        assert_eq!(bp.page(), Page::Game(12));
+        assert_eq!(bp.focus.current, Some(focus));
+        intent.scope.visit = bp.page_focus_epoch;
+        intent.scope.arrived = bp.page_since.to_bits();
+        assert!(!tick(&mut bp, intent, row, true), "B cannot replay the previous visit's witness");
+        assert!(tick(&mut bp, intent, row, true));
+
+        let cards = DetailNavIntent {
+            scope: DetailNavScope { tab: DetailTab::YourStuff, ..intent.scope },
+            target: DetailNavTarget::Cards,
+        };
+        let card_focus = cards.scope.focus_id(cards.target);
+        bp.focus.current = Some(card_focus);
+        bp.open(Page::ProfileCards(100, 12, false), 4.0);
+        bp.back(5.0);
+        assert_eq!(bp.page(), Page::Game(12));
+        assert_eq!(bp.focus.current, Some(card_focus));
     }
 
     #[test]
@@ -7214,7 +7529,7 @@ mod tests {
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
                     steam_art: None, store_shots: Vec::new(), social: None, share: None, family: Some(&evidence), primary_scope: None,
-                }, &model, None, None);
+                }, &model, None, None, None, None, DetailNavView::default());
                 result = (action, auxiliary);
                 let blocked = remedy == Some(FamilyRemedy::NoAction)
                     || (remedy == Some(FamilyRemedy::ReviewCopies) && !available);
