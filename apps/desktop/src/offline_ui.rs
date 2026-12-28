@@ -967,10 +967,22 @@ fn pending_cloud_exit_and_account_events() {
         report: model::CloudReport { app_id: 7, errors: vec![(String::new(), "failure".into())], ..Default::default() },
         held_launch: None,
     });
-    assert_ne!(status(&state).unwrap(), waiting);
-    state.apply(&Event::CloudReport {
+    let failure = status(&state).unwrap();
+    assert_ne!(failure, waiting);
+    assert_eq!(failure, t!("Saves pending. Verification failed. Refresh cloud files."));
+    let failed_readout = state.cloud_readout_stamp(7).unwrap();
+    let recovered = Event::CloudReport {
         report: model::CloudReport { app_id: 7, ..Default::default() }, held_launch: None,
-    });
+    };
+    // An unpaired result is stale: it must not clear a current failure.
+    state.apply(&recovered);
+    assert_eq!(status(&state).unwrap(), failure);
+    assert_eq!(state.cloud_readout_stamp(7), Some(failed_readout));
+    // A new explicitly started verification can recover the pending notice.
+    state.apply(&Event::CloudSyncing { app_id: 7 });
+    assert_eq!(status(&state).unwrap(), t!("Syncing…"));
+    state.apply(&recovered);
+    assert_ne!(state.cloud_readout_stamp(7), Some(failed_readout));
     assert_eq!(status(&state).unwrap(), waiting);
     state.apply(&Event::CloudPending(vec![8]));
     assert!(status(&state).is_none());

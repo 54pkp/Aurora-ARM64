@@ -8203,10 +8203,17 @@ fn steam_help_rows(rows: &mut DrawerRows<'_>, bp: &BigPicture, f: &Frame<'_>, pa
 #[test]
 fn w13_qam_snapshot_uses_actual_help_and_media_rail() {
     let mut q = QuickAccess::new(0.0, Section::Media);
+    // Media is a Steam rail entry, not a legacy platform section.
+    assert!(!q.tabs.contains(&Section::Media));
+    assert_eq!(q.section, Section::System);
     q.steam_mode = true;
+    assert_eq!(format!("{:?}", q.qa_snapshot().0), "System");
+    q.select_steam_tab(SteamRailTab::Media);
     assert_eq!(format!("{:?}", q.qa_snapshot().0), "Media");
     q.select_steam_tab(SteamRailTab::Help);
     assert_eq!(format!("{:?}", q.qa_snapshot().0), "Help");
+    q.select_steam_tab(SteamRailTab::Media);
+    assert_eq!(format!("{:?}", q.qa_snapshot().0), "Media");
 }
 #[test]
 fn m4_help_host_routes_filter_the_receiver_not_just_the_recognized_chord() {
