@@ -3915,8 +3915,345 @@ mod platform {
     }
 }
 
+#[cfg(any(not(windows), test))]
+mod deck_uhid_identity {
+    use std::{collections::HashSet, path::{Path, PathBuf}, time::{Duration, Instant}};
+
+    // This identity is deliberately separate from an evdev input directory.
+    // Never pass it to sibling IMU discovery, sysfs mapping repair or evdev FF.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct DeckHidraw {
+        pub(super) device: PathBuf,
+        pub(super) parent: PathBuf,
+        pub(super) node_key: (u64, u64, u64),
+        pub(super) parent_key: (u64, u64),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct DeckBinding {
+        pub(super) instance: u32,
+        pub(super) connection: u32,
+        pub(super) raw: DeckHidraw,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct DeckTarget {
+        owner: String,
+        object: String,
+    }
+
+    pub(super) fn deck_target_with(query: impl Fn(&[&str]) -> Option<String>) -> Option<DeckTarget> {
+        const BUS: &str = "org.shadowblip.InputPlumber";
+        const COMPOSITE: &str = "/org/shadowblip/InputPlumber/CompositeDevice0";
+        const IFACE: &str = "org.shadowblip.Input.CompositeDevice";
+        const TARGET: &str = "org.shadowblip.Input.Target";
+        fn scalar(s: &str) -> Option<&str> {
+            s.trim().strip_prefix("s \"")?.strip_suffix('"')
+        }
+        let owner_call = || query(&["call", "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus", "GetNameOwner", "s", BUS]);
+        let owner_value = owner_call()?;
+        let owner = scalar(&owner_value)?;
+        let unique = owner.strip_prefix(':')?;
+        if !unique.contains('.') || unique.split('.').any(|part| part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))) {
+            return None;
+        }
+        let prop = |p: &str, iface: &str, key: &str| query(&["get-property", owner, p, iface, key]);
+        if scalar(&prop(COMPOSITE, IFACE, "Name")?)? != "AYN Odin 3" { return None; }
+        let paths = prop(COMPOSITE, IFACE, "TargetDevices")?;
+        let mut fields = paths.split_ascii_whitespace();
+        if !matches!(fields.next(), Some("ao" | "as")) { return None; }
+        let count = fields.next()?.parse::<usize>().ok().filter(|n| matches!(*n, 3 | 4))?;
+        let mut seen = HashSet::new();
+        let (mut deck, mut keyboard, mut mouse, mut xb) = (None, false, false, false);
+        for field in fields {
+            let p = field.strip_prefix('"')?.strip_suffix('"')?;
+            let tail = p.strip_prefix("/org/shadowblip/InputPlumber/")?;
+            if seen.len() >= count || !seen.insert(p) || tail.split('/').any(|s| s.is_empty()
+                || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) { return None; }
+            match scalar(&prop(p, TARGET, "DeviceType")?)? {
+                "deck-uhid" if deck.is_none() => deck = Some(p),
+                "keyboard" if !keyboard => keyboard = true,
+                "mouse" if !mouse => mouse = true,
+                "xb360" if !xb => xb = true, // never a candidate for the Deck lease
+                _ => return None,
+            }
+        }
+        let object = deck?;
+        if !keyboard || !mouse || seen.len() != count || xb != (count == 4)
+            || prop(COMPOSITE, IFACE, "TargetDevices")?.trim() != paths.trim()
+            || scalar(&prop(object, TARGET, "DeviceType")?)? != "deck-uhid"
+            || scalar(&owner_call()?)? != owner {
+            return None;
+        }
+        Some(DeckTarget { owner: owner.to_owned(), object: object.to_owned() })
+    }
+
+    pub(super) fn numbered(name: &str, prefix: &str) -> bool {
+        name.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    pub(super) fn deck_uhid_parent_name(name: &str) -> bool {
+        name.strip_prefix("0003:28DE:12F0.")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    pub(super) fn keep_deck_binding(
+        candidates: impl IntoIterator<Item = DeckBinding>,
+        path_views: impl Fn(&Path) -> usize,
+        observe: impl Fn(&Path) -> Option<DeckHidraw>,
+    ) -> Option<DeckBinding> {
+        let mut candidates = candidates.into_iter();
+        let binding = candidates.next()?;
+        if candidates.next().is_some() || binding.connection == 0 || binding.instance == 0
+            || path_views(&binding.raw.device) != 1
+            || observe(&binding.raw.device).as_ref() != Some(&binding.raw) { return None; }
+        Some(binding)
+    }
+
+    const DECK_OWNER_MAX_AGE: Duration = Duration::from_millis(1800);
+
+
+    pub(super) fn proof_required(odin_session: bool, has_kernel_input: bool, vendor: u16, product: u16) -> bool {
+        odin_session && !has_kernel_input && (vendor, product) == (0x28de, 0x12f0)
+    }
+
+    pub(super) fn sample_ready(generation: Option<u32>, changed: bool, neutral: bool) -> bool {
+        generation.is_some() && !changed && !neutral
+    }
+
+    #[derive(Default)]
+    pub(super) struct DeckProof {
+        candidate: Option<DeckBinding>,
+        live: Option<(DeckTarget, Instant, u32)>,
+    }
+
+    impl DeckProof {
+        pub(super) fn select(&mut self, candidate: Option<DeckBinding>) -> bool {
+            if self.candidate == candidate { return false; }
+            *self = Self { candidate, ..Self::default() };
+            true
+        }
+
+        pub(super) fn candidate(&self) -> Option<&DeckBinding> {
+            self.candidate.as_ref()
+        }
+
+        pub(super) fn observe(
+            &mut self, proven: Option<(DeckTarget, Instant)>, now: Instant, allocate: impl FnOnce() -> u32,
+        ) {
+            self.live = proven
+                .filter(|(_, sampled)| self.candidate.is_some()
+                    && now.checked_duration_since(*sampled).is_some_and(|age| age < DECK_OWNER_MAX_AGE))
+                .map(|(target, sampled)| {
+                    let generation = self.live.as_ref()
+                        .filter(|(old, at, _)| *old == target
+                            && now.checked_duration_since(*at).is_some_and(|age| age < DECK_OWNER_MAX_AGE))
+                        .map(|(_, _, generation)| *generation)
+                        .unwrap_or_else(allocate);
+                    (target, sampled, generation)
+                });
+        }
+
+        pub(super) fn generation(&self, instance: u32, connection: u32, now: Instant) -> Option<u32> {
+            let selected = self.candidate.as_ref()?;
+            let (_, sampled, generation) = self.live.as_ref()?;
+            (selected.instance == instance && selected.connection == connection
+                && now.checked_duration_since(*sampled).is_some_and(|age| age < DECK_OWNER_MAX_AGE))
+                .then_some(*generation)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::Cell;
+
+        fn binding() -> DeckBinding {
+            DeckBinding {
+                instance: 42,
+                connection: 11,
+                raw: DeckHidraw {
+                    device: "/dev/hidraw0".into(),
+                    parent: "/sys/devices/virtual/misc/uhid/0003:28DE:12F0.0001".into(),
+                    node_key: (1, 2, 3),
+                    parent_key: (4, 5),
+                },
+            }
+        }
+
+        #[test]
+        fn ui_w20_deck_uhid_unique_binding_without_evdev() {
+            assert!(proof_required(true, false, 0x28de, 0x12f0));
+            assert!(!proof_required(true, true, 0x28de, 0x12f0)); // legacy evdev remains primary
+            assert!(!proof_required(false, false, 0x28de, 0x12f0));
+            assert!(!proof_required(true, false, 0x28de, 0x11ff));
+            assert!(!proof_required(true, false, 0x045e, 0x028e));
+            assert!(deck_uhid_parent_name("0003:28DE:12F0.0001"));
+            assert!(!deck_uhid_parent_name("0003:28DE:11FF.0001"));
+            assert!(!deck_uhid_parent_name("0005:28DE:12F0.0001"));
+            assert!(!deck_uhid_parent_name("0003:28DE:12F0.fake"));
+            assert!(numbered("hidraw0", "hidraw"));
+            assert!(!numbered("hidraw", "hidraw"));
+
+            let a = binding();
+            let exact = |p: &Path| (p == a.raw.device.as_path()).then(|| a.raw.clone());
+            assert_eq!(keep_deck_binding([a.clone()], |_| 1, exact), Some(a.clone()));
+            assert!(keep_deck_binding([], |_| 1, exact).is_none());
+            assert!(keep_deck_binding([a.clone(), a.clone()], |_| 2, exact).is_none());
+            assert!(keep_deck_binding([a.clone()], |_| 2, exact).is_none()); // second view even unproven
+            assert!(keep_deck_binding([a.clone()], |_| 0, exact).is_none());
+            assert!(keep_deck_binding([a.clone()], |_| 1, |_| None).is_none()); // refuse access failure
+            let mut reused = a.raw.clone();
+            reused.node_key.1 += 1;
+            assert!(keep_deck_binding([a.clone()], |_| 1, |_| Some(reused.clone())).is_none());
+            reused = a.raw.clone();
+            reused.parent_key.1 += 1;
+            assert!(keep_deck_binding([a], |_| 1, |_| Some(reused.clone())).is_none());
+        }
+
+        #[derive(Clone, Copy)]
+        enum BusFixture {
+            Stable, StableWithoutXb, OwnerSwitch, TargetSwap, DuplicateDeck, NoDeck, Denied, WrongComposite,
+        }
+
+        fn bus(f: BusFixture) -> Option<DeckTarget> {
+            const P: &str = "/org/shadowblip/InputPlumber/";
+            let owners = Cell::new(0);
+            let lists = Cell::new(0);
+            deck_target_with(|args| {
+                let scalar = |value: &str| Some(format!("s \"{value}\"\n"));
+                if args[0] == "call" {
+                    assert_eq!(&args[4..], &["GetNameOwner", "s", "org.shadowblip.InputPlumber"]);
+                    let n = owners.get();
+                    owners.set(n + 1);
+                    return scalar(if n != 0 && matches!(f, BusFixture::OwnerSwitch) { ":1.8" } else { ":1.7" });
+                }
+                assert_eq!(args[0], "get-property");
+                assert_eq!(args[1], ":1.7"); // not the well-known name after pinning
+                let obj = args[2].strip_prefix(P)?;
+                match (obj, args[4]) {
+                    ("CompositeDevice0", "Name") => scalar(if matches!(f, BusFixture::WrongComposite) {
+                        "Other device"
+                    } else { "AYN Odin 3" }),
+                    ("CompositeDevice0", "TargetDevices") => {
+                        let n = lists.get();
+                        lists.set(n + 1);
+                        let deck = if n != 0 && matches!(f, BusFixture::TargetSwap) { "Deck1" } else { "Deck0" };
+                        if matches!(f, BusFixture::StableWithoutXb) {
+                            Some(format!("ao 3 \"{P}{deck}\" \"{P}Keys\" \"{P}Mouse\"\n"))
+                        } else {
+                            Some(format!("ao 4 \"{P}{deck}\" \"{P}Keys\" \"{P}Mouse\" \"{P}XB0\"\n"))
+                        }
+                    }
+                    ("Deck0", "DeviceType") => match f {
+                        BusFixture::Denied => None,
+                        BusFixture::NoDeck => scalar("xb360"),
+                        _ => scalar("deck-uhid"),
+                    },
+                    ("Keys", "DeviceType") => scalar("keyboard"),
+                    ("Mouse", "DeviceType") => scalar("mouse"),
+                    ("XB0", "DeviceType") => scalar(if matches!(f, BusFixture::DuplicateDeck) { "deck-uhid" } else { "xb360" }),
+                    _ => None,
+                }
+            })
+        }
+
+        #[test]
+        fn ui_w20_deck_uhid_owner_and_legitimate_target_are_pinned() {
+            let t = bus(BusFixture::Stable).unwrap();
+            assert_eq!(t.owner, ":1.7");
+            assert!(t.object.ends_with("/Deck0")); // optional Xbox never substitutes
+            assert_eq!(bus(BusFixture::StableWithoutXb), Some(t));
+            for rejected in [BusFixture::OwnerSwitch, BusFixture::TargetSwap, BusFixture::DuplicateDeck,
+                BusFixture::NoDeck, BusFixture::Denied, BusFixture::WrongComposite] {
+                assert!(bus(rejected).is_none());
+            }
+        }
+
+        #[test]
+        fn ui_w20_deck_uhid_lease_retires_on_topology_owner_target_or_disconnect() {
+            let now = Instant::now();
+            let a = binding();
+            let target = |owner: &str, object: &str| DeckTarget { owner: owner.into(), object: object.into() };
+            let mut state = DeckProof::default();
+            assert!(state.select(Some(a.clone())));
+            assert!(!state.select(Some(a.clone())));
+            assert_eq!(state.candidate(), Some(&a));
+            assert_eq!(state.generation(42, 11, now), None);
+            let sample = |s: &mut DeckProof, owner, object, allocate| {
+                s.observe(Some((target(owner, object), now)), now, || allocate);
+            };
+            sample(&mut state, ":1.7", "/Deck0", 20);
+            assert_eq!(state.generation(42, 11, now), Some(20));
+            assert_eq!(state.generation(43, 11, now), None);
+            assert_eq!(state.generation(42, 12, now), None);
+            sample(&mut state, ":1.7", "/Deck0", 21);
+            assert_eq!(state.generation(42, 11, now), Some(20));
+            sample(&mut state, ":1.8", "/Deck0", 21);
+            assert_eq!(state.generation(42, 11, now), Some(21));
+            sample(&mut state, ":1.8", "/Deck1", 22);
+            assert_eq!(state.generation(42, 11, now), Some(22));
+            assert_eq!(state.generation(42, 11, now + DECK_OWNER_MAX_AGE), None);
+            state.observe(None, now, || panic!("failed probe cannot allocate"));
+            assert_eq!(state.generation(42, 11, now), None);
+            sample(&mut state, ":1.8", "/Deck1", 23);
+            let mut reused = a;
+            reused.raw.node_key.1 += 1;
+            assert!(state.select(Some(reused)));
+            assert_eq!(state.generation(42, 11, now), None);
+            sample(&mut state, ":1.8", "/Deck1", 24);
+            assert_eq!(state.generation(42, 11, now), Some(24));
+            assert!(state.select(None));
+            assert_eq!(state.generation(42, 11, now), None);
+        }
+
+        #[test]
+        fn ui_w20_deck_uhid_frames_and_back_buttons_are_never_manufactured() {
+            use super::super::{action_layers::ExtendedButtonsGate, gyro, selected_sdl_gyro_report,
+                GYRO_REPORT_MAX_AGE};
+            let t0 = Instant::now();
+            let mut cache = gyro::FreshSdlRates::default();
+            let mut accepted = 0;
+            assert!(!sample_ready(None, false, false));
+            assert!(!sample_ready(Some(7), true, false)); // batch drained during proof change
+            assert!(!sample_ready(Some(7), false, true)); // neutralization
+            assert!(sample_ready(Some(7), false, false));
+            assert!(selected_sdl_gyro_report(None, Some(7), None, t0).is_none());
+            for n in 1..=120 {
+                let at = t0 + Duration::from_millis(n * 5);
+                let rate = gyro::TimedRate { clock: gyro::MotionClock::SdlDevice, ns: n, degrees_per_second: [1.0; 3] };
+                if cache.accept(rate, at) { accepted += 1; }
+                assert!(!cache.accept(rate, at));
+                let report = cache.current_report(at);
+                assert!(selected_sdl_gyro_report(report, None, None, at).is_none());
+                let sample = selected_sdl_gyro_report(report, Some(7), None, at).unwrap();
+                assert_eq!(sample.stamp.generation, 7);
+                assert_eq!(sample.stamp.timestamp_ns, n);
+                assert_eq!(sample.acceleration, None);
+                assert!(selected_sdl_gyro_report(report, Some(7), None, at + GYRO_REPORT_MAX_AGE).is_none());
+            }
+            assert_eq!(accepted, 120);
+            cache.discard();
+            assert!(cache.current_report(t0 + Duration::from_millis(700)).is_none());
+
+            let mut gate = ExtendedButtonsGate::default();
+            let held = [false, true, false, false];
+            let clear = [false; 4];
+            assert_eq!(gate.sample(false, held), clear);
+            assert_eq!(gate.sample(true, held), clear);
+            assert_eq!(gate.sample(true, clear), clear);
+            assert_eq!(gate.sample(true, held), held);
+            assert_eq!(gate.sample(false, held), clear);
+        }
+    }
+}
+
 #[cfg(not(windows))]
 mod platform {
+    use super::deck_uhid_identity::{self, DeckBinding, DeckHidraw, DeckProof, DeckTarget,
+        deck_target_with, deck_uhid_parent_name, keep_deck_binding, numbered};
     use super::{
         ConnectedPadSummary, ConnectionKind, ControllerFamily, DetectedController, DetectionSnapshot, FLUSH_NEUTRAL,
         FORCE_RESCAN, FamilyToggles, LauncherPadFrame, LiveInput, SOFT_REPROBE, SettingsCache,
@@ -4100,14 +4437,16 @@ mod platform {
 
     // InputPlumber v0.83 exposes types, not devnodes. Pin the read-only lookup to one
     // daemon owner and one composite, with bounded calls off the controller sampling thread.
+    fn inputplumber_read(args: &[&str]) -> Option<String> {
+        let output = std::process::Command::new("/usr/bin/busctl").args([
+            "--system", "--no-pager", "--auto-start=no", "--allow-interactive-authorization=no", "--timeout=300ms",
+        ]).args(args).output().ok()?;
+        (output.status.success() && output.stdout.len() < 4096)
+            .then(|| String::from_utf8(output.stdout).ok())?
+    }
+
     fn confirmed_odin_pair(primary: &'static str, has_xb: bool) -> Option<()> {
-        odin_pair_with(primary, has_xb, |args| {
-            let output = std::process::Command::new("/usr/bin/busctl").args([
-                "--system", "--no-pager", "--auto-start=no", "--allow-interactive-authorization=no", "--timeout=300ms",
-            ]).args(args).output().ok()?;
-            (output.status.success() && output.stdout.len() < 4096)
-                .then(|| String::from_utf8(output.stdout).ok())?
-        })
+        odin_pair_with(primary, has_xb, inputplumber_read)
     }
     fn odin_pair_with(primary: &str, has_xb: bool, query: impl Fn(&[&str]) -> Option<String>) -> Option<()> {
         const BUS: &str = "org.shadowblip.InputPlumber";
@@ -4472,6 +4811,124 @@ mod platform {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn probe_deck_hidraw(device: &Path) -> Option<DeckHidraw> {
+        use std::os::unix::{ffi::OsStrExt, fs::{FileTypeExt, MetadataExt}};
+        let name = device.file_name()?.to_str()?;
+        if device.parent()? != Path::new("/dev") || !numbered(name, "hidraw") { return None; }
+
+        // Refuse lookalikes and ambiguity even if the other Deck node is
+        // unreadable to us. The class link must lead to this exact virtual HID.
+        let root = Path::new("/sys/devices/virtual/misc/uhid");
+        let mut unique = None;
+        for entry in std::fs::read_dir(root).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_name().to_str().is_some_and(deck_uhid_parent_name)
+                && unique.replace(entry.path()).is_some() { return None; }
+        }
+        let parent = unique?;
+        let class = Path::new("/sys/class/hidraw").join(name);
+        if std::fs::canonicalize(class.join("device")).ok()? != parent
+            || std::fs::canonicalize(&class).ok()? != parent.join("hidraw").join(name) {
+            return None;
+        }
+        // One raw interface may back this candidate, not an arbitrary choice
+        // among multiple raw interfaces associated with the same HID parent.
+        let mut raw_nodes = std::fs::read_dir(parent.join("hidraw")).ok()?;
+        if raw_nodes.next()?.ok()?.file_name().as_os_str() != std::ffi::OsStr::new(name)
+            || raw_nodes.next().is_some() { return None; }
+        // Recheck that no primary gamepad evdev has materialized (including
+        // multiple contenders). Motion-only sibling nodes are not primaries.
+        match std::fs::read_dir(parent.join("input")) {
+            Ok(inputs) => for input in inputs {
+                let input = input.ok()?;
+                if !input.file_name().to_str().is_some_and(|s| numbered(s, "input")) { continue; }
+                let input = input.path();
+                for node in std::fs::read_dir(&input).ok()? {
+                    if node.ok()?.file_name().to_str().is_some_and(|s| numbered(s, "event")) {
+                        let keys = std::fs::read_to_string(input.join("capabilities/key")).ok()?;
+                        let props = std::fs::read_to_string(input.join("properties")).ok()?;
+                        if is_gamepad_caps(&keys, &props) { return None; }
+                    }
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+            Err(_) => return None,
+        }
+        let before = std::fs::symlink_metadata(device).ok()?;
+        let parent_meta = std::fs::metadata(&parent).ok()?;
+        let dev_number = std::fs::read_to_string(class.join("dev")).ok()?;
+        let (major, minor) = dev_number.trim().split_once(':')?;
+        let rdev = before.rdev();
+        if !before.file_type().is_char_device()
+            || major.parse::<u32>().ok()? != libc::major(rdev)
+            || minor.parse::<u32>().ok()? != libc::minor(rdev) {
+            return None;
+        }
+        // Check access metadata only. No additional raw-device open, read, or ioctl.
+        let c_path = std::ffi::CString::new(device.as_os_str().as_bytes()).ok()?;
+        if unsafe { libc::faccessat(libc::AT_FDCWD, c_path.as_ptr(), libc::R_OK,
+            libc::AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW) } != 0 { return None; }
+        let after = std::fs::symlink_metadata(device).ok()?;
+        let after_parent = std::fs::metadata(&parent).ok()?;
+        let node_key = (before.dev(), before.ino(), rdev);
+        let parent_key = (parent_meta.dev(), parent_meta.ino());
+        if !after.file_type().is_char_device() || node_key != (after.dev(), after.ino(), after.rdev())
+            || parent_key != (after_parent.dev(), after_parent.ino())
+            || std::fs::canonicalize(class.join("device")).ok()? != parent { return None; }
+        Some(DeckHidraw { device: device.to_owned(), parent, node_key, parent_key })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn probe_deck_hidraw(_: &Path) -> Option<DeckHidraw> { None }
+
+    const DECK_OWNER_REPROBE: Duration = Duration::from_millis(900);
+
+    #[derive(Default)]
+    struct DeckUhidLease {
+        proof: DeckProof,
+        checked: Option<Instant>,
+        pending: Option<std::sync::mpsc::Receiver<Option<(DeckTarget, Instant)>>>,
+    }
+    impl DeckUhidLease {
+        fn select(&mut self, candidate: Option<DeckBinding>) {
+            if self.proof.select(candidate) {
+                self.checked = None;
+                self.pending = None;
+            }
+        }
+
+        fn poll(&mut self, now: Instant) {
+            use std::sync::mpsc::{self, TryRecvError};
+            if let Some(rx) = &self.pending {
+                let reply = match rx.try_recv() {
+                    Ok(result) => result,
+                    Err(TryRecvError::Disconnected) => None,
+                    Err(TryRecvError::Empty) => return,
+                };
+                self.pending = None;
+                self.proof.observe(reply, Instant::now(), next_sdl_connection);
+            }
+            let Some(binding) = self.proof.candidate() else { return; };
+            if self.checked.is_some_and(|t| now.saturating_duration_since(t) < DECK_OWNER_REPROBE) { return; }
+            self.checked = Some(now);
+            let raw = binding.raw.clone();
+            let (tx, rx) = mpsc::channel();
+            if std::thread::Builder::new().name("odin-deck-uhid-proof".into()).spawn(move || {
+                let prove = || {
+                    if probe_deck_hidraw(&raw.device).as_ref() != Some(&raw) { return None; }
+                    let target = deck_target_with(inputplumber_read)?;
+                    (probe_deck_hidraw(&raw.device).as_ref() == Some(&raw)).then(|| (target, Instant::now()))
+                };
+                let _ = tx.send(prove());
+            }).is_ok() {
+                self.pending = Some(rx);
+            } else {
+                self.proof.observe(None, now, next_sdl_connection);
+            }
+        }
+    }
+
     struct SdlPad {
         r5: super::action_layers::R5Runtime,
         extended_gate: super::action_layers::ExtendedButtonsGate,
@@ -4490,6 +4947,10 @@ mod platform {
         has_gyro: bool,
         has_rumble: bool,
         kernel_input: Option<PathBuf>,
+        deck_proof_required: bool,
+        deck_open: Option<DeckHidraw>,
+        deck_generation: Option<u32>,
+        deck_button_gate: super::action_layers::ExtendedButtonsGate,
         vpad: Option<crate::vpad::VirtualXboxPad>,
         aim: super::gyro::AimStream,
         gyro_endpoint: super::inspection::GyroEndpoint,
@@ -4498,6 +4959,43 @@ mod platform {
         gyro_output_aim: super::gyro::AimStream,
         gyro_route_clock: Option<super::gyro::MotionClock>,
         gyro_scope: Option<(u64, u64, super::gyro::MotionClock)>,
+    }
+
+    impl SdlPad {
+        fn scoped_id(&self, pair: &OdinPair) -> std::borrow::Cow<'_, str> {
+            if let Some(generation) = self.deck_generation {
+                let suffix = format!("#ip=odin-uhid-{generation}");
+                if let Some((id, hw)) = self.conn_id.split_once("#hw=") {
+                    return format!("{id}{suffix}#hw={hw}").into();
+                }
+                return format!("{}{suffix}", self.conn_id).into();
+            }
+            pair.bound_id(self.kernel_input.as_deref(), &self.conn_id)
+        }
+    }
+
+    fn live_deck_binding(pads: &[SdlPad], sdl: &Sdl) -> Option<DeckBinding> {
+        let path_of = sdl.get_path?;
+        let views: Vec<_> = pads.iter().filter(|pad| unsafe { (sdl.connected)(pad.gp) })
+            .map(|pad| (pad, sdl_dyn::cstr_lossy(unsafe { path_of(pad.gp) }))).collect();
+        // A main evdev route wins even if its inventory proof is pending.
+        // Multiple main candidates are ambiguous, not permission to fall back to UHID.
+        if views.iter().any(|(pad, _)| pad.kernel_input.as_deref()
+            .and_then(|kernel| odin_face(kernel, pad.vendor, pad.product))
+            .is_some_and(|face| matches!(face, OdinFace::Deck | OdinFace::Ds5))) {
+            return None;
+        }
+        let candidates = views.iter().filter_map(|(pad, path)| {
+            if !pad.deck_proof_required { return None; }
+            let raw = pad.deck_open.as_ref()?;
+            // A main evdev node may have appeared under this exact HID after open.
+            if sdl_kernel_input(raw.device.as_path()).is_some() { return None; }
+            (Path::new(path) == raw.device.as_path())
+                .then(|| DeckBinding { instance: pad.id, connection: pad.launcher_id, raw: raw.clone() })
+        });
+        keep_deck_binding(candidates, |device| {
+            views.iter().filter(|(_, path)| Path::new(path) == device).count()
+        }, probe_deck_hidraw)
     }
 
     fn build_sdl_linux_summary(pads: &[SdlPad], families: &FamilyToggles, pair: &OdinPair) -> ConnectedPadSummary {
@@ -4888,6 +5386,9 @@ mod platform {
         tracing::info!("controllers: SDL3 unified host reader active (Linux)");
         let mut pads: Vec<SdlPad> = Vec::new();
         let mut pair = OdinPair::default();
+        let mut deck_uhid = DeckUhidLease::default();
+        let odin_session = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && std::env::var_os("AURORA_ODIN_SESSION").as_deref() == Some(std::ffi::OsStr::new("1"));
         let mut parked_vpads: Vec<ParkedVpad> = Vec::new();
         let uevent = UeventMonitor::open();
         let mut seen_unmapped: HashSet<u32> = HashSet::new();
@@ -4956,6 +5457,7 @@ mod platform {
                 emit_launcher_frame(&mut last_launcher, LauncherPadFrame::default());
             }
             if force {
+                deck_uhid.select(None);
                 super::revoke_gyro_foreground();
                 // Retire the old launch inventory before SDL teardown. A
                 // concurrent launch must not inherit the previous device.
@@ -4963,6 +5465,7 @@ mod platform {
                 summary_dirty = true;
                 parked_vpads.clear();
                 for o in pads.drain(..) {
+                    super::cancel_pulse(o.scoped_id(&pair).as_ref());
                     super::cancel_pulse(&o.conn_id);
                     super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
                     if let Some(mut vp) = o.vpad { let _ = vp.flush_neutral(); }
@@ -4988,6 +5491,7 @@ mod platform {
             } else if soft_reprobe {
                 // Non-destructive in-game SoftReprobe: never tear down live VirtualXboxPad
                 // handles or call SDL_QuitSubSystem; force an immediate gamepad enumeration.
+                deck_uhid.select(None);
                 scanned = None;
             }
             if force || soft_reprobe || scanned.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
@@ -5029,6 +5533,9 @@ mod platform {
                     let kernel_input = evdev_kernel
                         .clone()
                         .or_else(|| sdl_kernel_input(Path::new(&path_str)));
+                    let deck_proof_required =
+                        deck_uhid_identity::proof_required(odin_session, kernel_input.is_some(), vendor, product);
+                    let deck_open = deck_proof_required.then(|| probe_deck_hidraw(Path::new(&path_str))).flatten();
                     let raw_mapping = sdl_dyn::mapping_for_gamepad(sdl, gp)
                         .or_else(|| sdl_dyn::mapping_for_id(sdl, id));
                     let (mapping, repaired) = sanitize_linux_sdl_mapping(
@@ -5076,6 +5583,8 @@ mod platform {
                         has_gyro,
                         has_rumble: sdl_dyn::has_rumble(sdl, gp) || advertises_ff_rumble(kernel_input.as_deref()),
                         kernel_input,
+                        deck_proof_required, deck_open, deck_generation: None,
+                        deck_button_gate: Default::default(),
                         vpad: None,
                         aim: Default::default(),
                         gyro_endpoint: Default::default(),
@@ -5093,7 +5602,9 @@ mod platform {
                 pair.refresh(pads.iter().filter(|p| unsafe { (sdl.connected)(p.gp) })
                     .map(|p| (p.kernel_input.as_deref(), p.vendor, p.product)));
                 summary_dirty |= old != (pair.verified, pair.defer_input(pair.xb.as_deref()), pair.primary.clone(), pair.xb.clone());
+                if odin_session { deck_uhid.select(live_deck_binding(&pads, sdl)); }
             }
+            deck_uhid.poll(Instant::now());
             let cfg = settings_cache.get();
             let ergo = super::ergonomics();
             let gyro_config = super::gyro_config();
@@ -5107,7 +5618,7 @@ mod platform {
                 let models = super::live_slot_models(pads.iter().filter(|pad| !pair.defer_input(pad.kernel_input.as_deref()))
                     .map(|pad| (pad.vendor, pad.product)));
                 pads.sort_by_key(|o| super::slot_order_rank_for_live(&preferred_slots, o.vendor, o.product,
-                    &pair.bound_id(o.kernel_input.as_deref(), &o.conn_id), &o.name,
+                    &o.scoped_id(&pair), &o.name,
                     models.get(&(o.vendor, o.product)) == Some(&1)));
             }
             if last_families != Some(cfg.families) {
@@ -5142,6 +5653,7 @@ mod platform {
             }
             pads.retain_mut(|o| {
                 if !unsafe { (sdl.connected)(o.gp) } {
+                    super::cancel_pulse(o.scoped_id(&pair).as_ref());
                     super::cancel_pulse(&o.conn_id);
                     super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
                     o.gyro_endpoint.revoke();
@@ -5181,8 +5693,26 @@ mod platform {
                     super::revoke_gyro_device(o.launcher_id);
                     return true; // Keep the verified output handle for rumble, not input.
                 }
+                let deck_generation = deck_uhid.proof.generation(o.id, o.launcher_id, Instant::now());
+                let deck_changed = o.deck_generation != deck_generation;
+                if deck_changed {
+                    super::cancel_pulse(o.scoped_id(&pair).as_ref());
+                    o.deck_generation = deck_generation;
+                    o.sdl_rates.discard();
+                    o.gyro_endpoint.revoke();
+                    if o.gyro_scope.take().is_some() { super::revoke_gyro_foreground(); }
+                    o.aim.reset_motion();
+                    o.gyro_output_aim.reset_motion();
+                    o.gyro_route_clock = None;
+                    super::revoke_gyro_device(o.launcher_id);
+                    o.r5 = Default::default();
+                    o.last_action_vpad_buttons = None;
+                }
+                // Even a valid new lease cannot consume the already-drained
+                // event batch that predates its publication.
+                let deck_ready = deck_uhid_identity::sample_ready(deck_generation, deck_changed, flush_neutral);
                 let pad_cal = cfg.calibration_for(&o.cal_key);
-                if let Some(stamp) = rumble_targets.remove(pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).as_ref()) {
+                if let Some(stamp) = rumble_targets.remove(o.scoped_id(&pair).as_ref()) {
                     let (low, high) = ergo.rumble.test_motors(pad_cal.rumble_enabled);
                     if low != 0 || high != 0 {
                         motor_requests.push((o.launcher_id, low, high, super::haptics::RumbleConfig::TEST_PULSE_MS, Some(stamp)));
@@ -5191,7 +5721,11 @@ mod platform {
                     }
                 }
                 let (buttons, misc, touchpad, paddles, sticks, triggers, sensors) = sdl_dyn::read_raw(sdl, o.gp);
-                let paddles = pair.paddles(o.kernel_input.as_deref(), paddles);
+                let paddles = if o.deck_proof_required {
+                    o.deck_button_gate.sample(deck_ready, paddles)
+                } else {
+                    pair.paddles(o.kernel_input.as_deref(), paddles)
+                };
                 let paddles = super::PaddleSample::gated(&mut o.extended_gate, game_cfg.as_ref(), paddles);
                 // Same actual instance identity used by DetectedController and
                 // the editor. No saved-device data participates in its creation.
@@ -5199,7 +5733,7 @@ mod platform {
                 let (conn,batt) = if ui_on || (sole_input && game_id != 0) {
                     sdl_dyn::connection_and_battery(sdl,o.gp)
                 } else { (super::ConnectionKind::Unknown,None) };
-                let device_id = pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned();
+                let device_id = o.scoped_id(&pair).into_owned();
                 let device = sole_input.then(|| serde_json::json!({
                     "id": &device_id,
                     "backend": "SDL3", "vendor": o.vendor, "product": o.product,
@@ -5222,7 +5756,7 @@ mod platform {
                 let rt_f = (triggers[1].max(0) as f32 / 32767.0).clamp(0.0, 1.0);
                 let touchpads = sdl_dyn::read_touchpads(sdl, o.gp, touchpad);
                 if pad_cal.rumble_enabled && let Some(priority) = super::sdl_haptic_priority(sdl, o.gp, o.vendor, &touchpads) {
-                    haptic_targets.push((pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned(), priority));
+                    haptic_targets.push((device_id.clone(), priority));
                 }
                 let launcher_sample = build_launcher_sample(
                     o.launcher_id,
@@ -5249,15 +5783,22 @@ mod platform {
                     && (virtual_include_xbox || o.family != ControllerFamily::Xbox);
                 let bound_imu = imu_frame.filter(|_| pair.bound_primary(o.kernel_input.as_deref()));
                 let report_now = Instant::now();
-                // Prefer the physically bound SDL gyro exclusively, even when its timed
-                // report is absent. Cached/duplicate companion data cannot renew that source.
-                let sdl_gyro_selected = o.has_gyro;
+                // A proof-required UHID handle is never permitted to fall through to another source.
+                // On lease change/loss or expired proof the same handle has no admitted report.
+                let sdl_gyro_selected = o.has_gyro || o.deck_proof_required;
+                let sdl_generation = if o.deck_proof_required {
+                    deck_generation.filter(|generation| deck_ready &&
+                        deck_uhid.proof.generation(o.id, o.launcher_id, report_now) == Some(*generation))
+                } else {
+                    Some(o.launcher_id)
+                };
+                let sdl_admitted = o.has_gyro && sdl_generation.is_some() && gyro_stream_ok && !flush_neutral;
                 let sdl_expired = o.sdl_rates.expire(report_now);
                 if sdl_expired {
                     o.aim.reset_motion();
                     o.gyro_endpoint.revoke();
                 }
-                if sdl_gyro_selected && gyro_stream_ok && !flush_neutral {
+                if sdl_admitted {
                     for (id, sample, accepted) in &mut gyro_events {
                         if *id == o.id {
                             *accepted = o.sdl_rates.accept(*sample, report_now);
@@ -5275,9 +5816,9 @@ mod platform {
                 // A failed acceleration poll must not hide a valid gyro report.
                 let sdl_report = super::selected_sdl_gyro_report(
                     o.sdl_rates.current_report(report_now),
-                    (sdl_gyro_selected && gyro_stream_ok && !flush_neutral)
-                        .then_some(u64::from(o.launcher_id)),
-                    sensors.acceleration,
+                    sdl_generation.filter(|_| sdl_admitted).map(u64::from),
+                    // UHID authenticates a timed gyro report, not a polled accelerometer.
+                    if o.deck_proof_required { None } else { sensors.acceleration },
                     report_now,
                 );
                 let sdl_rate = sdl_report.map(|motion| motion.rate_deg_s);
@@ -5303,7 +5844,7 @@ mod platform {
                         && imu.clock.is_some())
                         .map(|imu| super::inspection::GyroSource::OdinImu(imu.generation))
                 };
-                let gyro_endpoint_id = pair.bound_id(o.kernel_input.as_deref(), &o.conn_id);
+                let gyro_endpoint_id = device_id.clone();
                 let gyro_bias = o.gyro_endpoint.observe(Some(gyro_endpoint_id.as_ref()),
                     source.filter(|_| pad_cal.gyro_enabled && !flush_neutral));
                 let gyro_config = super::effective_gyro_config(pad_cal.gyro_enabled, gyro_config, game_cfg.as_ref());
@@ -5502,7 +6043,7 @@ mod platform {
                     }
                     if o.vpad.is_some() {
                         vpad_idx += 1;
-                        action_devices.push((o.launcher_id, pair.bound_id(o.kernel_input.as_deref(), &o.conn_id).into_owned(), None));
+                        action_devices.push((o.launcher_id, device_id.clone(), None));
                     } else {
                         o.last_action_vpad_buttons = None;
                         super::revoke_gyro_device(o.launcher_id);
@@ -5553,7 +6094,7 @@ mod platform {
                     live.gyro = live.gyro.map(f32::to_radians); // preserve existing SDL display/inspection units
                     live.buttons |= r5_mask;
                     ui_list.push(DetectedController {
-                        id: gyro_endpoint_id.into_owned(),
+                        id: gyro_endpoint_id,
                         name: o.name.clone(),
                         family: o.family,
                         vendor_id: o.vendor,
@@ -5563,7 +6104,8 @@ mod platform {
                         battery_percent: batt,
                         backend: "SDL3",
                         has_rumble: o.has_rumble || (pair.bound_primary(o.kernel_input.as_deref()) && (companion_rumble || pair.aux.motor.is_some())),
-                        has_gyro: o.has_gyro || (pair.bound_primary(o.kernel_input.as_deref()) && imu_frame.is_some()),
+                        has_gyro: (o.has_gyro && sdl_generation.is_some())
+                            || (!sdl_gyro_selected && bound_imu.is_some()),
                         live,
                     });
                 }
@@ -5578,7 +6120,7 @@ mod platform {
                     super::record_pulse(stamp, false);
                     continue;
                 };
-                let endpoint = pair.bound_id(origin.kernel_input.as_deref(), &origin.conn_id);
+                let endpoint = origin.scoped_id(&pair);
                 if stamp.is_some_and(|stamp| !super::pulse_active_for(endpoint.as_ref(), stamp)) {
                     super::record_pulse(stamp, false);
                     continue;
@@ -5599,7 +6141,7 @@ mod platform {
             super::update_haptic_scope(haptic_targets);
             let dispatched_haptic = super::dispatch_sdl_haptic(|id, low, high, ms, side, kind| {
                 let Some(pad) = pads.iter().find(|pad| !pair.defer_input(pad.kernel_input.as_deref())
-                    && pair.bound_id(pad.kernel_input.as_deref(), &pad.conn_id) == id
+                    && pad.scoped_id(&pair) == id
                     && unsafe { (sdl.connected)(pad.gp) }) else { return false; };
                 if unsafe { (sdl.rumble)(pad.gp, low, high, ms) } { return true; }
                 pad.kernel_input.as_deref().is_some_and(|kernel| hidraw_haptic(kernel, side, kind))
@@ -5634,6 +6176,7 @@ mod platform {
             {
                 if let Some(uev) = &uevent {
                     if uev.wait_or_sleep(interval) {
+                        deck_uhid.select(None);
                         scanned = None;
                     }
                 } else {
