@@ -5,6 +5,84 @@
 use model::{AppId, SteamId};
 use net::Connection;
 
+// Serialise mutations/reads to Steam's one queue on this transport.
+// Dropping a UI token doesn't undo a rebuild which was already submitted;
+// wait for that operation before the next same-transport read.
+#[derive(Clone,Default)]
+pub(crate) struct QueueReadLane(std::sync::Arc<QueueReadLaneInner>);
+#[derive(Default)]
+struct QueueReadLaneInner {
+    retired:std::sync::atomic::AtomicBool,
+    serial:tokio::sync::Mutex<()>,
+}
+impl QueueReadLane {
+    pub(crate) fn is_live(&self)->bool {
+        !self.0.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) fn retire(&mut self) {
+        self.0.retired.store(true,std::sync::atomic::Ordering::Release);
+        *self=Self::default();
+    }
+    pub(crate) async fn serial(&self)->tokio::sync::MutexGuard<'_,()> {
+        self.0.serial.lock().await
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w43_discovery_lane_retirement_does_not_revive_old_transport() {
+    let mut lane=QueueReadLane::default();
+    let old=lane.clone();
+    assert!(old.is_live());
+    lane.retire();
+    assert!(!old.is_live());
+    assert!(lane.is_live());
+}
+
+/// Shared admission for native scoped queue commands and their companion receipt.
+pub(crate) fn scoped_queue_current(owner:SteamId, epoch:u64, current_owner:SteamId, current_epoch:u64,
+    online:bool, request:&std::sync::Weak<()>) -> bool {
+    online && owner!=0 && epoch!=0 && owner==current_owner && epoch==current_epoch && request.strong_count()!=0
+}
+
+#[cfg(test)]
+#[test]
+fn w43_discovery_queue_scoped_identity_and_lifetime() {
+    let token=std::sync::Arc::new(());
+    let request=std::sync::Arc::downgrade(&token);
+    assert!(scoped_queue_current(7,9,7,9,true,&request));
+    for (owner,epoch,live) in [(8,9,true),(7,10,true),(7,9,false),(0,9,true),(7,0,true)] {
+        assert!(!scoped_queue_current(7,9,owner,epoch,live,&request));
+    }
+    drop(token);
+    assert!(!scoped_queue_current(7,9,7,9,true,&request));
+}
+
+#[cfg(test)]
+#[test]
+fn w43_discovery_followed_receipt_is_current_and_legacy_stays_compatible() {
+    use crate::{Event,Link,State};
+    let mut state=State::default();
+    state.apply(&Event::LoggedIn{steam_id:7,account:"fixture".into()});
+    state.apply(&Event::LaunchEpoch{owner:7,epoch:11});
+    state.apply(&Event::Link(Link::Online));
+    state.apply(&Event::FollowedApps(vec![1]));
+    let token=std::sync::Arc::new(());
+    let request=std::sync::Arc::downgrade(&token);
+    let event=|owner,launch_epoch,ids| Event::DiscoveryQueueFollowedScoped{
+        owner,launch_epoch,request:request.clone(),ids};
+    state.apply(&event(7,10,vec![99]));
+    state.apply(&event(9,11,vec![99]));
+    assert!(state.followed_apps.contains(&1));
+    state.apply(&event(7,11,vec![2]));
+    assert!(state.followed_apps.contains(&2)&&!state.followed_apps.contains(&1));
+    drop(token);
+    state.apply(&event(7,11,vec![99]));
+    assert!(!state.followed_apps.contains(&99));
+    state.apply(&Event::FollowedApps(vec![3]));
+    assert!(state.followed_apps.contains(&3));
+}
+
 /// Your discovery queue (Steam keeps it until you've been through it; with
 /// `rebuild` you get a fresh one).
 pub async fn queue(conn: &Connection, country: &str, rebuild: bool) -> Result<Vec<AppId>, String> {
