@@ -5645,6 +5645,7 @@ mod platform {
 
     struct SdlPad {
         r5: super::action_layers::R5Runtime,
+        r5_scope: Option<crate::input_config::VirtualActionScope>,
         extended_gate: super::action_layers::ExtendedButtonsGate,
         id: u32,
         // SDL may recycle its ID after the subsystem is reinitialized.
@@ -6131,7 +6132,9 @@ mod platform {
                     publish_summary_if_changed(&mut last_summary, ConnectedPadSummary::default());
                     parked_vpads.clear();
                     let mut retired_receipts=Vec::new();
+                    let mut retired_r5=Vec::new();
                     for mut o in pads.drain(..) {
+                        retired_r5.push(o.launcher_id);
                         if let Some(id)=o.native_receipt_owner.take(){retired_receipts.push(id);}
                         super::cancel_pulse(&o.conn_id);
                         super::cancel_pulse(&format!("{}#ip=odin-0", o.conn_id));
@@ -6142,6 +6145,7 @@ mod platform {
                     *running = false;
                     drop(running);
                     for id in retired_receipts{crate::input_config::revoke_native_source_receipts(&id);}
+                    for generation in retired_r5{crate::input_config::retire_scoped_r5_device(generation);}
                     return;
                 }
             }
@@ -6190,6 +6194,7 @@ mod platform {
                 summary_dirty = true;
                 parked_vpads.clear();
                 for mut o in pads.drain(..) {
+                    crate::input_config::retire_scoped_r5_device(o.launcher_id);
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     super::cancel_pulse(o.scoped_id(&pair).as_ref());
                     super::cancel_pulse(&o.conn_id);
@@ -6294,6 +6299,7 @@ mod platform {
                     let conn_id = super::with_hardware_token(sdl_connection_id(id, launcher_id), hardware.as_deref());
                     pads.push(SdlPad {
                         r5: Default::default(),
+                        r5_scope: None,
                         extended_gate: Default::default(),
                         id,
                         launcher_id,
@@ -6399,6 +6405,7 @@ mod platform {
             }
             pads.retain_mut(|o| {
                 if !unsafe { (sdl.connected)(o.gp) } {
+                    crate::input_config::retire_scoped_r5_device(o.launcher_id);
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     super::cancel_pulse(o.scoped_id(&pair).as_ref());
                     super::cancel_pulse(&o.conn_id);
@@ -6427,9 +6434,11 @@ mod platform {
                     return false;
                 }
                 if pair.defer_input(o.kernel_input.as_deref()) {
+                    crate::input_config::retire_scoped_r5_device(o.launcher_id);
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     if let Some(mut vp) = o.vpad.take() { let _ = vp.flush_neutral(); }
                     o.r5 = Default::default();
+                    o.r5_scope = None;
                     o.last_action_vpad_buttons = None;
                     o.aim.reset_motion();
                     o.gyro_endpoint.revoke();
@@ -6499,16 +6508,7 @@ mod platform {
                     "backend": "SDL3", "vendor": o.vendor, "product": o.product,
                     "slot": slot, "transport": format!("{:?}",conn),
                 }));
-                let sole_endpoint=sole_input.then(||native_endpoint.map(|e|e.identity())).flatten();
-                let scoped=crate::input_config::runtime_action_set_for_device(game_id,device.as_ref(),sole_endpoint.as_ref());
-                let r5_cfg = match &scoped {
-                    crate::input_config::ScopedActionSet::Legacy => game_cfg.as_ref(),
-                    crate::input_config::ScopedActionSet::Unavailable => None,
-                    crate::input_config::ScopedActionSet::Ready(config, _) => Some(config),
-                };
-                // Only the local R5 state context consumes the selected set;
-                // this is NOT a native game's action-set activation/ACK.
-                let r5_mask = super::r5_sample(&mut o.r5, game_id, r5_cfg, paddles.effective, buttons);
+                let mut r5_mask=0;
                 let lx_f = (sticks[0] as f32 / 32767.0).clamp(-1.0, 1.0);
                 let ly_f = (sticks[1] as f32 / 32767.0).clamp(-1.0, 1.0);
                 let rx_f = (sticks[2] as f32 / 32767.0).clamp(-1.0, 1.0);
@@ -6723,8 +6723,27 @@ mod platform {
                     let mut recreate_failed = false;
                     if let Some(vp) = o.vpad.as_mut() {
                         let allowed=!flush_neutral && !super::inspection::active() && (!o.deck_proof_required || deck_ready);
-                        let v2=allowed.then(||native_endpoint.and_then(|e|
-                            crate::input_config::scoped_native_route(game_id,&e.identity()))).flatten().filter(|r|r.still_current());
+                        // Independently produced V2 connection identity does not
+                        // depend on position or count. Only old SDL uses the sole slot.
+                        use crate::input_config::ScopedActionSet;
+                        let exact=allowed.then(||native_endpoint.map(|e|e.identity())).flatten();
+                        let scoped=if allowed {
+                            crate::input_config::runtime_action_set_for_device(game_id,o.launcher_id,device.as_ref(),exact.as_ref())
+                        }else{ScopedActionSet::Unavailable};
+                        let (r5_cfg,next_r5_scope)=match &scoped{
+                            ScopedActionSet::Legacy if sole_input=>(game_cfg.as_ref(),None),
+                            ScopedActionSet::Ready(config,stamp)=>(Some(config),Some(&stamp.scope)),
+                            _=>(None,None),
+                        };
+                        if o.r5_scope.as_ref()!=next_r5_scope{
+                            o.r5=Default::default();
+                            o.r5_scope=next_r5_scope.cloned();
+                        }
+                        // Only the local R5 machine consumes the selected set,
+                        // not the game's native action-set receiver.
+                        r5_mask=super::r5_sample(&mut o.r5,game_id,r5_cfg,paddles.effective,buttons);
+                        let v2=exact.as_ref().and_then(|identity|
+                            crate::input_config::scoped_native_route(game_id,identity)).filter(|r|r.still_current());
                         // Preserve the existing exact sole-device legacy
                         // admission, but do not discard its noncolliding
                         // sources merely because V2 has a native entry.
@@ -6736,7 +6755,7 @@ mod platform {
                         let tune_route=v2.as_ref().filter(|r|r.tuning.is_some_and(|t|t.dpad_mode==super::NativeDpadMode::Unchanged || t.axis_adjusted()));
                         let dpad_route=v2.as_ref().filter(|r|r.tuning.is_some_and(|t|t.dpad_mode!=super::NativeDpadMode::Unchanged));
                         // Only this independently matched vpad receives the
-                        // new route. Legacy/paddle/gyro still use the old sole gate.
+                        // new route. Legacy selection and gyro retain the old sole gate.
                         let mut native_pads=if native_route.is_some() || tune_route.is_some(){sdl_dyn::paired_native_touchpads(sdl,o.gp,touchpad,
                             o.vendor==0x28de && matches!(o.product,0x1205|0x12f0),touchpads)}else{[super::TouchpadFinger::default();2]};
                         let untuned_physical_base=build_virtual_pad_state(buttons,paddles,sticks,triggers,&pad_cal,&ergo,
@@ -6759,8 +6778,6 @@ mod platform {
                         }else{physical_base};
                         base.rx=physical_base.rx;base.ry=physical_base.ry;
                         native.apply(&mut base);
-                        let new_r5_buttons = r5_mask & !base.buttons;
-                        base.buttons |= r5_mask;
                         let mut scope_guard = super::gyro_output_state()
                             .lock().unwrap_or_else(|e| e.into_inner());
                         let ready = sole_input && !flush_neutral && !super::inspection::active()
@@ -6771,7 +6788,6 @@ mod platform {
                             &mut o.gyro_output_aim, &mut o.gyro_scope, game_id, o.launcher_id,
                             gyro_endpoint_id.as_ref(), ready, clock, fresh, gyro_config, trigger,
                         );
-                        let mut witness_base=physical_base; witness_base.buttons|=r5_mask;
                         let mut vstate = base;
                         if current_scope
                             && let Some(output) = o.gyro_output_aim.gamepad(rate, trigger)
@@ -6801,6 +6817,24 @@ mod platform {
                             if !revoked{vstate=if unsafe{(sdl.connected)(o.gp)}{base}else{Default::default()};}
                         }
                         let projected = !revoked && !gyro_revoked && vstate != base;
+                        // Revalidate proof at the actual output boundary. Dropping
+                        // this pad's synthetic bits does not clear its physical
+                        // buttons or another pad's state or receipts.
+                        let r5_live=allowed && !revoked && unsafe{(sdl.connected)(o.gp)}
+                            && !super::inspection::active() && game_id==crate::input_config::active_game_app_id()
+                            && match &scoped{
+                                ScopedActionSet::Ready(_,stamp)=>stamp.still_current(o.launcher_id,&device_id),
+                                ScopedActionSet::Legacy=>sole_input,
+                                ScopedActionSet::Unavailable=>false,
+                            };
+                        if !r5_live{
+                            r5_mask=0;
+                            o.r5=Default::default();
+                            o.r5_scope=None;
+                        }
+                        let new_r5_buttons=r5_mask & !vstate.buttons;
+                        vstate.buttons|=r5_mask;
+                        let mut witness_base=physical_base; witness_base.buttons|=r5_mask;
                         // Kernel write receipt is distinct from native game consumption.
                         let introduced = o.last_action_vpad_buttons
                             .filter(|_| !revoked && !flush_neutral && !super::inspection::active())
@@ -6856,6 +6890,12 @@ mod platform {
                             }
                         }
                         drop(scope_guard);
+                        if !r5_live || written.is_err() || recreate_failed{
+                            crate::input_config::retire_scoped_r5_device(o.launcher_id);
+                            r5_mask=0;
+                            o.r5=Default::default();
+                            o.r5_scope=None;
+                        }
                         // C13's synchronous revocation must never run under
                         // the gyro/foreground write guard. Recheck the same
                         // route and actual output result after that guard.
@@ -6876,8 +6916,8 @@ mod platform {
                         }else{
                             o.native_source_gate=Default::default();
                         }
-                        if introduced && matches!(written, Ok(true))
-                            && let crate::input_config::ScopedActionSet::Ready(_, stamp) = &scoped {
+                        if r5_live && introduced && matches!(written, Ok(true))
+                            && let ScopedActionSet::Ready(_, stamp) = &scoped {
                             stamp.record_kernel_write(o.launcher_id, &device_id);
                         }
                         if !recreate_failed && let Some((raw_low, raw_high)) = vp.poll_rumble() {
@@ -6898,6 +6938,9 @@ mod platform {
                         vpad_idx += 1;
                         action_devices.push((o.launcher_id, device_id.clone(), None));
                     } else {
+                        crate::input_config::retire_scoped_r5_device(o.launcher_id);
+                        o.r5=Default::default();
+                        o.r5_scope=None;
                         o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                         o.native_source_gate=Default::default();
                         o.native_axis_gate=Default::default();
@@ -6908,6 +6951,9 @@ mod platform {
                         o.gyro_output_aim.reset_motion();
                     }
                 } else {
+                    crate::input_config::retire_scoped_r5_device(o.launcher_id);
+                    o.r5=Default::default();
+                    o.r5_scope=None;
                     o.native_receipt_owner.retire(crate::input_config::revoke_native_source_receipts);
                     o.native_source_gate=Default::default();
                     o.native_axis_gate=Default::default();
@@ -9153,6 +9199,28 @@ mod tests {
         assert_eq!(tick(42,Some(&cfg),true,113),0);
         assert_eq!(tick(42,Some(&cfg),false,114),0);
         assert_eq!(tick(42,Some(&cfg),true,115),0x1000);
+    }
+
+    #[test]
+    fn w34_r5_one_pad_scope_loss_neutralizes_only_it_and_requires_fresh_press() {
+        use crate::input_config::GameControllerRuntimeConfig;
+        use action_layers::{R5Button, R5Program, R5Runtime};
+        let config=GameControllerRuntimeConfig{active_action_set:1,r5_program:Some(R5Program{
+            main:R5Button::A,sub:R5Button::X,delay_ms:100,duration_ms:200,..Default::default()
+        }),..Default::default()};
+        let mut a=R5Runtime::default();
+        let mut b=R5Runtime::default();
+        let sample=|rt:&mut R5Runtime,cfg,down,time|
+            r5_sample_at(rt,42,cfg,[false,false,down,false],0,time);
+        assert_eq!(sample(&mut a,Some(&config),false,0),0);
+        assert_eq!(sample(&mut b,None,true,10),0); // B is not selected.
+        assert_eq!(sample(&mut a,Some(&config),true,10),0x1000);
+        assert_eq!(sample(&mut b,None,true,110),0); // B polled first again.
+        assert_eq!(sample(&mut a,Some(&config),true,110),0x5000);
+        assert_eq!(sample(&mut a,None,true,111),0); // Revoke A's scope.
+        assert_eq!(sample(&mut a,Some(&config),true,112),0);
+        assert_eq!(sample(&mut a,Some(&config),false,113),0); // Prior held gesture is not replayed.
+        assert_eq!(sample(&mut a,Some(&config),true,114),0x1000);
     }
 
     #[test]
