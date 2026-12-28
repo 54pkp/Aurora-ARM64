@@ -270,9 +270,21 @@ pub(super) struct EmoticonSearch {
     pub(super) query: String,
     pub(super) editing: bool,
     pub(super) keyboard: super::osk::OskState,
+    last_token: Option<egui::Id>,
+    restore: Option<Option<egui::Id>>,
+    back: bool,
+    // TextEdit can temporarily put platform preedit in its buffer. Keep only
+    // the committed private query so cancellation never leaves the candidate.
+    native_baseline: Option<String>,
+    native_cancel: Option<u64>,
 }
 
 impl EmoticonSearch {
+    pub(super) fn scope(owner: SteamId, login: u64, session: u64, target: ChatTarget,
+        visit: u64, steam: bool) -> egui::Id {
+        egui::Id::unique(("bp-chat-emoticon-search", owner, login, session, target, visit, steam))
+    }
+
     pub(super) fn observe(&mut self, scope: egui::Id, frame: u64, reopened: bool) {
         if reopened || !self.current(scope, frame) {
             *self = Self::default();
@@ -285,9 +297,72 @@ impl EmoticonSearch {
             && frame.checked_sub(seen).is_some_and(|gap| gap <= 1))
     }
 
+    pub(super) fn remember_token(&mut self, token: egui::Id) {
+        self.last_token = Some(token);
+    }
+
+    pub(super) fn begin_edit(&mut self) {
+        self.editing = true;
+        self.restore = None;
+    }
+
+    pub(super) fn queue_back(&mut self) {
+        self.back = true;
+    }
+
+    pub(super) fn take_back(&mut self) -> bool {
+        std::mem::take(&mut self.back)
+    }
+
+    pub(super) fn observe_native_ime(&mut self, ime: &egui::ImeEvent) {
+        match ime {
+            egui::ImeEvent::Preedit { text, .. } if !text.is_empty() => {
+                if self.native_baseline.is_none() {
+                    self.native_baseline = Some(self.query.clone());
+                }
+            }
+            egui::ImeEvent::Preedit { .. } | egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
+                self.native_baseline = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn cancel_native_preedit(&mut self) -> bool {
+        if let Some(committed) = self.native_baseline.take() {
+            self.query = committed;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn fence_native_cancel(&mut self, frame: u64) {
+        self.native_cancel = Some(frame);
+    }
+
+    pub(super) fn native_cancel_fenced(&self, frame: u64) -> bool {
+        self.native_cancel.and_then(|seen| frame.checked_sub(seen)).is_some_and(|gap| gap <= 1)
+    }
+
     pub(super) fn finish_edit(&mut self) {
+        if self.editing {
+            self.restore = Some(self.last_token);
+        }
         self.editing = false;
+        self.back = false;
+        self.cancel_native_preedit();
+        self.native_cancel = None;
         self.keyboard = Default::default();
+    }
+
+    pub(super) fn take_restore(&mut self, scope: egui::Id, frame: u64,
+        visible: &[egui::Id], search: egui::Id) -> Option<egui::Id> {
+        if !self.current(scope, frame) || self.editing {
+            return None;
+        }
+        // Never reinterpret the old index if filtering removed the token.
+        self.restore.take().map(|token| token.filter(|id| visible.contains(id)).unwrap_or(search))
     }
 }
 
@@ -798,6 +873,72 @@ pub(super) fn caught_up(
 mod tests {
     use super::*;
     use ChatTarget::{Friend, Group};
+
+    #[test]
+    fn ui_w41_chat_search_restores_exact_token_in_friend_and_group() {
+        for room in [Friend(2), Group(3, 4)] {
+            let scope = EmoticonSearch::scope(1, 10, 11, room, 12, true);
+            let search = scope.with("search");
+            let token = scope.with("exact");
+            let other = scope.with("other");
+            let mut state = EmoticonSearch::default();
+            state.observe(scope, 5, true);
+            state.remember_token(token);
+            state.begin_edit();
+            state.query = "synthetic filter".into();
+            state.queue_back();
+            state.queue_back();
+            assert!(state.take_back());
+            assert!(!state.take_back());
+            state.finish_edit();
+            assert_eq!(state.take_restore(scope, 6, &[other, token], search), Some(token));
+            assert_eq!(state.take_restore(scope, 6, &[other, token], search), None);
+            assert_eq!(state.query, "synthetic filter");
+
+            state.begin_edit();
+            state.finish_edit();
+            assert_eq!(state.take_restore(scope, 6, &[], search), Some(search));
+            assert_eq!(state.query, "synthetic filter");
+            state.query.clear();
+            assert!(state.query.is_empty());
+        }
+    }
+
+    #[test]
+    fn ui_w41_chat_search_back_discards_only_private_preedit_and_retires_scope() {
+        let old = EmoticonSearch::scope(1, 10, 11, Friend(2), 12, true);
+        for new in [
+            EmoticonSearch::scope(99, 10, 11, Friend(2), 12, true),
+            EmoticonSearch::scope(1, 11, 11, Friend(2), 12, true),
+            EmoticonSearch::scope(1, 10, 12, Friend(2), 12, true),
+            EmoticonSearch::scope(1, 10, 11, Friend(2), 13, true),
+            EmoticonSearch::scope(1, 10, 11, Group(3, 4), 12, true),
+        ] {
+            let mut d = Drafts { text: "local composer draft".into(), ..Default::default() };
+            let state = &mut d.emoticon_search;
+            state.observe(old, 8, false);
+            state.remember_token(old.with("exact"));
+            state.begin_edit();
+            state.query = "private query".into();
+            state.observe_native_ime(&egui::ImeEvent::Preedit {
+                text: "candidate".into(), active_range_chars: None,
+            });
+            state.query.push_str("candidate");
+            assert!(state.cancel_native_preedit());
+            assert!(state.editing);
+            assert_eq!(state.query, "private query");
+            state.fence_native_cancel(8);
+            assert!(state.native_cancel_fenced(9));
+            assert!(!state.native_cancel_fenced(10));
+            state.finish_edit();
+            assert_eq!(state.take_restore(new, 9, &[old.with("exact")], new.with("search")), None);
+            state.observe(new, 9, false);
+            assert_eq!(state.take_restore(new, 9, &[], new.with("search")), None);
+            assert!(state.query.is_empty() && !state.editing);
+            assert_eq!(d.text, "local composer draft");
+            assert!(d.pending.is_none());
+        }
+    }
 
     fn ready() -> Drafts {
         let mut d = Drafts::default();
