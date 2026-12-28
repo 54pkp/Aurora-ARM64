@@ -625,13 +625,20 @@ fn load_desktop(path: &Path) -> Option<DesktopProgram> {
     valid(&app.exe).then_some(app)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ProgramSource {
     File { root: PathBuf, path: PathBuf },
     Installed { catalog: PathBuf, entry: PathBuf },
 }
 
 impl ProgramSource {
+    fn path(&self) -> &Path {
+        match self {
+            Self::File { path, .. } => path,
+            Self::Installed { entry, .. } => entry,
+        }
+    }
+
     fn choice(&self) -> Option<DesktopProgram> {
         match self {
             Self::File { root, path } => {
@@ -653,20 +660,60 @@ impl ProgramSource {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ProgramRow { Folder(PathBuf), Item(ProgramSource) }
+
+impl ProgramRow {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Folder(path) => path,
+            Self::Item(source) => source.path(),
+        }
+    }
+}
+
+fn program_entry_id(instance: u64, revision: u64, row: &ProgramRow) -> Id {
+    Id::unique(("bp-program-entry", instance, revision, row))
+}
+
+fn order_program_rows(rows: &mut [(String, ProgramRow)]) -> Vec<Option<(String, String)>> {
+    let is_item = |row: &ProgramRow| matches!(row, ProgramRow::Item(_));
+    rows.sort_by_cached_key(|(name, row)| (is_item(row), name.to_lowercase(), row.path().to_path_buf()));
+    let mut titles = Vec::with_capacity(rows.len());
+    for group in rows.chunk_by(|(a, row_a), (b, row_b)|
+        is_item(row_a) == is_item(row_b) && same_display_name(a, b))
+    {
+        for (i, (name, row)) in group.iter().enumerate() {
+            titles.push((group.len() > 1).then(|| {
+                // Prefix the ordinal so even an elided long CJK name differs.
+                // The right-hand text is the actual catalog/file basename,
+                // not executable contents, arguments, or a matching key.
+                let source = row.path().file_name().and_then(|name| name.to_str())
+                    .filter(|name| !name.chars().any(char::is_control))
+                    .unwrap_or_default();
+                (format!("#{} · {name}", i + 1), source.to_owned())
+            }));
+        }
+    }
+    titles
+}
 
 struct ProgramBrowser {
     installed: bool,
     roots: Vec<PathBuf>,
     directory: Option<(PathBuf, PathBuf)>, // (active root, directory), None = listed roots.
     rows: Vec<(String, ProgramRow)>,
+    disambiguated: Vec<Option<(String, String)>>,
+    instance: u64,
     revision: u64,
 }
 
 impl ProgramBrowser {
-    fn new() -> Self {
-        let mut this = Self { installed: cfg!(target_os="linux"), roots: program_roots(), directory: None, rows: vec![], revision: 0 };
+    fn new(instance: u64) -> Self {
+        let mut this = Self {
+            installed: cfg!(target_os="linux"), roots: program_roots(), directory: None,
+            rows: vec![], disambiguated: vec![], instance, revision: 0,
+        };
         this.reload();
         this
     }
@@ -689,6 +736,7 @@ impl ProgramBrowser {
     }
     fn reload(&mut self) {
         self.rows.clear();
+        self.disambiguated.clear();
         self.revision = self.revision.wrapping_add(1);
         if self.installed {
             if !cfg!(target_os="linux") { return; }
@@ -722,7 +770,7 @@ impl ProgramBrowser {
         } else {
             self.rows.extend(self.roots.iter().map(|r| (r.display().to_string(), ProgramRow::Folder(r.clone()))));
         }
-        self.rows.sort_by_cached_key(|(name, row)| (matches!(row, ProgramRow::Item(_)), name.to_lowercase()));
+        self.disambiguated = order_program_rows(&mut self.rows);
     }
 }
 
@@ -763,7 +811,7 @@ mod w37_program_tests {
         for denied in ["/sys/class", "/proc/self", "/dev/null", "/etc/passwd", "/run/vela-npu/power"] {
             assert!(is_denied_cover_path(Path::new(denied)));
         }
-        let mut b = ProgramBrowser { installed: false, roots: vec![root.clone()], directory: None, rows: vec![], revision: 0 };
+        let mut b = ProgramBrowser { installed: false, roots: vec![root.clone()], directory: None, rows: vec![], disambiguated: vec![], instance: 0, revision: 0 };
         b.reload(); assert_eq!(b.rows.len(), 1);
         assert!(b.enter(&root)); assert!(b.enter(&games)); assert!(b.directory.is_some());
         assert!(!b.enter(root.parent().unwrap()));
@@ -1027,22 +1075,39 @@ struct LibraryImportParent {
     scroll: super::focus::Scroller,
 }
 
+#[derive(Clone, Copy)]
+enum LibraryShortcutReturnOrigin {
+    Import(ImportOrigin),
+    Program { created: Option<Id>, session: (u64, u64) },
+}
+
 #[derive(Clone)]
 pub(super) struct LibraryImportReturn {
-    ticket: LibraryImportTicket,
+    scope: LibraryImportScope,
+    origin: LibraryShortcutReturnOrigin,
     pub query: String,
     pub scroll: super::focus::Scroller,
 }
 
 impl LibraryImportReturn {
-    fn belongs_to(&self, scope: Option<LibraryImportScope>) -> bool {
-        scope == Some(self.ticket.scope)
+    fn belongs_to(&self, scope: Option<LibraryImportScope>, session: (u64, u64)) -> bool {
+        scope == Some(self.scope) && match self.origin {
+            LibraryShortcutReturnOrigin::Import(_) => true,
+            LibraryShortcutReturnOrigin::Program { session: saved, .. } => saved == session,
+        }
     }
 
     pub(super) fn opener(&self, items: &[super::steam_ui::library::LibraryShortcutItem]) -> Id {
-        let owner = self.ticket.scope.parent.owner;
-        let origin = self.ticket.source;
-        if origin.is_on_library(owner, items) { origin.opener(owner) } else { steam_import_id() }
+        let owner = self.scope.parent.owner;
+        match self.origin {
+            LibraryShortcutReturnOrigin::Import(origin) => {
+                if origin.is_on_library(owner, items) { origin.opener(owner) } else { steam_import_id() }
+            }
+            LibraryShortcutReturnOrigin::Program { created, .. } => created.filter(|&key| {
+                items.iter().filter(|item| item.focus_id == key).count() == 1
+                    && items.iter().any(|item| item.owner == owner && !item.needs_import && item.focus_id == key)
+            }).unwrap_or_else(add_program_id),
+        }
     }
 }
 
@@ -1069,7 +1134,7 @@ pub(super) fn take_library_import_return(bp: &BigPicture, ui: &Ui, f: &Frame, in
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| {
         let saved = d.get_temp::<LibraryImportReturn>(slot)?;
-        if !saved.belongs_to(current) {
+        if !saved.belongs_to(current, picker_session(f)) {
             d.remove::<LibraryImportReturn>(slot);
             return None;
         }
@@ -1105,11 +1170,18 @@ pub(super) struct Picker {
     y_selection: Option<(u64, PickerWriteScope, ImportSelection)>,
 }
 
+#[derive(Clone, Copy)]
+struct CreateProgramParent {
+    scope: LibraryImportScope,
+    scroll: super::focus::Scroller,
+}
+
 #[derive(Default)]
 struct CreateProgram {
     chosen: Option<(ProgramSource, DesktopProgram)>,
     browser: Option<ProgramBrowser>,
     ctx: egui::Context,
+    parent: Option<CreateProgramParent>,
     last_back_frame: Option<u64>,
 }
 impl CreateProgram {
@@ -1337,14 +1409,45 @@ mod w20_shortcut_import_tests {
         let mut scroll = super::super::focus::Scroller::default();
         scroll.pos = 670.0;
         scroll.target = 704.0;
-        let mut saved = LibraryImportReturn { ticket, query: "old query".into(), scroll };
+        let mut saved = LibraryImportReturn { scope, origin: LibraryShortcutReturnOrigin::Import(ticket.source),
+            query: "old query".into(), scroll };
         assert_eq!(saved.opener(&[card(7, other), card(7, source)]), ticket.source.opener(7));
         assert_eq!(saved.opener(&[card(7, source), card(7, other)]), ticket.source.opener(7));
         assert_eq!(saved.opener(&[card(7, other), card(8, source)]), steam_import_id());
         assert_eq!(saved.opener(&[card(7, source), card(7, source)]), steam_import_id());
         assert_eq!((saved.scroll.pos, saved.scroll.target, saved.query.as_str()), (670.0, 704.0, "old query"));
-        saved.ticket.source = ImportOrigin::Toolbar;
+        saved.origin = LibraryShortcutReturnOrigin::Import(ImportOrigin::Toolbar);
         assert_eq!(saved.opener(&[card(7, source)]), steam_import_id());
+    }
+
+    #[test]
+    fn w38_program_return_resolves_exact_reordered_same_name_and_artwork() {
+        let scope = scope();
+        let key = Id::new("created");
+        let session = (11, scope.login);
+        let saved = LibraryImportReturn {
+            scope, origin: LibraryShortcutReturnOrigin::Program { created: Some(key), session },
+            query: "kept".into(), scroll: Default::default(),
+        };
+        let a = ImportSourceKey::of(&shortcut(4, "/synthetic/甲 test"));
+        let b = ImportSourceKey::of(&shortcut(4, "/synthetic/乙 test"));
+        let near = LibraryShortcutItem {
+            focus_id: Id::new("sibling"), needs_import: false, import_source: None,
+            has_custom_cover: true, cover_path: Some("synthetic-shared-image".into()), ..card(7, a)
+        };
+        let created = LibraryShortcutItem { focus_id: key, ..near.clone() };
+        assert_eq!(saved.opener(&[near.clone(), created.clone()]), key);
+        assert_eq!(saved.opener(&[created.clone(), near.clone()]), key);
+        assert_eq!(saved.opener(&[near.clone()]), add_program_id());
+        assert_eq!(saved.opener(&[near, LibraryShortcutItem { owner: 8, ..created.clone() }]), add_program_id());
+        assert_eq!(saved.opener(&[created.clone(), created]), add_program_id());
+        assert_eq!(saved.opener(&[LibraryShortcutItem { focus_id: key, ..card(7, b) }]), add_program_id());
+        assert!(saved.belongs_to(Some(scope), session));
+        assert!(!saved.belongs_to(Some(scope), (12, scope.login)));
+        assert!(!saved.belongs_to(Some(LibraryImportScope {
+            parent: FilterScope { epoch: 15, ..scope.parent }, ..scope
+        }), session));
+        assert!(!saved.belongs_to(None, session));
     }
 
     #[test]
@@ -1353,11 +1456,12 @@ mod w20_shortcut_import_tests {
         let key = ImportSourceKey::of(&shortcut(4, "/synthetic/expected"));
         let ticket = LibraryImportTicket { scope, revision: 19, source: ImportOrigin::Card(key) };
         let items = [card(7, key)];
-        let saved = LibraryImportReturn { ticket, query: String::new(), scroll: Default::default() };
+        let saved = LibraryImportReturn { scope, origin: LibraryShortcutReturnOrigin::Import(ticket.source),
+            query: String::new(), scroll: Default::default() };
         assert!(ticket.is_current(Some(scope), 19, &items));
         assert!(!ticket.is_current(Some(scope), 20, &items));
         assert!(!ticket.is_current(Some(scope), 19, &[card(8, key)]));
-        assert!(saved.belongs_to(Some(scope)));
+        assert!(saved.belongs_to(Some(scope), (11, 9)));
         for stale in [
             LibraryImportScope { login: 10, ..scope },
             LibraryImportScope { parent: FilterScope { owner: 8, ..scope.parent }, ..scope },
@@ -1366,9 +1470,9 @@ mod w20_shortcut_import_tests {
             LibraryImportScope { viewport: egui::ViewportId::from_hash_of("secondary"), ..scope },
         ] {
             assert!(!ticket.is_current(Some(stale), 19, &items));
-            assert!(!saved.belongs_to(Some(stale)));
+            assert!(!saved.belongs_to(Some(stale), (11, 9)));
         }
-        assert!(!saved.belongs_to(None));
+        assert!(!saved.belongs_to(None, (11, 9)));
     }
 }
 
@@ -1472,14 +1576,20 @@ pub(super) fn open_library_picker(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, t
 pub(super) fn add_program_id() -> Id { Id::unique("bp-steam-library-add-program") }
 
 pub(super) fn open_create_program(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
-    if bp.in_game() || !accepts_input(bp, ui) { return; }
+    if !detail_input_allowed(bp, ui, f) || bp.shortcut_picker.is_some() { return; }
     let Some(owner) = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo) else {
         f.actions.push(Action::Toast(t!("Sign in to import your Steam shortcuts.").into()));
         return;
     };
+    let Some(scope) = super::screens::library_import_scope(bp, ui, f).filter(|s| s.parent.owner == owner)
+    else { return };
     if with_library(f.app, f.actions, |lib, ctx| active_shortcut_count(lib, ctx.state, owner)).flatten().is_none() { return; }
     let mut picker = Picker::new(owner, Vec::new(), std::mem::take(&mut bp.library_query));
-    picker.create_program = Some(CreateProgram { ctx: ui.ctx().clone(), ..Default::default() });
+    picker.write_session = Some(picker_session(f));
+    picker.create_program = Some(CreateProgram {
+        ctx: ui.ctx().clone(), parent: Some(CreateProgramParent { scope, scroll: *bp.scroller("page") }),
+        ..Default::default()
+    });
     bp.shortcut_picker = Some(picker);
     program_focus(bp, create_choose_id());
     ui.ctx().request_repaint();
@@ -1583,10 +1693,14 @@ fn program_browser_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
     let row_step = if steam_skin { row_h + zoo::CARD_GAP_CSS * s } else { 80.0 * s };
     let mut visible = Vec::new();
     for (i, (name, row)) in browser.rows.iter().enumerate() {
-        let id = Id::unique(("bp-program-entry", browser.revision, i));
+        let id = program_entry_id(browser.instance, browser.revision, row);
         let r = Rect::from_min_size(pos2(x, y), vec2(width, row_h));
-        let label = if matches!(row, ProgramRow::Folder(_)) { t!("FOLDER") } else { t!("Select") };
-        if shortcut_hit(bp, ui, f, id, r, icons::FOLDER, name, label) { next = Some(Pick::Row(row.clone())); }
+        let action = if matches!(row, ProgramRow::Folder(_)) { t!("FOLDER") } else { t!("Select") };
+        let (title, value) = browser.disambiguated.get(i).and_then(Option::as_ref)
+            .map_or((name.as_str(), action), |(title, source)| {
+                (title.as_str(), if source.is_empty() { action } else { source.as_str() })
+            });
+        if shortcut_hit(bp, ui, f, id, r, icons::FOLDER, title, value) { next = Some(Pick::Row(row.clone())); }
         visible.push(id); y += row_step;
     }
     if visible.is_empty() {
@@ -1703,11 +1817,13 @@ fn create_program_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         bp.shortcut_picker = Some(picker);
         close_picker(bp);
     } else if choose_hit {
-        let browser = ProgramBrowser::new();
+        let browser = ProgramBrowser::new(ui.ctx().cumulative_frame_nr());
         program_focus(bp, program_mode_id(browser.installed));
         draft.browser = Some(browser);
         bp.shortcut_picker = Some(picker);
-    } else if save_hit && let Some((source, chosen)) = &draft.chosen {
+    } else if save_hit && detail_input_allowed(bp, ui, f)
+        && let Some((source, chosen)) = &draft.chosen
+    {
         let result = if source.choice().as_ref() != Some(chosen) {
             draft.chosen = None;
             program_focus(bp, create_choose_id());
@@ -1727,11 +1843,13 @@ fn create_program_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                 lib.shortcut_rows(ctx).last().map(|r| Ok(r.key))
             }).flatten()
         };
-        bp.shortcut_picker = Some(picker);
         match result {
-            Some(Ok(key)) => { close_picker(bp); bp.focus.current = Some(key); }
-            Some(Err(message)) => f.actions.push(Action::Toast(message.into())),
-            None => { close_picker(bp); }
+            Some(Ok(key)) => finish_create_program(bp, picker, Some(key)),
+            Some(Err(message)) => {
+                bp.shortcut_picker = Some(picker);
+                f.actions.push(Action::Toast(message.into()));
+            }
+            None => finish_create_program(bp, picker, None),
         }
     } else {
         bp.shortcut_picker = Some(picker);
@@ -1739,6 +1857,27 @@ fn create_program_ui(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
     }
     ui.ctx().request_repaint();
     return_h
+}
+
+fn finish_create_program(bp: &mut BigPicture, mut picker: Picker, created: Option<Id>) {
+    let Some(draft) = picker.create_program.take() else { return };
+    bp.library_query.clear();
+    bp.library_search_open = false;
+    bp.focus.current = None;
+    bp.focus.pause_frame();
+    bp.scroll.remove(&format!("{}/page", Page::Tab(Tab::Library).key()));
+    if let (Some(parent), Some(session)) = (draft.parent, picker.write_session)
+        && bp.active && bp.page() == Page::Tab(Tab::Library)
+        && bp.steam_library_tab == super::steam_ui::library::LibraryTab::NonSteam
+        && parent.scope.parent.visit == bp.page_since.to_bits()
+        && parent.scope.parent.epoch == bp.page_focus_epoch
+    {
+        draft.ctx.data_mut(|data| data.insert_temp(library_return_slot(&draft.ctx), LibraryImportReturn {
+            scope: parent.scope, origin: LibraryShortcutReturnOrigin::Program { created, session },
+            query: picker.previous_query, scroll: parent.scroll,
+        }));
+        draft.ctx.request_repaint();
+    }
 }
 
 pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
@@ -1758,6 +1897,10 @@ pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
         return true;
     }
     let Some(picker) = bp.shortcut_picker.take() else { return false };
+    if picker.create_program.is_some() {
+        finish_create_program(bp, picker, None);
+        return true;
+    }
     if let Some(parent) = picker.library_parent {
         // This entry point also runs on page departure. Only stage a return
         // inside the original visit, and let the live parent validate login
@@ -1773,7 +1916,8 @@ pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
         {
             let slot = library_return_slot(&parent.ctx);
             parent.ctx.data_mut(|d| d.insert_temp(slot, LibraryImportReturn {
-                ticket: parent.ticket, query: picker.previous_query, scroll: parent.scroll,
+                scope: parent.ticket.scope, origin: LibraryShortcutReturnOrigin::Import(parent.ticket.source),
+                query: picker.previous_query, scroll: parent.scroll,
             }));
             parent.ctx.request_repaint();
         }
@@ -1787,7 +1931,7 @@ pub(super) fn close_picker(bp: &mut BigPicture) -> bool {
             picker
                 .cover_browser
                 .map(|b| b.target_key)
-                .unwrap_or_else(|| if picker.create_program.is_some() { add_program_id() } else { import_id() }),
+                .unwrap_or_else(import_id),
         );
     }
     true
@@ -2280,7 +2424,11 @@ pub(super) fn picker(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) 
     let stale_parent = picker.library_parent.as_ref().is_some_and(|parent| {
         super::screens::library_import_scope(bp, ui, f) != Some(parent.ticket.scope)
     });
-    if stale_parent || f.app.demo || with_library(f.app, f.actions, |lib, ctx|
+    let stale_program = picker.create_program.as_ref().is_some_and(|draft| {
+        picker.write_session != Some(picker_session(f)) || draft.parent.is_none_or(|parent|
+            super::screens::library_import_scope(bp, ui, f) != Some(parent.scope))
+    });
+    if stale_parent || stale_program || f.app.demo || with_library(f.app, f.actions, |lib, ctx|
         active_shortcut_count(lib, ctx.state, picker.owner)).flatten().is_none()
     {
         // Never restore another account's filter.
@@ -2824,7 +2972,13 @@ impl ShortcutVisit {
     }
 
     fn route(&self, stage: &str) -> Page {
-        Page::Embedded(DETAIL_ROUTE.into(), Some(format!("{}:{:?}:{}:{stage}", self.owner, self.key, self.nonce)))
+        Page::Embedded(DETAIL_ROUTE.into(), Some(format!("{}:{:016x}:{}:{stage}", self.owner, self.key.value(), self.nonce)))
+    }
+    fn detail_control(&self, stage: &str, action: &str) -> Id {
+        Id::unique(("bp-shortcut-detail-control", self.owner, self.key, self.login, self.nonce, stage, action))
+    }
+    fn property_control(&self, slot: usize) -> Id {
+        Id::unique(("shortcut-property-field", self.owner, self.key, self.nonce, slot))
     }
     fn stage(&self, arg: Option<&str>) -> Option<&'static str> {
         ["detail", "manage", "properties"].into_iter().find(|stage|
@@ -3291,6 +3445,37 @@ fn shortcut_property_field(values: &mut crate::builtin::library::ShortcutPropert
     match n { 0 => &mut values.name, 1 => &mut values.exe, 2 => &mut values.start_dir, _ => &mut values.args }
 }
 
+// A validated local edit can change the Library key. Re-key only the exact
+// ancestors of this Properties visit and their saved controls; a sibling
+// shortcut with the same name or artwork is not related to this stack.
+fn reanchor_edited_shortcut(bp: &mut BigPicture, old: &ShortcutVisit, next: &ShortcutVisit) {
+    if old.key == next.key { return; }
+    let Some(depth) = bp.stack.iter().position(|page| *page == old.route("detail")) else { return };
+    let parent = depth.checked_sub(1).and_then(|i| bp.stack.get(i)).cloned().unwrap_or(Page::Tab(bp.tab));
+    if let Some(key) = bp.memory.get_mut(&parent.key()).filter(|key| **key == old.key) {
+        *key = next.key;
+    }
+    for (stage, actions) in [
+        ("detail", &["back", "play", "manage"][..]),
+        ("manage", &["back", "properties", "cover", "clear"][..]),
+    ] {
+        let old_page = old.route(stage);
+        let Some(page) = bp.stack.iter_mut().skip(depth).find(|page| **page == old_page) else { continue };
+        let next_page = next.route(stage);
+        *page = next_page.clone();
+        let old_state = old_page.key();
+        let next_state = next_page.key();
+        if let Some(focus) = bp.memory.remove(&old_state)
+            && let Some(action) = actions.iter().find(|&&action| focus == old.detail_control(stage, action))
+        {
+            bp.memory.insert(next_state.clone(), next.detail_control(stage, action));
+        }
+        if let Some(scroll) = bp.scroll.remove(&format!("{old_state}/page")) {
+            bp.scroll.insert(format!("{next_state}/page"), scroll);
+        }
+    }
+}
+
 fn shortcut_properties_page(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut y: f32,
     visit: ShortcutVisit, row: &crate::builtin::library::ShortcutRow,
@@ -3344,7 +3529,7 @@ fn shortcut_properties_page(
             ui::widgets::font(18.0 * s), f.t.text_dim, width, 3);
         return r.bottom() - top + 40.0 * s;
     };
-    let editor_id = |slot: usize| Id::unique(("shortcut-property-field", visit.owner, visit.key, visit.nonce, slot));
+    let editor_id = |slot: usize| visit.property_control(slot);
     let live = !keyboard_open && detail_input_allowed(bp, ui, f) && !row.running
         && shortcut_action_scope_open(bp, ui, f, &visit, "properties");
     let manual_scroll = ui.input(|i| shortcut_manual_scroll(f.stick_scroll, i));
@@ -3412,16 +3597,20 @@ fn shortcut_properties_page(
             Some(Ok(key)) => {
                 let mut next = visit.clone();
                 next.key = key;
-                for page in &mut bp.stack {
-                    for stage in ["detail", "manage"] {
-                        if *page == visit.route(stage) { *page = next.route(stage); }
-                    }
-                }
+                reanchor_edited_shortcut(bp, &visit, &next);
+                let properties_scroll = *bp.scroller("page");
                 ui.ctx().data_mut(|d| {
                     d.remove::<ShortcutPropertiesEditor>(shortcut_properties_editor_id());
                     d.insert_temp(shortcut_visit_id(), next.clone());
                 });
-                bp.replace_top(next.route("properties"), f.now);
+                let route = next.route("properties");
+                bp.replace_top(route.clone(), f.now);
+                if bp.page() == route {
+                    *bp.scroller("page") = properties_scroll;
+                    bp.focus.current = Some(next.property_control(5));
+                    bp.focus.by_pointer = false;
+                    bp.focus.pause_frame();
+                }
                 f.actions.push(Action::Toast(t!("Saved").into()));
                 ui.ctx().request_repaint();
                 return y - top + 76.0 * s;
@@ -3500,8 +3689,7 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     if stage == "properties" {
         return shortcut_properties_page(bp, ui, f, top, y, visit, &row);
     }
-    let button_id = |name: &str| Id::unique(("bp-shortcut-detail-control", visit.owner, visit.key,
-        visit.login, visit.nonce, stage, name));
+    let button_id = |name: &str| visit.detail_control(stage, name);
     let manual_scroll = ui.input(|i| shortcut_manual_scroll(f.stick_scroll, i));
     let settled = {
         let scroll = bp.scroller("page");
@@ -3576,7 +3764,10 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
             && shortcut_action_scope_open(bp, ui, f, &visit, stage);
         match action {
             "play" if exact => launch_shortcut(bp, ui, f, &fresh),
-            "manage" | "properties" => bp.open(visit.route(action), f.now),
+            "manage" | "properties" => {
+                bp.focus.current = Some(button_id(action));
+                bp.open(visit.route(action), f.now);
+            },
             "cover" if exact => { open_cover_browser(bp, ui, f, &fresh); }
             "clear" if exact && fresh.custom_cover.is_some() => clear_shortcut_cover(bp, ui, f, fresh.key),
             _ => {}
@@ -4730,6 +4921,62 @@ mod tests {
     }
 
     #[test]
+    fn w38_program_source_labels_and_hit_ids_do_not_use_catalog_order() {
+        let catalog = PathBuf::from("/synthetic/installed");
+        let row = |path: &str| ProgramRow::Item(ProgramSource::Installed {
+            catalog: catalog.clone(), entry: catalog.join(path),
+        });
+        let a = row("A 甲.desktop");
+        let b = row("B 乙.desktop");
+        let same_title = "同名".to_owned();
+        let mut rows = vec![(same_title.clone(), b.clone()), (same_title.clone(), a.clone())];
+        let display = order_program_rows(&mut rows);
+        assert_eq!(rows[0].1, a);
+        assert_eq!(rows[1].1, b);
+        assert_eq!(display[0].as_ref().unwrap().0, format!("#1 · {same_title}"));
+        assert_eq!(display[0].as_ref().unwrap().1, "A 甲.desktop");
+        assert_eq!(display[1].as_ref().unwrap().1, "B 乙.desktop");
+        assert_ne!(program_entry_id(101, 1, &a), program_entry_id(101, 1, &b));
+        assert_ne!(program_entry_id(101, 1, &a), program_entry_id(102, 1, &a));
+        assert_ne!(program_entry_id(101, 1, &a), program_entry_id(101, 2, &a));
+        rows.reverse();
+        assert_eq!(order_program_rows(&mut rows), display);
+    }
+
+    #[test]
+    fn w38_program_edit_reanchors_only_this_shortcuts_stack() {
+        let mut bp = BigPicture::default();
+        bp.tab = Tab::Library;
+        let old = ShortcutVisit { owner: 7, key: Id::new("old"), nonce: 4, login: 9, launch_epoch: 10 };
+        let next = ShortcutVisit { key: Id::new("renamed"), ..old.clone() };
+        let unrelated = ShortcutVisit { nonce: 5, ..old.clone() };
+        let root = Page::Tab(Tab::Library).key();
+        let detail = old.route("detail").key();
+        let manage = old.route("manage").key();
+        let other = unrelated.route("detail").key();
+        bp.stack = vec![old.route("detail"), old.route("manage"), old.route("properties")];
+        bp.memory.insert(root.clone(), old.key);
+        bp.memory.insert(detail.clone(), old.detail_control("detail", "manage"));
+        bp.memory.insert(manage.clone(), old.detail_control("manage", "properties"));
+        bp.memory.insert(other.clone(), unrelated.detail_control("detail", "back"));
+        let mut scroll = super::super::focus::Scroller::default();
+        scroll.pos = 325.0;
+        scroll.target = 325.0;
+        bp.scroll.insert(format!("{manage}/page"), scroll);
+
+        reanchor_edited_shortcut(&mut bp, &old, &next);
+
+        assert_eq!(bp.stack, [next.route("detail"), next.route("manage"), old.route("properties")]);
+        assert_eq!(bp.memory.get(&root), Some(&next.key));
+        assert_eq!(bp.memory.get(&next.route("detail").key()), Some(&next.detail_control("detail", "manage")));
+        assert_eq!(bp.memory.get(&next.route("manage").key()), Some(&next.detail_control("manage", "properties")));
+        assert_eq!(bp.memory.get(&other), Some(&unrelated.detail_control("detail", "back")));
+        assert!(!bp.memory.contains_key(&detail));
+        assert!(!bp.scroll.contains_key(&format!("{manage}/page")));
+        assert_eq!(bp.scroll.get(&format!("{}/page", next.route("manage").key())).unwrap().pos, 325.0);
+    }
+
+    #[test]
     fn program_form_focus_and_controller_back_do_not_dismiss_the_whole_form() {
         let ctx = egui::Context::default();
         let mut bp = BigPicture::default();
@@ -4742,7 +4989,7 @@ mod tests {
         draft.chosen = Some((ProgramSource::File { root, path: path.clone() },
             DesktopProgram { name: "Example".into(), exe: path, args: vec![] }));
         assert_eq!(draft.focus_id(), create_add_id());
-        draft.browser = Some(ProgramBrowser { installed: false, roots: vec![], directory: None, rows: vec![], revision: 0 });
+        draft.browser = Some(ProgramBrowser { installed: false, roots: vec![], directory: None, rows: vec![], disambiguated: vec![], instance: 0, revision: 0 });
         picker.create_program = Some(draft); bp.shortcut_picker = Some(picker);
         ctx.run_ui(egui::RawInput::default(), |ui| {
             bp.flash = Some((crate::bigpicture::input::Press::B, ui.input(|i| i.time)));
