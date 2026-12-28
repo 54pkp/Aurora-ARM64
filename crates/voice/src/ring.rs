@@ -22,10 +22,10 @@
 
 //! Output-only call cue: original, short, unpitched noise and silence.
 //! No external audio, recording, tune, or oscillator.
-use crate::audio::{Backend, System};
+use crate::audio::{Backend, OutputRetirement, System};
 use crate::codec::SAMPLE_RATE;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 const BURST_SAMPLES: u64 = SAMPLE_RATE as u64 * 90 / 1000;
 const PERIOD_SAMPLES: u64 = SAMPLE_RATE as u64 * 3;
@@ -60,10 +60,51 @@ fn fill_cue(out: &mut [f32], index: &mut u64, active: &AtomicBool) {
     }
 }
 
-/// Opens output only. Worker owns the stream; dropping the ringer fences the
-/// callback immediately, then signals resource release without blocking UI.
+/// A pending cue is silent until the worker can publish its exact
+/// stream's irreversible write-admission handle. Cancellation is one-way.
+#[derive(Default)]
+struct CueState {
+    cancelled: AtomicBool,
+    active: AtomicBool,
+    retirement: Mutex<Option<OutputRetirement>>,
+}
+impl CueState {
+    fn activate(&self, handle: OutputRetirement) -> bool {
+        let mut live = self.retirement.lock().unwrap_or_else(|p| p.into_inner());
+        if self.cancelled.load(Ordering::Acquire) || live.is_some() {
+            handle.retire();
+            return false;
+        }
+        *live = Some(handle);
+        self.active.store(true, Ordering::Release);
+        true
+    }
+    fn retire(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let mut live = self.retirement.lock().unwrap_or_else(|p| p.into_inner());
+        self.active.store(false, Ordering::Release);
+        if let Some(handle) = live.take() {
+            // Nonblocking exact-stream retirement; no backend I/O or join.
+            handle.retire();
+        }
+    }
+    fn fill(&self, out: &mut [f32], index: &mut u64) {
+        if self.cancelled.load(Ordering::Acquire) {
+            out.fill(0.0);
+            return;
+        }
+        fill_cue(out, index, &self.active);
+        if self.cancelled.load(Ordering::Acquire) {
+            out.fill(0.0);
+        }
+    }
+}
+
+/// Opens output only. Worker owns the stream; dropping the ringer fences
+/// both future callbacks and future backend writes, then signals teardown
+/// without blocking UI. Bytes already admitted to I/O may not be retractable.
 pub struct Ringer {
-    active: Arc<AtomicBool>,
+    state: Arc<CueState>,
     stop: Option<mpsc::Sender<()>>,
 }
 impl Ringer {
@@ -71,24 +112,32 @@ impl Ringer {
         Self::start_with(device, Box::new(System))
     }
     fn start_with(device: Option<String>, backend: Box<dyn Backend>) -> Self {
-        let active = Arc::new(AtomicBool::new(true));
-        let worker = active.clone();
+        let state = Arc::new(CueState::default());
+        let worker = state.clone();
         let (stop, stopped) = mpsc::channel::<()>();
         let spawned = std::thread::Builder::new()
             .name("voice-ring".into())
             .spawn(move || {
-                if !worker.load(Ordering::Acquire) {
+                if worker.cancelled.load(Ordering::Acquire) {
                     return;
                 }
                 let mut index = 0u64;
                 let cue = worker.clone();
-                let stream = backend.open_output(
+                let stream = backend.open_output_candidate(
                     device.as_deref(),
-                    Box::new(move |out| fill_cue(out, &mut index, &cue)),
+                    Box::new(move |out| cue.fill(out, &mut index)),
+                    &worker.cancelled,
                 );
                 match stream {
                     Ok(stream) => {
-                        while worker.load(Ordering::Acquire) {
+                        let Some(handle) = stream.output_retirement() else {
+                            // A callback alone cannot fence a frame already
+                            // returned to a backend. Never activate this cue.
+                            worker.retire();
+                            return;
+                        };
+                        if !worker.activate(handle) { return; }
+                        while !worker.cancelled.load(Ordering::Acquire) {
                             if let Some(err) = stream.failure() {
                                 tracing::debug!("voice: call cue output ended: {err}");
                                 break;
@@ -98,27 +147,27 @@ impl Ringer {
                                 _ => break,
                             }
                         }
-                        worker.store(false, Ordering::Release);
+                        worker.retire();
                         drop(stream);
                     }
                     Err(e) => {
                         tracing::debug!("voice: can't play call cue: {e}");
                     }
                 }
-                worker.store(false, Ordering::Release);
+                worker.retire();
             });
         if spawned.is_err() {
-            active.store(false, Ordering::Release);
+            state.retire();
         }
         Self {
-            active,
+            state,
             stop: Some(stop),
         }
     }
 }
 impl Drop for Ringer {
     fn drop(&mut self) {
-        self.active.store(false, Ordering::Release);
+        self.state.retire();
         self.stop.take();
     }
 }
@@ -150,16 +199,25 @@ mod tests {
         assert!(out.iter().all(|&s| s == 0.0));
         assert_eq!(index, 0);
     }
-    struct MockStream(mpsc::Sender<()>);
-    impl Stream for MockStream {}
+    struct MockStream {
+        dropped: mpsc::Sender<()>,
+        admitted: Arc<AtomicBool>,
+    }
+    impl Stream for MockStream {
+        fn output_retirement(&self) -> Option<OutputRetirement> {
+            let admitted = self.admitted.clone();
+            Some(OutputRetirement::new(move || admitted.store(false, Ordering::Release)))
+        }
+    }
     impl Drop for MockStream {
         fn drop(&mut self) {
-            let _ = self.0.send(());
+            let _ = self.dropped.send(());
         }
     }
     struct MockOutput {
         opened: mpsc::Sender<(Option<String>, Pull)>,
         dropped: mpsc::Sender<()>,
+        admitted: Arc<AtomicBool>,
     }
     impl Backend for MockOutput {
         fn open_input(&self, _: Option<&str>, _: OnFrame) -> Result<Box<dyn Stream>, String> {
@@ -169,28 +227,75 @@ mod tests {
             self.opened
                 .send((device.map(str::to_owned), pull))
                 .map_err(|_| "test receiver gone".to_owned())?;
-            Ok(Box::new(MockStream(self.dropped.clone())))
+            Ok(Box::new(MockStream {
+                dropped: self.dropped.clone(),
+                admitted: self.admitted.clone(),
+            }))
         }
     }
     #[test]
     fn v6_ring_mock_output_only_drop_fences_callback_and_releases_stream() {
         let (otx, orx) = mpsc::channel();
         let (dtx, drx) = mpsc::channel();
+        let admitted = Arc::new(AtomicBool::new(true));
         let ring = Ringer::start_with(
             Some("isolated-output".into()),
             Box::new(MockOutput {
                 opened: otx,
                 dropped: dtx,
+                admitted: admitted.clone(),
             }),
         );
         let (device, mut callback) = orx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(device.as_deref(), Some("isolated-output"));
+        let until = std::time::Instant::now() + Duration::from_secs(3);
+        while !ring.state.active.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < until, "cue never activated");
+            std::thread::yield_now();
+        }
         let mut out = [0f32; crate::codec::FRAME];
         callback(&mut out);
         assert!(out.iter().any(|s| s.abs() > 0.01));
+        assert!(admitted.load(Ordering::Acquire));
         drop(ring);
+        // The frame above may already have been returned by Pull, but no
+        // new backend write permit may be admitted after Drop returns.
+        assert!(!admitted.load(Ordering::Acquire));
         callback(&mut out);
         assert!(out.iter().all(|s| *s == 0.0));
         drx.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn w36_cue_pending_and_cancelled_output_never_activates() {
+        let old = CueState::default();
+        let mut index = 0;
+        let mut out = [1.0; crate::codec::FRAME];
+        old.fill(&mut out, &mut index);
+        assert_eq!(out, [0.0; crate::codec::FRAME]);
+        assert_eq!(index, 0);
+        old.retire();
+        // Simulate a candidate finishing its open after the ring ended.
+        let old_admitted = Arc::new(AtomicBool::new(true));
+        let old_handle = {
+            let old_admitted = old_admitted.clone();
+            OutputRetirement::new(move || old_admitted.store(false, Ordering::Release))
+        };
+        assert!(!old.activate(old_handle));
+        assert!(!old_admitted.load(Ordering::Acquire));
+        old.fill(&mut out, &mut index);
+        assert_eq!(out, [0.0; crate::codec::FRAME]);
+        assert_eq!(index, 0);
+        let next = CueState::default();
+        let next_admitted = Arc::new(AtomicBool::new(true));
+        let next_handle = {
+            let next_admitted = next_admitted.clone();
+            OutputRetirement::new(move || next_admitted.store(false, Ordering::Release))
+        };
+        assert!(next.activate(next_handle));
+        old.retire(); // delayed worker cleanup cannot close successor
+        assert!(next_admitted.load(Ordering::Acquire));
+        next.retire();
+        assert!(!next_admitted.load(Ordering::Acquire));
     }
 }
