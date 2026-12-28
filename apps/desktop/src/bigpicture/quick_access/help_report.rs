@@ -22,6 +22,33 @@ struct Service(u64);
 struct Ticket { scope: Scope, request: u64, service: Service }
 
 #[derive(Default)]
+struct Presentation {
+    visible_frame: Option<u64>,
+    armed_frame: Option<u64>,
+    activated_frame: Option<u64>,
+}
+
+impl Presentation {
+    fn observe(&mut self, frame: u64, visible: bool, activated: bool, neutral: bool) {
+        // A frame in which this row was not actually painted must not
+        // carry the prior review across an obscured or skipped pass.
+        if !visible || self.visible_frame.is_some_and(|last|
+            last != frame && last.checked_add(1) != Some(frame)) {
+            *self = Self::default();
+        }
+        if !visible { return; }
+        self.visible_frame = Some(frame);
+        self.activated_frame = activated.then_some(frame);
+        if !activated && neutral { self.armed_frame = Some(frame); }
+    }
+
+    fn authorizes(&self, frame: u64) -> bool {
+        self.visible_frame == Some(frame) && self.activated_frame == Some(frame)
+            && self.armed_frame.is_some_and(|armed| frame > armed)
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Flow {
     account: Option<(u64, u64)>,
     scope: Option<Scope>,
@@ -29,7 +56,7 @@ pub(super) struct Flow {
     draft: String,
     request: Option<Ticket>,
     receipt: Option<String>,
-    presented: Option<u64>,
+    presentation: Presentation,
     editor: Option<Editor>,
     retired_editor: bool,
     pub tour: Option<u8>,
@@ -49,7 +76,7 @@ impl Flow {
     pub(super) fn leave(&mut self) {
         self.retired_editor |= self.editor.take().is_some();
         self.request = None;
-        self.presented = None;
+        self.presentation = Presentation::default();
         self.receipt = None;
         self.stage = Stage::Home;
         self.tour = None;
@@ -59,14 +86,17 @@ impl Flow {
     pub(super) fn owner(&self) -> Option<(u64, u64)> { self.account }
     pub(super) fn restore_draft(&mut self, draft: String) { self.commit_draft(draft); }
     pub(super) fn draft(&self) -> &str { &self.draft }
-    pub(super) fn receipt(&self) -> Option<&str> { self.receipt.as_deref() }
+    pub(super) fn receipt(&self) -> Option<&str> {
+        (self.stage == Stage::Accepted && self.scope.is_some()).then_some(())?;
+        self.receipt.as_deref()
+    }
     pub(super) fn open(&mut self) -> bool {
         if self.scope.is_none() || self.stage != Stage::Home { return false; }
         self.stage = Stage::Editing; true
     }
     pub(super) fn edit_from_review(&mut self) {
         if matches!(self.stage, Stage::Review | Stage::Confirm | Stage::Failed) {
-            self.stage = Stage::Editing; self.presented = None;
+            self.stage = Stage::Editing; self.presentation = Presentation::default();
         }
     }
     pub(super) fn edit(&mut self, frame: u64) {
@@ -85,24 +115,23 @@ impl Flow {
             return false;
         }
         self.stage = Stage::Review;
-        self.presented = None;
+        self.presentation = Presentation::default();
         true
     }
     pub(super) fn presented(&mut self, frame: u64, visible: bool, activated: bool, neutral: bool) {
         if !matches!(self.stage, Stage::Review | Stage::Confirm) { return; }
-        if !visible { self.presented = None; }
-        else if !activated && neutral { self.presented = Some(frame); }
+        self.presentation.observe(frame, visible, activated, neutral);
     }
     pub(super) fn confirm(&mut self, frame: u64) -> bool {
-        if self.stage != Stage::Review || self.scope.is_none() || !self.presented.is_some_and(|f| frame > f) { return false; }
+        if self.stage != Stage::Review || self.scope.is_none() || !self.presentation.authorizes(frame) { return false; }
         self.stage = Stage::Confirm;
-        self.presented = None;
+        self.presentation = Presentation::default();
         true
     }
     fn begin_send(&mut self, frame: u64, service: Option<Service>) -> Option<Ticket> {
-        if self.stage != Stage::Confirm || !self.presented.is_some_and(|f| frame > f) { return None; }
+        if self.stage != Stage::Confirm || !self.presentation.authorizes(frame) { return None; }
         let scope = self.scope?;
-        self.presented = None;
+        self.presentation = Presentation::default();
         let Some(service) = service else { self.stage = Stage::Failed; return None; };
         let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         if request == 0 { self.stage = Stage::Failed; return None; }
@@ -132,11 +161,14 @@ impl Flow {
             Stage::Review => self.stage = Stage::Editing,
             _ => { self.stage = Stage::Home; self.request = None; self.receipt = None; }
         }
-        self.presented = None;
+        self.presentation = Presentation::default();
         true
     }
     pub(super) fn retry(&mut self) {
-        if self.stage == Stage::Failed { self.stage = Stage::Review; self.presented = None; }
+        if self.stage == Stage::Failed && self.scope.is_some() {
+            self.stage = Stage::Review;
+            self.presentation = Presentation::default();
+        }
     }
     pub(super) fn owns_input(&self) -> bool { self.editor.is_some() || self.retired_editor }
     pub(super) fn editor_open(&self) -> bool { self.editor.is_some() }
@@ -298,8 +330,10 @@ mod tests {
         assert!(flow.review());
         flow.presented(at, true, false, true);
         assert!(!flow.confirm(at));
+        flow.presented(at+1, true, true, false);
         assert!(flow.confirm(at+1));
         flow.presented(at+2, true, false, true);
+        flow.presented(at+3, true, true, false);
     }
     fn key(key: Key, repeat: bool) -> Event {
         Event::Key { key, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE }
@@ -376,8 +410,10 @@ mod tests {
         assert_eq!(f.stage, Stage::Failed);
         f.retry();
         f.presented(5, true, false, true);
+        f.presented(6, true, true, false);
         assert!(f.confirm(6));
         f.presented(7, true, false, true);
+        f.presented(8, true, true, false);
         let new = f.begin_send(8, Some(Service(8))).unwrap();
         assert_ne!(old, new);
         assert!(!f.terminal(old, Ok("stale".into())));
@@ -391,6 +427,30 @@ mod tests {
         assert!(f.draft().is_empty());
     }
     #[test]
+    fn w37_report_cannot_confirm_from_skipped_paint_or_new_visit() {
+        let mut f = Flow::default();
+        let a = scope();
+        f.observe(Some(a), true);
+        assert!(f.open()); f.commit_draft("Fixture".into()); assert!(f.review());
+        f.presented(1, true, false, true);
+        f.presented(3, true, true, false); // skipped visible frame
+        assert!(!f.confirm(3));
+        f.presented(4, true, false, true);
+        assert!(!f.confirm(5)); // no current handler/visible row
+        f.presented(5, true, false, false); // holds are allowed across visible frames
+        f.presented(6, true, true, false);
+        assert!(f.confirm(6));
+        f.presented(7, true, false, true);
+        f.presented(8, false, true, false);
+        assert!(f.begin_send(8, Some(Service(8))).is_none());
+        f.observe(Some(Scope { visit: a.visit + 1, ..a }), true);
+        assert!(f.begin_send(8, Some(Service(8))).is_none());
+        assert_eq!(f.stage, Stage::Home);
+        assert_eq!(f.draft(), "Fixture");
+        assert!(f.receipt().is_none());
+    }
+
+    #[test]
     fn w13_report_cropped_or_same_frame_confirmation_is_not_authority() {
         let mut f = Flow::default();
         f.observe(Some(scope()), true);
@@ -399,6 +459,7 @@ mod tests {
         f.presented(2, false, false, true);
         assert!(!f.confirm(3));
         f.presented(4, true, false, true);
+        f.presented(5, true, true, false);
         assert!(f.confirm(5));
         f.presented(5, true, true, true);
         assert!(f.begin_send(5, Some(Service(1))).is_none());
