@@ -496,8 +496,39 @@ fn configured_ptt(settings: &VoiceSettings) -> Option<String> {
         .then(|| settings.push_to_talk_key.clone())
 }
 
-fn ptt_config_valid(settings: &VoiceSettings) -> bool {
-    !settings.push_to_talk || ptt::known(&settings.push_to_talk_key)
+#[cfg(any(target_os = "linux", test))]
+fn linux_ptt_key_assignable(key: &str, pad_route_supported: bool) -> bool {
+    ptt::root_assignable(key) || (pad_route_supported && ptt::PAD_KEYS.contains(&key))
+}
+
+/// Linux native input only admits keys its ROOT or supported pad path can
+/// publish. Outside Linux keep the existing protocol compatibility policy.
+pub fn native_ptt_key_assignable(key: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        linux_ptt_key_assignable(key, cfg!(target_arch = "aarch64"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        ptt::known(key)
+    }
+}
+
+/// Invalid enabled PTT is not open mic. This is shared by the actor's consent
+/// check and the UI's affordance, without mutating the stored preference.
+pub fn ptt_config_valid(settings: &VoiceSettings) -> bool {
+    !settings.push_to_talk || native_ptt_key_assignable(&settings.push_to_talk_key)
+}
+
+/// Only validates the key/mode of a PTT edit. The caller still owns session,
+/// call, revision and consent checks. Explicitly turning PTT off remains valid.
+pub fn ptt_edit_valid(settings: &VoiceSettings, change: &VoiceSettingsChange) -> bool {
+    match change {
+        VoiceSettingsChange::PushToTalk(enabled) =>
+            !*enabled || native_ptt_key_assignable(&settings.push_to_talk_key),
+        VoiceSettingsChange::PushToTalkKey(key) => native_ptt_key_assignable(key),
+        _ => false,
+    }
 }
 
 fn sanitize_settings(mut settings: VoiceSettings) -> VoiceSettings {
@@ -1136,6 +1167,7 @@ impl Runner {
                     && machine.call_scope() == Some(*scope)
                     && self.is_current(machine, scope.session)
                     && machine.microphone_authorized()
+                    && ptt_config_valid(&machine.settings)
                     && self.capture_ticket == Some((*scope, self.capture.ticket()))
                     && machine
                         .state()
@@ -1725,7 +1757,7 @@ impl Runner {
                     PushToTalkKey(key) => (machine.settings.push_to_talk, key.clone()),
                     _ => unreachable!(),
                 };
-                if (enabled || field == SettingsField::PttKey) && !ptt::known(&key) {
+                if !ptt_edit_valid(&machine.settings, &change) {
                     self.settings_receipt(machine, ticket, change, Invalid);
                     return;
                 }
@@ -2742,11 +2774,57 @@ mod tests {
             Some("unsupported test key")
         );
         settings.push_to_talk_key = "Space".into();
-        assert!(ptt_config_valid(&settings));
+        assert!(ptt::known("Space")); // existing protocol/saved-key vocabulary
+        assert_eq!(ptt_config_valid(&settings), !cfg!(target_os = "linux"));
         assert_eq!(configured_ptt(&settings).as_deref(), Some("Space"));
+
         settings.push_to_talk = false;
         assert!(ptt_config_valid(&settings));
         assert!(configured_ptt(&settings).is_none());
+    }
+
+    #[test]
+    fn ui_w22_linux_input_assignability_differs_from_protocol_recognition() {
+        for key in ["A", "Space", "Tab", "F1", "F2"] {
+            assert!(ptt::known(key), "{key}");
+            assert!(!linux_ptt_key_assignable(key, false), "{key}");
+            assert!(!linux_ptt_key_assignable(key, true), "{key}");
+        }
+        for key in ["V", "Mouse4", "Mouse5"] {
+            assert!(linux_ptt_key_assignable(key, false), "{key}");
+            assert!(linux_ptt_key_assignable(key, true), "{key}");
+        }
+        for &key in ptt::PAD_KEYS {
+            assert!(!ptt::root_assignable(key), "{key}");
+            assert!(!linux_ptt_key_assignable(key, false), "{key}");
+            assert!(linux_ptt_key_assignable(key, true), "{key}");
+            assert_eq!(native_ptt_key_assignable(key),
+                cfg!(all(target_os = "linux", target_arch = "aarch64")) || cfg!(not(target_os = "linux")));
+        }
+        assert!(!linux_ptt_key_assignable("v", true));
+        assert!(!linux_ptt_key_assignable("unsupported test key", true));
+    }
+
+    #[test]
+    fn ui_w22_ptt_mode_and_key_edits_share_the_consent_policy() {
+        use VoiceSettingsChange::{PushToTalk, PushToTalkKey};
+        let mut settings = VoiceSettings {
+            push_to_talk: true,
+            push_to_talk_key: "Space".into(),
+            ..Default::default()
+        };
+        assert!(ptt_edit_valid(&settings, &PushToTalk(false)));
+        assert_eq!(ptt_edit_valid(&settings, &PushToTalk(true)), ptt_config_valid(&settings));
+        assert_eq!(ptt_edit_valid(&settings, &PushToTalkKey("Space".into())), ptt_config_valid(&settings));
+        assert!(!ptt_edit_valid(&settings, &PushToTalkKey("unknown".into())));
+        assert_eq!(settings.push_to_talk_key, "Space");
+        for key in ["V", "Mouse4", "Mouse5"] {
+            assert!(ptt_edit_valid(&settings, &PushToTalkKey(key.into())));
+            settings.push_to_talk_key = key.into();
+            assert!(ptt_edit_valid(&settings, &PushToTalk(true)));
+            assert!(ptt_config_valid(&settings));
+            assert_eq!(configured_ptt(&settings).as_deref(), Some(key));
+        }
     }
 
     #[test]

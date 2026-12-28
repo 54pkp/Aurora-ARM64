@@ -304,6 +304,83 @@ impl<'a> SavedSummaryLabels<'a> {
     }
 }
 
+
+/// Separate observations, not a verdict that bindings were applied in the game.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RuntimeActionFacts {
+    pub(crate) set: Option<String>,
+    pub(crate) layers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RuntimeLayoutFacts {
+    pub(crate) native: Option<RuntimeActionFacts>,
+    pub(crate) legacy: Option<RuntimeActionFacts>,
+    pub(crate) virtual_kernel_write: bool,
+}
+
+pub(crate) struct RuntimeSummaryLabels<'a> {
+    pub(crate) native_set: &'a str,
+    pub(crate) native_layers: &'a str,
+    pub(crate) legacy_set: &'a str,
+    pub(crate) legacy_layers: &'a str,
+    pub(crate) virtual_kernel_write: &'a str,
+    pub(crate) game_response: &'a str,
+    pub(crate) empty: &'a str,
+    pub(crate) observed: &'a str,
+}
+
+fn runtime_name(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty() && value.chars().count() <= 128 &&
+        !value.chars().any(|c| c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')))
+        .then_some(value)
+}
+
+impl<'a> SavedSummaryLabels<'a> {
+    /// The verified saved document remains the source of its own rows. A
+    /// runtime observation is never a substitute for an invalid saved source.
+    pub(crate) fn display_scoped_rows(
+        &self,
+        summary: SavedSummary<'_>,
+        labels: &RuntimeSummaryLabels<'a>,
+        runtime: Option<&RuntimeLayoutFacts>,
+    ) -> Vec<(&'a str, String)> {
+        let mut rows = self.display_rows(summary);
+        if !matches!(summary, SavedSummary::Ready(_)) {
+            return rows;
+        }
+        rows.remove(1); // Replace the original generic unverified row, not the saved source row.
+        let set = |value: Option<&RuntimeActionFacts>| {
+            value.and_then(|facts| facts.set.as_deref()).and_then(runtime_name)
+                .unwrap_or(self.runtime_unverified).to_owned()
+        };
+        let layers = |value: Option<&RuntimeActionFacts>| match value {
+            Some(facts) if facts.layers.is_empty() => labels.empty.to_owned(),
+            Some(facts) if facts.layers.len() <= 32 => facts.layers.iter()
+                .map(|name| runtime_name(name)).collect::<Option<Vec<_>>>()
+                .map_or_else(|| self.runtime_unverified.to_owned(), |names| names.join(", ")),
+            _ => self.runtime_unverified.to_owned(),
+        };
+        let native = runtime.and_then(|facts| facts.native.as_ref());
+        let legacy = runtime.and_then(|facts| facts.legacy.as_ref());
+        rows.extend([
+            (labels.native_set, set(native)),
+            (labels.native_layers, layers(native)),
+            (labels.legacy_set, set(legacy)),
+            (labels.legacy_layers, layers(legacy)),
+            (labels.virtual_kernel_write, if runtime.is_some_and(|r| r.virtual_kernel_write) {
+                labels.observed
+            } else {
+                self.runtime_unverified
+            }.to_owned()),
+            (labels.game_response, self.runtime_unverified.to_owned()),
+        ]);
+        rows
+    }
+}
+
 /// Translated by the caller; UI-only labels must not be interpreted as actions.
 pub(crate) struct PanelLabels<'a> {
     pub(crate) status: &'a str,
@@ -630,5 +707,50 @@ mod tests {
             labels().display_rows(project(CFG_PAGE, CFG, Some(&empty))),
             vec![("Status", "Empty")]
         );
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn w22_render_does_not_merge_independent_expiration_or_claim_game_response() {
+    let saved = SavedSummary::Ready(SavedSummaryFacts {
+        title: Some("fixture saved"), native_action_pairs: 2, legacy_mapped_controls: 3,
+    });
+    let labels = SavedSummaryLabels {
+        status: "status", saved_only: "saved", runtime_status: "old", runtime_unverified: "unverified",
+        title: "title", native_action_pairs: "pairs", legacy_mapped_controls: "controls",
+        unknown: "unknown", missing: "missing", stale: "stale", unsupported: "unsupported",
+    };
+    let runtime_labels = RuntimeSummaryLabels {
+        native_set: "native", native_layers: "native layers", legacy_set: "legacy",
+        legacy_layers: "legacy layers", virtual_kernel_write: "kernel", game_response: "game",
+        empty: "none", observed: "observed",
+    };
+    // Simulate the signed provider independently expiring the virtual write
+    // (250ms), Native (2s), and Legacy (2s), while its foreground is renewed.
+    let action = |name: &str, layers: &[&str]| RuntimeActionFacts {
+        set: Some(name.to_owned()), layers: layers.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    let native = action("native gameplay", &["aim"]);
+    let legacy = action("legacy menu", &[]);
+    let set = |now: u64, at: u64, max: u64| now.checked_sub(at).is_some_and(|age| age <= max);
+    for (now, expected) in [
+        (250, ["native gameplay", "aim", "legacy menu", "none", "observed"]),
+        (251, ["native gameplay", "aim", "legacy menu", "none", "unverified"]),
+        (2001, ["unverified", "unverified", "legacy menu", "none", "unverified"]),
+        (2201, ["unverified", "unverified", "unverified", "unverified", "unverified"]),
+    ] {
+        let r = RuntimeLayoutFacts {
+            native: set(now, 0, 2000).then_some(native.clone()),
+            legacy: set(now, 200, 2000).then_some(legacy.clone()),
+            virtual_kernel_write: set(now, 0, 250),
+        };
+        let rows = labels.display_scoped_rows(saved, &runtime_labels, Some(&r));
+        assert_eq!(rows.first(), Some(&("status", "saved".to_owned())));
+        assert_eq!(rows.last(), Some(&("game", "unverified".to_owned())));
+        assert_eq!(rows[4..9].iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), expected);
+        assert_eq!(labels.display_scoped_rows(SavedSummary::Stale, &runtime_labels, Some(&r)),
+            vec![("status", "stale".to_owned())]);
     }
 }
