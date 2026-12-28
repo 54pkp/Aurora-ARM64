@@ -3174,11 +3174,21 @@ fn advertises_charge_method(text:&str)->bool {
     })
 }
 
-#[cfg(target_os="linux")]
+#[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ChargeKernelSample { supply:(u64,u64), attribute:(u64,u64), pct:u8 }
-#[cfg(target_os="linux")]
+#[cfg(any(test, target_os = "linux"))]
 enum ChargeKernelProbe { Unknown, Unsupported, Measured(ChargeKernelSample) }
+
+#[cfg(any(test, target_os = "linux"))]
+fn read_only_charge_if_still_observed(before: &ChargeKernelSample, now: ChargeKernelProbe) -> ChargeProbe {
+    // Capability discovery may block while a battery disappears, is replaced,
+    // or stops answering. A failed provider call cannot certify the first sample.
+    match now {
+        ChargeKernelProbe::Measured(current) if current == *before => ChargeProbe::ReadOnly(current.pct),
+        _ => ChargeProbe::Unknown,
+    }
+}
 #[cfg(target_os="linux")]
 fn read_charge_kernel()->ChargeKernelProbe {
     use std::{fs,io::{Read,ErrorKind},os::unix::{fs::MetadataExt,io::{AsRawFd,FromRawFd}}};
@@ -3244,9 +3254,13 @@ pub(crate) fn probe_charge_capability()->ChargeProbe {
     #[cfg(target_os="linux")]
     {
         let sample=match read_charge_kernel(){ChargeKernelProbe::Unknown=>return ChargeProbe::Unknown,ChargeKernelProbe::Unsupported=>return ChargeProbe::Unsupported,ChargeKernelProbe::Measured(s)=>s};
-        let Some((bus,owner))=charge_bus_generation()else{return ChargeProbe::ReadOnly(sample.pct);};
+        let Some((bus, owner)) = charge_bus_generation() else {
+            return read_only_charge_if_still_observed(&sample, read_charge_kernel());
+        };
         let generation=ChargeGeneration{supply:sample.supply,attribute:sample.attribute,bus,owner};
-        if !output(Ok(charge_guarded_command(&generation,None))).is_some_and(|s|advertises_charge_method(&s)){return ChargeProbe::ReadOnly(sample.pct);}
+        if !output(Ok(charge_guarded_command(&generation, None))).is_some_and(|s| advertises_charge_method(&s)) {
+            return read_only_charge_if_still_observed(&sample, read_charge_kernel());
+        }
         if charge_bus_generation()!=Some((generation.bus.clone(),generation.owner.clone()))||!matches!(read_charge_kernel(),ChargeKernelProbe::Measured(s)if s==sample){return ChargeProbe::Unknown;}
         ChargeProbe::Writable(ChargeCapability{generation,threshold_pct:sample.pct})
     }
@@ -4472,6 +4486,21 @@ mod w16_charge_transaction_tests{
     use std::cell::Cell;
     fn cap(g:u64,pct:u8)->ChargeCapability{ChargeCapability{generation:ChargeGeneration{supply:(1,g),attribute:(2,g),bus:"0123456789abcdef0123456789abcdef".into(),owner:":1.7".into()},threshold_pct:pct}}
     fn request()->ChargeRequest{ChargeRequest{ticket:9,before:cap(1,70),policy:ChargeLimitPolicy{enabled:true,threshold_pct:80}}}
+    #[test]
+    fn w45_charge_provider_failure_does_not_certify_removed_or_changed_battery() {
+        let old = ChargeKernelSample { supply: (1, 2), attribute: (1, 3), pct: 80 };
+        assert_eq!(read_only_charge_if_still_observed(&old, ChargeKernelProbe::Measured(old.clone())), ChargeProbe::ReadOnly(80));
+        for now in [
+            ChargeKernelProbe::Unknown,
+            ChargeKernelProbe::Unsupported,
+            ChargeKernelProbe::Measured(ChargeKernelSample { supply: (1, 4), ..old.clone() }),
+            ChargeKernelProbe::Measured(ChargeKernelSample { attribute: (1, 4), ..old.clone() }),
+            ChargeKernelProbe::Measured(ChargeKernelSample { pct: 85, ..old.clone() }),
+        ] {
+            assert_eq!(read_only_charge_if_still_observed(&old, now), ChargeProbe::Unknown);
+        }
+    }
+
     #[test]
     fn w16_charge_exact_ticket_and_different_readback(){
         for (post,accepted,result) in [
