@@ -262,22 +262,12 @@ pub(super) fn collect_items(state: &client::State) -> Vec<PickerItem> {
 /// Adds a leading space before `:emoticon:` if the character immediately before
 /// the caret is ASCII alphanumeric (matching `steam_text::parse` word boundary rules).
 fn insertion_plan(osk: &OskState, text: &str, token: &str) -> Option<(usize, bool)> {
-    use crate::builtin::chat_render::chat_token_len;
     let count = if osk.selected_all { 0 } else { text.chars().count() };
-    let mut caret = osk.caret.min(count);
-    if !osk.selected_all {
-        // The OSK indexes scalar values. Snap a caret inside an existing
-        // emoticon/emoji to its right edge, not between a joiner and its glyph.
-        let mut pos = 0;
-        let mut rest = text;
-        while pos < caret {
-            let ch = rest.chars().next().expect("caret clamped to draft");
-            let n = chat_token_len(rest).unwrap_or(ch.len_utf8());
-            pos += rest[..n].chars().count();
-            rest = &rest[n..];
-        }
-        caret = pos;
-    }
+    let caret = if osk.selected_all { 0 } else {
+        // Calculate spacing and capacity at the same boundary the actual
+        // editor will use, including non-emoji combining sequences.
+        super::super::chat_drafts::snap_draft_caret(text, osk.caret)
+    };
     let needs_space = token.starts_with([':', 'ː']) && caret > 0
         && text.chars().nth(caret - 1).is_some_and(|c| c.is_ascii_alphanumeric());
     // The generic text editor truncates at the scalar limit. Picker tokens
@@ -667,7 +657,7 @@ fn chosen_cell(focused: Option<Id>, cell: Id, activated: bool, accept: bool) -> 
 /// A real local text editor for the query plus the existing Steam OSK for
 /// touch/controller. No action here has a ChatTarget or a sending client.
 fn edit_tray_query(
-    bp: &mut BigPicture, ui: &Ui, f: &Frame, search_id: Id, opening: bool,
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, search_id: Id, opening: bool, input_current: bool,
 ) {
     let screen = f.view.intersect(ui.clip_rect());
     let s = f.s;
@@ -675,9 +665,9 @@ fn edit_tray_query(
         bp.drafts.emoticon_search.finish_edit();
         return;
     }
-    let dir = bp.focus.last_dir.filter(|_| !opening && !bp.focus.by_pointer
+    let dir = bp.focus.last_dir.filter(|_| input_current && !opening && !bp.focus.by_pointer
         && bp.focus.direction_source_id() == Some(search_id));
-    let press = bp.focus.take_press() && !opening && dir.is_none()
+    let press = bp.focus.take_press() && input_current && !opening && dir.is_none()
         && bp.focus.current == Some(search_id);
     let pad = bp.device == super::super::input::Device::Pad;
     let back = bp.drafts.emoticon_search.take_back();
@@ -687,7 +677,7 @@ fn edit_tray_query(
         osk::OskInput {
             dir: dir.filter(|_| pad),
             confirm: press && pad,
-            rt: f.rt && !opening && dir.is_none(),
+            rt: input_current && f.rt && !opening && dir.is_none(),
             ..Default::default()
         }
     };
@@ -697,7 +687,7 @@ fn edit_tray_query(
     let state = &mut bp.drafts.emoticon_search;
     let editor = search_id.with("query");
     let frame = ui.ctx().cumulative_frame_nr();
-    let back_fenced = BigPicture::chat_back_frame(ui.ctx());
+    let back_fenced = BigPicture::chat_back_frame(ui.ctx()) || !input_current;
     let ime_cancelled = state.native_cancel_fenced(frame);
     if !back_fenced && !ime_cancelled && ui.ctx().memory(|m| m.has_focus(editor)) {
         ui.ctx().input(|i| {
@@ -868,7 +858,8 @@ pub(super) fn draw_tray(
     let search = active && layout.search && bp.drafts.emoticon_search.current(scope, frame);
     let editing = search && bp.drafts.emoticon_search.editing;
     let browse = active && !editing;
-    let can_input = browse && ui.is_enabled() && !back_fenced && !back_paint_only;
+    let reader_current = f.app.demo || bp.drafts.accepts_picker_edge(target, frame);
+    let can_input = browse && reader_current && ui.is_enabled() && !back_fenced && !back_paint_only;
     let query = if search { bp.drafts.emoticon_search.query.clone() } else { String::new() };
     let mut history = ui.ctx().data(|d| d.get_temp::<TrayHistory>(history_key)).unwrap_or_default();
     history.bind(owner_key);
@@ -1246,8 +1237,19 @@ pub(super) fn draw_tray(
         ui.ctx().request_repaint();
     }
     if first_pass && (editing || open_search) {
-        edit_tray_query(bp, ui, f, search_id, open_search);
+        edit_tray_query(bp, ui, f, search_id, open_search, reader_current);
         picked = None;
+    }
+    if let Some(token) = picked.as_deref() {
+        // The host applies the same edit just after this call. This exact
+        // result is a caret hint for Back before another header is drawn.
+        let mut projected = bp.drafts.text.clone();
+        let mut keyboard = OskState::default();
+        keyboard.caret = bp.osk.caret;
+        keyboard.selected_all = bp.osk.selected_all;
+        if insert_token(&mut keyboard, &mut projected, token) {
+            bp.drafts.remember_picker_caret(target, &projected, keyboard.caret);
+        }
     }
     (outer_bottom - tray.top() + 10.0 * s, picked)
 }
@@ -1432,6 +1434,22 @@ mod tests {
         assert_eq!(ascii, "🎮");
         assert_eq!(osk.caret, 1);
         assert!(!osk.selected_all);
+    }
+
+    #[test]
+    fn w47_combining_caret_uses_post_cluster_space_and_capacity() {
+        let mut osk = OskState::default();
+        osk.caret = 1; // Between e and the combining accent.
+        let token = ":it:";
+        let mut text = format!("e\u{301}{}", "Z".repeat(MAX_DRAFT_CHARS - 2 - token.len()));
+        assert!(token_fits(&osk, &text, token));
+        assert!(insert_token(&mut osk, &mut text, token));
+        assert!(text.starts_with("e\u{301}:it:Z"));
+        assert_eq!(text.chars().count(), MAX_DRAFT_CHARS);
+        assert_eq!(osk.caret, 6);
+        let unchanged = text.clone();
+        assert!(!insert_token(&mut osk, &mut text, "⭐"));
+        assert_eq!((text, osk.caret), (unchanged, 6));
     }
 
     #[test]
