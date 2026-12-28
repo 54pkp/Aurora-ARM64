@@ -7839,7 +7839,7 @@ fn draw_properties_inner(
                     if let Some(ticket) = f.app.state.begin_properties_quota(id, quota_visit, false) {
                         ui.ctx().data_mut(|d| d.remove::<bool>(quota_key));
                         if !f.app.client.try_read_properties_quota(ticket.clone()) {
-                            f.app.state.finish_properties_quota(&ticket, None);
+                            f.app.state.properties_quota_send_failed(&ticket);
                         }
                     }
                 } else {
@@ -7934,7 +7934,7 @@ fn draw_properties_inner(
                             ui.ctx().data_mut(|d| d.insert_temp(quota_key, !confirm));
                             if confirm && let Some(ticket) = f.app.state.begin_properties_quota(id, quota_visit, true)
                                 && !f.app.client.try_read_properties_quota(ticket.clone()) {
-                                f.app.state.finish_properties_quota(&ticket, None);
+                                f.app.state.properties_quota_send_failed(&ticket);
                             }
                             ui.ctx().request_repaint();
                         }

@@ -2392,7 +2392,12 @@ impl State {
         Some(ticket)
     }
 
-    pub fn finish_properties_quota(&mut self, ticket: &crate::cloud::PropertiesQuotaTicket,
+    /// A failed send may retire Pending as Failed, never manufacture capacity.
+    pub fn properties_quota_send_failed(&mut self, ticket: &crate::cloud::PropertiesQuotaTicket) {
+        self.finish_properties_quota(ticket, None);
+    }
+
+    fn finish_properties_quota(&mut self, ticket: &crate::cloud::PropertiesQuotaTicket,
         result: Option<crate::cloud::PropertiesQuota>)
     {
         use crate::cloud::PropertiesQuotaStatus::*;
