@@ -613,6 +613,11 @@ pub enum PadEvent {
     /// Whether the confirm button (A, or B when swapped) is currently held down.
     /// A genuine release carries its physical press time, never a Guide chord or unplug.
     ConfirmDown(bool, Option<Instant>, Instant),
+    /// The existing standalone Press::X with its unambiguous physical hold.
+    /// Receivers outside the launcher OSK still see the original short action.
+    OskHeldXPress,
+    /// Drop only the OSK hold. No new action is associated with this edge.
+    CancelOskXHold,
     /// How many controllers are connected now.
     Connected(usize),
     /// Whether a controller is holding Guide long enough to display the shortcut chord sheet.
@@ -1428,6 +1433,38 @@ impl PadTouches {
     }
 }
 
+// Track only the hold that produced a genuine standalone X through the
+// existing chord logic. Raw levels may revoke it, never create a shortcut.
+#[derive(Default)]
+struct OskXHold {
+    owner: Option<u32>,
+}
+
+impl OskXHold {
+    fn sole_unmodified_x(pads: &[client::LauncherPadSample]) -> Option<u32> {
+        let mut west = pads.iter().filter(|pad| pad.buttons & BTN_X != 0);
+        let first = west.next()?;
+        (first.buttons & BTN_GUIDE == 0 && west.next().is_none()).then_some(first.id)
+    }
+
+    fn cancel(&mut self) -> bool {
+        self.owner.take().is_some()
+    }
+
+    fn cancel_if_lost(&mut self, current: Option<u32>) -> bool {
+        self.owner != current && self.cancel()
+    }
+
+    fn envelope(&mut self, press: Press, source: Option<u32>, current: Option<u32>) -> PadEvent {
+        if press == Press::X && source.is_some() && source == current && self.owner.is_none() {
+            self.owner = source;
+            PadEvent::OskHeldXPress
+        } else {
+            PadEvent::Press(press)
+        }
+    }
+}
+
 // A tap must start and end on one physical button. Never transfer a
 // pending confirmation to another pad, even when the count is unchanged.
 #[derive(Default)]
@@ -1600,6 +1637,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     let mut glyph_owner = None;
     let mut touches = PadTouches::default();
     let mut confirm = ConfirmHold::default();
+    let mut osk_x_hold = OskXHold::default();
+    let mut revoked_osk_x = false;
     let mut sheet_sent = false;
     let mut presses = Vec::new();
     let mut force_quit = ForceQuitProof::default();
@@ -1637,6 +1676,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 connected = None;
                 touches = PadTouches::default();
                 confirm = ConfirmHold::default();
+                revoked_osk_x |= osk_x_hold.cancel();
                 sheet_sent = false;
             }
             // SDL sends changes only. Remember the last raw state even while
@@ -1664,6 +1704,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     *state = HeldDirections::baseline(state.last_raw);
                 }
                 confirm = ConfirmHold::default();
+                revoked_osk_x |= osk_x_hold.cancel();
                 touches = PadTouches::default();
             }
             current & 1 == 0
@@ -1679,7 +1720,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 }
                 other => other,
             };
-            let is_press = matches!(e, PadEvent::Press(_) | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
+            let is_press = matches!(e, PadEvent::Press(_) | PadEvent::OskHeldXPress
+                | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let is_press = is_press || matches!(e, PadEvent::Replay(_));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1712,6 +1754,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             }
             ok
         };
+        if std::mem::take(&mut revoked_osk_x) && !send(PadEvent::CancelOskXHold) { return; }
         if let Some(revoked) = revoked_force_quit.take() {
             if !send(PadEvent::ForceQuitWitness(revoked)) { return; }
         }
@@ -1741,6 +1784,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     }
                     // Observe untouched physical levels before navigation masks/remaps.
                     force_quit_raw = frame.clone();
+                    let x_current = active.then(|| OskXHold::sole_unmodified_x(&force_quit_raw.pads)).flatten();
+                    if osk_x_hold.cancel_if_lost(x_current) && !send(PadEvent::CancelOskXHold) { return; }
                     if let Some(witness) = force_quit.observe(&force_quit_raw, active) {
                         if !send(PadEvent::ForceQuitWitness(witness)) { return; }
                     }
@@ -1753,6 +1798,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     let mut navigation = Navigation::default();
                     let mut glyph_source = None;
                     let mut multiple_glyph_sources = false;
+                    let mut x_source = None;
+                    let mut x_presses = 0;
                     for sample in &mut frame.pads {
                         let before = presses.len();
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1774,6 +1821,13 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         navigation.update(state, sample, &mut presses);
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         state.update_sample(sample, &mut presses);
+                        if active {
+                            let emitted = presses[before..].iter().filter(|&&press| press == Press::X).count();
+                            if emitted != 0 {
+                                x_source = Some(sample.id);
+                                x_presses += emitted;
+                            }
+                        }
                         if active && presses.len() != before {
                             multiple_glyph_sources |= glyph_source.replace(sample.id).is_some();
                         }
@@ -1824,8 +1878,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                             pad.cancel_repeats();
                         }
                     }
+                    let witnessed_x = x_source.filter(|_| x_presses == 1);
                     for p in presses.drain(..) {
-                        if !send(PadEvent::Press(p)) {
+                        if !send(osk_x_hold.envelope(p, witnessed_x, x_current)) {
                             return;
                         }
                     }
@@ -1867,6 +1922,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 if confirm.owner.is_some() {
                     send(PadEvent::ConfirmDown(false, None, Instant::now()));
                 }
+                if osk_x_hold.cancel() {
+                    send(PadEvent::CancelOskXHold);
+                }
                 if touches.owner.is_some() {
                     send(PadEvent::CancelTouchpads);
                 }
@@ -1879,6 +1937,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         let (first, repeat) = repeat_times(REPEAT_LEVEL.load(Ordering::Relaxed));
         let now = Instant::now();
         let mut quit_sources = Vec::new();
+        let x_current = OskXHold::sole_unmodified_x(&force_quit_raw.pads);
         for (&source, state) in held.iter_mut() {
             for dir in state.due(now, first, repeat) {
                 if !send(PadEvent::Press(Press::Move(dir))) {
@@ -1894,7 +1953,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 for chord in state.due_chords(now) {
                     if chord == Press::ForceQuitPrompt {
                         quit_sources.push(source);
-                    } else if !send(PadEvent::Press(chord)) {
+                    } else if !send(osk_x_hold.envelope(chord, Some(source), x_current)) {
                         return;
                     }
                 }
@@ -1919,6 +1978,29 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w38_standalone_x_hold_carries_the_original_press_and_never_transfers() {
+    let sample = |id, buttons| client::LauncherPadSample { id, buttons, ..Default::default() };
+    let current = |pads: &[_]| OskXHold::sole_unmodified_x(pads);
+    let mut hold = OskXHold::default();
+
+    assert!(matches!(hold.envelope(Press::X, Some(1), current(&[sample(1, 0)])), PadEvent::Press(Press::X)));
+    assert!(matches!(hold.envelope(Press::ToggleOsk, Some(1), current(&[sample(1, BTN_X | BTN_GUIDE)])),
+        PadEvent::Press(Press::ToggleOsk)));
+    assert!(matches!(hold.envelope(Press::X, Some(2), current(&[sample(1, BTN_X)])), PadEvent::Press(Press::X)));
+    let one = current(&[sample(1, BTN_X)]);
+    assert!(matches!(hold.envelope(Press::X, Some(1), one), PadEvent::OskHeldXPress));
+    assert!(!hold.cancel_if_lost(one));
+    assert!(hold.cancel_if_lost(current(&[sample(1, BTN_X), sample(2, BTN_X)])));
+    assert!(!hold.cancel_if_lost(current(&[sample(2, BTN_X)])));
+    assert!(hold.owner.is_none(), "another held level cannot inherit the old admission");
+    assert!(matches!(hold.envelope(Press::X, Some(2), current(&[sample(2, BTN_X)])), PadEvent::OskHeldXPress));
+    assert!(hold.cancel_if_lost(current(&[sample(2, BTN_X | BTN_GUIDE)])));
+    assert!(matches!(hold.envelope(Press::X, Some(2), current(&[sample(2, BTN_X)])), PadEvent::OskHeldXPress));
+    assert!(hold.cancel_if_lost(current(&[])), "disconnect cannot deliver an edit");
 }
 
 #[cfg(test)]
