@@ -24,6 +24,7 @@ struct Sample {
 struct Clip {
     samples: Vec<Sample>,
     total: u64,
+    can_play: bool,
 }
 impl Clip {
     fn at(&self, seconds: f64) -> usize {
@@ -39,14 +40,66 @@ impl Clip {
     }
 }
 
+/// The clip clock is distinct from the CSS-style Hero zoom. It advances only
+/// across consecutive draws in the same focus residency, not while decoding,
+/// outgoing, offscreen, or frozen. A cached return starts at its last sample.
+#[derive(Clone, Copy, Default)]
+struct Phase {
+    played: f64,
+    last_scene_elapsed: Option<f64>,
+}
+impl Phase {
+    fn follow(&mut self, elapsed: f64, continuing: bool) -> f64 {
+        let mut elapsed = elapsed.max(0.0);
+        if continuing && let Some(last) = self.last_scene_elapsed {
+            elapsed = elapsed.max(last);
+            self.played += elapsed - last;
+        }
+        self.last_scene_elapsed = Some(elapsed);
+        self.played
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Paint {
+    Preload { animate: bool },
+    Still,
+    Follow { elapsed: f64, continuing: bool },
+}
+impl Paint {
+    fn wants_animation(self) -> bool {
+        matches!(self, Self::Follow { .. } | Self::Preload { animate: true })
+    }
+    fn is_preload(self) -> bool {
+        matches!(self, Self::Preload { .. })
+    }
+}
+
 struct Asset {
     uri: String,
     clip: Clip,
-    gpu: Option<(usize, egui::TextureHandle)>,
+    phase: Phase,
+    // A new CPU clip invalidates the uploaded frame index, not the handle.
+    gpu: Option<(Option<usize>, egui::TextureHandle)>,
 }
 enum State {
     Loading,
     Ready(Option<Asset>),
+}
+
+fn replace_ready(slot: &mut State, mut ready: Option<Asset>) -> State {
+    if let State::Ready(Some(old)) = slot
+        && let Some(new) = ready.as_mut()
+        && old.uri == new.uri
+    {
+        // A decoder completion never writes a GPU frame. Keep the shared
+        // surface until the live painter samples the replacement. Its first
+        // sample does not catch up on wall time spent decoding.
+        new.phase = old.phase;
+        new.phase.last_scene_elapsed = None;
+        new.gpu = old.gpu.take().map(|(_, handle)| (None, handle));
+    }
+    std::mem::replace(slot, State::Ready(ready))
 }
 struct Entry {
     key: Key,
@@ -66,9 +119,8 @@ pub(super) fn frame(
     ctx: &Context,
     art: Option<gap15::PortraitArt<'_>>,
     app: model::AppId,
-    elapsed: f64,
-    animate: bool,
-    prewarm: bool,
+    paint: Paint,
+    keep: [Option<model::AppId>; 2],
 ) -> Result<Option<(String, egui::TextureHandle)>, ()> {
     let Some((root, rt, uid)) = art.filter(|(r, _, u)| r.is_absolute() && *u != 0 && app != 0)
     else {
@@ -77,9 +129,8 @@ pub(super) fn frame(
     frame_with_decoder_mode(
         ctx,
         (root.to_owned(), uid, app),
-        elapsed,
-        animate,
-        prewarm,
+        paint,
+        keep,
         &WORKERS,
         |job| {
             rt.spawn_blocking(job);
@@ -95,15 +146,19 @@ fn frame_with_decoder(
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
     load: impl FnOnce(&Key, bool, &dyn Fn() -> bool) -> Option<Asset> + Send + 'static,
 ) -> Result<Option<(String, egui::TextureHandle)>, ()> {
-    frame_with_decoder_mode(ctx, key, elapsed, animate, false, workers, spawn, load)
+    let paint = if animate {
+        Paint::Follow { elapsed, continuing: true }
+    } else {
+        Paint::Still
+    };
+    frame_with_decoder_mode(ctx, key, paint, [None; 2], workers, spawn, load)
 }
 
 fn frame_with_decoder_mode(
     ctx: &Context,
     key: Key,
-    elapsed: f64,
-    animate: bool,
-    prewarm: bool,
+    paint: Paint,
+    keep: [Option<model::AppId>; 2],
     workers: &'static tokio::sync::Semaphore,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
     load: impl FnOnce(&Key, bool, &dyn Fn() -> bool) -> Option<Asset> + Send + 'static,
@@ -114,6 +169,7 @@ fn frame_with_decoder_mode(
             .clone()
     });
     let mut c = cache.lock().map_err(|_| ())?;
+    let animate = paint.wants_animation();
     let mut previous = None;
     let mut state = None;
     let mut keep_poster_on_failed_upgrade = false;
@@ -128,7 +184,7 @@ fn frame_with_decoder_mode(
                 .state
                 .lock()
                 .ok()
-                .is_some_and(|s| matches!(&*s, State::Ready(Some(_))));
+                .is_some_and(|s| matches!(&*s, State::Ready(Some(a)) if a.clip.can_play));
         if valid && !needs_upgrade {
             state = Some(entry.state.clone());
             c.0.push_back(entry);
@@ -144,17 +200,19 @@ fn frame_with_decoder_mode(
         if permit.is_err() {
             // A saturated playback upgrade is transient, not a cached miss. Keep the exact
             // same-key poster, retry after capacity returns and never mark it upgraded here.
-            let poster = previous.as_ref().filter(|_| keep_poster_on_failed_upgrade)
-                .map(|e| e.state.clone());
+            let resident = previous.as_ref().map(|e| e.state.clone());
             if let Some(previous) = previous { c.0.push_back(previous); }
             drop(c);
-            ctx.request_repaint_after(Duration::from_millis(50));
-            if let Some(state) = poster { return render_state(ctx, &state, elapsed, false, prewarm); }
+            if !paint.is_preload() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            if let Some(state) = resident { return render_state(ctx, &state, paint); }
             return Err(());
         }
         let permit = permit.map_err(|_| ())?;
         // Carry the last ready texture forward without sharing the old job's
         // result cell. A timed-out job must not publish over its replacement.
+        let animate = animate || previous.as_ref().is_some_and(|e| e.playback);
         let prior = previous
             .and_then(|entry| {
                 let mut slot = entry.state.lock().ok()?;
@@ -163,7 +221,12 @@ fn frame_with_decoder_mode(
             .unwrap_or(State::Loading);
         let entry = Arc::new(Mutex::new(prior));
         if c.0.len() >= CACHE_ENTRIES {
-            c.0.pop_front();
+            // At most two painted entries are held. A neighbor or pending
+            // focus must not discard their decoded clips and reset phase.
+            let Some(victim) = c.0.iter().position(|e| {
+                e.key.0 != key.0 || e.key.1 != key.1 || !keep.contains(&Some(e.key.2))
+            }) else { return Err(()); };
+            c.0.remove(victim);
         }
         c.0.push_back(Entry {
             key: key.clone(),
@@ -186,7 +249,7 @@ fn frame_with_decoder_mode(
                     let replaced = cell
                         .lock()
                         .ok()
-                        .map(|mut slot| std::mem::replace(&mut *slot, State::Ready(found)));
+                        .map(|mut slot| replace_ready(&mut slot, found));
                     drop(replaced);
                 }
             }
@@ -198,32 +261,42 @@ fn frame_with_decoder_mode(
         entry
     };
     drop(c);
-    render_state(ctx, &state, elapsed, animate, prewarm)
+    render_state(ctx, &state, paint)
 }
 
-fn render_state(ctx: &Context, state: &Arc<Mutex<State>>, elapsed: f64, animate: bool, prewarm: bool)
+fn render_state(ctx: &Context, state: &Arc<Mutex<State>>, paint: Paint)
     -> Result<Option<(String, egui::TextureHandle)>, ()> {
     let mut slot = state.lock().map_err(|_| ())?;
     let State::Ready(result) = &mut *slot else {
         return Err(());
     };
     let Some(asset) = result else { return Ok(None) };
-    if prewarm {
+    if paint.is_preload() {
         // A neighboring probe may share the active/outgoing GPU handle.
         // Only warm the decoded cache, never set frame 0 or allocate a new texture.
         return asset.gpu.as_ref().map(|(_, handle)| Some((asset.uri.clone(), handle.clone()))).ok_or(());
     }
-    let idx = if animate { asset.clip.at(elapsed) } else { 0 };
-    if !asset.gpu.as_ref().is_some_and(|(last, _)| *last == idx) {
+    let cursor = match paint {
+        Paint::Follow { elapsed, continuing } if asset.clip.samples.len() > 1 =>
+            asset.phase.follow(elapsed, continuing),
+        _ => {
+            // A poster, explicit no-motion, or an upgrade in flight should
+            // not consume play time or rewind an already visible frame.
+            asset.phase.last_scene_elapsed = None;
+            asset.phase.played
+        }
+    };
+    let idx = asset.clip.at(cursor);
+    if !asset.gpu.as_ref().is_some_and(|(last, _)| *last == Some(idx)) {
         // egui's ImageData carries this same Arc into the upload queue.
         // No ColorImage/Vec copy while the UI holds the shared result lock.
         let image = egui::ImageData::Color(Arc::clone(&asset.clip.samples.get(idx).ok_or(())?.image));
         if let Some((last, handle)) = &mut asset.gpu {
             handle.set(image, egui::TextureOptions::LINEAR);
-            *last = idx;
+            *last = Some(idx);
         } else {
             asset.gpu = Some((
-                idx,
+                Some(idx),
                 ctx.load_texture(&asset.uri, image, egui::TextureOptions::LINEAR),
             ));
         }
@@ -296,6 +369,7 @@ fn read(
             return Some(Asset {
                 uri,
                 clip,
+                phase: Phase::default(),
                 gpu: None,
             });
         }
@@ -355,6 +429,7 @@ fn decode(bytes: &[u8], play: bool, live: &dyn Fn() -> bool) -> Option<Clip> {
                 delay: 1000,
             }],
             total: 1000,
+            can_play: false,
         })
     };
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -469,9 +544,9 @@ fn collect(
     live: &dyn Fn() -> bool,
 ) -> Option<Clip> {
     let pixels = u64::from(w) * u64::from(h);
-    let full = play
-        && (2..=FRAME_LIMIT).contains(&declared)
+    let can_play = (2..=FRAME_LIMIT).contains(&declared)
         && pixels.saturating_mul(declared as u64) <= PIXEL_WORK_LIMIT;
+    let full = play && can_play;
     let n = if full { declared } else { 1 };
     let budget = (KEEP_BYTES / (4 * n)) as f64;
     let k = ((budget / pixels as f64).sqrt())
@@ -519,7 +594,7 @@ fn collect(
         });
         total += u64::from(delay);
     }
-    live().then_some(Clip { samples, total })
+    live().then_some(Clip { samples, total, can_play })
 }
 
 #[cfg(test)]
@@ -593,6 +668,7 @@ mod tests {
                 clip.map(|clip| Asset {
                     uri: format!("fixture:{}", k.2),
                     clip,
+                    phase: Phase::default(),
                     gpu: None,
                 })
             }).is_err());
@@ -635,6 +711,7 @@ mod tests {
             Some(Asset {
                 uri: format!("fixture:{}", k.2),
                 clip: decode(APNG, play, live)?,
+                phase: Phase::default(),
                 gpu: None,
             })
         };
@@ -663,6 +740,7 @@ mod tests {
             Some(Asset {
                 uri: "fixture:poster".into(),
                 clip: decode(APNG, play, live)?,
+                phase: Phase::default(),
                 gpu: None,
             })
         };
@@ -695,6 +773,126 @@ mod tests {
         assert_eq!(uri, "fixture:poster");
         assert_eq!(poster.id(), after.id());
         assert!(work.borrow().is_none(), "failed upgrade must not retry each frame");
+    }
+
+    fn uploaded_frame(ctx: &Context, key: &Key) -> Option<usize> {
+        let cache = ctx.data(|d| {
+            d.get_temp::<Arc<Mutex<Cache>>>(Id::unique("steam-home-owner-hero-cache"))
+        }).unwrap();
+        let cache = cache.lock().unwrap();
+        let entry = cache.0.iter().find(|e| &e.key == key)?;
+        let state = entry.state.lock().unwrap();
+        match &*state {
+            State::Ready(Some(asset)) => asset.gpu.as_ref().and_then(|(index, _)| *index),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn w39_apng_webp_late_upgrade_reuses_poster_and_does_not_consume_decode_time() {
+        use std::cell::RefCell;
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        for bytes in [APNG, WEBP] {
+            let ctx = Context::default();
+            let key = (std::path::PathBuf::from("fixture"), 7, 41);
+            let next = RefCell::new(None::<Box<dyn FnOnce() + Send>>);
+            let run = || next.borrow_mut().take().unwrap()();
+            let paint = |mode| frame_with_decoder_mode(
+                &ctx, key.clone(), mode, [None; 2], &POOL,
+                |job| assert!(next.borrow_mut().replace(job).is_none()),
+                move |_, play, live| Some(Asset {
+                    uri: "fixture:poster".into(),
+                    clip: decode(bytes, play, live)?,
+                    phase: Phase::default(),
+                    gpu: None,
+                }),
+            );
+            assert!(paint(Paint::Preload { animate: false }).is_err());
+            run();
+            let (_, poster) = paint(Paint::Still).unwrap().unwrap();
+            let follow = |elapsed| Paint::Follow { elapsed, continuing: true };
+            assert_eq!(paint(follow(8.0)).unwrap().unwrap().1.id(), poster.id());
+            assert_eq!(uploaded_frame(&ctx, &key), Some(0));
+            run();
+            assert_eq!(uploaded_frame(&ctx, &key), None, "a worker may not upload a frame");
+            assert_eq!(paint(follow(8.43)).unwrap().unwrap().1.id(), poster.id());
+            assert_eq!(uploaded_frame(&ctx, &key), Some(0), "start when actually painted");
+            paint(follow(8.58)).unwrap().unwrap();
+            assert_eq!(uploaded_frame(&ctx, &key), Some(1));
+        }
+    }
+
+    #[test]
+    fn w39_custom_rapid_abc_reverse_keeps_painted_frame_through_resize_and_preload() {
+        use std::cell::RefCell;
+        use super::super::{Art, Scene};
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+        let ctx = Context::default();
+        let key = |app| (std::path::PathBuf::from("fixture"), 7, app);
+        let jobs = RefCell::new(VecDeque::<Box<dyn FnOnce() + Send>>::new());
+        let run = || jobs.borrow_mut().pop_front().unwrap()();
+        let sample = |app, mode, keep| frame_with_decoder_mode(
+            &ctx, key(app), mode, keep, &POOL,
+            |job| jobs.borrow_mut().push_back(job),
+            move |k, play, live| Some(Asset {
+                uri: format!("fixture:{}", k.2),
+                clip: decode(if app == 41 { APNG } else { WEBP }, play, live)?,
+                phase: Phase::default(),
+                gpu: None,
+            }),
+        ).map(|ready| ready.map(|(uri, handle)| Art {
+            app, uri,
+            texture: egui::load::SizedTexture::from_handle(&handle),
+            _owner: Some(handle),
+        }));
+        let mut scene = Scene::default();
+        let sample_live = |scene: &Scene, app, now| {
+            sample(app, scene.custom_paint(app, now, true), scene.custom_keep())
+        };
+        scene.select(41, 0, 0.0);
+        assert!(sample_live(&scene, 41, 0.0).is_err());
+        run();
+        scene.present(sample_live(&scene, 41, 0.0).unwrap(), false, 0.0, true);
+        let a = scene.active.as_ref().unwrap().texture.id;
+        sample_live(&scene, 41, 0.15).unwrap().unwrap();
+        assert_eq!(uploaded_frame(&ctx, &key(41)), Some(1));
+
+        scene.select(42, 1, 0.175);
+        assert!(sample_live(&scene, 42, 0.175).is_err());
+        scene.present(None, true, 0.175, true);
+        assert_eq!(scene.active.as_ref().unwrap().texture.id, a, "pending B is not drawable");
+        run();
+        scene.present(sample_live(&scene, 42, 0.19).unwrap(), false, 0.19, true);
+        let b = scene.active.as_ref().unwrap().texture.id;
+        assert_ne!(a, b);
+        scene.select(43, 2, 0.32);
+        assert!(scene.defers_retarget(0.32));
+        let probe = Paint::Preload { animate: true };
+        assert!(sample(43, probe, scene.custom_keep()).is_err());
+        // An additional speculative candidate may evict the pending C, never A/B.
+        assert!(sample(44, probe, scene.custom_keep()).is_err());
+        assert_eq!(jobs.borrow().len(), 2);
+        assert_eq!(uploaded_frame(&ctx, &key(41)), Some(1));
+        assert_eq!(uploaded_frame(&ctx, &key(42)), Some(0));
+
+        ctx.set_pixels_per_point(1.5);
+        scene.select(41, 0, 0.4);
+        assert!(scene.defers_retarget(0.4), "reverse may not rewrite an outgoing handle");
+        assert_eq!(scene.inactive.as_ref().unwrap().texture.id, a);
+        assert!(!scene.defers_retarget(0.51));
+        let ready = sample_live(&scene, 41, 0.51).unwrap().unwrap();
+        assert_eq!(ready.texture.id, a, "return uses its resident image, not a new upload ID");
+        assert_eq!(uploaded_frame(&ctx, &key(41)), Some(1), "reverse must not rewind A");
+        scene.present(Some(ready), false, 0.51, true);
+        assert_eq!(scene.inactive.as_ref().unwrap().texture.id, b);
+        assert_eq!(uploaded_frame(&ctx, &key(42)), Some(0));
+        assert_eq!(jobs.borrow().len(), 2, "no extra decode for a resize/resume");
+        sample_live(&scene, 41, 0.58).unwrap().unwrap();
+        assert_eq!(uploaded_frame(&ctx, &key(41)), Some(0), "clip progresses from prior phase");
+        run(); // C was evicted, so its late job must not publish.
+        run(); // The newest probe can complete without allocating a texture.
+        assert_eq!(uploaded_frame(&ctx, &key(43)), None);
+        assert_eq!(uploaded_frame(&ctx, &key(44)), None);
     }
 
     #[test]
@@ -736,18 +934,22 @@ fn home_neighbor_warm_does_not_rewind_visible_shared_texture() {
         clip: Clip { samples: vec![
             Sample { image: Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::RED)), delay: 100 },
             Sample { image: Arc::new(egui::ColorImage::filled([1, 1], egui::Color32::GREEN)), delay: 100 },
-        ], total: 200 },
+        ], total: 200, can_play: true },
+        phase: Phase::default(),
         gpu: None,
     };
     let state = Arc::new(Mutex::new(State::Ready(Some(asset()))));
-    let (_, handle) = render_state(&ctx, &state, 0.15, true, false).unwrap().unwrap();
-    let (_, warm) = render_state(&ctx, &state, 0.0, false, true).unwrap().unwrap();
+    render_state(&ctx, &state, Paint::Follow { elapsed: 0.0, continuing: false })
+        .unwrap().unwrap();
+    let (_, handle) = render_state(&ctx, &state, Paint::Follow { elapsed: 0.15, continuing: true })
+        .unwrap().unwrap();
+    let (_, warm) = render_state(&ctx, &state, Paint::Preload { animate: false }).unwrap().unwrap();
     assert_eq!(handle.id(), warm.id());
     let slot = state.lock().unwrap();
     let State::Ready(Some(active)) = &*slot else { panic!("lost resident") };
-    assert_eq!(active.gpu.as_ref().unwrap().0, 1);
+    assert_eq!(active.gpu.as_ref().unwrap().0, Some(1));
     let cold = Arc::new(Mutex::new(State::Ready(Some(asset()))));
-    assert!(render_state(&ctx, &cold, 0.0, false, true).is_err());
+    assert!(render_state(&ctx, &cold, Paint::Preload { animate: false }).is_err());
     let cold = cold.lock().unwrap();
     let State::Ready(Some(cold)) = &*cold else { panic!("lost preload") };
     assert!(cold.gpu.is_none());

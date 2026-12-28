@@ -223,17 +223,19 @@ pub(crate) fn expand_scissor([x, y, dx, dy]: [i32; 4], [w, h]: [i32; 2], px: i32
 pub(crate) struct BlurKernel {
     pub radius: usize,
     pub weights: [f32; MAX_RADIUS + 1],
+    // Glow BackgroundGlass keeps the destination/window alpha unchanged.
+    pub(crate) preserve_destination_alpha: bool,
 }
 impl BlurKernel {
     pub fn new(sigma_points: f32, ppp: f32) -> Option<Self> {
-        Self::with_radius_limit(sigma_points, ppp, BASE_RADIUS)
+        Self::with_radius_limit(sigma_points, ppp, BASE_RADIUS, false)
     }
 
     pub fn launcher_qam(sigma_points: f32, ppp: f32) -> Option<Self> {
-        Self::with_radius_limit(sigma_points, ppp, MAX_RADIUS)
+        Self::with_radius_limit(sigma_points, ppp, MAX_RADIUS, true)
     }
 
-    fn with_radius_limit(sigma_points: f32, ppp: f32, limit: usize) -> Option<Self> {
+    fn with_radius_limit(sigma_points: f32, ppp: f32, limit: usize, preserve_destination_alpha: bool) -> Option<Self> {
         let sigma = sigma_points * ppp;
         if !sigma.is_finite()
             || !ppp.is_finite()
@@ -253,7 +255,7 @@ impl BlurKernel {
         for w in &mut weights {
             *w /= sum;
         }
-        Some(Self { radius, weights })
+        Some(Self { radius, weights, preserve_destination_alpha })
     }
     /// Combine neighboring discrete taps into one bilinear GPU fetch.
     pub fn pairs(&self) -> ([f32; MAX_PAIRS], [f32; MAX_PAIRS], i32) {
@@ -480,6 +482,56 @@ mod tests {
             assert!(BlurKernel::new(x, 1.0).is_none());
         }
     }
+    #[test]
+    fn w39_adjacent_footer_must_sample_pre_glass_not_filtered_body() {
+        let k = BlurKernel::launcher_qam(2.0, 1.0).unwrap();
+        let body = Rect::from_min_max(egui::pos2(8.0, 0.0), egui::pos2(24.0, 16.0));
+        let footer = Rect::from_min_max(egui::pos2(0.0, 16.0), egui::pos2(24.0, 24.0));
+        assert!(!body.intersect(footer).is_positive());
+        let mut raw = vec![0; 24 * 24 * 4];
+        for (i, p) in raw.chunks_exact_mut(4).enumerate() {
+            let v = if i / 24 < 16 { 255 } else { 0 };
+            p.copy_from_slice(&[v, v, v, 255]);
+        }
+        // Original sequential root copy would read body's already convolved
+        // lower rows for its second filter, despite disjoint output scissors.
+        let mut serial = raw.clone();
+        assert!(blur_rgba8(&mut serial, 24, 24, body, &k));
+        let pre_footer = serial.clone();
+        assert!(blur_rgba8(&mut serial, 24, 24, footer, &k));
+        let mut fresh_footer = raw.clone();
+        assert!(blur_rgba8(&mut fresh_footer, 24, 24, footer, &k));
+        let seam = (16 * 24 + 18) * 4;
+        assert_ne!(serial[seam], fresh_footer[seam], "second read of blurred halo changes RGB despite disjoint writes");
+        assert_eq!(&serial[..16 * 24 * 4], &pre_footer[..16 * 24 * 4]);
+        assert_eq!(&fresh_footer[..16 * 24 * 4], &raw[..16 * 24 * 4]);
+    }
+
+    #[test]
+    fn w39_background_glass_software_matches_gl_destination_alpha() {
+        let rect = Rect::from_min_max(egui::pos2(2.0, 1.0), egui::pos2(10.0, 5.0));
+        let mut source = vec![0u8; 12 * 6 * 4];
+        for (i, pixel) in source.chunks_exact_mut(4).enumerate() {
+            let x = i % 12;
+            let v = if x < 6 { 16 } else { 180 };
+            pixel.copy_from_slice(&[v, v, v, (i * 37 % 255) as u8]);
+        }
+        let mut glass = source.clone();
+        let mut generic = source.clone();
+        let k = BlurKernel::launcher_qam(2.0, 1.0).unwrap();
+        let old = BlurKernel::new(2.0, 1.0).unwrap();
+        assert!(blur_rgba8(&mut glass, 12, 6, rect, &k));
+        assert!(blur_rgba8(&mut generic, 12, 6, rect, &old));
+        let mut alpha_changed = false;
+        for ((actual, original), ordinary) in glass.chunks_exact(4).zip(source.chunks_exact(4)).zip(generic.chunks_exact(4)) {
+            assert_eq!(actual[3], original[3]);
+            assert_eq!(actual[..3], ordinary[..3]);
+            alpha_changed |= ordinary[3] != original[3];
+        }
+        assert!(alpha_changed);
+        assert_ne!(glass, source, "RGB blur still real");
+    }
+
     #[test]
     fn same_frame_edge_and_clip_no_stale_source() {
         let w = 31;
