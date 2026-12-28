@@ -3177,7 +3177,6 @@ fn home_store_recommendations(
     }
     with_store(f.app, f.actions, |store, cx| {
         let platform_mask = store.bp_platform_mask();
-        let scope = HomeStoreScope { owner, login, language, platform_mask };
         let limit = if tab == HomeTab::Recommended {
             // Owned Play Next is independent; allow for its overlapping
             // AppIDs so filtering or deduplication cannot starve the shelf.
@@ -3200,7 +3199,14 @@ fn home_store_recommendations(
                 None => { unconfirmed = true; false }
             }
         });
-        HomeStoreRecommendations { scope: Some(scope), cards, unconfirmed: unconfirmed || incomplete_window }
+        // A provider read can retire locale/cache state. Bind the painted
+        // result to the actual revision *after* the bounded projection.
+        let scope = HomeStoreScope::capture(cx.state, platform_mask, store.bp_platform_revision())
+            .filter(|s| (s.owner, s.login, s.language) == (owner, login, language));
+        if scope.is_none() {
+            return HomeStoreRecommendations { unconfirmed: true, ..Default::default() };
+        }
+        HomeStoreRecommendations { scope, cards, unconfirmed: unconfirmed || incomplete_window }
     }).unwrap_or(HomeStoreRecommendations { unconfirmed: true, ..Default::default() })
 }
 
@@ -3588,7 +3594,7 @@ fn apply_home_action(
         },
         HomeAction::OpenStoreApp(id) => bp.open(Page::StoreApp(id), f.now),
         HomeAction::OpenStoreRecommendation(id, owned) => {
-            let Some(painted) = model.store_scope else { return; };
+            let Some(painted) = model.store_scope.as_ref() else { return; };
             if home_recs_scope(f.app) != Some((painted.owner, painted.login, painted.language))
                 || model.active_tab != bp.steam_home_tab
                 || !model.has_store_recommendation(id, owned)
@@ -3598,10 +3604,16 @@ fn apply_home_action(
             let hidden = with_library(f.app, f.actions, |lib, _| lib.hidden_set()).unwrap_or_default();
             if hidden.contains(&id) { return; }
             let current = with_store(f.app, f.actions, |store, cx| {
+                use super::steam_ui::home::HomeStoreScope;
                 let mask = store.bp_platform_mask();
-                mask == painted.platform_mask
-                    && (mask == 0 || matches!(store.bp_platform_allows(cx, id), Some(Ok(true))))
-                    && store.shown(id) == Some(true)
+                // A mask value alone cannot prove that A -> B -> A, a new
+                // connection, or a changed market still owns this gesture.
+                if HomeStoreScope::capture(cx.state, mask, store.bp_platform_revision()).as_ref()
+                    != Some(painted) { return false; }
+                let permitted = (mask == 0 || matches!(store.bp_platform_allows(cx, id), Some(Ok(true))))
+                    && store.shown(id) == Some(true);
+                permitted && HomeStoreScope::capture(cx.state, mask, store.bp_platform_revision()).as_ref()
+                    == Some(painted)
             }).unwrap_or(false);
             if current {
                 if owned { open_game(bp, f, id); } else { bp.open(Page::StoreApp(id), f.now); }
@@ -3793,9 +3805,8 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             {
                 super::steam_ui::home::retire_store_recommendation_contacts(ui);
                 if let Some(id) = bp.focus.current.filter(|&id| previous.model.store_recommendation_focus(id)) {
-                    let same_viewer = previous.model.store_scope.zip(model.store_scope)
-                        .is_some_and(|(old, new)| (old.owner, old.login, old.language)
-                            == (new.owner, new.login, new.language));
+                    let same_viewer = previous.model.store_scope.as_ref().zip(model.store_scope.as_ref())
+                        .is_some_and(|(old, new)| old.same_viewer(new));
                     bp.focus.take_press();
                     if same_viewer && model.store_recommendation_focus(id) {
                         // Preserve the exact card and let the existing rail

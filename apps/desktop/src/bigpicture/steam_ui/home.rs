@@ -334,12 +334,40 @@ impl HomeSpecials {
 }
 
 /// Store selection applied to one live Home recommendation projection.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct HomeStoreScope {
     pub owner: SteamId,
     pub login: u64,
     pub language: &'static str,
     pub platform_mask: u8,
+    pub connection_attempt: Option<u64>,
+    pub market: Option<String>,
+    pub platform_revision: u64,
+}
+
+impl HomeStoreScope {
+    /// Observe the same authenticated transport/market as the Store provider.
+    /// Unknown country remains unknown, especially for the zero-mask bypass.
+    pub(crate) fn capture(state: &client::State, platform_mask: u8, platform_revision: u64) -> Option<Self> {
+        if !state.online() || state.phase != client::state::Phase::LoggedIn
+            || state.account == "demo" || state.steam_id == 0 || state.launch_epoch == 0 {
+            return None;
+        }
+        Some(Self {
+            owner: state.steam_id,
+            login: state.launch_epoch,
+            language: i18n::language().steam_name(),
+            platform_mask,
+            connection_attempt: state.connection_attempt,
+            market: model::store_country(state.wallet.map(|w| w.1), state.country.trim()),
+            platform_revision,
+        })
+    }
+
+    pub(crate) fn same_viewer(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.login == other.login && self.language == other.language
+            && self.connection_attempt == other.connection_attempt && self.market == other.market
+    }
 }
 
 /// Complete read-only Home Screen presentation model built by screens::build_home_model.
@@ -6186,6 +6214,25 @@ mod tests {
         assert!(updated.has_store_recommendation(42, true));
         assert!(updated.store_recommendation_focus(Id::unique((NEWS_POPULAR, 42_u32))));
         assert!(!updated.store_recommendation_focus(owned));
+    }
+
+    #[test]
+    fn w50_home_store_scope_keeps_connection_market_and_selection_revision_distinct() {
+        let old = HomeStoreScope { owner: 7, login: 1, language: "english", platform_mask: 1,
+            connection_attempt: Some(2), market: Some("us".into()), platform_revision: 3 };
+        let same_mask_new = HomeStoreScope { platform_revision: 5, ..old.clone() };
+        // Returning to the same mask is not permission to replay an old press.
+        assert!(old.same_viewer(&same_mask_new));
+        assert_ne!(old, same_mask_new);
+        let reconnect = HomeStoreScope { connection_attempt: Some(4), ..old.clone() };
+        let market = HomeStoreScope { market: Some("de".into()), ..old.clone() };
+        let unknown = HomeStoreScope { market: None, platform_mask: 0, ..old.clone() };
+        assert!(!old.same_viewer(&reconnect));
+        assert!(!old.same_viewer(&market));
+        assert!(!old.same_viewer(&unknown));
+        assert_ne!(old, reconnect);
+        assert_ne!(old, market);
+        assert_ne!(old, unknown);
     }
 
     #[test]
