@@ -6929,7 +6929,11 @@ mod platform {
                             game_id == crate::input_config::active_game_app_id(),
                             scoped_gyro.as_ref().is_none_or(|r| r.still_current()),
                         ) && report.is_none_or(|stamp| stamp.is_fresh_at(gyro_now));
-                        let gyro_revoked = scope_guard.revoke_aim_if_stale(
+                        // The legacy fallback can still publish this pad's endpoint
+                        // without a scoped row; do not retain that endpoint on stale proof.
+                        let owns_gyro_boundary = target.is_some() || scoped_gyro.is_some()
+                            || scope_guard.endpoint.as_ref().is_some_and(|(e, _)| e.device_generation == o.launcher_id);
+                        let gyro_revoked = owns_gyro_boundary && scope_guard.revoke_aim_if_stale(
                             &mut o.gyro_output_aim, &mut o.gyro_scope, gyro_current, gyro_now,
                         );
                         if !connected { vstate = Default::default(); }
@@ -6978,7 +6982,11 @@ mod platform {
                                     game_id == crate::input_config::active_game_app_id(),
                                     scoped_gyro.as_ref().is_none_or(|r| r.still_current()),
                                 ) && report.is_none_or(|stamp| stamp.is_fresh_at(gyro_now));
-                            let relative_revoked = scope_guard.revoke_aim_if_stale(
+                            // The legacy fallback can still publish this pad's endpoint
+                            // without a scoped row; do not retain that endpoint on stale proof.
+                            let owns_gyro_boundary = target.is_some() || scoped_gyro.is_some()
+                                || scope_guard.endpoint.as_ref().is_some_and(|(e, _)| e.device_generation == o.launcher_id);
+                            let relative_revoked = owns_gyro_boundary && scope_guard.revoke_aim_if_stale(
                                 &mut o.gyro_output_aim, &mut o.gyro_scope, relative_current, gyro_now,
                             );
                             if relative_revoked {
@@ -7121,7 +7129,11 @@ mod platform {
                             game_id == crate::input_config::active_game_app_id(),
                             scoped_gyro.as_ref().is_none_or(|r| r.still_current()),
                         ) && report.is_none_or(|stamp| stamp.is_fresh_at(gyro_now));
-                        let gyro_revoked = scope_guard.revoke_aim_if_stale(
+                        // The legacy fallback can still publish this pad's endpoint
+                        // without a scoped row; do not retain that endpoint on stale proof.
+                        let owns_gyro_boundary = target.is_some() || scoped_gyro.is_some()
+                            || scope_guard.endpoint.as_ref().is_some_and(|(e, _)| e.device_generation == o.launcher_id);
+                        let gyro_revoked = owns_gyro_boundary && scope_guard.revoke_aim_if_stale(
                             &mut o.gyro_output_aim, &mut o.gyro_scope, gyro_current, gyro_now,
                         );
                         if gyro_revoked {
@@ -7129,7 +7141,7 @@ mod platform {
                             o.gyro_mode_ticket = None;
                         }
                         if !scope_guard.drive_relative(&mut o.gyro_output_aim, target.as_ref(),
-                            gyro_live && !gyro_revoked, trigger, samples) {
+                            gyro_live && gyro_current && !gyro_revoked, trigger, samples) {
                             o.gyro_scope = None;
                         }
                     } else {
