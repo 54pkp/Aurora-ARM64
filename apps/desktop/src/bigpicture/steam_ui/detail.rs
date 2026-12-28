@@ -1700,6 +1700,7 @@ enum DetailSecondaryAction {
     Controller,
     Gear { soundtrack: bool },
     Favorite { was_favorite: bool },
+    Workshop,
 }
 
 fn detail_secondary_hit_rect(rect: Rect) -> Rect {
@@ -2410,6 +2411,7 @@ fn draw_inner_observed(
         DetailTab::Community => draw_community_tab(
             bp, content_ui, panel_area, body_clip, model, s, gap2, &input.store_shots,
             style.native_rail && !style.high_contrast,
+            input.secondary_scope.filter(|_| secondary_eligible && action.is_none() && auxiliary.is_none()),
         ),
         DetailTab::GameInfo => draw_game_info_tab(
             bp, content_ui, panel_area, body_clip, model, s,
@@ -3660,10 +3662,16 @@ fn gap2_community_tile(area: Rect, index: usize, scale: f32) -> Rect {
 #[allow(clippy::too_many_arguments)]
 fn gap2_card(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id, title: &str,
     subtitle: Option<&str>, icon: &str, image: Option<&str>, s: f32) -> bool {
+    gap2_card_hit(bp, ui, rect, clip, id, title, subtitle, icon, image, s).activated
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gap2_card_hit(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id, title: &str,
+    subtitle: Option<&str>, icon: &str, image: Option<&str>, s: f32) -> super::super::focus::Hit {
     use super::super::focus::Place;
     let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
     if hit.focused { bp.focus.hide_ring(); }
-    if !rect.intersects(clip) { return hit.activated; }
+    if !rect.intersects(clip) { return hit; }
     let pad = 10.0 * s;
     let footer = if subtitle.is_some() { 54.0 } else { 36.0 } * s;
     let split = (rect.bottom() - footer).max(rect.top());
@@ -3696,7 +3704,7 @@ fn gap2_card(bp: &mut BigPicture, ui: &Ui, rect: Rect, clip: Rect, id: Id, title
     if hit.focused {
         p.rect_stroke(rect, radius, Stroke::new(2.0*s, SpPalette::FOCUS_BG), StrokeKind::Inside);
     }
-    hit.activated
+    hit
 }
 
 fn draw_photo_meta_row(
@@ -4694,6 +4702,7 @@ fn draw_community_tab(
     gap2: bool,
     store_shots: &[StoreShot],
     stock_heading: bool,
+    workshop_scope: Option<Id>,
 ) -> (f32, Option<GameDetailAction>) {
     let left = area.left();
     let width = area.width();
@@ -4766,20 +4775,29 @@ fn draw_community_tab(
                 GameDetailAction::OpenMedia => icons::CAMERA,
                 _ => icons::CHATS,
             };
-            if gap2_card(bp, ui, rect, clip, id, label, None, icon, None, s) && action.is_none() {
-                action = Some(act);
-            }
+            let workshop = matches!(act, GameDetailAction::OpenWorkshop);
+            let controller = detail_secondary_controller(bp, id);
+            let navigated = bp.focus.last_dir.is_some();
+            let hit = gap2_card_hit(bp, ui, rect, clip, id, label, None, icon, None, s);
+            let activated = if workshop {
+                observe_detail_secondary(ui, id, workshop_scope, DetailSecondaryAction::Workshop,
+                    rect, clip, &hit, workshop_scope.is_some() && action.is_none(), controller, navigated)
+            } else { hit.activated };
+            if activated && action.is_none() { action = Some(act); }
             y = rect.bottom();
         }
         return (y - area.top(), action);
     }
 
     for (id, label, act) in rows {
+        let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+        let controller = detail_secondary_controller(bp, id);
+        let navigated = bp.focus.last_dir.is_some();
         let hit = primitives::sp_row_action(
             ui,
             &mut bp.focus,
             id,
-            Rect::from_min_size(pos2(left, y), vec2(width, row_h)),
+            rect,
             clip,
             label,
             None,
@@ -4787,9 +4805,11 @@ fn draw_community_tab(
             false,
             s,
         );
-        if hit.activated && action.is_none() {
-            action = Some(act);
-        }
+        let activated = if matches!(act, GameDetailAction::OpenWorkshop) {
+            observe_detail_secondary(ui, id, workshop_scope, DetailSecondaryAction::Workshop,
+                rect, clip, &hit, workshop_scope.is_some() && action.is_none(), controller, navigated)
+        } else { hit.activated };
+        if activated && action.is_none() { action = Some(act); }
         y += row_h;
     }
 
@@ -5823,7 +5843,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 // An empty card clip suppresses artwork requests; headers paint on the panel.
                 bp.focus.begin(ui, None, false);
-                let _ = draw_community_tab(&mut bp, ui, screen, Rect::NOTHING, &model, 1.0, true, &shots, false);
+                let _ = draw_community_tab(&mut bp, ui, screen, Rect::NOTHING, &model, 1.0, true, &shots, false, None);
             });
             out.textures_delta.clear();
             let header = expected.to_uppercase();
@@ -5851,7 +5871,7 @@ mod tests {
             bp.focus.current = Some(Id::unique(("bp-steam-detail-store-shot", model.app_id, &sources[1].key)));
             bp.focus.begin(ui, None, true);
             // Offscreen target retains pad activation without initiating a fetch.
-            result = draw_community_tab(&mut bp, ui, rect, Rect::NOTHING, &model, 1.8, true, &sources, false).1;
+            result = draw_community_tab(&mut bp, ui, rect, Rect::NOTHING, &model, 1.8, true, &sources, false, None).1;
         });
         out.textures_delta.clear();
         assert_eq!(result, Some(GameDetailAction::OpenStoreShot(sources[1].clone())));
@@ -6053,7 +6073,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
                 bp.focus.current = Some(source);
                 bp.focus.begin(ui, None, true);
-                result = if community { draw_community_tab(&mut bp, ui, area, view, &model, 1.8, true, &[], false).1 }
+                result = if community { draw_community_tab(&mut bp, ui, area, view, &model, 1.8, true, &[], false, None).1 }
                     else { draw_activity_tab(&mut bp, ui, area, Rect::NOTHING, &model, 1.8, true, false, None, None, true).1 };
             });
             out.textures_delta.clear();
