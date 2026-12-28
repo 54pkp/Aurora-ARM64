@@ -87,13 +87,6 @@ fn apply_live_notif_change(
     }
 }
 
-fn protected_notif_view(mut active: notif_rules::NotificationPolicy) -> notif_rules::NotificationPolicy {
-    let fallback = notif_rules::NotificationPolicy::protected_default();
-    active.do_not_disturb |= fallback.do_not_disturb;
-    active.hide_chat_previews |= fallback.hide_chat_previews;
-    active
-}
-
 fn notif_load_view(
     saved: std::io::Result<notif_rules::NotificationPolicy>,
     active: impl FnOnce() -> notif_rules::NotificationPolicy,
@@ -102,8 +95,8 @@ fn notif_load_view(
         Ok(policy) => (policy, NotifRead::Saved),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Default::default(), NotifRead::FirstUse),
         // Do not silently unmute a user or expose previews on a damaged file.
-        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => (protected_notif_view(active()), NotifRead::Corrupt),
-        Err(_) => (protected_notif_view(active()), NotifRead::Unreadable),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => (active().protected_presentation(), NotifRead::Corrupt),
+        Err(_) => (active().protected_presentation(), NotifRead::Unreadable),
     }
 }
 
@@ -561,11 +554,12 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
     // A last-good protected projection is not an edit authorization receipt.
     use notif_rules::PolicyReadState::*;
     let (policy, read, observation) = notif_rules::live_policy_observation();
+    bp.settings.notif_policy = policy;
     let read = match read {
-        Saved => { bp.settings.notif_policy = policy; NotifRead::Saved }
-        FirstUse => { bp.settings.notif_policy = policy; NotifRead::FirstUse }
-        Invalid => { bp.settings.notif_policy = protected_notif_view(policy); NotifRead::Corrupt }
-        Unreadable => { bp.settings.notif_policy = protected_notif_view(policy); NotifRead::Unreadable }
+        Saved => NotifRead::Saved,
+        FirstUse => NotifRead::FirstUse,
+        Invalid => NotifRead::Corrupt,
+        Unreadable => NotifRead::Unreadable,
     };
     NOTIF_FILE_STATE.set((read, !reset && NOTIF_FILE_STATE.get().1));
     let policy = &bp.settings.notif_policy;
@@ -666,8 +660,9 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
         label: t!("Account notification preferences").into(),
         value: t!("Email, mobile and push notification preferences cannot be edited here.").into(),
     });
-    // Diagnostic rows are non-selectable and appended, preserving cell indices.
-    if policy.hide_chat_previews {
+    // The forced privacy fallback must not be attributed to a saved choice.
+    // Diagnostic rows remain non-selectable, preserving cell indices.
+    if read == NotifRead::Saved && policy.hide_chat_previews {
         rows.push(Row::Info {
             label: t!("Chat previews").into(),
             value: t!("The saved notification policy also hides previews.").into(),
@@ -1214,7 +1209,7 @@ mod notif_persist_tests {
             let (shown, warn) = notif_load_view(load_notif_policy_from_path(bad), || active.clone());
             assert_eq!(warn, expected);
             assert!(warn.message().is_some());
-            assert_eq!(shown, protected_notif_view(active.clone()));
+            assert_eq!(shown, active.clone().protected_presentation());
             assert!(shown.do_not_disturb && shown.hide_chat_previews);
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"{bad");

@@ -209,7 +209,13 @@ impl Default for NotificationPolicy {
 impl NotificationPolicy {
     /// Fail closed when no trustworthy policy for this profile is available.
     pub(crate) fn protected_default() -> Self {
-        NotificationPolicy { do_not_disturb: true, hide_chat_previews: true, ..Default::default() }
+        Self::default().protected_presentation()
+    }
+
+    pub(crate) fn protected_presentation(mut self) -> Self {
+        self.do_not_disturb = true;
+        self.hide_chat_previews = true;
+        self
     }
 
     /// Look up the rule for `category`, falling back to `category.default_rule()` if absent.
@@ -486,15 +492,8 @@ pub(crate) fn live_policy_observation() -> (NotificationPolicy, PolicyReadState,
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
     let mut cache = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()))
         .lock().unwrap_or_else(|e| e.into_inner());
-    let policy = cache.get(&path);
-    let observation = match cache.read {
-        PolicyReadState::Saved => cache.last_good.clone().map(|bytes|PolicyObservation {
-            path, revision: Some(bytes), policy: policy.clone(),
-        }),
-        PolicyReadState::FirstUse => Some(PolicyObservation { path, revision: None, policy: policy.clone() }),
-        PolicyReadState::Invalid | PolicyReadState::Unreadable => None,
-    };
-    (policy, cache.read, observation)
+    cache.get(&path);
+    cache.observation()
 }
 
 pub(crate) fn invalidate_live_policy_readback() {
@@ -525,12 +524,30 @@ impl LivePolicyCache {
     // Dispatch and public readback use this effective projection on a failed
     // read. No preference bits or last-good revision are overwritten.
     fn presentation_policy(&self) -> NotificationPolicy {
-        let mut effective = self.policy.clone();
-        if matches!(self.read, PolicyReadState::Invalid | PolicyReadState::Unreadable) {
-            effective.do_not_disturb = true;
-            effective.hide_chat_previews = true;
+        let policy = self.policy.clone();
+        match self.read {
+            PolicyReadState::Invalid | PolicyReadState::Unreadable => policy.protected_presentation(),
+            PolicyReadState::Saved | PolicyReadState::FirstUse => policy,
         }
-        effective
+    }
+
+    fn observation(&self) -> (NotificationPolicy, PolicyReadState, Option<PolicyObservation>) {
+        let receipt = match self.read {
+            PolicyReadState::Saved => self.last_good.clone().map(|bytes| PolicyObservation {
+                path: self.path.clone(),
+                revision: Some(bytes),
+                policy: self.policy.clone(),
+            }),
+            PolicyReadState::FirstUse => Some(PolicyObservation {
+                path: self.path.clone(),
+                revision: None,
+                policy: self.policy.clone(),
+            }),
+            PolicyReadState::Invalid | PolicyReadState::Unreadable => None,
+        };
+        // Show the very same effective policy the renderer receives. Only a
+        // real read grants an edit receipt, and its comparison uses stored bits.
+        (self.presentation_policy(), self.read, receipt)
     }
 
     fn get(&mut self, path: &Path) -> NotificationPolicy {
@@ -589,6 +606,45 @@ impl LivePolicyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w38_notification_observation_protects_dispatch_without_editing_saved_choices() {
+        use NotificationCategory::*;
+        let mut cache = LivePolicyCache::default();
+        let mut saved = NotificationPolicy::default();
+        saved.corner = ToastCorner::TopLeft;
+        cache.policy = saved.clone();
+        cache.last_good = Some(b"synthetic valid revision".to_vec());
+        cache.read = PolicyReadState::Saved;
+
+        let (visible, _, receipt) = cache.observation();
+        assert_eq!(visible, saved);
+        assert_eq!(receipt.unwrap().policy, saved);
+        assert!(visible.allows_category(AchievementUnlocked, true));
+        assert!(visible.allows_category(ChatMessage, false));
+
+        for state in [PolicyReadState::Invalid, PolicyReadState::Unreadable] {
+            cache.read = state;
+            let (visible, _, receipt) = cache.observation();
+            assert_eq!(visible, cache.presentation_policy());
+            assert!(visible.hide_chat_previews && receipt.is_none());
+            assert!(!visible.allows_category(AchievementUnlocked, true));
+            assert!(!visible.allows_category(ChatMessage, false));
+            assert!(!visible.allows_sound(ScreenshotSaved, true));
+            assert!(visible.allows_category(ScreenshotSaved, true));
+            assert_eq!(visible.corner, saved.corner);
+            assert_eq!(visible.rules, saved.rules);
+            assert_eq!(cache.policy, saved);
+        }
+        cache.read = PolicyReadState::Saved;
+        let (visible, _, receipt) = cache.observation();
+        assert_eq!(visible, saved);
+        assert!(receipt.is_some());
+        assert!(visible.allows_sound(ScreenshotSaved, true));
+        for category in [FriendOnline, FriendInGame] {
+            assert!(PresentationChannel::ALL.into_iter().all(|c| visible.cell_value(category, c).is_none()));
+        }
+    }
 
     fn fixture_observation(path: &Path) -> PolicyObservation {
         let revision = read_optional_revision(path).unwrap();
