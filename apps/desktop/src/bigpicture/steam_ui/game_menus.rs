@@ -8220,7 +8220,7 @@ fn draw_properties_inner(
             if (!compact || scoped_family_panel_open) && !f.app.demo
                 && let Some(scope) = &family_scope
             {
-                identity::request_family_display_repaint(ui.ctx(), &f.app.state, id);
+                let family_deadline = identity::family_display_deadline(&f.app.state, id);
                 let fam_key = (scope.owner, id);
                 let fam_row = Id::unique(("family-source", fam_key));
                 if family_handoff {
@@ -8241,15 +8241,17 @@ fn draw_properties_inner(
                     t!("Read only").to_string()
                 };
                 y += 10.0 * s;
+                let fam_rect = Rect::from_min_size(pos2(left, y),
+                    vec2(width, if odin_body { card_detail_h } else { row_h }));
                 let fam_act = if odin_body {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
+                    let r = fam_rect;
                     y += card_detail_h + card_gap;
                     paint_properties_card_action(
                         ui, &mut bp.focus, fam_row, r, clip,
                         t!("Steam Family"), None, Some(&row_status), false, s,
                     )
                 } else {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
+                    let r = fam_rect;
                     y += row_h;
                     primitives::sp_row_action(
                         ui, &mut bp.focus, fam_row, r, clip,
@@ -8265,7 +8267,7 @@ fn draw_properties_inner(
                 }
                 if fam_open {
                     let note = identity::family_note(&f.app.state, id);
-                    y = paint::wrapped(
+                    let note_rect = paint::wrapped(
                         ui.painter(),
                         pos2(left, y + 6.0 * s),
                         &note,
@@ -8273,11 +8275,15 @@ fn draw_properties_inner(
                         SpPalette::GREYNEUTRAL_12,
                         width,
                         usize::MAX,
-                    )
-                    .bottom()
-                        + 12.0 * s;
+                    );
+                    y = note_rect.bottom() + 12.0 * s;
+                    if note_rect.intersect(clip).is_positive() {
+                        identity::request_family_display_at(ui.ctx(), family_deadline);
+                    }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     manage::family_copy_show(bp, ui, f, fam_key, &mut y, left, width);
+                } else if fam_rect.intersect(clip).is_positive() {
+                    identity::request_family_display_at(ui.ctx(), family_deadline);
                 }
             }
 
