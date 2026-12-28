@@ -4078,7 +4078,7 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn publish_screenshot_authority(app: &SteamApp, ctx: &egui::Context) {
     let now = Instant::now();
-    let candidate = crate::bigpicture::screenshot_route_identity(app, ctx.input(|i| i.time));
+    let candidate = crate::bigpicture::screenshot_route_identity(app, ctx);
     shot_route::publish(candidate, now);
     if candidate.is_some() {
         // A background global key can only stamp a recently witnessed ROOT.
@@ -4111,7 +4111,7 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
         if requested { shot_unavailable(app, ctx); }
         return;
     }
-    let Some(identity) = crate::bigpicture::screenshot_route_identity(app, ctx.input(|i| i.time)) else {
+    let Some(identity) = crate::bigpicture::screenshot_route_identity(app, ctx) else {
         revoke_pending_screenshot();
         if requested { shot_unavailable(app, ctx); }
         return;
@@ -4124,7 +4124,7 @@ fn process_screenshot_request(app: &mut SteamApp, ctx: &egui::Context, active_ga
     // Only a scoped explicit request keeps this observer alive. The native
     // worker independently attests the exact current exclusive scene; this
     // metadata alone is never the authorization.
-    let scope = crate::bigpicture::screenshot_route_scope(app, ctx.input(|i| i.time), identity);
+    let scope = crate::bigpicture::screenshot_route_scope(app, ctx, identity);
     if let Some((ticket, original)) = active {
         if ticket.identity != identity || scope.as_ref() != Some(&original) {
             shot_route::finish(ticket);

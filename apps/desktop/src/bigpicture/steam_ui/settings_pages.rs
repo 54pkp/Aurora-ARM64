@@ -2991,6 +2991,11 @@ mod row_renderer {
                             y = heading.bottom();
                             continue;
                         }
+                        if steam_skin && steam_launcher && section == KEYBOARD
+                            && quick_chat_host::heading(&label,&value) {
+                            paint_calibrated_subheader(&mut y,&label,false);
+                            continue;
+                        }
                         if section == REMOTE_READOUT && index == 0 && let Some(style) = gap_style {
                             // A read-only OFF switch must not steal the first controller focus.
                             let status = style.remote_status(&q, pos2(x, y), width, &value);
@@ -3745,6 +3750,75 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin && steam_launcher && section == OVERLAY
+                            && let Some((caption,available))=super::in_game::hotkey_card_value(f.app,&key)
+                        {
+                            let u=control_scale;
+                            let inset=(12.0*u).min(width*0.12);
+                            let provisional=Rect::from_min_size(pos2(x,y),vec2(width,64.0*u));
+                            let Some((text,_))=super::in_game::hotkey_card_geometry(provisional,u) else {continue;};
+                            let ink=if available {SpPalette::HIGH_EMPHASIS}else{SpPalette::GREYNEUTRAL_11};
+                            let galley=layout_wrapped(&q,&label,field_label_font.clone(),ink,text.width(),usize::MAX);
+                            let h=(galley.size().y+2.0*inset).max(64.0*u).max(paint::MIN_HIT_TARGET_PX);
+                            let r=column.next(&mut y,h,row_gap);
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,
+                                &mut reveal,&key,r,&label);
+                            if let Some(response)=&hit.response {
+                                let accessibility=format!("{} · {}", label, caption);
+                                response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,
+                                    available && !skin_overlay && child.is_enabled(),&accessibility));
+                            }
+                            steam_skin_settings::paint_settings_field_card(&q,shown,hit.focused,row_scale);
+                            if let Some((text,button))=super::in_game::hotkey_card_geometry(shown,u) {
+                                let p=q.with_clip_rect(shown.intersect(row_clip));
+                                p.with_clip_rect(text.intersect(row_clip)).galley(
+                                    pos2(text.left(),text.center().y-galley.size().y*0.5),galley,ink);
+                                let button_ink=if available {
+                                    settings_paint::paint_action_button_face(&p,button,hit.focused && !skin_overlay,u)
+                                } else {
+                                    p.rect_filled(button,paint::radius(2.0*u),Color32::from_rgb(30,33,38));
+                                    SpPalette::GREYNEUTRAL_11
+                                };
+                                paint::line(&p.with_clip_rect(button.intersect(row_clip)),button.center(),
+                                    Align2::CENTER_CENTER,&caption,field_label_font.clone(),button_ink,
+                                    (button.width()-12.0*u).max(1.0));
+                                dispatch_body(&child,&mut picked,f.actions,id,&hit,shown,Some(button),
+                                    available && !skin_overlay && child.is_enabled()
+                                        && !child.ctx().will_discard() && row_clip.contains_rect(button),None,act);
+                            }
+                            continue;
+                        }
+                        if steam_skin && steam_launcher && section==KEYBOARD && quick_chat::is_field_key(&key) {
+                            let h=quick_chat_host::row_height(control_scale,field_label_font.size);
+                            let r=column.next(&mut y,h,row_gap);
+                            let Some(geometry)=quick_chat_host::field_geometry(r,control_scale) else {continue;};
+                            let id=Id::unique(("bp-set-row",KEYBOARD,key.as_str()));
+                            let bounds=(id,r.top()-row_top,r.bottom()-row_top);
+                            let index=rendered_rows.len();
+                            rendered_rows.push(bounds);
+                            first_row.get_or_insert(bounds);
+                            // No read or clone for offscreen fields; the only
+                            // private value destination is the clipped painter.
+                            let value=geometry.field.intersect(row_clip).is_positive()
+                                .then(||quick_chat::field_value(bp,child.ctx(),&key)).flatten();
+                            let allowed=value.is_some() && !skin_overlay && child.is_enabled();
+                            let hit=body_input.focus_item(&mut bp.focus,&child,id,r,
+                                if allowed {row_clip}else{Rect::NOTHING});
+                            steam_skin_settings::paint_settings_field_card(&q,r,hit.focused,row_scale);
+                            if hit.focused {
+                                bp.settings.last_row_index=Some(index);
+                                reveal=Some(bounds);
+                            }
+                            if let Some(response)=&hit.response {
+                                response.widget_info(||egui::WidgetInfo::labeled(
+                                    egui::WidgetType::TextEdit,allowed,&label));
+                            }
+                            quick_chat_host::paint_field(&q,geometry,row_clip,&label,
+                                value.as_deref(),hit.focused,control_scale,field_label_font.clone());
+                            dispatch_body(&child,&mut picked,f.actions,id,&hit,r,Some(geometry.field),
+                                allowed && row_clip.contains_rect(geometry.field),None,act);
+                            continue;
+                        }
                         if steam_skin && steam_launcher && section==STORE_SETTINGS
                             && let Some((title,note))=account::store_manage_card_content(&key)
                             && let Some((measured_text,_))=SettingsPageLayout::store_manage_geometry(
@@ -5329,7 +5403,9 @@ mod columns {
             let is_nav = |id: Option<Id>| (0..list.len()).any(|i| id == Some(nav_id(i)));
             let is_tab = |id: Option<Id>| crate::bigpicture::TABS.iter().any(|tab| id == Some(crate::bigpicture::tab_id(*tab)));
             let dir = if restoring_color_focus { None } else { bp.focus.last_dir };
-            let skin_overlay = settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ui.ctx());
+            let skin_overlay = settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ui.ctx())
+                || quick_chat::is_editing(bp,ctx) || quick_chat_host::fenced(ctx)
+                || (section == OVERLAY && crate::bigpicture::input::menu_chords::modal_fenced(ctx));
 
             let root_owns_input = steam_skin && !skin_overlay
                 && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()
@@ -5386,6 +5462,7 @@ mod columns {
             let (x, width, enter_rows) =
                 gap1a::rail::draw(bp, ui, f, steam_layout, body_top, &list, semantic_rows, skin_overlay);
 
+            quick_chat::prepare(bp,f,ctx);
             // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
             if bp.settings.section != section {
                 let ctx = ui.ctx();
@@ -6178,6 +6255,7 @@ mod page_session {
             if steam_skin {
                 downloads::restore_storage_media_visit(bp, f, ui.ctx());
             }
+            quick_chat::prepare(bp,f,ui.ctx());
             super::readout::sync_display_color_scope(bp);
             if system::show_bt_pair_modal(bp, ui, f) {
                 display::refresh_scale_preview(ui.ctx(), bp.settings.section, false);
@@ -6230,7 +6308,31 @@ mod page_session {
             if bp.settings.section != BLUETOOTH && bp.settings.bt_scan.is_some() {
                 bp.settings.bt_scan = None;
             }
-            SettingsPageLayout::draw_columns(bp, ui, f, steam_skin, s)
+            if let Some(nav)=quick_chat_host::take_keyboard(bp,f,ui.ctx()) {
+                let mut background=ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+                background.set_clip_rect(ui.clip_rect());
+                background.disable();
+                (f.x,f.y,f.lt,f.rt,f.lb,f.rb,f.start)=(false,false,false,false,false,false,false);
+                f.stick_scroll=0.0;
+                let h=SettingsPageLayout::draw_columns(bp,&mut background,f,steam_skin,s);
+                quick_chat_host::finish_editor(bp,ui,f,nav);
+                return h;
+            }
+            if quick_chat_host::fenced(ui.ctx()) {
+                // Cancel/retirement can happen before this paint. Never
+                // let the same physical release hit the ordinary Settings UI.
+                let mut background=ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+                background.set_clip_rect(ui.clip_rect());
+                background.disable();
+                (f.x,f.y,f.lt,f.rt,f.lb,f.rb,f.start)=(false,false,false,false,false,false,false);
+                f.stick_scroll=0.0;
+                return SettingsPageLayout::draw_columns(bp,&mut background,f,steam_skin,s);
+            }
+            let h=SettingsPageLayout::draw_columns(bp,ui,f,steam_skin,s);
+            if let Some(nav)=quick_chat_host::take_keyboard(bp,f,ui.ctx()) {
+                quick_chat_host::finish_editor(bp,ui,f,nav);
+            }
+            h
         }
     }
 }

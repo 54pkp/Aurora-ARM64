@@ -1173,6 +1173,13 @@ pub struct Prefs {
     pub bp_screenshot_include_ui: bool,
     #[serde(default)]
     pub bp_screenshot_include_ui_owner: u64,
+    /// Owner-local launcher menu shortcuts; never inherit another account's edit.
+    #[serde(default)]
+    bp_menu_chords: std::collections::BTreeMap<u64, crate::bigpicture::input::menu_chords::MenuChords>,
+    #[serde(skip)]
+    menu_chord_pending: Option<MenuChordEdit>,
+    #[serde(skip)]
+    menu_chord_failed: Option<ScreenshotUiScope>,
     #[serde(skip)]
     screenshot_ui_pending: Option<ScreenshotUiEdit>,
     #[serde(skip)]
@@ -1217,6 +1224,63 @@ impl ScreenshotUiScope {
         })
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuChordEdit {
+    scope: ScreenshotUiScope,
+    before: crate::bigpicture::input::menu_chords::MenuChords,
+    desired: crate::bigpicture::input::menu_chords::MenuChords,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MenuChordView {
+    pub(crate) pair: crate::bigpicture::input::menu_chords::MenuChords,
+    pub(crate) pending: bool,
+    pub(crate) failed: bool,
+}
+impl Prefs {
+    pub(crate) fn menu_chord_view(&self, scope: Option<ScreenshotUiScope>) -> MenuChordView {
+        let pair = scope.and_then(|s| self.bp_menu_chords.get(&s.owner))
+            .filter(|p| p.valid()).cloned().unwrap_or_default();
+        MenuChordView {
+            pair,
+            pending: scope.is_some_and(|s| self.menu_chord_pending.as_ref().is_some_and(|e| e.scope == s)),
+            failed: scope.is_some_and(|s| self.menu_chord_failed == Some(s)),
+        }
+    }
+
+    pub(crate) fn request_menu_chords(&mut self, scope: ScreenshotUiScope, shown: MenuChordView,
+        desired: crate::bigpicture::input::menu_chords::MenuChords) -> bool {
+        if scope.owner == 0 || scope.epoch == 0 || shown != self.menu_chord_view(Some(scope))
+            || self.menu_chord_pending.is_some() || !desired.valid()
+        { return false; }
+        self.menu_chord_failed = None;
+        if desired == shown.pair { return true; }
+        self.menu_chord_pending = Some(MenuChordEdit { scope, before: shown.pair, desired });
+        true
+    }
+
+    fn save_menu_chords_transaction(&mut self, current: Option<ScreenshotUiScope>,
+        mut write_read: impl FnMut(&mut Self, u64, bool) -> Option<crate::bigpicture::input::menu_chords::MenuChords>)
+    {
+        let Some(edit) = self.menu_chord_pending.take() else { return; };
+        if current != Some(edit.scope) || self.menu_chord_view(current).pair != edit.before || !edit.desired.valid() {
+            self.menu_chord_failed = Some(edit.scope);
+            return;
+        }
+        let owner = edit.scope.owner;
+        let old = self.bp_menu_chords.insert(owner, edit.desired.clone());
+        if write_read(self, owner, true) == Some(edit.desired) {
+            self.menu_chord_failed = None;
+        } else {
+            if let Some(old) = old { self.bp_menu_chords.insert(owner, old); }
+            else { self.bp_menu_chords.remove(&owner); }
+            self.menu_chord_failed = Some(edit.scope);
+            // Keep the actual previously effective pair; never claim that a
+            // failed readback or rollback established durable storage.
+            let _ = write_read(self, owner, false);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScreenshotUiEdit { scope: ScreenshotUiScope, desired: bool }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1558,6 +1622,9 @@ impl Default for Prefs {
             bp_manage_screenshots_after_game: false,
             bp_screenshot_include_ui: false,
             bp_screenshot_include_ui_owner: 0,
+            bp_menu_chords: Default::default(),
+            menu_chord_pending: None,
+            menu_chord_failed: None,
             screenshot_ui_pending: None,
             screenshot_ui_failed: None,
             bigpicture_swap_ab: false,
@@ -9278,6 +9345,18 @@ impl eframe::App for SteamApp {
         if screenshot_before != (self.prefs.bp_screenshot_include_ui, self.prefs.bp_screenshot_include_ui_owner) {
             crate::overlay::revoke_pending_screenshot();
         }
+        self.prefs.save_menu_chords_transaction(screenshot_scope, |prefs, owner, verify| {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            prefs.with_save_snapshot(flags, precompile, |snapshot| {
+                eframe::set_value(storage, "prefs", snapshot);
+            });
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            eframe::set_value(storage, "prefs", prefs);
+            if verify {
+                eframe::get_value::<Prefs>(storage, "prefs")
+                    .and_then(|observed| observed.bp_menu_chords.get(&owner).cloned())
+            } else { None }
+        });
         // eframe restores its own "window" entry even with persist_window
         // off; an old maximized one reopened sign-in full screen. Blank it.
         storage.set_string("window", String::new());
@@ -9787,6 +9866,44 @@ mod tests {
         fn remove_string(&mut self, key: &str) { self.strings.remove(key); }
         fn flush(&mut self) {}
     }
+    #[test]
+    fn w50_menu_chords_owner_local_readback_and_failure_rollback() {
+        use crate::bigpicture::input::menu_chords::{MenuChords, Which};
+        let mut prefs = Prefs::default();
+        let a = ScreenshotUiScope::synthetic(101, 12, Some(13));
+        let b = ScreenshotUiScope::synthetic(102, 12, Some(13));
+        let later = ScreenshotUiScope::synthetic(101, 14, Some(15));
+        let original = MenuChords::default();
+        let unbound = original.replaced(Which::Guide, None).unwrap();
+        assert!(prefs.request_menu_chords(a, prefs.menu_chord_view(Some(a)), unbound.clone()));
+        assert_eq!(prefs.menu_chord_view(Some(a)).pair, original); // pending is not committed
+        let mut storage = ShotPrefMemoryStorage::default();
+        prefs.save_menu_chords_transaction(Some(a), |p, owner, verify| {
+            eframe::set_value(&mut storage,"prefs",p);
+            verify.then(|| eframe::get_value::<Prefs>(&storage,"prefs")).flatten()
+                .and_then(|saved| saved.bp_menu_chords.get(&owner).cloned())
+        });
+        assert_eq!(prefs.menu_chord_view(Some(a)).pair, unbound);
+        let restored = eframe::get_value::<Prefs>(&storage,"prefs").unwrap();
+        assert_eq!(restored.menu_chord_view(Some(a)).pair,unbound);
+        assert_eq!(restored.menu_chord_view(Some(b)).pair,original);
+        assert_eq!(prefs.menu_chord_view(Some(b)).pair, original);
+        assert!(prefs.request_menu_chords(a, prefs.menu_chord_view(Some(a)), original.clone()));
+        prefs.save_menu_chords_transaction(Some(later), |_,_,_| panic!("stale write"));
+        assert_eq!(prefs.menu_chord_view(Some(later)).pair,unbound);
+        assert!(prefs.request_menu_chords(later,prefs.menu_chord_view(Some(later)),original.clone()));
+        storage.reject=true;
+        prefs.save_menu_chords_transaction(Some(later), |p,owner,verify| {
+            eframe::set_value(&mut storage,"prefs",p);
+            verify.then(|| eframe::get_value::<Prefs>(&storage,"prefs")).flatten()
+                .and_then(|saved| saved.bp_menu_chords.get(&owner).cloned())
+        });
+        let failed=prefs.menu_chord_view(Some(later));
+        assert_eq!(failed.pair,unbound);
+        assert!(failed.failed && !failed.pending);
+        assert_eq!(prefs.menu_chord_view(Some(b)).pair,original);
+    }
+
     fn shot_pref_save(prefs: &mut Prefs, storage: &mut ShotPrefMemoryStorage,
         scope: Option<ScreenshotUiScope>) {
         prefs.save_screenshot_ui_transaction(scope, |snapshot, verify| {

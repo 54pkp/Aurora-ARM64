@@ -11,6 +11,7 @@ use client::pads::chords::{
     GuideChordRecognizer,
 };
 use egui::{Key, Modifiers};
+pub(crate) mod menu_chords;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
@@ -2692,12 +2693,20 @@ fn keyboard_with_draft(ctx: &egui::Context, typing: bool, reserve_enter: bool) -
                 out.push(press);
             }
         }
-        if i.consume_key(Modifiers::SHIFT, Key::Tab) {
-            out.push(Press::Lb);
-        }
-        if i.consume_key(Modifiers::NONE, Key::Tab) {
-            out.push(Press::Rb);
-        }
+        // egui logical matching can ignore extra modifiers. Keep ordinary
+        // Tab/LB/RB exact and leave editor Shift+Tab with its focus owner.
+        let mut shifted = false;
+        let mut plain = false;
+        i.events.retain(|event| {
+            let egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. } = event else { return true; };
+            if *modifiers == Modifiers::SHIFT && !typing && !reserve_enter {
+                shifted = true; false
+            } else if *modifiers == Modifiers::NONE {
+                plain = true; false
+            } else { true }
+        });
+        if shifted { out.push(Press::Lb); }
+        if plain { out.push(Press::Rb); }
     });
     out
 }

@@ -4577,6 +4577,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             PadEvent::CancelTouchpads => bp.osk.update_touchpads(Default::default(), false),
             PadEvent::CancelOskXHold => bp.osk.set_launcher_osk_x_down(false),
             PadEvent::ConfirmDown(down, tap, _) => {
+                settings::quick_chat_host::observe_confirm_down(ctx,down);
+                if settings::quick_chat_host::fenced(ctx) && bp.active && !playing {
+                    bp.handoff_tap=None;
+                    bp.osk.cancel_confirm();
+                    continue;
+                }
                 if !down && let Some(menu) = &mut bp.menu
                     && menu.release_pad(tap.map(|start| start.elapsed())) && focused && bp.active
                 {
@@ -4593,6 +4599,14 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 }
             }
             PadEvent::Press(Press::Screenshot) if playing => {
+                // Preserve both source-edge and private-surface fences. On
+                // Odin this unstamped legacy press is intent only, never consent.
+                if settings::quick_chat_host::private_surface(bp,ctx)
+                    || input::menu_chords::modal_fenced(ctx)
+                {
+                    crate::overlay::revoke_pending_screenshot();
+                    continue;
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if replay_cover_edge {
                     crate::overlay::revoke_pending_screenshot();
@@ -4602,11 +4616,16 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             PadEvent::Replay(queued) => {
-                if playing && !replay_cover_edge { replay_requests.push(queued); }
+                if playing && !replay_cover_edge && !settings::quick_chat_host::private_surface(bp,ctx)
+                    && !input::menu_chords::modal_fenced(ctx)
+                { replay_requests.push(queued); }
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             PadEvent::Screenshot(queued) => {
-                if playing && !replay_cover_edge { screenshot_requests.push(queued); }
+                if playing && !replay_cover_edge && !settings::quick_chat_host::private_surface(bp,ctx)
+                    && !input::menu_chords::modal_fenced(ctx)
+                { screenshot_requests.push(queued); }
+                else { crate::overlay::revoke_pending_screenshot(); }
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             PadEvent::Press(Press::SaveClip) => {} // no unscoped native fallback
@@ -4627,6 +4646,12 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
                 }
             }
             PadEvent::Press(press) if signed_in || bp.active => {
+                if focused && bp.active && !playing && settings::quick_chat_host::fenced(ctx) {
+                    // The root's local editor is the only current recipient.
+                    // System/native branches above retain their existing gates.
+                    bp.queued.push(press);
+                    continue;
+                }
                 if press == Press::B { app.recording_ui.cancel_unconfirmed(); }
                 if focused && bp.active && bp.menu.as_mut().is_some_and(|m| m.capture_pad(press)) {
                     continue;
@@ -5389,11 +5414,15 @@ fn recording_uncovered(app: &SteamApp, bp: &BigPicture, app_id: u32, now: f64) -
 
 /// Screenshot authorization is the actual current public game scene, never
 /// just an AppID or cached recording metadata. No desktop or guest fallback.
-pub(crate) fn screenshot_route_identity(app: &SteamApp, now: f64) -> Option<crate::overlay::shot_route::Identity> {
+pub(crate) fn screenshot_route_identity(app: &SteamApp, ctx: &egui::Context) -> Option<crate::overlay::shot_route::Identity> {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let (owner, app_id, revision) = recording_identity(app)?;
+        let now = ctx.input(|i|i.time);
         if !client::ingame::parent_screenshot_allowed()
+            || ctx.viewport_id()!=egui::ViewportId::ROOT
+            || settings::quick_chat_host::private_surface(&app.bigpicture,ctx)
+            || input::menu_chords::modal_fenced(ctx)
             || !recording_uncovered(app, &app.bigpicture, app_id, now)
             || app.recording_ui.has_review()
             || app.recording_ui.awaiting_return()
@@ -5416,15 +5445,16 @@ pub(crate) fn screenshot_route_identity(app: &SteamApp, now: f64) -> Option<crat
         })
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    { let _ = (app, now); None }
+    { let _ = (app, ctx); None }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(crate) fn screenshot_route_scope(app: &SteamApp, now: f64,
+pub(crate) fn screenshot_route_scope(app: &SteamApp, ctx: &egui::Context,
     expected: crate::overlay::shot_route::Identity) -> Option<RecordingScope> {
     // Recheck actual ROOT authority (including current focus/private cover),
     // and pass its uncovered predicate; never turn metadata into consent.
-    let uncovered = screenshot_route_identity(app, now) == Some(expected)
+    let now = ctx.input(|i|i.time);
+    let uncovered = screenshot_route_identity(app, ctx) == Some(expected)
         && recording_uncovered(app, &app.bigpicture, expected.app, now);
     if !uncovered { return None; }
     crate::odin_sway::recording_scope::poll(expected.owner, expected.app,
@@ -7182,6 +7212,7 @@ impl BigPicture {
             || self.launch_dialog || self.shortcut_picker.is_some()
             || steam_ui::chrome::footer_cover_owns_input(self, ctx)
             || steam_ui::game_menus::private_beta_input_fenced(ctx)
+            || settings::quick_chat_host::fenced(ctx)
         {
             return (false, false);
         }
@@ -7553,6 +7584,12 @@ impl BigPicture {
         let _skin_frame_guard = SteamSkinFrameGuard::enter(self.is_steam_skin());
         cloud_conflict::sync_state(self, app, actions, ctx.cumulative_frame_nr());
         self.sync_modal_focus_arbitration();
+        let quick_chat_owned = settings::quick_chat_host::prepare_root(self,&app.state,app.demo,app.exiting,&ctx);
+        // The real view is on this stack, not app.bigpicture's temporary
+        // placeholder. Retire the worker before private rows can paint.
+        if settings::quick_chat_host::private_surface(self,&ctx) || input::menu_chords::modal_fenced(&ctx) {
+            crate::overlay::revoke_pending_screenshot();
+        }
         if let Some(msg) = self.pin_pending_toast.take() {
             self.apply_focus_event(focus_arbitrator::FocusEvent::ToastArrived);
             actions.push(Action::Toast(msg));
@@ -7591,6 +7628,12 @@ impl BigPicture {
                 && self.shortcut_picker.is_none() && !self.osk_open(),
         );
         if !self.launch_dialog && !conflict_open && !activate_open && !pin_open && exit_shortcut(&ctx) {
+            if settings::quick_chat_host::consume_exit(self,&ctx) {
+                self.queued.clear();
+                self.pointer_hint=None;
+                ctx.request_repaint();
+                return;
+            }
             if self.menu.is_none() && self.quick_access.is_none() && self.game_gear_menu.is_none()
                 && self.library_filter_drawer.is_none() && !self.guide_chord_sheet
                 && self.shortcut_picker.is_none() && !self.is_lock_screen_active()
@@ -7616,6 +7659,7 @@ impl BigPicture {
         let preview_visit=(self.page()==Page::Settings && self.settings.section==settings::APPEARANCE)
             .then_some(self.page_focus_epoch);
         if self.startup_movie.prepare(app,&ctx,movie_safe,preview_visit) {
+            settings::quick_chat_host::retire_for_cover(self,&ctx);
             let mut cancel=false;
             if ctx.current_pass_index()==0 && !ctx.will_discard() {
                 let presses=self.drain_pad_and_keys(&ctx,false);
@@ -7725,7 +7769,8 @@ impl BigPicture {
         let activate_typing = activate_open && !self.activate_product.is_busy();
         // The private editor owns its own OskState. Never advertise it as the
         // shared OSK or send its events through split_osk_field.
-        let private_beta_fenced = steam_ui::game_menus::private_beta_input_fenced(&ctx);
+        let private_beta_fenced = steam_ui::game_menus::private_beta_input_fenced(&ctx)
+            || settings::quick_chat_host::fenced(&ctx);
         let typing = !private_beta_fenced && if activate_open {
             activate_typing && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         } else {
@@ -7848,6 +7893,38 @@ impl BigPicture {
                 },
             )
         };
+        // The shortcut editor is a ROOT-only Settings visit. Quick-chat's
+        // actual private-surface/closed-input fence, PIN, OSK, existing text
+        // owners and game/launch state win over all launcher hotkeys.
+        use input::menu_chords as menu_keys;
+        #[cfg(target_os = "linux")]
+        let menu_web_normal = matches!(&web_route, quick_access::web_input_guard::KeyboardRouteMode::Normal);
+        #[cfg(not(target_os = "linux"))]
+        let menu_web_normal = true;
+        let menu_owner = (self.active && self.is_steam_skin() && !self.in_game()
+            && !app.demo && !app.exiting && app.state.playing.is_none() && app.state.launching.is_none()
+            && handoff::focused(&ctx) && ctx.viewport_id() == egui::ViewportId::ROOT
+            && !pin_open && !conflict_open && !activate_open && !self.launch_dialog
+            && !self.is_lock_screen_active() && !self.guide_chord_sheet
+            && !quick_chat_owned && !settings::quick_chat_host::private_surface(self,&ctx)
+            && !private_beta_fenced && !private_beta_owned && !family_owns_input
+            && !embedded_typing && !typing && !self.osk_open()
+            && !restoring_running_controller && menu_web_normal)
+            .then(|| crate::app::ScreenshotUiScope::current(&app.state)).flatten();
+        let menu_edit_scope = menu_owner.filter(|_| !drawer_open && page == Page::Settings
+            && self.settings.section == settings::OVERLAY)
+            .map(|owner| menu_keys::EditScope {owner,visit:self.page_focus_epoch,
+                opened:self.page_since.to_bits(),viewport:ctx.viewport_id()});
+        let menu_editor = menu_keys::retain_draft(&ctx,menu_edit_scope);
+        let menu_fenced = menu_keys::modal_fenced(&ctx);
+        let menu_shortcut = if !menu_fenced && !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{pressed:true,..})))
+            && let Some(owner) = menu_owner
+        {
+            let view = app.prefs.menu_chord_view(Some(owner));
+            menu_keys::take_press(&ctx,&view.pair,true)
+                .filter(|_|self.queued.is_empty() && self.pointer_hint.is_none())
+        } else { None };
         // Capture provenance before drain_presses appends synthesized footer
         // pointer_hint. An aged/held Enter, footer click, multi-edge batch
         // or newly navigated row cannot become a fresh controller consent.
@@ -7858,11 +7935,27 @@ impl BigPicture {
         // Require a B already in the real pad queue, not a synthesized hint.
         let physical_note_back = self.queued.iter().any(|p| *p == Press::B);
         let raw_recording_a = raw_a_count == 1 && self.pointer_hint.is_none()
-            && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input;
+            && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input && !menu_fenced;
         let mut presses = if pin_open {
             // A new mandatory challenge covers the old launch/editor as well:
             // its keyboard confirm and Back are routed solely to the PIN.
             self.drain_pad_and_keys(&ctx, false)
+        } else if menu_fenced && !quick_chat_owned && !settings::quick_chat_host::private_surface(self,&ctx)
+            && !family_owns_input && !embedded_typing && !self.launch_dialog
+        {
+            if menu_editor {
+                if self.queued.iter().any(|p|*p==Press::B) {
+                    menu_keys::queue_draft_pad(&ctx,menu_keys::DraftEdge::Cancel);
+                } else if self.queued.as_slice()==[Press::A] && self.pointer_hint.is_none() {
+                    menu_keys::queue_draft_pad(&ctx,menu_keys::DraftEdge::Confirm);
+                }
+            }
+            // The modal consumes raw keyboard locally on its actual draw.
+            // Do not convert an editor's input/pointer hint into a lower page action.
+            self.queued.clear();
+            self.pointer_hint=None;
+            self.focus.pause_frame();
+            Vec::new()
         } else if family_owns_input || embedded_typing || self.launch_dialog {
             self.drain_presses(Vec::new(), now)
         } else {
@@ -7879,13 +7972,22 @@ impl BigPicture {
                     p
                 }
                 quick_access::web_input_guard::KeyboardRouteMode::Normal => {
-                    self.drain_pad_and_keys(&ctx, typing || private_beta_owned)
+                    self.drain_pad_and_keys(&ctx, typing || private_beta_owned || quick_chat_owned)
                 }
             };
             #[cfg(not(target_os = "linux"))]
-            let presses = self.drain_pad_and_keys(&ctx, typing || private_beta_owned);
+            let presses = self.drain_pad_and_keys(&ctx, typing || private_beta_owned || quick_chat_owned);
             presses
         };
+        if let Some(shortcut)=menu_shortcut {
+            presses.insert(0,(shortcut,true));
+            self.device=Device::Keyboard;
+            self.flash=Some((shortcut,now));
+        }
+        settings::quick_chat_host::route_root(self,&ctx,&mut presses);
+        if settings::quick_chat_host::private_surface(self,&ctx) {
+            presses.retain(|(press,_)|!matches!(press,Press::Screenshot|Press::SaveClip));
+        }
         if restoring_running_controller {
             // No old child input may be replayed into the fresh drawer.
             presses.clear();
@@ -8041,7 +8143,8 @@ impl BigPicture {
         }
         let reader_frame_covered = reader_page && reader_frame_marked(&ctx, "covered");
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if !reader_frame_covered && self.is_steam_skin() && !self.in_game_normal_play()
+        if !reader_frame_covered && !settings::quick_chat_host::fenced(&ctx)
+            && self.is_steam_skin() && !self.in_game_normal_play()
             && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open
             && !self.launch_dialog && !self.guide_chord_sheet && self.shortcut_picker.is_none()
             && !self.launch_modal_owns_input() && !app.exiting && !app.demo
@@ -8472,10 +8575,14 @@ impl BigPicture {
                         nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                     }
                     Press::Screenshot => {
-                        app.overlay.request_screenshot();
+                        if !settings::quick_chat_host::private_surface(self,&ctx) {
+                            app.overlay.request_screenshot();
+                        }
                     }
                     Press::SaveClip => {
-                        trigger_save_clip(app, now);
+                        if !settings::quick_chat_host::private_surface(self,&ctx) {
+                            trigger_save_clip(app, now);
+                        }
                     }
                 }
             }
@@ -8937,6 +9044,7 @@ impl BigPicture {
         overlay_blocks_bg |= settings::settings_dropdown_visible(self);
         if let Some((start,live))=top_paint {
             if overlay_blocks_bg || !self.active || self.launch_dialog
+                || settings::quick_chat_host::private_surface(self,&ctx)
                 || !self.page_focus_frame_current(&painted_page,painted_focus_epoch) {
                 // A draw-time navigation or new cover retires old visuals.
                 ctx.graphics_mut(|g| {
@@ -8987,6 +9095,7 @@ impl BigPicture {
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
         if !self.news_body_unavailable && !drawer_open && !view_layout_transition && !reader_frame_covered
             && !steam_ui::game_menus::private_beta_input_fenced(&ctx)
+            && !settings::quick_chat_host::fenced(&ctx)
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
         {
             let page_has_own_scroll = matches!(self.page(), Page::Settings | Page::ProfileEdit);
@@ -9055,6 +9164,7 @@ impl BigPicture {
             let scope = root_caret_scope.filter(|scope| draw_header
                 && !view_layout_transition && !view_layout_live && !f.app.demo && !f.app.exiting
                 && !steam_ui::game_menus::private_beta_input_fenced(&ctx)
+                && !settings::quick_chat_host::fenced(&ctx)
                 && !ctx.will_discard() && handoff::focused(&ctx)
                 && self.ordinary_launcher_caret_scope(&f.app.state, &page,
                     input_page_epoch, caret_owner_login) == Some(*scope));
@@ -9064,7 +9174,9 @@ impl BigPicture {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
             if overlay_blocks_bg {
                 bar_ui.disable();
-            } else if restoring_controller_parent || top_input.pointer || steam_ui::game_menus::private_beta_input_fenced(&ctx) {
+            } else if restoring_controller_parent || top_input.pointer
+                || steam_ui::game_menus::private_beta_input_fenced(&ctx)
+                || settings::quick_chat_host::fenced(&ctx) {
                 // A held pointer can cross into the stationary chrome; do not
                 // turn its release into a fresh navigation action there.
                 disable_top_level_ui(&mut bar_ui);
@@ -9323,7 +9435,8 @@ impl BigPicture {
                 edit.seal(owner, id, epoch, saved);
             }
         }
-        let private_beta_fenced = steam_ui::game_menus::private_beta_input_fenced(&ctx);
+        let private_beta_fenced = steam_ui::game_menus::private_beta_input_fenced(&ctx)
+            || settings::quick_chat_host::fenced(&ctx);
         if !private_beta_fenced && !drawer_open && !self.cloud_conflict.is_open()
             && !self.pin_modal_open() && !self.launch_dialog && self.osk_open() {
             let status_keyboard = !self.activate_product.is_open() && self.status_editing_for(&self.page());
