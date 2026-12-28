@@ -1451,6 +1451,57 @@ mod w20_shortcut_import_tests {
     }
 
     #[test]
+    fn w50_m4_program_return_context_lock_preserves_exact_visit() {
+        let ctx = egui::Context::default();
+        let other = egui::Context::default();
+        let slot = library_return_slot(&ctx);
+        let other_slot = library_return_slot(&other);
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.tab = Tab::Library;
+        bp.steam_library_tab = super::super::steam_ui::library::LibraryTab::NonSteam;
+        bp.page_since = 5.0;
+        bp.page_focus_epoch = 14;
+        let mut scope = scope();
+        scope.parent.visit = bp.page_since.to_bits();
+        scope.viewport = ctx.viewport_id();
+        let session = (11, scope.login);
+        let created = Id::new("w50-created-program");
+        let make_picker = || {
+            let mut picker = Picker::new(scope.parent.owner, vec![], "old query".into());
+            picker.write_session = Some(session);
+            let mut scroll = super::super::focus::Scroller::default();
+            scroll.pos = 670.0;
+            scroll.target = 704.0;
+            picker.create_program = Some(CreateProgram {
+                ctx: ctx.clone(),
+                parent: Some(CreateProgramParent { scope, scroll }),
+                ..Default::default()
+            });
+            picker
+        };
+        // Invoke the actual completion path, not a separate model of its stamp.
+        finish_create_program(&mut bp, make_picker(), Some(created));
+        let saved = ctx.data(|d| d.get_temp::<LibraryImportReturn>(slot)).unwrap();
+        assert!(saved.belongs_to(Some(scope), session));
+        assert!(matches!(saved.origin, LibraryShortcutReturnOrigin::Program {
+            created: Some(key), session: actual
+        } if key == created && actual == session));
+        assert_eq!((saved.query.as_str(), saved.scroll.pos, saved.scroll.target),
+            ("old query", 670.0, 704.0));
+        assert!(other.data(|d| d.get_temp::<LibraryImportReturn>(other_slot)).is_none());
+        ctx.data_mut(|d| d.remove::<LibraryImportReturn>(slot));
+        finish_create_program(&mut bp, make_picker(), None);
+        let cancelled = ctx.data(|d| d.get_temp::<LibraryImportReturn>(slot)).unwrap();
+        assert!(matches!(cancelled.origin,
+            LibraryShortcutReturnOrigin::Program { created: None, session: actual } if actual == session));
+        ctx.data_mut(|d| d.remove::<LibraryImportReturn>(slot));
+        bp.page_focus_epoch += 1;
+        finish_create_program(&mut bp, make_picker(), Some(created));
+        assert!(ctx.data(|d| d.get_temp::<LibraryImportReturn>(slot)).is_none());
+    }
+
+    #[test]
     fn w20_shortcut_import_action_and_return_reject_other_login_visit_and_revision() {
         let scope = scope();
         let key = ImportSourceKey::of(&shortcut(4, "/synthetic/expected"));
@@ -1872,7 +1923,10 @@ fn finish_create_program(bp: &mut BigPicture, mut picker: Picker, created: Optio
         && parent.scope.parent.visit == bp.page_since.to_bits()
         && parent.scope.parent.epoch == bp.page_focus_epoch
     {
-        draft.ctx.data_mut(|data| data.insert_temp(library_return_slot(&draft.ctx), LibraryImportReturn {
+        // The viewport lookup also takes the Context lock. Resolve it before
+        // acquiring data_mut, exactly as the import-picker return does.
+        let slot = library_return_slot(&draft.ctx);
+        draft.ctx.data_mut(|data| data.insert_temp(slot, LibraryImportReturn {
             scope: parent.scope, origin: LibraryShortcutReturnOrigin::Program { created, session },
             query: picker.previous_query, scroll: parent.scroll,
         }));
