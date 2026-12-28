@@ -2142,6 +2142,7 @@ pub(in crate::bigpicture) struct SettingsAudioSnapshot {
     pub(in crate::bigpicture) nodes: Vec<SettingsAudioNode>,
     // None is unobserved, not "there are no captures".
     pub(in crate::bigpicture) captures_idle: Option<bool>,
+    pub(in crate::bigpicture) policy: Option<SettingsRoutePolicy>,
 }
 
 impl SettingsAudioSnapshot {
@@ -2243,12 +2244,130 @@ pub(in crate::bigpicture) fn settings_audio_nodes(
     Some(result)
 }
 
+// A physical default reported by Pulse is not a configured preference. Bind the
+// policy to the native socket, core, manager and metadata object generations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) struct SettingsRoutePolicy {
+    pub(in crate::bigpicture) socket: (u64, u64),
+    authority: (u64, u64, u64),
+    pub(in crate::bigpicture) configured: [Option<String>; 2],
+    endpoints: Vec<(SettingsAudioKind, String, u64)>,
+}
+
+impl SettingsRoutePolicy {
+    pub(in crate::bigpicture) fn index(kind: SettingsAudioKind) -> Option<usize> {
+        match kind { SettingsAudioKind::Output => Some(0), SettingsAudioKind::Input => Some(1), _ => None }
+    }
+
+    pub(in crate::bigpicture) fn includes(&self, target: &SettingsAudioTarget) -> bool {
+        target.serial > 0 && !target.name.is_empty() &&
+            self.endpoints.iter().filter(|(k, n, _)| *k == target.kind && n == &target.name)
+                .map(|(_, _, s)| *s).eq(std::iter::once(target.serial))
+    }
+
+    fn pin_receipt(&self, after: &Self, target: &SettingsAudioTarget) -> bool {
+        let Some(i) = Self::index(target.kind) else { return false; };
+        self.socket == after.socket && self.authority == after.authority
+            && self.includes(target) && after.includes(target)
+            && after.configured[i].as_deref() == Some(target.name.as_str())
+            && self.configured[1-i] == after.configured[1-i]
+    }
+}
+
+// wpctl status -n is already used by the native host. Only its explicitly
+// identified, completely decoded configuration section can witness an empty
+// preference. An absent/renamed/truncated section is NOT the automatic state.
+#[cfg(any(target_os = "linux", test))]
+fn configured_status(raw: &str) -> Option<[Option<String>; 2]> {
+    if raw.len() > 1024 * 1024 { return None; }
+    let mut values = [None, None];
+    let mut settings = false;
+    let mut section = false;
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_start_matches(|c: char| c.is_whitespace() || "│├└─|".contains(c)).trim_end();
+        if line == "Settings" {
+            if settings { return None; }
+            settings = true;
+        } else if settings && line == "Default Configured Devices:" {
+            if section { return None; }
+            section = true;
+        } else if section && !line.is_empty() {
+            let (slot, rest) = line.split_once('.')?;
+            slot.trim().parse::<u32>().ok()?;
+            let mut fields = rest.split_whitespace();
+            let class = fields.next()?;
+            let name = fields.next()?;
+            if fields.next().is_some() || name.starts_with(['-', '@']) || name.chars().any(char::is_control) { return None; }
+            let i = match class { "Audio/Sink" => 0, "Audio/Source" => 1, "Video/Source" => continue, _ => return None };
+            if values[i].replace(name.to_string()).is_some() { return None; }
+        }
+    }
+    section.then_some(values)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(in crate::bigpicture) fn settings_route_policy(
+    dump: &[u8], status: &str, socket: (u64,u64), pulse: &SettingsAudioSnapshot,
+) -> Option<SettingsRoutePolicy> {
+    use SettingsAudioKind::{Input, Output};
+    use serde_json::Value;
+    if dump.len() > 4 * 1024 * 1024 { return None; }
+    let rows: Vec<Value> = serde_json::from_slice(dump).ok()?;
+    fn unique(mut xs: Vec<&serde_json::Value>) -> Option<&serde_json::Value> { (xs.len() == 1).then(|| xs.pop().unwrap()) }
+    let core = unique(rows.iter().filter(|v| v["type"] == "PipeWire:Interface:Core" && v["id"] == 0).collect())?;
+    let cookie = settings_audio_serial(&core["info"]["cookie"])?;
+    let metadata = unique(rows.iter().filter(|v| v["type"] == "PipeWire:Interface:Metadata"
+        && (v["props"]["metadata.name"] == "default" || v["info"]["props"]["metadata.name"] == "default")).collect())?;
+    let mp = metadata.get("props").or_else(||metadata["info"].get("props"))?;
+    let meta_serial = settings_audio_serial(&mp["object.serial"])?;
+    let owner = settings_audio_serial(&mp["client.id"])?;
+    let manager = unique(rows.iter().filter(|v| v["type"] == "PipeWire:Interface:Client"
+        && v["id"].as_u64() == Some(owner) && v["info"]["props"]["application.process.binary"] == "wireplumber").collect())?;
+    let manager_serial = settings_audio_serial(&manager["info"]["props"]["object.serial"])?;
+    let mut endpoints = vec![];
+    for v in rows.iter().filter(|v| v["type"] == "PipeWire:Interface:Node") {
+        let p = &v["info"]["props"];
+        let kind = match p["media.class"].as_str() { Some("Audio/Sink") => Output, Some("Audio/Source") => Input, _ => continue };
+        let (Some(name), Some(serial)) = (p["node.name"].as_str(), settings_audio_serial(&p["object.serial"])) else { continue; };
+        if name.is_empty() || name.chars().any(char::is_control) || name.ends_with(".monitor") { continue; }
+        endpoints.push((kind, name.to_owned(), serial));
+    }
+    endpoints.sort_by(|a,b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+    let mut resolved = [None, None];
+    let mut configured = [None, None];
+    for item in metadata.get("metadata")?.as_array()? {
+        if item["subject"] != 0 { continue; }
+        let dst = match item["key"].as_str()? {
+            "default.audio.sink" => &mut resolved[0], "default.audio.source" => &mut resolved[1],
+            "default.configured.audio.sink" => &mut configured[0], "default.configured.audio.source" => &mut configured[1],
+            _ => continue,
+        };
+        let val = &item["value"];
+        let decoded: Value;
+        let name = if let Some(json) = val.as_str() {
+            decoded = serde_json::from_str(json).ok()?; decoded["name"].as_str()?
+        } else { val["name"].as_str()? };
+        if name.trim().is_empty() || dst.replace(name.to_owned()).is_some() { return None; }
+    }
+    if configured != configured_status(status)? { return None; }
+    let result = SettingsRoutePolicy { socket, authority:(cookie, manager_serial, meta_serial), configured, endpoints };
+    for (i, kind) in [Output, Input].into_iter().enumerate() {
+        match (resolved[i].as_deref(), pulse.current(kind)) {
+            (Some(name), Some(node)) if name == node.target.name && result.includes(&node.target) => (),
+            (None, None) => (),
+            _ => return None,
+        }
+    }
+    Some(result)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::bigpicture) enum SettingsAudioEdit {
     Gain { was: u8, to: u8, muted: bool },
     // An already-muted input cannot be unmuted by this Settings surface.
     Mute { was: bool, to: bool },
     Route { previous: Option<SettingsAudioTarget> },
+    Pin { previous: Option<SettingsAudioTarget>, policy: SettingsRoutePolicy, ceiling: u8, input_mute: Option<bool> },
     Profile { was: String, to: String },
 }
 
@@ -2289,9 +2408,16 @@ impl SettingsAudioRequest {
                 let verb = if kind == Input { "set-source-mute" } else { "set-sink-input-mute" };
                 vec![verb.to_owned(), index, if *to { "1" } else { "0" }.to_owned()]
             }
-            (Route { previous }, kind @ (Output | Input))
+            (Route { previous } | Pin { previous, .. }, kind @ (Output | Input))
                 if previous.as_ref() == snapshot.current(kind).map(|row| &row.target)
-                    && !row.is_default && !row.target.name.is_empty()
+                    && match &self.edit {
+                        Pin { policy, ceiling, input_mute, .. } => snapshot.policy.as_ref() == Some(policy)
+                            && previous.as_ref().is_some_and(|p| policy.includes(p)) && policy.includes(&row.target)
+                            && policy.configured[SettingsRoutePolicy::index(kind)?].as_deref() != Some(row.target.name.as_str())
+                            && (kind != Input || input_mute.is_some() && row.mute == *input_mute)
+                            && (kind != Output || row.volume.is_some_and(|v| v <= *ceiling)),
+                        _ => !row.is_default,
+                    } && !row.target.name.is_empty()
                     && (kind == Output || snapshot.captures_idle == Some(true)
                         && (row.mute == Some(true) || (row.mute == Some(false)
                             && snapshot.current(Input).and_then(|previous| previous.mute) == Some(false)))) =>
@@ -2324,6 +2450,11 @@ impl SettingsAudioRequest {
                 && (self.target.kind == SettingsAudioKind::Stream || row.is_default),
             SettingsAudioEdit::Mute { to, .. } => row.mute == Some(*to)
                 && (self.target.kind == SettingsAudioKind::Stream || row.is_default),
+            SettingsAudioEdit::Pin { policy, ceiling, input_mute, .. } => row.is_default
+                && snapshot.current(self.target.kind).is_some_and(|node| node.target == self.target)
+                && snapshot.policy.as_ref().is_some_and(|after| policy.pin_receipt(after, &row.target))
+                && (self.target.kind != SettingsAudioKind::Input || snapshot.captures_idle == Some(true) && input_mute.is_some() && row.mute == *input_mute)
+                && (self.target.kind != SettingsAudioKind::Output || row.volume.is_some_and(|v| v <= *ceiling)),
             SettingsAudioEdit::Route { .. } => row.is_default
                 && snapshot.current(self.target.kind).is_some_and(|node| node.target == self.target),
             SettingsAudioEdit::Profile { to, .. } => row.active_profile.as_ref() == Some(to),
@@ -2345,7 +2476,49 @@ mod w13_settings_audio_receipts {
             "properties":{{"object.serial":"{serial}"}}}}]"#);
         SettingsAudioSnapshot { server: server(cookie), nodes: settings_audio_nodes(
             &raw, SettingsAudioKind::Input, server(cookie), Some("same_input"),
-        ).unwrap(), captures_idle: Some(true) }
+        ).unwrap(), captures_idle: Some(true), policy: None }
+    }
+
+    #[test]
+    fn w40_same_endpoint_pin_requires_policy_transition_and_same_native_instance() {
+        use serde_json::json;
+        let make = |pin: bool, serial: u64, cookie: u64| {
+            let mut snap = capture(1, serial, "30%");
+            let mut meta = vec![json!({"subject":0, "key":"default.audio.source","value":{"name":"same_input"}})];
+            let status = if pin {
+                meta.push(json!({"subject":0,"key":"default.configured.audio.source","value":{"name":"same_input"}}));
+                "Settings\n └─ Default Configured Devices:\n 1. Audio/Source same_input"
+            } else { "Settings\n └─ Default Configured Devices:" };
+            let raw = json!([
+                {"type":"PipeWire:Interface:Core","id":0,"info":{"cookie":cookie}},
+                {"type":"PipeWire:Interface:Client","id":8,"info":{"props":{"object.serial":20,"application.process.binary":"wireplumber"}}},
+                {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default","object.serial":21,"client.id":"8"},"metadata":meta},
+                {"type":"PipeWire:Interface:Node","info":{"props":{"node.name":"same_input","object.serial":serial,"media.class":"Audio/Source"}}}
+            ]).to_string();
+            assert!(settings_route_policy(raw.as_bytes(), "Settings", (2,3), &snap).is_none());
+            snap.policy = settings_route_policy(raw.as_bytes(), status, (2,3), &snap);
+            snap
+        };
+        let plain = make(false, 41, 501);
+        let target = plain.nodes[0].target.clone();
+        let pin = SettingsAudioRequest { target: target.clone(), edit: SettingsAudioEdit::Pin {
+            previous: Some(target), policy: plain.policy.clone().unwrap(), ceiling: 100, input_mute: Some(true),
+        }};
+        assert_eq!(pin.command_if_fresh(&plain).unwrap(), ["set-default-source", "same_input"]);
+        assert!(!pin.confirmed(&plain)); // Identical physical source, still Auto.
+        let mut applied = make(true, 41, 501);
+        assert!(pin.confirmed(&applied));
+        assert!(pin.command_if_fresh(&applied).is_none());
+        assert!(!pin.confirmed(&make(true, 42, 501))); // Replaced object, same name.
+        assert!(!pin.confirmed(&make(true, 41, 502))); // Superseded native core.
+        applied.policy.as_mut().unwrap().configured[0] = Some("different-sink".into());
+        assert!(!pin.confirmed(&applied)); // Other direction changed.
+        let mut busy = plain.clone();
+        busy.captures_idle = None;
+        assert!(pin.command_if_fresh(&busy).is_none());
+        let mut unknown = plain;
+        unknown.policy = None;
+        assert!(pin.command_if_fresh(&unknown).is_none());
     }
 
     #[test]
@@ -2385,7 +2558,7 @@ mod w13_settings_audio_receipts {
         let peer = server(1);
         let mut snap = SettingsAudioSnapshot {
             server: peer, nodes: settings_audio_nodes(listed, SettingsAudioKind::Input, peer, Some("left")).unwrap(),
-            captures_idle: Some(true),
+            captures_idle: Some(true), policy: None,
         };
         assert_eq!(snap.nodes.len(), 2);
         let request = SettingsAudioRequest {
