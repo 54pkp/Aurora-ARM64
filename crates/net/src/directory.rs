@@ -3,6 +3,7 @@
 use crate::connection::ProxyResolution;
 use crate::{Error, Result};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,58 @@ struct Server {
     kind: String,
 }
 
+// Preserve actual discovered endpoint spelling/order. Normalize only the
+// identity used to eliminate duplicate dials (DNS case, IPv6 spelling, numeric
+// port). Do not rewrite or synthesize any endpoint for Connection::connect.
+fn endpoint_key(endpoint: &str) -> Option<String> {
+    if endpoint.is_empty() || endpoint.len() > 260 || !endpoint.is_ascii()
+        || endpoint.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()
+            || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b'%')) {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = endpoint.strip_prefix('[') {
+        let (ip, suffix) = rest.split_once(']')?;
+        let ip = ip.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if suffix.is_empty() { None } else { Some(suffix.strip_prefix(':')?) };
+        (format!("[{ip}]"), port)
+    } else {
+        let (host, port) = match endpoint.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (endpoint, None),
+        };
+        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            (ip.to_string(), port)
+        } else {
+            let name = host.strip_suffix('.').unwrap_or(host);
+            // Reject ambiguous numeric authorities and malformed DNS labels.
+            // Preserve a legitimate trailing root dot in the actual TLS name.
+            if name.is_empty() || name.len() > 253
+                || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                || !name.split('.').all(|label| !label.is_empty() && label.len() <= 63
+                    && label.as_bytes()[0].is_ascii_alphanumeric()
+                    && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+                return None;
+            }
+            (host.to_ascii_lowercase(), port)
+        }
+    };
+    let port = match port {
+        // Direct WSS has a default port, but CONNECT sends the original
+        // authority. Do not equate an implicit port with an explicit 443
+        // or rewrite either: that could discard the usable proxy authority.
+        None => return Some(host),
+        Some(p) if !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) =>
+            p.parse::<u16>().ok().filter(|n| *n != 0)?,
+        _ => return None,
+    };
+    Some(format!("{host}:{port}"))
+}
+fn distinct_endpoints(list: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    list.into_iter().filter(|host| endpoint_key(host).is_some_and(|key| seen.insert(key))).collect()
+}
+
 // The directory is public, not account-specific. Coalesce cold boot and wake
 // bursts; keep a briefly stale *successful* list on network failure. Never let
 // a failed lookup extend the age of last-known-good endpoints.
@@ -100,7 +153,9 @@ impl DirectoryCache {
         self.retry_at.filter(|&at| now < at).map(|_| self.usable(now))
     }
     fn finish(&mut self, now: Instant, list: Option<Vec<String>>) -> Result<Vec<String>> {
-        if let Some(list) = list.filter(|l| !l.is_empty()) {
+        // An all-invalid discovery is a failure, not a new successful cache
+        // entry; it cannot renew last-good age or suppress fallback.
+        if let Some(list) = list.map(distinct_endpoints).filter(|l| !l.is_empty()) {
             self.last_good = Some((now, list));
             self.retry_at = Some(now + SUCCESS_TTL);
         } else {
@@ -176,10 +231,74 @@ pub async fn websocket_servers() -> Result<Vec<String>> {
 }
 
 fn fallback() -> Result<Vec<String>> {
-    if FALLBACK.is_empty() {
-        return Err(Error::NoServers);
+    let list = distinct_endpoints(FALLBACK.iter().map(|s| s.to_string()).collect());
+    if list.is_empty() { Err(Error::NoServers) } else { Ok(list) }
+}
+
+/// The previous transport race already had this hard four-candidate budget.
+/// Selection only happens when the existing login/reconnect flow calls us.
+pub const MAX_CM_DIALS: usize = 4;
+
+#[derive(Default)]
+struct RoundOrder {
+    exhausted: HashSet<String>,
+    sequence: u64,
+    current: Option<u64>,
+}
+
+/// A bounded batch borrowed from discovery. There are no network operations
+/// on completion or drop. A canceled/abandoned round is not exhausted, and a
+/// late completion can never mutate a newer round's selection.
+pub struct CmConnectRound {
+    sequence: u64,
+    endpoints: Vec<String>,
+    keys: Vec<String>,
+}
+impl CmConnectRound {
+    pub fn endpoints(&self) -> &[String] { &self.endpoints }
+    /// Only after the existing transport race truly returned. A success
+    /// restores best-first discovery for the next independent connection;
+    /// login is deliberately outside this ranking/transport helper.
+    pub fn complete(self, success: bool) {
+        ROUND_ORDER.lock().unwrap_or_else(|e| e.into_inner()).complete(&self, success);
     }
-    Ok(FALLBACK.iter().map(|s| s.to_string()).collect())
+}
+impl RoundOrder {
+    fn begin(&mut self, list: Vec<String>) -> Result<CmConnectRound> {
+        let candidates: Vec<_> = distinct_endpoints(list).into_iter()
+            .filter_map(|endpoint| endpoint_key(&endpoint).map(|key| (key, endpoint))).collect();
+        if candidates.is_empty() { return Err(Error::NoServers); }
+        // Keep progress across unchanged/reordered successful/briefly stale
+        // cache lists; removed candidates never survive into a later list.
+        let known: HashSet<&str> = candidates.iter().map(|(key, _)| key.as_str()).collect();
+        self.exhausted.retain(|key| known.contains(key.as_str()));
+        drop(known);
+        if candidates.iter().all(|(key, _)| self.exhausted.contains(key)) {
+            self.exhausted.clear();
+        }
+        self.sequence = self.sequence.checked_add(1).ok_or(Error::NoServers)?;
+        self.current = Some(self.sequence);
+        let (keys, endpoints) = candidates.into_iter().filter(|(key, _)| !self.exhausted.contains(key))
+            .take(MAX_CM_DIALS).unzip();
+        // A short tail is one finite round; do not wrap to already failed
+        // endpoints until the next existing connect request.
+        Ok(CmConnectRound { sequence: self.sequence, endpoints, keys })
+    }
+
+    fn complete(&mut self, round: &CmConnectRound, success: bool) {
+        if self.current != Some(round.sequence) { return; }
+        self.current = None;
+        if success { self.exhausted.clear(); }
+        else { self.exhausted.extend(round.keys.iter().cloned()); }
+    }
+}
+static ROUND_ORDER: LazyLock<Mutex<RoundOrder>> = LazyLock::new(|| Mutex::new(RoundOrder::default()));
+
+/// Discover exactly as before, then choose one bounded group for the existing
+/// transport race. Never start retries, login or a background task here.
+pub async fn websocket_connect_round() -> Result<CmConnectRound> {
+    let list = websocket_servers().await?;
+    ROUND_ORDER.lock().unwrap_or_else(|e| e.into_inner()).begin(list)
 }
 
 #[cfg(test)]
@@ -187,6 +306,84 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn fixtures(names: &[&str]) -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() }
+
+    #[test]
+    fn w42_cm_directory_preserves_first_authority_and_filters_only_malformed_duplicates() {
+        let original = fixtures(&["B.test:443", "b.test:0443", "a.test", "a.test:443",
+            "[2001:db8::1]:443", "[2001:0db8:0:0:0:0:0:1]:443", "other.test:27017",
+            "", "bad host:443", "https://not-a-host.test", "user@host.test:443",
+            "host.test:0", "host.test:70000", "host.test:bad", "host.test:",
+            "host.test:443/path", "[broken]:443", "1.2.3:443"]);
+        assert_eq!(distinct_endpoints(original), fixtures(&["B.test:443", "a.test", "a.test:443",
+            "[2001:db8::1]:443", "other.test:27017"]));
+    }
+
+    #[test]
+    fn w42_cm_exhausted_rounds_reach_new_candidates_across_cache_refresh_and_reorder() {
+        let now = Instant::now();
+        let mut cache = DirectoryCache::default();
+        let initial = fixtures(&["a.test:443", "A.test:443", "b.test:443", "bad:0",
+            "c.test:443", "d.test:443", "e.test:443", "f.test:443"]);
+        let mut order = RoundOrder::default();
+        let first = order.begin(cache.finish(now, Some(initial)).unwrap()).unwrap();
+        assert_eq!(first.endpoints(), fixtures(&["a.test:443", "b.test:443", "c.test:443", "d.test:443"]));
+        order.complete(&first, false);
+        let cached = cache.cached(now + Duration::from_secs(1)).unwrap().unwrap();
+        let tail = order.begin(cached).unwrap();
+        assert_eq!(tail.endpoints(), fixtures(&["e.test:443", "f.test:443"]));
+        // A new begin (e.g. after cancel) has not exhausted either candidate.
+        let refreshed = fixtures(&["b.test:443", "a.test:443", "f.test:443", "g.test:443",
+            "c.test:443", "d.test:443", "e.test:443"]);
+        let next = order.begin(cache.finish(now + SUCCESS_TTL, Some(refreshed)).unwrap()).unwrap();
+        assert_eq!(next.endpoints(), fixtures(&["f.test:443", "g.test:443", "e.test:443"]));
+        order.complete(&tail, false); // obsolete result cannot advance next
+        order.complete(&next, false);
+        let again = order.begin(cache.cached(now + SUCCESS_TTL + Duration::from_secs(1)).unwrap().unwrap()).unwrap();
+        assert_eq!(again.endpoints(), fixtures(&["b.test:443", "a.test:443", "f.test:443", "g.test:443"]));
+        order.complete(&again, true);
+        let after_success = order.begin(cache.cached(now + SUCCESS_TTL + Duration::from_secs(2)).unwrap().unwrap()).unwrap();
+        assert_eq!(after_success.endpoints(), again.endpoints());
+    }
+
+    #[test]
+    fn w42_cm_success_resets_ranking_but_cancel_does_not_exhaust_tail() {
+        let list = fixtures(&["a.test:443", "b.test:443", "c.test:443", "d.test:443", "e.test:443", "f.test:443"]);
+        let mut order = RoundOrder::default();
+        let first = order.begin(list.clone()).unwrap();
+        order.complete(&first, false);
+        let canceled = order.begin(list.clone()).unwrap();
+        let retry = order.begin(list.clone()).unwrap();
+        assert_eq!(retry.endpoints(), canceled.endpoints());
+        assert_eq!(retry.endpoints(), fixtures(&["e.test:443", "f.test:443"]));
+        order.complete(&canceled, false);
+        order.complete(&retry, true);
+        assert_eq!(order.begin(list).unwrap().endpoints(), first.endpoints());
+    }
+
+    #[test]
+    fn w42_cm_invalid_discovery_does_not_extend_last_good_or_synthesize_hosts() {
+        let now = Instant::now();
+        let mut cache = DirectoryCache::default();
+        let mut order = RoundOrder::default();
+        let initial = fixtures(&["a.test:443", "b.test:443", "c.test:443", "d.test:443", "e.test:443"]);
+        let r = order.begin(cache.finish(now, Some(initial.clone())).unwrap()).unwrap();
+        order.complete(&r, false);
+        let invalid = fixtures(&["a.test:0", "bad host", "u@host:443"]);
+        assert_eq!(cache.finish(now + SUCCESS_TTL, Some(invalid.clone())).unwrap(), initial);
+        assert_eq!(cache.retry_at, Some(now + SUCCESS_TTL + FAILURE_TTL));
+        let tail = order.begin(cache.cached(now + SUCCESS_TTL + Duration::from_secs(1)).unwrap().unwrap()).unwrap();
+        assert_eq!(tail.endpoints(), fixtures(&["e.test:443"]));
+        // After the original stale TTL only the unchanged built-in fallback is
+        // allowed. Returning late from a previously canceled wave cannot add it.
+        let fallback_round = order.begin(cache.finish(now + STALE_TTL, Some(invalid)).unwrap()).unwrap();
+        assert_eq!(fallback_round.endpoints(), fallback().unwrap());
+        order.complete(&tail, false);
+        let retry = order.begin(fallback().unwrap()).unwrap();
+        assert_eq!(retry.endpoints(), fallback_round.endpoints());
+        assert!(order.begin(Vec::new()).is_err());
+    }
 
     #[test]
     fn wave5_wake_bursts_reuse_good_hosts_and_recover_from_negative_cache() {

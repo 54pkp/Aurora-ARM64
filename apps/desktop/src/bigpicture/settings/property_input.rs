@@ -72,35 +72,73 @@ impl PropertyInputPolicy {
     }
 }
 
-/// Two pads with the same product name remain two pads. A repeated backend ID
-/// is one pad, while an empty/conflicting ID cannot prove a disconnection.
+/// Per-game status only: do not add a mapped runtime family for Valve pads.
+pub(in crate::bigpicture) const PROPERTY_INPUT_STEAM_INDEX: usize = PROPERTY_INPUT_FAMILIES.len();
+pub(in crate::bigpicture) const PROPERTY_INPUT_STATUS_LEN: usize = PROPERTY_INPUT_STEAM_INDEX + 1;
+
 pub(in crate::bigpicture) fn property_input_connections(
     observation: Option<&client::DetectionSnapshot>,
-) -> [Option<usize>; 4] {
+) -> [Option<usize>; PROPERTY_INPUT_FAMILIES.len()] {
+    let counts = property_input_status_counts(observation);
+    std::array::from_fn(|index| counts[index])
+}
+
+/// One aggregation for all rows prevents a known Steam pad also appearing in
+/// Generic. A provider's display name, virtual target or family bit is not a
+/// Steam hardware identity. Same-model pads need separate backend instances.
+pub(in crate::bigpicture) fn property_input_status_counts(
+    observation: Option<&client::DetectionSnapshot>,
+) -> [Option<usize>; PROPERTY_INPUT_STATUS_LEN] {
     let Some(snapshot) = observation.filter(|sample| !sample.backend.is_empty()) else {
-        return [None; 4];
+        return [None; PROPERTY_INPUT_STATUS_LEN];
     };
-    let mut counts = std::array::from_fn(|_| snapshot.note.is_none().then_some(0usize));
-    let mut seen: BTreeMap<&str, Option<usize>> = BTreeMap::new();
-    let mut ambiguous = [false; 4];
+    let steam = PROPERTY_INPUT_STEAM_INDEX;
+    let generic = PROPERTY_INPUT_FAMILIES.len() - 1;
+    let can_observe_steam = matches!(snapshot.backend, "SDL3" | "Linux evdev/js");
+    let complete = snapshot.note.is_none();
+    let mut counts = std::array::from_fn(|index| {
+        (complete && (index != steam || can_observe_steam)).then_some(0usize)
+    });
+    let mut ambiguous = [false; PROPERTY_INPUT_STATUS_LEN];
+    let mut seen: BTreeMap<&str, Option<(usize, u16, u16)>> = BTreeMap::new();
     for pad in &snapshot.controllers {
-        let Some(index) = PROPERTY_INPUT_FAMILIES.iter().position(|kind| *kind == pad.family) else {
-            continue;
+        let group = match (pad.vendor_id, pad.product_id) {
+            // First-generation Steam Controller USB and wireless input
+            // endpoints. The producer must report an actual input instance.
+            (0x28de, 0x1102 | 0x1142) if can_observe_steam && !pad.backend.is_empty() => Some(steam),
+            // Virtual/streaming pad and Deck IDs shared by emulated targets.
+            // A physical Deck cannot be proven by that pair alone.
+            (0x28de, 0x11ff | 0x1205 | 0x1206 | 0x12f0) => continue,
+            (0x28de, _) => None,
+            (0, _) | (_, 0) if pad.family == client::ControllerFamily::Generic => None,
+            _ => PROPERTY_INPUT_FAMILIES.iter().position(|kind| *kind == pad.family),
         };
-        if pad.id.trim().is_empty() {
-            ambiguous[index] = true;
-        } else if let Some(previous) = seen.get_mut(pad.id.as_str()) {
-            if *previous != Some(index) {
-                if let Some(other) = previous.take() {
-                    ambiguous[other] = true;
-                }
+        let id = pad.id.trim();
+        if group.is_none() {
+            ambiguous[steam] = true;
+            ambiguous[generic] = true;
+        }
+        if id.is_empty() {
+            if let Some(index) = group {
                 ambiguous[index] = true;
             }
+            continue;
+        }
+        let identity = group.map(|index| (index, pad.vendor_id, pad.product_id));
+        if let Some(previous) = seen.get_mut(id) {
+            if *previous != identity {
+                if let Some((index, _, _)) = previous.take() {
+                    ambiguous[index] = true;
+                }
+                if let Some((index, _, _)) = identity {
+                    ambiguous[index] = true;
+                }
+            }
         } else {
-            seen.insert(pad.id.as_str(), Some(index));
+            seen.insert(id, identity);
         }
     }
-    for index in seen.values().flatten().copied() {
+    for (index, _, _) in seen.values().flatten().copied() {
         counts[index] = Some(counts[index].unwrap_or(0) + 1);
     }
     for (count, ambiguous) in counts.iter_mut().zip(ambiguous) {

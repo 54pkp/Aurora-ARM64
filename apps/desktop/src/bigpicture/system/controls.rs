@@ -431,7 +431,10 @@ pub struct Controls {
     pub wifi_detail: Option<WifiConnectionDetail>,
     pub(crate) wifi_network_details: Option<WifiNetworkDetails>,
     scoped_wifi_readback: Option<ScopedWifiReadback>,
+    /// Aggregate picker/serialization interlock, including discovery scans.
     pub wifi_busy: bool,
+    /// A queued or active association/profile mutation, not discovery/readback.
+    pub(super) wifi_change_pending: bool,
     pub wifi_status: Option<String>,
 }
 
@@ -489,8 +492,10 @@ impl Controls {
         self.qam_mixer_receipt.as_ref()
     }
 
+    /// Only a real write can retire the visible association while in flight.
+    /// Passive reads and discovery must preserve an independently fresh observation.
     pub(crate) fn wifi_read_pending(&self) -> bool {
-        self.wifi_busy || self.pending_wifi_radio
+        self.wifi_change_pending || self.pending_wifi_radio
     }
 
     pub(super) fn bluetooth_read_pending(&self) -> bool {
@@ -639,6 +644,12 @@ pub(crate) enum WifiRequest {
         uuid: String,
     },
     DisconnectActive,
+}
+
+impl WifiRequest {
+    fn changes_association(&self) -> bool {
+        !matches!(self, Self::Scan)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1704,7 +1715,14 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
         let wifi_fresh = || running() && queued.elapsed() < WIFI_JOB_DEADLINE;
         let preflight_at = Instant::now();
         backend.begin(preflight_at + WIFI_JOB_DEADLINE);
-        let (snap, radios, err, msg) = execute_wifi(backend, req, &wifi_fresh);
+        let (mut snap, radios, mut err, mut msg) = execute_wifi(backend, req, &wifi_fresh);
+        // A blocking command may return after its admitted deadline. In that
+        // case neither its result nor a successful-looking snapshot is a receipt.
+        if req.changes_association() && !wifi_fresh() {
+            snap = None;
+            err = RadioError::Unconfirmed;
+            msg = Some("Wireless change not confirmed.".into());
+        }
         report.wifi_read_finished = snap.as_ref().map(|_| Instant::now());
         report.wifi = snap;
         if report.radio_sampled_at.is_none() && let Some(r) = radios {
@@ -1712,7 +1730,9 @@ fn execute_with_audio<B: Backend>(backend: &mut B, job: &Job, running: impl Fn()
             report.radios = Some(r);
             report.radio_sampled_at = Some(preflight_at);
         }
-        if err != RadioError::None {
+        // Discovery timeout is a missing inventory read, not a failed radio
+        // mutation and must not give a connected header a false fault notice.
+        if req.changes_association() && err != RadioError::None {
             report.radio_error = err;
         }
         report.wifi_status = msg;
@@ -2118,6 +2138,17 @@ impl State {
             return;
         }
         let prior_levels = self.level_fields();
+        if job.wifi.as_ref().is_some_and(WifiRequest::changes_association) {
+            // Completion, including failure or timeout, ends the pending UI but
+            // must not resurrect pre-action association evidence. A health sample
+            // from this very job is post-action (execute_job reads sysfs last).
+            let at = report.health_sampled_at.or(report.radio_sampled_at).unwrap_or_else(Instant::now);
+            self.wifi_cutover = Some(NetworkObservation { generation: job.network_generation, at });
+            self.invalidate_wifi_association();
+            if report.health_sampled_at.is_none() {
+                self.network_recheck_at = Some(Instant::now() + NETWORK_RECHECK_DELAY);
+            }
+        }
         if job.wifi.is_some() || job.read_wifi {
             // Use the host's exact scoped observation when present, or the
             // actual worker read completion to throttle an unsuccessful read.
@@ -2143,7 +2174,9 @@ impl State {
                 }
                 self.report.wifi = Some(wifi);
             }
-            if report.radio_error != RadioError::None {
+            if job.wifi.as_ref().is_some_and(WifiRequest::changes_association)
+                && report.radio_error != RadioError::None
+            {
                 self.report.radio_error = report.radio_error;
             }
             if report.wifi_status.is_some() {
@@ -2588,6 +2621,14 @@ impl State {
         }
         state.pending_radio = state.pending_wifi_radio || state.pending_bluetooth_radio;
         state.wifi_busy = self.active.wifi.is_some() || self.queued.wifi.is_some();
+        state.wifi_change_pending = [&self.active, &self.queued].into_iter()
+            .any(|job| job.wifi.as_ref().is_some_and(WifiRequest::changes_association));
+        if state.wifi_read_pending() {
+            // Even raw snapshot consumers must not see the previous SSID/strength
+            // during a real association or radio change; keep unrelated RF bits.
+            status.health.wifi_details.ssid = None;
+            status.health.wifi_details.signal = None;
+        }
         state.radio_error = self.report.radio_error;
         if let Some(a) = &self.report.audio {
             state.current = Some(a.current.clone());
@@ -2674,7 +2715,7 @@ impl State {
                 .filter(|(_, at)| now.saturating_duration_since(*at) < WIFI_DETAIL_VALID)
                 .map(|(details, _)| details.clone());
         }
-        state.wifi_status = self.report.wifi_status.clone();
+        state.wifi_status = (!state.wifi_read_pending()).then(|| self.report.wifi_status.clone()).flatten();
         state.wifi_receipt_epoch = self.wifi_receipt_epoch;
         state.pending_mixer = self.mixer_busy();
         if state.pending_mixer {
@@ -4876,6 +4917,93 @@ mod w32_radio_observation_tests {
             assert_eq!(airplane.header_wifi_readback(), (None, false));
             assert_eq!(airplane.header_bluetooth_readback(), (false, false));
         }
+    }
+
+    #[test]
+    fn w43_wifi_discovery_keeps_fresh_link_and_mutation_retires_it_until_post_action_read() {
+        let now = Instant::now();
+        let mut state = State::default();
+        receive(&mut state, now, Some(radios(RadioState::On, RadioState::On)), Some(linked(75)), None);
+        let at = now + Duration::from_secs(1);
+        // Both automatic first-page discovery and explicit rescan use this request.
+        state.queued.wifi = Some(WifiRequest::Scan);
+        for active in [false, true] {
+            if active { state.next_slow(); }
+            let visible = state.cached_at(at);
+            assert!(visible.controls.wifi_busy);
+            assert!(!visible.controls.wifi_read_pending());
+            assert_eq!(visible.controls.wifi_toggle_target(), None); // Still interlocked.
+            assert_eq!(visible.header_wifi_readback(), (Some(75), false));
+            assert!(visible.header_radio_notice().is_none());
+            assert!(visible.wifi_detail().contains("synthetic-ap"));
+        }
+        let expired = state.cached_at(now + NETWORK_OBSERVATION_VALID);
+        assert_eq!(expired.header_wifi_readback(), (None, false));
+        assert!(!expired.wifi_detail().contains("synthetic-ap"));
+        assert!(!expired.header_radio_notice().unwrap().contains(i18n::t!("Wi-Fi operation pending")));
+
+        // Expired discovery is not a mutation failure or a radio fault.
+        let scan = state.active.clone();
+        state.active = Job::default();
+        state.complete_job(scan, Report { radio_error: RadioError::Unconfirmed, ..Report::default() }, None);
+        assert_eq!(state.cached_at(at).controls.radio_error, RadioError::None);
+        assert!(state.cached_at(at).header_radio_notice().is_none());
+
+        // No association mutation may publish old identity or signal, even
+        // through raw Health fields or a previous receipt. A timeout does not
+        // release the pre-action observation back into the UI.
+        state.active = Job::default();
+        state.queued.wifi = Some(WifiRequest::DisconnectActive);
+        state.report.wifi_status = Some("old synthetic-ap".into());
+        let pending = state.cached_at(at);
+        assert!(pending.controls.wifi_read_pending());
+        assert!(pending.health.wifi_details.ssid.is_none());
+        assert!(pending.health.wifi_details.signal.is_none());
+        assert!(pending.controls.wifi_status.is_none());
+        assert_eq!(pending.header_radio_notice().as_deref(), Some(i18n::t!("Wi-Fi operation pending")));
+        let (job, _, _) = state.next_slow();
+        state.active = Job::default();
+        state.complete_job(job.clone(), Report {
+            network_generation: job.network_generation,
+            radio_error: RadioError::Unconfirmed,
+            wifi_status: Some("Wireless change not confirmed.".into()),
+            ..Report::default()
+        }, None);
+        let failed = state.cached_at(at);
+        assert!(!failed.controls.wifi_read_pending());
+        assert_eq!(failed.controls.radio_error, RadioError::Unconfirmed);
+        assert_eq!(failed.header_wifi_readback(), (None, false));
+        assert!(!failed.wifi_detail().contains("synthetic-ap"));
+        assert!(state.network_recheck_at.is_some());
+        // Real subsequent read, not the write receipt, restores link evidence.
+        let refreshed = Instant::now() + Duration::from_secs(2);
+        receive(&mut state, refreshed, None, Some(linked(42)), None);
+        assert_eq!(state.cached_at(refreshed).header_wifi_readback(), (Some(42), false));
+    }
+
+    #[test]
+    fn w43_wifi_cold_and_periodic_reads_do_not_claim_a_user_operation() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.queue_sysfs_snapshot(false, now);
+        state.queue_radio_snapshot(false, now);
+        state.queued.read_wifi = true;
+        let (read, _, _) = state.next_slow();
+        assert!(read.read_sysfs && read.read_radios && read.read_wifi && read.passive_read());
+        let cold = state.cached_at(now);
+        assert!(!cold.controls.wifi_busy && !cold.controls.wifi_read_pending());
+        assert_eq!(cold.header_wifi_readback(), (None, false));
+        assert_ne!(cold.header_radio_notice().as_deref(), Some(i18n::t!("Wi-Fi operation pending")));
+        receive(&mut state, now, Some(radios(RadioState::On, RadioState::On)), Some(linked(57)), None);
+        state.queued.read_wifi = true;
+        state.next_slow();
+        let fresh = state.cached_at(now + Duration::from_secs(1));
+        assert_eq!(fresh.header_wifi_readback(), (Some(57), false));
+        assert!(fresh.header_radio_notice().is_none());
+        assert!(!fresh.controls.wifi_read_pending());
+        let expired = state.cached_at(now + NETWORK_OBSERVATION_VALID);
+        assert_eq!(expired.header_wifi_readback(), (None, false));
+        assert_ne!(expired.header_radio_notice().as_deref(), Some(i18n::t!("Wi-Fi operation pending")));
     }
 
     #[test]

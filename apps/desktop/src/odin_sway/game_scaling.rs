@@ -26,7 +26,7 @@ mod protocol {
 use protocol::aurora_game_scaling_v1::{AuroraGameScalingV1 as Scale, Event, Request as WireRequest};
 use client::{ManagedResolutionLimit, ManagedResolutionObserver};
 
-const ROOT_TTL: Duration = Duration::from_millis(200);
+const ROOT_TTL: Duration = crate::overlay::MANAGED_RENDER_ROOT_TTL;
 const REQUEST_TTL: Duration = Duration::from_millis(500);
 const SETUP_TTL: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(1);
@@ -179,10 +179,15 @@ impl NativeForegroundProof {
         )?;
         Some(crate::overlay::ManagedRenderIntent::from_profile(
             self.render_scope(),
+            self.render_lease(),
             profile,
             no_fg,
             no_external,
         ))
+    }
+
+    fn render_lease(self) -> (u64, u32) {
+        (self.connection_generation, self.resource_generation)
     }
 
     fn render_scope(self) -> crate::overlay::ManagedRenderScope {
@@ -523,6 +528,31 @@ fn readback_at(scope: Scope, now: Instant) -> Status {
         view.shared.upgrade().map_or(Status::ProviderUnavailable, |shared| {
             shared.scale_status(view.generation, None, now)
         })
+    })
+}
+
+/// Revalidate the existing sealed observer before ROOT dispatch or QAM
+/// delivery. A same-launch replacement on the same output is still a
+/// different authority. This is a weak view of the live worker, not another
+/// Wayland roundtrip or a scaling application receipt.
+pub(crate) fn render_owner_is_live(
+    login: u64,
+    intent: crate::overlay::ManagedRenderIntent,
+    now: Instant,
+) -> bool {
+    let i = intent.scope;
+    let Some(scope) = Scope::new(i.owner, login, i.app_id, i.playing_revision) else { return false };
+    SCALE_READBACK.with(|slot| {
+        let source = slot.borrow();
+        let Some(view) = source.as_ref().filter(|v| {
+            v.scope == scope && v.generation == intent.foreground_lease.0
+        }) else { return false };
+        let Some(shared) = view.shared.upgrade().filter(|s| s.available_at(now))
+            else { return false };
+        let Ok(gate) = shared.gate.lock() else { return false };
+        gate.native_root(scope, view.generation, now).is_some_and(|root| {
+            root.render_scope() == i && root.render_lease() == intent.foreground_lease
+        }) && shared.available()
     })
 }
 
@@ -1043,6 +1073,7 @@ mod tests {
         assert_eq!(intent.scope.playing_revision, 44);
         assert_eq!(intent.scope.peer_start_ticks, 123);
         assert_eq!(intent.scope.output_generation, 7);
+        assert_eq!(intent.foreground_lease, (9, 23));
         assert!(intent.half_rate);
         assert_eq!(intent.target_fps, Some(40));
         assert!(intent.no_frame_generation);
@@ -1160,6 +1191,34 @@ mod tests {
             NativeForegroundProof::new(scope, generation, target, 71, 123).unwrap(), target));
         let (send, recv) = mpsc::sync_channel(1);
         (Worker { shared, send }, recv)
+    }
+
+    #[test]
+    fn w43_render_owner_expires_or_replaces_even_with_same_game_peer_and_output() {
+        let now = Instant::now();
+        let scope = Scope::new(1, 2, 3, 4).unwrap();
+        let t = target();
+        let snapshot = |generation, target| {
+            NativeForegroundProof::new(scope, generation, target, 71, 123)
+                .unwrap()
+                .intent_with_policy(&client::perf_profile::PerformanceProfile::default(),
+                    |_, _, _, _, _, _| Some((true, true)))
+                .unwrap()
+        };
+        let (first, _first_rx) = synthetic_worker(scope, 5, t, now);
+        first.expose_readback(scope, 5);
+        let intent = snapshot(5, t);
+        assert!(render_owner_is_live(2, intent, now));
+        assert!(!render_owner_is_live(3, intent, now));
+        assert!(!render_owner_is_live(2, snapshot(5, Target { epoch: t.epoch + 1, ..t }), now));
+        assert!(!render_owner_is_live(2, intent, now + ROOT_TTL));
+
+        first.shared.retire();
+        assert!(!render_owner_is_live(2, intent, now));
+        let (replacement, _replacement_rx) = synthetic_worker(scope, 6, t, now);
+        replacement.expose_readback(scope, 6);
+        assert!(!render_owner_is_live(2, intent, now));
+        assert!(render_owner_is_live(2, snapshot(6, t), now));
     }
 
     #[test]

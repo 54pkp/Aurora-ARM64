@@ -192,6 +192,7 @@ struct Request {
 struct RenderHost {
     offer: Option<Offer>,
     scope: Option<Scope>,
+    foreground_lease: Option<(u64, u32)>,
     requests: [Option<Request>; 2],
     ready: [Option<(u64, u64, u64)>; 2],
     tearing: Option<Request>,
@@ -261,7 +262,7 @@ impl RenderHost {
                 let Some(r) = self.requests[lane as usize].as_mut() else {
                     return;
                 };
-                if now.saturating_duration_since(r.at) >= Duration::from_millis(2500)
+                if now.checked_duration_since(r.at).is_none_or(|age| age >= Duration::from_millis(2500))
                     || r.t != t
                     || !matches!(r.phase, Phase::Requested | Phase::Armed | Phase::Observed)
                 {
@@ -270,7 +271,7 @@ impl RenderHost {
                 if self.offer.is_none_or(|o| {
                     o.chain != t.chain_generation
                         || o.connection != t.connection_generation
-                        || now.saturating_duration_since(o.at) >= Duration::from_millis(1500)
+                        || now.checked_duration_since(o.at).is_none_or(|age| age >= PROBE_TTL)
                 }) {
                     return;
                 }
@@ -383,7 +384,8 @@ impl RenderHost {
         }
         if let Some(r)=self.tearing{
             return Some(LaneStatus{connection_generation:o.connection,resource_generation:o.chain,
-                request_id:r.t.request_id,target:r.target,phase:r.phase,sequence:r.sequence,evidence:r.proof});
+                request_id:r.t.request_id,target:r.target,phase:r.phase,sequence:r.sequence,evidence:r.proof,
+                received_at: None});
         }
         if self.tear_ready.is_none_or(|(c,k,_)|(c,k)!=(o.connection,o.chain)){
             let id=self.next_request()?;self.tear_ready=Some((o.connection,o.chain,id));
@@ -413,6 +415,7 @@ impl RenderHost {
             }
         }
         self.scope = None;
+        self.foreground_lease = None;
         self.ready = [None; 2];
     }
     fn sync(
@@ -424,13 +427,14 @@ impl RenderHost {
     ) -> Option<(Scope, Status)> {
         let offer = self.offer.filter(|o| {
             Some(o.connection) == connection
-                && now.saturating_duration_since(o.at) < Duration::from_millis(1500)
+                && now.checked_duration_since(o.at).is_some_and(|age| age < PROBE_TTL)
         });
         let Some((intent, o)) = wanted.zip(offer) else {
             self.withdraw(&mut send);
             return None;
         };
         if self.scope != Some(intent.scope)
+            || self.foreground_lease != Some(intent.foreground_lease)
             || self.requests.iter().flatten().any(|r| {
                 r.t.chain_generation != o.chain || r.t.connection_generation != o.connection
             })
@@ -438,6 +442,7 @@ impl RenderHost {
             self.withdraw(&mut send);
         }
         self.scope = Some(intent.scope);
+        self.foreground_lease = Some(intent.foreground_lease);
         let mut status = [LaneStatus::default(); 2];
         for (i, lane) in [(0, Lane::HalfRate), (1, Lane::FramePacing)] {
             let policy = intent.no_frame_generation && (i == 0 || intent.no_external_limiter);
@@ -448,6 +453,16 @@ impl RenderHost {
             };
             let can = o.available[i] && policy && wire::supported_target(lane, desired);
             let target = if can { desired } else { 0 };
+            // After an acknowledged Off expires as evidence, expose fresh
+            // capability rather than reissuing Off or greying a supported lane.
+            // Its readiness watermark must be newer than the retired receipt.
+            if target == 0 && self.requests[i].is_some_and(|r| {
+                r.phase == Phase::Released && now.checked_duration_since(r.at)
+                    .is_none_or(|age| age >= crate::bigpicture::quick_access::perf_profile::NATIVE_RENDER_FRESH)
+            }) {
+                self.requests[i] = None;
+                self.ready[i] = None;
+            }
             let current = self.requests[i];
             if current.is_some_and(|r| r.target != target) || (current.is_none() && target != 0) {
                 let id = self.next_request()?;
@@ -524,6 +539,7 @@ impl RenderHost {
                     target: r.target,
                     sequence: r.sequence,
                     evidence: r.proof,
+                    received_at: matches!(r.phase, Phase::Observed | Phase::Released).then_some(r.at),
                 }
             } else {
                 LaneStatus {
@@ -1483,6 +1499,7 @@ mod managed_wire_tests {
                 peer_pid: 33,
                 peer_start_ticks: 38,
             },
+            foreground_lease: (5, 10),
             half_rate: true,
             target_fps: Some(30),
             no_frame_generation: true,
@@ -1572,6 +1589,75 @@ mod managed_wire_tests {
         assert_eq!(st.half_rate.sequence, 8);
         assert_eq!(st.frame_pacing.phase, Phase::Requested);
     }
+    #[test]
+    fn w43_same_renderer_new_sway_lease_needs_a_fresh_draw_and_authenticated_restore() {
+        let start = Instant::now();
+        let (mut host, intent, old, _) = setup(start);
+        let admit = |t, a| FromGame::RenderReply(t, Reply::Admission(Lane::HalfRate, a));
+        host.receive(admit(old, Admission::Armed), Some(7), start);
+        host.receive(proof(old, 8), Some(7), start);
+
+        let next = start + Duration::from_millis(50);
+        let replacement = Intent { foreground_lease: (6, 10), ..intent };
+        let mut commands = Vec::new();
+        let (_, lanes) = host.sync(Some(replacement), Some(7), next, |msg| {
+            if let ToGame::RenderRequest { ticket, lane: Lane::HalfRate, target } = msg {
+                commands.push((ticket, target));
+            }
+            true
+        }).unwrap();
+        let [(retire, 0), (fresh, 1)] = commands.as_slice() else { panic!("retire then re-admit") };
+        let fresh = *fresh;
+        assert!(old.request_id < retire.request_id && retire.request_id < fresh.request_id);
+        assert_eq!(lanes.half_rate.phase, Phase::Requested);
+        assert!(lanes.half_rate.received_at.is_none());
+        host.receive(proof(old, 9), Some(7), next);
+        host.receive(admit(old, Admission::Released), Some(7), next);
+        assert_eq!(host.requests[0].unwrap().phase, Phase::Requested);
+        host.receive(admit(fresh, Admission::Armed), Some(7), next);
+        host.receive(proof(fresh, 10), Some(7), next);
+        let poll = next + Duration::from_millis(30);
+        let (_, lanes) = host.sync(Some(replacement), Some(7), poll, |_| true).unwrap();
+        assert_eq!(lanes.half_rate.received_at, Some(next));
+
+        let off = Intent { half_rate: false, ..replacement };
+        let mut restore = None;
+        let (_, lanes) = host.sync(Some(off), Some(7), poll, |msg| {
+            if let ToGame::RenderRequest { ticket, lane: Lane::HalfRate, target: 0 } = msg {
+                restore = Some(ticket);
+            }
+            true
+        }).unwrap();
+        assert_eq!(lanes.half_rate.phase, Phase::Requested);
+        assert!(lanes.half_rate.received_at.is_none());
+        let restore = restore.unwrap();
+        host.receive(admit(restore, Admission::Released), Some(7), poll);
+        let (_, lanes) = host.sync(Some(off), Some(7), poll, |_| true).unwrap();
+        assert_eq!(lanes.half_rate.phase, Phase::Released);
+        assert_eq!(lanes.half_rate.received_at, Some(poll));
+
+        let expired = poll + crate::bigpicture::quick_access::perf_profile::NATIVE_RENDER_FRESH;
+        host.receive(FromGame::RenderOffer {
+            connection: 7, chain: 8, half_rate: true, pacing: true, tearing: false,
+        }, Some(7), expired);
+        let (_, lanes) = host.sync(Some(off), Some(7), expired, |msg| {
+            assert!(!matches!(msg, ToGame::RenderRequest { lane: Lane::HalfRate, .. }));
+            true
+        }).unwrap();
+        assert_eq!(lanes.half_rate.phase, Phase::Ready);
+        assert!(lanes.half_rate.request_id > restore.request_id);
+        assert!(lanes.half_rate.received_at.is_none());
+        host.receive(admit(restore, Admission::Released), Some(7), expired);
+        assert!(host.requests[0].is_none());
+
+        assert!(host.sync(None, Some(7), expired, |_| true).is_none());
+        assert!(host.foreground_lease.is_none());
+        let (_, resumed) = host.sync(Some(replacement), Some(7), expired, |_| true).unwrap();
+        assert_ne!(resumed.half_rate.request_id, fresh.request_id);
+        assert_eq!(resumed.half_rate.phase, Phase::Requested);
+        assert!(resumed.half_rate.received_at.is_none());
+    }
+
     #[test]
     fn limiter_requires_own_target_wait_and_successful_present() {
         let now = Instant::now();

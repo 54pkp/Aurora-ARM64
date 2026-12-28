@@ -294,7 +294,11 @@ impl LayoutDocument {
         let groups: HashMap<_, _> = m.iter().filter(|(k, _)| k.eq_ignore_ascii_case("group"))
             .filter_map(|(_, v)| { let group = v.as_obj()?; Some((group.str("id")?, group)) }).collect();
         let presets = || m.iter().filter(|(k, _)| k.eq_ignore_ascii_case("preset")).filter_map(|(_, v)| v.as_obj());
-        let preset = presets().find(|p| p.str("id") == Some("0")).or_else(|| presets().next());
+        // Only a valid, unambiguous base-set option may override Steam's original default.
+        let selected = self.custom_legacy_startup_set().filter(|wanted|
+            self.editable_action_sets().is_ok_and(|sets| sets.iter().any(|(id,_)| id==*wanted)));
+        let preset = selected.and_then(|key| presets().find(|p|p.str("name")==Some(key)))
+            .or_else(||presets().find(|p|p.str("id")==Some("0"))).or_else(||presets().next());
         for (id, raw) in preset.and_then(|p| p.obj("group_source_bindings")).into_iter().flat_map(Obj::iter) {
             let mut words = raw.as_str().unwrap_or_default().split_whitespace();
             let Some(source) = words.next() else { continue };
@@ -630,5 +634,233 @@ mod w27_controller_tests {
         assert!(parsed.has_native_control(LB));
         assert_eq!(parsed.native_actions(), native_actions);
         assert_eq!(parsed.legacy_map().0.get(&RB), Some(&vec![Output::Pad(Y)]));
+    }
+}
+
+
+// Private-copy action-set editing. Steam's preset name is a machine key:
+// native bindings, layer references and action definitions can refer to it.
+const LEGACY_STARTUP_SET: &str = "aurora_legacy_startup_set";
+type SetEditResult<T> = Result<T, &'static str>;
+
+fn set_value<'a>(o: &'a Obj, k: &str) -> SetEditResult<Option<&'a Value>> {
+    let mut hits = o.iter().filter(|(key, _)| key.eq_ignore_ascii_case(k));
+    let value = hits.next().map(|(_, v)| v);
+    if hits.next().is_some() { Err("ambiguous layout field") } else { Ok(value) }
+}
+fn set_obj<'a>(o: &'a Obj, k: &str) -> SetEditResult<Option<&'a Obj>> {
+    set_value(o, k)?.map(|v| v.as_obj().ok_or("expected a layout object")).transpose()
+}
+fn set_str<'a>(o: &'a Obj, k: &str) -> SetEditResult<Option<&'a str>> {
+    set_value(o, k)?.map(|v| v.as_str().ok_or("expected layout text")).transpose()
+}
+fn set_title_valid(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && !s.starts_with('#') && !s.chars().any(char::is_control)
+        && s.chars().count() <= 128
+}
+fn set_key_valid(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control) && s.len() <= 256
+}
+fn edit_obj<'a>(o: &'a mut Obj, k: &str) -> SetEditResult<&'a mut Obj> {
+    let pos = if let Some(pos) = o.0.iter().position(|(key, _)| key.eq_ignore_ascii_case(k)) {
+        pos
+    } else {
+        o.0.push((k.into(), Value::Obj(Obj::default())));
+        o.0.len()-1
+    };
+    match &mut o.0[pos].1 { Value::Obj(value) => Ok(value), _ => Err("expected a layout object") }
+}
+fn edit_text(o: &mut Obj, k: &str, s: &str) {
+    if let Some((_, value)) = o.0.iter_mut().find(|(key, _)| key.eq_ignore_ascii_case(k)) {
+        *value = Value::Str(s.into());
+    } else { o.0.push((k.into(), Value::Str(s.into()))); }
+}
+
+impl LayoutDocument {
+    /// Base sets only, in preset order. The first string is an immutable key,
+    /// not a row index or editable caption. Ambiguous documents are read-only.
+    pub fn editable_action_sets(&self) -> Result<Vec<(String, String)>, &'static str> {
+        use std::collections::HashSet;
+        let m = set_obj(&self.0,"controller_mappings")?.ok_or("missing layout")?;
+        let defs = set_obj(m,"actions")?;
+        let layers = set_obj(m,"action_layers")?;
+        let mut defined = HashSet::new();
+        for obj in [defs, layers].into_iter().flatten() {
+            for (key, def) in obj.iter() {
+                if !set_key_valid(key) || !defined.insert(key.to_ascii_lowercase()) {
+                    return Err("ambiguous action-set or layer definition");
+                }
+                set_str(def.as_obj().ok_or("invalid action-set definition")?,"title")?;
+            }
+        }
+        // The existing display summarizer reads canonical preset keys and
+        // case-sensitive action/layer names. Do not edit an imported alias it
+        // would display differently after reopening.
+        if m.iter().any(|(k,_)| k.eq_ignore_ascii_case("preset") && k!="preset") {
+            return Err("unsupported preset field spelling");
+        }
+        let mut keys = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut out = Vec::new();
+        for (_, v) in m.iter().filter(|(k,_)| k.eq_ignore_ascii_case("preset")) {
+            let preset = v.as_obj().ok_or("invalid preset")?;
+            let key = set_str(preset,"name")?.ok_or("preset has no stable name")?;
+            if !set_key_valid(key) || !keys.insert(key.to_ascii_lowercase()) {
+                return Err("ambiguous preset name");
+            }
+            if let Some(raw) = set_str(preset,"id")? {
+                let id = raw.parse::<u32>().map_err(|_| "invalid preset id")?;
+                if id.to_string()!=raw || !ids.insert(id) { return Err("ambiguous preset id"); }
+            }
+            if [defs,layers].into_iter().flatten().any(|obj| obj.iter().any(|(k,_)|k!=key && k.eq_ignore_ascii_case(key))) {
+                return Err("mismatched preset definition spelling");
+            }
+            if layers.is_some_and(|l| l.get(key).is_some()) { continue; }
+            let title = match defs.and_then(|d| d.get(key)) {
+                Some(v) => set_str(v.as_obj().ok_or("invalid set definition")?,"title")?.unwrap_or(key),
+                None => key,
+            };
+            out.push((key.to_string(), title.to_string()));
+        }
+        if set_str(m,LEGACY_STARTUP_SET)?.is_some_and(|key| !out.iter().any(|(id,_)| id==key)) {
+            return Err("unknown layout startup set");
+        }
+        Ok(out)
+    }
+
+    fn with_set_edit<T>(&mut self, f: impl FnOnce(&mut Obj) -> SetEditResult<T>) -> SetEditResult<T> {
+        let mut draft = self.clone();
+        let val = f(edit_obj(&mut draft.0,"controller_mappings")?)?;
+        draft.editable_action_sets()?;
+        let checked = Self::parse(&draft.write()).map_err(|_| "edited layout exceeds limits or cannot be read back")?;
+        if checked != draft { return Err("layout does not round trip"); }
+        *self = checked;
+        Ok(val)
+    }
+
+    /// Add an empty independent preset, never a duplicate of another set's bindings.
+    pub fn add_action_set(&mut self, title: &str) -> Result<String, &'static str> {
+        let rows = self.editable_action_sets()?;
+        if !set_title_valid(title) || rows.iter().any(|(_, t)| t.eq_ignore_ascii_case(title)) {
+            return Err("invalid or duplicate action-set title");
+        }
+        self.with_set_edit(|m| {
+            let presets: Vec<_> = m.iter().filter(|(k,_)|k.eq_ignore_ascii_case("preset"))
+                .filter_map(|(_,v)|v.as_obj()).collect();
+            if presets.len() >= MAX_SETS { return Err("too many presets"); }
+            // Original layouts without numeric IDs choose their first preset as
+            // the legacy default. Never take id 0 away from that implicit default.
+            let start = if presets.is_empty() { 0 } else { 1 };
+            let id = (start..=MAX_SETS+1).find(|n| !presets.iter().any(|p| p.u64("id")==Some(*n as u64)))
+                .ok_or("no free preset id")?;
+            let name = (1..=3*MAX_SETS+1).map(|n|format!("AuroraSet_{n}")).find(|s|
+                !presets.iter().any(|p|p.str("name").is_some_and(|n|n.eq_ignore_ascii_case(s)))
+                    && !["actions","action_layers"].iter().any(|k|m.obj(k).is_some_and(|o|o.get(s).is_some()))
+            ).ok_or("no free action-set key")?;
+            let defs = edit_obj(m,"actions")?;
+            defs.0.push((name.clone(),Value::Obj(Obj::default().with("title",title))));
+            m.0.push(("preset".into(),Value::Obj(Obj::default().with("id",id.to_string())
+                .with("name",name.as_str()).with_obj("group_source_bindings",Obj::default()))));
+            Ok(name)
+        })
+    }
+
+    /// Edit only the caption. Numeric IDs, stable keys, layers, groups and
+    /// unknown fields keep their original identities and relative order.
+    pub fn rename_action_set(&mut self, key: &str, title: &str) -> Result<(), &'static str> {
+        let rows = self.editable_action_sets()?;
+        if !rows.iter().any(|(id,_)|id==key) { return Err("unknown base action set"); }
+        if !set_title_valid(title) || rows.iter().any(|(id,t)|id!=key && t.eq_ignore_ascii_case(title)) {
+            return Err("invalid or duplicate action-set title");
+        }
+        if rows.iter().any(|(id,t)|id==key && t==title) { return Ok(()); }
+        self.with_set_edit(|m| {
+            let def = edit_obj(edit_obj(m,"actions")?,key)?;
+            edit_text(def,"title",title);
+            Ok(())
+        })
+    }
+
+    /// Aurora-only per-document option; not a system/global Steam setting
+    /// and not a running game's active-set preference.
+    pub fn custom_legacy_startup_set(&self) -> Option<&str> { self.mappings().str(LEGACY_STARTUP_SET) }
+    pub fn set_legacy_startup_set(&mut self, key: Option<&str>) -> Result<(), &'static str> {
+        let rows = self.editable_action_sets()?;
+        if key.is_some_and(|k| !rows.iter().any(|(id,_)| id==k)) { return Err("unknown base action set"); }
+        if self.custom_legacy_startup_set()==key { return Ok(()); }
+        self.with_set_edit(|m| {
+            if let Some(key) = key { edit_text(m,LEGACY_STARTUP_SET,key); }
+            else { m.0.retain(|(k,_)| !k.eq_ignore_ascii_case(LEGACY_STARTUP_SET)); }
+            Ok(())
+        })
+    }
+}
+
+
+#[cfg(test)]
+mod w42_action_set_edit_tests {
+    use super::*;
+
+    const SOURCE: &str = r#""controller_mappings" {
+        "actions" { "Default" { "title" "Default" "unchanged" "d" } }
+        "action_layers" { "Layer" { "title" "Aux" } }
+        "group" { "id" "3" "mode" "four_buttons" "inputs" { "button_a" {
+            "activators" { "Full_Press" { "bindings" { "binding" "xinput_button Y" } } }
+        } } }
+        "preset" { "id" "0" "name" "Default" "group_source_bindings" { "3" "button_diamond active" } }
+        "preset" { "id" "2" "name" "Layer" "unknown" "x" "unknown" "y" }
+        "vendor" { "field" "1" "field" "2" }
+    }"#;
+
+    #[test]
+    fn w42_private_set_stable_key_layers_unknown_fields_and_global_legacy_map() {
+        let mut doc = LayoutDocument::parse(SOURCE).unwrap();
+        let original = doc.clone();
+        assert_eq!(doc.editable_action_sets().unwrap(), vec![("Default".to_owned(),"Default".to_owned())]);
+        let key = doc.add_action_set("Vehicle").unwrap();
+        assert_ne!(key,"Vehicle");
+        let mut doc = LayoutDocument::parse(&doc.write()).unwrap();
+        doc.rename_action_set(&key,"Drive").unwrap();
+        doc.rename_action_set("Default","Home").unwrap();
+        let rows = doc.editable_action_sets().unwrap();
+        assert_eq!(rows,vec![("Default".to_owned(),"Home".to_owned()),(key.clone(),"Drive".to_owned())]);
+        let presets = |d: &LayoutDocument| d.mappings().iter().filter(|(k,_)|*k=="preset")
+            .map(|(_,v)|v.clone()).collect::<Vec<_>>();
+        assert_eq!(&presets(&doc)[..2],presets(&original).as_slice());
+        assert_eq!(doc.mappings().get("group"),original.mappings().get("group"));
+        assert_eq!(doc.mappings().get("action_layers"),original.mappings().get("action_layers"));
+        assert_eq!(doc.mappings().get("vendor"),original.mappings().get("vendor"));
+        assert_eq!(doc.mappings().path(&["actions","Default"]).unwrap().str("unchanged"),Some("d"));
+        let legacy = original.legacy_map();
+        assert_eq!(legacy.0.get(&Control::A),Some(&vec![Output::Pad(Control::Y)]));
+        assert_eq!(doc.legacy_map(),legacy);
+        doc.set_legacy_startup_set(Some(&key)).unwrap();
+        let mut after = LayoutDocument::parse(&doc.write()).unwrap();
+        assert_eq!(after.custom_legacy_startup_set(),Some(key.as_str()));
+        assert!(after.legacy_map().0.is_empty());
+        // Layout-scoped only: another document still compiles the default.
+        assert_eq!(original.legacy_map(),legacy);
+        after.set_legacy_startup_set(None).unwrap();
+        assert_eq!(after.legacy_map(),legacy);
+    }
+
+    #[test]
+    fn w42_ambiguous_malformed_or_layer_edits_leave_bytes_unchanged() {
+        let mut doc = LayoutDocument::parse(SOURCE).unwrap();
+        let before = doc.write();
+        assert!(doc.add_action_set("default").is_err());
+        assert!(doc.add_action_set("  ").is_err());
+        assert!(doc.rename_action_set("Layer","Not a base set").is_err());
+        assert!(doc.set_legacy_startup_set(Some("Layer")).is_err());
+        assert_eq!(doc.write(),before);
+        for extra in [r#""preset" { "name" "default" "id" "11" }"#,
+            r#""preset" { "name" "Other" "id" "2" }"#,
+            r#""actions" { }"#, r#""preset" { "name" "X" "Name" "Y" }"#] {
+            let mut doc = LayoutDocument::parse(&format!("{} {} }}",
+                SOURCE.trim_end().strip_suffix('}').unwrap(),extra)).unwrap();
+            let before = doc.write();
+            assert!(doc.add_action_set("Vehicle").is_err());
+            assert_eq!(doc.write(),before);
+        }
     }
 }

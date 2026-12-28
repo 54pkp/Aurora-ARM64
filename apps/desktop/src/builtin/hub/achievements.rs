@@ -978,7 +978,25 @@ mod tests {
         );
         let salt = AchievementRowSalt(original);
         let id = egui::Id::new(&salt);
-        assert_eq!(id, egui::Id::new(original));
+        // egui's diagnostic ID constructor now requires Debug. Keep both
+        // constructor inputs redacted, but independently compare the exact
+        // Hash write sequence of the original tuple and the wrapper. This
+        // retains the unwrapped identity assertion without formatting
+        // DetailScope or its private fields.
+        #[derive(Default)]
+        struct HashProbe(Vec<Vec<u8>>);
+        impl std::hash::Hasher for HashProbe {
+            fn finish(&self) -> u64 { 0 }
+            fn write(&mut self, bytes: &[u8]) { self.0.push(bytes.to_vec()); }
+        }
+        fn hash_probe(value: &impl std::hash::Hash) -> Vec<Vec<u8>> {
+            let mut probe = HashProbe::default();
+            value.hash(&mut probe);
+            probe.0
+        }
+        assert!(hash_probe(&salt) == hash_probe(&original),
+            "redacted salt must preserve every raw tuple hash write");
+        assert_eq!(id, egui::Id::new(AchievementRowSalt(original)));
         let changed_scope = DetailScope { friend: None, ..scope };
         assert_ne!(
             id,

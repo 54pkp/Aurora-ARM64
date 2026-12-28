@@ -673,7 +673,18 @@ impl LaunchProgress {
                 } else {
                     text.to_owned()
                 };
+                let missing_executable = native_missing_executable(outcome, true);
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let missing_executable = missing_executable && p.prefix_cleanup_scope.is_none();
+                p.native_failure = (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                    && matches!(outcome, client::LaunchOutcome::Failed(_))).then_some(NativeFailureOrigin {
+                    scope: *scope, instance: p.instance, playing_revision: state.playing_revision,
+                    missing_executable,
+                });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { p.verify_offer = None; }
                 p.stage = Stage::Failed { message, preformatted: true };
+                p.failure_focus = FailureFocus::default();
                 self.scoped_popup = None;
                 Some(false)
             }
@@ -766,6 +777,38 @@ fn admits_scoped_outcome(
     )
 }
 
+// Exact fixed native producer code (launch/odin_launch.rs::GAME_FILE).
+// This is never substring matching and never parsed from localized UI copy.
+const NATIVE_GAME_FILE: &str = "The game executable is missing. Verify the game files.";
+
+fn native_missing_executable(outcome: &client::LaunchOutcome, native: bool) -> bool {
+    native && matches!(outcome, client::LaunchOutcome::Failed(reason) if reason == NATIVE_GAME_FILE)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeFailureOrigin {
+    scope: client::LaunchScope,
+    instance: u64,
+    playing_revision: u64,
+    missing_executable: bool,
+}
+
+impl NativeFailureOrigin {
+    fn same_card(self, owner: model::SteamId, epoch: u64, app_id: AppId, instance: u64) -> bool {
+        self.scope.owner != 0 && self.scope.login_epoch != 0 && self.scope.turn != 0
+            && self.scope.owner == owner && self.scope.login_epoch == epoch
+            && self.scope.app_id != 0 && self.scope.app_id == app_id
+            && self.instance == instance
+    }
+    fn other_game_started(self, state: &client::State, app_id: AppId, instance: u64, started: AppId) -> bool {
+        state.phase == client::state::Phase::LoggedIn
+            && self.same_card(state.steam_id, state.launch_epoch, app_id, instance)
+            && started != 0 && started != app_id && state.playing == Some(started)
+            && state.playing_revision != 0 && state.playing_revision != self.playing_revision
+            && state.launching != Some(app_id) && state.pending_launch_cancel_scope(app_id).is_none()
+    }
+}
+
 fn scoped_failure_copy(outcome: &client::LaunchOutcome) -> Option<&'static str> {
     scoped_failure_copy_for_target(
         outcome,
@@ -809,6 +852,7 @@ fn scoped_failure_copy_for_target(
                 "This Steam account is playing on another device." =>
                     t!("This Steam account is playing on another device."),
                 "Offline" => t!("The game could not start offline."),
+                NATIVE_GAME_FILE if native => t!("The game executable is missing. Verify the game files."),
                 "Game launch could not be verified." if native =>
                     t!("Game launch could not be verified."),
                 "Launcher exit code 126 before the game window was ready. Check execute permission on the launcher and whether its runtime can be executed." if native =>
@@ -969,7 +1013,7 @@ fn w33_scoped_launch_dependency_long_copy_reserves_visible_footer() {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |_| {
             let layout = steam_failure_layout(
                 &ctx, screen, (540.0 * scale).min(size.x - 64.0 * scale),
-                scale, scale, true, t!("Close"), "Synthetic game", &long, None, &pal,
+                scale, scale, true, false, t!("Close"), "Synthetic game", &long, None, &pal,
             );
             let inner = layout.card.shrink(layout.pad);
             let footer_top = inner.bottom() - layout.footer_h;
@@ -1048,6 +1092,11 @@ pub struct LaunchPopup {
     pub stage: Stage,
     focus: PopupFocus,
     failure_focus: FailureFocus,
+    native_failure: Option<NativeFailureOrigin>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    verify_offer: Option<VerifyOffer>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    verify_generation: u64,
     cancel_request: CancelRequest,
     cancel_unavailable: bool,
     retry_allowed: bool,
@@ -1252,6 +1301,9 @@ impl LaunchPopup {
         // enqueue never reaches this path and keeps the original failure.
         if !matches!(self.stage, Stage::Launching | Stage::Failed { .. }) { return false; }
         self.stage = Stage::Failed { message: failure.message().into(), preformatted: true };
+        self.native_failure = None;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.verify_offer = None; }
         self.since = now;
         self.revoke_progress_input();
         self.failure_focus = FailureFocus::default();
@@ -1295,6 +1347,11 @@ impl LaunchPopup {
             stage: Stage::Launching,
             focus: PopupFocus::default(),
             failure_focus: FailureFocus::default(),
+            native_failure: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            verify_offer: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            verify_generation: 0,
             cancel_request: CancelRequest::Idle,
             cancel_unavailable: false,
             retry_allowed: true,
@@ -1327,6 +1384,21 @@ pub(crate) fn retire_verified_start(
         return None;
     }
     popup.take().map(|p| progress.take_owned_progress_modal(&p))
+}
+
+/// Only a different genuinely applied game may retire a still-visible native
+/// Failed card. This does not change any launch-dialog or higher-modal flags.
+pub(crate) fn retire_superseded_native_failure(popup: &mut Option<LaunchPopup>, state: &client::State, started: AppId) -> bool {
+    let stale = popup.as_ref().is_some_and(|p| {
+        let pending = {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))] { p.copy_pending.is_some() }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))] { false }
+        };
+        !pending && matches!(p.stage, Stage::Failed { preformatted: true, .. })
+            && p.native_failure.is_some_and(|origin| origin.other_game_started(state, p.app_id, p.instance, started))
+    });
+    if stale { *popup = None; }
+    stale
 }
 
 /// BP Play already issued the command. Do not launch twice or reset the focus/age
@@ -1656,24 +1728,26 @@ fn steam_pill_button(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum FailureAction {
     Retry,
+    Verify,
     #[default]
     Close,
 }
 
 impl FailureAction {
     fn label(self) -> &'static str {
-        match self { Self::Retry => t!("Retry"), Self::Close => t!("Close") }
+        match self { Self::Retry => t!("Retry"), Self::Verify => t!("Verify integrity of game files"), Self::Close => t!("Close") }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct FailureButtonRects {
     retry: Option<egui::Rect>,
+    verify: Option<egui::Rect>,
     close: Option<egui::Rect>,
 }
 impl FailureButtonRects {
-    fn complete(self, retryable: bool) -> bool {
-        self.close.is_some() && (!retryable || self.retry.is_some())
+    fn complete(self, retryable: bool, verifyable: bool) -> bool {
+        self.close.is_some() && (!retryable || self.retry.is_some()) && (!verifyable || self.verify.is_some())
     }
 }
 
@@ -1707,23 +1781,33 @@ struct FailureFocus {
 impl FailureFocus {
     // Close is the safe initial action. The opener's Enter/A must be eaten
     // on the first painted frame, not delivered to either the card or tile.
+    #[cfg(test)]
     fn step(&mut self, frame: u64, retryable: bool, dir: i8, accept: bool, back: bool) -> Option<FailureAction> {
+        self.step_options(frame, retryable, false, dir, accept, back)
+    }
+
+    fn step_options(&mut self, frame: u64, retryable: bool, verifyable: bool, dir: i8, accept: bool, back: bool) -> Option<FailureAction> {
         let armed = frame > *self.opened_frame.get_or_insert(frame);
-        if !retryable || dir > 0 {
-            self.selected = FailureAction::Close;
-        } else if dir < 0 {
-            self.selected = FailureAction::Retry;
+        let rows = [FailureAction::Retry, FailureAction::Verify, FailureAction::Close];
+        let enabled = |a| match a { FailureAction::Retry=>retryable, FailureAction::Verify=>verifyable, FailureAction::Close=>true };
+        let mut current = rows.iter().position(|&a| a==self.selected && enabled(a)).unwrap_or(2);
+        let old_valid = enabled(self.selected);
+        if dir < 0 {
+            if let Some(next)=(0..current).rev().find(|&i|enabled(rows[i])) {current=next;}
+        } else if dir > 0 {
+            if let Some(next)=(current+1..rows.len()).find(|&i|enabled(rows[i])) {current=next;}
         }
+        self.selected=rows[current];
         if back { Some(FailureAction::Close) }
-        else if armed && accept { Some(self.selected) }
+        else if armed && accept && (old_valid || self.selected == FailureAction::Close) { Some(self.selected) }
         else { None }
     }
 
     fn steam_geometry_stable(
         &mut self, frame: u64, identity: egui::Id, buttons: FailureButtonRects,
-        retryable: bool, painted: bool,
+        retryable: bool, verifyable: bool, painted: bool,
     ) -> bool {
-        let complete = painted && buttons.complete(retryable);
+        let complete = painted && buttons.complete(retryable, verifyable);
         // D01 credits the prior complete pass separately; also require its
         // actual button hit boxes, not just the shell, to match this frame.
         let stable = complete && self.geometry.is_some_and(|prior|
@@ -1761,7 +1845,69 @@ impl FailureFocus {
 fn merge_failure_actions(first:Option<FailureAction>,second:Option<FailureAction>)->Option<FailureAction>{
     if first==Some(FailureAction::Close) || second==Some(FailureAction::Close) {
         Some(FailureAction::Close)
+    } else if first.is_some() && second.is_some() && first != second {
+        None // conflicting positive actions cannot claim the same edge
     } else { first.or(second) }
+}
+
+#[cfg(test)]
+#[test]
+fn w43_native_game_file_only_exact_and_verified_affordance_never_confuses_retry() {
+    use client::LaunchOutcome as O;
+    let exact=O::Failed(NATIVE_GAME_FILE.into());
+    assert!(native_missing_executable(&exact,true));
+    assert!(!native_missing_executable(&exact,false));
+    assert!(!native_missing_executable(&O::CloudFailed(NATIVE_GAME_FILE.into()),true));
+    assert!(!native_missing_executable(&O::Failed(format!("{NATIVE_GAME_FILE} synthetic secret")),true));
+    assert_eq!(scoped_failure_copy_for_target(&exact,true,false),
+        Some(t!("The game executable is missing. Verify the game files.")));
+    assert_eq!(scoped_failure_copy_for_target(&O::Failed(format!("prefix {NATIVE_GAME_FILE}")),true,false),
+        Some(t!("Launch failed. The game was not started.")));
+    let mut focus=FailureFocus::default();
+    assert_eq!(focus.step_options(1,true,true,-1,true,false),None);
+    assert_eq!(focus.selected,FailureAction::Verify);
+    assert_eq!(focus.step_options(2,true,true,0,true,false),Some(FailureAction::Verify));
+    assert_eq!(focus.step_options(3,true,true,-1,false,false),None);
+    assert_eq!(focus.selected,FailureAction::Retry);
+    assert_eq!(focus.step_options(4,true,true,0,true,true),Some(FailureAction::Close));
+    assert_eq!(merge_failure_actions(Some(FailureAction::Verify),Some(FailureAction::Retry)),None);
+    assert_eq!(merge_failure_actions(Some(FailureAction::Verify),Some(FailureAction::Close)),Some(FailureAction::Close));
+    assert_eq!(focus.step_options(5,true,false,1,false,false),None);
+    assert_eq!(focus.selected,FailureAction::Close);
+}
+
+#[cfg(test)]
+#[test]
+fn w43_stale_failed_card_retires_only_applied_other_game_same_login() {
+    let mut state=client::State::default();
+    state.phase=client::state::Phase::LoggedIn;
+    state.steam_id=7;state.launch_epoch=11;state.playing_revision=3;
+    let scope=client::LaunchScope{owner:7,login_epoch:11,app_id:42,turn:5,phase:client::LaunchPhase::Spawn};
+    let make=||{
+        let mut p=LaunchPopup::new(42,"fixture".into(),1.0);
+        p.stage=Stage::Failed{message:t!("The game executable is missing. Verify the game files.").into(),preformatted:true};
+        p.native_failure=Some(NativeFailureOrigin{scope,instance:p.instance,playing_revision:3,missing_executable:true});
+        Some(p)
+    };
+    let mut p=make();
+    assert!(!retire_superseded_native_failure(&mut p,&state,99));
+    state.playing=Some(99);
+    assert!(!retire_superseded_native_failure(&mut p,&state,99)); // unchanged revision
+    state.playing_revision=4;state.launching=Some(42);
+    assert!(!retire_superseded_native_failure(&mut p,&state,99));
+    state.launching=None;state.launch_epoch=12;
+    assert!(!retire_superseded_native_failure(&mut p,&state,99));
+    state.launch_epoch=11;state.phase=client::State::default().phase;
+    assert!(!retire_superseded_native_failure(&mut p,&state,99));
+    state.phase=client::state::Phase::LoggedIn;state.playing=Some(42);
+    assert!(!retire_superseded_native_failure(&mut p,&state,42));
+    state.playing=Some(99);
+    let mut replacement=make();
+    replacement.as_mut().unwrap().native_failure.as_mut().unwrap().instance=0;
+    assert!(!retire_superseded_native_failure(&mut replacement,&state,99));
+    assert!(retire_superseded_native_failure(&mut p,&state,99));
+    assert!(p.is_none());
+    assert!(replacement.is_some());
 }
 
 #[cfg(test)]
@@ -1874,6 +2020,8 @@ fn settle_selected_copy(progress: &mut LaunchProgress, slot: &mut Option<LaunchP
         popup.prefix_cleanup_scope = None;
         popup.copy_pending = None;
         popup.stage = Stage::Launching;
+        popup.native_failure = None;
+        popup.verify_offer = None;
         popup.since = now;
         popup.focus = PopupFocus::default();
         popup.failure_focus = FailureFocus::default();
@@ -1971,6 +2119,64 @@ fn exact_retry(app: &mut SteamApp, app_id: AppId, actions: &mut Vec<extensions::
         zoom: app.prefs.zoom, client: &app.client, actions };
     app.registry.with_ext::<crate::builtin::library::Library, _>("library", env,
         |lib, cx| lib.retry_copy_args(cx, origin)).flatten()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, PartialEq, Eq)]
+struct VerifyOffer {
+    copy: crate::builtin::downloads::IntegrityCopy,
+    ticket: Option<client::IntegrityVerifyTicket>,
+    attempt: u64,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn exact_verify_offer(app: &mut SteamApp, ctx: &egui::Context, app_id: AppId) -> Option<VerifyOffer> {
+    use crate::builtin::downloads::Downloads;
+    if app.demo || !app.state.online() || ctx.viewport_id() != egui::ViewportId::ROOT
+        || !native_launch_surface_owned(app, ctx)
+        || !retry_context_clear(app_id, app.state.playing, app.state.launching)
+        || prefix_cleanup_popup_blocked(app.launch_popup.as_ref(), &app.state)
+        || crate::builtin::library::family_launch_block(&app.state, app_id).is_some() { return None; }
+    let p = app.launch_popup.as_ref()?;
+    let failed = p.native_failure?;
+    if p.app_id != app_id || !matches!(p.stage, Stage::Failed { preformatted: true, .. }) || p.copy_pending.is_some()
+        || !failed.missing_executable || !failed.same_card(app.state.steam_id, app.state.launch_epoch, app_id, p.instance)
+        || app.state.playing_revision != failed.playing_revision
+        || !app.state.matches_applied_launch_outcome(&failed.scope, &client::LaunchOutcome::Failed(NATIVE_GAME_FILE.into()))
+    { return None; }
+    let (origin, accepted) = p.copy_origin.as_ref()?;
+    if !accepted.is_some_and(|scope| scope.same_turn(&failed.scope))
+        || !copy_owner_valid(&app.state, origin) || origin.app_id() != app_id { return None; }
+    let origin = origin.clone();
+    let mut actions = Vec::new();
+    let env = extensions::Env { state: &app.state, local: &app.local, theme: &app.prefs.theme,
+        zoom: app.prefs.zoom, client: &app.client, actions: &mut actions };
+    let rows = app.registry.with_ext::<Downloads, _>("downloads", env,
+        |dl, cx| dl.integrity_views(cx, Some(app_id)))?;
+    let mut matching = rows.into_iter().filter(|row| {
+        let c = &row.copy;
+        row.can_start && c.owner == app.state.steam_id && c.epoch == app.state.launch_epoch && c.app == app_id
+            && app.local.installations.iter().any(|game| game.app_id == c.app
+                && game.library == c.library && game.install_dir == c.install_dir
+                && game.last_updated == c.updated && game.state == c.state
+                && origin.copy_matches(game, &c.volume))
+    });
+    let row = matching.next()?;
+    if matching.next().is_some() { return None; }
+    Some(VerifyOffer { copy: row.copy, ticket: row.ticket, attempt: origin.attempt() })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn submit_exact_verify(app: &mut SteamApp, ctx: &egui::Context, app_id: AppId, expected: &VerifyOffer) -> bool {
+    use crate::builtin::downloads::Downloads;
+    if exact_verify_offer(app, ctx, app_id).as_ref() != Some(expected) { return false; }
+    let mut actions = Vec::new();
+    let env = extensions::Env { state: &app.state, local: &app.local, theme: &app.prefs.theme,
+        zoom: app.prefs.zoom, client: &app.client, actions: &mut actions };
+    let admitted = app.registry.with_ext::<Downloads, _>("downloads", env,
+        |dl, cx| dl.begin_integrity(cx, &expected.copy, expected.ticket.as_ref())).unwrap_or(false);
+    if admitted { app.apply_actions(ctx, actions); }
+    admitted
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -2085,6 +2291,22 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let return_details = not_queued;
     let close_label = if return_details { t!("Game details") } else { t!("Close") };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let verify_offer = if steam_skin && !waiting && !prefix_blocked {
+        exact_verify_offer(app, ctx, app_id)
+    } else { None };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (verifyable, verify_generation) = {
+        let p = app.launch_popup.as_mut().expect("checked failure popup");
+        if p.verify_offer != verify_offer {
+            p.verify_offer = verify_offer.clone();
+            p.verify_generation = p.verify_generation.saturating_add(1);
+            p.failure_focus = FailureFocus::default();
+        }
+        (p.verify_offer.is_some() && p.verify_generation != u64::MAX, p.verify_generation)
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let (verifyable, verify_generation) = (false, 0u64);
     let (pointer_down, pointer_released) = ctx.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
     let (direction, accept, back, key_fresh, key_down, key_released) = ctx.input_mut(|i| {
         let key_down = i.key_down(egui::Key::Enter) || i.key_down(egui::Key::Space);
@@ -2108,7 +2330,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let mut failure = app.launch_popup.as_ref().expect("checked failure popup").failure_focus;
     let previous = failure.selected;
     let frame = ctx.cumulative_frame_nr();
-    let mut action = failure.step(frame, retryable, direction, !steam_skin && accept, back);
+    let mut action = failure.step_options(frame, retryable, verifyable, direction, !steam_skin && accept, back);
     let selected = failure.selected;
     if selected != previous {
         nav_sound::play_with_policy(Cue::FocusMove, policy);
@@ -2116,8 +2338,9 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
     let buttons = |ui: &mut egui::Ui, pal: Option<&SteamModalPalette>, card: Option<egui::Rect>| {
         let mut result = FailureButtons::default();
         ui.horizontal_wrapped(|ui| {
-            for item in [FailureAction::Retry, FailureAction::Close] {
+            for item in [FailureAction::Retry, FailureAction::Verify, FailureAction::Close] {
                 if item == FailureAction::Retry && !retryable && !prefix_blocked { continue; }
+                if item == FailureAction::Verify && !verifyable { continue; }
                 let enabled = item != FailureAction::Retry || retryable;
                 let label = if item == FailureAction::Close { close_label } else { item.label() };
                 let selected = enabled && selected == item;
@@ -2134,11 +2357,16 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 if visible {
                     match item {
                         FailureAction::Retry => result.rects.retry = Some(response.rect),
+                        FailureAction::Verify => result.rects.verify = Some(response.rect),
                         FailureAction::Close => result.rects.close = Some(response.rect),
                     }
                     if selected {
                         result.selected_visible = true;
-                        crate::bigpicture::record_launch_failure_focus(app, ui, &response, item == FailureAction::Retry);
+                        // The legacy QA hook has only Retry/Close labels.
+                        // Do not report Verify as either of those.
+                        if item != FailureAction::Verify {
+                            crate::bigpicture::record_launch_failure_focus(app, ui, &response, item == FailureAction::Retry);
+                        }
                     }
                     if focused && if card.is_some() {
                         response.clicked_by(egui::PointerButton::Primary)
@@ -2156,7 +2384,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             let pal = SteamModalPalette::steam_deck();
             let css_s = chrome::steam_launcher_css_scale(screen, s, ctx.pixels_per_point());
             let layout = steam_failure_layout(
-                ctx, screen, card_w, css_s, s, retryable || prefix_blocked, close_label, &name, &headline, guidance.as_deref(), &pal,
+                ctx, screen, card_w, css_s, s, retryable || prefix_blocked, verifyable, close_label, &name, &headline, guidance.as_deref(), &pal,
             );
             // A replacement popup, different localized copy or Retry
             // availability, owner, DPI, or measured card must earn its own
@@ -2166,7 +2394,7 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
             ];
             let identity = modal_id.with((
                 app.state.steam_id, &name, &headline, guidance.as_deref(), retryable,
-                (i18n::language().code(), t!("Retry"), close_label, prefix_blocked),
+                (i18n::language().code(), t!("Retry"), close_label, prefix_blocked, verifyable, verify_generation),
                 rect_key(screen), rect_key(layout.card), s.to_bits(), css_s.to_bits(),
                 (layout.pad.to_bits(), layout.footer_h.to_bits(), layout.gap.to_bits()),
             ));
@@ -2225,9 +2453,9 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
                 },
             );
             let stable = failure.steam_geometry_stable(
-                frame, identity, buttons.rects, retryable, focused && !ctx.will_discard(),
+                frame, identity, buttons.rects, retryable, verifyable, focused && !ctx.will_discard(),
             );
-            if ready && !stable && buttons.rects.complete(retryable) && !pointer_down && !key_down {
+            if ready && !stable && buttons.rects.complete(retryable, verifyable) && !pointer_down && !key_down {
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
             }
             let ready = failure.steam_confirm_allowed(
@@ -2281,8 +2509,22 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
         return;
     }
     // The awaiting card owns only Back/Close, never another Retry.
-    if waiting && action == FailureAction::Retry { return; }
+    if waiting && action != FailureAction::Close { return; }
     match action {
+        FailureAction::Verify => {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if verifyable && let Some(expected) = verify_offer.as_ref()
+                && app.launch_popup.as_ref().is_some_and(|p| p.instance == instance
+                    && p.verify_generation == verify_generation && p.verify_offer.as_ref() == Some(expected))
+                && submit_exact_verify(app, ctx, app_id, expected)
+            {
+                app.launch_popup = None;
+                // Show actual Verify worker status, not a fabricated success
+                // and never an automatic game launch or repair.
+                app.bigpicture.switch_tab(crate::bigpicture::Tab::Downloads, ctx.input(|i| i.time), true);
+                nav_sound::play_with_policy(Cue::Confirm, policy);
+            }
+        }
         FailureAction::Retry => {
             let mut actions = Vec::new();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2833,7 +3075,7 @@ struct SteamFailureLayout {
 
 fn steam_failure_layout(
     ctx: &egui::Context, screen: egui::Rect, inner_width: f32,
-    css_s: f32, s: f32, retryable: bool, close_label: &str, name: &str, headline: &str, guidance: Option<&str>,
+    css_s: f32, s: f32, retryable: bool, verifyable: bool, close_label: &str, name: &str, headline: &str, guidance: Option<&str>,
     pal: &SteamModalPalette,
 ) -> SteamFailureLayout {
     let pad = (24.0 * css_s).clamp(16.0, 36.0);
@@ -2860,9 +3102,20 @@ fn steam_failure_layout(
             .max(112.0 * s)
     };
     let spacing = ctx.global_style().spacing.item_spacing;
-    let two_rows = retryable && button_width(t!("Retry")) + spacing.x + button_width(close_label) > inner;
+    let mut rows = 1usize;
+    let mut used = 0.0;
+    for label in [retryable.then_some(t!("Retry")), verifyable.then_some(t!("Verify integrity of game files")), Some(close_label)]
+        .into_iter().flatten() {
+        let width = button_width(label).min(inner);
+        if used > 0.0 && used + spacing.x + width > inner {
+            rows += 1;
+            used = width;
+        } else {
+            used += width + if used > 0.0 { spacing.x } else { 0.0 };
+        }
+    }
     let button_h = (48.0 * s).max(48.0);
-    let footer_h = button_h + if two_rows { button_h + spacing.y } else { 0.0 };
+    let footer_h = button_h * rows as f32 + spacing.y * rows.saturating_sub(1) as f32;
     let gap = 14.0 * s;
     let height = (2.0 * pad + body + gap + footer_h)
         .min((screen.height() - 16.0 * css_s).max(1.0));
@@ -4577,18 +4830,18 @@ mod tests {
         let mut focus = FailureFocus::default();
         let id = egui::Id::new("failure-instance-a");
         let rect = egui::Rect::from_min_size(pos2(20.0,20.0),vec2(100.0,48.0));
-        let buttons = FailureButtonRects { retry: Some(rect), close: Some(rect.translate(vec2(120.0,0.0))) };
+        let buttons = FailureButtonRects { retry: Some(rect), verify: None, close: Some(rect.translate(vec2(120.0,0.0))) };
         // First gate never accepts; actual row identities must agree across
         // consecutive rendered frames, and same-pass/replacement is fail closed.
-        assert!(!focus.steam_geometry_stable(10,id,buttons,true,true));
-        assert!(focus.steam_geometry_stable(11,id,buttons,true,true));
-        assert!(!focus.steam_geometry_stable(11,id,buttons,true,true));
+        assert!(!focus.steam_geometry_stable(10,id,buttons,true,false,true));
+        assert!(focus.steam_geometry_stable(11,id,buttons,true,false,true));
+        assert!(!focus.steam_geometry_stable(11,id,buttons,true,false,true));
         let shifted = FailureButtonRects { retry: Some(rect.translate(vec2(4.0,0.0))), ..buttons };
-        assert!(!focus.steam_geometry_stable(12,id,shifted,true,true));
-        assert!(focus.steam_geometry_stable(13,id,shifted,true,true));
-        assert!(!focus.steam_geometry_stable(14,id.with("new"),shifted,true,true));
-        assert!(!focus.steam_geometry_stable(15,id.with("new"),FailureButtonRects::default(),true,true));
-        assert!(!focus.steam_geometry_stable(16,id.with("new"),shifted,true,false));
+        assert!(!focus.steam_geometry_stable(12,id,shifted,true,false,true));
+        assert!(focus.steam_geometry_stable(13,id,shifted,true,false,true));
+        assert!(!focus.steam_geometry_stable(14,id.with("new"),shifted,true,false,true));
+        assert!(!focus.steam_geometry_stable(15,id.with("new"),FailureButtonRects::default(),true,false,true));
+        assert!(!focus.steam_geometry_stable(16,id.with("new"),shifted,true,false,false));
 
         // A blocked held gesture must not cross into the newly ready card.
         assert!(!focus.steam_confirm_allowed(20,false,true,false,true,false));

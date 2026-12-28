@@ -1304,6 +1304,35 @@ mod tests {
     }
 
     #[test]
+    fn w42_family_two_sources_do_not_infer_idle_or_confirm_across_offline() {
+        let key = (7, 91);
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: key.0, account: "fixture".into() });
+        state.apply(&Event::InventoryAccess { owner: key.0, key: std::sync::Arc::new(()) });
+        let mut family = group();
+        family.members = [7, 8].into_iter().map(|steam_id| model::FamilyMember {
+            steam_id, role: model::FamilyRole::Adult, ..Default::default()
+        }).collect();
+        state.apply(&Event::Family { steam_id: key.0, result: Ok(model::FamilyStatus {
+            family: Some(family), role: model::FamilyRole::Adult, ..Default::default()
+        }) });
+        let book = Catalog::read(&state, key).expect("current family catalogue without a running-app report");
+        assert_eq!(book.copies.iter().map(|copy| copy.owner).collect::<Vec<_>>(), [7, 8]);
+        assert_eq!((book.copy_use(7), book.copy_use(8)), (CopyUse::Unknown, CopyUse::Unknown));
+        assert!(book.target(7).is_none());
+        assert_eq!(book.target(8).map(|target| target.lender), Some(8));
+
+        let mut panel = Panel { fresh_for: Some(key.0), catalog: Some(book), ..Default::default() };
+        panel.select(8, 41, None);
+        assert!(panel.review.is_some());
+        state.apply(&Event::Link(client::Link::Offline));
+        assert!(family::copy_occupancy(&state, key.1).is_none());
+        let offline = Catalog::read(&state, key);
+        assert!(panel.confirm(offline.as_ref(), 42, None).is_none());
+        assert!(panel.pending.is_none(), "an offline review never grants a new copy preference");
+    }
+
+    #[test]
     fn family_copy_late_receipt_while_hidden_requires_new_read() {
         let mut panel = ready();
         let (request, target) = panel.confirm(Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();

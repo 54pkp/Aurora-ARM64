@@ -31,8 +31,26 @@ fn queue_live(state: &client::State) -> bool {
     state.steam_id != 0 && state.online() && state.phase == client::state::Phase::LoggedIn
 }
 
-fn discovery_step_matches(queue: &[AppId], from: usize, app: usize, pos: usize) -> bool {
-    from == pos && app != 0 && queue.get(pos).is_some_and(|id| *id as usize == app)
+fn discovery_step_matches(queue: &[AppId], from: usize, app: AppId, pos: usize) -> bool {
+    from == pos && app != 0 && queue.get(pos) == Some(&app)
+}
+
+/// A rendered native card, not an index that can be reused by another queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BpDiscoveryCard {
+    visit: u64,
+    lease: u64,
+    instance: u64,
+    position: usize,
+    app_id: AppId,
+}
+
+impl BpDiscoveryCard {
+    pub(crate) fn focus_id(self, action: &'static str) -> egui::Id {
+        // B gives the parent a new action visit, but the same queue/card must
+        // still match its saved focus. A replacement queue never matches it.
+        egui::Id::unique((action, self.instance, self.position, self.app_id))
+    }
 }
 
 fn discovery_frame_contiguous(previous: Option<u64>, frame: u64) -> bool {
@@ -47,10 +65,14 @@ impl Store {
             t!("Next in queue")
         }
     }
+    pub(super) fn replace_discovery_queue(&mut self, queue: Option<Result<Vec<AppId>, String>>) {
+        self.cancel_discovery_step();
+        self.discovery_bp_instance = self.discovery_bp_instance.wrapping_add(1);
+        self.discovery = queue.map(|r| r.map(sanitize_queue));
+    }
+
     pub(super) fn ask_queue(&mut self, ctx: &Ctx, rebuild: bool) {
-        self.discovery_skip = None;
-        self.discovery_bp_pending = None;
-        self.discovery_bp_ready = None;
+        self.cancel_discovery_step();
         if ctx.state.account == "demo" {
             self.discovery_wait = false;
             self.discovery_late = false;
@@ -64,7 +86,7 @@ impl Store {
                 }
                 _ => DEMO_QUEUE.to_vec(),
             };
-            self.discovery = Some(Ok(sanitize_queue(next)));
+            self.replace_discovery_queue(Some(Ok(next)));
             return;
         }
         let action = if rebuild {
@@ -76,7 +98,7 @@ impl Store {
             self.discovery_wait = false;
             self.discovery_late = false;
             self.discovery_asked = None;
-            self.discovery = Some(Err(t!("Offline. Connect to load your discovery queue.").into()));
+            self.replace_discovery_queue(Some(Err(t!("Offline. Connect to load your discovery queue.").into())));
             return;
         };
         self.discovery_wait = true;
@@ -145,9 +167,9 @@ impl Store {
         let success = confirmed && queue_live(ctx.state) && started.elapsed() < QUEUE_WAIT;
         self.discovery_skip = None;
         let bp_pending = self.discovery_bp_pending.take();
-        if let Some((from, app)) = bp_pending {
-            if success {
-                self.discovery_bp_ready = Some((from, app));
+        if let Some(card) = bp_pending {
+            if success && self.bp_discovery_card(card.position) == Some(card) {
+                self.discovery_bp_ready = Some(card);
             } else {
                 ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
             }
@@ -174,9 +196,35 @@ impl Store {
             previous
         });
         if !discovery_frame_contiguous(previous, frame) {
-            self.cancel_discovery_step();
+            self.revoke_bp_discovery_card();
         }
         self.drawn_frame = frame;
+    }
+
+    /// Each route arrival has its own action lease, including a same-frame Back.
+    pub(crate) fn bp_discovery_enter_visit(&mut self, visit: u64) -> bool {
+        self.touch_bp_discovery();
+        if self.discovery_bp_visit == Some(visit) {
+            return false;
+        }
+        self.cancel_discovery_step();
+        self.discovery_bp_visit = Some(visit);
+        true
+    }
+
+    pub(crate) fn bp_discovery_card(&self, position: usize) -> Option<BpDiscoveryCard> {
+        if self.discovery_wait || self.discovery_late {
+            return None;
+        }
+        let visit = self.discovery_bp_visit?;
+        let app_id = *self.discovery.as_ref()?.as_ref().ok()?.get(position)?;
+        (app_id != 0).then_some(BpDiscoveryCard {
+            visit,
+            lease: self.discovery_bp_lease,
+            instance: self.discovery_bp_instance,
+            position,
+            app_id,
+        })
     }
 
     /// Big Picture: current discovery queue state (requests the queue if not loaded).
@@ -193,7 +241,7 @@ impl Store {
 
     /// Big Picture: whether a step-advance request is currently in flight.
     pub(crate) fn bp_discovery_advancing(&self) -> bool {
-        self.discovery_skip.is_some()
+        self.discovery_skip.is_some() || self.discovery_bp_ready.is_some()
     }
 
     /// An old step has no authority to move a newly visited queue card.
@@ -203,45 +251,54 @@ impl Store {
         self.discovery_bp_ready = None;
     }
 
+    fn revoke_bp_discovery_card(&mut self) {
+        self.cancel_discovery_step();
+        self.discovery_bp_lease = self.discovery_bp_lease.wrapping_add(1);
+    }
+
+    fn bp_discovery_can_step(&self, card: BpDiscoveryCard) -> bool {
+        self.bp_discovery_card(card.position) == Some(card)
+            && self.discovery_bp_spent != Some(card)
+            && !self.bp_discovery_advancing()
+    }
+
     /// Big Picture: clear any pending step-advance and wait state when exiting the queue.
     pub(crate) fn bp_discovery_cancel(&mut self) {
-        self.cancel_discovery_step();
+        self.revoke_bp_discovery_card();
+        self.discovery_bp_visit = None;
         self.discovery_wait = false;
         self.discovery_asked = None;
         self.discovery_late = false;
     }
 
     /// Big Picture: advance one item forward in the discovery queue.
-    /// Returns `Some(next_pos)` immediately in demo mode, or `None` while waiting for Steam confirmation.
-    pub(crate) fn bp_discovery_advance(&mut self, ctx: &mut Ctx, pos: usize, id: AppId) -> Option<usize> {
+    /// Demo steps are immediate; live steps require the actor's exact confirmation.
+    pub(crate) fn bp_discovery_advance(&mut self, ctx: &mut Ctx, card: BpDiscoveryCard) -> Option<usize> {
         self.touch_bp_discovery();
-        if ctx.state.account == "demo" {
-            self.discovery_bp_pending = None;
-            self.discovery_bp_ready = None;
-            return Some(pos + 1);
-        }
-        if self.discovery_wait || self.discovery_late {
+        if !self.bp_discovery_can_step(card) {
             return None;
         }
-        if self.begin_live_discovery_step(ctx, id) {
-            // Keep the actual AppID, not the next numeric position. A
-            // same-position card in a rebuilt queue is a different target.
-            self.discovery_bp_pending = Some((pos, id as usize));
-            self.discovery_bp_ready = None;
+        if ctx.state.account == "demo" {
+            self.discovery_bp_spent = Some(card);
+            return Some(card.position + 1);
+        }
+        if self.begin_live_discovery_step(ctx, card.app_id) {
+            self.discovery_bp_pending = Some(card);
         }
         None
     }
 
-    /// Big Picture: poll whether an in-flight step-advance has finished or timed out.
-    pub(crate) fn bp_discovery_poll_advance(&mut self, ctx: &mut Ctx, pos: usize) -> Option<usize> {
+    /// Poll only once the painted page's own navigation inputs have been handled.
+    pub(crate) fn bp_discovery_poll_advance(&mut self, ctx: &mut Ctx, card: BpDiscoveryCard) -> Option<usize> {
         self.touch_bp_discovery();
-        // This is called before queue_state() by the native page. In
-        // particular a receipt already marked ready must not advance offline.
         if ctx.state.account != "demo" && !queue_live(ctx.state) {
             self.bp_discovery_cancel();
             return None;
         }
-        if self.discovery_bp_pending.is_some_and(|(from, _)| from != pos) {
+        if self.bp_discovery_card(card.position) != Some(card) {
+            return None;
+        }
+        if self.discovery_bp_pending.is_some_and(|pending| pending != card) {
             self.cancel_discovery_step();
         }
         if let Some((request, started)) = &self.discovery_skip
@@ -249,12 +306,13 @@ impl Store {
         {
             self.finish_skip(ctx, &request.clone(), false);
         }
-        let (from, app) = self.discovery_bp_ready.take()?;
+        let ready = self.discovery_bp_ready.take()?;
         let queue = self.discovery.as_ref()?.as_ref().ok()?;
-        if self.discovery_wait || self.discovery_late || !discovery_step_matches(queue, from, app, pos) {
+        if ready != card || !discovery_step_matches(queue, ready.position, ready.app_id, card.position) {
             return None;
         }
-        Some(pos + 1)
+        self.discovery_bp_spent = Some(card);
+        Some(card.position + 1)
     }
 
     /// Big Picture: whether the user is following `id`.
@@ -300,10 +358,13 @@ impl Store {
     pub(crate) fn bp_discovery_ignore_and_advance(
         &mut self,
         ctx: &mut Ctx,
-        pos: usize,
-        id: AppId,
+        card: BpDiscoveryCard,
     ) -> Option<usize> {
         self.touch_bp_discovery();
+        if !self.bp_discovery_can_step(card) {
+            return None;
+        }
+        let id = card.app_id;
         let next = !self.is_ignored(ctx, id);
         if ctx.state.account == "demo" {
             self.demo_ignored.insert(id, next);
@@ -313,7 +374,7 @@ impl Store {
         }) {
             return None;
         }
-        if next { self.bp_discovery_advance(ctx, pos, id) } else { None }
+        if next { self.bp_discovery_advance(ctx, card) } else { None }
     }
 
     fn is_followed(&self, ctx: &Ctx, id: AppId) -> bool {

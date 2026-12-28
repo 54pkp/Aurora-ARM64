@@ -656,6 +656,9 @@ pub(crate) struct ManagedRenderScope {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ManagedRenderIntent {
     pub scope: ManagedRenderScope,
+    /// Exact Sway observer (connection generation, configure epoch).
+    /// Independent of the Vulkan connection and swapchain generations.
+    pub foreground_lease: (u64, u32),
     pub half_rate: bool,
     pub target_fps: Option<u32>,
     pub no_frame_generation: bool,
@@ -665,12 +668,14 @@ impl ManagedRenderIntent {
     /// Use the resolved, same-launch profile, not current list selection or a measured FPS.
     pub(crate) fn from_profile(
         scope: ManagedRenderScope,
+        foreground_lease: (u64, u32),
         profile: &client::perf_profile::PerformanceProfile,
         no_frame_generation: bool,
         no_external_limiter: bool,
     ) -> Self {
         Self {
             scope,
+            foreground_lease,
             half_rate: profile.half_rate_shading,
             target_fps: profile.fps_limit.as_u32(),
             no_frame_generation,
@@ -700,6 +705,9 @@ pub(crate) struct ManagedRenderLane {
     pub target: u32,
     pub sequence: u64,
     pub evidence: Option<client::ingame::wire::RenderReply>,
+    /// Ingress time of the authenticated observed or release reply. A later
+    /// ROOT poll, reopen, or another view must not extend its lifetime.
+    pub received_at: Option<Instant>,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ManagedRenderStatus {
@@ -713,26 +721,26 @@ struct RenderLaneSample {
 }
 
 impl RenderLaneSample {
-    fn observe(previous: Option<Self>, lane: ManagedRenderLane, now: Instant) -> Self {
-        // RenderHost is synchronously polled on ROOT. Re-reading the same
-        // authenticated sequence isn't an observation, even when the sibling
-        // lane changes or a new drawer starts listening.
-        let observed_at = previous
-            .filter(|old| {
-                matches!(lane.phase, ManagedRenderPhase::Observed | ManagedRenderPhase::Released)
-                    && old.lane.phase == lane.phase
-                    && (old.lane.connection_generation, old.lane.resource_generation,
-                        old.lane.request_id, old.lane.sequence)
-                        == (lane.connection_generation, lane.resource_generation,
-                            lane.request_id, lane.sequence)
-            })
-            .map_or(now, |old| old.observed_at);
-        Self { lane, observed_at }
+    fn observe(lane: ManagedRenderLane, now: Instant) -> Self {
+        if matches!(lane.phase, ManagedRenderPhase::Observed | ManagedRenderPhase::Released) {
+            if let Some(at) = lane.received_at.filter(|&at| now.checked_duration_since(at).is_some()) {
+                return Self { lane, observed_at: at };
+            }
+            // Neither a phase label nor a fresh UI poll supplies proof.
+            return Self { lane: ManagedRenderLane::default(), observed_at: now };
+        }
+        Self { lane, observed_at: now }
     }
 }
 
 type HostedRenderIntent = (u64, ManagedRenderIntent);
 type RenderIntentStamp = (Instant, HostedRenderIntent);
+type RenderOwner = (u64, ManagedRenderScope, (u64, u32));
+pub(crate) const MANAGED_RENDER_ROOT_TTL: std::time::Duration = std::time::Duration::from_millis(200);
+
+fn render_owner((login, intent): HostedRenderIntent) -> RenderOwner {
+    (login, intent.scope, intent.foreground_lease)
+}
 
 #[derive(Clone, Copy, Debug)]
 struct RenderFeedback {
@@ -743,24 +751,12 @@ struct RenderFeedback {
 }
 
 impl RenderFeedback {
-    fn observe(
-        previous: Option<Self>,
-        source: HostedRenderIntent,
-        status: ManagedRenderStatus,
-        now: Instant,
-    ) -> Self {
-        let previous = previous.filter(|old| {
-            old.source.0 == source.0 && old.source.1.scope == source.1.scope
-        });
+    fn observe(source: HostedRenderIntent, status: ManagedRenderStatus, now: Instant) -> Self {
         Self {
             sampled_at: now,
             source,
-            half_rate: RenderLaneSample::observe(
-                previous.map(|old| old.half_rate), status.half_rate, now,
-            ),
-            frame_pacing: RenderLaneSample::observe(
-                previous.map(|old| old.frame_pacing), status.frame_pacing, now,
-            ),
+            half_rate: RenderLaneSample::observe(status.half_rate, now),
+            frame_pacing: RenderLaneSample::observe(status.frame_pacing, now),
         }
     }
 }
@@ -804,7 +800,16 @@ fn native_feedback<T>(
         P::Rejected => NativePerfPhase::Rejected,
         P::NextLaunchRequired => NativePerfPhase::NextLaunch,
         P::TimedOut => NativePerfPhase::TimedOut,
-        P::Released => NativePerfPhase::Restored,
+        P::Released => {
+            // A release is the terminal acknowledgement for this Off ticket.
+            // A drawer reopening must not turn an old release into new proof.
+            if lane.target != 0 || lane.received_at.is_none_or(|at| {
+                Instant::now().checked_duration_since(at).is_none_or(|age| age >= NATIVE_RENDER_FRESH)
+            }) {
+                return None;
+            }
+            NativePerfPhase::Restored
+        }
         P::Observed => match (shading, lane.evidence) {
             (
                 true,
@@ -875,13 +880,14 @@ pub(crate) fn sync_managed_render(ctx: &egui::Context, intent: Option<HostedRend
             && i.scope.output_generation != 0
             && i.scope.peer_pid > 1
             && i.scope.peer_start_ticks != 0
+            && i.foreground_lease.0 != 0
+            && i.foreground_lease.1 != 0
     });
-    let scope = |(login, i): HostedRenderIntent| (login, i.scope);
     let (changed, retired) = ctx.data_mut(|d| {
         let old = d
             .get_temp::<RenderIntentStamp>(render_input_id())
             .map(|(_, i)| i);
-        let changed_owner = old.map(scope) != intent.map(scope);
+        let changed_owner = old.map(render_owner) != intent.map(render_owner);
         if changed_owner {
             d.remove::<RenderFeedback>(render_result_id());
         }
@@ -1099,7 +1105,8 @@ mod w36_tearing_host_tests {
         ManagedRenderLane { phase: if allow { ManagedRenderPhase::Observed } else { ManagedRenderPhase::Released },
             connection_generation: 5, resource_generation: 9, request_id: if allow { 12 } else { 13 },
             target: u32::from(allow), sequence: seq,
-            evidence: Some(client::ingame::wire::RenderReply::TearingHintSent { submit_sequence: seq, allow }) }
+            evidence: Some(client::ingame::wire::RenderReply::TearingHintSent { submit_sequence: seq, allow }),
+            received_at: None }
     }
 
     #[test]
@@ -1161,23 +1168,38 @@ mod w36_tearing_host_tests {
     }
 }
 
-fn current_render_intent(ctx: &egui::Context) -> Option<HostedRenderIntent> {
-    let (at, i) = ctx.data(|d| d.get_temp::<RenderIntentStamp>(render_input_id()))?;
-    (at.elapsed() < NATIVE_RENDER_FRESH).then_some(i)
+fn cached_render_intent_at(ctx: &egui::Context, now: Instant) -> Option<HostedRenderIntent> {
+    let (at, intent) = ctx.data(|d| d.get_temp::<RenderIntentStamp>(render_input_id()))?;
+    now.checked_duration_since(at).filter(|&age| age < MANAGED_RENDER_ROOT_TTL)?;
+    Some(intent)
 }
+
+fn current_render_intent(ctx: &egui::Context) -> Option<HostedRenderIntent> {
+    let now = Instant::now();
+    let source = cached_render_intent_at(ctx, now)?;
+    // Only Odin/Sway publishes native ROOT intents in production. Also
+    // reject a revoked worker between the last ROOT tick and this poll.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !crate::odin_sway::game_scaling::render_owner_is_live(source.0, source.1, now) {
+        return None;
+    }
+    Some(source)
+}
+
 /// Cross-context delivery may use only the still-current ROOT proof. Never get
 /// a PID or birth from the selected AppID, a saved limit, or an older report.
-fn proved_render_source(root: &egui::Context, login: u64, scope: ManagedRenderScope) -> Option<ManagedRenderIntent> {
-    let (current_login, intent) = current_render_intent(root)?;
+fn render_source_for(
+    source: Option<HostedRenderIntent>,
+    login: u64,
+    scope: ManagedRenderScope,
+) -> Option<ManagedRenderIntent> {
+    let (current_login, intent) = source?;
     (current_login == login && intent.scope == scope).then_some(intent)
 }
 
-fn render_feedback(
-    ctx: &egui::Context, login: u64, scope: ManagedRenderScope,
-) -> Option<RenderFeedback> {
+fn render_feedback(ctx: &egui::Context, source: HostedRenderIntent) -> Option<RenderFeedback> {
     let report = ctx.data(|d| d.get_temp::<RenderFeedback>(render_result_id()))?;
-    (report.source.0 == login
-        && report.source.1.scope == scope
+    (render_owner(report.source) == render_owner(source)
         && report.sampled_at.elapsed() < NATIVE_RENDER_FRESH)
         .then_some(report)
 }
@@ -1189,7 +1211,7 @@ pub(crate) fn managed_render_status(
     if intent.scope != scope {
         return None;
     }
-    let report = render_feedback(ctx, login, scope)?;
+    let report = render_feedback(ctx, (login, intent))?;
     let live = |s: RenderLaneSample| {
         if matches!(s.lane.phase, ManagedRenderPhase::Observed | ManagedRenderPhase::Released)
             && s.observed_at.elapsed() >= NATIVE_RENDER_FRESH
@@ -1218,11 +1240,13 @@ pub(crate) fn publish_managed_render_feedback(
 ) {
     let context = perf_owner(selected.scope);
     let Some(view) = native_perf_selection_for_login(target, context, Some(login), visit) else { return };
-    let Some(selected) = proved_render_source(root, login, selected.scope) else {
+    let Some(selected) = render_source_for(current_render_intent(root), login, selected.scope)
+        .filter(|current| current.foreground_lease == selected.foreground_lease)
+    else {
         retire_native_feedback(target, selected.scope);
         return;
     };
-    let Some(report) = render_feedback(root, login, selected.scope) else {
+    let Some(report) = render_feedback(root, (login, selected)) else {
         let _ = publish_native_half_rate_at(target, context, None);
         // The authenticated foreground still exists. No Vulkan report is not
         // a pacing success, nor is it permission to invent a process identity.
@@ -1268,24 +1292,23 @@ fn write_render_status(
     wanted: Option<HostedRenderIntent>,
     value: Option<(ManagedRenderScope, ManagedRenderStatus)>,
 ) {
-    let previous = ctx.data(|d| d.get_temp::<RenderFeedback>(render_result_id()));
     let value = wanted.zip(value).filter(|((_, intent), (scope, _))| intent.scope == *scope);
     // A foreground can be published without a Vulkan report. Track that owner
     // separately so a lost/replaced intent also retires the no-report path.
-    let key = wanted.map(|(login, intent)| (login, intent.scope));
+    let key = wanted.map(render_owner);
     let retired = ctx.data_mut(|d| {
         let id = egui::Id::new("aurora.native-render.v1.projected-source");
-        let old = d.get_temp::<(u64, ManagedRenderScope)>(id);
+        let old = d.get_temp::<RenderOwner>(id);
         if old != key {
             if let Some(key) = key { d.insert_temp(id, key); }
-            else { d.remove::<(u64, ManagedRenderScope)>(id); }
+            else { d.remove::<RenderOwner>(id); }
         }
         old.filter(|&old| key != Some(old))
     });
-    if let Some((_, scope)) = retired { retire_native_feedback(ctx, scope); }
+    if let Some((_, scope, _)) = retired { retire_native_feedback(ctx, scope); }
     ctx.data_mut(|d| {
         if let Some((source, (_, status))) = value {
-            d.insert_temp(render_result_id(), RenderFeedback::observe(previous, source, status, Instant::now()));
+            d.insert_temp(render_result_id(), RenderFeedback::observe(source, status, Instant::now()));
         } else {
             d.remove::<RenderFeedback>(render_result_id());
         }
@@ -1305,27 +1328,35 @@ mod w20_native_render_delivery_tests {
         let ctx = egui::Context::default();
         let scope = ManagedRenderScope { owner: 8, app_id: 9, playing_revision: 11, output_generation: 12,
             peer_pid: 14, peer_start_ticks: 15 };
-        let intent = ManagedRenderIntent { scope, half_rate: false, target_fps: Some(40),
-            no_frame_generation: true, no_external_limiter: true };
+        let intent = ManagedRenderIntent { scope, foreground_lease: (8, 13), half_rate: false,
+            target_fps: Some(40), no_frame_generation: true, no_external_limiter: true };
+        let prove = |login, scope| {
+            render_source_for(cached_render_intent_at(&ctx, Instant::now()), login, scope)
+        };
         sync_managed_render(&ctx, Some((3, intent)));
         write_render_status(&ctx, Some((3, intent)), None);
-        assert!(render_feedback(&ctx, 3, scope).is_none());
-        assert_eq!(proved_render_source(&ctx, 3, scope), Some(intent));
-        assert!(proved_render_source(&ctx, 4, scope).is_none());
+        assert!(render_feedback(&ctx, (3, intent)).is_none());
+        assert_eq!(prove(3, scope), Some(intent));
+        assert!(prove(4, scope).is_none());
         for wrong in [ManagedRenderScope { owner: 99, ..scope }, ManagedRenderScope { app_id: 99, ..scope },
             ManagedRenderScope { playing_revision: 99, ..scope }, ManagedRenderScope { output_generation: 99, ..scope },
             ManagedRenderScope { peer_pid: 99, ..scope }, ManagedRenderScope { peer_start_ticks: 99, ..scope }] {
-            assert!(proved_render_source(&ctx, 3, wrong).is_none());
+            assert!(prove(3, wrong).is_none());
         }
         let at = Instant::now();
         let release = ManagedRenderLane { phase: ManagedRenderPhase::Released, connection_generation: 5,
-            resource_generation: 6, request_id: 7, ..Default::default() };
-        let sample = RenderLaneSample::observe(None, release, at);
-        let read_again = RenderLaneSample::observe(Some(sample), release, at + NATIVE_RENDER_FRESH);
-        assert_eq!(read_again.observed_at, at);
+            resource_generation: 6, request_id: 7, received_at: Some(at), ..Default::default() };
+        let first_read = RenderLaneSample::observe(release, at + NATIVE_RENDER_FRESH);
+        assert_eq!(first_read.observed_at, at);
+        assert_eq!(native_feedback(scope, release, false, 0, true).map(|f| f.phase),
+            Some(NativePerfPhase::Restored));
+        let stale = ManagedRenderLane { received_at: at.checked_sub(NATIVE_RENDER_FRESH), ..release };
+        assert!(native_feedback(scope, stale, false, 0, true).is_none());
+        assert_eq!(RenderLaneSample::observe(ManagedRenderLane { received_at: None, ..release }, at)
+            .lane.phase, ManagedRenderPhase::Unavailable);
         sync_managed_render(&ctx, None);
         write_render_status(&ctx, None, None);
-        assert!(proved_render_source(&ctx, 3, scope).is_none());
+        assert!(prove(3, scope).is_none());
     }
 
     #[test]
@@ -1335,13 +1366,13 @@ mod w20_native_render_delivery_tests {
             peer_pid: 5, peer_start_ticks: 6,
         };
         let intent = ManagedRenderIntent {
-            scope, half_rate: true, target_fps: Some(60),
+            scope, foreground_lease: (10, 15), half_rate: true, target_fps: Some(60),
             no_frame_generation: true, no_external_limiter: true,
         };
         let now = Instant::now();
         let shade = ManagedRenderLane {
             connection_generation: 7, resource_generation: 8, request_id: 9,
-            phase: ManagedRenderPhase::Observed, target: 1, sequence: 20,
+            phase: ManagedRenderPhase::Observed, target: 1, sequence: 20, received_at: Some(now),
             evidence: Some(RenderReply::Shaded {
                 submit_sequence: 20, image_index: 0, fragment_width: 1,
                 fragment_height: 2, covered_draws: 2,
@@ -1363,16 +1394,28 @@ mod w20_native_render_delivery_tests {
         assert_eq!(native_feedback(scope, paced(24, 4), FpsLimit::Fps60, 60, false).map(|f| f.phase),
             Some(NativePerfPhase::Applied { sequence: 24 }));
 
-        let t0 = RenderFeedback::observe(None, (11, intent), ManagedRenderStatus {
-            half_rate: shade, frame_pacing: paced(24, 4),
-        }, now);
         let later = now + NATIVE_RENDER_FRESH;
-        let next = RenderFeedback::observe(Some(t0), (11, intent), ManagedRenderStatus {
-            half_rate: shade, frame_pacing: paced(25, 6),
+        let next = RenderFeedback::observe((11, intent), ManagedRenderStatus {
+            half_rate: shade,
+            frame_pacing: ManagedRenderLane { received_at: Some(later), ..paced(25, 6) },
         }, later);
+        // The first read after re-opening or a delayed ROOT poll cannot stamp
+        // the old draw with a current time, even if no cached report exists.
         assert_eq!(next.half_rate.observed_at, now);
         assert_eq!(next.frame_pacing.observed_at, later);
         assert_eq!(next.half_rate.lane.request_id, 9);
+
+        let ctx = egui::Context::default();
+        sync_managed_render(&ctx, Some((11, intent)));
+        write_render_status(&ctx, Some((11, intent)), Some((scope, ManagedRenderStatus {
+            half_rate: shade, frame_pacing: paced(24, 4),
+        })));
+        assert!(render_feedback(&ctx, (11, intent)).is_some());
+        let replacement = ManagedRenderIntent { foreground_lease: (11, 15), ..intent };
+        assert!(render_feedback(&ctx, (11, replacement)).is_none());
+        sync_managed_render(&ctx, Some((11, replacement)));
+        assert!(render_feedback(&ctx, (11, intent)).is_none());
+        assert!(cached_render_intent_at(&ctx, Instant::now() + MANAGED_RENDER_ROOT_TTL).is_none());
     }
 }
 

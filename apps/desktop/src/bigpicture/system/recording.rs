@@ -7514,6 +7514,8 @@ mod ui_w10_rolling_replay_tests{
             let state = l.state.lock().unwrap();
             let spans = proved_replay_spans(&state);
             assert_eq!(spans[0].end_ms, 3000);
+            // The retained prefix is available, but is not the later input-time cutoff.
+            assert!(select_replay_span(&spans, short.begin, 3000).unwrap().is_some());
             assert!(select_replay_span(&spans, exact.begin, exact.end).unwrap().is_none());
             assert!(select_replay_span(&spans, short.begin, short.end).unwrap().is_none());
             assert!(select_replay_span(&spans, a.begin, a.end).unwrap().is_none());
@@ -7530,6 +7532,7 @@ mod ui_w10_rolling_replay_tests{
         assert_eq!(short_sealed.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
         assert_eq!(short_sealed[0].end_ms, 3000);
         assert_eq!((short.begin, short.end), (1000, 3100));
+        drop(short);
         let frozen = a.wait_closed().unwrap();
         assert_eq!(frozen.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
         assert_eq!(frozen[0].end_ms, 3000);
