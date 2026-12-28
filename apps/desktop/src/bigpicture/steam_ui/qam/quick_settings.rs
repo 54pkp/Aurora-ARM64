@@ -1281,6 +1281,13 @@ mod tests {
         fn frame(
             &mut self, scroll_css: f32, dir: Option<Dir>, pressed: bool, manual: bool,
         ) -> (Option<(Id, Rect)>, bool, Option<QuickSettingsSectionIntent>) {
+            self.frame_with_events(scroll_css, dir, pressed, manual, Vec::new())
+        }
+
+        fn frame_with_events(
+            &mut self, scroll_css: f32, dir: Option<Dir>, pressed: bool, manual: bool,
+            events: Vec<egui::Event>,
+        ) -> (Option<(Id, Rect)>, bool, Option<QuickSettingsSectionIntent>) {
             let ctx = self.ctx.clone();
             let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
             let view = self.viewport;
@@ -1288,11 +1295,17 @@ mod tests {
             self.now += 0.025;
             let mut result = (None, false, None);
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(self.now),
-                ..Default::default() }, |ui| {
+                events, ..Default::default() }, |ui| {
                 let frame = rail::begin_focus(ui, &mut self.focus, rail::RailInput {
                     preferred_entry: &[], visible_tabs: &[self.tab], active_tab: self.tab,
                     decky_subpage: false, dir, pressed, active: true,
                 });
+                // A declared rail tab must also have a real Bar registration.
+                // Otherwise Left reaches it but end() falls back to Brightness.
+                let tab_rect = Rect::from_min_size(
+                    egui::pos2(view.right(), view.top()), vec2(48.0, 48.0),
+                );
+                self.focus.item(ui, self.tab, tab_rect, ui.clip_rect(), Place::Bar);
                 begin_row_reveal_pass(&ctx, pos, manual);
                 let scope = QuickSettingsDragScope {
                     account: 1, login: 2, launch_epoch: 3, game: Some(4), launch_revision: 5,
@@ -1310,7 +1323,13 @@ mod tests {
                 self.focus.item(ui, mixer, Rect::from_min_size(view.min, vec2(1.0, 1.0)), view, Place::Page);
                 let offer = take_row_reveal(&ctx);
                 assert!(take_row_reveal(&ctx).is_none(), "one offer per paint pass");
-                if offer.is_none() { self.focus.end(&[], self.tab); }
+                if offer.is_none() {
+                    if frame.entered_empty {
+                        self.focus.end_drawer_entry(&[], self.tab);
+                    } else {
+                        self.focus.end(&[], self.tab);
+                    }
+                }
                 result = (offer, row_reveal_focus_committed(&ctx), intent);
             }).textures_delta.clear();
             result
@@ -1410,7 +1429,7 @@ mod tests {
 
     #[test]
     fn w28_qam_disabled_night_keeps_row_without_focus_or_activation() {
-        let mut h = RevealHarness::new(true, 640.0, 460.0);
+        let mut h = RevealHarness::new(true, 500.0, 460.0);
         h.availability.night_mode_disabled = Some("HDR");
         let model = &h.model;
         let pane = h.viewport;
@@ -1428,12 +1447,74 @@ mod tests {
         h.focus.current = Some(mic);
         assert_eq!(h.frame(0.0, None, false, false).2, None);
         assert!(h.focus.exists(mic));
-        assert_eq!(h.frame(0.0, Some(Dir::Left), true, false).2, None);
+        assert!(!h.focus.was_steppable(mic));
         assert_eq!(h.frame(0.0, Some(Dir::Right), true, false).2, None);
+        assert_eq!(h.focus.current, Some(mic));
+
+        assert_eq!(h.frame(0.0, Some(Dir::Left), true, false).2, None);
+        assert_eq!(h.focus.current, Some(h.tab));
+        assert_eq!(h.focus.current_place(), Some(Place::Bar));
+
+        let brightness = row_id("brightness");
+        assert_eq!(h.frame(0.0, Some(Dir::Right), true, false).2, None,
+            "entering from the rail does not step the first slider");
+        assert_eq!(h.focus.current, Some(brightness));
+        assert_eq!(h.frame(0.0, Some(Dir::Right), true, false).2,
+            Some(QuickSettingsSectionIntent::SetBrightness(53)),
+            "a separate Right on the focused, writable slider still steps it");
+
         let night = row_id("night-mode");
         h.focus.current = Some(night);
         assert_eq!(h.frame(0.0, None, true, false).2, None);
         assert!(!h.focus.exists(night));
+        assert_ne!(h.focus.current, Some(night));
+    }
+
+    #[test]
+    fn w28_qam_night_touch_uses_the_same_row_but_requires_current_availability() {
+        let mut h = RevealHarness::new(true, 500.0, 460.0);
+        let night = row_id("night-mode");
+        h.focus.current = Some(night);
+        assert_eq!(h.frame(0.0, None, false, false).2, None);
+        let (row, place) = h.focus.focused().expect("enabled Night Mode is fully visible");
+        assert_eq!(place, Place::Page);
+        let pos = row.center();
+        let tap = |id, pressed| vec![
+            egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(id),
+                phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                pos, force: None,
+            },
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE },
+        ];
+
+        // HDR can take ownership after contact began but before its release.
+        assert_eq!(h.frame_with_events(0.0, None, false, false, tap(1, true)).2, None);
+        h.availability.night_mode_disabled = Some("HDR");
+        let pane = h.viewport;
+        let blocked = QuickRowsLayout::new(pane, egui::Rangef::new(pane.left(), pane.right()),
+            pane.top(), h.scale, &h.model, h.availability).rows[6].expect("disabled row remains");
+        assert_eq!(blocked.rect, row);
+        assert!(!blocked.enabled);
+        assert_eq!(h.frame_with_events(0.0, None, false, false, tap(1, false)).2, None);
+        assert!(!h.focus.exists(night));
+        assert_ne!(h.focus.current, Some(night));
+
+        assert_eq!(h.frame_with_events(0.0, None, false, false, tap(2, true)).2, None);
+        assert_eq!(h.frame_with_events(0.0, None, false, false, tap(2, false)).2, None);
+        assert!(!h.focus.exists(night));
+
+        // An actual new press/release at that same point is live once unblocked.
+        h.availability.night_mode_disabled = None;
+        assert_eq!(h.frame(0.0, None, false, false).2, None);
+        assert!(h.focus.exists(night));
+        assert_eq!(h.frame_with_events(0.0, None, false, false, tap(3, true)).2, None);
+        assert_eq!(h.frame_with_events(0.0, None, false, false, tap(3, false)).2,
+            Some(QuickSettingsSectionIntent::ToggleNightMode));
+        assert_eq!(h.focus.current, Some(night));
+        assert_eq!(h.frame(0.0, None, false, false).2, None);
     }
 
     #[test]

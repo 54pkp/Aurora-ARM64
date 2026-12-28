@@ -198,7 +198,12 @@ fn render_timing_notices(rows: &mut DrawerRows<'_>, notices: (bool, Option<(u32,
 // Use existing localized labels, keeping the possible overlap separate from
 // any current-launch readout. Even a loaded plugin is not a Vulkan frame.
 #[cfg(any(test, target_os = "linux"))]
-fn framegen_overlap_text(kind: PluginConflictKind, plugins: &str, lang: i18n::Lang) -> String {
+fn framegen_overlap_text(
+    kind: PluginConflictKind,
+    plugins: &str,
+    lang: i18n::Lang,
+    separator: &str,
+) -> String {
     let tr = |label| i18n::tr_for_language(lang, label);
     let generation = tr("Frame generation");
     let area = if kind == PluginConflictKind::FrameGenVsAuroraPerf {
@@ -206,7 +211,11 @@ fn framegen_overlap_text(kind: PluginConflictKind, plugins: &str, lang: i18n::La
     } else {
         generation.to_owned()
     };
-    format!("{area}: {plugins}\n{}: {}", tr("Compatibility"), tr("Not confirmed"))
+    format!(
+        "{area}: {plugins}{separator}{}: {}",
+        tr("Compatibility"),
+        tr("Not confirmed")
+    )
 }
 
 /// Format a localized, strictly read-only conflict/coexistence notice (`P10.08` / `A5`).
@@ -215,7 +224,7 @@ pub(super) fn format_conflict_notice(notice: &PluginConflictNotice) -> String {
     let plugins = notice.plugins.join(" / ");
     match notice.kind {
         PluginConflictKind::DualFrameGen | PluginConflictKind::FrameGenVsAuroraPerf => {
-            framegen_overlap_text(notice.kind, &plugins, i18n::language())
+            framegen_overlap_text(notice.kind, &plugins, i18n::language(), "\n")
         }
         PluginConflictKind::PowerProfileOverlap => {
             t!(
@@ -239,9 +248,63 @@ fn npu_read_only_notice(plugins: &str, read_only: &str) -> String {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn conflict_banner_text_width(width: f32, scale: f32) -> f32 {
-    // 4px stripe and two 12px insets.
-    (width - 28.0 * scale).max(40.0)
+fn conflict_banner_text_width(width: f32, scale: f32, inset: f32) -> f32 {
+    (width - 4.0 * scale - 2.0 * inset).max(40.0)
+}
+
+/// Keep the two-part notice and normal word wrapping on regular surfaces. If it
+/// would consume the entire short viewport, reclaim horizontal inset and let
+/// the status follow the plugin list without forcing another paragraph.
+#[cfg(any(test, target_os = "linux"))]
+fn layout_conflict_banner(
+    painter: &egui::Painter,
+    notice: &PluginConflictNotice,
+    lang: i18n::Lang,
+    viewport: egui::Vec2,
+    s: f32,
+    color: egui::Color32,
+) -> (Arc<egui::Galley>, f32) {
+    let font = w::font_medium(15.5 * s);
+    let framegen_plugins = matches!(
+        notice.kind,
+        PluginConflictKind::DualFrameGen | PluginConflictKind::FrameGenVsAuroraPerf
+    )
+    .then(|| notice.plugins.join(" / "));
+    let message = match &framegen_plugins {
+        Some(plugins) => framegen_overlap_text(notice.kind, plugins, lang, "\n"),
+        None => format_conflict_notice(notice),
+    };
+    let inset = 12.0 * s;
+    let width = conflict_banner_text_width(viewport.x, s, inset);
+    let mut best = (painter.layout(message, font.clone(), color, width), inset);
+    let fits = |galley: &egui::Galley| galley.size().y + 16.0 * s < viewport.y;
+    let Some(plugins) = framegen_plugins else {
+        return best;
+    };
+    if !viewport.y.is_finite() || viewport.y <= 0.0 || fits(&best.0) {
+        return best;
+    }
+
+    let compact_inset = 5.0 * s;
+    let compact_width = conflict_banner_text_width(viewport.x, s, compact_inset);
+    let message = framegen_overlap_text(notice.kind, &plugins, lang, " · ");
+    let mut job = egui::text::LayoutJob::simple(message, font, color, compact_width);
+    let word_wrapped = painter.layout_job(job.clone());
+    if !word_wrapped.elided && word_wrapped.size().y < best.0.size().y {
+        best = (word_wrapped, compact_inset);
+    }
+    if fits(&best.0) {
+        return best;
+    }
+
+    // Use glyph wrapping only when it avoids scrolling altogether. Otherwise
+    // prefer the easier-to-read, full word-wrapped text in the scroll content.
+    job.wrap.break_anywhere = true;
+    let packed = painter.layout_job(job);
+    if !packed.elided && fits(&packed) {
+        return (packed, compact_inset);
+    }
+    best
 }
 
 /// Render compact, non-focusable (D-pad safe) read-only conflict & coexistence
@@ -252,16 +315,13 @@ pub(super) fn render_conflict_banners(rows: &mut DrawerRows<'_>, notices: &[Plug
         return;
     }
     let s = rows.s;
-    let pad_x = 12.0 * s;
     let pad_y = 8.0 * s;
     let bar_w = 4.0 * s;
-    let text_x = rows.span.min + bar_w + pad_x;
-    let max_w = conflict_banner_text_width(rows.span.span(), s);
-    let font = w::font_medium(15.5 * s);
+    // The UI viewport is stable across clipping/scroll offsets.
+    let viewport = vec2(rows.span.span(), rows.ui.max_rect().height());
     let painter = rows.ui.painter();
 
     for notice in notices {
-        let message = format_conflict_notice(notice);
         let accent = match notice.severity {
             PluginConflictSeverity::Warning => SpPalette::AMBER,
             PluginConflictSeverity::Info => rows.theme.accent,
@@ -270,7 +330,9 @@ pub(super) fn render_conflict_banners(rows: &mut DrawerRows<'_>, notices: &[Plug
             PluginConflictSeverity::Warning => SpPalette::AMBER.gamma_multiply(0.12),
             PluginConflictSeverity::Info => rows.theme.accent.gamma_multiply(0.12),
         };
-        let galley = painter.layout(message, font.clone(), rows.theme.text, max_w);
+        let (galley, inset) =
+            layout_conflict_banner(painter, notice, i18n::language(), viewport, s, rows.theme.text);
+        let text_x = rows.span.min + bar_w + inset;
         let card_h = galley.size().y + pad_y * 2.0;
         let rect = Rect::from_min_size(pos2(rows.span.min, rows.y), vec2(rows.span.span(), card_h));
         if rect.intersects(rows.clip) {
@@ -7346,34 +7408,103 @@ mod tests {
         out.textures_delta.clear(); // No renderer consumes this test frame.
     }
 
+    fn offline_conflict_banner_context(geist: bool) -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let family = w::font_medium(15.5).family;
+        let mut bundled = fonts.families[&egui::FontFamily::Proportional].clone();
+        if geist {
+            // Production default medium face, without scanning machine font dirs.
+            let name = "fixture-geist-bold";
+            let bytes = include_bytes!("../../../../../crates/ui/assets/fonts/Geist-Bold.ttf");
+            fonts
+                .font_data
+                .insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
+            bundled.insert(0, name.into());
+        }
+        fonts.families.insert(family, bundled);
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
     #[test]
     fn w32_framegen_bilingual_possible_overlap_wraps_in_short_qam() {
         use i18n::{Lang, tr_for_language};
 
         let plugins = "LSFG-VK + SGSR with a long plugin compatibility name / Vela";
-        let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            for lang in [Lang::English, Lang::SimplifiedChinese] {
-                let message = framegen_overlap_text(PluginConflictKind::FrameGenVsAuroraPerf, plugins, lang);
-                let unknown = tr_for_language(lang, "Not confirmed");
-                assert!(message.ends_with(unknown));
-                assert!(message.contains(plugins));
-                assert!(!message.contains("active"));
-                assert!(!message.contains("defers automatically"));
-                for s in [1.0, 1.25, 1.42, 1.5] {
-                    let width = conflict_banner_text_width(252.0, s);
-                    let galley = ui.painter().layout(message.clone(), egui::FontId::proportional(15.5 * s),
-                        egui::Color32::WHITE, width);
-                    assert!(galley.rows.len() >= 2);
-                    assert!(galley.size().x <= width + 1.0);
-                    assert!(galley.size().y + 16.0 * s < 240.0);
+        let notice = PluginConflictNotice {
+            kind: PluginConflictKind::FrameGenVsAuroraPerf,
+            severity: client::perf_profile::PluginConflictSeverity::Info,
+            plugins: vec![plugins.to_owned()],
+            armada_tweaks_active: false,
+        };
+        for geist in [false, true] {
+            let ctx = offline_conflict_banner_context(geist);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for lang in [Lang::English, Lang::SimplifiedChinese] {
+                    for s in [1.0, 1.25, 1.42, 1.5] {
+                        let viewport = vec2(252.0, 240.0);
+                        let (galley, inset) = layout_conflict_banner(
+                            ui.painter(), &notice, lang, viewport, s, egui::Color32::WHITE,
+                        );
+                        let message = &galley.job.text;
+                        assert!(message.ends_with(tr_for_language(lang, "Not confirmed")));
+                        assert!(message.contains(plugins));
+                        for label in ["Frame generation", "Performance profile", "Compatibility"] {
+                            assert!(message.contains(tr_for_language(lang, label)));
+                        }
+                        assert!(!message.contains("active"));
+                        assert!(!message.contains("defers automatically"));
+                        assert_eq!(galley.job.sections[0].format.font_id, w::font_medium(15.5 * s));
+                        let width = conflict_banner_text_width(viewport.x, s, inset);
+                        assert!(galley.rows.len() >= 2 && !galley.elided);
+                        assert!(galley.size().x <= width + 1.0);
+                        assert!(
+                            galley.size().y + 16.0 * s < 240.0,
+                            "{lang:?}, s={s}, Geist={geist}, size={:?}, rows={}",
+                            galley.size(),
+                            galley.rows.len()
+                        );
+                    }
                 }
-            }
-        });
-        out.textures_delta.clear();
+            });
+            out.textures_delta.clear();
+        }
         let request = scaling_launch_notes(ScalingFilter::Fsr, Some("ENABLE_LSFG_VK=1 %command%"));
         assert!(request.iter().any(|note| note.starts_with(t!("Per-game pipeline request"))));
         assert!(request.iter().all(|note| !note.contains(t!("Not measured"))));
+    }
+
+    #[test]
+    fn w32_framegen_banner_keeps_regular_layout_and_never_elides_long_names() {
+        let ctx = offline_conflict_banner_context(true);
+        let lang = i18n::Lang::English;
+        let plugin = "LongUnbrokenFrameGenerationPluginName".repeat(6);
+        let notice = PluginConflictNotice {
+            kind: PluginConflictKind::DualFrameGen,
+            severity: client::perf_profile::PluginConflictSeverity::Warning,
+            plugins: vec![plugin.clone(), "Vela".into()],
+            armada_tweaks_active: false,
+        };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let (wide, inset) = layout_conflict_banner(
+                ui.painter(), &notice, lang, vec2(752.0, 480.0), 1.5, egui::Color32::WHITE,
+            );
+            assert_eq!(inset, 12.0 * 1.5);
+            assert!(wide.job.text.contains("\nCompatibility: Not confirmed"));
+            assert!(!wide.elided);
+
+            let viewport = vec2(160.0, 60.0);
+            let (short, inset) = layout_conflict_banner(
+                ui.painter(), &notice, lang, viewport, 1.5, egui::Color32::WHITE,
+            );
+            assert!(short.size().y + 16.0 * 1.5 > viewport.y, "must remain scrollable");
+            assert!(short.size().x <= conflict_banner_text_width(viewport.x, 1.5, inset) + 1.0);
+            assert!(short.job.text.contains(&plugin) && short.job.text.contains(" / Vela"));
+            assert!(short.job.text.ends_with("Compatibility: Not confirmed"));
+            assert!(!short.elided);
+        });
+        out.textures_delta.clear();
     }
 
     #[cfg(target_os = "linux")]

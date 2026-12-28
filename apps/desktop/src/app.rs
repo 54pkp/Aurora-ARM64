@@ -8968,7 +8968,7 @@ mod w21_root_notice_tests {
                     for _ in 0..3 {
                         let mut input = egui::RawInput { screen_rect: Some(vp), ..Default::default() };
                         input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
-                        let _ = ctx.run_ui(input, |ui| {
+                        ctx.run_ui(input, |ui| {
                             let (buttons, rect) = show_root_web_notice(ui.ctx(), scope(4), &theme, banner, false);
                             if let Some(rect) = rect {
                                 let library = buttons.library.expect("not on library");
@@ -8979,7 +8979,7 @@ mod w21_root_notice_tests {
                                 assert_ne!(library.id, buttons.dismiss.id);
                                 measured = Some(rect.height());
                             }
-                        });
+                        }).textures_delta.clear();
                     }
                     sizes.push(measured.expect("must report measured paint after sizing"));
                 }
@@ -8998,7 +8998,7 @@ mod w21_root_notice_tests {
         let mut gate = RootNoticeGate::default();
         let mut step = |events, n, secs, cancelled| {
             let mut result = (None, None, None);
-            let _ = ctx.run_ui(egui::RawInput {
+            ctx.run_ui(egui::RawInput {
                 screen_rect: Some(vp), time: Some(n as f64 * 0.03), events, ..Default::default()
             }, |ui| {
                 let scope = scope(n);
@@ -9018,7 +9018,7 @@ mod w21_root_notice_tests {
                     }
                     RootNotice::Deferred | RootNotice::Empty => {}
                 }
-            });
+            }).textures_delta.clear();
             result
         };
         for n in 1..=3 { let _ = step(vec![], n, None, false); }

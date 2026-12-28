@@ -5990,12 +5990,13 @@ mod tests {
                 error_shake_elapsed_secs: None, family: GlyphFamily::SteamDeck,
             };
             let mut result = None;
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), focused: true, events,
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), focused: true, events,
                 ..Default::default() }, |ui| {
                 result = Some(super::draw_pin_modal(ui, bounds, scale, true, &spec, PinHostEntrance {
                     opened_frame: 0, active: true, allow_motion: true, feedback_scroll: 0.0,
                 }));
             });
+            output.textures_delta.clear();
             result.unwrap()
         };
         let (old, new) = (point(1.38), point(2.07));

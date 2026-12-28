@@ -204,7 +204,7 @@ mod w21_download_and_settings_repaint_tests {
     #[test]
     fn w21_settings_body_confirm_consumes_fresh_stamp_at_most_once() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             let ctx = ui.ctx();
             let key = Id::unique("w21-settings-body-confirm");
             let stamp = (ctx.viewport_id(), ctx.cumulative_pass_nr());
@@ -214,7 +214,7 @@ mod w21_download_and_settings_repaint_tests {
             ctx.data_mut(|data| data.insert_temp(key, stamp));
             assert!(w21_take_settings_body_confirm(ctx));
             assert!(!w21_take_settings_body_confirm(ctx));
-        });
+        }).textures_delta.clear();
     }
 }
 

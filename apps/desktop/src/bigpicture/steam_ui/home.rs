@@ -5366,7 +5366,7 @@ mod tests {
         let rect = Rect::from_min_max(
             pos2(layout.strip_rect.left(), view.top()), pos2(layout.strip_rect.right(), view.bottom()),
         );
-        let _ = ctx.run_ui(egui::RawInput {
+        ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), time: Some(0.5), ..Default::default()
         }, |ui| {
             ui.set_clip_rect(clip);
@@ -5375,7 +5375,7 @@ mod tests {
             bp.focus.begin(ui, None, false);
             assert!(!home_open_item(bp, ui, id, HomeOpenTarget::Recent(model.carousel[i].app_id),
                 card.rect, rect, false, false, false, false).open);
-        });
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -5403,7 +5403,7 @@ mod tests {
             bp.scroller("steam-home-carousel").target = start_x;
             let draw = |bp: &mut BigPicture, now, press| {
                 let mut action = None;
-                let _ = ctx.run_ui(egui::RawInput {
+                ctx.run_ui(egui::RawInput {
                     screen_rect: Some(view), time: Some(now), ..Default::default()
                 }, |ui| {
                     ui.set_clip_rect(view);
@@ -5413,7 +5413,7 @@ mod tests {
                         glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: false,
                     }, &model);
                     assert_eq!(bp.focus.current, Some(id));
-                });
+                }).textures_delta.clear();
                 action
             };
             assert_eq!(draw(&mut bp, 1.0, false), None);
@@ -5453,7 +5453,7 @@ mod tests {
             let draw = |bp: &mut BigPicture, now, press, fresh| {
                 let mut action = None;
                 let top = 270.0 - bp.scroller("page").pos;
-                let _ = ctx.run_ui(egui::RawInput {
+                ctx.run_ui(egui::RawInput {
                     screen_rect: Some(view), time: Some(now), ..Default::default()
                 }, |ui| {
                     ui.set_clip_rect(view);
@@ -5468,7 +5468,7 @@ mod tests {
                             &activity, Some(owner), 1.0, view).1
                     };
                     assert_eq!(bp.focus.current, Some(id));
-                });
+                }).textures_delta.clear();
                 action
             };
             assert_eq!(draw(&mut bp, 1.0, true, true), None, "untouched offscreen route");
@@ -5496,14 +5496,14 @@ mod tests {
         };
         let draw = |bp: &mut BigPicture, now, account, events| {
             let mut open = false;
-            let _ = ctx.run_ui(egui::RawInput {
+            ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), events, ..Default::default()
             }, |ui| {
                 ui.set_clip_rect(screen);
                 bp.focus.begin(ui, None, false);
                 begin_home_open_frame(bp, ui, screen, HomeTab::Recommended, Some((7, account)), 1.0, false, true);
                 open = paint_recommended_discovery_entry(bp, ui, rect, screen, &model, 1.0);
-            });
+            }).textures_delta.clear();
             open
         };
         assert!(!draw(&mut bp, 1.0, 1, vec![egui::Event::PointerMoved(p)]));
@@ -8683,17 +8683,22 @@ mod tests {
         card.title = art_title.into();
         card.status_label = "Actual play status".into();
         card.friends_playing = 0;
-        for (running, installed, soundtrack, crop, ref_style, expected_icon, triangle) in [
-            (false, true, false, false, true, icons::PLAY, true),
-            (true, false, false, false, true, icons::PLAY, true),
-            (false, false, false, false, true, icons::DOWNLOAD, false),
-            (false, true, true, false, true, icons::SPEAKER_HIGH, false),
-            (false, true, false, true, true, icons::PLAY, false),
-            (false, true, false, false, false, icons::PLAY, false),
+        use crate::builtin::library::MainAction;
+        for (running, installed, soundtrack, crop, ref_style, action, expected_icon, triangle) in [
+            (false, true, false, false, true, Some(MainAction::Play), icons::PLAY, true),
+            (true, false, false, false, true, Some(MainAction::Running), icons::PLAY, true),
+            (false, false, false, false, true, Some(MainAction::Install), icons::DOWNLOAD, false),
+            (false, true, true, false, true, Some(MainAction::StorePage), icons::SPEAKER_HIGH, false),
+            (false, true, false, true, true, Some(MainAction::Play), icons::PLAY, false),
+            (false, true, false, false, false, Some(MainAction::Play), icons::PLAY, false),
+            // Installed metadata without a verified Play action is not authority.
+            (false, true, false, false, true, None, icons::CLOCK, false),
+            (false, true, false, false, true, Some(MainAction::Preparing), icons::CLOCK, false),
         ] {
             card.running = running;
             card.installed = installed;
             card.soundtrack = soundtrack;
+            card.action = action;
             let shown = if crop { painted.translate(vec2(804.0, 0.0)) } else { painted };
             let actual = if crop { card_rect.translate(vec2(804.0, 0.0)) } else { card_rect };
             let style = if ref_style { HomeCaptionStyle::OdinPortrait(shown) } else { HomeCaptionStyle::Odin };
@@ -8862,16 +8867,20 @@ mod tests {
         c.status_label = "Evidence status".into();
         c.running = false;
         c.friends_playing = 0;
-        for (installed, soundtrack, requested, scissor, expected, text_glyph) in [
-            (true,false,HomeCaptionStyle::OdinFeatured(shown),screen,true,None),
-            (false,false,HomeCaptionStyle::OdinFeatured(shown),screen,false,Some(icons::DOWNLOAD)),
-            (true,true,HomeCaptionStyle::OdinFeatured(shown),screen,false,Some(icons::SPEAKER_HIGH)),
-            (true,false,HomeCaptionStyle::Odin,screen,false,Some(icons::PLAY)),
-            (true,false,HomeCaptionStyle::OdinFeatured(shown),
+        use crate::builtin::library::MainAction;
+        for (installed, soundtrack, action, requested, scissor, expected, text_glyph) in [
+            (true,false,Some(MainAction::Play),HomeCaptionStyle::OdinFeatured(shown),screen,true,None),
+            (false,false,Some(MainAction::Install),HomeCaptionStyle::OdinFeatured(shown),screen,false,Some(icons::DOWNLOAD)),
+            (true,true,Some(MainAction::StorePage),HomeCaptionStyle::OdinFeatured(shown),screen,false,Some(icons::SPEAKER_HIGH)),
+            (true,false,Some(MainAction::Play),HomeCaptionStyle::Odin,screen,false,Some(icons::PLAY)),
+            (true,false,Some(MainAction::Play),HomeCaptionStyle::OdinFeatured(shown),
                 Rect::from_min_max(pos2(40.0, 0.0), screen.max),false,Some(icons::PLAY)),
+            (true,false,None,HomeCaptionStyle::OdinFeatured(shown),screen,false,Some(icons::CLOCK)),
+            (true,false,Some(MainAction::Syncing),HomeCaptionStyle::OdinFeatured(shown),screen,false,Some(icons::CLOCK)),
         ] {
             c.installed = installed;
             c.soundtrack = soundtrack;
+            c.action = action;
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| paint_focused_carousel_label(
@@ -8994,16 +9003,19 @@ mod tests {
         let wide = Rect::from_min_max(pos2(46.0, 504.0), pos2(740.0, 828.0));
         let portrait = Rect::from_min_max(pos2(758.0, 504.0), pos2(974.0, 828.0));
         let duration = t!("{time} past 2 weeks|steam-home", time = t!("{n} min", n = 60));
-        for (rect, style, installed, running, soundtrack, friends, minutes, expects_duration) in [
-            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, 0, Some(60), true),
-            (portrait, HomeCaptionStyle::OdinPortrait(portrait), true, false, false, 0, Some(60), true),
-            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, 0, None, false),
-            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, 0, Some(0), false),
-            (wide, HomeCaptionStyle::OdinFeatured(wide), true, true, false, 0, Some(60), false),
-            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, true, 0, Some(60), false),
-            (wide, HomeCaptionStyle::OdinFeatured(wide), false, false, false, 0, Some(60), false),
-            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, 2, Some(60), false),
-            (wide, HomeCaptionStyle::Legacy, true, false, false, 0, Some(60), false),
+        use crate::builtin::library::MainAction;
+        for (rect, style, installed, running, soundtrack, action, friends, minutes, expects_duration) in [
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, Some(MainAction::Play), 0, Some(60), true),
+            (portrait, HomeCaptionStyle::OdinPortrait(portrait), true, false, false, Some(MainAction::Play), 0, Some(60), true),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, Some(MainAction::Play), 0, None, false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, Some(MainAction::Play), 0, Some(0), false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, true, false, Some(MainAction::Running), 0, Some(60), false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, true, Some(MainAction::StorePage), 0, Some(60), false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), false, false, false, Some(MainAction::Install), 0, Some(60), false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, Some(MainAction::Play), 2, Some(60), false),
+            (wide, HomeCaptionStyle::Legacy, true, false, false, Some(MainAction::Play), 0, Some(60), false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, None, 0, Some(60), false),
+            (wide, HomeCaptionStyle::OdinFeatured(wide), true, false, false, Some(MainAction::Syncing), 0, Some(60), false),
         ] {
             let ctx = egui::Context::default();
             ui::install_fonts(&ctx);
@@ -9012,6 +9024,7 @@ mod tests {
             card.installed = installed;
             card.running = running;
             card.soundtrack = soundtrack;
+            card.action = action;
             card.friends_playing = friends;
             card.recent_minutes = minutes;
             let mut out = ctx.run_ui(
@@ -10244,14 +10257,56 @@ mod tests {
         let lower_card = Id::unique(("bp-news", news.app_id, news.post_index));
         let lower_tab = HomeTab::WhatsNew.id();
 
-        for (id, confirm, want_action, want_footer) in [
+        ctx.data_mut(|d| d.insert_temp(Id::unique("home-long-recents-hit-probe"), true));
+        for (case, (id, confirm, want_action, want_footer)) in [
             (game.focus_id, false, Some(HomeAction::OpenOptions(game.app_id)), HomeFooter::Carousel { options: true }),
             (game.focus_id, true, Some(HomeAction::OpenGame(game.app_id)), HomeFooter::Carousel { options: true }),
             (soundtrack.focus_id, false, None, HomeFooter::Carousel { options: false }),
             (go_to_library_id(), false, None, HomeFooter::Carousel { options: false }),
             (lower_tab, false, None, HomeFooter::LowerTabs),
             (lower_card, false, None, HomeFooter::LowerTabs),
-        ] {
+        ].into_iter().enumerate() {
+            let now = 3.0 + case as f64 * 0.25;
+            // Start/options deliberately fences pointer registration. Measure
+            // the two real portrait Hits on neutral frames instead, then
+            // present the actual target once before a fresh confirm. Never
+            // synthesize simultaneous Start+A or read a stale widget cache.
+            let mut portrait_hits = Vec::new();
+            for (step, neutral_focus) in [game.focus_id, soundtrack.focus_id, id].into_iter().enumerate() {
+                let at = now + step as f64 * 0.04;
+                let mut neutral_action = None;
+                let mut neutral = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| {
+                        ui.set_clip_rect(view);
+                        bp.focus.current = Some(neutral_focus);
+                        bp.focus.begin(ui, None, false);
+                        (_, neutral_action) = draw_inner(&mut bp, ui, HomeDrawInput {
+                            view, top: view.top(), scale: s, now: at,
+                            lb: false, rb: false, start: false,
+                            glyph_family: GlyphFamily::SteamDeck, reduced_motion: true,
+                            odin_recents: false,
+                        }, &model);
+                    },
+                );
+                neutral.textures_delta.clear();
+                assert_eq!(neutral_action, None);
+                if step < 2 {
+                    let (seen_at, seen_id, hit) = ctx.data(|d| d.get_temp::<LongRecentsHitProbe>(
+                        Id::unique("home-long-recents-hit-result"))).expect("current portrait registration");
+                    assert_eq!((seen_at, seen_id), (at, neutral_focus));
+                    let (rect, interact) = hit.expect("visible portrait item");
+                    assert_eq!(rect, interact, "portrait interaction is fully visible");
+                    portrait_hits.push(rect);
+                }
+            }
+            let portrait = portrait_hits[0];
+            let following = portrait_hits[1];
+            assert!((portrait.width() - 216.0).abs() < 0.01);
+            assert!((portrait.height() - 324.0).abs() < 0.01);
+            assert!((portrait.top() - 504.0).abs() < 0.01);
+            assert!((following.left() - portrait.right() - 18.0).abs() < 0.01);
+
             let mut action = None;
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
@@ -10262,8 +10317,8 @@ mod tests {
                     (_, action) = draw_inner(
                         &mut bp, ui,
                         HomeDrawInput {
-                            view, top: view.top(), scale: s, now: 3.0,
-                            lb: false, rb: false, start: true,
+                            view, top: view.top(), scale: s, now: now + 0.16,
+                            lb: false, rb: false, start: !confirm,
                             glyph_family: GlyphFamily::SteamDeck, reduced_motion: true,
                             odin_recents: false,
                         },
@@ -10279,12 +10334,12 @@ mod tests {
                 if text.galley.job.text == t!("Recent Games|home"))));
             assert!(!painted.iter().any(|shape| matches!(shape, Shape::Text(text)
                 if text.galley.job.text == t!("Recently played"))));
-            let portrait = ctx.read_response(game.focus_id).expect("portrait item").rect;
-            let following = ctx.read_response(soundtrack.focus_id).expect("next portrait item").rect;
-            assert!((portrait.width() - 216.0).abs() < 0.01);
-            assert!((portrait.height() - 324.0).abs() < 0.01);
-            assert!((portrait.top() - 504.0).abs() < 0.01);
-            assert!((following.left() - portrait.right() - 18.0).abs() < 0.01);
+            if !confirm && model.carousel.iter().any(|card| card.focus_id == id) {
+                let (seen_at, seen_id, hit) = ctx.data(|d| d.get_temp::<LongRecentsHitProbe>(
+                    Id::unique("home-long-recents-hit-result"))).expect("current options-frame registration");
+                assert_eq!((seen_at, seen_id), (now + 0.16, id));
+                assert!(hit.is_none(), "options input does not also register a pointer action");
+            }
         }
 
         bp.scroller("page").pos = 160.0;

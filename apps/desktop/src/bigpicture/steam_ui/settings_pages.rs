@@ -1624,7 +1624,7 @@ mod row_renderer {
     fn w19_settings_large_wrapped_information_keeps_every_line_in_scroll_extent() {
         let ctx = egui::Context::default();
         let long = "first\nsecond\nthird\nfourth\nfifth\nlast visible line";
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ctx.run_ui(egui::RawInput::default(), |ui| {
             let font = |pct| settings_paint::with_text_scale(
                 egui::FontId::proportional(16.0), settings_paint::text_scale_factor(pct));
             let (label, large) = native_wrapped_info(ui.painter(), "Previewing text size", long, font(150), font(150), 180.0);
@@ -1632,7 +1632,7 @@ mod row_renderer {
             let height = SettingsPageLayout::steam_wrapped_info_row_height(label.size().y, large.size().y, 1.0);
             assert!(large.rows.len() >= 6 && large.size().y > normal.size().y);
             assert!(height > label.size().y + large.size().y);
-        });
+        }).textures_delta.clear();
     }
 
     #[derive(Clone)]

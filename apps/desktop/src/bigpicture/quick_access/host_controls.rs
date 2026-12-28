@@ -1559,7 +1559,7 @@ mod tests {
             sample.busy = busy;
             sample.receipt = receipt.map(|(request, state)| MicReceiptStamp { request, state });
             let mut intent = None;
-            let _ = ctx.run_ui(egui::RawInput {
+            ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(1.0 + 0.016 * i as f64), ..Default::default()
             }, |ui| {
                 let ready = gate.observe(ui.ctx().cumulative_frame_nr(), sample);
@@ -1574,7 +1574,7 @@ mod tests {
                 assert!(!rows.focus.item(rows.ui, neighbor, next, screen, Place::Page).activated);
                 assert!(rows.focus.exists(item));
                 rows.focus.end(&[neighbor], neighbor);
-            });
+            }).textures_delta.clear();
             assert_eq!(intent, expected, "mock frame {i}");
             assert_eq!(focus.current, Some(item), "mock frame {i}");
         }

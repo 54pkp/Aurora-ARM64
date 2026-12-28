@@ -5207,19 +5207,19 @@ mod tests {
         let root = Context::default();
         let drawer = Context::default();
         let enabled = w19_audible_drawer_policy();
-        let _ = root.run_ui(egui::RawInput::default(), |ui| {
+        root.run_ui(egui::RawInput::default(), |ui| {
             nav_sound::set_input_policy(ui.ctx(), enabled);
             assert_eq!(nav_sound::input_policy(ui.ctx()), enabled);
-            let _ = drawer.run_ui(egui::RawInput::default(), |drawer_ui| {
+            drawer.run_ui(egui::RawInput::default(), |drawer_ui| {
                 let ctx = drawer_ui.ctx();
                 assert_eq!(nav_sound::input_policy(ctx), nav_sound::PlaybackPolicy::SILENT);
                 let mute = nav_sound::mute_input_scope(ctx);
                 assert_eq!(nav_sound::set_input_policy(ctx, enabled), nav_sound::PlaybackPolicy::SILENT);
                 drop(mute);
                 assert_eq!(nav_sound::input_policy(ctx), nav_sound::PlaybackPolicy::SILENT);
-            });
+            }).textures_delta.clear();
             assert_eq!(nav_sound::input_policy(ui.ctx()), enabled);
-        });
+        }).textures_delta.clear();
     }
 
     #[test]

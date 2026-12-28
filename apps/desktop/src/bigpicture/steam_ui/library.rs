@@ -4547,13 +4547,15 @@ fn draw_non_steam_grid(
                         if rect.intersect(clip).is_positive() {
                             super::super::qa_state::record_focus_label(id, rect.intersect(clip), label);
                         }
-                        // Register first, then redirect: a single press on the cover cannot stop the app.
+                        // Observe the real stop button even on the frame when the cover
+                        // consumes A and redirects focus. The shared gate still consumes
+                        // only one action per frame, and the redirect takes priority.
+                        let stop_allowed = activation.accepts_owner(owner)
+                            && activation.allow(bp, ui, id, rect, body_clip, &button);
                         if select_card {
                             bp.focus.redirect_direction(id);
                             ui.ctx().request_repaint();
-                        } else if activation.accepts_owner(owner)
-                            && activation.allow(bp, ui, id, rect, body_clip, &button) && action.is_none()
-                        {
+                        } else if stop_allowed && action.is_none() {
                             action = Some(LibraryAction::StopShortcut { key, owner, launch_id });
                             bp.focus.redirect_direction(key);
                         }
@@ -7083,6 +7085,16 @@ mod tests {
             }).collect();
             assert_eq!(rims, vec![card(target)], "the only live rim belongs to the final owner");
             assert_eq!(bp.bg_want, Some(model.games[target].app_id));
+            if jump {
+                // W26 deliberately retires activation receipts on the paging
+                // frame. A on the first settled frame cannot spend that old
+                // receipt; use an actual idle paint and then a fresh A.
+                let (_, premature) = frame(&mut bp, 2.1, point, false, true);
+                assert_eq!(premature, None);
+                let (_, settled) = frame(&mut bp, 2.2, point, false, false);
+                assert_eq!(settled, None);
+                assert_eq!(bp.focus.current, Some(model.games[target].focus_id));
+            }
             let (_, action) = frame(&mut bp, 3.0, point, false, true);
             assert_eq!(action, Some(LibraryAction::OpenGame(model.games[target].app_id)));
         }
@@ -8095,7 +8107,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut anchor = None;
         for turn in 0..122 {
-            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
                 let mut input = base_draw_input(view, &theme);
                 let source = if turn < 120 { &model } else { &changed };
                 input.model_source = Some(source);
@@ -8107,7 +8119,7 @@ mod tests {
                 assert_eq!(plan.ids[0], source.games[0].focus_id);
                 assert_eq!(plan.index_of(source.games[11_999].focus_id), Some(11_999));
                 anchor = Some(plan);
-            });
+            }).textures_delta.clear();
         }
     }
 
@@ -8232,28 +8244,34 @@ mod tests {
         bp.library_query.clone_from(&model.search_query);
         bp.osk.sync_target(Id::unique("bp-osk-lib"), &model.search_query);
         assert_eq!(bp.osk.caret, 4);
-        let raw = |events| egui::RawInput {
+        let raw = |now, events| egui::RawInput {
             screen_rect: Some(screen),
+            time: Some(now),
             focused: true,
             events,
             ..Default::default()
         };
-        // Use the real overlay to open its existing ownership clock.
-        let _ = ctx.run_ui(raw(vec![]), |ui| {
-            let _ = osk::draw_overlay(&mut bp.osk, ui, &theme, 1.0, screen, 1.0, "Done",
-                osk::OskInput::default());
-        });
-        let mut tick = |permit, events| {
+        // As in the launcher, the search body stays disabled while the live
+        // overlay is a separate enabled owner. A single opening paint cannot
+        // clear sync_target's retired-pointer fence: the real overlay must
+        // also run once the opening animation finishes, with no old contact.
+        let mut tick = |now, permit, events| {
             let mut action = None;
-            let _ = ctx.run_ui(raw(events), |ui| {
-                ui.disable();
+            ctx.run_ui(raw(now, events), |ui| {
                 osk::set_launcher_caret_scope(ui.ctx(), if permit { Some(scope) } else { None }, screen, 1.0);
-                let mut input = base_draw_input(screen, &theme);
-                input.caret_scope = Some(scope);
-                (_, action) = draw_inline_search_bar(&mut bp, ui, 30.0, 80.0, 480.0, screen,
-                    &input, &model, 1.0);
-                assert!(!ui.is_enabled());
-            });
+                ui.scope(|ui| {
+                    ui.disable();
+                    let mut input = base_draw_input(screen, &theme);
+                    input.now = now;
+                    input.caret_scope = Some(scope);
+                    (_, action) = draw_inline_search_bar(&mut bp, ui, 30.0, 80.0, 480.0, screen,
+                        &input, &model, 1.0);
+                    assert!(!ui.is_enabled());
+                });
+                assert!(ui.is_enabled());
+                assert!(osk::draw_overlay(&mut bp.osk, ui, &theme, 1.0, screen, now, "Done",
+                    osk::OskInput::default()).is_empty());
+            }).textures_delta.clear();
             assert_eq!(action, None);
             assert_eq!(bp.library_query, "abcd");
             assert!(bp.library_search_open);
@@ -8266,14 +8284,22 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        assert_eq!(tick(true, vec![]), 4);
-        assert_eq!(tick(true, vec![click(74.5, true)]), 4);
-        assert_eq!(tick(false, vec![click(74.5, false)]), 4);
-        assert_eq!(tick(true, vec![]), 4);
-        assert_eq!(tick(true, vec![click(470.0, true)]), 4);
-        assert_eq!(tick(true, vec![click(470.0, false)]), 4);
-        assert_eq!(tick(true, vec![click(74.5, true)]), 4);
-        assert_eq!(tick(true, vec![click(74.5, false)]), 0);
+        assert_eq!(tick(1.0, true, vec![]), 4); // real opening paint
+        assert_eq!(tick(1.4, true, vec![]), 4); // full dock, retire old pointer fence
+        assert_eq!(tick(1.42, true, vec![]), 4); // fresh presented text clip
+        assert_eq!(tick(1.44, true, vec![click(74.5, true)]), 4);
+        assert_eq!(tick(1.46, false, vec![click(74.5, false)]), 4);
+        assert_eq!(tick(1.48, true, vec![]), 4);
+        // Clear/close controls and the area beyond the bar are not the
+        // permitted text clip, even while the genuine overlay is active.
+        assert_eq!(tick(1.50, true, vec![click(380.0, true)]), 4);
+        assert_eq!(tick(1.52, true, vec![click(380.0, false)]), 4);
+        assert_eq!(tick(1.54, true, vec![click(470.0, true)]), 4);
+        assert_eq!(tick(1.56, true, vec![click(470.0, false)]), 4);
+        assert_eq!(tick(1.58, true, vec![click(600.0, true)]), 4);
+        assert_eq!(tick(1.60, true, vec![click(600.0, false)]), 4);
+        assert_eq!(tick(1.62, true, vec![click(74.5, true)]), 4);
+        assert_eq!(tick(1.64, true, vec![click(74.5, false)]), 0);
     }
 
     fn shortcut_frame(ctx: &egui::Context, bp: &mut BigPicture, model: &LibraryModel,
@@ -8541,7 +8567,7 @@ mod tests {
         bp.focus.current = Some(key);
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, false, vec![]), None);
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), None);
-        assert_ne!(bp.focus.current, Some(key));
+        assert_eq!(bp.focus.current, Some(Id::unique(("bp-steam-lib-shortcut-stop", key, 7_u64, 42_u64))));
         let point = bp.focus.focused().expect("focused stop button").0.center();
         let expected = Some(LibraryAction::StopShortcut { key, owner: 7, launch_id: 42 });
         assert_eq!(shortcut_frame(&ctx, &mut bp, &model, true, vec![]), expected);

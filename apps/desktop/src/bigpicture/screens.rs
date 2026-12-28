@@ -14037,7 +14037,7 @@ mod w108_search_tests {
         let first = Id::unique("w25-search-visible-friend-fixture");
         let other = Id::unique("w25-search-other-row-fixture");
         bp.focus.current = Some(first);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             publish_search_friend_y(&bp, ui, first, false);
             assert!(search_y_hint(&bp, ui).is_none());
             publish_search_friend_y(&bp, ui, other, true);
@@ -14056,9 +14056,11 @@ mod w108_search_tests {
             publish_search_friend_y(&bp, ui, first, true);
             assert!(search_y_hint(&bp, ui).is_some());
         });
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(search_y_hint(&bp, ui).is_none(), "a previous egui pass cannot advertise Y");
         });
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -17662,7 +17664,7 @@ mod re5_download_tests {
         let mut opened = None;
         let mut render = |control: (&'static str, usize), press| {
             let mut result = None;
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let frame = ui.ctx().cumulative_frame_nr();
                 let at = *opened.get_or_insert(frame);
                 bp.focus.current = Some(key.with((control.0, control.1, at)));
@@ -17672,6 +17674,7 @@ mod re5_download_tests {
                 let state = ui.data(|d| d.get_temp::<Re5DownloadReview>(re5_download_review_key(false)));
                 result = Some((action, state.map(|r| r.page)));
             });
+            output.textures_delta.clear();
             result.unwrap()
         };
         let no_action = (Re5DownloadMenuOutcome::Open, None);
@@ -22319,7 +22322,7 @@ mod steam_skin_screens_tests {
     #[test]
     fn game_notes_projection_expands_only_an_owned_note_and_clear_retires_it() {
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             let scope = GameNotesScope { owner: 76561198000000001, app_id: 570, view: Id::unique("notes-synthetic-visit") };
             let ticket = GameNotesTicket { scope, request: 2 };
             let mut doc = local::notes::GameNotes::empty(scope.owner, scope.app_id);
@@ -22345,6 +22348,7 @@ mod steam_skin_screens_tests {
             clear_game_notes(ui.ctx());
             assert!(ui.ctx().data(|data| data.get_temp::<GameNotesAttempt>(slot)).is_none());
         });
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -22361,7 +22365,7 @@ mod steam_skin_screens_tests {
             screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(240.0, 80.0))),
             ..Default::default()
         };
-        let _ = ctx.run_ui(frame_input(), |ui| {
+        let mut output = ctx.run_ui(frame_input(), |ui| {
             let ctx = ui.ctx();
             let mut doc = local::notes::GameNotes::empty(scope.owner, scope.app_id);
             doc.notes.push(local::notes::NoteEntry {
@@ -22380,7 +22384,8 @@ mod steam_skin_screens_tests {
             record_game_note_back_paint(ctx, ticket, 7, row, close);
             assert_eq!(consume_game_note_back(ctx, scope, Some(row)), None);
         });
-        let _ = ctx.run_ui(frame_input(), |ui| {
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(frame_input(), |ui| {
             let ctx = ui.ctx();
             for other in [
                 GameNotesScope { owner: scope.owner + 1, ..scope },
@@ -22409,9 +22414,11 @@ mod steam_skin_screens_tests {
             begin_game_note_back_paint(ctx);
             assert_eq!(consume_game_note_back(ctx, scope, Some(row)), Some(GameNoteBack::Duplicate));
         });
-        let _ = ctx.run_ui(frame_input(), |ui| {
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(frame_input(), |ui| {
             assert_eq!(consume_game_note_back(ui.ctx(), scope, Some(row)), None);
         });
+        output.textures_delta.clear();
     }
 
 

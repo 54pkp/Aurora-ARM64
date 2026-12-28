@@ -823,7 +823,7 @@ mod tests {
         let ctx = egui::Context::default();
         let drawer = egui::Context::default();
         let (_, cues) = record_test_cues(|| {
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            ctx.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 let _frame = input_frame(ctx);
                 assert_eq!(input_policy(ctx), PlaybackPolicy::SILENT);
@@ -848,18 +848,18 @@ mod tests {
                     assert_eq!(input_policy(ctx), audible());
                 }
                 assert_eq!(ctx.data(|d| d.get_temp::<PlaybackPolicy>(generic_focus_policy_id())), Some(audible()));
-            });
+            }).textures_delta.clear();
             assert_eq!(input_policy(&ctx), PlaybackPolicy::SILENT);
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            ctx.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 assert!(!play_input_cue(ctx, Cue::Confirm, true));
                 set_input_policy(ctx, audible());
                 assert!(play_input_cue(ctx, Cue::Confirm, true));
-            });
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            }).textures_delta.clear();
+            ctx.run_ui(Default::default(), |ui| {
                 let ctx = ui.ctx();
                 assert_eq!(input_policy(ctx), PlaybackPolicy::SILENT);
-            });
+            }).textures_delta.clear();
         });
         assert_eq!(cues, [Cue::Confirm, Cue::FocusMove, Cue::Back, Cue::TabSwitch, Cue::Confirm]);
     }
