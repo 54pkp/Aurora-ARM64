@@ -13,7 +13,7 @@ use crate::bigpicture::focus::Place;
 use crate::bigpicture::paint;
 use i18n::t;
 use model::{Relationship, SteamId};
-use model::voice::{AudioDevice, Call, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceOp,
+use model::voice::{AudioDevice, Call, CallEnd, CallPhase, CallTarget, VoiceCallScope, VoiceInviteTicket, VoiceOp,
     VoiceRoomTicket, VoiceSessionScope, VoiceSettingsChange, VoiceSettingsOutcome, VoiceSettingsTicket};
 use client::{Command, State};
 use ui::widgets as w;
@@ -42,7 +42,7 @@ impl View {
 enum Confirm {
     Start(CallTarget),
     JoinRoom(VoiceRoomTicket),
-    Accept(SteamId),
+    Accept(VoiceInviteTicket),
     Microphone(VoiceCallScope, u64),
 }
 
@@ -68,7 +68,7 @@ impl Pending {
 
 enum Intent {
     Confirmed(Confirm),
-    Decline(SteamId),
+    Decline(VoiceInviteTicket),
     Scoped(VoiceCallScope, VoiceOp),
     Settings(VoiceSettingsChange),
     Device { input: bool, selected: Option<String>, inventory: u64, call: Option<VoiceCallScope> },
@@ -90,9 +90,15 @@ fn is_friend(state: &State, id: SteamId) -> bool {
     id != 0 && id != state.steam_id && state.friends.get(&id) == Some(&Relationship::Friend)
 }
 
+fn current_invite(state: &State, ticket: VoiceInviteTicket) -> bool {
+    session_scope(state).is_some_and(|scope| ticket.identifies(scope))
+        && is_friend(state, ticket.peer) && state.voice.incoming_tickets.contains(&ticket)
+}
+
 fn can_start(state: &State, target: CallTarget) -> bool {
     state.voice.call.is_none() && target_allowed(state, target)
-        && !matches!(target, CallTarget::Friend(id) if state.voice.incoming.contains(&id))
+        && !matches!(target, CallTarget::Friend(id) if state.voice.incoming.contains(&id)
+            || state.voice.incoming_tickets.iter().any(|ticket| ticket.peer == id))
 }
 
 fn target_allowed(state: &State, target: CallTarget) -> bool {
@@ -142,11 +148,11 @@ fn route(state: &State, expected: VoiceSessionScope, intent: Intent,
         Intent::Confirmed(Confirm::JoinRoom(ticket)) if ticket.identifies(session)
             && can_start(state, ticket.target()) && live_room(ticket) =>
             Command::VoiceRoomJoinScoped(ticket),
-        Intent::Confirmed(Confirm::Accept(id)) if state.voice.call.is_none()
-            && is_friend(state, id) && state.voice.incoming.contains(&id) =>
-            Command::VoiceSessionScoped(session, VoiceOp::Accept(id)),
-        Intent::Decline(id) if id != 0 && id != state.steam_id && state.voice.incoming.contains(&id) =>
-            Command::VoiceSessionScoped(session, VoiceOp::Decline(id)),
+        Intent::Confirmed(Confirm::Accept(ticket)) if state.voice.call.is_none()
+            && current_invite(state, ticket) =>
+            Command::VoiceSessionScoped(session, VoiceOp::Accept(ticket)),
+        Intent::Decline(ticket) if current_invite(state, ticket) =>
+            Command::VoiceSessionScoped(session, VoiceOp::Decline(ticket)),
         Intent::Confirmed(Confirm::Microphone(scope, capture_revision)) => {
             let call = state.voice.call.as_ref()?;
             if !may_grant(expected, Some(session), scope, call_scope(state), call.phase, call.muted)
@@ -334,13 +340,30 @@ fn target_name(state: &State, target: CallTarget) -> String {
     }
 }
 
+type InvitePresentation = (View, u64, u64, Vec<VoiceInviteTicket>, Vec<VoiceInviteTicket>);
+
+fn invite_armed_tickets(view: View, visit: u64, frame: u64,
+    live: &[VoiceInviteTicket], previous: Option<&InvitePresentation>) -> Vec<VoiceInviteTicket> {
+    let prior = previous.filter(|(v, old_visit, _, _, _)| *v == view && *old_visit == visit);
+    live.iter().copied().filter(|ticket| prior.is_some_and(|(_, _, old_frame, shown, armed)| {
+        if *old_frame == frame { armed.contains(ticket) }
+        else { old_frame.saturating_add(1) == frame && shown.contains(ticket) }
+    })).collect()
+}
+
+fn confirmation_id(action: Confirm, label: &'static str) -> Id {
+    match action {
+        Confirm::Accept(ticket) => voice_id((ticket, label)),
+        _ => voice_id(label),
+    }
+}
+
 fn confirm_allowed(state: &State, action: Confirm, live_room: impl Fn(VoiceRoomTicket) -> bool) -> bool {
     match action {
         Confirm::Start(target @ CallTarget::Friend(_)) => can_start(state, target),
         Confirm::Start(CallTarget::Room { .. }) => false,
         Confirm::JoinRoom(ticket) => can_start(state, ticket.target()) && live_room(ticket),
-        Confirm::Accept(id) => state.voice.call.is_none() && is_friend(state, id)
-            && state.voice.incoming.contains(&id),
+        Confirm::Accept(ticket) => state.voice.call.is_none() && current_invite(state, ticket),
         Confirm::Microphone(scope, revision) => state.voice.call.as_ref().is_some_and(|c|
             call_scope(state) == Some(scope) && target_allowed(state, scope.target)
                 && state.voice_settings.readback.capture == Some((scope, revision))
@@ -398,6 +421,20 @@ fn return_to_row(bp: &mut BigPicture, origin: Id) {
     bp.focus.current = bp.preferred;
 }
 
+// Both dismiss routes keep their original same-frame fences. Do not restore
+// focus to a prior visit, but do quarantine its pointer/pad input on retirement.
+fn panel_input_fence(ctx: &egui::Context, frame: u64, old_picker: bool,
+    retired_picker: bool, expired_invite: bool) -> bool {
+    let picker_fence=voice_id("device-picker-dismissed");
+    let invite_fence=voice_id("invite-dismissed");
+    ctx.data_mut(|d| {
+        if retired_picker { d.insert_temp(picker_fence, frame); }
+        if expired_invite { d.insert_temp(invite_fence, frame); }
+        old_picker || d.get_temp::<u64>(picker_fence)==Some(frame)
+            || d.get_temp::<u64>(invite_fence)==Some(frame)
+    })
+}
+
 // One UI visit and one authenticated session. No consent survives page
 // departure, disabled content, loss of window focus or a new call generation.
 struct Controls {
@@ -436,6 +473,9 @@ pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
         let p = d.get_temp::<Pending>(key)?;
         if !p.valid(p.view, Some(owner), visit, frame) { return None; }
         d.remove::<Pending>(key);
+        if matches!(p.action, Confirm::Accept(_)) {
+            d.insert_temp(voice_id("invite-dismissed"), frame);
+        }
         Some(p)
     });
     let Some(p) = pending else { return false; };
@@ -474,9 +514,14 @@ impl Controls {
         if let Some(p) = from_this_visit.filter(|_| device_picker.is_none()) {
             return_to_row(bp, p.origin);
         }
-        // No fall-through to newly exposed rows on invalidation or B,
-        // including a picker retired by a different account/call visit.
-        let block_panel = old_picker.is_some() || dismissed;
+        // Keep the old picker fence even across account, call or page visits.
+        // Expired/replaced invite input may not fall through to a new row at
+        // the same coordinates. Retire the marker for this entire UI frame,
+        // including a repeat layout pass after Controls::finish removed it.
+        let expired_invite = pending.is_none() && previous.is_some_and(|p|
+            matches!(p.action, Confirm::Accept(_)));
+        let block_panel = panel_input_fence(ui.ctx(), frame, old_picker.is_some(),
+            old_picker.is_some() && device_picker.is_none(), expired_invite) || dismissed;
         Self { view, session, frame, visit, key, pending, device_picker, block_panel, intent: None, enabled }
     }
 
@@ -485,7 +530,7 @@ impl Controls {
         if self.pending.is_some() || self.device_picker.is_some() || self.block_panel || self.intent.is_some() { return; }
         self.pending = Some(Pending { view: self.view, session, action,
             visit: self.visit, armed_frame: self.frame, seen_frame: self.frame, origin });
-        bp.preferred = Some(voice_id("confirm-cancel"));
+        bp.preferred = Some(confirmation_id(action, "confirm-cancel"));
         bp.focus.current = bp.preferred;
     }
 
@@ -520,8 +565,8 @@ impl Controls {
                 panel.text(ui, &target_name(&f.app.state, ticket.target()), true);
                 t!("Start voice in listening mode? Your microphone stays off.")
             }
-            Confirm::Accept(peer) => {
-                panel.text(ui, &target_name(&f.app.state, CallTarget::Friend(peer)), true);
+            Confirm::Accept(ticket) => {
+                panel.text(ui, &target_name(&f.app.state, CallTarget::Friend(ticket.peer)), true);
                 t!("Answer in listening mode? Your microphone stays off.")
             }
             Confirm::Microphone(..) => {
@@ -530,7 +575,7 @@ impl Controls {
             }
         };
         let review_visible = panel.review_description(ui, description);
-        let cancel = panel.row(bp, ui, voice_id("confirm-cancel"), t!("Cancel"), None, None, false, true);
+        let cancel = panel.row(bp, ui, confirmation_id(p.action, "confirm-cancel"), t!("Cancel"), None, None, false, true);
         let label = match p.action {
             Confirm::Start(_) | Confirm::JoinRoom(_) => t!("Confirm and start listening"),
             Confirm::Accept(_) => t!("Confirm and answer"),
@@ -539,7 +584,7 @@ impl Controls {
         if cancel {
             cancel_pending(bp, ui.ctx(), p.session, p.visit);
             self.pending = None;
-        } else if panel.row(bp, ui, voice_id("confirm-apply"), label, None, None, false, review_visible)
+        } else if panel.row(bp, ui, confirmation_id(p.action, "confirm-apply"), label, None, None, false, review_visible)
             && review_visible && p.accept(self.frame) {
             self.pending = None;
             self.intent = Some(Intent::Confirmed(p.action));
@@ -1001,18 +1046,43 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     match view {
         View::Friend(friend) => {
             let mut incoming = std::collections::HashSet::new();
-            for &id in &state.voice.incoming {
-                if !view.includes(CallTarget::Friend(id)) || !is_friend(state, id) || !incoming.insert(id) { continue; }
+            let live: Vec<_> = state.voice.incoming_tickets.iter().copied().filter(|ticket|
+                view.includes(CallTarget::Friend(ticket.peer)) && current_invite(state, *ticket)).collect();
+            let presentation = voice_id("incoming-ticket-presentation");
+            let previous = ui.ctx().data(|d| d.get_temp::<InvitePresentation>(presentation));
+            // Newly presented rows must not eat a click/click-equivalent from
+            // the removed instance in the same frame. A repeated egui pass
+            // also cannot arm a new row sooner than the next real frame.
+            let armed_tickets = invite_armed_tickets(view, controls.visit, controls.frame, &live, previous.as_ref());
+            for ticket in live.iter().copied() {
+                let id = ticket.peer;
+                if !incoming.insert(id) { continue; }
+                let armed = armed_tickets.contains(&ticket);
                 panel.text(ui, &state.persona(id).display_name(), true);
                 panel.text(ui, t!("Calling you…"), false);
-                let answer_id = voice_id((controls.session, id, "accept"));
-                if panel.row(bp, ui, answer_id, t!("Answer"), None, None, false, state.voice.call.is_none()) {
-                    controls.activate(bp, answer_id, Confirm::Accept(id));
+                let answer_id = voice_id((ticket, "accept"));
+                if panel.row(bp, ui, answer_id, t!("Answer"), None, None, false, armed && state.voice.call.is_none()) {
+                    controls.activate(bp, answer_id, Confirm::Accept(ticket));
                 }
-                if panel.row(bp, ui, voice_id((controls.session, id, "decline")), t!("Decline"),
-                    None, None, true, true) {
-                    controls.choose(Intent::Decline(id));
+                if panel.row(bp, ui, voice_id((ticket, "decline")), t!("Decline"),
+                    None, None, true, armed) {
+                    controls.choose(Intent::Decline(ticket));
                 }
+            }
+            // If the compatibility list arrived without a ticket, retain the
+            // visible caller, but never authorize a bare friend-ID action.
+            for &id in &state.voice.incoming {
+                if view.includes(CallTarget::Friend(id)) && is_friend(state, id) && incoming.insert(id) {
+                    panel.text(ui, &state.persona(id).display_name(), true);
+                    panel.text(ui, t!("Calling you…"), false);
+                }
+            }
+            if previous.as_ref().is_none_or(|(v, visit, frame, tickets, armed)|
+                *v != view || *visit != controls.visit || *frame != controls.frame || *tickets != live
+                    || *armed != armed_tickets) {
+                let needs_next_frame = live != armed_tickets;
+                ui.ctx().data_mut(|d| d.insert_temp(presentation, (view, controls.visit, controls.frame, live, armed_tickets)));
+                if needs_next_frame { ui.ctx().request_repaint(); }
             }
             if state.voice.call.is_none() {
                 let mut friends: Vec<_> = state.friends.keys().copied().filter(|id| is_friend(state, *id)
@@ -1114,6 +1184,49 @@ mod tests {
         assert!(route(&state, session, intent(), |_| true).is_none());
     }
     #[test]
+    fn ui_w18_replaced_invite_does_not_arm_in_same_input_batch_or_repaint() {
+        let session = VoiceSessionScope { account: 7, epoch: 3 };
+        let a = VoiceInviteTicket { session, peer: 9, voice_chat: 44, generation: 1 };
+        let b = VoiceInviteTicket { voice_chat: 45, generation: 2, ..a };
+        let view = View::Friend(Some(9));
+        let shown_a = (view, 3, 8, vec![a], vec![a]);
+        assert!(invite_armed_tickets(view, 3, 9, &[b], Some(&shown_a)).is_empty());
+        let shown_b = (view, 3, 9, vec![b], vec![]);
+        assert!(invite_armed_tickets(view, 3, 9, &[b], Some(&shown_b)).is_empty());
+        assert_eq!(invite_armed_tickets(view, 3, 10, &[b], Some(&shown_b)), vec![b]);
+        assert!(invite_armed_tickets(view, 4, 10, &[b], Some(&shown_b)).is_empty());
+        let armed_b = (view, 3, 10, vec![b], vec![b]);
+        assert_eq!(invite_armed_tickets(view, 3, 10, &[b], Some(&armed_b)), vec![b]);
+        assert!(invite_armed_tickets(view, 3, 10, &[a], Some(&armed_b)).is_empty());
+    }
+
+    #[test]
+    fn ui_w18_invite_confirmation_and_decline_never_follow_same_friend_replacement() {
+        let session = VoiceSessionScope { account: 7, epoch: 3 };
+        let a = VoiceInviteTicket { session, peer: 9, voice_chat: 44, generation: 1 };
+        let b = VoiceInviteTicket { voice_chat: 45, generation: 2, ..a };
+        let mut state = State { link: client::Link::Online, steam_id: session.account,
+            voice_session_scope: Some(session), ..Default::default() };
+        state.friends.insert(a.peer, Relationship::Friend);
+        state.voice.incoming = vec![a.peer];
+        state.voice.incoming_tickets = vec![a];
+        assert!(confirm_allowed(&state, Confirm::Accept(a), |_| false));
+        state.voice.incoming_tickets = vec![b];
+        assert_ne!(voice_id((a, "accept")), voice_id((b, "accept")));
+        assert_ne!(confirmation_id(Confirm::Accept(a), "confirm-apply"),
+            confirmation_id(Confirm::Accept(b), "confirm-apply"));
+        assert!(!confirm_allowed(&state, Confirm::Accept(a), |_| false));
+        assert!(route(&state, session, Intent::Confirmed(Confirm::Accept(a)), |_| false).is_none());
+        assert!(route(&state, session, Intent::Decline(a), |_| false).is_none());
+        assert!(matches!(route(&state, session, Intent::Confirmed(Confirm::Accept(b)), |_| false),
+            Some(Command::VoiceSessionScoped(actual, VoiceOp::Accept(sent))) if actual == session && sent == b));
+        assert!(matches!(route(&state, session, Intent::Decline(b), |_| false),
+            Some(Command::VoiceSessionScoped(actual, VoiceOp::Decline(sent))) if actual == session && sent == b));
+        state.voice.incoming_tickets.clear();
+        assert!(route(&state, session, Intent::Decline(b), |_| false).is_none());
+    }
+
+    #[test]
     fn ui_w08_voice_microphone_requires_exact_current_connected_generation() {
         let original = scope(7, 1, 1);
         assert!(may_grant(original.session, Some(original.session), original, Some(original), CallPhase::InCall, true));
@@ -1148,7 +1261,8 @@ mod tests {
         let original = scope(7, 1, 1);
         for intent in [
             Intent::Confirmed(Confirm::Start(CallTarget::Friend(9))),
-            Intent::Confirmed(Confirm::Accept(9)), Intent::Decline(9),
+            Intent::Confirmed(Confirm::Accept(VoiceInviteTicket { session: original.session, peer: 9, voice_chat: 44, generation: 1 })),
+            Intent::Decline(VoiceInviteTicket { session: original.session, peer: 9, voice_chat: 44, generation: 1 }),
             Intent::Confirmed(Confirm::Microphone(original, 1)),
             Intent::Scoped(original, VoiceOp::SetMuted(false)),
             Intent::Scoped(original, VoiceOp::SetMuted(true)),
@@ -1210,6 +1324,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ui_w18_retired_picker_and_invite_fence_survive_same_frame_second_pass() {
+        let ctx=egui::Context::default();
+        // A picker may come from a different login/visit; no new focus owner,
+        // but the visible panel cannot accept the old edge on either pass.
+        assert!(panel_input_fence(&ctx,5,true,true,false));
+        assert!(panel_input_fence(&ctx,5,false,false,false));
+        assert!(!panel_input_fence(&ctx,6,false,false,false));
+        assert!(panel_input_fence(&ctx,6,false,false,true));
+        assert!(panel_input_fence(&ctx,6,false,false,false));
+        assert!(!panel_input_fence(&ctx,7,false,false,false));
+        // The existing explicit B dismissal key is also honored without an old picker.
+        ctx.data_mut(|d|d.insert_temp(voice_id("device-picker-dismissed"),7u64));
+        assert!(panel_input_fence(&ctx,7,false,false,false));
+        assert!(!panel_input_fence(&ctx,8,false,false,false));
     }
 
     #[test]

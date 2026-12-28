@@ -102,6 +102,70 @@ enum Load<T> {
     Failed(String),
 }
 type Shared<T> = Arc<Mutex<Load<T>>>;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct StoreShotKey {
+    pub(crate) full: String,
+    pub(crate) thumb: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoreShotScope {
+    pub(crate) account: (model::SteamId, u64),
+    pub(crate) app: AppId,
+    country: String,
+    language: String,
+    generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoreShot {
+    pub(crate) scope: StoreShotScope,
+    pub(crate) key: StoreShotKey,
+    pub(crate) ordinal: usize,
+}
+
+impl StoreShot {
+    #[cfg(test)]
+    pub(crate) fn fixture(app: AppId, ordinal: usize, key: StoreShotKey) -> Self {
+        Self {
+            scope: StoreShotScope {
+                account: (41, 1), app, country: "us".into(), language: "english".into(),
+                generation: 1,
+            },
+            key,
+            ordinal,
+        }
+    }
+}
+
+pub(crate) enum StoreShotFeed {
+    Waiting,
+    Unavailable,
+    Failed,
+    Empty,
+    Ready(Vec<StoreShot>),
+}
+
+fn scope_store_shots(
+    scope: StoreShotScope,
+    shots: impl Iterator<Item = StoreShotKey>,
+) -> StoreShotFeed {
+    let mut seen = HashSet::new();
+    let mut has_entries = false;
+    let mut valid = Vec::new();
+    for (ordinal, key) in shots.enumerate() {
+        has_entries = true;
+        if key.full.starts_with("https://") && key.thumb.starts_with("https://")
+            && seen.insert(key.clone())
+        {
+            valid.push(StoreShot { scope: scope.clone(), key, ordinal });
+        }
+    }
+    if !valid.is_empty() { StoreShotFeed::Ready(valid) }
+    else if has_entries { StoreShotFeed::Failed }
+    else { StoreShotFeed::Empty }
+}
+
 type StoreFront = (Vec<Item>, Vec<Section>);
 
 struct Players {
@@ -145,6 +209,8 @@ pub struct Store {
     api: StoreClient,
     front: Option<Shared<Arc<StoreFront>>>,
     details: HashMap<AppId, Shared<Arc<Details>>>,
+    details_generations: HashMap<AppId, u64>,
+    details_sequence: u64,
     browse: HashMap<AppId, Shared<Arc<BrowseInfo>>>,
     /// Games whose details, info, players and price history are kept.
     recent: super::RecentApps,
@@ -256,6 +322,8 @@ impl Store {
             api: StoreClient::default(),
             front: None,
             details: HashMap::new(),
+            details_generations: HashMap::new(),
+            details_sequence: 0,
             browse: HashMap::new(),
             recent: super::RecentApps::new(24),
             players: HashMap::new(),
@@ -365,6 +433,7 @@ impl Store {
     /// Keep `id`'s page data; forget the game shown longest ago.
     fn touch(&mut self, id: AppId) {
         if let Some(old) = self.recent.touch(id) {
+            self.details_generations.remove(&old);
             if self.details.remove(&old).is_some() {
                 self.bump_cart_titles();
             }
@@ -372,6 +441,12 @@ impl Store {
             self.players.remove(&old);
             self.history.remove(&old);
         }
+    }
+
+    fn set_details_slot(&mut self, id: AppId, slot: Shared<Arc<Details>>) {
+        self.details_sequence = self.details_sequence.wrapping_add(1);
+        self.details_generations.insert(id, self.details_sequence);
+        self.details.insert(id, slot);
     }
 
     fn details(&mut self, id: AppId) -> Option<Arc<Details>> {
@@ -391,7 +466,7 @@ impl Store {
         if !self.details.contains_key(&id) {
             let api = self.api.clone();
             let slot = self.fetch(async move { api.details(id).await.map(Arc::new) });
-            self.details.insert(id, slot);
+            self.set_details_slot(id, slot);
             self.bump_cart_titles();
         }
         match &*self.details[&id].lock().unwrap() {
@@ -409,7 +484,7 @@ impl Store {
         self.history.remove(&id);
         let api = self.api.clone();
         let slot = self.fetch(async move { api.refresh_details(id).await.map(Arc::new) });
-        self.details.insert(id, slot);
+        self.set_details_slot(id, slot);
         self.bump_cart_titles();
     }
 
@@ -553,6 +628,7 @@ impl Store {
         self.bump_fetch_epoch();
         self.front = None;
         self.details.clear();
+        self.details_generations.clear();
         self.browse.clear();
         self.recent.clear();
         self.players.clear();
@@ -645,6 +721,7 @@ impl Store {
             self.tags_asked = None;
         }
         self.details.retain(|_, s| !is_loading(s));
+        self.details_generations.retain(|id, _| self.details.contains_key(id));
         self.bump_cart_titles();
         self.browse.retain(|_, s| !is_loading(s));
         self.players.retain(|_, p| !is_loading(&p.slot));
@@ -958,6 +1035,45 @@ impl Store {
         }
     }
 
+    pub(crate) fn big_picture_screenshots(
+        &mut self, ctx: &Ctx, id: AppId, account: (model::SteamId, u64),
+    ) -> StoreShotFeed {
+        if id == 0 || account.0 != ctx.state.steam_id || account.0 == 0 || !ctx.state.online() {
+            return StoreShotFeed::Unavailable;
+        }
+        match self.big_picture_access(ctx, id) {
+            None => return StoreShotFeed::Waiting,
+            Some(Ok(false)) => return StoreShotFeed::Unavailable,
+            Some(Err(_)) => return StoreShotFeed::Failed,
+            Some(Ok(true)) => (),
+        }
+        let d = match self.details_result(id) {
+            None => return StoreShotFeed::Waiting,
+            Some(Err(_)) => return StoreShotFeed::Failed,
+            Some(Ok(d)) => d,
+        };
+        let Some(&generation) = self.details_generations.get(&id) else {
+            return StoreShotFeed::Unavailable;
+        };
+        scope_store_shots(
+            StoreShotScope {
+                account, app: id, country: self.locale.0.clone(), language: self.locale.1.clone(),
+                generation,
+            },
+            d.screenshots.iter().map(|shot| StoreShotKey {
+                full: shot.full.clone(), thumb: shot.thumb.clone(),
+            }),
+        )
+    }
+
+    pub(crate) fn retry_big_picture_screenshots(
+        &mut self, ctx: &Ctx, id: AppId, account: (model::SteamId, u64),
+    ) {
+        if matches!(self.big_picture_screenshots(ctx, id, account), StoreShotFeed::Failed) {
+            self.retry_details(id);
+        }
+    }
+
     pub(crate) fn details_for(&mut self, ctx: &Ctx, id: AppId) -> Option<Arc<Details>> {
         if !matches!(self.big_picture_access(ctx, id), Some(Ok(true))) {
             return None;
@@ -1141,6 +1257,10 @@ impl Extension for Store {
             self.owned_source = None;
             self.owned.clear();
             self.allowed.clear();
+            // Old detail workers only hold weak slot references. Retire their
+            // destinations so a previous account cannot populate the next viewer.
+            self.details.clear();
+            self.details_generations.clear();
             self.bump_cart_titles();
             self.wish = Default::default();
             self.free_pending = None;
@@ -3741,5 +3861,35 @@ impl Store {
     pub(crate) fn stop_trailer(&mut self) {
         self.trailer = None;
         self.trailer_drawn = false;
+    }
+}
+
+
+#[cfg(test)]
+mod scoped_big_picture_shot_tests {
+    use super::*;
+
+    fn shot(path: &str) -> StoreShotKey {
+        StoreShotKey {
+            full: format!("https://example.invalid/{path}"),
+            thumb: format!("https://example.invalid/thumb/{path}"),
+        }
+    }
+
+    #[test]
+    fn screenshot_feed_distinguishes_empty_invalid_and_exact_duplicate_pairs() {
+        let scope = StoreShot::fixture(7, 0, shot("x")).scope;
+        let invalid = StoreShotKey { full: "invalid".into(), ..shot("x") };
+        assert!(matches!(scope_store_shots(scope.clone(), [].into_iter()), StoreShotFeed::Empty));
+        assert!(matches!(scope_store_shots(scope.clone(), [invalid.clone()].into_iter()), StoreShotFeed::Failed));
+        let first = shot("first");
+        let other = StoreShotKey { thumb: shot("alternate").thumb, ..first.clone() };
+        let StoreShotFeed::Ready(result) = scope_store_shots(
+            scope.clone(), [invalid, first.clone(), first.clone(), other.clone()].into_iter(),
+        ) else { panic!("expected usable publisher screenshots"); };
+        assert_eq!(result.iter().map(|s| s.ordinal).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(result[0].key, first);
+        assert_eq!(result[1].key, other);
+        assert_eq!(result[0].scope, scope);
     }
 }

@@ -173,18 +173,154 @@ fn read_manifest_for(data: &[u8], expected: Option<(u32, u64)>) -> Result<Option
     Ok(Some(files))
 }
 
-/// Shared progress for a running verification.
+/// Shared progress for a running storage operation.
 #[derive(Debug, Default)]
 pub struct Progress {
     pub total_bytes: AtomicU64,
     pub done_bytes: AtomicU64,
     pub cancel: AtomicBool,
+    /// Only the original Move worker and its scoped Stop command change this.
+    move_phase: std::sync::atomic::AtomicU8,
 }
 
 impl Progress {
     pub fn fraction(&self) -> f32 {
         let total = self.total_bytes.load(Ordering::Relaxed).max(1);
         self.done_bytes.load(Ordering::Relaxed) as f32 / total as f32
+    }
+}
+
+/// A Move's phase is authoritative; byte counts alone do not prove completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MovePhase {
+    Preparing,
+    Copying,
+    Publishing,
+    CopiedSourceRetained,
+    Committing,
+    StopRequested,
+    Cancelled,
+    CancelledSourceRetained,
+    Completed,
+    Failed,
+}
+
+impl MovePhase {
+    fn read(value: u8) -> Self {
+        match value {
+            x if x == Self::Preparing as u8 => Self::Preparing,
+            x if x == Self::Copying as u8 => Self::Copying,
+            x if x == Self::Publishing as u8 => Self::Publishing,
+            x if x == Self::CopiedSourceRetained as u8 => Self::CopiedSourceRetained,
+            x if x == Self::Committing as u8 => Self::Committing,
+            x if x == Self::StopRequested as u8 => Self::StopRequested,
+            x if x == Self::Cancelled as u8 => Self::Cancelled,
+            x if x == Self::CancelledSourceRetained as u8 => Self::CancelledSourceRetained,
+            x if x == Self::Completed as u8 => Self::Completed,
+            _ => Self::Failed,
+        }
+    }
+
+    pub fn can_cancel(self) -> bool {
+        matches!(self, Self::Preparing | Self::Copying | Self::CopiedSourceRetained)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Cancelled | Self::CancelledSourceRetained | Self::Completed | Self::Failed)
+    }
+
+    pub fn from_result(result: &Result<MoveReport, String>) -> Self {
+        match result {
+            Ok(_) => Self::Completed,
+            Err(error) if error == MOVE_CANCELLED_UNPUBLISHED => Self::Cancelled,
+            Err(error) if error == MOVE_COPY_CANCELLED => Self::CancelledSourceRetained,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+impl Progress {
+    pub fn move_phase(&self) -> MovePhase {
+        MovePhase::read(self.move_phase.load(Ordering::Acquire))
+    }
+
+    /// Call only on the original Progress after the actor verifies the job ticket.
+    /// Competes atomically with publication, commit, and terminal state.
+    pub fn request_move_cancel(&self) -> bool {
+        let accepted = self.move_phase.fetch_update(Ordering::AcqRel, Ordering::Acquire, |phase| {
+            MovePhase::read(phase).can_cancel().then_some(MovePhase::StopRequested as u8)
+        }).is_ok();
+        if accepted {
+            // Existing copy loops observe this bit. The CAS above, not this bit,
+            // arbitrates the race with publication and committing.
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+        accepted
+    }
+
+    fn move_cancelled(&self) -> bool {
+        self.move_phase() == MovePhase::StopRequested || self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn enter_move_phase(&self, phase: MovePhase) -> bool {
+        !self.cancel.load(Ordering::Relaxed)
+            && self.move_phase.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                let current = MovePhase::read(value);
+                (!current.is_terminal() && current != MovePhase::StopRequested).then_some(phase as u8)
+            }).is_ok()
+    }
+
+    #[must_use]
+    fn finish_move(&self, result: Result<MoveReport, String>) -> Result<MoveReport, String> {
+        self.move_phase.store(MovePhase::from_result(&result) as u8, Ordering::Release);
+        result
+    }
+}
+
+#[cfg(test)]
+mod move_stop_phase_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_current_prepublication_or_verified_copy_can_accept_a_stop() {
+        let p = Progress::default();
+        assert!(p.enter_move_phase(MovePhase::Copying));
+        p.done_bytes.store(100, Ordering::Relaxed);
+        p.total_bytes.store(100, Ordering::Relaxed);
+        assert!(!p.move_phase().is_terminal());
+        assert!(p.request_move_cancel());
+        assert!(!p.request_move_cancel());
+        assert!(!p.enter_move_phase(MovePhase::Publishing));
+        assert!(p.move_cancelled());
+        let _ = p.finish_move(Err(MOVE_CANCELLED_UNPUBLISHED.into()));
+        assert_eq!(p.move_phase(), MovePhase::Cancelled);
+        assert!(!p.request_move_cancel());
+    }
+
+    #[test]
+    fn publish_and_irreversible_commit_refuse_stop_without_latching_it() {
+        let p = Progress::default();
+        assert!(p.enter_move_phase(MovePhase::Publishing));
+        assert!(!p.request_move_cancel());
+        assert!(p.enter_move_phase(MovePhase::CopiedSourceRetained));
+        assert!(p.enter_move_phase(MovePhase::Committing));
+        assert!(!p.request_move_cancel());
+        assert!(!p.move_cancelled());
+    }
+
+    #[test]
+    fn retained_source_and_source_anomaly_have_distinct_terminal_states() {
+        let p = Progress::default();
+        assert!(p.enter_move_phase(MovePhase::CopiedSourceRetained));
+        assert!(p.request_move_cancel());
+        assert!(!p.enter_move_phase(MovePhase::Committing));
+        let _ = p.finish_move(Err(MOVE_COPY_CANCELLED.into()));
+        assert_eq!(p.move_phase(), MovePhase::CancelledSourceRetained);
+        let failed = Progress::default();
+        assert!(failed.request_move_cancel());
+        let _ = failed.finish_move(Err(MOVE_CHANGED.into()));
+        assert_eq!(failed.move_phase(), MovePhase::Failed);
     }
 }
 
@@ -1925,6 +2061,18 @@ fn rename_new(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 impl StagedInstall {
+    fn cleanup_cancelled_move(&self) -> Result<(), String> {
+        self.cleanup();
+        for path in [Some(&self.stage_game), self.stage_ws.as_ref(), self.stage_ws_acf.as_ref(), Some(&self.stage_manifest)].into_iter().flatten() {
+            // Never delete a replacement or treat permission errors as cleanup.
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err("Move stopped, but temporary files could not be verified as removed. Check both libraries.".into()),
+            }
+        }
+        Ok(())
+    }
+
     fn new(targets: &DstTargets, prefix: &str, app_id: AppId, has_ws_content: bool, has_ws_acf: bool) -> Self {
         let tag = next_temp_tag();
         Self {
@@ -2120,6 +2268,7 @@ fn check_move_manifests(src: &ValidatedSource, targets: &DstTargets) -> Result<(
     Ok(())
 }
 
+const MOVE_CANCELLED_UNPUBLISHED: &str = "Operation cancelled.";
 const MOVE_COPY_CANCELLED: &str = "Move canceled after copying. The source was kept. Check both libraries before trying again.";
 
 // Metadata supplements the byte comparison. Remember one digest per pair,
@@ -2217,7 +2366,7 @@ fn move_revision(
 // A game may save progress during a long copy. Compare the current bytes,
 // including same-length edits, before deleting anything on the source volume.
 fn check_move_tree(from: &Path, to: &Path, expected: &WalkedTree, progress: &Progress) -> Result<(), String> {
-    if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
+    if progress.move_cancelled() { return Err(MOVE_COPY_CANCELLED.into()); }
     let current = walk_dir_no_symlinks(from)?;
     if current.dirs != expected.dirs || current.files != expected.files {
         return Err(MOVE_CHANGED.into());
@@ -2226,14 +2375,14 @@ fn check_move_tree(from: &Path, to: &Path, expected: &WalkedTree, progress: &Pro
     let mut a = vec![0u8; IO_BUF_BYTES];
     let mut b = vec![0u8; IO_BUF_BYTES];
     for (rel, size, _) in &expected.files {
-        if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
+        if progress.move_cancelled() { return Err(MOVE_COPY_CANCELLED.into()); }
         let dst = resolve_inside_no_symlinks(to, &target, rel)?;
         ensure_real_file(&dst, "moved file")?;
         let mut source = fs::File::open(from.join(rel)).map_err(|e| e.to_string())?;
         let mut copy = fs::File::open(dst).map_err(|e| e.to_string())?;
         let mut left = *size;
         while left > 0 {
-            if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
+            if progress.move_cancelled() { return Err(MOVE_COPY_CANCELLED.into()); }
             let n = left.min(IO_BUF_BYTES as u64) as usize;
             source.read_exact(&mut a[..n]).map_err(|e| e.to_string())?;
             copy.read_exact(&mut b[..n]).map_err(|e| e.to_string())?;
@@ -2341,7 +2490,7 @@ pub fn move_game_checked(
     game: &InstalledGame, dst_library: &Path, progress: &Progress, allow_rename: bool,
     check: impl Fn(MoveStep) -> Result<(), String>,
 ) -> Result<MoveReport, String> {
-    move_between(game, dst_library, progress, allow_rename, None, check)
+    progress.finish_move(move_between(game, dst_library, progress, allow_rename, None, check))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2351,7 +2500,7 @@ pub fn move_game_locked(
 ) -> Result<MoveReport, String> {
     use std::os::fd::AsRawFd;
     let anchor = |dir: &fs::File| PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    move_between(game, dst_library, progress, true, Some((&anchor(from), &anchor(to))), check)
+    progress.finish_move(move_between(game, dst_library, progress, true, Some((&anchor(from), &anchor(to))), check))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2474,8 +2623,8 @@ fn move_between(
     progress.total_bytes.store(total_bytes.max(1), Ordering::Relaxed);
     progress.done_bytes.store(0, Ordering::Relaxed);
 
-    if progress.cancel.load(Ordering::Relaxed) {
-        return Err("Operation cancelled.".into());
+    if progress.move_cancelled() {
+        return Err(MOVE_CANCELLED_UNPUBLISHED.into());
     }
 
     let files_moved = src.game_tree.files.len() + src.ws_content.as_ref().map_or(0, |(_, t)| t.files.len());
@@ -2489,7 +2638,9 @@ fn move_between(
     if allow_rename && same_filesystem(&src.canon_common, &targets.canon_dst_common) && ws_same_fs {
         check(MoveStep::Prepare)?;
         check_source()?;
-        if progress.cancel.load(Ordering::Relaxed) { return Err("Operation cancelled.".into()); }
+        if !progress.enter_move_phase(MovePhase::Committing) {
+            return Err(MOVE_CANCELLED_UNPUBLISHED.into());
+        }
         match rename_new(&game.install_dir, &targets.dst_dir) {
             Ok(()) => {
                 let res = (|| -> Result<(), String> {
@@ -2567,6 +2718,10 @@ fn move_between(
 
     check(MoveStep::Copy(total_bytes))?;
     check_source()?;
+    // An EXDEV on the fast path published nothing. The copy can be stopped again.
+    if !progress.enter_move_phase(MovePhase::Copying) {
+        return Err(MOVE_CANCELLED_UNPUBLISHED.into());
+    }
     // Cross-filesystem path: check free space, copy & SHA-256 verify in staging, swap, then remove source.
     check_move_capacity(total_bytes, fs4::available_space(&targets.canon_dst_common).ok())?;
 
@@ -2602,13 +2757,17 @@ fn move_between(
     // the only remaining copy. Do not publish it or discard it.
     check_source()?;
     if let Err(e) = stage_res {
-        staged.cleanup();
+        if e == MOVE_CANCELLED_UNPUBLISHED {
+            staged.cleanup_cancelled_move()?;
+        } else {
+            staged.cleanup();
+        }
         return Err(e);
     }
 
-    if progress.cancel.load(Ordering::Relaxed) {
-        staged.cleanup();
-        return Err("Operation cancelled.".into());
+    if !progress.enter_move_phase(MovePhase::Publishing) {
+        staged.cleanup_cancelled_move()?;
+        return Err(MOVE_CANCELLED_UNPUBLISHED.into());
     }
     staged.commit(&targets)?;
 
@@ -2620,22 +2779,36 @@ fn move_between(
     check(MoveStep::Copied)?;
     check_source()?;
     check_move_manifests(&src, &targets)?;
-    if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
+    if !progress.enter_move_phase(MovePhase::CopiedSourceRetained) {
+        return Err(MOVE_COPY_CANCELLED.into());
+    }
     let mut stamps = Vec::new();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     sync_move_directories(&src, &targets)?;
     stamps.try_reserve_exact(files_moved).map_err(|e| format!("{MOVE_CHANGED} {e}"))?;
     let revision = move_revision(&src, game, &targets, |stamp| stamps.push(stamp))?;
-    check_move_tree(&game.install_dir, &targets.dst_dir, &src.game_tree, progress)?;
-    if let Some((path, tree)) = &src.ws_content {
-        check_move_tree(path, targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, tree, progress)?;
+    let verification = (|| -> Result<(), String> {
+        check_move_tree(&game.install_dir, &targets.dst_dir, &src.game_tree, progress)?;
+        if let Some((path, tree)) = &src.ws_content {
+            check_move_tree(path, targets.dst_ws_content.as_deref().ok_or(MOVE_CHANGED)?, tree, progress)?;
+        }
+        Ok(())
+    })();
+    // Recheck both original copies before claiming a post-publication Stop retained the source.
+    if verification.as_ref().is_err_and(|error| error == MOVE_COPY_CANCELLED) {
+        check(MoveStep::Copied)?;
+        check_source()?;
+        check_move_manifests(&src, &targets)?;
     }
+    verification?;
     check(MoveStep::Copied)?;
     check_source()?;
     if revision != move_revision(&src, game, &targets, |_| {})? { return Err(MOVE_CHANGED.into()); }
     check_move_manifests(&src, &targets)?;
-    if progress.cancel.load(Ordering::Relaxed) { return Err(MOVE_COPY_CANCELLED.into()); }
     if stamps.len() != files_moved { return Err(MOVE_CHANGED.into()); }
+    if !progress.enter_move_phase(MovePhase::Committing) {
+        return Err(MOVE_COPY_CANCELLED.into());
+    }
     let (game_stamps, workshop_stamps) = stamps.split_at(src.game_tree.files.len());
     // After Workshop cleanup its source root should no longer exist.
     // Continue checking the main folder while processing subsequent batches.
