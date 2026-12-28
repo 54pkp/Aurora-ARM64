@@ -442,6 +442,14 @@ fn ordinary_launcher_caret_field(page: &Page, search_open: bool, library_open: b
     }
 }
 
+// Search policy belongs to the actual edited field, not merely to a
+// page which also hosts a library-style text box (e.g. a collection name).
+fn launcher_pinyin_search_field(page: &Page, library_open: bool, status_typing: bool, typing: bool) -> bool {
+    typing && (*page == Page::Search
+        || (*page == Page::Tab(Tab::Library) && library_open)
+        || status_typing)
+}
+
 impl Page {
     fn library_field(&self) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7463,7 +7471,8 @@ impl BigPicture {
                 && !drawer_open && !conflict_open && !pin_open && !self.launch_dialog
         };
         self.osk.configure_launcher_pinyin(
-            (page == Page::Search || status_typing) && typing, activate_open || pin_open,
+            launcher_pinyin_search_field(&page, self.library_search_open, status_typing, typing),
+            activate_open || pin_open || private_beta_fenced,
             i18n::language() == i18n::Lang::SimplifiedChinese,
         );
         let osk_active = !private_beta_fenced && self.osk_open()

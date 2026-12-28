@@ -8116,6 +8116,86 @@ mod tests {
     }
 
     #[test]
+    fn w49_english_library_search_globe_candidates_back_and_route_retirement() {
+        use super::super::{Page, Tab, launcher_pinyin_search_field};
+        use OskInputLanguage::{EnUsQwerty as En, ZhCnPinyin as Zh};
+
+        let library = Page::Tab(Tab::Library);
+        let search_enabled = launcher_pinyin_search_field(&library, true, false, true);
+        assert!(search_enabled);
+        assert!(!launcher_pinyin_search_field(&library, false, false, true));
+        assert!(!launcher_pinyin_search_field(&library, true, false, false));
+        assert!(!launcher_pinyin_search_field(&Page::Settings, true, false, true));
+        assert!(launcher_pinyin_search_field(&Page::Search, false, false, true));
+
+        let mut state = OskState::default();
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![En, Zh], ..Default::default()
+        });
+        let mut query = "Game ".to_owned();
+        state.sync_target(Id::unique("bp-osk-lib"), &query);
+        state.configure_launcher_pinyin(search_enabled, false, false);
+        assert_eq!(state.current_language(), En);
+        state.switch_layout(); // explicit globe, not automatic locale change
+        state.configure_launcher_pinyin(search_enabled, false, false);
+        assert_eq!(state.current_language(), Zh);
+
+        let mut out = Vec::new();
+        for c in "shi".chars() {
+            compose(&mut state, OverlayAction::Char(c), &mut out);
+        }
+        assert!(out.is_empty() && state.composing());
+        assert_eq!(query, "Game ");
+        assert!(state.pinyin.page_count() >= 2);
+        compose(&mut state, OverlayAction::PageDown, &mut out);
+        assert_eq!(state.pinyin.page(), 2);
+        let selected = state.pinyin.candidates()[0].to_owned();
+        commit_candidate(&mut state, 0, &mut out);
+        for action in out.drain(..) {
+            apply_overlay_action(&mut state, &mut query, action, None, false);
+        }
+        assert_eq!(query, format!("Game {selected}"));
+
+        for c in "ni".chars() {
+            compose(&mut state, OverlayAction::Char(c), &mut out);
+        }
+        assert!(state.composing() && out.is_empty());
+        let ctx = m5_steam_context();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        w112_settle_overlay(&ctx, &mut state, &theme, screen, 0.72, 0.7, "Search");
+        let draw_back = |state: &mut OskState, now| {
+            let mut actions = Vec::new();
+            let mut pending = Some(OskInput { back: true, ..Default::default() });
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                if let Some(input) = pending.take() {
+                    actions = draw_overlay(state, ui, &theme, 0.72, screen, now, "Search", input);
+                }
+            }).textures_delta.clear();
+            actions
+        };
+        assert!(draw_back(&mut state, 1.0).is_empty());
+        assert!(!state.composing());
+        assert_eq!(query, format!("Game {selected}"));
+        assert_eq!(draw_back(&mut state, 1.1), [OverlayAction::Hide]);
+
+        state.configure_launcher_pinyin(search_enabled, false, false);
+        if state.current_language() != Zh { state.switch_layout(); }
+        compose(&mut state, OverlayAction::Char('n'), &mut out);
+        assert!(state.composing());
+        // Even an allowed search-to-search route must retire the old preedit.
+        state.sync_target(Id::unique("bp-osk-search"), "new query");
+        assert!(!state.composing());
+        assert!(state.pinyin.candidates().is_empty());
+        // Activation/PIN/private beta owns typing instead of the ordinary field.
+        state.configure_launcher_pinyin(true, true, false);
+        assert_eq!(state.current_language(), En);
+        assert!(!state.composing());
+        state.switch_layout();
+        assert_eq!(state.current_language(), En);
+    }
+
+    #[test]
     fn physical_edits_keep_event_order() {
         use egui::{Event, Key, Modifiers};
         let ctx = egui::Context::default();
