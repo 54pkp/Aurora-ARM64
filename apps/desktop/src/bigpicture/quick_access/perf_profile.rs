@@ -3786,15 +3786,8 @@ impl Panel {
                                 |cap| cap.generation == capability.generation && cap.writable_targets().is_some()))
                         && armada_power::retry_gpu_target(f.app.state.steam_id, app, f.app.state.playing_revision, capability)
                     { self.armada.invalidate_probe(); }
-                } else if pending_gpu {
-                    disabled_native_toggle(rows, GPU_CLOCK_ICON, t!("Manual GPU clock"),
-                        Some(configured.is_some()), t!("Waiting for hardware confirmation"));
-                    super::qa_disabled_perf_choice(rows, icons::SLIDERS, t!("GPU clock target"),
-                        super::PerfUnavailableReason::Busy);
-                } else if configured.is_some() {
-                    if qa_toggle(rows, step, qa_id("perf-manual-gpu"), GPU_CLOCK_ICON,
-                        t!("Manual GPU clock"), true) == Some(false) { configured = None; }
-                    rows.note(t!("You can remove the saved GPU override; removal does not claim a hardware change."));
+                } else if pending_gpu || configured.is_some() {
+                    release_only_gpu_rows(rows, step, &mut configured, pending_gpu);
                 } else {
                     let reason = if capability.is_none() { t!("GPU settings unavailable") }
                         else { t!("GPU write access unavailable") };
@@ -4920,6 +4913,26 @@ impl<K: Clone + Eq> GpuTargetPicker<K> {
 
 // These capabilities have different owners. A telemetry getter, an Odin power
 // preset, or a launch-env hint does not establish a live writable native path.
+// An unresolved Set forbids a new hardware target, not removal of a saved
+// game preference. Only the lease worker may restore its original pair after
+// observing the outstanding write; this row never issues a hardware command.
+fn release_only_gpu_rows(rows: &mut DrawerRows<'_>, step: Step, configured: &mut Option<u16>, pending: bool) {
+    if configured.is_some() {
+        if qa_toggle(rows, step, qa_id("perf-manual-gpu"), GPU_CLOCK_ICON,
+            t!("Manual GPU clock"), true) == Some(false) {
+            *configured = None;
+        }
+        rows.note(t!("You can remove the saved GPU override; removal does not claim a hardware change."));
+    } else {
+        disabled_native_toggle(rows, GPU_CLOCK_ICON, t!("Manual GPU clock"), None,
+            t!("Waiting for hardware confirmation"));
+    }
+    if pending {
+        super::qa_disabled_perf_choice(rows, icons::SLIDERS, t!("GPU clock target"),
+            super::PerfUnavailableReason::Busy);
+    }
+}
+
 fn gpu_sample(tel: Option<&ArmadaPowerTelemetry>) -> Option<(bool, u16)> {
     tel.and_then(|t| t.gpu_manual.zip(t.gpu_clock_mhz)).filter(|(_, mhz)| *mhz != 0)
 }
@@ -6896,6 +6909,43 @@ mod tests {
         menu.selection = Some((owner, 2));
         menu.dismiss();
         assert_eq!(menu.take_selection(owner), None);
+    }
+
+    #[test]
+    fn w40_gpu_pending_native_row_allows_only_removing_the_saved_override() {
+        use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
+        use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 640.0));
+        let item = qa_id("perf-manual-gpu");
+        let mut selected = Some(734);
+        let mut frame = |active, delta| {
+            let theme = ui::Theme::daylight();
+            let mut focus = Focus::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                focus.current = Some(item);
+                focus.begin(ui, None, false);
+                begin_qam_perf_edits(ui.ctx(), egui::Id::new("w40-gpu-pending"), screen,
+                    QamPerfEditInput { eligible: active, focus: Some(item), a: false, touch: false });
+                qam_perf_edit_profile(ui.ctx(), ProfileScope::PerGame(42), false, false);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: egui::Rangef::new(40.0, 560.0), y: 150.0, s: 1.5,
+                    active, place: Place::Page, open_style: true,
+                };
+                release_only_gpu_rows(&mut rows, Step { item: Some(item), delta }, &mut selected, true);
+                let _ = end_qam_perf_edits(ui.ctx());
+            });
+            out.textures_delta.clear();
+            selected
+        };
+        assert_eq!(frame(false, -1), Some(734));
+        assert_eq!(frame(true, 0), Some(734));  // reveal/settle is not an edit
+        assert_eq!(frame(true, 1), Some(734));  // cannot select another target
+        assert_eq!(frame(true, -1), None);      // release preference only
+        assert_eq!(frame(true, 1), None);       // unresolved removal cannot re-arm
     }
 
     #[test]
