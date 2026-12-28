@@ -869,7 +869,29 @@ fn validated_panel_telemetry(raw: &armada_power::ArmadaBusctlRawOutputs<'_>) -> 
 }
 
 #[cfg(target_os = "linux")]
-fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
+fn armada_provider(bus: &str, service: &str) -> Option<ArmadaProvider> {
+    const DBUS: &[&str] = &["call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus"];
+    let read = |method: &[&str]| {
+        let output = std::process::Command::new(armada_power::BUSCTL_PROGRAM)
+            .args([bus, "--timeout=2s"]).args(DBUS).args(method).output().ok()?;
+        output.status.success().then_some(())?;
+        armada_power::parse_busctl_string(std::str::from_utf8(&output.stdout).ok()?).ok()
+    };
+    let id = read(&["GetId"])?;
+    let unique = read(&["GetNameOwner", "s", service])?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+        || !unique.strip_prefix(':').is_some_and(|name| {
+            name.contains('.') && name.split('.').all(|part|
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+    {
+        return None;
+    }
+    Some(ArmadaProvider { bus: id, unique })
+}
+
+#[cfg(target_os = "linux")]
+fn probe_armada_telemetry_blocking(ticket: ArmadaReadTicket) -> Option<ArmadaSample> {
     use armada_power::{ArmadaBusctlRawOutputs, ArmadaProperty};
 
     fn read_prop(prop: ArmadaProperty) -> Option<String> {
@@ -882,6 +904,9 @@ fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
         String::from_utf8(out.stdout).ok()
     }
 
+    let read_at = Instant::now();
+    let power_before = armada_provider("--system", armada_power::ARMADA_SERVICE);
+    let cpu_before = armada_provider("--user", armada_power::STEAMOS_MANAGER_SERVICE);
     let profile = read_prop(ArmadaProperty::Profile);
     let temperature = read_prop(ArmadaProperty::Temperature);
     let fan_rpm = read_prop(ArmadaProperty::FanRpm);
@@ -896,7 +921,21 @@ fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
     let mut telemetry = validated_panel_telemetry(&raw);
     armada_power::read_tuning(&mut telemetry);
     telemetry.charge_threshold_pct = armada_power::probe_system_charge_limit().current_threshold_pct;
-    (telemetry != ArmadaPowerTelemetry::default()).then_some(telemetry)
+    let power = power_before.filter(|owner| armada_provider("--system", armada_power::ARMADA_SERVICE).as_ref() == Some(owner));
+    let cpu = cpu_before.filter(|owner| armada_provider("--user", armada_power::STEAMOS_MANAGER_SERVICE).as_ref() == Some(owner));
+    if power.is_none() {
+        telemetry.profile = None;
+        telemetry.temperature_c = None;
+        telemetry.fan_rpm = None;
+        telemetry.governor = None;
+    }
+    if cpu.is_none() {
+        telemetry.cpu_lavd = None;
+        telemetry.download_leases = None;
+    }
+    (telemetry != ArmadaPowerTelemetry::default()).then(|| ArmadaSample {
+        ticket, read_at, finished_at: Instant::now(), power, cpu, telemetry,
+    })
 }
 
 // ---- Independent managed Wayland/Vulkan admission and receipt presentation ----
@@ -1333,6 +1372,7 @@ pub(super) struct PresetDropdown {
     checked: Option<usize>,
     owner: Option<PresetOwner>,
     selection: Option<(PresetOwner, usize)>,
+    expires_at: Option<Instant>,
     focus: Focus,
     dir: Option<Dir>,
     confirm: bool,
@@ -1346,6 +1386,15 @@ impl PresetDropdown {
     fn open_for(&mut self, owner: PresetOwner, checked: usize) {
         self.open(checked);
         self.owner = Some(owner);
+    }
+
+    fn open_fresh(&mut self, owner: PresetOwner, checked: usize, expires_at: Instant) {
+        self.open_for(owner, checked);
+        self.expires_at = Some(expires_at);
+    }
+
+    fn owned_pending(&self) -> bool {
+        self.owner.is_some() || self.selection.is_some()
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -1369,6 +1418,15 @@ impl PresetDropdown {
 
     pub(super) fn draw(&mut self, ui: &egui::Ui, screen: egui::Rect, scale: f32, presets: [&str; 3]) -> bool {
         let Some(checked) = self.checked else { return false; };
+        if let Some(deadline) = self.expires_at {
+            let now = Instant::now();
+            if now >= deadline {
+                self.dismiss();
+                return true;
+            }
+            // Normal performance rows are not drawn behind the modal.
+            ui.ctx().request_repaint_after(deadline - now);
+        }
         // A too-small screen must not clip away the cancel action.
         let scale = scale.min(screen.height() * 0.85 / 224.0);
         if !scale.is_finite() || scale < 0.35 {
@@ -1385,16 +1443,23 @@ impl PresetDropdown {
                     SpDropdownOutcome::Selected(i) if i < presets.len() => self.owner.map(|owner| (owner, i)),
                     _ => None,
                 };
+                let deadline = self.expires_at;
                 self.dismiss();
                 self.selection = selection;
+                self.expires_at = selection.and(deadline);
                 true
             }
         }
     }
 
     fn take_selection(&mut self, owner: PresetOwner) -> Option<ArmadaPowerProfile> {
+        self.take_selection_at(owner, Instant::now())
+    }
+
+    fn take_selection_at(&mut self, owner: PresetOwner, now: Instant) -> Option<ArmadaPowerProfile> {
         let (origin, index) = self.selection.take()?;
-        (origin == owner).then(|| ArmadaPowerProfile::ALL.get(index).copied()).flatten()
+        let fresh = self.expires_at.take().is_none_or(|deadline| now < deadline);
+        (origin == owner && fresh).then(|| ArmadaPowerProfile::ALL.get(index).copied()).flatten()
     }
 }
 
@@ -1504,6 +1569,314 @@ impl PanelModeReadback {
     }
 }
 
+// The completion time is a validity check, not the sample's age. The first
+// read in the worker is the conservative clock for this multi-property sample.
+const ARMADA_VALID: Duration = Duration::from_secs(15);
+const ARMADA_REFRESH: Duration = Duration::from_secs(10);
+const ARMADA_WORK_TIMEOUT: Duration = Duration::from_secs(12);
+const ARMADA_RETRY: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArmadaProvider {
+    bus: String,
+    unique: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArmadaView {
+    owner: PresetOwner,
+    login: u64,
+    visit: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArmadaReadTicket {
+    view: ArmadaView,
+    request: u64,
+    issued: Instant,
+}
+
+#[derive(Debug)]
+struct ArmadaSample {
+    ticket: ArmadaReadTicket,
+    read_at: Instant,
+    finished_at: Instant,
+    power: Option<ArmadaProvider>,
+    cpu: Option<ArmadaProvider>,
+    // gpu_capability already carries the provider, physical device and devfreq
+    // identity validated on both sides of the worker's exact GPU read.
+    telemetry: ArmadaPowerTelemetry,
+}
+
+impl ArmadaSample {
+    fn fresh_at(&self, now: Instant) -> bool {
+        self.ticket.issued <= self.read_at && self.read_at <= self.finished_at
+            && self.finished_at <= now
+            && now.checked_duration_since(self.read_at).is_some_and(|age| age < ARMADA_VALID)
+    }
+
+    fn preset(&self) -> Option<ArmadaPowerProfile> {
+        self.power.as_ref()?;
+        self.telemetry.profile
+    }
+
+    fn cpu(&self) -> Option<bool> {
+        self.cpu.as_ref()?;
+        self.telemetry.cpu_lavd
+    }
+
+    fn gpu_admits(&self, mhz: u16) -> bool {
+        self.telemetry.gpu_capability.as_ref().is_some_and(|cap| cap.permits(mhz))
+    }
+
+    fn gpu_target_echo(&self, generation: &armada_power::GpuGeneration, target: u16) -> bool {
+        self.telemetry.gpu_capability.as_ref().is_some_and(|cap|
+            &cap.generation == generation && cap.permits(target))
+            && gpu_observed_matches(target, gpu_sample(Some(&self.telemetry)))
+    }
+}
+
+#[derive(Debug)]
+struct ArmadaApplyReply {
+    ack: bool,
+    sample: Option<ArmadaSample>,
+}
+
+struct ArmadaPending<T> {
+    ticket: ArmadaReadTicket,
+    rx: oneshot::Receiver<T>,
+}
+
+struct ArmadaApply {
+    target: ArmadaPowerProfile,
+    provider: ArmadaProvider,
+    pending: ArmadaPending<ArmadaApplyReply>,
+}
+
+// A timed-out receiver is not a killed blocking worker. Keep one worker per
+// role even across drawer/scope retirement; never pile up or silently re-send.
+struct ArmadaWorkerGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl ArmadaWorkerGuard {
+    #[cfg(any(test, target_os = "linux"))]
+    fn acquire(busy: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok()?;
+        Some(Self(Arc::clone(busy)))
+    }
+}
+
+impl Drop for ArmadaWorkerGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct ArmadaReadback {
+    view: Option<ArmadaView>,
+    last_draw_frame: Option<u64>,
+    request: u64,
+    sample: Option<ArmadaSample>,
+    last_accepted_read: Option<Instant>,
+    probe: Option<ArmadaPending<Option<ArmadaSample>>>,
+    apply: Option<ArmadaApply>,
+    next_probe: Option<Instant>,
+    probe_busy: Arc<std::sync::atomic::AtomicBool>,
+    apply_busy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ArmadaReadback {
+    fn invalidate_probe(&mut self) {
+        self.probe = None;
+        self.sample = None;
+        self.next_probe = None;
+    }
+
+    fn retire(&mut self) {
+        self.invalidate_probe();
+        self.apply = None;
+        self.last_accepted_read = None;
+        self.last_draw_frame = None;
+        self.view = None;
+    }
+
+    fn bind_view(&mut self, view: Option<ArmadaView>, frame: u64, preset_owns_view: bool) -> bool {
+        // A gap in time alone does not mean a drawer closed; a static
+        // drawer may be asleep waiting for the sample-expiry repaint.
+        let skipped_draw = self.last_draw_frame.is_some_and(|last| frame.saturating_sub(last) > 1);
+        let retire = self.view != view || (!preset_owns_view && skipped_draw);
+        if retire {
+            self.retire();
+            self.view = view;
+        }
+        self.last_draw_frame = view.map(|_| frame);
+        retire
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn ticket(&mut self, now: Instant) -> Option<ArmadaReadTicket> {
+        let view = self.view?;
+        self.request = self.request.wrapping_add(1);
+        Some(ArmadaReadTicket { view, request: self.request, issued: now })
+    }
+
+    fn current(&self, now: Instant) -> Option<&ArmadaSample> {
+        self.sample.as_ref().filter(|sample| self.view == Some(sample.ticket.view) && sample.fresh_at(now))
+    }
+
+    fn current_for(&self, owner: PresetOwner, now: Instant) -> Option<&ArmadaSample> {
+        self.current(now).filter(|sample| sample.ticket.view.owner == owner)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn begin_probe(&mut self, now: Instant) -> Option<(ArmadaReadTicket, oneshot::Sender<Option<ArmadaSample>>)> {
+        if self.probe.is_some() || self.apply.is_some() || self.next_probe.is_some_and(|next| next > now)
+            || self.current(now).is_some_and(|sample| now.saturating_duration_since(sample.read_at) < ARMADA_REFRESH)
+        {
+            return None;
+        }
+        let ticket = self.ticket(now)?;
+        let (tx, rx) = oneshot::channel();
+        self.probe = Some(ArmadaPending { ticket, rx });
+        Some((ticket, tx))
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn begin_apply(&mut self, target: ArmadaPowerProfile, provider: ArmadaProvider, now: Instant)
+        -> Option<(ArmadaReadTicket, oneshot::Sender<ArmadaApplyReply>)>
+    {
+        if self.apply.is_some() {
+            return None;
+        }
+        let ticket = self.ticket(now)?;
+        self.invalidate_probe();
+        let (tx, rx) = oneshot::channel();
+        self.apply = Some(ArmadaApply { target, provider, pending: ArmadaPending { ticket, rx } });
+        Some((ticket, tx))
+    }
+
+    fn accept(&mut self, ticket: ArmadaReadTicket, sample: Option<ArmadaSample>, now: Instant) -> bool {
+        self.sample = sample.filter(|sample| self.view == Some(ticket.view)
+            && sample.ticket == ticket && sample.fresh_at(now)
+            && self.last_accepted_read.is_none_or(|previous| sample.read_at > previous));
+        if let Some(sample) = &self.sample {
+            self.last_accepted_read = Some(sample.read_at);
+            self.next_probe = None;
+            true
+        } else {
+            self.next_probe = Some(now + ARMADA_RETRY);
+            false
+        }
+    }
+
+    fn poll(&mut self, clock: impl FnOnce() -> Instant) -> Option<(ArmadaPowerProfile, bool)> {
+        let probe_reply = self.probe.as_mut().map(|pending| pending.rx.try_recv());
+        let apply_reply = self.apply.as_mut().map(|apply| apply.pending.rx.try_recv());
+        // Read the clock after try_recv, including a worker finishing this frame.
+        let now = clock();
+        if let Some(result) = probe_reply {
+            let pending = self.probe.take().expect("polled probe");
+            let timed_out = now.saturating_duration_since(pending.ticket.issued) >= ARMADA_WORK_TIMEOUT;
+            match result {
+                Ok(sample) if !timed_out => { self.accept(pending.ticket, sample, now); }
+                Err(oneshot::error::TryRecvError::Empty) if !timed_out => self.probe = Some(pending),
+                _ => { self.accept(pending.ticket, None, now); }
+            }
+        }
+        if self.current(now).is_none() {
+            self.sample = None;
+        }
+        if let Some(result) = apply_reply {
+            let apply = self.apply.take().expect("polled write readback");
+            let ticket = apply.pending.ticket;
+            let timed_out = now.saturating_duration_since(ticket.issued) >= ARMADA_WORK_TIMEOUT;
+            match result {
+                Ok(reply) if !timed_out => {
+                    let accepted = self.accept(ticket, reply.sample, now);
+                    let matched = accepted && reply.ack && self.current(now).is_some_and(|sample|
+                        sample.power.as_ref() == Some(&apply.provider) && sample.preset() == Some(apply.target));
+                    return Some((apply.target, matched));
+                }
+                Err(oneshot::error::TryRecvError::Empty) if !timed_out => self.apply = Some(apply),
+                _ => {
+                    self.accept(ticket, None, now);
+                    return Some((apply.target, false));
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn repaint_after(&self, now: Instant) -> Duration {
+        let elapsed = |past| now.saturating_duration_since(past);
+        let mut delay = ARMADA_RETRY;
+        if let Some(sample) = self.current(now) {
+            let until_expiry = ARMADA_VALID.saturating_sub(elapsed(sample.read_at));
+            delay = delay.min(until_expiry);
+            if self.probe.is_none() {
+                let until_refresh = ARMADA_REFRESH.saturating_sub(elapsed(sample.read_at));
+                if !until_refresh.is_zero() { delay = delay.min(until_refresh); }
+            }
+        }
+        for issued in self.probe.as_ref().map(|p| p.ticket.issued)
+            .into_iter().chain(self.apply.as_ref().map(|p| p.pending.ticket.issued))
+        {
+            delay = delay.min(ARMADA_WORK_TIMEOUT.saturating_sub(elapsed(issued)));
+        }
+        if let Some(next) = self.next_probe {
+            if next > now { delay = delay.min(next - now); }
+        }
+        delay
+    }
+}
+
+type ArmadaTuning = (Option<u16>, Option<bool>);
+
+fn armada_tuning_choice(profile: &PerformanceProfile) -> ArmadaTuning {
+    (profile.manual_gpu_clock_mhz, profile.cpu_lavd)
+}
+
+// A new scope cannot borrow the old scope's authority. While staying on one
+// scope, merely receiving fresher telemetry must not submit a deferred choice.
+fn armada_next_tuning<T: Copy + Eq>(
+    previous_wish: Option<T>, next_wish: Option<T>, published: Option<T>, scope_changed: bool, admitted: bool,
+) -> Option<T> {
+    if !scope_changed && previous_wish == next_wish {
+        return published;
+    }
+    if next_wish.is_none() || admitted {
+        next_wish
+    } else if scope_changed {
+        None
+    } else {
+        published
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct ArmadaPublishedTuning {
+    owner: u64,
+    login: u64,
+    running: Option<AppId>,
+    revision: u64,
+    selected: ArmadaTuning,
+    cpu_proof: Option<ArmadaCpuProof>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct ArmadaCpuProof {
+    view: ArmadaView,
+    provider: ArmadaProvider,
+    target: bool,
+    issued: Instant,
+}
+
+#[cfg(target_os = "linux")]
+const ARMADA_PUBLISHED_TUNING_KEY: &str = "aurora_armada_published_qam_tuning";
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) preset_preview: PresetDropdown,
@@ -1526,11 +1899,7 @@ pub(super) struct Panel {
     corrupt_fallback: bool,
     persistence: ProfilePersistenceTracker,
     saver: AsyncSaver,
-    armada_requested: bool,
-    armada_checked: Option<Instant>,
-    armada_pending: Option<oneshot::Receiver<Option<ArmadaPowerTelemetry>>>,
-    armada_telemetry: Option<ArmadaPowerTelemetry>,
-    armada_apply_pending: Option<(ArmadaPowerProfile, oneshot::Receiver<(bool, Option<ArmadaPowerTelemetry>)>)>,
+    armada: ArmadaReadback,
     armada_unconfirmed: Option<ArmadaPowerProfile>,
     refresh_write_seq: Arc<AtomicU64>,
     refresh_apply_pending: Option<oneshot::Receiver<Result<PanelRefreshReceipt, PanelRefreshError>>>,
@@ -1661,11 +2030,7 @@ impl Panel {
             self.active_override_app = None;
         }
         self.persistence = ProfilePersistenceTracker::default();
-        self.armada_requested = false;
-        self.armada_checked = None;
-        self.armada_pending = None;
-        self.armada_telemetry = None;
-        self.armada_apply_pending = None;
+        self.armada.retire();
         self.armada_unconfirmed = None;
         self.refresh_write_seq.fetch_add(1, Ordering::SeqCst);
         self.refresh_apply_pending = None;
@@ -1705,12 +2070,8 @@ impl Panel {
             self.last_app = normalized;
             self.panel_mode.invalidate(Instant::now());
             if self.store_ready() { trace_scope(&self.store, normalized, "observe_app", true, None); }
-            self.armada_pending = None;
-            self.armada_telemetry = None; // A's readback must not be displayed for B or Home.
-            self.armada_apply_pending = None;
+            self.armada.retire(); // A's readback must not be displayed for B or Home.
             self.armada_unconfirmed = None;
-            self.armada_requested = false;
-            self.armada_checked = None;
             #[cfg(target_os = "linux")]
             {
                 self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -1737,12 +2098,8 @@ impl Panel {
             if self.live_context.is_some() {
                 self.live_context_since = Some(Instant::now());
                 self.preset_preview.dismiss();
-                self.armada_pending = None;
-                self.armada_apply_pending = None;
-                self.armada_telemetry = None;
+                self.armada.retire();
                 self.armada_unconfirmed = None;
-                self.armada_requested = false;
-                self.armada_checked = None;
                 self.refresh_write_seq.fetch_add(1, Ordering::SeqCst);
                 self.refresh_apply_pending = None;
                 self.refresh_error = None;
@@ -1757,13 +2114,11 @@ impl Panel {
         }
     }
 
-    fn accept_armada_sample(&mut self, sample: Option<ArmadaPowerTelemetry>) {
-        if let Some(profile) = sample.as_ref().and_then(|t| t.profile)
-            && self.armada_unconfirmed == Some(profile)
-        {
-            self.armada_unconfirmed = None;
+    fn armada_owner(&self, state: &client::State, active_app: Option<AppId>) -> PresetOwner {
+        PresetOwner {
+            user: state.steam_id, active_app, running: state.playing.filter(|&id| id != 0),
+            revision: state.playing_revision, scope: self.store.active_scope(active_app),
         }
-        self.armada_telemetry = sample;
     }
 
     fn displayed_armada(
@@ -1775,10 +2130,10 @@ impl Panel {
             ProfileScope::PerGame(id) => running == Some(id),
         };
         if live {
-            if let Some((requested, _)) = self.armada_apply_pending.as_ref() {
-                return *requested;
+            if let Some(apply) = self.armada.apply.as_ref() {
+                return apply.target;
             }
-            if let Some(active) = self.armada_telemetry.as_ref().and_then(|sample| sample.profile) {
+            if let Some(active) = self.armada.current(Instant::now()).and_then(ArmadaSample::preset) {
                 return active;
             }
         }
@@ -1842,32 +2197,8 @@ impl Panel {
 
     fn poll_background(&mut self) {
         self.poll_store_load();
-        if let Some(rx) = self.armada_pending.as_mut() {
-            match rx.try_recv() {
-                Ok(telemetry) => {
-                    self.armada_pending = None;
-                    self.accept_armada_sample(telemetry);
-                }
-                Err(oneshot::error::TryRecvError::Empty) => {}
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    self.armada_pending = None;
-                }
-            }
-        }
-        if let Some((expected, rx)) = self.armada_apply_pending.as_mut() {
-            let expected = *expected;
-            let receipt = match rx.try_recv() {
-                Ok(reply) => Some(reply),
-                Err(oneshot::error::TryRecvError::Closed) => Some((false, None)),
-                Err(oneshot::error::TryRecvError::Empty) => None,
-            };
-            if let Some((ok, sample)) = receipt {
-                self.armada_apply_pending = None;
-                let confirmed = ok && sample.as_ref().and_then(|t| t.profile) == Some(expected);
-                self.armada_checked = Some(Instant::now());
-                self.accept_armada_sample(sample);
-                self.armada_unconfirmed = (!confirmed).then_some(expected);
-            }
+        if let Some((target, confirmed)) = self.armada.poll(Instant::now) {
+            self.armada_unconfirmed = (!confirmed).then_some(target);
         }
         if let Some(rx) = self.refresh_apply_pending.as_mut() {
             let receipt = match rx.try_recv() {
@@ -2041,78 +2372,119 @@ impl Panel {
     }
 
     fn ensure_armada_telemetry(&mut self, isolated: bool, frame: &Frame<'_>, ctx: egui::Context) {
-        if isolated || self.armada_pending.is_some() || self.armada_apply_pending.is_some()
-            || (self.armada_requested && self.armada_checked.is_some_and(|t| t.elapsed() < Duration::from_secs(15))) {
-            return;
-        }
-        self.armada_requested = true;
-        self.armada_checked = Some(Instant::now());
+        if isolated { return; }
         #[cfg(target_os = "linux")]
         {
-            let (tx, rx) = oneshot::channel();
-            self.armada_pending = Some(rx);
-            frame.app._rt.spawn(async move {
-                let result = tokio::task::spawn_blocking(probe_armada_telemetry_blocking)
-                    .await
-                    .ok()
-                    .flatten();
-                if tx.send(result).is_ok() {
-                    ctx.request_repaint();
-                }
-            });
+            let now = Instant::now();
+            if let Some(worker) = ArmadaWorkerGuard::acquire(&self.armada.probe_busy)
+                && let Some((ticket, tx)) = self.armada.begin_probe(now)
+            {
+                let wake = ctx.clone();
+                frame.app._rt.spawn_blocking(move || {
+                    let sample = (!tx.is_closed()
+                        && Instant::now().saturating_duration_since(ticket.issued) < ARMADA_WORK_TIMEOUT)
+                        .then(|| probe_armada_telemetry_blocking(ticket)).flatten();
+                    drop(worker);
+                    if tx.send(sample).is_ok() { wake.request_repaint(); }
+                });
+            }
+            ctx.request_repaint_after(self.armada.repaint_after(now));
         }
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (frame, ctx);
-        }
+        let _ = (frame, ctx);
     }
 
     fn apply_armada_profile(
         &mut self, profile: ArmadaPowerProfile, isolated: bool, frame: &Frame<'_>, ctx: egui::Context,
     ) {
-        if isolated {
-            return;
-        }
-        let Ok(cmd) = build_armada_profile_command(profile) else {
-            self.armada_unconfirmed = Some(profile);
-            return;
-        };
+        if isolated { return; }
         #[cfg(target_os = "linux")]
         {
-            // Discard a poll started before this selection. Older queued choices must not
-            // overwrite a newer one, even when the worker pool starts them out of order.
-            self.armada_pending = None;
-            self.armada_telemetry = None;
-            self.armada_unconfirmed = None;
+            let now = Instant::now();
+            let Some(sample) = self.armada.current(now) else { return; };
+            let Some(provider) = sample.power.clone() else { return; };
+            if sample.preset().is_none() { return; }
+            let consent_deadline = sample.read_at + ARMADA_VALID;
+            let Some(worker) = ArmadaWorkerGuard::acquire(&self.armada.apply_busy) else { return; };
+            let Some((request, tx)) = self.armada.begin_apply(profile, provider.clone(), now) else { return; };
             let seq = Arc::clone(&self.armada_write_seq);
             let ticket = seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
             let lock = Arc::clone(&self.armada_write_lock);
-            let (tx, rx) = oneshot::channel();
-            self.armada_apply_pending = Some((profile, rx));
-            frame.app._rt.spawn(async move {
-                let reply = tokio::task::spawn_blocking(move || {
-                    let ok = {
-                        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        if seq.load(Ordering::SeqCst) != ticket {
-                            return (false, None);
-                        }
-                        cmd.to_std_command().ok()
+            self.armada_unconfirmed = None;
+            frame.app._rt.spawn_blocking(move || {
+                let ok = {
+                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let still_owned = || !tx.is_closed()
+                        && seq.load(Ordering::SeqCst) == ticket
+                        && Instant::now() < consent_deadline;
+                    still_owned()
+                        && armada_provider("--system", armada_power::ARMADA_SERVICE).as_ref() == Some(&provider)
+                        && still_owned()
+                        && build_armada_profile_command(profile).ok()
+                            .and_then(|cmd| cmd.to_std_command().ok())
                             .and_then(|mut c| c.status().ok()).is_some_and(|s| s.success())
-                    };
-                    // Do not hold the write lock during the slower readback. If a new
-                    // selection arrives, it already replaced this receipt's receiver.
-                    // Read even after failure: the hardware is authoritative for the readout.
-                    (ok, probe_armada_telemetry_blocking())
-                }).await.unwrap_or((false, None));
-                if tx.send(reply).is_ok() {
-                    ctx.request_repaint();
-                }
+                };
+                // The setter result and same-provider measured target are
+                // independent evidence. Even on failure, measure for readout.
+                let sample = (!tx.is_closed()).then(|| probe_armada_telemetry_blocking(request)).flatten();
+                drop(worker);
+                if tx.send(ArmadaApplyReply { ack: ok, sample }).is_ok() { ctx.request_repaint(); }
             });
         }
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (cmd, frame, ctx);
+        let _ = (profile, frame, ctx);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn publish_armada_tuning(
+        &mut self, state: &client::State, active: Option<AppId>, ctx: &egui::Context,
+        before: ArmadaTuning, prior_scope: ProfileScope, before_saved: ArmadaTuning,
+    ) {
+        let running = state.playing.filter(|&id| id != 0);
+        let current_scope = self.store.active_scope(running);
+        let scope_changed = prior_scope != current_scope;
+        let current = armada_tuning_choice(&self.store.active_profile(running));
+        let saved = armada_tuning_choice(&self.store.active_profile(active));
+        if before == current && !scope_changed && before_saved == saved {
+            return; // Unrelated FPS/render edits do not resubmit hardware.
         }
+
+        let id = egui::Id::unique(ARMADA_PUBLISHED_TUNING_KEY);
+        let previous = ctx.data(|d| d.get_temp::<ArmadaPublishedTuning>(id))
+            .filter(|p| p.owner == state.steam_id && p.login == state.launch_epoch
+                && p.running == running && p.revision == state.playing_revision);
+        let published = previous.as_ref().map_or(before, |p| p.selected);
+        let same_selection = active == running;
+        let fresh = same_selection.then(|| self.armada.current_for(self.armada_owner(state, active), Instant::now())).flatten();
+        let gpu = current.0.is_some_and(|target| fresh.is_some_and(|sample| sample.gpu_admits(target)));
+        let cpu = fresh.and_then(ArmadaSample::cpu).is_some();
+        let selected = (
+            armada_next_tuning(before.0, current.0, published.0, scope_changed, gpu),
+            armada_next_tuning(before.1, current.1, published.1, scope_changed, cpu),
+        );
+        // Keep the saved user's intention intact; only the in-process live
+        // worker receives the gated effective scope. Inactive edits remain
+        // available for the existing independent next-launch reconciliation.
+        let inactive_edit = active != running && before_saved != saved;
+        let cpu_proof = if selected.1 != published.1 || scope_changed {
+            selected.1.zip(fresh).and_then(|(target, sample)| Some(ArmadaCpuProof {
+                view: sample.ticket.view, provider: sample.cpu.clone()?, target, issued: Instant::now(),
+            }))
+        } else {
+            previous.and_then(|previous| previous.cpu_proof)
+        };
+        if selected != published || inactive_edit || (running.is_none() && before != current) {
+            let mut live = self.store.clone();
+            live.update_active(running, |profile| {
+                profile.manual_gpu_clock_mhz = selected.0;
+                profile.cpu_lavd = selected.1;
+            });
+            armada_power::sync_hardware_profiles(&live);
+        }
+        ctx.data_mut(|d| d.insert_temp(id, ArmadaPublishedTuning {
+            owner: state.steam_id, login: state.launch_epoch, running, revision: state.playing_revision, selected, cpu_proof,
+        }));
+        if selected != published { self.armada.invalidate_probe(); }
     }
 
     fn current_panel_mode(&mut self, isolated: bool, scope: ProfileScope, active: Option<AppId>,
@@ -2286,13 +2658,14 @@ impl Panel {
         } else {
             self.displayed_armada(configured_armada, scope, state.playing)
         };
-        let owner = PresetOwner { user: state.steam_id, active_app, running: state.playing,
-            revision: state.playing_revision, scope };
+        let owner = self.armada_owner(state, active_app);
         let pending = self.preset_preview.take_selection(owner);
-        let armada_capable = self.armada_telemetry.as_ref().and_then(|sample| sample.profile).is_some()
-            && !demo && self.armada_apply_pending.is_none();
+        let usable_until = self.armada.current_for(owner, Instant::now())
+            .filter(|sample| sample.preset().is_some()).map(|sample| sample.read_at + ARMADA_VALID);
+        let applying = self.armada.apply.is_some() || self.armada.apply_busy.load(Ordering::Acquire);
+        let armada_capable = usable_until.is_some() && !demo && !applying;
         let (armada_delta, open_dropdown) = if steam_skin && !armada_capable {
-            let reason = if self.armada_apply_pending.is_some() {
+            let reason = if applying {
                 t!("Applying…")
             } else if demo {
                 t!("Unavailable")
@@ -2303,11 +2676,16 @@ impl Panel {
         } else {
             armada_power_choice(rows, step, displayed_armada.label(i18n::language()))
         };
-        if open_dropdown && let Some(index) = ArmadaPowerProfile::ALL.iter().position(|p| *p == displayed_armada) {
-            self.preset_preview.open_for(owner, index);
+        if open_dropdown && armada_capable
+            && let Some(deadline) = usable_until
+            && let Some(index) = ArmadaPowerProfile::ALL.iter().position(|p| *p == displayed_armada)
+        {
+            self.preset_preview.open_fresh(owner, index, deadline);
             rows.ui.ctx().request_repaint();
         }
-        let next = if steam_skin && armada_capable && rows.active && !scope_changed {
+        let next = if steam_skin && armada_capable && rows.active && !scope_changed
+            && usable_until.is_some_and(|deadline| Instant::now() < deadline)
+        {
             pending.or_else(|| (armada_delta != 0).then(|| {
                 stepped(&ArmadaPowerProfile::ALL, displayed_armada, armada_delta)
             }))
@@ -2358,6 +2736,18 @@ impl Panel {
         let isolated = isolated || client::store::preview_root().is_some();
         // observe_live_context already invalidates the typed panel-mode receiver
         // and sample for this exact account/app/launch, including a same-AppID restart.
+        self.poll_store_load();
+        let armada_view = (!isolated).then(|| ArmadaView {
+            owner: self.armada_owner(&f.app.state, active_app),
+            login: f.app.state.launch_epoch,
+            visit: native_perf_state(rows.ui.ctx()).drawer_visit,
+        });
+        if self.armada.bind_view(armada_view, rows.ui.ctx().cumulative_frame_nr(), self.preset_preview.owned_pending()) {
+            self.preset_preview.dismiss();
+            self.armada_unconfirmed = None;
+            #[cfg(target_os = "linux")]
+            self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
+        }
         #[cfg(target_os = "linux")]
         if !isolated { armada_power::observe_tuning_context(f.app.state.steam_id, f.app.state.playing, f.app.state.playing_revision); }
         self.poll_background();
@@ -2376,6 +2766,12 @@ impl Panel {
             return;
         }
         self.ensure_armada_telemetry(isolated, f, rows.ui.ctx().clone());
+        #[cfg(target_os = "linux")]
+        let before_tuning = armada_tuning_choice(&self.store.active_profile(f.app.state.playing.filter(|&id| id != 0)));
+        #[cfg(target_os = "linux")]
+        let before_saved_tuning = armada_tuning_choice(&self.store.active_profile(active_app));
+        #[cfg(target_os = "linux")]
+        let before_tuning_scope = self.store.active_scope(f.app.state.playing.filter(|&id| id != 0));
 
         #[cfg(target_os = "linux")]
         {
@@ -2400,7 +2796,10 @@ impl Panel {
             displayed_armada,
         } = self.profile_header(rows, step, active_app, &f.app.state, steam_skin, isolated);
         let mut pending_refresh_sync = refresh_sync;
-        if let Some(next) = apply {
+        if let Some(next) = apply
+            && self.armada.current_for(self.armada_owner(&f.app.state, active_app), Instant::now())
+                .and_then(ArmadaSample::preset).is_some()
+        {
             self.apply_armada_profile(next, isolated, f, rows.ui.ctx().clone());
         }
         let profile = self.store.active_profile(active_app);
@@ -2426,6 +2825,8 @@ impl Panel {
             if steam_skin && let Some(app) = f.app.state.playing.filter(|&id| id != 0
                 && self.store.scope_applies_live(self.store.active_scope(active_app), Some(id))
                 && pre_launch_target(active_app, Some(id)).is_none())
+                && self.armada.current_for(self.armada_owner(&f.app.state, active_app), Instant::now())
+                    .and_then(ArmadaSample::cpu).is_some()
                 && let Some((gpu, cpu)) = armada_power::tuning_results(f.app.state.steam_id, app, f.app.state.playing_revision) {
                 let _ = gpu; // GPU target receipts are shown separately beside the control.
                 if !cpu { rows.note(t!("CPU scheduler setting not confirmed")); }
@@ -2540,8 +2941,10 @@ impl Panel {
                 };
                 disabled_native_toggle(rows, "perf-tdp-limit", icons::LIGHTNING, "TDP", false, reason);
                 use super::super::steam_ui::qam::performance::{gpu_exact_notch, gpu_notch_target, gpu_hz_label};
-                let observed_gpu = gpu_sample(self.armada_telemetry.as_ref());
-                let capability = self.armada_telemetry.as_ref().and_then(|t| t.gpu_capability.clone());
+                let view_owner = self.armada_owner(&f.app.state, active_app);
+                let sample = self.armada.current_for(view_owner, Instant::now());
+                let observed_gpu = gpu_sample(sample.map(|sample| &sample.telemetry));
+                let capability = sample.and_then(|sample| sample.telemetry.gpu_capability.clone());
                 // A live read-only capability is still useful, but is not a
                 // write authorization. Never infer legal steps from a target.
                 let targets = capability.as_ref().and_then(|cap| cap.writable_targets());
@@ -2549,7 +2952,8 @@ impl Panel {
                 let mut configured = profile.manual_gpu_clock_mhz;
                 let original = configured;
                 let running = f.app.state.playing.filter(|&id| id != 0);
-                let effective_owner = running.is_some_and(|id| self.store.active_scope(Some(id)) == self.store.active_scope(active_app));
+                let effective_owner = running.is_some_and(|id| Some(id) == active_app
+                    && self.store.scope_applies_live(self.store.active_scope(active_app), Some(id)));
                 #[cfg(target_os = "linux")]
                 let policy_state = if effective_owner {
                     capability.as_ref().and_then(|cap| running.and_then(|app|
@@ -2607,19 +3011,23 @@ impl Panel {
                         && original == configured && want != current
                         && qa_button(rows, qa_id("perf-manual-gpu-takeover"), icons::SLIDERS,
                             t!("Take over existing manual GPU clock"), "", false)
-                        && rows.active
+                        && rows.active && self.armada.current_for(view_owner, Instant::now())
+                            .is_some_and(|sample| sample.gpu_admits(want)
+                                && sample.telemetry.gpu_capability.as_ref().is_some_and(|cap| cap.generation == capability.generation))
                         && armada_power::authorize_manual_takeover(f.app.state.steam_id, app, f.app.state.playing_revision, current, want, capability)
                     {
-                        self.armada_checked = None;
-                        self.armada_pending = None;
+                        self.armada.invalidate_probe();
                     }
                     #[cfg(target_os = "linux")]
                     if !isolated && effective_owner && original == configured
                         && policy_state == Some(GpuPolicyState::Failed)
                         && let (Some(capability), Some(app)) = (capability.as_ref(), running)
                         && qa_button(rows, qa_id("perf-manual-gpu-retry"), icons::REFRESH, t!("Retry GPU clock"), "", false)
-                        && rows.active && armada_power::retry_gpu_target(f.app.state.steam_id, app, f.app.state.playing_revision, capability)
-                    { self.armada_checked = None; self.armada_pending = None; }
+                        && rows.active && self.armada.current_for(view_owner, Instant::now())
+                            .is_some_and(|sample| sample.telemetry.gpu_capability.as_ref().is_some_and(
+                                |cap| cap.generation == capability.generation && cap.writable_targets().is_some()))
+                        && armada_power::retry_gpu_target(f.app.state.steam_id, app, f.app.state.playing_revision, capability)
+                    { self.armada.invalidate_probe(); }
                 } else if configured.is_some() {
                     if qa_toggle(rows, step, qa_id("perf-manual-gpu"), icons::SLIDERS,
                         t!("Manual GPU clock"), true) == Some(false) { configured = None; }
@@ -2662,11 +3070,16 @@ impl Panel {
                     rows.note(&t!("Selected GPU target: {value}", value = telemetry_quantity(mhz, "MHz")));
                 }
                 if original != configured {
-                    changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = configured);
-                    self.armada_pending = None;
-                    self.armada_checked = None;
-                    self.armada_telemetry = None;
-                    rows.ui.ctx().request_repaint();
+                    // Let an explicit clear release the old lease without using
+                    // stale capabilities to enable or change a target.
+                    if configured.is_some_and(|target| !self.armada.current_for(view_owner, Instant::now())
+                        .is_some_and(|sample| sample.gpu_admits(target)))
+                    {
+                        configured = original;
+                    } else {
+                        changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = configured);
+                        rows.ui.ctx().request_repaint();
+                    }
                 }
                 if !effective_owner && configured.is_some() {
                     rows.note(t!("Applies the next time this game starts, if authorized."));
@@ -2677,7 +3090,9 @@ impl Panel {
                 } else if configured.is_none() {
                     rows.note(t!("No game GPU clock override; system mode is independent."));
                 } else if policy_state == Some(GpuPolicyState::ConfirmedTarget)
-                    && configured.is_some_and(|want| gpu_observed_matches(want, observed_gpu)) {
+                    && configured.zip(capability.as_ref()).is_some_and(|(want, cap)|
+                        self.armada.current_for(view_owner, Instant::now())
+                            .is_some_and(|sample| sample.gpu_target_echo(&cap.generation, want))) {
                     rows.note(t!("GPU target confirmed; actual frequency may differ."));
                 } else {
                     rows.note(match policy_state {
@@ -2841,7 +3256,10 @@ impl Panel {
                 let owns_live = self.store.scope_applies_live(self.store.active_scope(active_app), f.app.state.playing)
                     && pre_launch_target(active_app, f.app.state.playing).is_none();
                 live_edit |= edited && owns_live && f.app.state.playing.is_some();
-                if !live_edit && owns_live && f.app.state.playing.is_none() && let Some(next_armada) = request {
+                if !live_edit && owns_live && f.app.state.playing.is_none() && let Some(next_armada) = request
+                    && self.armada.current_for(self.armada_owner(&f.app.state, active_app), Instant::now())
+                        .and_then(ArmadaSample::preset).is_some()
+                {
                     self.apply_armada_profile(next_armada, isolated, f, rows.ui.ctx().clone());
                 }
             }
@@ -2859,7 +3277,8 @@ impl Panel {
         if !steam_skin || self.diagnostics_open() {
             if steam_skin {
                 profile_heading(rows, self.store.active_scope(active_app), active_app.is_none(), &f.app.state);
-                let observed = self.armada_telemetry.as_ref().and_then(|tel| tel.cpu_lavd);
+                let view_owner = self.armada_owner(&f.app.state, active_app);
+                let observed = self.armada.current_for(view_owner, Instant::now()).and_then(ArmadaSample::cpu);
                 let mut requested = self.store.active_profile(active_app).cpu_lavd;
                 let before = requested;
                 if observed.is_some() || requested.is_some() {
@@ -2867,9 +3286,13 @@ impl Panel {
                         t!("Game CPU scheduler override"), requested.is_some()) {
                         // Removing an old opt-in is safe even if the getter
                         // temporarily fails. Enabling needs a real original.
-                        let next = if on { observed } else { None };
-                        requested = next;
-                        changed |= self.store.update_active(active_app, |p| p.cpu_lavd = next);
+                        if !on {
+                            requested = None;
+                        } else if let Some(fresh) = self.armada.current_for(view_owner, Instant::now())
+                            .and_then(ArmadaSample::cpu)
+                        {
+                            requested = Some(fresh);
+                        }
                     }
                 } else {
                     super::qa_disabled_perf_toggle(rows, qa_id("perf-cpu-scheduler-override"),
@@ -2878,26 +3301,40 @@ impl Panel {
                 if let Some(want) = requested {
                     if observed.is_some() {
                         if let Some(on) = qa_toggle(rows, step, qa_id("perf-cpu-lavd"), icons::SLIDERS,
-                            t!("LAVD CPU scheduler"), want) {
+                            t!("LAVD CPU scheduler"), want)
+                            && self.armada.current_for(view_owner, Instant::now()).and_then(ArmadaSample::cpu).is_some()
+                        {
                             requested = Some(on);
-                            changed |= self.store.update_active(active_app, |p| p.cpu_lavd = requested);
                         }
                     } else {
                         rows.note(t!("CPU scheduler readback unavailable. You can remove the game override."));
                     }
                 }
                 if before != requested {
-                    self.armada_pending = None;
-                    self.armada_checked = None;
-                    self.armada_telemetry = None;
+                    changed |= self.store.update_active(active_app, |p| p.cpu_lavd = requested);
                 }
                 let running = f.app.state.playing.filter(|&id| id != 0);
-                if running.is_none() || !self.store.scope_applies_live(self.store.active_scope(active_app), running) {
+                #[cfg(target_os = "linux")]
+                let cpu_ack = running.filter(|&id| Some(id) == active_app).and_then(|app| {
+                    let proof = rows.ui.ctx().data(|d| d.get_temp::<ArmadaPublishedTuning>(
+                        egui::Id::unique(ARMADA_PUBLISHED_TUNING_KEY)))?.cpu_proof?;
+                    let sample = self.armada.current_for(view_owner, Instant::now())?;
+                    (sample.ticket.view == proof.view && sample.cpu.as_ref() == Some(&proof.provider)
+                        && sample.read_at >= proof.issued && requested == Some(proof.target))
+                        .then_some(())?;
+                    armada_power::tuning_results(f.app.state.steam_id, app, f.app.state.playing_revision)
+                        .map(|(_, cpu)| cpu)
+                });
+                #[cfg(not(target_os = "linux"))]
+                let cpu_ack = None;
+                if running.is_none() || running != active_app
+                    || !self.store.scope_applies_live(self.store.active_scope(active_app), running) {
                     rows.note(t!("Applies the next time this game starts."));
                 } else if before != requested {
                     // A readable CPU value is not proof that a write was accepted.
                     rows.note(t!("CPU profile selection changed; hardware effect not confirmed."));
-                } else if requested.is_some() && observed != requested {
+                } else if requested.is_some() && (cpu_ack != Some(true)
+                    || self.armada.current_for(view_owner, Instant::now()).and_then(ArmadaSample::cpu) != requested) {
                     rows.note(t!("Hardware did not confirm the requested performance settings."));
                 } else if requested.is_none() {
                     rows.note(t!("No game CPU scheduler override; system setting is independent."));
@@ -2919,7 +3356,8 @@ impl Panel {
             if !isolated && let Some(draw) = super::super::system::SystemStatus::latest_pack_readout().and_then(system_draw_readout) {
                 telemetry_note(rows, &[draw]);
             }
-            if let Some(tel) = &self.armada_telemetry {
+            if let Some(tel) = self.armada.current_for(self.armada_owner(&f.app.state, active_app), Instant::now())
+                .map(|sample| &sample.telemetry) {
                 let mut parts = Vec::new();
                 if let Some(temp) = tel.temperature_c {
                     parts.push(format!("{temp:.1}°C"));
@@ -2961,8 +3399,8 @@ impl Panel {
         if changed {
             #[cfg(target_os = "linux")]
             if !isolated {
-                armada_power::sync_hardware_profiles(&self.store);
-                self.armada_checked = None;
+                self.publish_armada_tuning(&f.app.state, active_app, rows.ui.ctx(), before_tuning,
+                    before_tuning_scope, before_saved_tuning);
             }
             self.persist(
                 isolated,
@@ -2978,14 +3416,19 @@ impl Panel {
 
         #[cfg(target_os = "linux")]
         if !isolated && live_edit && let Some(game) = f.app.state.playing.filter(|&id| id != 0) {
-            self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
-            self.armada_apply_pending = None;
-            self.armada_pending = None;
-            self.armada_telemetry = None;
-            self.armada_checked = None;
-            self.armada_requested = false;
-            self.armada_unconfirmed = self.store.active_profile(active_app).armada_power_profile.map(armada_from_preset);
-            armada_power::queue_game_power_edit(game, &self.store);
+            let requested = self.store.active_profile(active_app).armada_power_profile
+                .or(self.store.global.armada_power_profile);
+            let can_submit = self.armada.current_for(self.armada_owner(&f.app.state, active_app), Instant::now())
+                .and_then(ArmadaSample::preset).is_some();
+            if requested.is_none() || can_submit {
+                self.armada_write_seq.fetch_add(1, Ordering::SeqCst);
+                self.armada.apply = None;
+                self.armada.invalidate_probe();
+                self.armada_unconfirmed = None;
+                armada_power::queue_game_power_edit(game, &self.store);
+            } else {
+                self.armada_unconfirmed = requested.map(armada_from_preset);
+            }
         }
         let final_profile = self.store.active_profile(active_app);
         select_native_perf_scoped(rows.ui.ctx(), native_context, Some(f.app.state.launch_epoch),
@@ -3531,6 +3974,219 @@ fn gpu_observed_matches(desired: u16, observed: Option<(bool, u16)>) -> bool {
     observed == Some((true, desired))
 }
 
+
+#[cfg(test)]
+fn armada_fixture_provider(id: u32) -> ArmadaProvider {
+    ArmadaProvider { bus: format!("{id:032x}"), unique: format!(":1.{id}") }
+}
+
+#[cfg(test)]
+fn armada_fixture_sample(
+    ticket: ArmadaReadTicket, read_at: Instant, finished_at: Instant, telemetry: ArmadaPowerTelemetry,
+) -> ArmadaSample {
+    ArmadaSample {
+        ticket, read_at, finished_at,
+        power: Some(armada_fixture_provider(1)), cpu: Some(armada_fixture_provider(2)), telemetry,
+    }
+}
+
+#[cfg(test)]
+fn armada_fixture_view(owner: PresetOwner) -> ArmadaView {
+    ArmadaView { owner, login: 1, visit: Some(1) }
+}
+
+#[cfg(test)]
+fn armada_fixture_panel_sample(panel: &mut Panel, owner: PresetOwner, telem: ArmadaPowerTelemetry) {
+    panel.armada.bind_view(Some(armada_fixture_view(owner)), 1, false);
+    let at = Instant::now();
+    let ticket = panel.armada.ticket(at).unwrap();
+    assert!(panel.armada.accept(ticket, Some(armada_fixture_sample(ticket, at, at, telem)), at));
+}
+
+#[cfg(test)]
+mod w22_armada_freshness_tests {
+    use super::*;
+
+    fn view(app: AppId) -> ArmadaView {
+        armada_fixture_view(PresetOwner {
+            user: 100, active_app: Some(app), running: Some(app), revision: 1, scope: ProfileScope::PerGame(app)
+        })
+    }
+
+    fn observed(profile: ArmadaPowerProfile, gpu_generation: u64) -> ArmadaPowerTelemetry {
+        ArmadaPowerTelemetry {
+            profile: Some(profile), gpu_manual: Some(true), gpu_clock_mhz: Some(501),
+            gpu_capability: Some(armada_power::GpuCapability::fixture(&[501, 616], gpu_generation, true)),
+            cpu_lavd: Some(true), ..Default::default()
+        }
+    }
+
+    #[test]
+    fn w22_armada_expiry_revokes_all_new_choices_while_refresh_hangs_then_bounded_reprobes() {
+        let t0 = Instant::now();
+        let mut read = ArmadaReadback::default();
+        let a = view(42);
+        read.bind_view(Some(a), 1, false);
+        let (first, tx) = read.begin_probe(t0).unwrap();
+        let read_at = t0 + Duration::from_millis(100);
+        tx.send(Some(armada_fixture_sample(first, read_at, t0 + Duration::from_secs(1),
+            observed(ArmadaPowerProfile::Eco, 11)))).unwrap();
+        read.poll(|| t0 + Duration::from_secs(4));
+        let expiry = read_at + ARMADA_VALID;
+        let refresh_at = read_at + ARMADA_REFRESH;
+        assert!(read.begin_probe(refresh_at - Duration::from_millis(1)).is_none());
+        let (_, late_tx) = read.begin_probe(refresh_at).unwrap();
+        let prior = read.current(expiry - Duration::from_millis(1)).unwrap();
+        assert_eq!(prior.preset(), Some(ArmadaPowerProfile::Eco));
+        assert!(prior.gpu_admits(501));
+        assert_eq!(prior.cpu(), Some(true));
+        read.poll(|| expiry);
+        assert!(read.current(expiry).is_none());
+        assert!(read.begin_probe(expiry).is_none(), "only one active probe before its separate deadline");
+        let timeout = refresh_at + ARMADA_WORK_TIMEOUT;
+        read.poll(|| timeout);
+        assert!(late_tx.is_closed());
+        assert!(read.begin_probe(timeout + ARMADA_RETRY - Duration::from_millis(1)).is_none());
+        let next = timeout + ARMADA_RETRY;
+        let (recovery, ready) = read.begin_probe(next).unwrap();
+        ready.send(Some(armada_fixture_sample(recovery, next, next,
+            observed(ArmadaPowerProfile::Balanced, 11)))).unwrap();
+        assert_eq!(read.poll(|| next), None, "a recovered observation never submits a write");
+        assert_eq!(read.current(next).and_then(ArmadaSample::preset), Some(ArmadaPowerProfile::Balanced));
+        assert!(read.apply.is_none());
+    }
+
+    #[test]
+    fn w22_armada_closed_failure_future_and_wrong_request_clear_evidence_without_replay() {
+        let t0 = Instant::now();
+        let mut read = ArmadaReadback::default();
+        read.bind_view(Some(view(42)), 1, false);
+        let (first, tx) = read.begin_probe(t0).unwrap();
+        tx.send(Some(armada_fixture_sample(first, t0, t0,
+            observed(ArmadaPowerProfile::Eco, 11)))).unwrap();
+        read.poll(|| t0);
+        let retry_time = t0 + ARMADA_REFRESH;
+        let (_, tx) = read.begin_probe(retry_time).unwrap();
+        drop(tx);
+        read.poll(|| retry_time);
+        assert!(read.current(retry_time).is_none());
+        let later = retry_time + ARMADA_RETRY;
+        let (second, tx) = read.begin_probe(later).unwrap();
+        tx.send(Some(armada_fixture_sample(second, later, later + Duration::from_millis(1),
+            observed(ArmadaPowerProfile::Eco, 11)))).unwrap();
+        read.poll(|| later);
+        assert!(read.current(later).is_none(), "future timestamps are not evidence");
+        let later = later + ARMADA_RETRY;
+        let (third, tx) = read.begin_probe(later).unwrap();
+        let wrong = ArmadaReadTicket { request: third.request - 1, ..third };
+        tx.send(Some(armada_fixture_sample(wrong, later, later,
+            observed(ArmadaPowerProfile::Eco, 11)))).unwrap();
+        read.poll(|| later);
+        assert!(read.current(later).is_none(), "old generation is never accepted");
+        assert!(!read.accept(third, Some(armada_fixture_sample(third, later - Duration::from_millis(1),
+            later, observed(ArmadaPowerProfile::Eco, 11))), later), "read cannot precede its issue");
+        assert!(read.apply.is_none());
+    }
+
+    #[test]
+    fn w22_armada_scope_reopen_and_device_replacement_cannot_borrow_same_frequency_or_old_request() {
+        let t0 = Instant::now();
+        let a = view(42);
+        let b = view(73);
+        let mut read = ArmadaReadback::default();
+        assert!(read.bind_view(Some(a), 1, false));
+        let (old, old_tx) = read.begin_probe(t0).unwrap();
+        assert!(read.bind_view(Some(b), 2, false));
+        assert!(old_tx.is_closed());
+        assert!(read.bind_view(Some(a), 3, false));
+        let (new, tx) = read.begin_probe(t0 + Duration::from_millis(5)).unwrap();
+        assert!(new.request > old.request);
+        let at = new.issued;
+        tx.send(Some(armada_fixture_sample(new, at, at, observed(ArmadaPowerProfile::Eco, 12)))).unwrap();
+        read.poll(|| at);
+        let sample = read.current(at).unwrap();
+        let old_device = armada_power::GpuCapability::fixture(&[501, 616], 11, true);
+        let new_device = armada_power::GpuCapability::fixture(&[501, 616], 12, true);
+        assert!(!sample.gpu_target_echo(&old_device.generation, 501));
+        assert!(sample.gpu_target_echo(&new_device.generation, 501));
+        assert!(!sample.gpu_target_echo(&new_device.generation, 616));
+        assert!(!read.bind_view(Some(a), 4, false), "one next draw can follow a long idle");
+        assert!(read.bind_view(Some(a), 7, false), "intervening frames excluded the drawer");
+        assert!(read.current(at).is_none());
+        let changed_login = ArmadaView { login: a.login + 1, ..a };
+        assert!(read.bind_view(Some(changed_login), 8, false));
+        let changed_scope = ArmadaView { owner: PresetOwner { scope: ProfileScope::Global, ..a.owner }, ..changed_login };
+        assert!(read.bind_view(Some(changed_scope), 9, false));
+    }
+
+    #[test]
+    fn w22_armada_apply_needs_receipt_and_fresh_same_provider_same_target() {
+        let t0 = Instant::now();
+        let mut read = ArmadaReadback::default();
+        read.bind_view(Some(view(42)), 1, false);
+        let target = ArmadaPowerProfile::Eco;
+        for (index, (ack, profile, owner, expected)) in [
+            (false, target, 1, false),
+            (true, ArmadaPowerProfile::Balanced, 1, false),
+            (true, target, 3, false),
+            (true, target, 1, true),
+        ].into_iter().enumerate() {
+            let now = t0 + Duration::from_secs(index as u64);
+            let (ticket, tx) = read.begin_apply(target, armada_fixture_provider(1), now).unwrap();
+            let mut sample = armada_fixture_sample(ticket, now, now, observed(profile, 11));
+            sample.power = Some(armada_fixture_provider(owner));
+            tx.send(ArmadaApplyReply { ack, sample: Some(sample) }).unwrap();
+            assert_eq!(read.poll(|| now), Some((target, expected)));
+        }
+        let at = t0 + Duration::from_secs(5);
+        let (_, tx) = read.begin_apply(target, armada_fixture_provider(1), at).unwrap();
+        read.poll(|| at + ARMADA_WORK_TIMEOUT - Duration::from_millis(1));
+        assert!(read.apply.is_some());
+        assert_eq!(read.poll(|| at + ARMADA_WORK_TIMEOUT), Some((target, false)));
+        assert!(tx.is_closed());
+        assert!(read.apply.is_none());
+    }
+
+    #[test]
+    fn w22_armada_preset_consume_is_one_shot_and_disallows_expiry_cancel_and_other_scope() {
+        let now = Instant::now();
+        let owner = view(42).owner;
+        let deadline = now + ARMADA_VALID;
+        let mut menu = PresetDropdown::default();
+        menu.open_fresh(owner, 1, deadline);
+        menu.selection = Some((owner, 2));
+        assert_eq!(menu.take_selection_at(owner, deadline), None);
+        menu.open_fresh(owner, 1, deadline);
+        menu.selection = Some((owner, 2));
+        assert_eq!(menu.take_selection_at(view(73).owner, now), None);
+        assert_eq!(menu.take_selection_at(owner, now), None);
+        menu.open_fresh(owner, 1, deadline);
+        menu.selection = Some((owner, 0));
+        menu.dismiss();
+        assert_eq!(menu.take_selection_at(owner, now), None);
+        menu.open_fresh(owner, 1, deadline);
+        menu.selection = Some((owner, 0));
+        assert_eq!(menu.take_selection_at(owner, deadline - Duration::from_millis(1)),
+            Some(ArmadaPowerProfile::Eco));
+        assert_eq!(menu.take_selection_at(owner, now), None);
+    }
+
+    #[test]
+    fn w22_armada_expired_tuning_keeps_wish_separate_from_release_or_new_authority() {
+        assert_eq!(armada_next_tuning(Some(501), Some(616), Some(501), false, false), Some(501));
+        assert_eq!(armada_next_tuning(Some(616), Some(616), Some(501), false, true), Some(501));
+        assert_eq!(armada_next_tuning(Some(616), None, Some(501), false, false), None);
+        assert_eq!(armada_next_tuning(Some(501), Some(501), Some(501), true, false), None);
+        assert_eq!(armada_next_tuning(None, Some(616), None, false, true), Some(616));
+        assert_eq!(armada_next_tuning(Some(true), None, Some(true), false, false), None);
+        assert_eq!(armada_next_tuning(None, Some(true), None, false, false), None);
+        let read = ArmadaReadback::default();
+        let guard = ArmadaWorkerGuard::acquire(&read.probe_busy).unwrap();
+        assert!(ArmadaWorkerGuard::acquire(&read.probe_busy).is_none());
+        drop(guard);
+        assert!(ArmadaWorkerGuard::acquire(&read.probe_busy).is_some());
+    }
+}
 
 #[cfg(test)]
 mod w20_panel_mode_readback_tests {
@@ -4244,9 +4900,6 @@ mod tests {
         state.playing = game;
         let mut drawer = qa::QuickAccess::new(0.0, qa::Section::Performance);
         let mut panel = Panel::default();
-        panel.armada_telemetry = Some(ArmadaPowerTelemetry {
-            profile: Some(ArmadaPowerProfile::Balanced), ..Default::default()
-        });
         let global = panel.store.global.clone();
         let mut focus = Focus::default();
         let tab = qa::SteamRailTab::Performance.tab_id();
@@ -4271,6 +4924,10 @@ mod tests {
             (Some(qa::Press::A), toggle), (Some(qa::Press::Move(Dir::Down)), power), (Some(qa::Press::Move(Dir::Right)), power)]
             .into_iter().enumerate() {
             let time = i as f64 + 1.0;
+            let scope = panel.armada_owner(&state, game);
+            armada_fixture_panel_sample(&mut panel, scope, ArmadaPowerTelemetry {
+                profile: Some(ArmadaPowerProfile::Balanced), ..Default::default()
+            });
             if let Some(press) = press { drawer.input(&[(press, false)], time); }
             let pending = std::mem::take(&mut drawer.pending);
             let mut passes = 0;
@@ -5416,12 +6073,9 @@ mod tests {
         assert!(panel.store.update_active(Some(A), |p| p.fps_limit = FpsLimit::Fps40));
         let original_store = panel.store.clone();
         let live_telemetry = ArmadaPowerTelemetry { temperature_c: Some(52.25), ..Default::default() };
-        let (telemetry_tx, telemetry_rx) = oneshot::channel();
-        panel.armada_pending = Some(telemetry_rx);
-        telemetry_tx.send(Some(live_telemetry.clone())).unwrap();
-        panel.poll_background();
-
         let mut state = client::State::default();
+        let own = panel.armada_owner(&state, None);
+        armada_fixture_panel_sample(&mut panel, own, live_telemetry.clone());
         state.apply(&client::Event::GameStarted { app_id: A });
         assert_eq!(s04_conflict_frame(&mut panel, &state, &Page::Game(B)), (Some(A), None));
         let (a, a_tx) = panel.begin_conflict_probe().unwrap();
@@ -5453,12 +6107,10 @@ mod tests {
         assert_eq!(panel.cached_plugins, shared_plugins);
         // Scope transitions (None -> A -> B -> None) intentionally clear prior telemetry
         // so one scope's readback is never displayed for another game or Home.
-        assert_eq!(panel.armada_telemetry, None);
-        let (home_tx, home_rx) = oneshot::channel();
-        panel.armada_pending = Some(home_rx);
-        home_tx.send(Some(live_telemetry.clone())).unwrap();
-        panel.poll_background();
-        assert_eq!(panel.armada_telemetry, Some(live_telemetry));
+        assert!(panel.armada.current(Instant::now()).is_none());
+        let home = panel.armada_owner(&state, None);
+        armada_fixture_panel_sample(&mut panel, home, live_telemetry.clone());
+        assert_eq!(panel.armada.current(Instant::now()).map(|sample| &sample.telemetry), Some(&live_telemetry));
         assert_eq!(panel.store, original_store);
     }
 
@@ -5516,11 +6168,13 @@ mod tests {
     #[test]
     fn armada_selector_uses_live_readback_without_changing_a_saved_override() {
         let mut panel = Panel::default();
-        let sample = |profile| Some(ArmadaPowerTelemetry { profile: Some(profile), ..Default::default() });
-        let (probe, rx) = oneshot::channel();
-        panel.armada_pending = Some(rx);
-        probe.send(sample(ArmadaPowerProfile::Performance)).unwrap();
-        panel.poll_background();
+        let sample = |profile| ArmadaPowerTelemetry { profile: Some(profile), ..Default::default() };
+        let own = panel.armada_owner(&client::State::default(), None);
+        let initial = Instant::now() - Duration::from_secs(4);
+        panel.armada.bind_view(Some(armada_fixture_view(own)), 1, false);
+        let ticket = panel.armada.ticket(initial).unwrap();
+        assert!(panel.armada.accept(ticket, Some(armada_fixture_sample(ticket, initial, initial,
+            sample(ArmadaPowerProfile::Performance))), initial));
         let configured = Some(PowerProfilePreset::Eco);
         panel.store.global.armada_power_profile = configured;
         let global = ProfileScope::Global;
@@ -5533,19 +6187,24 @@ mod tests {
         assert_eq!(panel.store.global.armada_power_profile, configured);
         assert_eq!(panel.displayed_armada(None, game, None), ArmadaPowerProfile::Balanced);
 
-        for (observed, confirmed) in [(ArmadaPowerProfile::Balanced, false), (ArmadaPowerProfile::Eco, true)] {
-            let (write, rx) = oneshot::channel();
-            panel.armada_apply_pending = Some((ArmadaPowerProfile::Eco, rx));
+        for (index, (observed, confirmed)) in [(ArmadaPowerProfile::Balanced, false), (ArmadaPowerProfile::Eco, true)]
+            .into_iter().enumerate()
+        {
+            let started = initial + Duration::from_secs(index as u64 + 1);
+            let (ticket, write) = panel.armada.begin_apply(ArmadaPowerProfile::Eco, armada_fixture_provider(1),
+                started).unwrap();
             assert_eq!(panel.displayed_armada(None, global, None), ArmadaPowerProfile::Eco);
             // A live write must not replace the preset of an unrelated, stopped game.
             assert_eq!(panel.displayed_armada(Some(PowerProfilePreset::Balanced), game, None), ArmadaPowerProfile::Balanced);
-            write.send((true, sample(observed))).unwrap();
+            write.send(ArmadaApplyReply {
+                ack: true, sample: Some(armada_fixture_sample(ticket, started, started, sample(observed))),
+            }).unwrap();
             panel.poll_background();
             assert_eq!(panel.displayed_armada(configured, global, None), observed);
             assert_eq!(panel.armada_unconfirmed.is_none(), confirmed);
-            assert!(panel.armada_apply_pending.is_none());
+            assert!(panel.armada.apply.is_none());
         }
-        panel.accept_armada_sample(None);
+        panel.armada.invalidate_probe();
         assert_eq!(panel.displayed_armada(configured, global, None), ArmadaPowerProfile::Eco);
         assert_eq!(panel.displayed_armada(None, global, None), ArmadaPowerProfile::Balanced);
     }
