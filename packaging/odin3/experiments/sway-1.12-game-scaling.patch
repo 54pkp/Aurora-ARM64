@@ -388,7 +388,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
 new file mode 100644
 --- /dev/null
 +++ b/sway/game_scaling.c
-@@ -0,0 +1,644 @@
+@@ -0,0 +1,902 @@
 +// Private independent native game scaling lease. No desktop/output mode mutation.
 +#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
@@ -403,6 +403,11 @@ new file mode 100644
 +#include <sys/syscall.h>
 +#include <unistd.h>
 +#include <wayland-server-core.h>
++#include <wlr/config.h>
++#if WLR_HAS_DRM_BACKEND
++#include <wlr/backend/drm.h>
++#endif
++#include <wlr/types/wlr_buffer.h>
 +#include <wlr/types/wlr_compositor.h>
 +#include <wlr/types/wlr_scene.h>
 +#include <wlr/types/wlr_security_context_v1.h>
@@ -438,10 +443,15 @@ new file mode 100644
 +	struct wlr_surface *surface;
 +	struct wlr_scene_buffer *buffer;
 +	struct wl_listener surface_destroy, unmap, buffer_destroy, surface_commit,
-+		output_destroy, output_commit, seat_destroy, kfocus, sampled, configure_change;
++		output_destroy, output_commit, seat_destroy, kfocus, sampled, configure_change,
++		configure_ack;
 +	struct wl_event_source *timeout, *owner_watch, *game_watch;
 +	wlr_scene_buffer_point_accepts_input_func_t native_input;
-+	uint32_t epoch, generation, seq, mode, configure, last_commit;
++	uint32_t app, epoch, generation, seq, mode, configure, last_commit;
++	uint32_t limit_width, limit_height, limit_serial, limit_before_seq, limit_output_commit, limit_connector_id;
++	int limit_native_w, limit_native_h, limit_logical_w, limit_logical_h;
++	uint32_t limit_actual_w, limit_actual_h;
++	uintptr_t limit_previous_import, limit_accepted_import;
 +	pid_t owner, game;
 +	int owner_fd, game_fd;
 +	int sw, sh, tw, th, ox, oy, bw, bh, native_w, native_h;
@@ -450,6 +460,7 @@ new file mode 100644
 +	struct wlr_box src, dst;
 +	struct wlr_fbox buffer_src;
 +	bool modified, pending, sample, restoring;
++	bool limit_pending, limit_owns_size, limit_configured, limit_acked, limit_buffer_ready;
 +	char instance[INSTANCE_MAX + 1];
 +};
 +static struct scaling *active;
@@ -609,26 +620,50 @@ new file mode 100644
 +	wlr_xdg_surface_for_each_surface(xdg, count_surface, &count);
 +	return count == 1 && wlr_surface_has_buffer(in->surface) &&
 +		xdg->configured && xdg->current.configure_serial != 0 &&
-+		!xdg->configure_idle && wl_list_empty(&xdg->configure_list) &&
++		((in->limit_pending && !in->limit_buffer_ready) ||
++			(!xdg->configure_idle && wl_list_empty(&xdg->configure_list))) &&
 +		in->view->geometry.x == 0 && in->view->geometry.y == 0 &&
 +		in->view->geometry.width == in->surface->current.width &&
 +		in->view->geometry.height == in->surface->current.height &&
 +		root_buffer(in) == in->buffer;
 +}
++static uint32_t limit_connector(struct scaling *in) {
++#if WLR_HAS_DRM_BACKEND
++	struct wlr_output *out = in->output->wlr_output;
++	if (wlr_output_is_drm(out)) return wlr_drm_connector_get_id(out);
++#else
++	(void)in;
++#endif
++	return 0; // Never grant a physical output lease to a nested/headless output.
++}
 +static bool geometry_same(struct scaling *in) {
 +	struct wlr_output *out = in->output->wlr_output;
 +	int w, h;
 +	wlr_output_effective_resolution(out, &w, &h);
++	if (w != in->tw || h != in->th || out->scale != in->scale ||
++			out->transform != in->transform || in->output->lx != in->ox ||
++			in->output->ly != in->oy) return false;
++	if ((in->limit_pending || in->limit_owns_size) &&
++			(!in->limit_connector_id || limit_connector(in) != in->limit_connector_id)) return false;
 +	struct wlr_surface_state *s = &in->surface->current;
++	struct wlr_xdg_surface *xdg = in->view->wlr_xdg_toplevel->base;
 +	struct wlr_fbox source;
 +	wlr_surface_get_buffer_source_box(in->surface, &source);
++	// Only our own resize can temporarily advance the configure generation.
++	// Old source geometry is allowed before the new attached buffer, not as proof.
++	if (in->limit_pending && !in->limit_buffer_ready) {
++		if ((xdg->configure_idle && xdg->scheduled_serial != in->limit_serial) ||
++				(xdg->current.configure_serial != in->configure &&
++				 xdg->current.configure_serial != in->limit_serial)) return false;
++		if (xdg->current.configure_serial == in->limit_serial &&
++				in->limit_configured && in->limit_acked) return true;
++	}
 +	return source.x == in->buffer_src.x && source.y == in->buffer_src.y &&
-+		source.width == in->buffer_src.width && source.height == in->buffer_src.height && w == in->tw && h == in->th && out->scale == in->scale &&
-+		out->transform == in->transform && in->output->lx == in->ox &&
-+		in->output->ly == in->oy && s->width == in->sw && s->height == in->sh &&
++		source.width == in->buffer_src.width && source.height == in->buffer_src.height &&
++		s->width == in->sw && s->height == in->sh &&
 +		s->buffer_width == in->bw && s->buffer_height == in->bh &&
 +		s->transform == in->buffer_transform &&
-+		in->view->wlr_xdg_toplevel->base->current.configure_serial == in->configure;
++		xdg->current.configure_serial == in->configure;
 +}
 +static bool quiet(struct scaling *in) {
 +	struct sway_seat *s = in->seat;
@@ -758,6 +793,92 @@ new file mode 100644
 +	in->buffer->point_accepts_input = accepts;
 +	return in->buffer->buffer && in->buffer->node.enabled;
 +}
++// The request limit is about the whole attached buffer, not an optionally
++// cropped viewport. Rotation is the client's buffer transform; the output
++// transform already determines tw/th via effective_resolution.
++static bool whole_buffer_pixels(struct scaling *in, uint32_t *w, uint32_t *h) {
++	struct wlr_surface_state *s = &in->surface->current;
++	if (!wlr_surface_has_buffer(in->surface) || s->buffer_width <= 0 ||
++			s->buffer_height <= 0 || s->scale <= 0) return false;
++	int bw = s->buffer_width, bh = s->buffer_height;
++	if (s->transform & 1) { int tmp = bw; bw = bh; bh = tmp; }
++	*w = bw; *h = bh;
++	return true;
++}
++static bool limit_role(struct scaling *in) {
++	struct wlr_xdg_toplevel *top = in->view->wlr_xdg_toplevel;
++	return top && top->base && top->base->role_resource && !top->parent &&
++		top->base->role == WLR_XDG_SURFACE_ROLE_TOPLEVEL &&
++		top->base->toplevel == top && top->base->surface == in->surface;
++}
++static bool limit_output(struct scaling *in, uint32_t allow_internal) {
++	const char *name = in->output->wlr_output->name;
++	if (!name || !limit_connector(in)) return false;
++	if (!strncmp(name, "DSI-", 4) || !strncmp(name, "eDP-", 4) ||
++			!strncmp(name, "LVDS-", 5)) return allow_internal == 1;
++	return !strncmp(name, "DP-", 3) || !strncmp(name, "HDMI-A-", 7) ||
++		!strncmp(name, "HDMI-B-", 7) || !strncmp(name, "DVI-", 4) ||
++		!strncmp(name, "VGA-", 4);
++}
++static void limit_rejected(struct wl_resource *resource, uint32_t epoch,
++		uint32_t generation, uint32_t seq) {
++	if (wl_resource_get_version(resource) >= 2)
++		aurora_game_scaling_v1_send_limit_result(resource, epoch, generation, seq,
++			REJECTED, 0, 0, 0);
++}
++static void restore_limit(struct scaling *in) {
++	if (!in->limit_owns_size) return;
++	in->limit_owns_size = false;
++	// Only this original live xdg toplevel, never a replacement/focused view.
++	// A new legitimate native size configure supersedes our saved resize.
++	if (!in->view || !in->surface || !in->surface->mapped ||
++			in->view->surface != in->surface || !limit_role(in)) return;
++	struct wlr_xdg_toplevel *top = in->view->wlr_xdg_toplevel;
++	struct wlr_xdg_surface *xdg = top->base;
++	if (xdg->configure_idle && xdg->scheduled_serial != in->limit_serial &&
++			(top->scheduled.width != in->limit_logical_w ||
++			 top->scheduled.height != in->limit_logical_h)) return;
++	wlr_xdg_toplevel_set_size(top, in->limit_native_w, in->limit_native_h);
++}
++static bool observe_limit_buffer(struct scaling *in) {
++	struct wlr_surface_state *s = &in->surface->current;
++	struct wlr_xdg_surface *xdg = in->view->wlr_xdg_toplevel->base;
++	struct wlr_client_buffer *imported = in->surface->buffer;
++	uintptr_t previous = in->limit_previous_import;
++	in->limit_previous_import = (uintptr_t)imported;
++	if (!in->limit_configured || !in->limit_acked ||
++			xdg->current.configure_serial != in->limit_serial ||
++			s->seq == in->limit_before_seq ||
++			!(s->committed & WLR_SURFACE_STATE_BUFFER)) return true;
++	uint32_t w, h;
++	// Pinned wlroots surface_apply_damage clears current.buffer on a
++	// successful in-place texture update; on a failed import the old
++	// client buffer can survive with current.buffer still set. Distinguish
++	// these cases: a new import must be the actual attachment and differ
++	// from the previous imported object, not just its reported dimensions.
++	if (!imported || !imported->texture || in->buffer->buffer != &imported->base ||
++			imported->base.width != s->buffer_width || imported->base.height != s->buffer_height ||
++			(s->buffer && (imported->source != s->buffer ||
++			 (uintptr_t)imported == previous ||
++			 s->buffer->width != s->buffer_width || s->buffer->height != s->buffer_height)) ||
++			s->width <= 0 || s->height <= 0 || s->width > LIMIT || s->height > LIMIT ||
++			!whole_buffer_pixels(in, &w, &h) || w > LIMIT || h > LIMIT ||
++			(in->limit_width && (w > in->limit_width || h > in->limit_height)) ||
++			(!in->limit_width && (s->width != in->limit_native_w ||
++			 s->height != in->limit_native_h))) return false;
++	in->limit_actual_w = w; in->limit_actual_h = h;
++	in->limit_accepted_import = (uintptr_t)imported;
++	in->sw = s->width; in->sh = s->height;
++	in->bw = s->buffer_width; in->bh = s->buffer_height;
++	in->buffer_transform = s->transform;
++	in->configure = in->limit_serial;
++	wlr_surface_get_buffer_source_box(in->surface, &in->buffer_src);
++	in->limit_buffer_ready = true;
++	in->sample = false;
++	wlr_output_schedule_frame(in->output->wlr_output);
++	wlr_damage_ring_add_whole(&in->output->scene_output->damage_ring);
++	return true;
++}
 +static void close_pins(struct scaling *in) {
 +	if (in->owner_fd >= 0) close(in->owner_fd);
 +	if (in->game_fd >= 0) close(in->game_fd);
@@ -772,7 +893,9 @@ new file mode 100644
 +	in->restoring = true;
 +	uint32_t epoch = in->epoch;
 +	if (in->pending && notify) rejected(in->resource, epoch, in->generation, in->seq, in->mode);
++	if (in->limit_pending && notify) limit_rejected(in->resource, epoch, in->generation, in->seq);
 +	in->pending = false;
++	in->limit_pending = in->limit_buffer_ready = false;
 +	in->epoch = 0;
 +	if (in->timeout) { wl_event_source_remove(in->timeout); in->timeout = NULL; }
 +	wl_list_remove(&in->surface_destroy.link);
@@ -785,9 +908,12 @@ new file mode 100644
 +	wl_list_remove(&in->kfocus.link);
 +	wl_list_remove(&in->sampled.link);
 +	wl_list_remove(&in->configure_change.link);
++	wl_list_remove(&in->configure_ack.link);
 +	if (in->owner_watch) { wl_event_source_remove(in->owner_watch); in->owner_watch = NULL; }
 +	if (in->game_watch) { wl_event_source_remove(in->game_watch); in->game_watch = NULL; }
 +	restore(in);
++	restore_limit(in);
++	in->limit_configured = in->limit_acked = false;
 +	if (active == in) active = NULL;
 +	in->surface = NULL; in->view = NULL; in->buffer = NULL; in->output = NULL; in->seat = NULL;
 +	close_pins(in);
@@ -813,11 +939,44 @@ new file mode 100644
 +	struct scaling *in = wl_container_of(l, in, member); \
 +	revoke(in, SCOPE_LOST, true); (void)data; \
 +}
-+LOST(lost_unmap, unmap)
 +LOST(lost_output, output_destroy)
 +LOST(lost_seat, seat_destroy)
-+LOST(lost_configure, configure_change)
 +#undef LOST
++static void lost_unmap(struct wl_listener *l, void *data) {
++	struct scaling *in = wl_container_of(l, in, unmap);
++	// No configure may be sent into an unmapping role.
++	in->limit_owns_size = false;
++	revoke(in, SCOPE_LOST, true); (void)data;
++}
++static void lost_configure(struct wl_listener *l, void *data) {
++	struct scaling *in = wl_container_of(l, in, configure_change);
++	struct wlr_xdg_surface_configure *cfg = data;
++	if (in->limit_pending && !in->limit_configured &&
++			cfg->serial == in->limit_serial &&
++			cfg->surface == in->view->wlr_xdg_toplevel->base &&
++			cfg->toplevel_configure && cfg->toplevel_configure->fullscreen &&
++			cfg->toplevel_configure->width == in->limit_logical_w &&
++			cfg->toplevel_configure->height == in->limit_logical_h) {
++		in->limit_configured = true;
++		return;
++	}
++	// A compositor-generated replacement size supersedes our saved one.
++	// Do not override a legitimate resize, but undo an activation-only
++	// configure still carrying our private size.
++	if (cfg->toplevel_configure &&
++			(cfg->toplevel_configure->width != in->limit_logical_w ||
++			 cfg->toplevel_configure->height != in->limit_logical_h))
++		in->limit_owns_size = false;
++	revoke(in, SCOPE_LOST, true);
++}
++static void ack_configure(struct wl_listener *l, void *data) {
++	struct scaling *in = wl_container_of(l, in, configure_ack);
++	struct wlr_xdg_surface_configure *cfg = data;
++	if (in->limit_pending && in->limit_configured &&
++			cfg->serial == in->limit_serial &&
++			cfg->surface == in->view->wlr_xdg_toplevel->base)
++		in->limit_acked = true;
++}
 +static void lost_buffer(struct wl_listener *l, void *data) {
 +	struct scaling *in = wl_container_of(l, in, buffer_destroy);
 +	in->buffer = NULL; // dying scene node must never be restored
@@ -825,6 +984,7 @@ new file mode 100644
 +}
 +static void lost_surface(struct wl_listener *l, void *data) {
 +	struct scaling *in = wl_container_of(l, in, surface_destroy);
++	in->limit_owns_size = false;
 +	in->buffer = NULL;
 +	revoke(in, SCOPE_LOST, true); (void)data;
 +}
@@ -835,6 +995,11 @@ new file mode 100644
 +static void surface_commit(struct wl_listener *l, void *data) {
 +	struct scaling *in = wl_container_of(l, in, surface_commit);
 +	odin_scaling_revalidate();
++	if (active == in && in->limit_pending) {
++		if (!limit_role(in) || !observe_limit_buffer(in) || !geometry_same(in))
++			revoke(in, GEOMETRY, true);
++		return;
++	}
 +	// Native wlroots surface commit regenerates its own dst and clip. Apply
 +	// this exact still-valid lease again after those earlier listeners.
 +	if (active == in && in->epoch && in->mode && !install(in)) odin_scaling_revoke();
@@ -847,21 +1012,45 @@ new file mode 100644
 +static void sampled(struct wl_listener *l, void *data) {
 +	struct scaling *in = wl_container_of(l, in, sampled);
 +	struct wlr_scene_output_sample_event *event = data;
-+	if (in == active && in->pending && event->output == in->output->scene_output)
++	if (in == active && (in->pending || (in->limit_pending && in->limit_buffer_ready)) &&
++			event->output == in->output->scene_output)
 +		in->sample = true;
 +}
 +void odin_scaling_prepare(struct sway_output *output) {
 +	odin_scaling_revalidate();
 +	if (active && active->output == output) {
 +		active->sample = false;
-+		if (!install(active)) odin_scaling_revoke();
++		if (!active->limit_pending && !install(active)) odin_scaling_revoke();
 +	}
 +}
++static void ready(struct scaling *in);
 +void odin_scaling_commit(struct sway_output *output, bool committed) {
 +	struct scaling *in = active;
-+	if (!in || in->output != output || !in->pending) return;
++	if (!in || in->output != output || (!in->pending && !in->limit_pending)) return;
 +	if (!committed) { revoke(in, UNAVAILABLE, true); return; }
 +	if (!in->sample || !eligible(in) || !geometry_same(in)) return;
++	if (in->limit_pending) {
++		uint32_t w, h, commit = output->wlr_output->commit_seq;
++		struct wlr_client_buffer *imported = in->surface->buffer;
++		if (!in->limit_buffer_ready || !limit_role(in) || !imported || !imported->texture ||
++				(uintptr_t)imported != in->limit_accepted_import ||
++				in->buffer->buffer != &imported->base ||
++				!whole_buffer_pixels(in, &w, &h) ||
++				w != in->limit_actual_w || h != in->limit_actual_h ||
++				!commit || commit <= in->last_commit || commit <= in->limit_output_commit) {
++			revoke(in, GEOMETRY, true); return;
++		}
++		in->limit_pending = in->limit_buffer_ready = false;
++		if (!in->limit_width) in->limit_owns_size = false;
++		in->last_commit = commit;
++		wl_event_source_timer_update(in->timeout, 0);
++		// Client geometry uses this refreshed source under the same real
++		// output generation, not the old ready dimensions before the resize.
++		ready(in);
++		aurora_game_scaling_v1_send_limit_result(in->resource, in->epoch, in->generation,
++			in->seq, APPLIED, w, h, commit);
++		return;
++	}
 +	int lx, ly;
 +	if (!wlr_scene_node_coords(&in->buffer->node, &lx, &ly) ||
 +		lx != in->ox + in->dst.x || ly != in->oy + in->dst.y ||
@@ -920,6 +1109,9 @@ new file mode 100644
 +	if (!in->timeout) goto reject;
 +	in->epoch = ++epoch_counter; in->generation = ++generation_counter;
 +	in->seq = 0; in->mode = 0; in->last_commit = 0;
++	in->limit_pending = in->limit_owns_size = in->limit_buffer_ready = false;
++	in->limit_configured = in->limit_acked = false;
++	in->limit_width = in->limit_height = 0;
 +	in->native_input = in->buffer->point_accepts_input;
 +	memcpy(in->instance, instance, strlen(instance) + 1);
 +	in->surface_destroy.notify = lost_surface; in->unmap.notify = lost_unmap;
@@ -928,7 +1120,9 @@ new file mode 100644
 +	in->seat_destroy.notify = lost_seat;
 +	in->kfocus.notify = focus_change; in->sampled.notify = sampled;
 +	in->configure_change.notify = lost_configure;
++	in->configure_ack.notify = ack_configure;
 +	wl_signal_add(&in->view->wlr_xdg_toplevel->base->events.configure, &in->configure_change);
++	wl_signal_add(&in->view->wlr_xdg_toplevel->base->events.ack_configure, &in->configure_ack);
 +	wl_signal_add(&in->surface->events.destroy, &in->surface_destroy);
 +	wl_signal_add(&in->surface->events.unmap, &in->unmap);
 +	wl_signal_add(&in->surface->events.commit, &in->surface_commit);
@@ -956,7 +1150,7 @@ new file mode 100644
 +	if (in != active || !epoch || epoch != in->epoch || generation != in->generation ||
 +			!seq || in->seq == UINT32_MAX || seq != in->seq + 1 ||
 +			!trusted(client) || peer(client) != in->owner) goto reject;
-+	if (in->pending) { revoke(in, BUSY, true); goto reject; }
++	if (in->pending || in->limit_pending) { revoke(in, BUSY, true); goto reject; }
 +	in->seq = seq; // consume even refused valid attempts, never replay
 +	if (!eligible(in) || !geometry_same(in)) { revoke(in, SCOPE_LOST, true); goto reject; }
 +	if (!quiet(in) || mode > 4) goto reject;
@@ -997,6 +1191,69 @@ new file mode 100644
 +reject:
 +	rejected(resource, epoch, generation, seq, mode);
 +}
++static void set_limit(struct wl_client *client, struct wl_resource *resource,
++		uint32_t epoch, uint32_t generation, uint32_t seq,
++		uint32_t width, uint32_t height, uint32_t allow_internal) {
++	struct scaling *in = wl_resource_get_user_data(resource);
++	if (wl_resource_get_version(resource) < 2 || in != active || !epoch ||
++			epoch != in->epoch || generation != in->generation ||
++			!seq || in->seq == UINT32_MAX || seq != in->seq + 1 ||
++			!trusted(client) || peer(client) != in->owner) goto reject;
++	if (in->pending || in->limit_pending) { revoke(in, BUSY, true); goto reject; }
++	in->seq = seq;
++	if (!eligible(in) || !geometry_same(in) || !limit_role(in)) {
++		limit_rejected(resource, epoch, generation, seq);
++		revoke(in, SCOPE_LOST, true); return;
++	}
++	if (!quiet(in) || allow_internal > 1 || (!!width != !!height) ||
++			width > LIMIT || height > LIMIT ||
++			!limit_output(in, width ? allow_internal : 1)) goto reject_size;
++	struct wlr_xdg_toplevel *top = in->view->wlr_xdg_toplevel;
++	struct wlr_surface_state *s = &in->surface->current;
++	if (!top->current.fullscreen || s->scale <= 0) goto reject_size;
++	int native_w = in->limit_owns_size ? in->limit_native_w : top->current.width;
++	int native_h = in->limit_owns_size ? in->limit_native_h : top->current.height;
++	if (native_w <= 0 || native_h <= 0 || native_w > LIMIT || native_h > LIMIT)
++		goto reject_size;
++	int logical_w = native_w, logical_h = native_h;
++	if (width) {
++		// wl_surface scale is in transformed logical coordinates. The
++		// requested cap is independent of output mode and destination crop.
++		int cap_w = width / (uint32_t)s->scale, cap_h = height / (uint32_t)s->scale;
++		if (cap_w < logical_w) logical_w = cap_w;
++		if (cap_h < logical_h) logical_h = cap_h;
++	}
++	if (logical_w <= 0 || logical_h <= 0) goto reject_size;
++	// Stop old v1 geometry before changing the source. No focus, pointer
++	// rebase, physical output mode or other window mutation is performed.
++	restore(in);
++	in->mode = 0;
++	in->limit_native_w = native_w; in->limit_native_h = native_h;
++	in->limit_logical_w = logical_w; in->limit_logical_h = logical_h;
++	in->limit_width = width; in->limit_height = height;
++	in->limit_before_seq = s->seq;
++	in->limit_previous_import = (uintptr_t)in->surface->buffer;
++	in->limit_accepted_import = 0;
++	in->limit_output_commit = in->output->wlr_output->commit_seq;
++	in->limit_connector_id = limit_connector(in);
++	in->limit_configured = in->limit_acked = in->limit_buffer_ready = in->sample = false;
++	in->limit_pending = in->limit_owns_size = true;
++	in->limit_serial = wlr_xdg_toplevel_set_size(top, logical_w, logical_h);
++	// Even an already-compliant buffer needs a fresh exact configure/ack
++	// and attachment; an ignored configure must time out, not be accepted.
++	if (!in->limit_serial || wl_event_source_timer_update(in->timeout, 2000) < 0)
++		revoke(in, UNAVAILABLE, true);
++	else
++		wlr_output_schedule_frame(in->output->wlr_output);
++	return;
++reject_size:
++	// Rejected replacement must return to the original native size.
++	limit_rejected(resource, epoch, generation, seq);
++	if (in->limit_owns_size) revoke(in, GEOMETRY, true);
++	return;
++reject:
++	limit_rejected(resource, epoch, generation, seq);
++}
 +static void release(struct wl_client *client, struct wl_resource *resource, uint32_t epoch) {
 +	struct scaling *in = wl_resource_get_user_data(resource);
 +	if (epoch && in->epoch == epoch && peer(client) == in->owner) {
@@ -1010,6 +1267,7 @@ new file mode 100644
 +}
 +static const struct aurora_game_scaling_v1_interface implementation = {
 +	.destroy = destroy, .observe = observe, .apply = apply, .release = release,
++	.set_limit = set_limit,
 +};
 +static void unbind(struct wl_resource *resource) {
 +	struct scaling *in = wl_resource_get_user_data(resource);
@@ -1031,7 +1289,7 @@ new file mode 100644
 +void odin_scaling_init(struct wl_display *display) {
 +	// The same trusted executable identity is established by managed native
 +	// Sway initialization. No menu/IMU/capture lease or opt-in is inherited.
-+	wl_global_create(display, &aurora_game_scaling_v1_interface, 1, NULL, bind_scaling);
++	wl_global_create(display, &aurora_game_scaling_v1_interface, 2, NULL, bind_scaling);
 +}
 diff --git a/include/sway/game_scaling.h b/include/sway/game_scaling.h
 new file mode 100644
