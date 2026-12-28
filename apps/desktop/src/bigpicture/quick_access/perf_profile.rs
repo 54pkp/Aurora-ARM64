@@ -2578,6 +2578,84 @@ fn read_native_sampler(view: NativeSamplerView) -> Option<(u32, u32)> {
     { let _ = view; None }
 }
 
+// Transfer the current profile paint's already verified ROOT result to the
+// diagnostics immediately following it. This is a one-shot draw value, not
+// a cached observation, new provider read, or a requested filter.
+#[derive(Clone, Copy)]
+struct NativeSamplerDraw {
+    viewport: egui::ViewportId,
+    frame: u64,
+    read_at: Instant,
+    view: NativeSamplerView,
+    display: NativeSamplerDisplay,
+}
+
+const NATIVE_SAMPLER_DRAW_KEY: &str = "aurora-qam-native-sampler-current-draw";
+
+pub(super) fn clear_native_sampler_draw(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<NativeSamplerDraw>(egui::Id::unique(NATIVE_SAMPLER_DRAW_KEY)));
+}
+
+fn publish_native_sampler_draw(ctx: &egui::Context, view: NativeSamplerView,
+    display: NativeSamplerDisplay, read_at: Instant)
+{
+    let draw = NativeSamplerDraw { viewport: ctx.viewport_id(),
+        frame: ctx.cumulative_frame_nr(), read_at, view, display };
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(NATIVE_SAMPLER_DRAW_KEY), draw));
+}
+
+fn take_native_sampler_draw(ctx: &egui::Context) -> Option<NativeSamplerDraw> {
+    ctx.data_mut(|d| {
+        let id = egui::Id::unique(NATIVE_SAMPLER_DRAW_KEY);
+        let draw = d.get_temp::<NativeSamplerDraw>(id);
+        d.remove::<NativeSamplerDraw>(id);
+        draw
+    })
+}
+
+fn native_sampler_display_value(filter: ScalingFilter, display: NativeSamplerDisplay) -> String {
+    match display {
+        NativeSamplerDisplay::Observed { filter: observed, request, output_commit }
+            if filter.native_scene_sampler().is_some() && observed == filter
+                && request != 0 && output_commit != 0 =>
+            format!("{} · {}", primary_filter_label(observed), t!("Observed")),
+        _ => t!("Unknown").to_owned(),
+    }
+}
+
+fn native_sampler_draw_value(draw: Option<NativeSamplerDraw>, enabled: bool,
+    viewport: egui::ViewportId, frame: u64, now: Instant, live: LiveProfileContext,
+    ui: NativePerfUi) -> (String, bool)
+{
+    let current = draw.filter(|draw| {
+        enabled && draw.viewport == viewport && draw.frame == frame
+            && now.checked_duration_since(draw.read_at)
+                .is_some_and(|age| age < crate::overlay::MANAGED_RENDER_ROOT_TTL)
+            && draw.view.live == live && draw.view.drawer_visit.is_some()
+            && ui.selected.is_some_and(|selected|
+                native_sampler_view(true, live, live.running, draw.view.profile_scope,
+                    true, ui, selected) == Some(draw.view))
+    });
+    match current {
+        Some(draw) => (native_sampler_display_value(draw.view.filter, draw.display), true),
+        None => (t!("Unknown").to_owned(), false),
+    }
+}
+
+/// The diagnostics consume at most the one value from their own profile
+/// callback and independently recheck the real current QAM/launch identity.
+pub(super) fn consume_native_sampler_draw(ctx: &egui::Context, state: &client::State,
+    enabled: bool) -> (String, bool)
+{
+    let Some(draw) = take_native_sampler_draw(ctx) else {
+        return (t!("Unknown").to_owned(), false);
+    };
+    native_sampler_draw_value(Some(draw),
+        enabled && state.phase == client::state::Phase::LoggedIn && state.launching.is_none(),
+        ctx.viewport_id(), ctx.cumulative_frame_nr(), Instant::now(),
+        LiveProfileContext::from_state(state), native_perf_state(ctx))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RefreshEditView {
     app: Option<AppId>,
@@ -3810,6 +3888,7 @@ impl Panel {
         }
         #[cfg(target_os = "linux")]
         let mut memory_only_reset = false;
+        let mut sampler_for_status = None;
         if show_advanced {
             let scope = self.store.active_scope(active_app);
             let mut fps_receipt = None;
@@ -4264,7 +4343,10 @@ impl Panel {
                 let desired = self.store.launch_profile(active_app, display_scaling);
                 let view = native_sampler_view(authenticated, live_context, active_app, scope,
                     applies_live, native_perf_state(rows.ui.ctx()), desired);
-                self.sampler_display.project(view, Instant::now(), read_native_sampler)
+                let read_at = Instant::now();
+                let display = self.sampler_display.project(view, read_at, read_native_sampler);
+                sampler_for_status = view.map(|view| (view, display, read_at));
+                display
             } else {
                 self.sampler_display.clear();
                 NativeSamplerDisplay::LaunchOnly
@@ -4516,6 +4598,23 @@ impl Panel {
         let final_profile = self.store.active_profile(active_app);
         select_native_perf_scoped(rows.ui.ctx(), native_context, Some(f.app.state.launch_epoch),
             native_context.map(|context| self.store.launch_profile(Some(context.app), display_scaling)));
+        if let Some((view, display, read_at)) = sampler_for_status {
+            // Reset or a scope edit later in this same paint must retire an
+            // earlier observation, not let a subsequent diagnostic replay it.
+            let scope = self.store.active_scope(active_app);
+            let final_view = native_sampler_view(!isolated
+                    && f.app.state.phase == client::state::Phase::LoggedIn,
+                live_context, active_app, scope,
+                self.store.scope_applies_live(scope, live_context.running),
+                native_perf_state(rows.ui.ctx()), self.store.launch_profile(active_app, display_scaling));
+            if self.sampler_display.view == Some(view) && final_view == Some(view) {
+                if rows.active && steam_skin && native_system_power {
+                    publish_native_sampler_draw(rows.ui.ctx(), view, display, read_at);
+                }
+            } else {
+                self.sampler_display.clear();
+            }
+        }
         rows.ui.ctx().data_mut(|d| {
             d.insert_temp(egui::Id::unique(ACTIVE_PERF_PROFILE_CTX_KEY), final_profile);
         });
@@ -4691,12 +4790,7 @@ fn scaling_filter_notes(filter: ScalingFilter, options: Option<&str>,
         // The filter name is an effect only with a matching, nonzero sample.
         // On direct scanout or stale/missing proof, show Unknown; never put the
         // selected preference on this observation line as if it were applied.
-        let value = match sampler {
-            NativeSamplerDisplay::Observed { filter: observed, request, output_commit }
-                if observed == filter && request != 0 && output_commit != 0 =>
-                    format!("{} · {}", primary_filter_label(observed), t!("Observed")),
-            _ => t!("Unknown").to_owned(),
-        };
+        let value = native_sampler_display_value(filter, sampler);
         notes.push(format!("Sway · {}: {}", t!("Scaling filter"), value));
     }
     if route != Route::FsrRequest {
@@ -8739,6 +8833,72 @@ mod tests {
         }
         assert_eq!(gate.project(None, before, no_read), Display::Unknown);
         assert_eq!(gate.project(Some(base), before, no_read), Display::Unknown);
+    }
+
+    #[test]
+    fn w50_sampler_status_only_consumes_same_draw_root_observation() {
+        let ctx = egui::Context::default();
+        let live = LiveProfileContext::new(17, 25, Some(36), 40);
+        let native = NativePerfContext { owner: 17, app: 36, playing_revision: 40 };
+        let at = Instant::now();
+        let ttl = crate::overlay::MANAGED_RENDER_ROOT_TTL;
+        let current_viewport = ctx.viewport_id();
+        let frame = ctx.cumulative_frame_nr();
+        let unknown = (t!("Unknown").to_owned(), false);
+        for filter in [ScalingFilter::Linear, ScalingFilter::Nearest] {
+            let profile = PerformanceProfile { scaling_filter: filter,
+                scaling_mode: ScalingMode::Fit, ..Default::default() };
+            let ui = NativePerfUi { context: Some(native), login: Some(25),
+                drawer_visit: Some(7), selected: Some(profile), ..Default::default() };
+            let view = native_sampler_view(true, live, live.running, ProfileScope::PerGame(36),
+                true, ui, profile).unwrap();
+            let display = NativeSamplerDisplay::Observed { filter, request: 9, output_commit: 11 };
+            let draw = NativeSamplerDraw { viewport: current_viewport, frame, read_at: at, view, display };
+            let expected = (format!("{} · {}", primary_filter_label(filter), t!("Observed")), true);
+            let value = |sample, enabled, viewport, frame, now, live, ui|
+                native_sampler_draw_value(sample, enabled, viewport, frame, now, live, ui);
+            assert_eq!(value(Some(draw), true, current_viewport, frame, at, live, ui), expected);
+            assert_eq!(value(Some(draw), true, current_viewport, frame, at + ttl, live, ui), unknown);
+            assert_eq!(value(Some(draw), false, current_viewport, frame, at, live, ui), unknown);
+            assert_eq!(value(Some(draw), true, egui::ViewportId::from_hash_of("other"),
+                frame, at, live, ui), unknown);
+            assert_eq!(value(Some(draw), true, current_viewport, frame + 1, at, live, ui), unknown);
+            for wrong in [
+                LiveProfileContext { owner: 18, ..live },
+                LiveProfileContext { login: 26, ..live },
+                LiveProfileContext { running: Some(37), ..live },
+                LiveProfileContext { revision: 41, ..live },
+                LiveProfileContext { running: None, ..live },
+            ] {
+                assert_eq!(value(Some(draw), true, current_viewport, frame, at, wrong, ui), unknown);
+            }
+            for changed in [
+                NativePerfUi { drawer_visit: Some(8), ..ui },
+                NativePerfUi { drawer_visit: None, ..ui },
+                NativePerfUi { selected: None, ..ui },
+                NativePerfUi { selected: Some(PerformanceProfile { scaling_mode: ScalingMode::Stretch, ..profile }), ..ui },
+                NativePerfUi { selected: Some(PerformanceProfile { scaling_filter: ScalingFilter::Fsr, ..profile }), ..ui },
+                NativePerfUi { selected: Some(PerformanceProfile { scaling_filter: ScalingFilter::Integer, ..profile }), ..ui },
+            ] {
+                assert_eq!(value(Some(draw), true, current_viewport, frame, at, live, changed), unknown);
+            }
+            for incomplete in [NativeSamplerDisplay::Unknown, NativeSamplerDisplay::LaunchOnly,
+                NativeSamplerDisplay::Observed { filter, request: 0, output_commit: 11 },
+                NativeSamplerDisplay::Observed { filter, request: 9, output_commit: 0 }]
+            {
+                assert_eq!(value(Some(NativeSamplerDraw { display: incomplete, ..draw }), true,
+                    current_viewport, frame, at, live, ui), (t!("Unknown").to_owned(), true));
+            }
+            publish_native_sampler_draw(&ctx, view, display, at);
+            assert_eq!(value(take_native_sampler_draw(&ctx), true, current_viewport, frame, at, live, ui), expected);
+            assert!(take_native_sampler_draw(&ctx).is_none(), "no replay within the same paint");
+            publish_native_sampler_draw(&ctx, view, display, at);
+            clear_native_sampler_draw(&ctx);
+            assert!(take_native_sampler_draw(&ctx).is_none(), "a missing profile callback cannot lend an old result");
+            let note = scaling_filter_notes(filter, None, display).into_iter()
+                .find(|text| text.starts_with("Sway ·")).unwrap();
+            assert_eq!(note, format!("Sway · {}: {}", t!("Scaling filter"), expected.0));
+        }
     }
 
     #[test]

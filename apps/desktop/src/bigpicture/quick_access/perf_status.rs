@@ -2438,11 +2438,18 @@ impl Panel {
             }
         }
         let decky_text = format_decky_summary(view.decky);
+        // The profile callback is the only ROOT sampler consumer. Never read
+        // a previous frame's temporary value if the callback is skipped.
+        super::perf_profile::clear_native_sampler_draw(&ctx);
         let (show_diagnostics, hud_selection) = draw_with_current_hud_selection(&ctx, || {
             render_performance_heading(
                 rows, &view.battery, &battery_text, battery_eta_note.as_deref(), after_battery,
             )
         });
+        let (sampler_value, sampler_current) =
+            super::perf_profile::consume_native_sampler_draw(&ctx, state, show_diagnostics && visit.is_some());
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = (&sampler_value, sampler_current);
         // Keep the actual game's hint separate from scanout telemetry. The
         // drawer's saved boolean is a request, not a Wayland surface receipt.
         if super::is_steam_skin(rows.ui.ctx())
@@ -2472,14 +2479,30 @@ impl Panel {
             && let Some((app, playing_revision)) = live_launch
             && let Some(scope) = crate::odin_sway::game_scaling::Scope::new(
                 f.app.state.steam_id, f.app.state.launch_epoch, app, playing_revision)
-            && let Some(value) = native_scaling_text(crate::odin_sway::game_scaling::current_readback(scope))
         {
-            let mode = format!("Sway · {}", t!("Scaling mode"));
-            status_row(rows, "perf-native-game-scaling", icons::MONITOR, &mode, &value, false);
-            // Native geometry is not a filter receipt. In particular do not
-            // claim a launch preference or SGSR counters are the Sway filter.
-            let filter = format!("Sway · {}", t!("Scaling filter"));
-            status_row(rows, "perf-native-game-scaling-filter", icons::SLIDERS, &filter, t!("Not measured"), false);
+            use crate::odin_sway::game_scaling::{Status, current_readback};
+            // Retain the existing single geometry read; a lost/retiring
+            // provider here can withdraw, but never establish, filter proof.
+            let geometry = current_readback(scope);
+            if let Some(value) = native_scaling_text(geometry) {
+                let mode = format!("Sway · {}", t!("Scaling mode"));
+                status_row(rows, "perf-native-game-scaling", icons::MONITOR, &mode, &value, false);
+                let root_usable = matches!(geometry, Status::Ready(_) | Status::Applied(_)
+                    | Status::Pending { .. } | Status::Failed { retry_ready: Some(_), .. });
+                // This value is the same checked ROOT sample used by the
+                // profile note in this draw, or Unknown. No second sampler query.
+                let filter = format!("Sway · {}", t!("Scaling filter"));
+                let top = rows.y;
+                let shown = if root_usable { sampler_value.as_str() } else { t!("Unknown") };
+                status_row(rows, "perf-native-game-scaling-filter", icons::SLIDERS, &filter, shown, false);
+                // If this existing diagnostic is visible while the profile
+                // note is scrolled away, preserve the 50ms paint recheck.
+                if sampler_current && rows.clip.is_positive()
+                    && top < rows.clip.bottom() && rows.y > rows.clip.top()
+                {
+                    rows.ui.ctx().request_repaint_after(Duration::from_millis(50));
+                }
+            }
         }
         let pacing_text = format_frame_pacing_summary(hud_selection, &view);
 
