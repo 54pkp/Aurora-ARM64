@@ -5579,21 +5579,18 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                         && publication_matches(&receipt.result, receipt.duration_ms, &asset.path,
                             asset.duration_ms, asset.container, &asset.sha256)
                 });
-                let original = recording_scope_identity(scope);
-                let current_launch = launch == Some(original);
-                if current_launch {
-                    app.recording_ui.record_recent_result(scope, receipt.job_id, verified.map(|asset| asset.duration_ms));
-                }
-                if let Some(asset) = verified {
-                    // The original owner's verified local publication remains
-                    // discoverable after exit/switch; a different launch must
-                    // not receive that job's transient success feedback.
+                let result = recording_terminal_outcome(&receipt.result, verified.map(|asset| asset.duration_ms));
+                // Retire the admitted worker fence even for its old launch; a
+                // library revision and a transient notice are separate effects.
+                let admitted = app.recording_ui.record_recent_terminal(scope, receipt.job_id, result, instant);
+                if verified.is_some() {
                     app.recording_ui.mark_published(scope.account, scope.app_id);
-                    if recording_notice_current(launch, original, private) {
-                        notices.push((t!("Clip saved locally"), format!("{} ms", asset.duration_ms)));
+                }
+                if recording_notice_current(launch, recording_scope_identity(scope), private, admitted) {
+                    match result {
+                        Ok(duration_ms) => notices.push((t!("Clip saved locally"), format!("{duration_ms} ms"))),
+                        Err(reason) => notices.push((t!("Recording"), reason.message().to_owned())),
                     }
-                } else if recording_notice_current(launch, original, private) {
-                    notices.push((t!("Recording"), t!("Unable to save clip").to_owned()));
                 }
             },
         );
@@ -5626,24 +5623,51 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     )
 }
 
-// A terminal publication may outlive the game that requested it, but the
-// transient Toast may not cross a launch or privacy boundary.
+// The verified artifact may outlive its launch; its transient notice may not
+// cross the old launch/cover guard or a retired/nonmatching admitted job.
 fn recording_notice_current(
-    launch: Option<RecordingIdentity>, original: RecordingIdentity, private: bool,
+    launch: Option<RecordingIdentity>, original: RecordingIdentity, private: bool, admitted: bool,
 ) -> bool {
-    !private && launch == Some(original)
+    admitted && !private && launch == Some(original)
 }
 
 #[cfg(test)]
 #[test]
 fn w39_recording_notice_never_follows_old_job_to_new_launch() {
     let original = (11, 7, 13);
-    assert!(recording_notice_current(Some(original), original, false));
-    assert!(!recording_notice_current(Some(original), original, true));
-    assert!(!recording_notice_current(None, original, false));
+    assert!(recording_notice_current(Some(original), original, false, true));
+    assert!(!recording_notice_current(Some(original), original, true, true));
+    assert!(!recording_notice_current(Some(original), original, false, false));
+    assert!(!recording_notice_current(None, original, false, true));
     for other in [(12, 7, 13), (11, 8, 13), (11, 7, 14)] {
-        assert!(!recording_notice_current(Some(other), original, false));
+        assert!(!recording_notice_current(Some(other), original, false, true));
     }
+}
+
+fn recording_terminal_outcome(
+    result: &Result<std::path::PathBuf, &'static str>,
+    verified_duration: Option<u64>,
+) -> Result<u64, crate::app::client_lifecycle::RecordingSaveFailure> {
+    use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
+    match result {
+        Err(reason) => Err(Failure::from_receipt_error(reason)),
+        Ok(_) => verified_duration.filter(|ms| *ms != 0).ok_or(Failure::PublicationUnconfirmed),
+    }
+}
+
+#[test]
+fn w42_replay_terminal_only_classifies_known_receipts_and_verified_publications() {
+    use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
+    use std::path::PathBuf;
+    assert_eq!(recording_terminal_outcome(&Err("Replay writeback failed"), None), Err(Failure::Writeback));
+    assert_eq!(recording_terminal_outcome(&Err("Recording publication authorization revoked"), None), Err(Failure::Authorization));
+    assert_eq!(recording_terminal_outcome(&Err("Replay output could not be decoded"), None), Err(Failure::UnverifiedOutput));
+    assert_eq!(recording_terminal_outcome(&Err("Recording asset index could not be committed; decoded file retained"), None), Err(Failure::PublicationUnconfirmed));
+    assert_eq!(recording_terminal_outcome(&Err("Unknown private path /fixture/secret and ID"), Some(12_789)), Err(Failure::Unknown));
+    let received = Ok(PathBuf::from("fixture.mp4"));
+    assert_eq!(recording_terminal_outcome(&received, None), Err(Failure::PublicationUnconfirmed));
+    assert_eq!(recording_terminal_outcome(&received, Some(0)), Err(Failure::PublicationUnconfirmed));
+    assert_eq!(recording_terminal_outcome(&received, Some(12_789)), Ok(12_789));
 }
 
 fn publication_matches(
@@ -5745,7 +5769,7 @@ fn qam_recording_unknown_from_ui(
         state: None,
         reviewing, awaiting_return, review_elsewhere,
         can_review: false, can_save: false, sealed_ticket: None, manual_ticket,
-        savable_ms: None, recent: ui.recent_state(launch),
+        savable_ms: None, recent: ui.recent_state_at(launch, now),
         // This negative action does not assert that capture is active. ROOT
         // checks the same target and actual manager again before revoking.
         can_revoke: target.is_some() && manual_ticket.is_none(),
@@ -5823,7 +5847,7 @@ fn recording_controls_snapshot(
         sealed_ticket: None,
         manual_ticket,
         savable_ms: None,
-        recent: app.recording_ui.recent_state(launch),
+        recent: app.recording_ui.recent_state_at(launch, now),
         can_revoke: active || pending_replay,
         elapsed,
         app_id: target.map(|scope| scope.app_id),

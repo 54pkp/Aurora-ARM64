@@ -445,7 +445,7 @@
                 let recent=match ctl.recent{
                     Some(RecentRecordingState::Saving)=>Some((t!("Saving"),String::new())),
                     Some(RecentRecordingState::Saved{duration_ms})=>Some((t!("Clip saved"),format!("{duration_ms} ms"))),
-                    Some(RecentRecordingState::Failed)=>Some((t!("Recording save not confirmed"),String::new())),
+                    Some(RecentRecordingState::Failed { .. })=>Some((t!("Recording save not confirmed"),String::new())),
                     None if mode == RecordingMode::Background && active => Some((t!("Save recent clip"),
                         t!("Return to the game and press Guide + Select to save a clip.").to_owned())),
                     _=>None,

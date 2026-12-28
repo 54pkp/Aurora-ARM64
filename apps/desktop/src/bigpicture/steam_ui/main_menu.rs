@@ -388,7 +388,13 @@ pub(crate) fn build_running_game_rows(running: &MainMenuRunningGame) -> Vec<Main
         let label = match running.recording.and_then(|recording| recording.recent) {
             Some(Recent::Saving) => t!("Game Recording: Saving clip…").to_owned(),
             Some(Recent::Saved { duration_ms }) => t!("Game Recording: Clip saved ({seconds}s)", seconds = format!("{:.1}", duration_ms as f64 / 1000.0)).to_owned(),
-            Some(Recent::Failed) => t!("Game Recording: Unable to save clip").to_owned(),
+            Some(Recent::Failed { reason }) => {
+                if reason == crate::app::client_lifecycle::RecordingSaveFailure::Unknown {
+                    t!("Game Recording: Unable to save clip").to_owned()
+                } else {
+                    format!("{} · {}", t!("Game Recording"), reason.message())
+                }
+            },
             None => t!("Game Recording").to_owned(),
         };
         add("running-recording", icons::CAMERA, &label, Target::GameRecording(id), false);
@@ -1341,6 +1347,28 @@ mod tests {
             }
             assert!(title_right.expect("game title") <= caret_left.expect("running controls caret"));
         }
+    }
+
+    #[test]
+    fn w42_running_menu_receipt_shows_safe_failure_and_new_saving_without_media_success() {
+        use crate::app::client_lifecycle::{RecentRecordingState as Recent, RecordingSaveFailure as Failure};
+        let mut running = MainMenuRunningGame {
+            app_id: 42, name: "Synthetic".into(), icon_uri: None, in_game: true,
+            notes_available: false, recording_available: true, can_switch_windows: false,
+            recording: Some(RunningRecording { launch: (7, 42, 3), sealed_ticket: None, savable_ms: None,
+                recent: Some(Recent::Failed { reason: Failure::Writeback }) }),
+        };
+        let row = |r: &MainMenuRunningGame| build_running_game_rows(r).into_iter()
+            .find(|row| row.target == MainMenuTarget::GameRecording(42)).unwrap().label;
+        assert!(row(&running).contains(Failure::Writeback.message()));
+        #[cfg(target_os = "linux")]
+        assert!(!build_running_game_rows(&running).iter().any(|r| matches!(r.target, MainMenuTarget::RecordingMedia(_))));
+        running.recording.as_mut().unwrap().recent = Some(Recent::Failed { reason: Failure::Authorization });
+        assert!(row(&running).contains(Failure::Authorization.message()));
+        running.recording.as_mut().unwrap().recent = Some(Recent::Saving);
+        assert_eq!(row(&running), t!("Game Recording: Saving clip…"));
+        running.recording.as_mut().unwrap().recent = None;
+        assert_eq!(row(&running), t!("Game Recording"));
     }
 
     #[test]
