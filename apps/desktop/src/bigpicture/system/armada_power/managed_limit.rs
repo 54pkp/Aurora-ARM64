@@ -98,7 +98,7 @@ impl GpuControl {
         // Each provider endpoint must land on a real OPP; a smaller valid
         // provider range still yields only its intersection with the OPPs.
         if min == 0
-            || min >= max
+            || min > max
             || available_hz.windows(2).any(|w| w[0] >= w[1])
             || available_hz.binary_search(&lo_hz).is_err()
             || available_hz.binary_search(&hi_hz).is_err()
@@ -188,6 +188,16 @@ mod tests {
         assert_eq!(restricted.legal_mhz.as_slice(), &OPP[1..13]);
         assert!(GpuControl::verified(FIXTURE, MODES, "u 160000000", "u 1100000000", 1100, &hz).is_none());
         assert!(GpuControl::verified(FIXTURE, MODES, "u 160", "u 1099", 1100, &hz).is_none());
+    }
+
+    #[test]
+    fn w38_singleton_live_provider_range_is_one_exact_opp() {
+        let hz = [160_000_000, 734_000_000, 1100_000_000];
+        let cap = GpuControl::verified(FIXTURE, MODES, "u 734", "u 734", 734, &hz).unwrap();
+        assert_eq!(cap.legal_mhz, [734]);
+        assert!(cap.requestable);
+        assert!(!GpuControl::verified(FIXTURE, MODES, "u 734", "u 734", 1100, &hz).unwrap().requestable);
+        assert!(GpuControl::verified(FIXTURE, MODES, "u 735", "u 735", 735, &hz).is_none());
     }
 
     #[test]

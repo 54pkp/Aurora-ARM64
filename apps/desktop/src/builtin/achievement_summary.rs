@@ -8,24 +8,26 @@ use std::cmp::Ordering;
 pub(crate) const PERFECT_GAME_BADGE_ZH: &str = "全成就达成";
 pub(crate) const PERFECT_GAME_BADGE_EN: &str = "Perfect Game";
 
-/// Honest provenance of the currently displayed achievement data.
+/// Presentation context supplied by the game-detail caller. The shared
+/// cache does not carry a per-list fresh-session receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SyncFreshness {
-    /// Freshly synchronized with Steam servers in the current online session.
+    /// Legacy online variant: results available, not proof of a fresh sync.
     LiveSynced,
-    /// Loaded from local cache while offline or unreachable; never presented as live.
+    /// Offline or a failed refresh; only previous results can be displayed.
     CachedOffline,
 }
 
 impl SyncFreshness {
     /// Localized Game Mode status badge for the specified language.
     pub(crate) fn badge_for(self, lang: i18n::Lang) -> &'static str {
-        match (self, lang) {
-            (Self::LiveSynced, i18n::Lang::SimplifiedChinese) => "已同步",
-            (Self::LiveSynced, _) => "Synced",
-            (Self::CachedOffline, i18n::Lang::SimplifiedChinese) => "离线缓存 · 未实时同步",
-            (Self::CachedOffline, _) => "Cached offline · Not live-synced",
-        }
+        // An Online flag plus a cache hit cannot attest current-generation
+        // synchrony. Likewise, a failed refresh while connected is not offline.
+        let key = match self {
+            Self::LiveSynced => "Achievement results",
+            Self::CachedOffline => "Previously loaded achievement results.",
+        };
+        i18n::tr_for_language(lang, key)
     }
 
     /// Localized Game Mode status badge using the current global UI language.
@@ -60,7 +62,7 @@ impl AchievementEntry {
                 ach.name.trim().to_owned()
             },
             unlocked: ach.unlocked,
-            global_percent: sanitize_percent(ach.global_percent),
+            global_percent: model_global_percent(ach.global_percent),
         }
     }
 
@@ -132,6 +134,27 @@ pub(crate) fn sanitize_percent(pct: f32) -> Option<f32> {
     } else {
         None
     }
+}
+
+/// The current shared achievement model stores absent/unparseable rarity
+/// as 0.0 (both personal and friend schema readers). Until that boundary
+/// preserves provenance, a model zero is not evidence of a rare achievement.
+/// Explicitly observed zeros in other typed inputs remain valid.
+pub(crate) fn model_global_percent(raw: f32) -> Option<f32> {
+    sanitize_percent(raw).filter(|pct| *pct > 0.0)
+}
+
+/// Clamp a count to the known total, keeping the full game denominator.
+/// A zero total must not produce a percentage claim or a non-finite ratio.
+pub(crate) fn completion_stats(done: usize, total: usize) -> (usize, usize, usize, f32) {
+    let done = done.min(total);
+    if total == 0 { return (0, 0, 0, 0.0); }
+    let pct = ((done as u128 * 100) / total as u128) as usize;
+    let ratio = (done as f64 / total as f64) as f32;
+    let ratio = if done < total && ratio >= 1.0 {
+        f32::from_bits(1.0_f32.to_bits() - 1)
+    } else { ratio };
+    (done, total, pct, ratio)
 }
 
 /// Build an [`AchievementSummary`] from a slice of [`AchievementEntry`] items.
@@ -335,8 +358,8 @@ mod tests {
             assert_ne!(cached_badge, live_badge);
         }
 
-        assert!(cached.sync_badge_for(i18n::Lang::SimplifiedChinese).contains("离线缓存"));
-        assert!(cached.sync_badge_for(i18n::Lang::English).contains("Cached offline"));
+        assert_eq!(live.sync_badge_for(i18n::Lang::English), "Achievement results");
+        assert_eq!(cached.sync_badge_for(i18n::Lang::English), "Previously loaded achievement results.");
     }
 
     #[test]
@@ -356,6 +379,22 @@ mod tests {
         assert_eq!(converted.name, i18n::t!("Hidden achievement"));
         assert!(!converted.unlocked);
         assert_eq!(converted.global_percent, None);
+    }
+
+    #[test]
+    fn w37_model_fallback_zero_cannot_win_rarest_unlocked() {
+        let zero = model::Achievement { name: "Ambiguous".into(), unlocked: true, global_percent: 0.0, ..Default::default() };
+        let rare = model::Achievement { name: "Observed".into(), unlocked: true, global_percent: 1.3, ..Default::default() };
+        let zero = AchievementEntry::from_model("zero", &zero);
+        let rare = AchievementEntry::from_model("rare", &rare);
+        assert_eq!(zero.global_percent, None);
+        assert_eq!(model_global_percent(-0.0), None);
+        assert_eq!(model_global_percent(100.0), Some(100.0));
+        let summary = summarize_achievements(&[zero, rare], SyncFreshness::LiveSynced);
+        assert_eq!(summary.rarest_unlocked.unwrap().id, "rare");
+        let huge = completion_stats(usize::MAX - 1, usize::MAX);
+        assert_eq!(huge.2, 99);
+        assert!(huge.3 < 1.0);
     }
 
     #[test]

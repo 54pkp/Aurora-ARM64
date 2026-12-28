@@ -110,6 +110,16 @@ impl SupportTopic {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SupportReview {
+    scope: (SteamId, Option<AppId>),
+    visit: u64,
+    armed: u64,
+    topic: SupportTopic,
+    shown: Option<u64>,
+    last_seen: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReviewAction { Cancel, Open, Copy }
 
@@ -120,8 +130,30 @@ fn review_action(shown: u64, frame: u64, settled: bool, cancel: bool, open: bool
 }
 
 fn restore_focus_after_consent(bp: &mut BigPicture, scope: (SteamId, Option<AppId>), topic: SupportTopic) {
-    bp.focus.current = Some(support_key(scope, topic.row()));
-    bp.focus.by_pointer = false;
+    // A closing review owns the pending input, not the newly uncovered row.
+    bp.focus.take_press();
+    bp.focus.redirect_direction(support_key(scope, topic.row()));
+}
+
+fn restore_unlatched_review(
+    bp: &mut BigPicture,
+    review: SupportReview,
+    scope: (SteamId, Option<AppId>),
+    frame: u64,
+    allow: bool,
+) -> bool {
+    if !allow || bp.support_pending.is_some() || bp.page() != Page::Support(scope.0, scope.1)
+        || review.scope != scope || review.visit != bp.page_focus_epoch
+        || !frame.checked_sub(review.last_seen).is_some_and(|age| age <= 1)
+    {
+        return false;
+    }
+    let owns_focus = ["cancel", "open"].into_iter().any(|row| bp.focus.current == Some(support_key(scope, row)))
+        || (review.topic == SupportTopic::General && bp.focus.current == Some(support_key(scope, "copy")));
+    if owns_focus {
+        restore_focus_after_consent(bp, scope, review.topic);
+    }
+    owns_focus
 }
 
 fn steam_row_colors(focused: bool) -> (Color32, Color32, Color32, Color32, Color32) {
@@ -237,8 +269,10 @@ fn visibility(value: Visibility) -> &'static str {
 
 pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner: SteamId, app: Option<AppId>) -> f32 {
     let state = &f.app.state;
+    let review_id = Id::unique("support-review-topic");
     if f.app.demo || super::super::identity::viewer(state) != Some(owner) || app == Some(0) {
         bp.support_pending = None;
+        ui.data_mut(|d| d.remove::<SupportReview>(review_id));
         bp.back(f.now);
         return 0.0;
     }
@@ -276,21 +310,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         *y = r.bottom() + 14.0 * s;
     };
     let key = |tag: &'static str| support_key(scope, tag);
-    // Navigation/account hooks own support_pending. This small UI record only
-    // selects its destination; it cannot grant consent without a current latch.
-    let review_id = Id::unique("support-review-topic");
-    type Review = ((SteamId, Option<AppId>), u64, SupportTopic, Option<u64>);
-    if let Some((_, first)) = bp.support_pending {
-        let Some((_, _, kind, painted)) = ui.data(|d| d.get_temp::<Review>(review_id))
-            .filter(|(owner_app, armed, _, _)| *owner_app == scope && *armed == first) else {
-                bp.support_pending = None;
-                ui.ctx().request_repaint();
-                return 0.0;
-            };
-        let shown = painted.unwrap_or(frame);
-        if painted.is_none() {
-            ui.data_mut(|d| d.insert_temp(review_id, (scope, first, kind, Some(frame))));
+    // Global B clears the latch before this page draws. Consume its UI-only
+    // record once to restore the real opener and let the host reveal that row.
+    // This record alone cannot authorize Open or Copy.
+    let review = ui.data(|d| d.get_temp::<SupportReview>(review_id));
+    if bp.support_pending.is_none() && let Some(closed) = review {
+        ui.data_mut(|d| d.remove::<SupportReview>(review_id));
+        if restore_unlatched_review(bp, closed, scope, frame, allow) {
+            ui.ctx().request_repaint();
         }
+    }
+    if let Some((_, first)) = bp.support_pending {
+        let Some(mut review) = review.filter(|r| r.scope == scope && r.armed == first && r.visit == bp.page_focus_epoch) else {
+            bp.support_pending = None;
+            ui.data_mut(|d| d.remove::<SupportReview>(review_id));
+            ui.ctx().request_repaint();
+            return 0.0;
+        };
+        let kind = review.topic;
+        let shown = *review.shown.get_or_insert(frame);
+        review.last_seen = frame;
+        ui.data_mut(|d| d.insert_temp(review_id, review));
         heading(ui, f, &mut y, if kind == SupportTopic::Refund { kind.title() } else { t!("Open in browser") });
         line(
             &mut y,
@@ -300,6 +340,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         );
         let Some(url) = kind.url(app) else {
             bp.support_pending = None;
+            ui.data_mut(|d| d.remove::<SupportReview>(review_id));
             return 0.0;
         };
         line(&mut y, topic.as_deref().unwrap_or_else(|| t!("Privacy and security")));
@@ -343,7 +384,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         let settled = !bp.focus.moved && ui.ctx().current_pass_index() == 0;
         if let Some(action) = review_action(shown, frame, settled, cancel, open, copy) {
             bp.support_pending = None;
-            restore_focus_after_consent(bp, scope, kind);
+            bp.focus.take_press();
+            // The source row is not registered in this review pass. Retain
+            // the focus-only receipt until the underlying page paints again.
             match action {
                 ReviewAction::Open => { crate::links::open_support(ui.ctx(), &url); }
                 ReviewAction::Copy => ui.ctx().copy_text(url),
@@ -466,7 +509,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
                 EntryKind::ExternalWeb.icon(icons::INFO), kind.title(), EntryKind::ExternalWeb.badge(""));
             y += row_step;
             if request.activated && allow && can_act {
-                ui.data_mut(|d| d.insert_temp(review_id, (scope, frame, kind, None::<u64>)));
+                let review = SupportReview {
+                    scope,
+                    visit: bp.page_focus_epoch,
+                    armed: frame,
+                    topic: kind,
+                    shown: None,
+                    last_seen: frame,
+                };
+                ui.data_mut(|d| d.insert_temp(review_id, review));
                 bp.support_pending = Some((scope, frame));
                 bp.focus.current = Some(key("cancel"));
                 bp.focus.by_pointer = false;
@@ -527,6 +578,58 @@ mod tests {
         bp.support_pending = Some(((7, Some(42)), 11));
         bp.open_menu(2.0);
         assert!(bp.support_pending.is_none());
+    }
+
+    #[test]
+    fn global_back_restores_the_exact_support_opener_for_viewport_reveal() {
+        let scope = (7, Some(42));
+        for (topic, row) in [(SupportTopic::General, "copy"), (SupportTopic::Refund, "open")] {
+            let mut bp = BigPicture::default();
+            bp.open(Page::Game(42), 1.0);
+            bp.open(Page::Support(scope.0, scope.1), 2.0);
+            let review = SupportReview {
+                scope, visit: bp.page_focus_epoch, armed: 10, topic, shown: Some(11), last_seen: 12,
+            };
+            bp.support_pending = Some((scope, 10));
+            let ctx = egui::Context::default();
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                bp.focus.current = Some(support_key(scope, row));
+                bp.focus.begin(ui, None, true);
+                assert!(bp.focus.controller_press_on(support_key(scope, row)));
+                bp.back(3.0);
+                assert_eq!(bp.page(), Page::Support(scope.0, scope.1));
+                assert!(bp.support_pending.is_none());
+                assert!(restore_unlatched_review(&mut bp, review, scope, 13, true));
+                assert_eq!(bp.focus.current, Some(support_key(scope, topic.row())));
+                assert!(bp.focus.moved);
+                assert!(!bp.focus.controller_press_on(support_key(scope, topic.row())));
+                assert!(!restore_unlatched_review(&mut bp, review, scope, 13, true));
+            });
+            bp.back(4.0);
+            assert_eq!(bp.page(), Page::Game(42));
+        }
+    }
+
+    #[test]
+    fn closed_review_cannot_steal_focus_on_reopen_or_when_covered() {
+        let scope = (7, None);
+        let mut bp = BigPicture::default();
+        bp.open(Page::Support(scope.0, scope.1), 1.0);
+        let review = SupportReview {
+            scope, visit: bp.page_focus_epoch, armed: 10, topic: SupportTopic::General,
+            shown: Some(11), last_seen: 12,
+        };
+        let cancel = Some(support_key(scope, "cancel"));
+        bp.focus.current = cancel;
+        assert!(!restore_unlatched_review(&mut bp, review, scope, 13, false));
+        assert!(!restore_unlatched_review(&mut bp, review, scope, 14, true));
+        assert!(!restore_unlatched_review(&mut bp, review, (8, None), 13, true));
+        assert_eq!(bp.focus.current, cancel);
+        bp.back(2.0);
+        bp.open(Page::Support(scope.0, scope.1), 3.0);
+        bp.focus.current = cancel;
+        assert!(!restore_unlatched_review(&mut bp, review, scope, 13, true));
+        assert_eq!(bp.focus.current, cancel);
     }
 
     #[test]
