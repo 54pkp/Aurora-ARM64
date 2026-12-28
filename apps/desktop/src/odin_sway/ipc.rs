@@ -150,6 +150,10 @@ pub(super) async fn headroom_transition<S: AsyncRead + Unpin>(s: &mut S) -> Resu
 async fn recv_header<S: AsyncRead + Unpin>(s: &mut S) -> Result<(usize, u32)> {
     let mut header = [0; 14];
     s.read_exact(&mut header).await?;
+    decode_header(&header)
+}
+
+fn decode_header(header: &[u8; 14]) -> Result<(usize, u32)> {
     if &header[..6] != MAGIC {
         return Err("invalid Sway IPC header".into());
     }
@@ -248,6 +252,29 @@ pub(super) async fn present_owned<S: AsyncRead + AsyncWrite + Unpin>(
 
 pub(super) async fn outputs<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Value> {
     request(s, GET_OUTPUTS, "").await
+}
+
+// The supervisor's WINDOW/WORKSPACE/OUTPUT stream is in another process.
+// The launcher display broker needs its own observation-only stream; never
+// use the supervisor's self-healing command initialization here.
+pub(super) async fn subscribe_display_output<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<()> {
+    let response = request(s, SUBSCRIBE, r#"["output"]"#).await?;
+    if response["success"] != true { return Err("display output subscription refused".into()); }
+    Ok(())
+}
+
+pub(super) async fn next_display_output<S: AsyncRead + Unpin>(s: &mut S) -> Result<()> {
+    // Idle observation may sleep indefinitely. Once a packet starts, require
+    // the entire header and body within the bounded timeout, or retire it.
+    let mut header = [0; 14];
+    s.read_exact(&mut header[..1]).await?;
+    tokio::time::timeout(IPC_READ_TIMEOUT, async {
+        s.read_exact(&mut header[1..]).await?;
+        let (len, kind) = decode_header(&header)?;
+        if kind != OUTPUT { return Err("unexpected display event".into()); }
+        let _ = recv_body(s, len).await?;
+        Ok(())
+    }).await.map_err(|_| -> Box<dyn std::error::Error> { "display event frame timed out".into() })?
 }
 
 pub(super) async fn window_tree<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Result<Value> {
@@ -2911,6 +2938,26 @@ mod tests {
             err.to_string().contains("event payload read timed out"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w31_display_watch_subscribes_output_only_and_bounds_started_frame() {
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let (ack, ()) = tokio::join!(subscribe_display_output(&mut client),
+            ipc_exchange(&mut server, SUBSCRIBE, r#"["output"]"#, &json!({"success":true})));
+        assert!(ack.is_ok());
+        server.write_all(&ipc_packet(OUTPUT, &json!({"change":"unspecified"}))).await.unwrap();
+        assert!(next_display_output(&mut client).await.is_ok());
+        server.write_all(&ipc_packet(WINDOW, &json!({}))).await.unwrap();
+        assert!(next_display_output(&mut client).await.is_err());
+        let (mut client, mut server) = tokio::io::duplex(256);
+        server.write_all(&MAGIC[..1]).await.unwrap();
+        let error = next_display_output(&mut client).await.unwrap_err();
+        assert!(error.to_string().contains("display event frame timed out"));
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let (rejection, ()) = tokio::join!(subscribe_display_output(&mut client),
+            ipc_exchange(&mut server, SUBSCRIBE, r#"["output"]"#, &json!({"success":false})));
+        assert!(rejection.is_err());
     }
 
     #[test]

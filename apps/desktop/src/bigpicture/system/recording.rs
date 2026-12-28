@@ -62,6 +62,7 @@ struct CaptureGrant {
     // admitted in-memory packet. This never permits acquisition of another.
     ordinary_cover:Arc<std::sync::atomic::AtomicBool>,
     max_bytes:Arc<AtomicU64>,
+    storage_ceiling:Arc<AtomicU64>,
     ring_limits:Arc<Mutex<(usize,u64)>>,
     mode: Option<RecordingMode>,
     #[cfg(target_os = "linux")]
@@ -72,7 +73,7 @@ struct CaptureGrant {
     audio_intent:Option<Arc<Mutex<Option<crate::odin_sway::game_capture::RecordingAudioIntent>>>>,
 }
 impl CaptureGrant {
-    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),clock:Arc::new((seen,AtomicU64::new(CAPTURE_LEASE_MS))),ordinary_cover:Arc::new(std::sync::atomic::AtomicBool::new(false)),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),ring_limits:Arc::new(Mutex::new((usize::MAX,u64::MAX))),mode:None,
+    fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),clock:Arc::new((seen,AtomicU64::new(CAPTURE_LEASE_MS))),ordinary_cover:Arc::new(std::sync::atomic::AtomicBool::new(false)),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),storage_ceiling:Arc::new(AtomicU64::new(u64::MAX)),ring_limits:Arc::new(Mutex::new((usize::MAX,u64::MAX))),mode:None,
         #[cfg(target_os = "linux")]
         replay_source: Arc::new(Mutex::new(None)),
         #[cfg(target_os = "linux")]
@@ -180,6 +181,8 @@ impl CaptureGrant {
         limit.0=limit.0.min(count);
     }
     fn budget(&self)->u64{self.max_bytes.load(Ordering::Acquire)}
+    fn limit_storage_ceiling(&self, bytes:u64) { self.storage_ceiling.fetch_min(bytes, Ordering::AcqRel); }
+    fn storage_ceiling(&self)->u64{self.storage_ceiling.load(Ordering::Acquire)}
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     fn with_audio_intent(&mut self)->Result<(),&'static str>{
         let clock=self.clock.clone();
@@ -644,22 +647,26 @@ pub(crate) struct RecordingSaveReceipt {
     pub result: Result<PathBuf, &'static str>,
     pub scope: Option<RecordingScope>,
     pub duration_ms: Option<u64>,
-    /// Private, unindexed source retained after failure; never a success path.
+    /// Private source or exact visible-but-unconfirmed final file retained
+    /// after failure; never a success path or an authority to re-export.
     pub recovery_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct PublicationPermit(Arc<Mutex<bool>>,Option<Instant>,Arc<OnceLock<Instant>>);
+pub(crate) struct PublicationPermit(Arc<Mutex<bool>>,Option<Instant>,Arc<OnceLock<Instant>>,Arc<std::sync::atomic::AtomicBool>);
 impl PublicationPermit {
     pub(crate) fn new()->Self{Self::through(None)}
     fn through(until:Option<Instant>)->Self{
-        Self(Arc::new(Mutex::new(true)),until,Arc::new(OnceLock::new()))
+        Self(Arc::new(Mutex::new(true)),until,Arc::new(OnceLock::new()),Arc::new(std::sync::atomic::AtomicBool::new(false)))
     }
-    pub(crate) fn revoke(&self){if let Ok(mut valid)=self.0.lock(){*valid=false;}}
+    pub(crate) fn revoke(&self){
+        self.3.store(true,Ordering::Release);
+        if let Ok(mut valid)=self.0.lock(){*valid=false;}
+    }
     pub(crate) fn valid(&self)->bool{self.0.lock().is_ok_and(|v|*v)&&self.not_expired()}
     fn not_expired(&self)->bool{self.not_expired_at(Instant::now())}
     fn not_expired_at(&self, now: Instant) -> bool {
-        self.1.is_none_or(|until| now < until) && self.2.get().is_none_or(|until| now < *until)
+        !self.3.load(Ordering::Acquire) && self.1.is_none_or(|until| now < until) && self.2.get().is_none_or(|until| now < *until)
     }
     #[cfg(any(target_os="linux",test))]
     fn carry_through_cover(&self, now: Instant, deadline: Instant) -> bool {
@@ -676,12 +683,16 @@ impl PublicationPermit {
     // A UI revocation does not wait for a worker's already-claimed commit.
     #[cfg(target_os="linux")]
     pub(crate) fn revoke_trim_if_idle(&self){
+        self.3.store(true,Ordering::Release);
         if let Ok(mut valid)=self.0.try_lock(){*valid=false;}
     }
     pub(crate) fn publish<T>(&self, action:impl FnOnce()->Result<T,&'static str>)->Result<T,&'static str>{
         let mut valid=self.0.lock().map_err(|_|"Recording publication authorization unavailable")?;
         if !*valid||!self.not_expired(){return Err("Recording publication authorization revoked");}
-        *valid=false; // one-shot terminal commit, even if publication fails
+        *valid=false; // one-shot terminal claim, even if publication fails
+        // The claim is the linearization point. No UI/cover revocation waits
+        // on the worker's filesystem, digest, fsync or manifest readback.
+        drop(valid);
         action()
     }
 }
@@ -2071,6 +2082,7 @@ fn copy_trim_with(ffmpeg: &Path, source: &Path, pinned: Option<fs::File>, range:
     if decodes { Ok(()) } else { Err(i18n::t!("This video can't be played")) }
 }
 
+#[cfg(test)]
 fn export_trim_in(root: &Path, source: &Path, before: TrimSourceStamp, target: &Path,
     render: impl FnOnce(fs::File) -> Result<(), &'static str>) -> Result<PathBuf, &'static str> {
     export_trim_with_publication(root,source,before,target,render,|staged|publish_trim(staged,source,before,target))
@@ -2104,12 +2116,24 @@ fn export_trim_with_publication(root:&Path,source:&Path,before:TrimSourceStamp,t
     }
     publish(staged)
 }
+#[cfg(test)]
 fn publish_trim(staged:tempfile::NamedTempFile,source:&Path,before:TrimSourceStamp,target:&Path)->Result<PathBuf,&'static str>{
+    publish_trim_traced(staged,source,before,target,None)
+}
+fn publish_trim_traced(staged:tempfile::NamedTempFile,source:&Path,before:TrimSourceStamp,target:&Path,
+    trace:Option<&OnceLock<PathBuf>>)->Result<PathBuf,&'static str>{
     if TrimSourceStamp::read(source)?!=before{return Err("Clip source changed before publication");}
+    let stage=TrimSourceStamp::read(staged.path())?;
     // On failure the owned tempfile (including the one in PersistError) unlinks itself;
     // no existing destination is removed to make room for this publication.
-    staged.persist_noclobber(target)
-        .map_err(|_| i18n::t!("Could not publish clip without overwriting media"))?;
+    let persisted=staged.persist_noclobber(target);
+    let same=TrimSourceStamp::read(target).is_ok_and(|out|out.same_file(stage)&&out.len==stage.len&&out.modified==stage.modified);
+    // Persist can leave the final link even when cleanup is unsuccessful. If
+    // this precise staged inode reached its destination, keep that exact path
+    // on the original job. Never infer it from a latest/nearby filename.
+    if same && let Some(trace)=trace{let _=trace.set(target.to_owned());}
+    persisted.map_err(|_|i18n::t!("Could not publish clip without overwriting media"))?;
+    if !same{return Err("Trim published file identity changed");}
     before.checked_output(source, target)
 }
 
@@ -2152,24 +2176,45 @@ fn existing_recording_directory(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn recording_usage(root: &Path) -> io::Result<RecordingUsage> {
+fn saved_recording_name(path:&Path)->bool{
+    is_supported_clip_extension(path) && !path.file_stem().and_then(OsStr::to_str)
+        .is_some_and(|name| name.ends_with(".part") || name.ends_with(".tmp"))
+}
+fn scan_saved_recordings(root: &Path, spend: &mut impl FnMut()->io::Result<()>) -> io::Result<RecordingUsage> {
     let mut usage = RecordingUsage::default();
-    if !existing_recording_directory(root)? { return Ok(usage); }
+    for entry in fs::read_dir(root)? {
+        spend()?;
+        let path = entry?.path();
+        // Count the actual direct finished files, including unindexed files
+        // left after a failed manifest commit. Private dot-stage, .part/.tmp
+        // and the nested ring/work directories are not saved recordings.
+        if !saved_recording_name(&path) { continue; }
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_file() && !meta.file_type().is_symlink() {
+            usage.saved_count = usage.saved_count.checked_add(1).ok_or_else(||io::Error::other("Recording count overflow"))?;
+            usage.saved_bytes = usage.saved_bytes.checked_add(meta.len()).ok_or_else(||io::Error::other("Recording usage overflow"))?;
+        }
+    }
+    Ok(usage)
+}
+
+fn saved_recording_usage(root:&Path)->io::Result<RecordingUsage>{
+    if !existing_recording_directory(root)? { return Ok(RecordingUsage::default()); }
+    let mut left=8192usize;
+    scan_saved_recordings(root,&mut|| {
+        left=left.checked_sub(1).ok_or_else(||io::Error::other("Recording inventory too large"))?;
+        Ok(())
+    })
+}
+
+fn recording_usage(root: &Path) -> io::Result<RecordingUsage> {
+    if !existing_recording_directory(root)? { return Ok(RecordingUsage::default()); }
     let mut budget = 8192usize;
     let mut spend = || {
         budget = budget.checked_sub(1).ok_or_else(|| io::Error::other("Recording inventory too large"))?;
         Ok::<(), io::Error>(())
     };
-    for entry in fs::read_dir(root)? {
-        spend()?;
-        let path = entry?.path();
-        if !is_supported_clip_extension(&path) { continue; }
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.is_file() && !meta.file_type().is_symlink() {
-            usage.saved_count += 1;
-            usage.saved_bytes = usage.saved_bytes.saturating_add(meta.len());
-        }
-    }
+    let mut usage=scan_saved_recordings(root,&mut spend)?;
     let ring_root = root.join(RING_SUBDIR_NAME);
     if existing_recording_directory(&ring_root)? {
         for session in fs::read_dir(&ring_root)? {
@@ -2183,12 +2228,150 @@ fn recording_usage(root: &Path) -> io::Result<RecordingUsage> {
                 if !is_ring_segment_extension(&path) { continue; }
                 let meta = fs::symlink_metadata(&path)?;
                 if meta.is_file() && !meta.file_type().is_symlink() {
-                    usage.ring_bytes = usage.ring_bytes.saturating_add(meta.len());
+                    usage.ring_bytes = usage.ring_bytes.checked_add(meta.len()).ok_or_else(||io::Error::other("Recording ring usage overflow"))?;
                 }
             }
         }
     }
     Ok(usage)
+}
+
+/// Every saved-file publisher uses one worker-only lock keyed by the real
+/// root. No inventory, encoder, digest, or namespace lock is taken by UI.
+#[derive(Clone, Debug)]
+pub(crate) struct PublicationQuota {
+    root: PathBuf,
+    current: Arc<AtomicU64>,
+    admitted_total: u64,
+    admitted_clip: u64,
+}
+
+impl PublicationQuota {
+    fn new(root:PathBuf,current:Arc<AtomicU64>,admitted_total:u64,admitted_clip:u64)->Self{
+        let admitted_total=admitted_total.min(current.load(Ordering::Acquire));
+        Self { root,current,admitted_total,admitted_clip }
+    }
+
+    fn check(&self, used:u64, len:u64)->Result<(),&'static str>{
+        check_publication_budget(used,len,self.admitted_total,self.current.load(Ordering::Acquire),self.admitted_clip)
+    }
+
+    fn publish<T>(&self, root:&Path, staged:&Path, stamp:TrimSourceStamp, target:&Path,
+        permit:&PublicationPermit, source_current:impl Fn()->Result<(),&'static str>,
+        action:impl FnOnce()->Result<T,&'static str>)->Result<T,&'static str>{
+        let identity=publication_root(root)?;
+        if publication_root(&self.root)?!=identity || target.parent()!=Some(root)
+            || !is_supported_clip_extension(target) || staged==target{
+            return Err("Invalid recording publication destination");
+        }
+        let lock=publication_root_lock(identity.lock_key())?;
+        let _serial=lock.lock().map_err(|_|"Recording publication budget unavailable")?;
+        // Locks are acquired only after encoding; both the current budget
+        // and complete on-disk saved set are read under the root lock.
+        if !permit.valid(){return Err("Recording publication authorization revoked");}
+        source_current()?;
+        validate_publication_stage(root,&identity,staged,stamp,target)?;
+        let used=saved_recording_usage(root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
+        self.check(used,stamp.len)?;
+        // Publication may wait behind another export or a slow inventory.
+        // Refresh exact source/stage/root identities and the current limit at
+        // the one-shot boundary. An expired permit cannot claim the gate.
+        source_current()?;
+        validate_publication_stage(root,&identity,staged,stamp,target)?;
+        self.check(used,stamp.len)?;
+        permit.publish(||{
+            // The permit's short claim is finished, not held over I/O. A
+            // budget reduction observed before the physical publication
+            // still rejects the job, with the same original job identity.
+            if !permit.not_expired(){return Err("Recording publication authorization revoked");}
+            source_current()?;
+            // Re-read the actual final-file inventory at the last worker
+            // boundary as well (for example a user could have moved a file
+            // into the library while this job was verifying its source).
+            let final_used=saved_recording_usage(root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
+            validate_publication_stage(root,&identity,staged,stamp,target)?;
+            self.check(final_used,stamp.len)?;
+            if !permit.not_expired(){return Err("Recording publication authorization revoked");}
+            action()
+        })
+    }
+}
+
+fn check_publication_budget(used:u64,len:u64,admitted_total:u64,current:u64,admitted_clip:u64)->Result<(),&'static str>{
+    if len==0 || len>admitted_clip || used.checked_add(len).is_none_or(|total|total>admitted_total.min(current)){
+        return Err("Recording storage limit reached");
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RecordingPublicationRoot {
+    canonical: PathBuf,
+    #[cfg(unix)]
+    device_inode: (u64,u64),
+}
+
+fn publication_root(root:&Path)->Result<RecordingPublicationRoot,&'static str>{
+    const BAD:&str="Invalid recording publication directory";
+    if !existing_recording_directory(root).map_err(|_|BAD)? {return Err(BAD);}
+    let canonical=fs::canonicalize(root).map_err(|_|BAD)?;
+    if !existing_recording_directory(&canonical).map_err(|_|BAD)? {return Err(BAD);}
+    let meta=fs::symlink_metadata(root).map_err(|_|BAD)?;
+    let checked=fs::symlink_metadata(&canonical).map_err(|_|BAD)?;
+    if !meta.is_dir() || !checked.is_dir() || meta.file_type().is_symlink() || checked.file_type().is_symlink(){
+        return Err(BAD);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // The established private root may be below a 0700 parent; reject
+        // an independently writable or foreign directory without chmod.
+        if meta.uid()!=unsafe{libc::geteuid()} || meta.mode()&0o022!=0
+            || (meta.dev(),meta.ino())!=(checked.dev(),checked.ino()){return Err(BAD);}
+        Ok(RecordingPublicationRoot{canonical,device_inode:(meta.dev(),meta.ino())})
+    }
+    #[cfg(not(unix))]
+    {Ok(RecordingPublicationRoot{canonical})}
+}
+
+#[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
+enum RecordingPublicationKey {
+    #[cfg(unix)]
+    Inode(u64,u64),
+    #[cfg(not(unix))]
+    Canonical(PathBuf),
+}
+impl RecordingPublicationRoot {
+    fn lock_key(&self)->RecordingPublicationKey{
+        #[cfg(unix)] {RecordingPublicationKey::Inode(self.device_inode.0,self.device_inode.1)}
+        #[cfg(not(unix))] {RecordingPublicationKey::Canonical(self.canonical.clone())}
+    }
+}
+fn publication_root_lock(root:RecordingPublicationKey)->Result<Arc<Mutex<()>>,&'static str>{
+    type LockBook=std::collections::BTreeMap<RecordingPublicationKey,std::sync::Weak<Mutex<()>>>;
+    static LOCKS:OnceLock<Mutex<LockBook>>=OnceLock::new();
+    let mut locks=LOCKS.get_or_init(||Mutex::new(LockBook::new())).lock().map_err(|_|"Recording publication budget unavailable")?;
+    if let Some(lock)=locks.get(&root).and_then(std::sync::Weak::upgrade){return Ok(lock);}
+    locks.retain(|_,weak|weak.strong_count()>0);
+    let lock=Arc::new(Mutex::new(()));
+    locks.insert(root,Arc::downgrade(&lock));
+    Ok(lock)
+}
+
+fn validate_publication_stage(root:&Path,identity:&RecordingPublicationRoot,staged:&Path,stamp:TrimSourceStamp,target:&Path)
+    ->Result<(),&'static str>{
+    const CHANGED:&str="Recording publication source or destination changed";
+    if &publication_root(root)?!=identity || TrimSourceStamp::read(staged)?!=stamp {return Err(CHANGED);}
+    let canonical=fs::canonicalize(staged).map_err(|_|CHANGED)?;
+    let relative=canonical.strip_prefix(&identity.canonical).map_err(|_|CHANGED)?;
+    // The stage must be in this root's private work namespace, never an
+    // already-visible saved clip that could be double-counted or overwritten.
+    if !relative.components().next().is_some_and(|part|matches!(part,Component::Normal(name) if
+        name.to_str().is_some_and(|s|s.starts_with('.')))){return Err(CHANGED);}
+    match fs::symlink_metadata(target){
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
+        _=>Err("Could not publish clip without overwriting media"),
+    }
 }
 
 #[cfg(target_os="linux")]
@@ -2212,6 +2395,7 @@ pub(crate) struct RecordingManager {
     config: RecordingConfig,
     config_path: Option<PathBuf>,
     recordings_dir: Option<PathBuf>,
+    quota_limit: Arc<AtomicU64>,
     state: RecordingState,
     active_output: Option<PathBuf>,
     active_staging: Option<PathBuf>,
@@ -2298,6 +2482,7 @@ impl RecordingManager {
         let config_path = default_config_path();
         let recordings_dir = default_recordings_dir();
         let config = config_path.as_deref().map(load_config_from).unwrap_or_default();
+        let quota_limit=Arc::new(AtomicU64::new(config.max_storage_bytes()));
         // Restore the preference, not permission to capture. Probe status is
         // projected from the refreshable cache rather than latched on startup.
         let state = RecordingState::Idle;
@@ -2305,6 +2490,7 @@ impl RecordingManager {
             config,
             config_path,
             recordings_dir,
+            quota_limit,
             state,
             active_output: None,
             active_staging: None,
@@ -2340,6 +2526,7 @@ impl RecordingManager {
         backend_override: BackendCaps,
     ) -> Self {
         let config = load_config_from(&config_path);
+        let quota_limit=Arc::new(AtomicU64::new(config.max_storage_bytes()));
         let state = if backend_override.recorder.is_none() {
             RecordingState::Unavailable {
                 reason: backend_override.unavailable_reason_text(),
@@ -2351,6 +2538,7 @@ impl RecordingManager {
             config,
             config_path: Some(config_path),
             recordings_dir: Some(recordings_dir),
+            quota_limit,
             state,
             active_output: None,
             active_staging: None,
@@ -2577,6 +2765,7 @@ impl RecordingManager {
         if self.capture_scope.is_some() || self.manual_recording() || self.background_armed { return Err("Recording is busy"); }
 
         let grant=CaptureGrant::new(observed.clone(),*seen);
+        grant.limit_storage_ceiling(self.config.max_storage_bytes());
         self.clear_sealed_replay();
         self.capture_scope=Some(scope.clone()); self.consent=Some(grant.clone()); Ok(grant)
     }
@@ -2893,6 +3082,28 @@ impl RecordingManager {
     }
 
     /// Return the active recording configuration.
+    fn publication_quota(&self,root:&Path,admitted:u64,clip:u64)->PublicationQuota{
+        PublicationQuota::new(root.to_owned(),self.quota_limit.clone(),admitted.min(self.config.max_storage_bytes()),clip)
+    }
+
+    /// Nonblocking trim admission snapshot. A cold manager is resolved by the
+    /// export worker before reading the source; a contended manager is busy.
+    pub(crate) fn try_trim_quota(root:&Path)->Result<Option<PublicationQuota>,&'static str>{
+        let Some(global)=Self::try_global() else{return Ok(None);};
+        let manager=global.try_lock().map_err(|_|"Recording is busy")?;
+        if manager.recordings_dir.as_deref()!=Some(root){return Err("Recording directory changed");}
+        Ok(Some(manager.publication_quota(root,manager.config.max_storage_bytes(),u64::MAX)))
+    }
+
+    pub(crate) fn resolve_trim_quota(root:&Path,admission:Option<PublicationQuota>)->Result<PublicationQuota,&'static str>{
+        if let Some(quota)=admission{return Ok(quota);}
+        // A cold gallery has no live config snapshot. Initialize on the
+        // blocking worker, then capture the configured original ceiling.
+        let manager=Self::global().lock().map_err(|_|"Recording quota unavailable")?;
+        if manager.recordings_dir.as_deref()!=Some(root){return Err("Recording directory changed");}
+        Ok(manager.publication_quota(root,manager.config.max_storage_bytes(),u64::MAX))
+    }
+
     pub(crate) fn config(&self) -> &RecordingConfig {
         &self.config
     }
@@ -2905,6 +3116,9 @@ impl RecordingManager {
         // Persistence failure must not change preference or capture lifecycle.
         let path = self.config_path.as_ref().ok_or_else(|| io::Error::other("Recording configuration path unavailable"))?;
         save_config_to(path, &clamped)?;
+        // The worker checks this shared current preference immediately before
+        // the one-shot publication. The UI never takes a root publication lock.
+        self.quota_limit.store(clamped.max_storage_bytes(),Ordering::Release);
         // A disk preference does not grant a new capture session. Selecting
         // Background arms only this current process; the dedicated explicit
         // start action is available after a cold launch.
@@ -2925,8 +3139,12 @@ impl RecordingManager {
             if clamped.max_storage_bytes()<self.config.max_storage_bytes(){
                 self.clear_sealed_replay();
                 if let Some(g)=&self.consent {
-                    let left=self.recordings_dir.as_deref().and_then(|root|recording_usage(root).ok())
+                    // A slow inventory never runs under the UI manager lock.
+                    // Unknown usage is conservatively no new capture budget;
+                    // actual saved bytes are checked by the publisher.
+                    let left=self.recording_usage_snapshot().and_then(Result::ok)
                         .map_or(0,|usage|clamped.max_storage_bytes().saturating_sub(usage.saved_bytes));
+                    g.limit_storage_ceiling(clamped.max_storage_bytes());
                     g.set_budget(left);
                 }
             }
@@ -3281,7 +3499,9 @@ impl RecordingManager {
         let requested_app_id = match self.state { RecordingState::Recording { app_id, .. } => app_id, _ => None };
         let receipt_scope=self.capture_scope.take();
         #[cfg(target_os="linux")]
-        let admitted_budget=self.consent.as_ref().map_or(u64::MAX,CaptureGrant::budget);
+        let admitted_budget=self.consent.as_ref().map_or(0,CaptureGrant::budget);
+        #[cfg(target_os="linux")]
+        let admitted_total=self.consent.as_ref().map_or(0,CaptureGrant::storage_ceiling);
         if let Some(g)=self.consent.take(){g.revoke();}
         self.state = RecordingState::Saving;
 
@@ -3290,7 +3510,8 @@ impl RecordingManager {
         let capture_dir = Arc::new(Mutex::new(self.capture_dir.take()));
         let worker_dir=capture_dir.clone();
         let recordings_dir = self.recordings_dir.clone();
-        let max_bytes = self.config.max_storage_bytes();
+        #[cfg(target_os="linux")]
+        let quota=recordings_dir.as_deref().map(|root|self.publication_quota(root,admitted_total,admitted_budget));
         let ffmpeg = self.ffmpeg_for_finalization();
         let async_save = Arc::clone(&self.async_save);
         #[cfg(target_os = "linux")]
@@ -3324,31 +3545,29 @@ impl RecordingManager {
                     staging,
                     output,
                     recordings_dir,
-                    max_bytes,
                     ffmpeg,
-                    &permit,worker_scope.as_ref(),job_id,admitted_budget,
+                    &permit,worker_scope.as_ref(),job_id,quota,
                 );
                 #[cfg(not(target_os = "linux"))]
                 let result = {
-                    let _ = (staging, recordings_dir, max_bytes, ffmpeg);
+                    let _ = (staging, recordings_dir, ffmpeg);
                     let _=output;
                     Err("Recording encoder unavailable on this device")
                 };
                 let (result,ms,recovery)=match result{
                     #[cfg(target_os="linux")]
-                    Ok((path,ms))=>{
-                        // Drop the staging link before taking the final ctime.
+                    Ok(clip)=>{
+                        // A successfully linked MP4 or fallback MKV remains a
+                        // real budget entry even if indexing/cleanup failed.
                         drop(staging_lease);
-                        // Commit already created a same-owner manifest under its
-                        // one-shot permit; verify again after the staging link drops.
-                        let indexed=worker_scope.as_ref().and_then(|scope|
-                            path.parent().and_then(|root|read_published_asset(root,scope.account,job_id)));
-                        if indexed.is_some(){(Ok(Some(path)),Some(ms),None)}
-                        else{(Err("Recording asset index could not be committed; decoded file retained"),None,Some(path))}
+                        checked_saved_result(clip,worker_scope.as_ref(),job_id)
                     }
                     #[cfg(not(target_os="linux"))]
                     Ok((path,ms))=>(Ok(Some(path)),Some(ms),None),
-                    Err(e)=>(Err(e),None,if allow_publish && permit.valid(){preserve_capture_dir(staging_lease)}else{None}),
+                    Err(e)=>(Err(e),None,if allow_publish && (permit.valid()
+                        || (e=="Recording storage limit reached" && permit.not_expired())){
+                        preserve_capture_dir(staging_lease)
+                    }else{None}),
                 };
                 record_scoped_save_receipt(&async_save,job_id,requested_app_id,receipt_path,worker_scope,result,ms,recovery);
             });
@@ -3444,6 +3663,8 @@ impl RecordingManager {
                 self.observe_running_scope(None);return Err("No current manual recording to stop");
             }
             let remaining=self.consent.as_ref().map_or(0,CaptureGrant::budget);
+            let storage_ceiling=self.consent.as_ref().map_or(0,CaptureGrant::storage_ceiling)
+                .min(self.config.max_storage_bytes());
             if !self.consent.as_ref().is_some_and(CaptureGrant::fence_ordinary_cover){
                 self.observe_running_scope(None);return Err("Manual recording authorization expired");
             }
@@ -3466,7 +3687,7 @@ impl RecordingManager {
             let ticket=next_recording_save_job();let expires=Instant::now()+Duration::from_secs(20);
             self.covered=Some(CoveredRecordingScope { scope:scope.clone(), expires, background_replay:false });
             self.sealed_manual=Some(SealedManual{scope:scope.clone(),ticket,expires,directory,
-                staging,output,expected_audio,max_bytes:self.config.max_storage_bytes(),remaining,closed});
+                staging,output,expected_audio,max_bytes:storage_ceiling,remaining,closed});
             Ok(ticket)
         }
     }
@@ -3494,6 +3715,8 @@ impl RecordingManager {
                 None => Some(checked_backend_discovery()?.tools.paths()?.0.to_owned()),
             };
             let frozen=self.sealed_manual.take().ok_or("Manual recording was already consumed")?;
+            let quota=self.publication_quota(&root,frozen.max_bytes,frozen.remaining);
+            let recovery_lease=frozen.directory.clone();
             let permit=PublicationPermit::through(Some(frozen.expires));
             let admission=RecordingSaveAdmission{scope:scope.clone(),job_id:ticket,expected_path:frozen.output.clone()};
             let shared=self.async_save.clone();
@@ -3503,22 +3726,28 @@ impl RecordingManager {
             }
             let save_scope=scope.clone();let expected=admission.expected_path.clone();
             let spawned=std::thread::Builder::new().name("aurora-rec-cover-save".into()).spawn(move||{
-                let _dir=frozen.directory;
+                let source_lease=frozen.directory;
                 let result=(||{
                     let stamp=frozen.closed.join().map_err(|_|"Recording close worker failed")??;
                     if stamp!=TrimSourceStamp::read(&frozen.staging)?||stamp.len>frozen.remaining{
                         return Err("Sealed recording source changed");
                     }
                     publish_closed_manual(Some(frozen.expected_audio),Some(frozen.staging),Some(frozen.output),
-                        Some(root),frozen.max_bytes,ffmpeg,&permit,Some(&save_scope),ticket,Some(stamp),frozen.remaining)
+                        Some(root),ffmpeg,&permit,Some(&save_scope),ticket,Some(stamp),Some(quota))
                 })();
-                let ms=result.as_ref().ok().map(|(_,ms)|*ms);
+                let (path,ms,recovery)=match result {
+                    Ok(clip)=>{drop(source_lease);checked_saved_result(clip,Some(&save_scope),ticket)}
+                    Err(reason)=>(Err(reason),None,if permit.valid()
+                        || (reason=="Recording storage limit reached" && permit.not_expired()){
+                        preserve_capture_dir(Some(source_lease))
+                    }else{None}),
+                };
                 record_scoped_save_receipt(&shared,ticket,Some(save_scope.app_id),Some(expected),
-                    Some(save_scope),result.map(|(path,_)|Some(path)),ms,None);
+                    Some(save_scope),path,ms,recovery);
             });
             if spawned.is_err(){
                 record_scoped_save_receipt(&self.async_save,ticket,Some(scope.app_id),Some(admission.expected_path.clone()),
-                    Some(scope.clone()),Err("Could not start recording save"),None,None);
+                    Some(scope.clone()),Err("Could not start recording save"),None,preserve_capture_dir(Some(recovery_lease)));
                 return Err("Could not start recording save");
             }
             self.state=RecordingState::Saving;Ok(admission)
@@ -3545,9 +3774,12 @@ impl RecordingManager {
         let Some(RecorderBackend::NativeGameCaptureFfmpeg{ffmpeg,encoder})=caps.recorder
             else{return Err("Scoped clip export requires the native recording backend");};
         let dir=self.recordings_dir.clone().ok_or(unavailable_reason())?;
-        if recording_usage(&dir).map_err(|_|"Unable to read recording usage")?.saved_bytes>=self.config.max_storage_bytes(){
-            return Err("Recording storage limit reached");
-        }
+        let grant=self.consent.as_ref().filter(|grant| &grant.scope==scope)
+            .ok_or("Recording scope changed or expired")?;
+        let quota=self.publication_quota(&dir,grant.storage_ceiling(),grant.budget());
+        // No disk inventory on the admission/UI lane. The worker checks
+        // available capacity before encoding and the exact size at publish.
+        if quota.admitted_clip==0{return Err("Recording storage limit reached");}
         let expected=unique_clip_path(&dir,"aurora_replay",scope.app_id,now_unix_secs());
         let job_id=next_recording_save_job();
         let admission=RecordingSaveAdmission{job_id,expected_path:expected.clone(),scope:scope.clone()};
@@ -3568,13 +3800,11 @@ impl RecordingManager {
             let ready = probe_media_tool(&ffmpeg).map_err(|e| e.reason(false))
                 .and_then(|_| probe_media_tool(&probe).map_err(|e| e.reason(true)));
             let (result,recovery) = match ready {
-                Ok(()) => export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id),
+                Ok(()) => export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id,&quota),
                 Err(reason) => (Err(reason), None),
             };
             let (path,ms,recovery)=match result{
-                Ok((p,ms)) if read_published_asset(&dir,worker_scope.account,job_id).is_some()
-                    =>(Ok(Some(p)),Some(ms),None),
-                Ok((p,_))=>(Err("Replay asset index could not be committed; decoded file retained"),None,Some(p)),
+                Ok(clip)=>checked_saved_result(clip,Some(&worker_scope),job_id),
                 Err(e)=>(Err(e),None,recovery),
             };
             record_scoped_save_receipt(&worker_shared,job_id,Some(worker_scope.app_id),
@@ -3688,6 +3918,7 @@ impl RecordingManager {
     /// Stream-copy a measured half-open time range without rewriting the source.
     /// Strictly rejects invalid ranges (`start >= end`), symlink traversal, and
     /// non-regular files. Never modifies `source` or any Steam VDF.
+    #[cfg(test)]
     pub(crate) fn trim_clip_local(
         source: &Path,
         range: ClipTrimRange,
@@ -3700,20 +3931,23 @@ impl RecordingManager {
         }
         Self::trim_clip_local_checked(source,TrimSourceStamp::read(source)?,range)
     }
+    #[cfg(test)]
     pub(crate) fn trim_clip_local_checked(source:&Path, expected:TrimSourceStamp, range:ClipTrimRange)->Result<PathBuf,&'static str>{
         Self::trim_clip_inner(source,expected,range,None,||true)
     }
     #[cfg(target_os="linux")]
     pub(crate) fn trim_clip_owned(source:&Path,expected:TrimSourceStamp,range:ClipTrimRange,asset:&RecordingAssetReceipt,
-        job_id:u64,permit:&PublicationPermit,cancelled:&AtomicBool)->Result<PathBuf,&'static str>{
-        if cancelled.load(Ordering::Acquire)||!permit.valid()||asset.path!=source||asset.stamp!=expected{
+        job_id:u64,permit:&PublicationPermit,cancelled:&AtomicBool,quota:&PublicationQuota,
+        published:&OnceLock<PathBuf>)->Result<PathBuf,&'static str>{
+        if cancelled.load(Ordering::Acquire)||!permit.valid()||asset.path!=source||asset.stamp!=expected
+            || !asset.scope.valid() || job_id==0 || job_id==asset.job_id{
             return Err("Recording source authorization changed");
         }
-        Self::trim_clip_inner(source,expected,range,Some((asset,job_id,permit)),||
+        Self::trim_clip_inner(source,expected,range,Some((asset,job_id,permit,quota,published)),||
             !cancelled.load(Ordering::Acquire)&&permit.not_expired())
     }
     fn trim_clip_inner(source:&Path,expected:TrimSourceStamp,range:ClipTrimRange,
-        owner:Option<(&RecordingAssetReceipt,u64,&PublicationPermit)>,
+        owner:Option<(&RecordingAssetReceipt,u64,&PublicationPermit,&PublicationQuota,&OnceLock<PathBuf>)>,
         current:impl Fn()->bool)->Result<PathBuf,&'static str>{
         if !range.is_valid() {
             return Err(i18n::t!("Trim start must be earlier than trim end"));
@@ -3725,11 +3959,13 @@ impl RecordingManager {
         if before!=expected{return Err(i18n::t!("Clip source changed before export"));}
         if !current() { return Err("Recording source authorization changed"); }
         #[cfg(target_os="linux")]
-        let mut original = if let Some((asset,_,permit))=owner {
+        let mut original = if let Some((asset,_,permit,quota,_))=owner {
             const CHANGED: &str = "Recording source authorization changed";
             if !permit.valid() || read_published_asset(&root,asset.scope.account,asset.job_id).as_ref()!=Some(asset) {
                 return Err(CHANGED);
             }
+            let used=saved_recording_usage(&root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
+            quota.check(used,1)?;
             let mut file=open_trim_asset(asset).map_err(|_|CHANGED)?;
             if digest_open_asset(&mut file,&validated,before,&current).ok().as_deref()!=Some(asset.sha256.as_str()){
                 return Err(CHANGED);
@@ -3765,7 +4001,7 @@ impl RecordingManager {
         if !current() { return Err("Recording source authorization changed"); }
         let out_path = trimmed_output_path(&root, &validated, range)?;
         #[cfg(target_os="linux")]
-        if let Some((asset,job,permit))=owner {
+        if let Some((asset,job,permit,quota,published))=owner {
             const CHANGED: &str = "Recording source authorization changed";
             use std::io::{Seek,SeekFrom};
             if !current() || !permit.valid(){return Err(CHANGED);}
@@ -3782,19 +4018,30 @@ impl RecordingManager {
                 if digest_open_asset(&mut pinned,&validated,before,&current).ok().as_deref()!=Some(asset.sha256.as_str()) {
                     return Err(CHANGED);
                 }
-                permit.publish(||{
-                    if !current() || !trim_asset_metadata_matches(&pinned, before)
+                let path=stage.path().to_owned();
+                let stamp=TrimSourceStamp::read(&path)?;
+                let source_current=|| {
+                    if !current() || !trim_asset_metadata_matches(&pinned,before)
                         || read_published_asset(&root,asset.scope.account,asset.job_id).as_ref()!=Some(asset)
                     {return Err(CHANGED);}
-                    let path=publish_trim(stage,&validated,before,&out_path)?;
-                    persist_published_asset(&root,&asset.scope,job,&path,measured).map_err(|_|"Trim asset index could not be committed")?;
+                    Ok(())
+                };
+                quota.publish(&root,&path,stamp,&out_path,permit,source_current,||{
+                    if !current() {return Err(CHANGED);}
+                    let path=publish_trim_traced(stage,&validated,before,&out_path,Some(published))?;
+                    persist_published_asset(&root,&asset.scope,job,&path,measured).map_err(|_|"Trim asset index could not be committed; decoded file retained")?;
                     Ok(path)
                 })
             });
         }
         let _=(owner,current);
-        let render=|output|copy_trim_with(ffmpeg,&validated,None,range,output);
-        export_trim_in(&root,&validated,before,&out_path,render)
+        #[cfg(test)]
+        {
+            let render=|output|copy_trim_with(ffmpeg,&validated,None,range,output);
+            export_trim_in(&root,&validated,before,&out_path,render)
+        }
+        #[cfg(not(test))]
+        { Err("Recording source authorization unavailable") }
     }
 }
 
@@ -4214,8 +4461,9 @@ fn replay_microseconds_text(us:u64)->String{format!("{}.{:06}",us/1_000_000,us%1
 
 #[cfg(target_os="linux")]
 fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayReadLease,
-    directory:Arc<tempfile::TempDir>,root:&Path,target:&Path,permit:&PublicationPermit,scope:&RecordingScope,job_id:u64)
-->(Result<(PathBuf,u64),&'static str>,Option<PathBuf>){
+    directory:Arc<tempfile::TempDir>,root:&Path,target:&Path,permit:&PublicationPermit,scope:&RecordingScope,job_id:u64,
+    quota:&PublicationQuota)
+->(Result<PublishedClip,&'static str>,Option<PathBuf>){
     use std::io::Write;
     if target.parent()!=Some(root)||!is_supported_clip_extension(target){return (Err("Invalid replay destination"),None);}
     if ensure_safe_directory(root).is_err(){return (Err("Invalid replay directory"),None);}
@@ -4223,7 +4471,9 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
     let mut copied=false;
     let result=(||{
         let current=||permit.valid();
-        if !current(){return Err("Recording publication authorization revoked");}
+        if !current() || !scope.valid() || job_id==0{return Err("Recording publication authorization revoked");}
+        let used=saved_recording_usage(root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
+        quota.check(used,1)?; // early worker hint only; final size is authoritative
         let selected=read.wait_closed()?;
         let begin=read.begin;let length=read.end.checked_sub(begin).ok_or("Invalid replay interval")?;
         let offset=begin.checked_sub(selected.first().ok_or("No closed replay fragments")?.start_ms).ok_or("Invalid replay start")?;
@@ -4295,57 +4545,83 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         if !tail_output_duration_ok(measured,length){return Err("Replay output duration differs from requested captured interval");}
         if encoded_game_audio(probe,&stage)!=audio{return Err("Replay audio did not survive export");}
         fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
-        permit.publish(||{
-            // Atomic no-clobber publication drops the staging name first, so
-            // the manifest captures the final inode/ctime and not a temp link.
-            persist_stage_noclobber(&stage,target)?;
-            persist_published_asset(root,scope,job_id,target,measured).map_err(|_|"Replay asset index could not be committed")?;
-            Ok((target.to_owned(),measured))
-        })
+        let stamp=TrimSourceStamp::read(&stage)?;
+        quota.publish(root,&stage,stamp,target,permit,|| {
+            if !permit.not_expired() || !scope.valid() || job_id==0{return Err("Recording publication authorization revoked");}
+            Ok(())
+        },||publish_finished_clip(root,&stage,stamp,target,measured,scope,job_id,permit))
     })();
     let recovery=if result.is_err()&&copied{Some(work.keep())}else{None};
     (result,recovery)
 }
 
 #[cfg(target_os="linux")]
-fn persist_stage_noclobber(stage:&Path,target:&Path)->Result<(),&'static str>{
+#[derive(Debug)]
+struct PublishedClip { path:PathBuf, duration_ms:u64, indexed:bool }
+
+#[cfg(target_os="linux")]
+fn publish_finished_clip(root:&Path,stage:&Path,stamp:TrimSourceStamp,target:&Path,ms:u64,scope:&RecordingScope,job:u64,permit:&PublicationPermit)
+    ->Result<PublishedClip,&'static str>{
+    if !scope.valid() || job==0 || ms==0 || TrimSourceStamp::read(stage)?!=stamp || !permit.not_expired() {
+        return Err("Recording publication authorization or staged file changed");
+    }
+    // Never delete a final destination. Once link succeeds the file exists
+    // and occupies the shared quota, irrespective of manifest or cleanup.
     fs::hard_link(stage,target).map_err(|_|"Could not publish clip without overwriting media")?;
-    fs::remove_file(stage).map_err(|_|"Could not finalize private staging link")?;
-    Ok(())
+    let unlinked=fs::remove_file(stage).is_ok(); // existing private staging-link cleanup only
+    let same=TrimSourceStamp::read(target).is_ok_and(|final_stamp|
+        final_stamp.same_file(stamp)&&final_stamp.len==stamp.len&&final_stamp.modified==stamp.modified);
+    let indexed=unlinked && same && persist_published_asset(root,scope,job,target,ms).is_ok();
+    Ok(PublishedClip {path:target.to_owned(),duration_ms:ms,indexed})
+}
+
+#[cfg(target_os="linux")]
+fn checked_saved_result(clip:PublishedClip,scope:Option<&RecordingScope>,job:u64)
+    ->(Result<Option<PathBuf>,&'static str>,Option<u64>,Option<PathBuf>){
+    let indexed=clip.indexed && scope.is_some_and(|scope|
+        clip.path.parent().and_then(|root|read_published_asset(root,scope.account,job))
+            .is_some_and(|asset|&asset.scope==scope&&asset.job_id==job&&asset.path==clip.path
+                &&asset.duration_ms==clip.duration_ms));
+    if indexed {(Ok(Some(clip.path)),Some(clip.duration_ms),None)}
+    else {(Err("Recording asset index could not be committed; decoded file retained"),None,Some(clip.path))}
 }
 #[cfg(all(test,target_os="linux"))]
 fn finalize_manual_recording_worker(
     child:Option<Capture>,staging:Option<PathBuf>,output:Option<PathBuf>,recordings_dir:Option<PathBuf>,max_bytes:u64,ffmpeg:Option<PathBuf>,
 )->Result<(PathBuf,u64),&'static str>{
-    finalize_manual_recording_with_permit(child,staging,output,recordings_dir,max_bytes,ffmpeg,&PublicationPermit::new(),None,0,u64::MAX)
+    let quota=recordings_dir.as_ref().map(|root|PublicationQuota::new(root.clone(),Arc::new(AtomicU64::new(max_bytes)),max_bytes,u64::MAX));
+    finalize_manual_recording_with_permit(child,staging,output,recordings_dir,ffmpeg,&PublicationPermit::new(),None,0,quota)
+        .map(|clip|(clip.path,clip.duration_ms))
 }
 #[cfg(target_os = "linux")]
 fn finalize_manual_recording_with_permit(
     mut child:Option<Capture>,staging:Option<PathBuf>,output:Option<PathBuf>,
-    recordings_dir:Option<PathBuf>,max_bytes:u64,ffmpeg:Option<PathBuf>,
-    permit:&PublicationPermit,scope:Option<&RecordingScope>,job_id:u64,admitted_budget:u64,
-)->Result<(PathBuf,u64),&'static str>{
+    recordings_dir:Option<PathBuf>,ffmpeg:Option<PathBuf>,
+    permit:&PublicationPermit,scope:Option<&RecordingScope>,job_id:u64,quota:Option<PublicationQuota>,
+)->Result<PublishedClip,&'static str>{
     let expected_audio=child.as_ref().map(Capture::audio_expected);
     if let Some(proc)=child.as_mut() && !proc.finish(){return Err("Recording encoder could not finalize the stream");}
-    publish_closed_manual(expected_audio,staging,output,recordings_dir,max_bytes,ffmpeg,permit,scope,job_id,None,admitted_budget)
+    publish_closed_manual(expected_audio,staging,output,recordings_dir,ffmpeg,permit,scope,job_id,None,quota)
 }
 #[cfg(target_os="linux")]
 fn publish_closed_manual(expected_audio:Option<bool>,staging:Option<PathBuf>,output:Option<PathBuf>,
-    recordings_dir:Option<PathBuf>,max_bytes:u64,ffmpeg:Option<PathBuf>,permit:&PublicationPermit,
-    scope:Option<&RecordingScope>,job_id:u64,frozen_stamp:Option<TrimSourceStamp>,admitted_budget:u64,
-)->Result<(PathBuf,u64),&'static str>{
+    recordings_dir:Option<PathBuf>,ffmpeg:Option<PathBuf>,permit:&PublicationPermit,
+    scope:Option<&RecordingScope>,job_id:u64,frozen_stamp:Option<TrimSourceStamp>,quota:Option<PublicationQuota>,
+)->Result<PublishedClip,&'static str>{
     if !permit.valid(){return Err("Recording publication authorization revoked");}
     let (Some(part),Some(out),Some(root))=(staging,output,recordings_dir) else{return Err("Recording produced no video data");};
     if !is_valid_non_empty_file(&part){return Err("Recording produced no video data");}
     if out.parent()!=Some(root.as_path())||!is_supported_clip_extension(&out){return Err("Invalid recording destination");}
     let ffmpeg=ffmpeg.ok_or("Recording verification requires ffmpeg")?;
     let probe=find_executable_in_path("ffprobe").ok_or("Recording verification requires ffprobe")?;
+    let scope=scope.filter(|scope|scope.valid()&&job_id!=0).ok_or("Recording publication authorization unavailable")?;
+    let quota=quota.ok_or("Recording quota unavailable")?;
     let stamp=TrimSourceStamp::read(&part)?;
     if frozen_stamp.is_some_and(|frozen|frozen!=stamp){return Err("Sealed recording source changed");}
-    if stamp.len>admitted_budget{return Err("Recording exceeded its authorized budget");}
-    let check_budget=|candidate:&Path|->Result<(),&'static str>{
-        let used=recording_usage(&root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
-        if TrimSourceStamp::read(candidate)?.len>max_bytes.saturating_sub(used).min(admitted_budget){return Err("Recording storage limit reached");}
+    if stamp.len>quota.admitted_clip{return Err("Recording exceeded its authorized budget");}
+    let source_current=|| {
+        if !permit.not_expired() || TrimSourceStamp::read(&part)?!=stamp
+            || !scope.valid() || job_id==0 {return Err("Recording publication authorization or source changed");}
         Ok(())
     };
     let raw_ms=verified_video(&ffmpeg,&probe,&part).ok_or("Recording source could not be decoded")?;
@@ -4360,26 +4636,22 @@ fn publish_closed_manual(expected_audio:Option<bool>,staging:Option<PathBuf>,out
     if remux && encoded_game_audio(&probe,&tmp)==Some(source_audio)
         && let Some(ms)=verified_video(&ffmpeg,&probe,&tmp).filter(|d|tail_output_duration_ok(*d,raw_ms))
         && fs::File::open(&tmp).and_then(|f|f.sync_all()).is_ok(){
-        return permit.publish(||{
-            check_budget(&tmp)?;persist_stage_noclobber(&tmp,&out)?;
-            if let Some(scope)=scope{persist_published_asset(&root,scope,job_id,&out,ms).map_err(|_|"Recording asset index could not be committed")?;}
-            Ok((out,ms))
-        });
+        let candidate=TrimSourceStamp::read(&tmp)?;
+        return quota.publish(&root,&tmp,candidate,&out,permit,source_current,
+            ||publish_finished_clip(&root,&tmp,candidate,&out,ms,scope,job_id,permit));
     }
     // Preserve only a decoded complete raw Matroska source, never overwrite
     // either existing destination. On dual failure caller pins private source.
     let fallback=out.with_extension("mkv");
     if TrimSourceStamp::read(&part)?!=stamp{return Err("Recording source changed during export");}
     fs::File::open(&part).and_then(|f|f.sync_all()).map_err(|_|"Recording writeback failed")?;
-    permit.publish(||{
-        check_budget(&part)?;persist_stage_noclobber(&part,&fallback)?;
-        if let Some(scope)=scope{persist_published_asset(&root,scope,job_id,&fallback,raw_ms).map_err(|_|"Recording asset index could not be committed")?;}
-        Ok((fallback,raw_ms))
-    })
+    quota.publish(&root,&part,stamp,&fallback,permit,source_current,
+        ||publish_finished_clip(&root,&part,stamp,&fallback,raw_ms,scope,job_id,permit))
 }
 
 /// Only a complete checked container is published. All snapshots, lists and partial
 /// mux output live on the destination volume and are removed together on every return.
+#[cfg(test)]
 fn publish_replay_in(
     root: &Path, target: &Path, duration_secs: u32,
     render: impl FnOnce(&Path, &Path) -> Result<(), &'static str>,
@@ -4489,7 +4761,7 @@ fn export_recent_clip_worker(
     })?;
     // A published replay is not disposable ring data. Never prune saved media here.
     let _ = max_bytes;
-    if !is_valid_non_empty_file(out_path) { return Err("Exported clip exceeded the storage quota and was removed"); }
+    if !is_valid_non_empty_file(out_path) { return Err("Exported clip could not be confirmed"); }
     Ok(out_path.to_path_buf())
 }
 
@@ -4869,6 +5141,100 @@ mod tests {
         assert_eq!(mgr.config(),&prefs);
         assert_eq!(load_config_from(&path),prefs);
         assert!(!dir.path().join("recordings").exists());
+    }
+
+    #[test]
+    fn w31_saved_publication_exact_quota_bounds_and_lowered_or_revoked_admission() {
+        assert!(check_publication_budget(99,2,100,100,u64::MAX).is_err()); // one byte remains
+        assert!(check_publication_budget(99,1,100,100,u64::MAX).is_ok());
+        assert!(check_publication_budget(0,0,100,100,u64::MAX).is_err());
+        assert!(check_publication_budget(u64::MAX,1,u64::MAX,u64::MAX,u64::MAX).is_err());
+        assert!(check_publication_budget(0,5,100,100,4).is_err()); // captured original clip cap
+        let current=Arc::new(AtomicU64::new(100));
+        let quota=PublicationQuota::new(PathBuf::from("memory-only"),current.clone(),100,90);
+        assert!(quota.check(90,8).is_ok());
+        current.store(95,Ordering::Release); // changed while export was underway
+        assert!(quota.check(90,8).is_err());
+        current.store(200,Ordering::Release); // no loosen of original grant
+        assert!(quota.check(90,11).is_err());
+        assert!(quota.check(90,10).is_ok());
+        let permit=PublicationPermit::new();
+        let result=permit.publish(||{
+            permit.revoke(); // already claimed but no physical link yet
+            assert!(!permit.not_expired());
+            Err::<(),_>("Recording publication authorization revoked")
+        });
+        assert!(result.is_err());
+        assert!(!permit.valid());
+    }
+
+    #[test]
+    fn w31_two_same_root_jobs_cannot_each_spend_the_same_remaining_bytes() {
+        let root=RecordingPublicationRoot{canonical:PathBuf::from("memory-only-root"),
+            #[cfg(unix)] device_inode:(901,902)};
+        #[cfg(unix)]
+        {
+            let alias=RecordingPublicationRoot{canonical:PathBuf::from("memory-only-alias"),device_inode:(901,902)};
+            assert!(Arc::ptr_eq(&publication_root_lock(root.lock_key()).unwrap(),
+                &publication_root_lock(alias.lock_key()).unwrap()));
+        }
+        let gate=publication_root_lock(root.lock_key()).unwrap();
+        let same=publication_root_lock(root.lock_key()).unwrap();
+        assert!(Arc::ptr_eq(&gate,&same));
+        let published=AtomicU64::new(90); // includes the trim original; no private stage
+        let budget=Arc::new(AtomicU64::new(100));
+        let barrier=std::sync::Barrier::new(2);
+        let successes=AtomicU64::new(0);
+        std::thread::scope(|threads| {
+            for lock in [gate,same] {
+                let budget=budget.clone();
+                let (published,barrier,successes)=(&published,&barrier,&successes);
+                threads.spawn(move||{
+                    let admission=PublicationQuota::new(PathBuf::from("memory-only-root"),budget,100,100);
+                    let permit=PublicationPermit::new();
+                    barrier.wait();
+                    let _serial=lock.lock().unwrap();
+                    let used=published.load(Ordering::Acquire);
+                    if admission.check(used,6).is_ok() {
+                        permit.publish(||{published.store(used+6,Ordering::Release);
+                            successes.fetch_add(1,Ordering::AcqRel);Ok(())}).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(successes.load(Ordering::Acquire),1);
+        assert_eq!(published.load(Ordering::Acquire),96);
+        assert!(check_publication_budget(96,5,100,100,100).is_err());
+        assert!(check_publication_budget(96,4,100,100,100).is_ok());
+    }
+
+    #[test]
+    fn w31_private_stage_names_are_not_saved_budget_and_unindexed_final_name_is() {
+        for name in [".capture.mkv",".trim-000.tmp","clip.part.mkv","clip.tmp.mp4","ring_100_001.ts"]{
+            assert!(!saved_recording_name(Path::new(name)));
+        }
+        for name in ["aurora_clip_1.mp4","aurora_clip_1.mkv","aurora_replay_2.mp4","aurora_clip_1-trim.mp4"]{
+            assert!(saved_recording_name(Path::new(name)));
+        }
+        // In-memory simulation: the direct final link counts on its own
+        // regardless of an unconfirmed index; the stage never adds twice.
+        let used=70;
+        let staged=30;
+        assert!(check_publication_budget(used,staged,100,100,100).is_ok());
+        assert!(check_publication_budget(used+staged,1,100,100,100).is_err());
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn w31_real_link_but_failed_index_retains_exact_original_job_path_not_success() {
+        let owner=RecordingScope{account:9,app_id:11,session:13,output:"fixture".into()};
+        for name in ["fixture.mp4","fixture.mkv"]{
+            let path=PathBuf::from(name); // memory only: index flag false short-circuits filesystem
+            let (result,duration,recovery)=checked_saved_result(PublishedClip{path:path.clone(),duration_ms:500,indexed:false},Some(&owner),77);
+            assert!(result.is_err());
+            assert_eq!(duration,None);
+            assert_eq!(recovery,Some(path));
+        }
     }
 
     #[test]

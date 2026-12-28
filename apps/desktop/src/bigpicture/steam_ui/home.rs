@@ -4525,6 +4525,28 @@ fn draw_home_friend_activity(
         w::font_medium(18.0*s), Color32::WHITE, width);
     let mut y = heading_y + 32.0 * s;
     let mut action = None;
+    // Home uses the production frame's authenticated owner/login, not the
+    // cached roster owner alone. The shared composer emits a local intent;
+    // there is no direct send (or new unhandled HomeAction) in this renderer.
+    if let Some(owner) = owner.filter(|_| !matches!(activity, HomeFriendActivity::Offline | HomeFriendActivity::Inactive)) {
+        let scope = ui.ctx().data(|d| d.get_temp::<HomeOpenState>(home_open_state_id(ui)))
+            .and_then(|state| state.scope)
+            .filter(|scope| scope.tab == HomeTab::Friends && scope.visit == bp.page_focus_epoch)
+            .and_then(|scope| scope.account.filter(|&(id,login)| id == owner && login != 0))
+            .map(|(owner,login)| super::detail::StatusScope {owner,login,app_id:None,
+                visit:bp.page_focus_epoch,language: super::detail::status_language(None)});
+        if scope.is_some() {
+            let (height, _) = super::detail::draw_status_composer(bp,ui,
+                Rect::from_min_size(pos2(left,y),vec2(width,1.0)),hit_clip,None,scope,
+                t!("Post a status to friends"),s);
+            y += height;
+        }
+    } else if matches!(activity,HomeFriendActivity::Offline) {
+        let (height, _) = super::detail::draw_status_composer(bp,ui,
+            Rect::from_min_size(pos2(left,y),vec2(width,1.0)),hit_clip,None,None,
+            t!("Post a status to friends"),s);
+        y += height;
+    }
     if let Some(owner) = owner.filter(|_| matches!(activity, HomeFriendActivity::Ready(_) | HomeFriendActivity::Unavailable)) {
         let language = i18n::language().steam_name();
         let button = Rect::from_min_size(pos2(left, y), vec2((174.0*s).min(width), 42.0*s));

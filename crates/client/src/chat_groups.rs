@@ -760,60 +760,31 @@ pub fn create_group(conn: Connection, me: SteamId, active: ActiveGroups, name: O
     });
 }
 
-pub fn join_group(conn: Connection, me: SteamId, active: ActiveGroups, group_id: Option<GroupChatId>, chat_id: Option<ChatRoomId>, invite_code: Option<String>, sink: Sink) {
-    tokio::spawn(async move {
-        let mut gid = group_id.unwrap_or(0);
-        let mut cid = chat_id;
-        if gid == 0 {
-            if let Some(code) = &invite_code {
-                match conn
-                    .call::<_, CChatRoomGetInviteLinkInfoResponse>(
-                        "ChatRoom.GetInviteLinkInfo#1",
-                        &CChatRoomGetInviteLinkInfoRequest { invite_code: Some(code.clone()) },
-                    )
-                    .await
-                {
-                    Ok(info) => {
-                        if known_voice_target(info.group_summary.as_ref(), cid.unwrap_or(info.chat_id())) {
-                            sink(Event::Error("Voice channel is read-only".into()));
-                            return;
-                        }
-                        gid = info.group_summary.as_ref().map(|s| s.chat_group_id()).unwrap_or(0);
-                        if cid.is_none() && info.chat_id() != 0 {
-                            cid = Some(info.chat_id());
-                        }
-                    }
-                    Err(e) => {
-                        sink(Event::Error(format!("Invalid invite link: {e}")));
-                        return;
-                    }
-                }
-            }
-        }
-        if gid == 0 {
-            sink(Event::Error("Missing group ID for invite".into()));
-            return;
-        }
-        let req = CChatRoomJoinChatRoomGroupRequest {
-            chat_group_id: Some(gid),
-            invite_code,
-            chat_id: cid,
-        };
-        match conn.call::<_, CChatRoomJoinChatRoomGroupResponse>("ChatRoom.JoinChatRoomGroup#1", &req).await {
-            Ok(r) => {
-                let mut g = ChatGroup { id: gid, ..Default::default() };
-                if let Some(st) = &r.state {
-                    apply_group_state(&mut g, st, r.user_chat_state.as_ref(), me);
-                }
-                let ids: Vec<SteamId> = g.members.iter().map(|m| m.steam_id).collect();
-                sink(Event::ChatGroupUpdated(g));
-                sink(Event::GroupJoined(gid));
-                request_personas(&conn, me, ids);
-                load_my_groups(conn, me, active, sink);
-            }
-            Err(e) => sink(Event::Error(format!("Couldn't join group chat: {e}"))),
-        }
-    });
+/// An invitation is not permission to write. Both preview and explicit join
+/// use the same authoritative read, irrespective of whether a caller supplied
+/// a resolved group id. The room must be a unique, explicitly text target.
+fn invite_text_room(summary: &CChatRoomGetChatRoomGroupSummaryResponse, requested: ChatRoomId) -> Result<ChatRoomId, String> {
+    if summary.chat_group_id() == 0 || summary.disabled() {
+        return Err("Group invitation unavailable".into());
+    }
+    let room = if requested != 0 { requested } else { summary.default_chat_id() };
+    let mut matches = summary.chat_rooms.iter().filter(|r| r.chat_id() == room && room != 0);
+    let Some(channel) = matches.next() else { return Err("Group invitation channel unavailable".into()); };
+    // Proto2's omitted voice_allowed has the defined false default; a
+    // missing channel or conflicting duplicate is still not a text target.
+    if matches.next().is_some() || channel.voice_allowed() {
+        return Err("Voice or unknown channel is unavailable".into());
+    }
+    Ok(room)
+}
+
+fn invite_time_valid(expires: u32, kick_expires: u32, now: Option<u64>) -> bool {
+    now.is_some_and(|now| now != 0 && (expires == 0 || now < u64::from(expires))
+        && (kick_expires == 0 || now >= u64::from(kick_expires)))
+}
+
+fn unix_now() -> Option<u64> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
 fn invite_info_from_summary(
@@ -825,17 +796,31 @@ fn invite_info_from_summary(
     expires: u32,
     already_member: bool,
 ) -> Result<GroupInviteInfo, String> {
-    if known_voice_target(summary, chat_id) { return Err("Voice channel is read-only".into()); }
-    let gid = summary.map(|s| s.chat_group_id()).unwrap_or(0);
-    let raw_name = summary.map(|s| s.chat_group_name()).unwrap_or("");
+    let summary = summary.ok_or("Group invitation unavailable")?;
+    // Keep the existing explicit voice rejection even when its flag is set
+    // but other summary details are absent.
+    if known_voice_target(Some(summary), chat_id) { return Err("Voice channel is read-only".into()); }
+    let gid = summary.chat_group_id();
+    let room = invite_text_room(summary, chat_id)?;
+    // The fresh server summary is authoritative. If it supplies applicable
+    // role permissions, an invitation is not a way around a denied text role.
+    let rank: i32 = summary.rank().into();
+    let applicable: Vec<_> = summary.role_actions.iter().filter(|r|
+        summary.role_ids.contains(&r.role_id()) || (summary.role_ids.is_empty()
+            && summary.default_role_id() != 0 && r.role_id() == summary.default_role_id())).collect();
+    if rank == 99 || (rank < 50 && !applicable.is_empty()
+        && !applicable.iter().any(|a| a.can_chat() || a.can_view_history())) {
+        return Err("Group text permission unavailable".into());
+    }
+    let raw_name = summary.chat_group_name();
     let name = if raw_name.trim().is_empty() { format!("Group #{gid}") } else { raw_name.to_string() };
     Ok(GroupInviteInfo {
         key,
         group_id: gid,
-        chat_id,
+        chat_id: room,
         name,
-        avatar_url: summary.and_then(|s| avatar_url(s.chat_group_avatar_sha(), s.avatar_ugc_url(), s.appid())),
-        member_count: summary.map(|s| s.active_member_count()).unwrap_or(0),
+        avatar_url: avatar_url(summary.chat_group_avatar_sha(), summary.avatar_ugc_url(), summary.appid()),
+        member_count: summary.active_member_count(),
         banned,
         kick_expires,
         expires,
@@ -843,56 +828,231 @@ fn invite_info_from_summary(
     })
 }
 
-pub fn resolve_invite(conn: Connection, me: SteamId, invite: GroupInviteRef, sink: Sink) {
+fn invite_matches(invite: &GroupInviteRef, info: &GroupInviteInfo,
+    group: Option<GroupChatId>, room: Option<ChatRoomId>) -> bool
+{
+    info.group_id != 0 && info.chat_id != 0 && info.key == invite.key()
+        && group.is_none_or(|g| g != 0 && g == info.group_id)
+        && room.is_none_or(|r| r != 0 && r == info.chat_id)
+        && match invite {
+            GroupInviteRef::Direct { group_id, chat_id } => *group_id == info.group_id
+                && (*chat_id == 0 || *chat_id == info.chat_id),
+            GroupInviteRef::Link { code } => !code.is_empty(),
+        }
+}
+
+async fn read_invite(conn: &Connection, me: SteamId, invite: &GroupInviteRef) -> Result<GroupInviteInfo, String> {
+    if me == 0 { return Err("Group invitation unavailable".into()); }
+    let key = invite.key();
+    let info = match invite {
+        GroupInviteRef::Link { code } if !code.is_empty() => conn
+            .call::<_, CChatRoomGetInviteLinkInfoResponse>(
+                "ChatRoom.GetInviteLinkInfo#1",
+                &CChatRoomGetInviteLinkInfoRequest { invite_code: Some(code.clone()) },
+            ).await
+            .map_err(|_| "Group invitation unavailable".to_string())
+            .and_then(|r| {
+                if r.user_chat_group_state.as_ref().is_some_and(|u|
+                    !r.group_summary.as_ref().is_some_and(|s| u.chat_group_id() == s.chat_group_id()
+                        && s.chat_group_id() != 0)) {
+                    return Err("Group membership target changed".into());
+                }
+                invite_info_from_summary(key, r.group_summary.as_ref(), r.chat_id(),
+                    r.banned(), r.time_kick_expire(), r.time_expires(), r.user_chat_group_state.is_some())
+            })?,
+        GroupInviteRef::Direct { group_id, chat_id } if *group_id != 0 => conn
+            .call::<_, CChatRoomGetInviteInfoResponse>(
+                "ChatRoom.GetInviteInfo#1",
+                &CChatRoomGetInviteInfoRequest {
+                    steamid_invitee: Some(me),
+                    chat_group_id: Some(*group_id),
+                    chat_id: (*chat_id != 0).then_some(*chat_id),
+                    invite_code: None,
+                },
+            ).await
+            .map_err(|_| "Group invitation unavailable".to_string())
+            .and_then(|r| {
+                let member = r.group_summary.as_ref().is_some_and(|s| {
+                    let rank: i32 = s.rank().into();
+                    matches!(rank, 20 | 30 | 40 | 50)
+                });
+                invite_info_from_summary(key, r.group_summary.as_ref(), *chat_id,
+                    r.banned(), r.time_kick_expire(), 0, member)
+            })?,
+        _ => return Err("Invalid group invitation".into()),
+    };
+    if !invite_matches(invite, &info, None, None) {
+        return Err("Group invitation target changed".into());
+    }
+    Ok(info)
+}
+
+pub fn join_group(conn: Connection, me: SteamId, active: ActiveGroups, group_id: Option<GroupChatId>, chat_id: Option<ChatRoomId>, invite_code: Option<String>, sink: Sink) {
     tokio::spawn(async move {
-        let key = invite.key();
-        let result = match invite {
-            GroupInviteRef::Link { code } => conn
-                .call::<_, CChatRoomGetInviteLinkInfoResponse>(
-                    "ChatRoom.GetInviteLinkInfo#1",
-                    &CChatRoomGetInviteLinkInfoRequest { invite_code: Some(code) },
-                )
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| {
-                    invite_info_from_summary(
-                        key.clone(),
-                        r.group_summary.as_ref(),
-                        r.chat_id(),
-                        r.banned(),
-                        r.time_kick_expire(),
-                        r.time_expires(),
-                        r.user_chat_group_state.is_some(),
-                    )
-                }),
-            GroupInviteRef::Direct { group_id, chat_id } => conn
-                .call::<_, CChatRoomGetInviteInfoResponse>(
-                    "ChatRoom.GetInviteInfo#1",
-                    &CChatRoomGetInviteInfoRequest {
-                        steamid_invitee: Some(me),
-                        chat_group_id: Some(group_id),
-                        chat_id: (chat_id != 0).then_some(chat_id),
-                        invite_code: None,
-                    },
-                )
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| {
-                    invite_info_from_summary(
-                        key.clone(),
-                        r.group_summary.as_ref(),
-                        chat_id,
-                        r.banned(),
-                        r.time_kick_expire(),
-                        0,
-                        false,
-                    )
-                }),
+        // Preserve the original Link vs Direct distinction, even when the UI
+        // supplied a resolved gid/cid. Never trust the preview as a join grant.
+        let invite = match invite_code {
+            Some(code) if !code.is_empty() => GroupInviteRef::Link { code },
+            None if group_id.is_some_and(|g| g != 0) => GroupInviteRef::Direct {
+                group_id: group_id.unwrap(), chat_id: chat_id.unwrap_or(0),
+            },
+            _ => { sink(Event::Error("Invalid group invitation".into())); return; }
         };
-        sink(Event::GroupInviteResolved { key, result });
+        let info = match read_invite(&conn, me, &invite).await {
+            Ok(info) if invite_matches(&invite, &info, group_id, chat_id)
+                && !info.banned && invite_time_valid(info.expires, info.kick_expires, unix_now()) => info,
+            _ => { sink(Event::Error("Group invitation unavailable or changed".into())); return; }
+        };
+        let gid = info.group_id;
+        let cid = info.chat_id;
+        // The active registry belongs to this authenticated transport. Never
+        // queue a write for a retired one or join an already known member.
+        let existing = {
+            let guard = active.state.lock().unwrap();
+            if guard.retired { return; }
+            info.already_member || guard.members.contains_key(&gid)
+        };
+        if existing {
+            // Refresh membership only; UI decides explicitly where to navigate.
+            load_my_groups(conn, me, active, sink);
+            return;
+        }
+        let code = match invite {
+            GroupInviteRef::Link { code } => Some(code),
+            GroupInviteRef::Direct { .. } => None,
+        };
+        let req = CChatRoomJoinChatRoomGroupRequest {
+            chat_group_id: Some(gid), invite_code: code, chat_id: Some(cid),
+        };
+        // The invite's authoritative read may have taken long enough for an
+        // expiry or session retirement. Check again at the write boundary.
+        if active.state.lock().unwrap().retired || !invite_time_valid(info.expires, info.kick_expires, unix_now()) {
+            sink(Event::Error("Group invitation expired or session changed".into()));
+            return;
+        }
+        match conn.call::<_, CChatRoomJoinChatRoomGroupResponse>("ChatRoom.JoinChatRoomGroup#1", &req).await {
+            Ok(r) => {
+                if active.state.lock().unwrap().retired { return; }
+                // RPC success without a matching membership receipt is not
+                // evidence of a joined group or a correct text channel.
+                let valid = r.state.as_ref().is_some_and(|s| s.header_state.as_ref().is_some_and(|h|
+                    h.chat_group_id() == gid && !h.disabled())
+                    && s.chat_rooms.iter().filter(|c| c.chat_id() == cid).count() == 1
+                    && s.chat_rooms.iter().any(|c| c.chat_id() == cid && !c.voice_allowed()))
+                    && r.user_chat_state.as_ref().is_some_and(|u| u.chat_group_id() == gid && u.time_joined() != 0)
+                    && (r.join_chat_id() == 0 || r.join_chat_id() == cid);
+                if !valid {
+                    sink(Event::Error("Could not verify joined group membership".into()));
+                    load_my_groups(conn, me, active, sink);
+                    return;
+                }
+                let mut g = ChatGroup { id: gid, ..Default::default() };
+                if let Some(st) = &r.state { apply_group_state(&mut g, st, r.user_chat_state.as_ref(), me); }
+                let ids: Vec<SteamId> = g.members.iter().map(|m| m.steam_id).collect();
+                sink(Event::ChatGroupUpdated(g));
+                sink(Event::GroupJoined(gid));
+                request_personas(&conn, me, ids);
+                load_my_groups(conn, me, active, sink);
+            }
+            Err(_) => sink(Event::Error("Couldn't join group chat".into())),
+        }
     });
 }
 
+// The existing GroupInviteResolved API is reference-keyed. Expose a narrow,
+// non-secret local observation of actual resolver starts/completions so a
+// native review can reject preexisting or concurrent same-key responses.
+// This does not replace a future actor-carried per-command nonce.
+#[derive(Default)]
+struct InviteResolveObservation { issued: u64, completed: u64, active: usize }
+
+type InviteResolveKey = (SteamId, u64);
+fn invite_observations() -> &'static Mutex<BTreeMap<InviteResolveKey, InviteResolveObservation>> {
+    static OBSERVATIONS: std::sync::OnceLock<Mutex<BTreeMap<InviteResolveKey, InviteResolveObservation>>> = std::sync::OnceLock::new();
+    OBSERVATIONS.get_or_init(Default::default)
+}
+
+fn invite_resolve_key(owner: SteamId, invite: &GroupInviteRef) -> InviteResolveKey {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    invite.key().hash(&mut hash);
+    (owner, hash.finish())
+}
+
+#[derive(Clone, Copy)]
+pub struct GroupInviteResolveFence { key: InviteResolveKey, before: u64 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupInviteResolveStatus { Waiting, Ready, Ambiguous }
+
+impl GroupInviteResolveFence {
+    pub fn observe(self) -> GroupInviteResolveStatus {
+        let Ok(all) = invite_observations().lock() else { return GroupInviteResolveStatus::Ambiguous; };
+        let Some(observation) = all.get(&self.key) else { return GroupInviteResolveStatus::Waiting; };
+        let Some(next) = self.before.checked_add(1) else { return GroupInviteResolveStatus::Ambiguous; };
+        if observation.issued > next || observation.completed > next {
+            GroupInviteResolveStatus::Ambiguous
+        } else if observation.issued == next && observation.completed == next && observation.active == 0 {
+            GroupInviteResolveStatus::Ready
+        } else { GroupInviteResolveStatus::Waiting }
+    }
+}
+
+pub fn group_invite_resolve_fence(owner: SteamId, invite: &GroupInviteRef) -> Option<GroupInviteResolveFence> {
+    if owner == 0 { return None; }
+    let key = invite_resolve_key(owner, invite);
+    let mut all = invite_observations().lock().ok()?;
+    if !all.contains_key(&key) && all.len() >= 1024 { return None; }
+    let observation = all.entry(key).or_default();
+    if observation.active != 0 || observation.issued == u64::MAX { return None; }
+    Some(GroupInviteResolveFence { key, before: observation.issued })
+}
+
+struct InviteResolveCall { key: InviteResolveKey, serial: u64 }
+impl InviteResolveCall {
+    fn start(owner: SteamId, invite: &GroupInviteRef) -> Option<Self> {
+        let key = invite_resolve_key(owner, invite);
+        let mut all = invite_observations().lock().ok()?;
+        if !all.contains_key(&key) && all.len() >= 1024 { return None; }
+        let o = all.entry(key).or_default();
+        o.issued = o.issued.checked_add(1)?;
+        o.active = o.active.saturating_add(1);
+        Some(Self { key, serial: o.issued })
+    }
+    fn complete(&self, publish: impl FnOnce()) -> bool {
+        let Ok(mut all) = invite_observations().lock() else { return false; };
+        let Some(o) = all.get_mut(&self.key) else { return false; };
+        if o.issued == self.serial {
+            // Publish into the existing event sink before a newer same-key
+            // start can overtake this receipt. No network or disk under lock.
+            publish();
+            o.completed = self.serial;
+            true
+        } else { false }
+    }
+}
+impl Drop for InviteResolveCall {
+    fn drop(&mut self) {
+        if let Ok(mut all) = invite_observations().lock()
+            && let Some(o) = all.get_mut(&self.key) {
+            o.active = o.active.saturating_sub(1);
+        }
+    }
+}
+
+pub fn resolve_invite(conn: Connection, me: SteamId, invite: GroupInviteRef, sink: Sink) {
+    let observation = InviteResolveCall::start(me, &invite);
+    tokio::spawn(async move {
+        let key = invite.key();
+        let result = read_invite(&conn, me, &invite).await;
+        // An earlier in-flight resolve must not overwrite a newer preview.
+        if let Some(call) = observation {
+            call.complete(|| sink(Event::GroupInviteResolved { key, result }));
+        } else {
+            sink(Event::GroupInviteResolved { key, result });
+        }
+    });
+}
 pub fn ack_message(conn: &Connection, group_id: GroupChatId, chat_id: ChatRoomId, timestamp: u32) {
     let _ = conn.notify_service(
         "ChatRoom.AckChatMessage#1",
@@ -1473,6 +1633,74 @@ mod tests {
         assert!(replace_active(&current, current.snapshot_revision(), &[group]));
         assert!(current.allows_voice(7, 8));
         assert!(!late.allows_voice(7, 8));
+    }
+
+    #[test]
+    fn w31_invite_target_is_unique_text_not_voice_or_absent_or_disabled() {
+        let text = CChatRoomState { chat_id: Some(8), ..Default::default() };
+        let voice = CChatRoomState { chat_id: Some(9), voice_allowed: Some(true), ..Default::default() };
+        let mut summary = CChatRoomGetChatRoomGroupSummaryResponse {
+            chat_group_id: Some(7), default_chat_id: Some(8), chat_rooms: vec![text.clone(), voice],
+            ..Default::default()
+        };
+        assert_eq!(invite_text_room(&summary, 0).unwrap(), 8);
+        assert_eq!(invite_text_room(&summary, 8).unwrap(), 8);
+        assert!(invite_text_room(&summary, 9).is_err());
+        assert!(invite_text_room(&summary, 10).is_err());
+        summary.chat_rooms.push(text);
+        assert!(invite_text_room(&summary, 8).is_err());
+        summary.chat_rooms.pop();
+        summary.disabled = Some(true);
+        assert!(invite_text_room(&summary, 8).is_err());
+        summary.disabled = Some(false);
+        summary.default_role_id = Some(5);
+        summary.role_actions = vec![CChatRoleActions { role_id: Some(5),
+            can_chat: Some(false), can_view_history: Some(false), ..Default::default() }];
+        assert!(invite_info_from_summary("fixture".into(), Some(&summary), 8, false, 0, 0, false).is_err());
+    }
+
+    #[test]
+    fn w31_link_still_checks_server_group_and_room_when_caller_passes_gid() {
+        let link = GroupInviteRef::Link { code: "fixture".into() };
+        let mut info = GroupInviteInfo {
+            key: link.key(), group_id: 7, chat_id: 8, name: "fixture".into(),
+            avatar_url: None, member_count: 0, banned: false, kick_expires: 0, expires: 20, already_member: false,
+        };
+        assert!(invite_matches(&link, &info, Some(7), Some(8)));
+        assert!(!invite_matches(&link, &info, Some(6), Some(8)));
+        assert!(!invite_matches(&link, &info, Some(7), Some(9)));
+        let direct = GroupInviteRef::Direct { group_id: 7, chat_id: 8 };
+        assert!(!invite_matches(&direct, &info, Some(7), Some(8)));
+        info.key = direct.key();
+        assert!(invite_matches(&direct, &info, Some(7), Some(8)));
+        assert!(invite_time_valid(20, 0, Some(19)));
+        assert!(!invite_time_valid(20, 0, Some(20)));
+        assert!(!invite_time_valid(0, 21, Some(20)));
+        assert!(!invite_time_valid(0, 0, None));
+        assert!(invite_time_valid(0, 20, Some(20)));
+    }
+
+    #[test]
+    fn w31_group_resolver_fence_denies_prior_active_and_concurrent_same_key() {
+        let owner = 931_001;
+        let a = GroupInviteRef::Direct { group_id: 90, chat_id: 91 };
+        let b = GroupInviteRef::Direct { group_id: 90, chat_id: 92 };
+        let fence = group_invite_resolve_fence(owner, &a).unwrap();
+        let old = InviteResolveCall::start(owner, &a).unwrap();
+        assert_eq!(fence.observe(), GroupInviteResolveStatus::Waiting);
+        assert!(group_invite_resolve_fence(owner, &a).is_none());
+        let newer = InviteResolveCall::start(owner, &a).unwrap();
+        assert!(!old.complete(|| panic!("old same-key response published")));
+        drop(old);
+        assert!(newer.complete(|| {}));
+        drop(newer);
+        assert_eq!(fence.observe(), GroupInviteResolveStatus::Ambiguous);
+        let fresh = group_invite_resolve_fence(owner, &b).unwrap();
+        let call = InviteResolveCall::start(owner, &b).unwrap();
+        assert!(call.complete(|| {}));
+        assert_eq!(fresh.observe(), GroupInviteResolveStatus::Waiting);
+        drop(call);
+        assert_eq!(fresh.observe(), GroupInviteResolveStatus::Ready);
     }
 
     #[test]
