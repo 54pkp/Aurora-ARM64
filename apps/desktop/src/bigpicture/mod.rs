@@ -4984,6 +4984,7 @@ impl BigPicture {
             presses.clear();
             presses.push(back);
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.is_steam_skin() && !self.in_game_normal_play()
             && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open
             && !self.launch_dialog && !self.guide_chord_sheet && self.shortcut_picker.is_none()
