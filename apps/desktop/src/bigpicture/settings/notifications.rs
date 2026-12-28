@@ -536,6 +536,24 @@ fn local_notification_event_rows_observed(policy: &notif_rules::NotificationPoli
         local_notification_cell(policy, observation, readable, "notif-chat-message-ingame",
             t!("Chat pop-ups while playing"), EventCategory::ChatMessage, Channel::WhilePlaying,
             t!("The pop-up and quiet-mode settings still apply.")),
+        local_notification_cell(policy, observation, readable, "notif-friend-online",
+            t!("Friend online pop-ups"), EventCategory::FriendOnline, Channel::Popup,
+            t!("Steam notifications and Do Not Disturb still apply.")),
+        local_notification_cell(policy, observation, readable, "notif-friend-online-sound",
+            t!("Friend online sound"), EventCategory::FriendOnline, Channel::Sound,
+            t!("Steam notifications and Do Not Disturb still apply.")),
+        local_notification_cell(policy, observation, readable, "notif-friend-online-ingame",
+            t!("Friend online notifications while playing"), EventCategory::FriendOnline, Channel::WhilePlaying,
+            t!("Steam notifications and Do Not Disturb still apply.")),
+        local_notification_cell(policy, observation, readable, "notif-friend-ingame",
+            t!("Friend game start pop-ups"), EventCategory::FriendInGame, Channel::Popup,
+            t!("Steam notifications and Do Not Disturb still apply.")),
+        local_notification_cell(policy, observation, readable, "notif-friend-ingame-sound",
+            t!("Friend game start sound"), EventCategory::FriendInGame, Channel::Sound,
+            t!("Steam notifications and Do Not Disturb still apply.")),
+        local_notification_cell(policy, observation, readable, "notif-friend-ingame-while-playing",
+            t!("Friend game start notifications while playing"), EventCategory::FriendInGame, Channel::WhilePlaying,
+            t!("Steam notifications and Do Not Disturb still apply.")),
     ]);
     rows
 }
@@ -1087,9 +1105,20 @@ mod notif_persist_tests {
             } else { None }
         }).collect::<Vec<_>>();
         let normal = cells(&local_notification_event_rows(&policy));
-        assert_eq!(normal.len(), 12);
+        assert_eq!(normal.len(), 18);
+        for (key, expected) in [
+            ("notif-friend-online", true), ("notif-friend-online-sound", false),
+            ("notif-friend-online-ingame", true), ("notif-friend-ingame", true),
+            ("notif-friend-ingame-sound", false), ("notif-friend-ingame-while-playing", true),
+        ] {
+            assert!(normal.iter().any(|(actual, on, enabled)| actual == key && *on == expected && *enabled));
+        }
         assert!(normal.iter().all(|(_, _, enabled)| *enabled));
         let keys = normal.iter().map(|(key, _, _)| key.clone()).collect::<Vec<_>>();
+        // The source-level matrix redirects among the preceding four groups.
+        // Its final Down edge falls back to ordinary navigation into friends.
+        let chat_bottom = keys.iter().position(|key| key == "notif-chat-message-ingame").unwrap();
+        assert_eq!(keys[chat_bottom + 1], "notif-friend-online");
         let mut unique = keys.clone();
         unique.sort_unstable();
         unique.dedup();

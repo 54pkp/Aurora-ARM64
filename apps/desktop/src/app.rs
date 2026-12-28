@@ -1080,13 +1080,22 @@ pub struct Activate {
     pub result: Option<Result<Vec<String>, String>>,
 }
 
+use crate::bigpicture::system::notif_rules::{FriendPresenceFeed, FriendPresenceKind, FriendPresenceNotice};
+
 #[derive(Clone, Copy)]
 enum ToastKind {
     Feedback,
     Voice(crate::bigpicture::steam_ui::VoiceNoticeKey),
     DownloadComplete,
     Chat,
+    FriendPresence(FriendPresenceNotice),
     Steam(i32, u64), // notification type and stable inbox ID, or zero
+}
+
+#[derive(Clone, Copy, Default)]
+struct FriendPresentation {
+    popup: bool,
+    sound: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1095,6 +1104,8 @@ pub(crate) struct PopupPolicy {
     download_complete: bool,
     download_sound: bool,
     chat_sound: bool,
+    friend_online: FriendPresentation,
+    friend_ingame: FriendPresentation,
     pub(crate) steam: bool,
     sound: bool,
     pub(crate) achievements: bool,
@@ -1111,6 +1122,8 @@ impl PopupPolicy {
             download_complete: steam && !quiet,
             download_sound: steam && !quiet,
             chat_sound: chat && steam && !quiet,
+            friend_online: FriendPresentation::default(),
+            friend_ingame: FriendPresentation::default(),
             steam: steam && !quiet,
             sound: !quiet,
             achievements: steam && !quiet,
@@ -1134,6 +1147,10 @@ impl PopupPolicy {
             && !effective_quiet
             && rules.allows_category(NotificationCategory::ChatMessage, in_game);
         let steam_allowed = steam && !effective_quiet;
+        let friend = |category| FriendPresentation {
+            popup: steam_allowed && rules.allows_category(category, in_game),
+            sound: steam_allowed && rules.allows_sound(category, in_game),
+        };
         let achievements = steam
             && !quiet
             && rules.allows_category(NotificationCategory::AchievementUnlocked, in_game);
@@ -1152,6 +1169,8 @@ impl PopupPolicy {
             // own toast toggle is not an audio gate.
             chat_sound: chat && steam_allowed
                 && rules.allows_sound(NotificationCategory::ChatMessage, in_game),
+            friend_online: friend(NotificationCategory::FriendOnline),
+            friend_ingame: friend(NotificationCategory::FriendInGame),
             steam: steam_allowed,
             sound,
             achievements,
@@ -1161,12 +1180,20 @@ impl PopupPolicy {
         }
     }
 
+    fn friend_presentation(self, kind: FriendPresenceKind) -> FriendPresentation {
+        match kind {
+            FriendPresenceKind::Online => self.friend_online,
+            FriendPresenceKind::InGame(_) => self.friend_ingame,
+        }
+    }
+
     fn allows(self, kind: ToastKind) -> bool {
         match kind {
             ToastKind::Feedback => true,
             ToastKind::Voice(_)=>self.chat,
             ToastKind::DownloadComplete => self.download_complete,
             ToastKind::Chat => self.chat,
+            ToastKind::FriendPresence(notice) => self.friend_presentation(notice.kind).popup,
             // The Steam inbox can also announce the sender of a new message.
             ToastKind::Steam(13, _) => self.steam && self.chat,
             ToastKind::Steam(..) => self.steam,
@@ -1178,6 +1205,7 @@ impl PopupPolicy {
             ToastKind::Feedback | ToastKind::Voice(_)=>false,
             ToastKind::DownloadComplete => self.download_sound,
             ToastKind::Chat => self.chat_sound,
+            ToastKind::FriendPresence(notice) => self.friend_presentation(notice.kind).sound,
             // Only the live direct-message event owns its cue; inbox copies
             // (including late/replayed type 13) cannot sound it again.
             ToastKind::Steam(13, _) => false,
@@ -1221,6 +1249,23 @@ fn notification_owner(state: &client::State) -> Option<model::SteamId> {
 enum NotificationEffect {
     Popup,
     Sound,
+}
+
+fn friend_presence_toast_text(
+    state: &client::State, notice: FriendPresenceNotice,
+) -> (String, String) {
+    let person = state.personas.get(&notice.friend);
+    let display = person.and_then(|p| p.nickname.as_deref().filter(|name| !name.trim().is_empty())
+        .or_else(|| Some(p.name.as_str()).filter(|name| !name.trim().is_empty())));
+    let title = display.unwrap_or_else(|| i18n::tr("Friend")).to_owned();
+    let body = match notice.kind {
+        FriendPresenceKind::Online => i18n::tr("Online").to_owned(),
+        FriendPresenceKind::InGame(app) => match state.app_name(app).filter(|name| !name.trim().is_empty()) {
+            Some(game) => i18n::trf("Playing {game}", &[("game", game.to_owned())]),
+            None => i18n::tr("In game").to_owned(),
+        },
+    };
+    (title, body)
 }
 
 // Reuse the actual client state's accepted insertion, not a second chat
@@ -1489,6 +1534,72 @@ mod popup_policy_tests {
         let mut effects = Vec::new();
         policy.dispatch_notification(kind, playback, |effect| effects.push(effect));
         effects
+    }
+
+    #[test]
+    fn w41_friend_delivery_is_live_independent_and_preserves_critical_feedback() {
+        use client::{Event, Link};
+        use model::{Persona, PersonaState, Relationship};
+        use super::{FriendPresenceFeed, FriendPresenceKind, NotificationEffect::{Popup, Sound}};
+        use crate::bigpicture::system::notif_rules::{CategoryNotifRule, NotificationPolicy, PopupSchedule};
+
+        let mut state = client::State::default();
+        let mut feed = FriendPresenceFeed::default();
+        let mut receive = |event: Event| {
+            state.apply(&event);
+            feed.observe(&state, &event, true)
+        };
+        for event in [
+            Event::LoggedIn { steam_id: 7, account: "synthetic".into() },
+            Event::LaunchEpoch { owner: 7, epoch: 1 },
+            Event::Link(Link::Online),
+            Event::Friends(vec![(9, Relationship::Friend)]),
+            Event::Personas(vec![Persona {
+                steam_id: 9, name: "Fixture".into(), last_logoff: Some(50), ..Default::default()
+            }]),
+        ] { assert!(receive(event).is_empty()); }
+        let incoming = Event::Personas(vec![Persona {
+            steam_id: 9, name: "Fixture".into(), state: PersonaState::Online,
+            game_app_id: Some(10), last_logoff: Some(50), ..Default::default()
+        }]);
+        let notices = receive(incoming.clone());
+        assert_eq!(notices.len(), 2);
+        assert!(receive(incoming).is_empty());
+
+        for notice in notices {
+            let kind = ToastKind::FriendPresence(notice);
+            let mut policy = NotificationPolicy::default();
+            let category = notice.kind.category();
+            let other = match notice.kind {
+                FriendPresenceKind::Online => FriendPresenceKind::InGame(10).category(),
+                FriendPresenceKind::InGame(_) => FriendPresenceKind::Online.category(),
+            };
+            policy.rules.insert(other, CategoryNotifRule { show_toast: false, play_sound: false, show_in_game: false });
+            let decision = |rules: &NotificationPolicy, quiet, steam, in_game| {
+                let policy = PopupPolicy::from_flags_and_rules(quiet, false, steam, true, in_game, rules);
+                notification_effects(policy, kind, audible_notification())
+            };
+            policy.rules.insert(category, CategoryNotifRule { show_toast: false, play_sound: true, show_in_game: true });
+            assert_eq!(decision(&policy, false, true, true), [Sound]); // chat toggle independent
+            let muted = crate::bigpicture::nav_sound::PlaybackPolicy { system_muted: true, ..audible_notification() };
+            let rule = PopupPolicy::from_flags_and_rules(false, false, true, true, false, &policy);
+            assert!(notification_effects(rule, kind, muted).is_empty());
+            policy.play_popup_sounds = false;
+            assert!(decision(&policy, false, true, true).is_empty());
+            policy.play_popup_sounds = true;
+            policy.rules.insert(category, CategoryNotifRule { show_toast: true, play_sound: false, show_in_game: false });
+            assert_eq!(decision(&policy, false, true, false), [Popup]);
+            assert!(decision(&policy, false, true, true).is_empty());
+            assert!(decision(&policy, true, true, false).is_empty());
+            assert!(decision(&policy, false, false, false).is_empty());
+            policy.rules.insert(category, CategoryNotifRule { show_toast: true, play_sound: true, show_in_game: true });
+            policy.set_popup_schedule(PopupSchedule::OutsideGames);
+            assert!(decision(&policy, false, true, true).is_empty());
+            assert_eq!(decision(&policy, false, true, false), [Popup, Sound]);
+            let quiet = PopupPolicy::from_flags_and_rules(true, false, false, true, true, &policy);
+            assert_eq!(notification_effects(quiet, ToastKind::Feedback, audible_notification()), [Popup]);
+            assert!(quiet.screenshots);
+        }
     }
 
     #[test]
@@ -3080,6 +3191,7 @@ pub struct SteamApp {
     pub ask_language: Option<i18n::Lang>,
     pub login: crate::login::LoginForm,
     pub toasts: Vec<Toast>,
+    friend_presence: FriendPresenceFeed,
     pub friend_filter: String,
     /// An open friend dialog (nickname, server info, remove, block) and the
     /// window it belongs to.
@@ -3695,6 +3807,7 @@ impl SteamApp {
             ask_language,
             login: Default::default(),
             toasts: Vec::new(),
+            friend_presence: FriendPresenceFeed::default(),
             friend_filter: String::new(),
             friend_dialog: None,
             back: Vec::new(),
@@ -3835,6 +3948,14 @@ impl SteamApp {
         // either renderer can copy a notice. No private caller/room names.
         let voice=crate::bigpicture::steam_ui::voice_projection(&self.state);
         self.toasts.retain(|t|!matches!(t.kind,ToastKind::Voice(key) if !voice.contains(key)));
+        // A removed friend or retired transport cannot expose an already
+        // queued presence toast to either the launcher or game overlay.
+        let presence = &self.friend_presence;
+        let state = &self.state;
+        self.toasts.retain(|toast| match toast.kind {
+            ToastKind::FriendPresence(notice) => presence.keeps_visible(state, notice),
+            _ => true,
+        });
         // Remove already visible details before either renderer reads the queue.
         let newly_private = policy.hide_chat_previews && !self.prefs.hide_chat_previews;
         self.prefs.hide_chat_previews = policy.hide_chat_previews;
@@ -4200,9 +4321,28 @@ impl SteamApp {
             let direct_before = direct_message_count(&self.state, &e);
             let group_before = group_message_count(&self.state, &e);
             self.state.apply(&e);
-            // Group, voice and achievement deliveries below use this event's
+            let friend_notices = self.friend_presence.observe(
+                &self.state, &e, !self.demo && !self.exiting && !cancelling && self.login.signing_in.is_none(),
+            );
+            // Friend, group, voice and achievement deliveries below use this
             // accepted post-state; earlier FIFO overlay updates have committed.
             let post_popups = self.refresh_popups();
+            if !friend_notices.is_empty() {
+                let playback = self.notification_playback_policy();
+                for notice in friend_notices {
+                    let kind = ToastKind::FriendPresence(notice);
+                    post_popups.dispatch_notification(kind, playback, |effect| match effect {
+                        NotificationEffect::Popup => {
+                            let (title, body) = friend_presence_toast_text(&self.state, notice);
+                            self.push_toast(kind, now, title, body);
+                        }
+                        NotificationEffect::Sound => {
+                            use crate::bigpicture::nav_sound::{self, Cue};
+                            nav_sound::play_with_policy(Cue::Confirm, playback);
+                        }
+                    });
+                }
+            }
             if let Event::GroupMessage(m) = &e {
                 let open_main = self.prefs.page == "community"
                     && self.current_arg.as_deref().and_then(|s| s.strip_prefix("group:"))
