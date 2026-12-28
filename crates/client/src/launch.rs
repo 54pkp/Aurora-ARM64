@@ -4532,7 +4532,15 @@ fn wait_until(limit: Duration, f: impl FnMut() -> bool) -> bool {
 // reap only this child, even if the caller times out or returns early.
 // Start the waiter first so a thread creation failure leaves no child.
 #[cfg(unix)]
-fn spawn_steam_waiter(mut cmd: Command) -> std::io::Result<std::thread::JoinHandle<Option<std::process::ExitStatus>>> {
+fn spawn_steam_waiter(cmd: Command) -> std::io::Result<std::thread::JoinHandle<Option<std::process::ExitStatus>>> {
+    spawn_steam_waiter_with(cmd, |_| ()).map(|(waiter, ())| waiter)
+}
+
+#[cfg(unix)]
+fn spawn_steam_waiter_with<T: Send + 'static>(
+    mut cmd: Command,
+    witness: impl FnOnce(u32) -> T + Send + 'static,
+) -> std::io::Result<(std::thread::JoinHandle<Option<std::process::ExitStatus>>, T)> {
     let (send, recv) = std::sync::mpsc::sync_channel(1);
     let waiter = std::thread::Builder::new().name("steam-reap".into()).spawn(move || {
         let mut child = match cmd.spawn() {
@@ -4542,11 +4550,13 @@ fn spawn_steam_waiter(mut cmd: Command) -> std::io::Result<std::thread::JoinHand
                 return None;
             }
         };
-        let _ = send.send(Ok(()));
+        // Bind the witness to the child returned by this spawn, before this
+        // waiter reaps it. Never infer ownership from a later Steam PID file.
+        let _ = send.send(Ok(witness(child.id())));
         child.wait().inspect_err(|e| tracing::warn!("could not reap Steam request: {e}")).ok()
     })?;
-    recv.recv().map_err(|_| std::io::Error::other("Steam launcher stopped before reporting startup"))??;
-    Ok(waiter)
+    let witnessed = recv.recv().map_err(|_| std::io::Error::other("Steam launcher stopped before reporting startup"))??;
+    Ok((waiter, witnessed))
 }
 
 fn send_steam_request(mut cmd: Command) -> std::io::Result<()> {
@@ -4709,10 +4719,8 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
     }
     // Never ask to close a Steam instance that predated this launch.
     let ours = !steam_running();
-    if ours {
-        start_steam(&exe, steam_id, offline)?;
-    }
-    // Never acquire shutdown rights later from a replacement client.
+    let _spawned = if ours { start_steam(&exe, steam_id, offline)? } else { None };
+    // Keep the original liveness observation separate from spawn ownership.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let initial = steam_watch::client();
     // ARM does not change Steam login settings. Leave any account picker to the player.
@@ -4724,7 +4732,7 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
             tracing::info!("Steam is waiting for an account; restarting it signed in to this one");
             shutdown_steam(&exe).map_err(|e| format!("Couldn't restart Steam: {e}"))?;
             wait_until(Duration::from_secs(60), || !steam_running());
-            start_steam(&exe, steam_id, offline)?;
+            let _ = start_steam(&exe, steam_id, offline)?;
         }
     }
     if !wait_until(Duration::from_secs(if STANDALONE_ARM { 80 } else { 60 }), signed_in) {
@@ -4743,13 +4751,31 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
     if !steam_running() || initial.is_some() && steam_watch::client() != initial {
         return Err("Steam didn't start the game. Check the Steam window for a message.".into());
     }
+    // Only retain review eligibility for this request when the original
+    // self-started client is still the exact instance and freshly idle
+    // *before* the request. Never adopt a prior same-App launch or a replace.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let review = _spawned
+        .filter(|&owner| initial.is_none_or(|seen| seen == owner))
+        .and_then(|owner| steam_watch::prepare_review(app_id, owner));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let review = if let Some(attempt) = review {
+        quiet(&mut cmd);
+        let (_, birth) = spawn_steam_waiter_with(cmd, steam_watch::delegation_birth)
+            .map_err(|e| format!("Couldn't ask Steam to start the game: {e}"))?;
+        birth.and_then(|birth| attempt.delegated(birth))
+    } else {
+        send_steam_request(cmd).map_err(|e| format!("Couldn't ask Steam to start the game: {e}"))?;
+        None
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     send_steam_request(cmd).map_err(|e| format!("Couldn't ask Steam to start the game: {e}"))?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let owner = initial.filter(|_| ours);
-        let idle = steam_watch::follow(app_id, owner, started)?;
-        // Two seconds without a reaper is not a Steam Cloud completion receipt.
-        return Ok(owner.filter(|_| idle));
+        let observation = steam_watch::follow(app_id, initial, review, started)?;
+        // This is an invitation to review, not permission to close Steam.
+        let request = review.map(steam_watch::ReviewAttempt::request);
+        return Ok(observation.review_owner(request, |owner| steam_watch::still_idle(app_id, owner)));
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let should_close = {
@@ -4772,7 +4798,7 @@ pub fn run_through_steam(app_id: AppId, args: &LaunchArgs, steam_id: u64, offlin
     Ok(None)
 }
 
-fn start_steam(exe: &Path, steam_id: u64, offline: bool) -> Result<(), String> {
+fn start_steam(exe: &Path, steam_id: u64, offline: bool) -> Result<Option<(u32, u64)>, String> {
     match auto_login(steam_id, offline) {
         Some(_) => tracing::info!("starting the official Steam client in the background with the remembered account"),
         None => tracing::info!("starting the official Steam client in the background (it doesn't remember this account)"),
@@ -4809,11 +4835,27 @@ fn start_steam(exe: &Path, steam_id: u64, offline: bool) -> Result<(), String> {
             cmd.env_remove(var);
         }
     }
-    send_steam_request(cmd).map_err(|e| format!("Couldn't start Steam: {e}"))?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let spawned = {
+        quiet(&mut cmd);
+        spawn_steam_waiter_with(cmd, steam_watch::spawned_identity)
+            .map(|(_, identity)| identity)
+            .map_err(|e| format!("Couldn't start Steam: {e}"))?
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let spawned = {
+        send_steam_request(cmd).map_err(|e| format!("Couldn't start Steam: {e}"))?;
+        None
+    };
     if !wait_until(Duration::from_secs(90), steam_running) {
         return Err("Steam didn't start. Open Steam yourself, then press Play again.".into());
     }
-    Ok(())
+    // steam_exe may be a launcher script: only accept a client which is
+    // still the spawned process or whose live chain leads to that exact
+    // process during initial startup. A detached client remains unowned.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let spawned = spawned.and_then(steam_watch::bind_startup_client);
+    Ok(spawned)
 }
 
 // ------------------------------------------------------------ headless host
@@ -6749,7 +6791,11 @@ mod odin_binding;
 #[cfg(not(windows))]
 mod odin_launch;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod steam_terminal;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod steam_watch;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod steam_window;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 mod odin_native;
 

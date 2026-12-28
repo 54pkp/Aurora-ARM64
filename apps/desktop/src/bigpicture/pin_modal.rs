@@ -199,6 +199,46 @@ pub(crate) fn retire_session(bp: &mut super::BigPicture) {
     }
 }
 
+/// A modal-owned Clear exclusively claims its input frame. If another primary
+/// gesture was already down, discard that gesture through its release frame.
+#[derive(Default)]
+struct PinClearBatch {
+    claimed_frame: Option<u64>,
+    draining_pointer: bool,
+    pointer_blocked_frame: Option<u64>,
+}
+
+impl PinClearBatch {
+    fn claimed(&self, frame: u64) -> bool {
+        self.claimed_frame == Some(frame)
+    }
+
+    fn accepts_input(&self, frame: u64, armed: bool) -> bool {
+        armed && !self.claimed(frame)
+    }
+
+    fn claim(&mut self, frame: u64, primary_down: bool) -> bool {
+        if self.claimed(frame) {
+            return false;
+        }
+        self.claimed_frame = Some(frame);
+        self.draining_pointer |= primary_down;
+        true
+    }
+
+    fn blocks_pointer(&mut self, frame: u64, primary_down: bool) -> bool {
+        if self.claimed(frame) || self.pointer_blocked_frame == Some(frame) {
+            return true;
+        }
+        if !self.draining_pointer {
+            return false;
+        }
+        self.draining_pointer = primary_down;
+        self.pointer_blocked_frame = Some(frame);
+        true
+    }
+}
+
 /// Native fullscreen gamepad PIN entry modal for Family View / Lock Screen.
 pub(crate) struct PinLockModal {
     purpose: PinModalPurpose,
@@ -209,6 +249,7 @@ pub(crate) struct PinLockModal {
     opened_at_secs: u64,
     opened_frame: Option<u64>,
     pending_presses: Vec<(Press, bool)>,
+    clear_batch: PinClearBatch,
     feedback: Option<PinFeedback>,
     /// Display-only monotonic clock. Never used for PIN verification or cooldown.
     error_started_at: Option<std::time::Instant>,
@@ -257,6 +298,7 @@ impl PinLockModal {
             opened_at_secs: now_secs,
             opened_frame: None,
             pending_presses: Vec::new(),
+            clear_batch: PinClearBatch::default(),
             feedback: None,
             error_started_at: None,
             persist_to_disk: !cfg!(test),
@@ -413,6 +455,24 @@ impl PinLockModal {
         self.wipe_current_digits();
         self.clear_entry_error();
         (PinModalOutcome::Pending, changed.then_some(Cue::Back))
+    }
+
+    fn apply_batch_clear(
+        &mut self,
+        frame: u64,
+        requested: bool,
+        reviewed: bool,
+        cooldown_secs: u64,
+        primary_down: bool,
+    ) -> Option<Cue> {
+        // A clear aimed at a moving or disabled layout is discarded, never
+        // retried. Such a batch must not turn into an affirmative action.
+        if requested && self.clear_batch.claim(frame, primary_down)
+            && reviewed && cooldown_secs == 0
+        {
+            return self.clear_current_entry().1;
+        }
+        None
     }
 
     fn retained_notice() -> &'static str {
@@ -921,7 +981,9 @@ impl PinLockModal {
         let frame_nr = ctx.cumulative_frame_nr();
         let opened_frame = *self.opened_frame.get_or_insert(frame_nr);
         let armed = frame_nr > opened_frame && ctx.current_pass_index() == 0
-            && !bp.chat_input_blocked && super::handoff::focused(&ctx);
+            && ctx.viewport_id() == egui::ViewportId::ROOT
+            && !bp.chat_input_blocked && super::handoff::focused(&ctx)
+            && ui.is_visible() && ui.is_enabled() && ui.clip_rect().intersect(ui.max_rect()).is_positive();
 
         // Refresh cooldown countdown feedback and request 1 Hz repaint while cooling down.
         let cooldown_secs = if matches!(self.purpose, PinModalPurpose::ConfigureNew) {
@@ -949,9 +1011,7 @@ impl PinLockModal {
 
         // Cancel wins even if Confirm/input was queued earlier in this frame.
         let presses = std::mem::take(&mut self.pending_presses);
-        if armed && (presses.iter().any(|(p, _)| matches!(p, Press::B))
-            || ctx.input(|i| i.key_pressed(egui::Key::Escape)))
-        {
+        if armed && pin_cancel_pressed(&presses, ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
             nav_sound::play_with_policy(Cue::Back, nav_policy);
             ctx.request_repaint();
             return self.handle_back();
@@ -961,8 +1021,19 @@ impl PinLockModal {
         let (screen, footer) = clear_control_layout(full, s);
         // Own an independent strip in both skins: this click is never an
         // outside dismissal or a click on Confirm, even on a small viewport.
-        let clear = ui.interact(footer, Id::unique("bp-pin-clear-current"), Sense::click());
-        let clear_clicked = armed && clear.clicked();
+        let footer_hit = footer.intersect(ui.clip_rect());
+        let clear = footer_hit.is_positive()
+            .then(|| ui.interact(footer_hit, Id::unique("bp-pin-clear-current"), Sense::click()));
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let pointer_blocked = self.clear_batch.blocks_pointer(frame_nr, primary_down);
+        let pointer_armed = armed && !pointer_blocked;
+        let clear_clicked = pointer_armed
+            && clear.is_some_and(|response| response.clicked_by(egui::PointerButton::Primary))
+            && ctx.input(|i| i.pointer.interact_pos().is_some_and(|pos| footer_hit.contains(pos)));
+        let clear_requested = ctx.input(|i| pin_clear_requested(armed, clear_clicked, &i.events));
+        // Drawing may report an otherwise reviewed layout even with pointer
+        // dispatch disabled. It never grants affirmative input to a clear batch.
+        let pointer_armed = pointer_armed && !clear_requested;
         let steam = bp.is_steam_skin();
         let reduced_motion = paint::is_reduced_motion_ctx(&ctx) || f.app.prefs.bigpicture_instant_menus;
         let shake = self.error_animation(std::time::Instant::now(), reduced_motion);
@@ -990,7 +1061,7 @@ impl PinLockModal {
                 error_shake_elapsed_secs: shake,
                 family: bp.active_glyph_family(bp.effective_pad_mode(f.app.prefs.bigpicture_hints)),
             };
-            Some(draw_pin_modal(ui, screen, s, armed && !clear_clicked, &spec, PinHostEntrance {
+            Some(draw_pin_modal(ui, screen, s, pointer_armed, &spec, PinHostEntrance {
                 opened_frame, active: !bp.chat_input_blocked, allow_motion: !reduced_motion,
             }))
         } else { None };
@@ -1001,6 +1072,17 @@ impl PinLockModal {
         }
         let layout_reviewed = |modal: &Self| steam_view.as_ref().is_none_or(|(_, ready)|
             *ready && modal.pin_layout() == painted_layout);
+        let reviewed = layout_reviewed(self);
+        if let Some(cue) = self.apply_batch_clear(frame_nr, clear_requested, reviewed, cooldown_secs, primary_down) {
+            nav_sound::play_with_policy(cue, nav_policy);
+        }
+        if clear_requested {
+            ctx.request_repaint();
+        }
+        // All producers share the same claim: discard this already drained
+        // controller queue and the raw keyboard batch rather than replaying
+        // input onto the cleared draft or another stage on a repeated pass.
+        let armed = self.clear_batch.accepts_input(frame_nr, armed);
         for (press, _) in presses.into_iter().filter(|_| armed) {
             let (outcome, cue) = self.apply_presented_press(press, layout_reviewed(self), ctrl, now_secs);
             if steam { ctx.request_repaint(); }
@@ -1013,29 +1095,16 @@ impl PinLockModal {
             }
         }
 
-        // Also accept digits, Backspace, Delete and Tab while armed.
+        // Delete was handled before any routing. Ordinary keys still need
+        // the live layout, except for the existing single-symbol Backspace.
         if armed {
             let positive_keys = layout_reviewed(self);
             let mut key_digits = Vec::new();
             let mut key_backspace = false;
-            let mut clear_entry = false;
             let mut key_toggle_mode = false;
             ctx.input(|i| {
-                for ev in &i.events {
-                    let egui::Event::Key {
-                        key,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                        ..
-                    } = *ev
-                    else {
-                        continue;
-                    };
-                    if modifiers.ctrl || modifiers.alt || modifiers.command {
-                        continue;
-                    }
-                    if !positive_keys && !matches!(key, egui::Key::Delete | egui::Key::Backspace) {
+                for key in i.events.iter().filter_map(pin_keyboard_key) {
+                    if !positive_keys && key != egui::Key::Backspace {
                         continue;
                     }
                     let digit = match key {
@@ -1049,7 +1118,6 @@ impl PinLockModal {
                         egui::Key::Num7 => Some(7),
                         egui::Key::Num8 => Some(8),
                         egui::Key::Num9 => Some(9),
-                        egui::Key::Delete => { clear_entry = true; None }
                         egui::Key::Backspace => {
                             key_backspace = true;
                             None
@@ -1077,30 +1145,21 @@ impl PinLockModal {
                 nav_sound::play_with_policy(if ok { Cue::Confirm } else { Cue::Back }, nav_policy);
                 ctx.request_repaint();
             }
-            if clear_entry {
-                let (_, cue) = self.clear_current_entry();
-                if let Some(cue) = cue { nav_sound::play_with_policy(cue, nav_policy); }
-                ctx.request_repaint();
-            } else if key_backspace && self.backspace() {
+            if key_backspace && self.backspace() {
                 nav_sound::play_with_policy(Cue::Back, nav_policy);
                 ctx.request_repaint();
             }
         }
 
-        if clear_clicked {
-            let (_, cue) = self.clear_current_entry();
-            if let Some(cue) = cue { nav_sound::play_with_policy(cue, nav_policy); }
-            ctx.request_repaint();
-        }
         let hint = if self.input_mode == PinInputMode::Numeric { "L3" } else { "←" };
         let quick = if self.input_mode == PinInputMode::QuickPin { "    → = B" } else { "" };
         ui.painter().rect_filled(footer, CornerRadius::ZERO, f.t.surface);
         paint::line(ui.painter(), footer.center(), Align2::CENTER_CENTER,
             &format!("{hint} / Del  {}    B / Esc  {}{quick}", t!("Clear"), t!("Cancel")),
             w::font_semibold(16.0 * s), f.t.text, footer.width());
-        // A Clear click must never also activate an overlapping control on a
-        // constrained viewport or become the outside-dismiss click in either skin.
-        let armed = armed && !clear_clicked;
+        // Neither a claimed batch nor the release of a pre-clear gesture may
+        // act on the card, even if its geometry overlaps on a narrow screen.
+        let armed = armed && pointer_armed;
         if let Some((events, _)) = steam_view {
             // Hardware may already have switched the page. A pointer intent
             // from that previous layout must not affect the new one.
@@ -1242,7 +1301,7 @@ impl PinLockModal {
         // Input mode switcher bar (>= 48px height, toggles Numeric 0-9 <-> Quick-PIN gamepad buttons).
         let mode_rect = Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), mode_h));
         let mode_resp = ui.interact(mode_rect, KeypadCell::SwitchMode.id(), Sense::click());
-        if mode_resp.hovered() && self.input_mode == PinInputMode::Numeric {
+        if armed && mode_resp.hovered() && self.input_mode == PinInputMode::Numeric {
             self.focus = KeypadCell::SwitchMode;
         }
         if mode_resp.clicked() && armed {
@@ -1310,7 +1369,7 @@ impl PinLockModal {
                             KeypadCell::Confirm => !locked_out && self.digits.len() >= MIN_PIN_LEN,
                         };
                         let resp = ui.interact(rect, cell.id(), Sense::click());
-                        if resp.hovered() && enabled {
+                        if armed && resp.hovered() && enabled {
                             self.focus = cell;
                         }
                         if resp.clicked() && armed {
@@ -1460,7 +1519,7 @@ impl PinLockModal {
         );
         let confirm_enabled = !locked_out && self.digits.len() >= MIN_PIN_LEN;
         let confirm_resp = ui.interact(confirm_rect, KeypadCell::Confirm.id(), Sense::click());
-        if confirm_resp.hovered() && confirm_enabled {
+        if armed && confirm_resp.hovered() && confirm_enabled {
             self.focus = KeypadCell::Confirm;
         }
         if confirm_resp.clicked() && armed {
@@ -1528,6 +1587,25 @@ impl PinLockModal {
 
         PinModalOutcome::Pending
     }
+}
+
+fn pin_cancel_pressed(presses: &[(Press, bool)], escape_pressed: bool) -> bool {
+    escape_pressed || presses.iter().any(|(press, _)| matches!(press, Press::B))
+}
+
+fn pin_keyboard_key(event: &egui::Event) -> Option<egui::Key> {
+    match *event {
+        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+            if !modifiers.ctrl && !modifiers.alt && !modifiers.command => Some(key),
+        _ => None,
+    }
+}
+
+fn pin_clear_requested(armed: bool, footer_clicked: bool, events: &[egui::Event]) -> bool {
+    armed && (footer_clicked || events.iter().any(|event| {
+        pin_keyboard_key(event) == Some(egui::Key::Delete)
+            && matches!(event, egui::Event::Key { physical_key: None | Some(egui::Key::Delete), .. })
+    }))
 }
 
 fn clear_control_layout(full: Rect, scale: f32) -> (Rect, Rect) {
@@ -2056,6 +2134,178 @@ mod tests {
         assert!(modal.display_steam_feedback(warning, body, body).is_none());
         modal.feedback = Some(PinFeedback::ConfirmMismatch);
         assert_eq!(modal.display_steam_feedback(warning, body, body).map(|(_, color)| color), Some(warning));
+    }
+
+    fn w21_pin_key_event(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn w21_pin_clear_claims_mixed_inputs_in_both_orders_modes_and_steps() {
+        for mode in [PinInputMode::Numeric, PinInputMode::QuickPin] {
+            let key = match mode {
+                PinInputMode::Numeric => PinInputKey::Digit(2),
+                PinInputMode::QuickPin => PinInputKey::X,
+            };
+            for second_step in [false, true] {
+                // The first, second, and current values are anonymous in-memory fixtures.
+                let first = vec![key; MIN_PIN_LEN];
+                for (footer, delete) in [(true, false), (false, true), (true, true)] {
+                    for reversed in [false, true] {
+                        let mut ctrl = PinLockController::unconfigured();
+                        let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 1);
+                        modal.set_input_mode(mode);
+                        modal.focus = KeypadCell::Confirm;
+                        modal.digits = vec![key; MIN_PIN_LEN];
+                        if second_step {
+                            modal.stage = ConfigureStage::ConfirmSecond { first_digits: first.clone() };
+                            modal.feedback = Some(PinFeedback::ConfirmStepPrompt);
+                        }
+                        let mut events = vec![
+                            w21_pin_key_event(egui::Key::Num3, true),
+                            w21_pin_key_event(egui::Key::Tab, true),
+                        ];
+                        if delete {
+                            events.push(w21_pin_key_event(egui::Key::Delete, true));
+                        }
+                        let mut pad = [Press::A, Press::Y, Press::Start, Press::Select];
+                        if reversed {
+                            pad.reverse();
+                            events.reverse();
+                        }
+                        assert!(matches!(
+                            modal.apply_batch_clear(2, pin_clear_requested(true, footer, &events), true, 0, false),
+                            Some(Cue::Back)
+                        ));
+                        if modal.clear_batch.accepts_input(2, true) {
+                            for press in pad {
+                                modal.apply_presented_press(press, true, &mut ctrl, 1);
+                            }
+                            modal.push_digit(3, &ctrl, 1);
+                        }
+                        assert_eq!(modal.entered_len(), 0);
+                        assert_eq!(modal.pin_layout(), (mode, second_step));
+                        assert_eq!(modal.focused_cell(), KeypadCell::Confirm);
+                        if second_step {
+                            assert!(matches!(&modal.stage, ConfigureStage::ConfirmSecond { first_digits } if first_digits == &first));
+                            assert!(matches!(modal.feedback, Some(PinFeedback::ConfirmStepPrompt)));
+                        }
+                        assert!(!ctrl.is_configured());
+                        assert_eq!(ctrl.remaining_cooldown_secs(1), 0);
+                        assert_eq!(modal.status_notice(), None);
+                        assert!(modal.apply_batch_clear(2, true, true, 0, false).is_none());
+                        assert!(!modal.clear_batch.accepts_input(2, true));
+                        assert!(modal.clear_batch.accepts_input(3, true));
+                        modal.focus = KeypadCell::Digit(1);
+                        modal.apply_presented_press(Press::A, true, &mut ctrl, 2);
+                        assert_eq!(modal.entered_len(), 1);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w21_pin_clear_physical_cancel_wins_without_claiming_clear() {
+        let events = [w21_pin_key_event(egui::Key::Delete, true)];
+        for (presses, escape) in [
+            ([(Press::A, false), (Press::B, false)], false),
+            ([(Press::B, false), (Press::A, false)], false),
+            ([(Press::A, false), (Press::Y, false)], true),
+        ] {
+            let ctrl = PinLockController::unconfigured();
+            let mut modal = PinLockModal::open(PinModalPurpose::ConfigureNew, 1);
+            modal.stage = ConfigureStage::ConfirmSecond { first_digits: vec![PinInputKey::A; MIN_PIN_LEN] };
+            modal.digits = vec![PinInputKey::A; MIN_PIN_LEN];
+            assert!(pin_clear_requested(true, true, &events));
+            assert!(pin_cancel_pressed(&presses, escape));
+            assert_eq!(modal.handle_back(), PinModalOutcome::Cancelled);
+            assert!(!modal.clear_batch.claimed(2));
+            assert!(matches!(&modal.stage, ConfigureStage::EnterFirst));
+            assert_eq!(modal.entered_len(), 0);
+            assert!(!ctrl.is_configured());
+        }
+    }
+
+    #[test]
+    fn w21_pin_clear_does_not_spend_a_verification_attempt() {
+        for purpose in [PinModalPurpose::Unlock, PinModalPurpose::VerifyToDisable] {
+            let mut ctrl = configured_controller("4242"); // Anonymous test controller only.
+            ctrl.lock();
+            let state = ctrl.state();
+            let failed_attempts = ctrl.failed_attempts();
+            let mut modal = PinLockModal::open(purpose, 1);
+            modal.focus = KeypadCell::Confirm;
+            modal.digits = vec![PinInputKey::Digit(7); MIN_PIN_LEN];
+            let events = [w21_pin_key_event(egui::Key::Delete, true)];
+            assert!(matches!(
+                modal.apply_batch_clear(2, pin_clear_requested(true, false, &events), true, 0, false),
+                Some(Cue::Back)
+            ));
+            if modal.clear_batch.accepts_input(2, true) {
+                modal.apply_presented_press(Press::A, true, &mut ctrl, 1);
+            }
+            assert_eq!(modal.entered_len(), 0);
+            assert_eq!(ctrl.failed_attempts(), failed_attempts);
+            assert_eq!(ctrl.state(), state);
+            assert!(ctrl.is_configured());
+            assert_eq!(modal.status_notice(), None);
+        }
+    }
+
+    #[test]
+    fn w21_pin_clear_discards_hidden_stale_and_cooling_batches() {
+        let events = [w21_pin_key_event(egui::Key::Delete, true)];
+        let mut modal = PinLockModal::open(PinModalPurpose::Unlock, 1);
+        modal.digits = vec![PinInputKey::Digit(2); MIN_PIN_LEN];
+        // First frame, repeated pass, hidden and wrong/focus-lost viewport
+        // cannot authorize an event; old presentation and cooldown cannot clear.
+        for (frame, armed, ready, cooling) in [(1, false, true, 0), (2, true, false, 0), (3, true, true, 4)] {
+            assert!(modal.apply_batch_clear(frame, pin_clear_requested(armed, true, &events), ready, cooling, false).is_none());
+            assert_eq!(modal.entered_len(), MIN_PIN_LEN);
+            assert!(!modal.clear_batch.accepts_input(frame, armed));
+            if armed {
+                assert!(modal.apply_batch_clear(frame, true, true, 0, false).is_none());
+                assert_eq!(modal.entered_len(), MIN_PIN_LEN);
+            }
+        }
+        assert!(modal.apply_batch_clear(4, pin_clear_requested(true, false, &[]), true, 0, false).is_none());
+        assert_eq!(modal.entered_len(), MIN_PIN_LEN);
+        assert!(matches!(modal.apply_batch_clear(5, true, true, 0, false), Some(Cue::Back)));
+        assert_eq!(modal.entered_len(), 0);
+    }
+
+    #[test]
+    fn w21_pin_clear_drops_held_pointer_through_release_and_ignores_release_keys() {
+        let mut guard = PinClearBatch::default();
+        assert!(guard.claim(20, true));
+        assert!(guard.blocks_pointer(20, true));
+        assert!(guard.blocks_pointer(21, true));
+        assert!(guard.blocks_pointer(22, false));
+        assert!(guard.blocks_pointer(22, false), "same-frame repaint cannot replay release");
+        assert!(!guard.blocks_pointer(23, false));
+        assert!(guard.accepts_input(21, true), "new key/pad inputs need not wait for old pointer");
+        let old_delete = w21_pin_key_event(egui::Key::Delete, false);
+        let mut repeat = w21_pin_key_event(egui::Key::Delete, true);
+        if let egui::Event::Key { repeat: held_repeat, .. } = &mut repeat {
+            *held_repeat = true;
+        }
+        let mut remapped = w21_pin_key_event(egui::Key::Delete, true);
+        if let egui::Event::Key { physical_key, .. } = &mut remapped {
+            *physical_key = Some(egui::Key::Enter);
+        }
+        let mut modified = w21_pin_key_event(egui::Key::Delete, true);
+        if let egui::Event::Key { modifiers, .. } = &mut modified {
+            modifiers.ctrl = true;
+        }
+        assert!(!pin_clear_requested(true, false, &[old_delete, repeat, remapped, modified]));
+        assert!(pin_clear_requested(true, false, &[w21_pin_key_event(egui::Key::Delete, true)]));
     }
 
     #[test]
