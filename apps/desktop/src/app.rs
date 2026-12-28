@@ -155,6 +155,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         | Event::BackupProgress { .. } | Event::BackupFinished { .. } | Event::RestoreProgress { .. }
         | Event::RestoreFinished { .. } => C::Download,
         Event::GameLaunching { .. } | Event::GameStarted { .. } | Event::GameStopped { .. }
+        | Event::NativeLauncherExit { .. }
         | Event::GameAttached { .. } | Event::GameOverlay { .. } | Event::GameTextInputOpen { .. }
         | Event::GameTextInputDismiss { .. } | Event::GameAchievementsUnlocked { .. } | Event::LaunchMode { .. }
         | Event::AntiCheatWarning { .. } | Event::SteamHandoffRequested { .. } | Event::RelaunchForSteamDrm { .. }
@@ -238,6 +239,9 @@ mod w38a_client_wake_tests {
             assert_eq!(client_wake_tier(&Event::Unhandled { emsg: 7, name: String::new() }, passive), Silent);
             assert_eq!(client_wake_tier(&Event::Typing { from: 7 }, passive), Immediate(C::Interactive));
             assert_eq!(client_wake_tier(&Event::GameStarted { app_id: 7 }, passive), Immediate(C::Game));
+            assert_eq!(client_wake_tier(&Event::NativeLauncherExit {
+                owner: 8, epoch: 2, app_id: 7, reason: client::NativeLauncherReason::Code(137),
+            }, passive), Immediate(C::Game));
             assert_eq!(client_wake_tier(&Event::NotificationsArrived(vec![]), passive), Immediate(C::Notif));
         }
         assert_eq!(client_wake_tier(&Event::ChatGroups(vec![]), true), Silent);
@@ -644,6 +648,7 @@ pub(crate) struct PopupPolicy {
     chat: bool,
     download_complete: bool,
     download_sound: bool,
+    chat_sound: bool,
     pub(crate) steam: bool,
     sound: bool,
     pub(crate) achievements: bool,
@@ -659,6 +664,7 @@ impl PopupPolicy {
             chat: chat && !quiet,
             download_complete: steam && !quiet,
             download_sound: steam && !quiet,
+            chat_sound: chat && steam && !quiet,
             steam: steam && !quiet,
             sound: !quiet,
             achievements: steam && !quiet,
@@ -696,6 +702,10 @@ impl PopupPolicy {
                 && rules.allows_category(NotificationCategory::DownloadComplete, in_game),
             download_sound: steam_allowed
                 && rules.allows_sound(NotificationCategory::DownloadComplete, in_game),
+            // Shared chat and Steam gates remain authoritative; the event's
+            // own toast toggle is not an audio gate.
+            chat_sound: chat && steam_allowed
+                && rules.allows_sound(NotificationCategory::ChatMessage, in_game),
             steam: steam_allowed,
             sound,
             achievements,
@@ -721,8 +731,53 @@ impl PopupPolicy {
         match kind {
             ToastKind::Feedback | ToastKind::Voice(_)=>false,
             ToastKind::DownloadComplete => self.download_sound,
+            ToastKind::Chat => self.chat_sound,
+            // Only the live direct-message event owns its cue; inbox copies
+            // (including late/replayed type 13) cannot sound it again.
+            ToastKind::Steam(13, _) => false,
             _ => self.sound && self.allows(kind),
         }
+    }
+
+    fn dispatch_notification(
+        self,
+        kind: ToastKind,
+        playback: crate::bigpicture::nav_sound::PlaybackPolicy,
+        mut deliver: impl FnMut(NotificationEffect),
+    ) {
+        if self.allows(kind) {
+            deliver(NotificationEffect::Popup);
+        }
+        if self.allows_sound(kind) && playback.allows_playback() {
+            deliver(NotificationEffect::Sound);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotificationEffect {
+    Popup,
+    Sound,
+}
+
+// Reuse the actual client state's accepted insertion, not a second chat
+// payload cache/heuristic: an echo, history load or inbox notification is
+// never a new direct-message delivery. No message contents retained here.
+fn direct_message_count(state: &client::State, event: &Event) -> Option<usize> {
+    match event {
+        Event::Message(m) => Some(state.chats.get(&m.friend).map_or(0, |chat| chat.len())),
+        _ => None,
+    }
+}
+
+fn new_direct_message(
+    state: &client::State, event: &Event, before: Option<usize>, open: bool,
+) -> bool {
+    if let Event::Message(m) = event {
+        state.steam_id != 0 && m.from != state.steam_id && !open
+            && before.is_some_and(|n| direct_message_count(state, event).is_some_and(|after| after > n))
+    } else {
+        false
     }
 }
 
@@ -895,6 +950,119 @@ mod popup_policy_tests {
         assert!(error.keep(hidden, false));
     }
 
+    fn audible_notification() -> crate::bigpicture::nav_sound::PlaybackPolicy {
+        crate::bigpicture::nav_sound::PlaybackPolicy {
+            ui_nav_sounds: true, do_not_disturb: false,
+            system_muted: false, volume_percent: Some(50),
+        }
+    }
+
+    fn notification_effects(
+        policy: PopupPolicy, kind: ToastKind, playback: crate::bigpicture::nav_sound::PlaybackPolicy,
+    ) -> Vec<super::NotificationEffect> {
+        let mut effects = Vec::new();
+        policy.dispatch_notification(kind, playback, |effect| effects.push(effect));
+        effects
+    }
+
+    #[test]
+    fn w24_download_and_chat_dispatch_independent_popup_and_sound_and_mute() {
+        use super::NotificationEffect::{Popup, Sound};
+        use crate::bigpicture::system::notif_rules::{CategoryNotifRule, NotificationCategory as Category, NotificationPolicy};
+        for (category, kind) in [(Category::DownloadComplete, ToastKind::DownloadComplete),
+                                  (Category::ChatMessage, ToastKind::Chat)] {
+            for show_toast in [false, true] {
+                for play_sound in [false, true] {
+                    let mut rules = NotificationPolicy::default();
+                    // Other categories may be audible; this event must not
+                    // borrow their sound (especially achievement or invite).
+                    for other in rules.rules.values_mut() { other.play_sound = true; }
+                    rules.rules.insert(category, CategoryNotifRule { show_toast, play_sound, show_in_game: false });
+                    let policy = |rules: &NotificationPolicy, quiet, chat, steam, game| {
+                        PopupPolicy::from_flags_and_rules(quiet, chat, steam, false, game, rules)
+                    };
+                    let live = policy(&rules, false, true, true, false);
+                    let expected: Vec<_> = [show_toast.then_some(Popup), play_sound.then_some(Sound)]
+                        .into_iter().flatten().collect();
+                    assert_eq!(notification_effects(live, kind, audible_notification()), expected);
+                    // The unchanged failed-download route is a Feedback toast,
+                    // never the successful DownloadComplete cue.
+                    assert_eq!(notification_effects(live, ToastKind::Feedback, audible_notification()), [Popup]);
+                    for blocked in [
+                        crate::bigpicture::nav_sound::PlaybackPolicy { ui_nav_sounds: false, ..audible_notification() },
+                        crate::bigpicture::nav_sound::PlaybackPolicy { do_not_disturb: true, ..audible_notification() },
+                        crate::bigpicture::nav_sound::PlaybackPolicy { system_muted: true, ..audible_notification() },
+                        crate::bigpicture::nav_sound::PlaybackPolicy { volume_percent: Some(0), ..audible_notification() },
+                    ] {
+                        assert_eq!(notification_effects(live, kind, blocked), show_toast.then_some(Popup).into_iter().collect::<Vec<_>>());
+                    }
+                    assert!(notification_effects(policy(&rules, true, true, true, false), kind, audible_notification()).is_empty());
+                    assert!(notification_effects(policy(&rules, false, true, true, true), kind, audible_notification()).is_empty());
+                    // The shared Steam master denies audio for both; direct
+                    // chat keeps its existing popup permission independently.
+                    assert!(!notification_effects(policy(&rules, false, true, false, false), kind, audible_notification()).contains(&Sound));
+                    if matches!(kind, ToastKind::Chat) {
+                        assert!(notification_effects(policy(&rules, false, false, true, false), kind, audible_notification()).is_empty());
+                        assert!(!live.allows_sound(ToastKind::Steam(13, 7)));
+                    }
+                    rules.rules.get_mut(&category).unwrap().show_in_game = true;
+                    assert_eq!(notification_effects(policy(&rules, false, true, true, true), kind, audible_notification()), expected);
+                    rules.auto_dnd_in_game = true;
+                    assert!(notification_effects(policy(&rules, false, true, true, true), kind, audible_notification()).is_empty());
+                    rules.do_not_disturb = true;
+                    assert!(notification_effects(policy(&rules, false, true, true, false), kind, audible_notification()).is_empty());
+                    rules.do_not_disturb = false;
+                    rules.play_popup_sounds = false;
+                    assert_eq!(notification_effects(policy(&rules, false, true, true, false), kind, audible_notification()),
+                               show_toast.then_some(Popup).into_iter().collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w24_direct_sound_requires_new_nonself_closed_chat_and_only_live_event() {
+        use super::{direct_message_count, new_direct_message, NotificationEffect::Sound};
+        use crate::bigpicture::system::notif_rules::{CategoryNotifRule, NotificationCategory::ChatMessage, NotificationPolicy};
+        use client::Event;
+        let mut rules = NotificationPolicy::default();
+        rules.rules.insert(ChatMessage, CategoryNotifRule { show_toast: false, play_sound: true, show_in_game: true });
+        let policy = PopupPolicy::from_flags_and_rules(false, true, true, true, false, &rules);
+        let mut state = client::State::default();
+        state.steam_id = 11;
+        let msg = |from, time, label: &str| model::ChatMessage {
+            friend: 12, from, time, text: label.into(), invite: None, group_invite: None, media: vec![],
+        };
+        let direct = Event::Message(msg(12, 10, "one"));
+        let mut consume = |event: &Event, open| {
+            let before = direct_message_count(&state, event);
+            state.apply(event);
+            if new_direct_message(&state, event, before, open) {
+                notification_effects(policy, ToastKind::Chat, audible_notification())
+            } else {
+                Vec::new()
+            }
+        };
+        assert_eq!(consume(&direct, false), [Sound]);  // no toast/preview callback
+        assert!(consume(&direct, false).is_empty());   // exact replay
+        assert!(consume(&Event::Message(msg(12, 12, "one")), false).is_empty()); // client echo
+        assert!(consume(&Event::Message(msg(11, 20, "self")), false).is_empty());
+        let open = Event::Message(msg(12, 21, "open"));
+        assert!(consume(&open, true).is_empty());
+        assert!(consume(&open, false).is_empty()); // closing the conversation cannot replay it
+        let group = Event::GroupMessage(model::GroupMessage {
+            group_id: 3, chat_id: 4, from: 12, text: "group".into(), time: 22,
+            ordinal: 1, invite: None, group_invite: None, deleted: false,
+            server_msg: None, reactions: vec![], mentioned_me: true, media: vec![],
+        });
+        assert!(consume(&group, false).is_empty());
+        let inbox = Event::NotificationsArrived(vec![model::Notification { id: 8, kind: 13, ..Default::default() }]);
+        assert!(consume(&inbox, false).is_empty());
+        assert!(!policy.allows_sound(ToastKind::Steam(13, 8)));
+        assert!(consume(&Event::History { friend: 12, messages: vec![msg(12, 23, "history")] }, false).is_empty());
+        assert_eq!(consume(&Event::Message(msg(12, 24, "new")), false), [Sound]);
+    }
+
     #[test]
     fn critical_banner_consumes_only_cancel_and_never_rearms_in_the_same_cycle() {
         use crate::bigpicture::input::Press;
@@ -990,8 +1158,8 @@ mod popup_policy_tests {
                     assert_eq!(policy.allows(ToastKind::Steam(13, 1)), !quiet && chat && steam);
                     assert_eq!(policy.allows(ToastKind::Steam(5, 2)), !quiet && steam);
                     assert_eq!(policy.allows_sound(ToastKind::Feedback), false);
-                    assert_eq!(policy.allows_sound(ToastKind::Chat), !quiet && chat);
-                    assert_eq!(policy.allows_sound(ToastKind::Steam(13, 1)), !quiet && chat && steam);
+                    assert_eq!(policy.allows_sound(ToastKind::Chat), !quiet && chat && steam);
+                    assert!(!policy.allows_sound(ToastKind::Steam(13, 1)));
                     assert_eq!(policy.allows_sound(ToastKind::Steam(5, 2)), !quiet && steam);
                 }
             }
@@ -1987,7 +2155,91 @@ mod voice_root_ptt {
     }
 }
 
+// A typed native-launcher evidence marker is not a failure or stop. Only
+// the very next FIFO event can claim it, across logic/paint boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NativeLauncherExitNotice {
+    owner: model::SteamId,
+    epoch: u64,
+    login_generation: u64,
+    app_id: model::AppId,
+    playing_revision: u64,
+    reason: client::NativeLauncherReason,
+}
+
+impl NativeLauncherExitNotice {
+    fn same_login(self, state: &client::State, login_generation: u64) -> bool {
+        state.phase == client::state::Phase::LoggedIn
+            && self.owner != 0 && self.owner == state.steam_id
+            && self.epoch != 0 && self.epoch == state.launch_epoch
+            && self.login_generation != 0 && self.login_generation == login_generation
+    }
+
+    fn before_stop(self, state: &client::State, login_generation: u64, app_id: model::AppId) -> bool {
+        self.same_login(state, login_generation) && self.app_id != 0 && self.app_id == app_id
+            && state.playing == Some(app_id) && self.playing_revision != 0
+            && self.playing_revision == state.playing_revision
+    }
+
+    fn committed_stop(self, state: &client::State, login_generation: u64, prior_play_revision: u64) -> bool {
+        self.same_login(state, login_generation) && self.playing_revision == prior_play_revision
+            && state.playing.is_none() && state.playing_revision == prior_play_revision.wrapping_add(1)
+    }
+
+    // Localized, factual launcher-only copy; never infer a game crash, OOM,
+    // abnormal game exit or a preparation failure from a numeric code/signal.
+    fn text(self, lang: i18n::Lang, game: &str) -> (String, String) {
+        use client::NativeLauncherReason::{Code, Signal};
+        let (title, code, signal) = match lang {
+            i18n::Lang::SimplifiedChinese => ("游戏启动器已退出", "启动器退出码", "启动器终止信号"),
+            i18n::Lang::French => ("Le lanceur du jeu s’est fermé", "Code de sortie du lanceur", "Signal d’arrêt du lanceur"),
+            i18n::Lang::Spanish => ("El lanzador del juego se cerró", "Código de salida del lanzador", "Señal de terminación del lanzador"),
+            i18n::Lang::Russian => ("Программа запуска игры завершилась", "Код выхода программы запуска", "Сигнал завершения программы запуска"),
+            i18n::Lang::English => ("Game launcher exited", "Launcher exit code", "Launcher termination signal"),
+        };
+        let (label, value) = match self.reason { Code(n) => (code, n), Signal(n) => (signal, n) };
+        (title.into(), format!("{game} — {label}: {value}"))
+    }
+}
+
+#[derive(Default)]
+struct NativeLauncherExitGate {
+    pending: Option<NativeLauncherExitNotice>,
+}
+
+impl NativeLauncherExitGate {
+    fn clear(&mut self) { self.pending = None; }
+
+    fn observe(
+        &mut self, state: &client::State, event: &Event, login_generation: u64, eligible: bool,
+    ) -> Option<NativeLauncherExitNotice> {
+        let prior = self.pending.take();
+        if !eligible { return None; }
+        match event {
+            Event::NativeLauncherExit { owner, epoch, app_id, reason } => {
+                let abnormal = match *reason {
+                    client::NativeLauncherReason::Code(n) => n != 0,
+                    client::NativeLauncherReason::Signal(n) => n > 0,
+                };
+                let notice = NativeLauncherExitNotice {
+                    owner: *owner, epoch: *epoch, login_generation, app_id: *app_id,
+                    playing_revision: state.playing_revision, reason: *reason,
+                };
+                if abnormal && notice.before_stop(state, login_generation, *app_id) {
+                    self.pending = Some(notice);
+                }
+                None
+            }
+            Event::GameStopped { app_id } => prior.filter(|n| n.before_stop(state, login_generation, *app_id)),
+            // Even an unrelated data or rejected local read between the
+            // marker and stop breaks adjacency; no search of later events.
+            _ => None,
+        }
+    }
+}
+
 pub struct SteamApp {
+    native_launcher_exit: NativeLauncherExitGate,
     client_lifecycle: std::cell::RefCell<client_lifecycle::Controller>,
     client_lifecycle_ctx: egui::Context,
     client_lifecycle_session: u64,
@@ -2135,6 +2387,109 @@ pub struct SteamApp {
     qam_login_generation: u64,
     qam_game_instance: u64,
     qam_report_draft: Option<(u64, u64, String)>,
+}
+
+#[cfg(test)]
+mod w24_native_launcher_exit_tests {
+    use super::*;
+    use client::NativeLauncherReason::{Code, Signal};
+
+    fn running() -> client::State {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 8;
+        state.launch_epoch = 3;
+        state.playing = Some(42);
+        state.playing_revision = 7;
+        state
+    }
+
+    fn marker(reason: client::NativeLauncherReason) -> Event {
+        Event::NativeLauncherExit { owner: 8, epoch: 3, app_id: 42, reason }
+    }
+
+    #[test]
+    fn w24_native_launcher_marker_only_adjacent_committed_stop_once() {
+        for reason in [Code(137), Signal(9)] {
+            let mut gate = NativeLauncherExitGate::default();
+            let mut state = running();
+            let event = marker(reason);
+            assert!(gate.observe(&state, &event, 5, true).is_none());
+            state.apply(&event);
+            assert_eq!(state.playing, Some(42));
+            assert_eq!(state.playing_revision, 7);
+            // Between drains with no event there is no loss of FIFO adjacency.
+            let stop = Event::GameStopped { app_id: 42 };
+            let notice = gate.observe(&state, &stop, 5, true).unwrap();
+            let prior = state.playing_revision;
+            assert!(!notice.committed_stop(&state, 5, prior));
+            state.apply(&stop);
+            assert!(notice.committed_stop(&state, 5, prior));
+            assert!(!notice.committed_stop(&state, 6, prior));
+            assert!(!notice.committed_stop(&state, 5, prior + 1));
+            assert!(gate.observe(&state, &stop, 5, true).is_none());
+            assert!(gate.observe(&state, &event, 5, true).is_none());
+            assert!(gate.observe(&state, &stop, 5, true).is_none());
+            let (title, body) = notice.text(i18n::Lang::English, "Fixture");
+            assert_eq!(title, "Game launcher exited");
+            match reason {
+                Code(137) => assert_eq!(body, "Fixture — Launcher exit code: 137"),
+                Signal(9) => assert_eq!(body, "Fixture — Launcher termination signal: 9"),
+                _ => unreachable!(),
+            }
+            let (_, zh) = notice.text(i18n::Lang::SimplifiedChinese, "测试");
+            assert!(zh.contains("启动器") && !zh.contains("崩溃"));
+        }
+    }
+
+    #[test]
+    fn w24_native_launcher_marker_denies_stale_or_invalid_and_interrupted_receipts() {
+        let stop = Event::GameStopped { app_id: 42 };
+        let state = running();
+        let mut gate = NativeLauncherExitGate::default();
+        for event in [
+            marker(Code(0)), marker(Signal(0)), marker(Signal(-1)),
+            Event::NativeLauncherExit { owner: 9, epoch: 3, app_id: 42, reason: Code(137) },
+            Event::NativeLauncherExit { owner: 8, epoch: 2, app_id: 42, reason: Code(137) },
+            Event::NativeLauncherExit { owner: 8, epoch: 3, app_id: 43, reason: Code(137) },
+        ] {
+            assert!(gate.observe(&state, &event, 5, true).is_none());
+            assert!(gate.observe(&state, &stop, 5, true).is_none());
+        }
+        assert!(gate.observe(&state, &marker(Code(137)), 5, false).is_none());
+        assert!(gate.observe(&state, &stop, 5, true).is_none());
+        assert!(gate.observe(&state, &marker(Code(137)), 0, true).is_none());
+        assert!(gate.observe(&state, &stop, 5, true).is_none());
+
+        for intervening in [
+            Event::Unhandled { emsg: 7, name: "fixture".into() },
+            Event::GameStarted { app_id: 42 }, // same AppId, new instance
+            Event::GameStopped { app_id: 43 },
+            Event::LaunchEpoch { owner: 8, epoch: 4 },
+            Event::LoggedIn { steam_id: 8, account: "fixture".into() },
+            Event::Link(client::Link::Offline),
+        ] {
+            let mut state = running();
+            assert!(gate.observe(&state, &marker(Code(137)), 5, true).is_none());
+            assert!(gate.observe(&state, &intervening, 5, true).is_none());
+            state.apply(&intervening);
+            assert!(gate.observe(&state, &stop, 5, true).is_none());
+        }
+
+        // Rejected event path clears the receipt even without State.apply.
+        assert!(gate.observe(&state, &marker(Code(137)), 5, true).is_none());
+        gate.clear();
+        assert!(gate.observe(&state, &stop, 5, true).is_none());
+        // A generation change outside the drain is checked independently.
+        assert!(gate.observe(&state, &marker(Code(137)), 5, true).is_none());
+        assert!(gate.observe(&state, &stop, 6, true).is_none());
+        let mut changed = running();
+        assert!(gate.observe(&changed, &marker(Code(137)), 5, true).is_none());
+        changed.playing_revision += 1;
+        assert!(gate.observe(&changed, &stop, 5, true).is_none());
+        // An ordinary or intentionally stopped game has no marker and no notice.
+        assert!(gate.observe(&state, &stop, 5, true).is_none());
+    }
 }
 
 // Only localized read results are filtered. Never drop mutation receipts or unlock events.
@@ -2494,6 +2849,7 @@ impl SteamApp {
         let (local_tx, local_rx) = mpsc::channel();
         let isolated_links = client::store::qa_transfers_active();
         let mut app = Self {
+            native_launcher_exit: NativeLauncherExitGate::default(),
             client_lifecycle: Default::default(),
             client_lifecycle_ctx: cc.egui_ctx.clone(),
             client_lifecycle_session: 1,
@@ -2671,6 +3027,15 @@ impl SteamApp {
         self.bigpicture
             .apply_focus_event(crate::bigpicture::focus_arbitrator::FocusEvent::ToastArrived);
         self.toasts.push(Toast { kind, title: title.into(), body: body.into(), until: Toast::deadline(now) });
+    }
+
+    fn notification_playback_policy(&self) -> crate::bigpicture::nav_sound::PlaybackPolicy {
+        crate::bigpicture::nav_sound::PlaybackPolicy {
+            ui_nav_sounds: self.prefs.ui_nav_sounds,
+            do_not_disturb: self.prefs.do_not_disturb,
+            system_muted: self.bigpicture.sys_status.volume_muted,
+            volume_percent: self.bigpicture.sys_status.volume_percent,
+        }
     }
 
     // A controller may change the shared flags while the launcher is hidden.
@@ -2897,6 +3262,7 @@ impl SteamApp {
         crate::overlay::retire_ingame(self, ctx);
         drop(client::ingame::take_new());
         self.toasts.clear();
+        self.native_launcher_exit.clear();
         self.web_fallback = None;
         self.root_notice_gate = RootNoticeGate::default();
         self.activate = None;
@@ -2966,11 +3332,22 @@ impl SteamApp {
             && std::env::var_os("AURORA_ISOLATED_PROBE").is_none()
             && std::env::var_os("AURORA_WAYLAND_PROBE").is_none();
         while let Ok((e, family_received)) = self.events.try_recv() {
-            if !content_reply_matches(&e, language) { continue; }
-            let cancelling = self.login.cancelling;
-            if !self.login.admit_event(&e) {
+            if !content_reply_matches(&e, language) {
+                self.native_launcher_exit.clear();
                 continue;
             }
+            let cancelling = self.login.cancelling;
+            if !self.login.admit_event(&e) {
+                self.native_launcher_exit.clear();
+                continue;
+            }
+            // Every admitted raw event consumes or replaces the prior marker
+            // before applying State. Never carry it past an intervening event.
+            let native_exit = self.native_launcher_exit.observe(
+                &self.state, &e, self.qam_login_generation,
+                !self.demo && !self.exiting && !cancelling
+                    && self.login.signing_in.is_none(),
+            );
             #[cfg(target_os = "linux")]
             if matches!(&e, Event::LoggedIn { .. } | Event::LoggedOut { .. }
                 | Event::LoginFailed(_) | Event::LoginCancelled | Event::ConnectionError { .. })
@@ -2991,18 +3368,8 @@ impl SteamApp {
             {
                 self.toasts.retain(|toast| !matches!(toast.kind, ToastKind::Steam(..)));
             }
-            // Toast-worthy things are decided before state changes.
-            if let Event::Message(m) = &e {
-                let open = (self.prefs.page == "community" && self.current_arg.as_deref() == Some(&m.friend.to_string()))
-                    || (self.friends_window.open && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Friend(m.friend)));
-                if m.from != self.state.steam_id && !open && popups.chat {
-                    let toast = Toast::preview(ToastKind::Chat, now, self.prefs.hide_chat_previews, || {
-                        let name = self.state.persona(m.from).name;
-                        (name, crate::builtin::chat_render::toast_preview(&m.text, &m.media))
-                    });
-                    self.toasts.push(toast);
-                }
-            }
+            // Group and inbox previews retain their own pre-state gates.
+            // Direct-message delivery follows the authoritative insertion below.
             if let Event::GroupMessage(m) = &e {
                 let open_main = self.prefs.page == "community"
                     && self
@@ -3083,7 +3450,35 @@ impl SteamApp {
                 }
                 _ => false,
             };
+            let direct_before = direct_message_count(&self.state, &e);
             self.state.apply(&e);
+            if let Event::Message(m) = &e {
+                let open = (!self.bigpicture.active && self.prefs.page == "community"
+                    && self.current_arg.as_deref() == Some(&m.friend.to_string()))
+                    || (self.friends_window.open && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Friend(m.friend)))
+                    || self.bigpicture.direct_chat_open(m.friend);
+                if new_direct_message(&self.state, &e, direct_before, open) {
+                    // One current snapshot for both decisions, including game
+                    // transitions already applied in this event drain.
+                    let policy = self.refresh_popups();
+                    let playback = self.notification_playback_policy();
+                    policy.dispatch_notification(ToastKind::Chat, playback, |effect| {
+                        match effect {
+                            NotificationEffect::Popup => {
+                                let toast = Toast::preview(ToastKind::Chat, now, policy.hide_chat_previews, || {
+                                    let name = self.state.persona(m.from).name;
+                                    (name, crate::builtin::chat_render::toast_preview(&m.text, &m.media))
+                                });
+                                self.toasts.push(toast);
+                            }
+                            NotificationEffect::Sound => {
+                                use crate::bigpicture::nav_sound::{self, Cue};
+                                nav_sound::play_with_policy(Cue::Confirm, playback);
+                            }
+                        }
+                    });
+                }
+            }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             client::observe_managed_render_launch(
                 (prev_steam_id, prior_launch_epoch, prior_playing, prior_play_revision),
@@ -3446,6 +3841,19 @@ impl SteamApp {
                         } else {
                             crate::odin_sway::nested::invalidate(true);
                         }
+                    }
+                    // This notice does not own the stop. Only after its
+                    // existing cleanup and exact State revision committed may
+                    // the immediately preceding marker be rendered once.
+                    if let Some(notice) = native_exit.filter(|n| {
+                        n.committed_stop(&self.state, self.qam_login_generation, prior_play_revision)
+                    }) {
+                        let game = self.state.app_name(notice.app_id)
+                            .filter(|s| !s.is_empty()).map(|s| s.to_string())
+                            .unwrap_or_else(|| format!("App {}", notice.app_id));
+                        let (title, body) = notice.text(i18n::language(), &game);
+                        self.toast(now, title, body);
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
                     }
                     self.reload_local_async(ctx);
                 }
@@ -4151,18 +4559,16 @@ impl SteamApp {
                 Action::DownloadCompleteToast(text) => {
                     let policy = self.refresh_popups();
                     let kind = ToastKind::DownloadComplete;
-                    if policy.allows(kind) {
-                        self.push_toast(kind, now, text, "");
-                        if policy.allows_sound(kind) {
-                            use crate::bigpicture::nav_sound::{self, Cue, PlaybackPolicy};
-                            nav_sound::play_with_policy(Cue::Confirm, PlaybackPolicy {
-                                ui_nav_sounds: self.prefs.ui_nav_sounds,
-                                do_not_disturb: self.prefs.do_not_disturb,
-                                system_muted: self.bigpicture.sys_status.volume_muted,
-                                volume_percent: self.bigpicture.sys_status.volume_percent,
-                            });
+                    let playback = self.notification_playback_policy();
+                    policy.dispatch_notification(kind, playback, |effect| {
+                        match effect {
+                            NotificationEffect::Popup => self.push_toast(kind, now, &text, ""),
+                            NotificationEffect::Sound => {
+                                use crate::bigpicture::nav_sound::{self, Cue};
+                                nav_sound::play_with_policy(Cue::Confirm, playback);
+                            }
                         }
-                    }
+                    });
                 }
                 Action::SetTheme(t) => self.prefs.theme = t,
                 Action::SetZoom(z) => self.prefs.zoom = z.clamp(0.7, 2.0),

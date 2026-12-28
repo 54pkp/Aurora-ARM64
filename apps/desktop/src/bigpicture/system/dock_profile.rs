@@ -35,6 +35,108 @@ pub(crate) const DOCK_PROFILES_FILENAME: &str = "dock-profiles.json";
 
 const MAX_DOCK_PROFILE_BYTES: u64 = 64 * 1024;
 
+// W24 physical output mode protocol. Keep exact millihertz separate from the
+// historical profile's rounded presentation-only DisplayMode.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) use crate::odin_sway::output_mode::{Mode as OutputMode, Phase as ModePhase, Snapshot as ModeSnapshot};
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OutputMode { pub(crate) width: u32, pub(crate) height: u32, pub(crate) mhz: u32 }
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModePhase { Unavailable, Idle, Applying, Preview, Confirmed, Reverted, Failed }
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ModeSnapshot {
+    pub(crate) generation: u64,
+    pub(crate) connector: String,
+    pub(crate) current: Option<OutputMode>,
+    pub(crate) modes: Vec<OutputMode>,
+    pub(crate) automatic: bool,
+    pub(crate) ticket: Option<u64>,
+    pub(crate) phase: ModePhase,
+    pub(crate) remaining_ms: u32,
+    pub(crate) detail: String,
+}
+
+fn unavailable_mode_snapshot(detail: &str) -> ModeSnapshot {
+    ModeSnapshot { generation: 0, connector: String::new(), current: None, modes: Vec::new(), automatic: false,
+        ticket: None, phase: ModePhase::Unavailable, remaining_ms: 0, detail: detail.into() }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct ExactOutputMode { width: u32, height: u32, mhz: u32 }
+impl From<OutputMode> for ExactOutputMode {
+    fn from(mode: OutputMode) -> Self { Self { width: mode.width, height: mode.height, mhz: mode.mhz } }
+}
+impl From<ExactOutputMode> for OutputMode {
+    fn from(mode: ExactOutputMode) -> Self { Self { width: mode.width, height: mode.height, mhz: mode.mhz } }
+}
+
+/// Only confirmed, read-back mode choices are persisted. A pending ticket,
+/// inferred preferred mode or rounded-Hz legacy profile is never a record.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct ConfirmedOutputMode {
+    generation: u64, connector: String, mode: ExactOutputMode, automatic: bool,
+}
+
+/// The exact candidate is durably saved before FINALIZE, retaining the old
+/// confirmed preference until the guardian's final same-ticket receipt.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct PendingModeSave { ticket: u64, previous: Option<ConfirmedOutputMode>, candidate: ConfirmedOutputMode }
+impl ConfirmedOutputMode {
+    fn matches_current(&self, snap: &ModeSnapshot) -> bool {
+        let mode = OutputMode::from(self.mode);
+        self.generation != 0 && self.generation == snap.generation && self.connector == snap.connector
+            && is_external_connector_name(&snap.connector) && snap.current == Some(mode) && snap.modes.contains(&mode)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug)]
+struct ModeTransaction {
+    generation: u64, connector: String, ticket: u64,
+    original: OutputMode, target: Option<OutputMode>,
+    deadline: std::time::Instant, confirm_requested: bool, cancelled: bool,
+}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ModeTransaction {
+    fn prepare(snap: &ModeSnapshot, generation: u64, target: Option<OutputMode>,
+               now: std::time::Instant) -> Result<Self, String> {
+        if generation == 0 || snap.generation != generation || !is_external_connector_name(&snap.connector)
+            || !matches!(snap.phase, ModePhase::Idle | ModePhase::Confirmed | ModePhase::Reverted | ModePhase::Failed) {
+            return Err("Current managed external output is not available".into());
+        }
+        let original = snap.current.filter(|mode| mode.width > 0 && mode.height > 0 && mode.mhz > 0
+            && snap.modes.contains(mode)).ok_or("No exact supported rollback mode")?;
+        if target.is_some_and(|mode| mode.width == 0 || mode.height == 0 || mode.mhz == 0 || !snap.modes.contains(&mode)) {
+            return Err("Requested mode is not advertised on this output generation".into());
+        }
+        Ok(Self { generation, connector: snap.connector.clone(), ticket: 0, original, target,
+            deadline: now + std::time::Duration::from_secs(15), confirm_requested: false, cancelled: false })
+    }
+    fn same_scope(&self, snap: &ModeSnapshot) -> bool {
+        self.ticket != 0 && snap.ticket == Some(self.ticket) && snap.generation == self.generation
+            && snap.connector == self.connector && is_external_connector_name(&snap.connector)
+    }
+    fn exact_target(&self, snap: &ModeSnapshot) -> Option<OutputMode> {
+        if !self.same_scope(snap) || snap.automatic != self.target.is_none() || !snap.modes.contains(&self.original) { return None; }
+        let actual = snap.current?;
+        (actual.width > 0 && actual.height > 0 && actual.mhz > 0 && snap.modes.contains(&actual)
+            && self.target.is_none_or(|requested| requested == actual)).then_some(actual)
+    }
+    fn may_confirm(&self, snap: &ModeSnapshot, now: std::time::Instant) -> bool {
+        !self.confirm_requested && !self.cancelled && now < self.deadline && snap.remaining_ms > 0
+            && snap.phase == ModePhase::Preview && self.exact_target(snap).is_some()
+    }
+    fn confirmed_record(&self, snap: &ModeSnapshot, now: std::time::Instant) -> Option<ConfirmedOutputMode> {
+        if !self.confirm_requested || self.cancelled || now >= self.deadline || snap.remaining_ms == 0 || snap.phase != ModePhase::Confirmed { return None; }
+        Some(ConfirmedOutputMode { generation: self.generation, connector: self.connector.clone(),
+            mode: self.exact_target(snap)?.into(), automatic: self.target.is_none() })
+    }
+}
+
 /// Resolution and refresh rate mode for a display.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub(crate) struct DisplayMode {
@@ -144,6 +246,8 @@ pub(crate) struct DockStateMachine {
     active_plan: ActiveOutputPlan,
     handheld_plan: ActiveOutputPlan,
     saved_profiles: BTreeMap<String, SavedDisplayProfile>,
+    confirmed_modes: BTreeMap<String, ConfirmedOutputMode>,
+    pending_mode_save: Option<PendingModeSave>,
 }
 
 impl Default for DockStateMachine {
@@ -159,6 +263,8 @@ impl DockStateMachine {
             active_plan: handheld.clone(),
             handheld_plan: handheld,
             saved_profiles: BTreeMap::new(),
+            confirmed_modes: BTreeMap::new(),
+            pending_mode_save: None,
         }
     }
 
@@ -182,18 +288,26 @@ impl DockStateMachine {
             .map(|h| PathBuf::from(h).join(".config").join("aurora").join(DOCK_PROFILES_FILENAME))
     }
 
+    /// Strict bounded evidence reader for a confirmed preference transaction.
+    fn read_confirmable_store(path: &Path) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind, Read};
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::with_defaults()),
+            Err(err) => return Err(err),
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_DOCK_PROFILE_BYTES {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid dock profile store"));
+        }
+        let mut raw = Vec::new();
+        std::fs::File::open(path)?.take(MAX_DOCK_PROFILE_BYTES + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_DOCK_PROFILE_BYTES { return Err(Error::new(ErrorKind::InvalidData, "dock profile too large")); }
+        serde_json::from_slice(&raw).map_err(|err| Error::new(ErrorKind::InvalidData, err))
+    }
+
     /// Load a persisted [`DockStateMachine`] from `path`, falling back to defaults on error.
     pub(crate) fn load_from_path(path: &Path) -> Self {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return Self::with_defaults();
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_DOCK_PROFILE_BYTES {
-            return Self::with_defaults();
-        }
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::with_defaults();
-        };
-        serde_json::from_str::<Self>(&raw).unwrap_or_else(|_| Self::with_defaults())
+        Self::read_confirmable_store(path).unwrap_or_else(|_| Self::with_defaults())
     }
 
     /// Load a persisted [`DockStateMachine`] from [`Self::default_store_path`].
@@ -203,30 +317,57 @@ impl DockStateMachine {
             .unwrap_or_else(Self::with_defaults)
     }
 
-    /// Atomically persist the dock profiles to `path` (rejecting symlink targets).
+    /// Atomically persist and verify the same typed store; do not follow a
+    /// pre-existing temporary pathname or replace a non-regular target.
     pub(crate) fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
-        if let Ok(meta) = std::fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "refusing to write dock-profiles.json through a symlink",
-            ));
-        }
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, format!("{json}\n"))?;
-        if let Err(err) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err);
+        if json.len() as u64 >= MAX_DOCK_PROFILE_BYTES {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "dock profile too large"));
+        }
+        super::display_ergonomics::save_json_atomic_private(path, &format!("{json}\n"))?;
+        if !std::fs::symlink_metadata(path)?.is_file() || &Self::read_confirmable_store(path)? != self {
+            return Err(std::io::Error::other("dock profile readback differs"));
         }
         Ok(())
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn stage_mode_save(&mut self, ticket: u64, candidate: ConfirmedOutputMode) -> Result<(), String> {
+        if ticket == 0 || self.pending_mode_save.is_some() { return Err("Previous mode preference recovery pending".into()); }
+        let previous = self.confirmed_modes.insert(candidate.connector.clone(), candidate.clone());
+        self.pending_mode_save = Some(PendingModeSave { ticket, previous, candidate });
+        Ok(())
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn settle_mode_save(&mut self, journal: &PendingModeSave, finalized: bool) -> bool {
+        if self.pending_mode_save.as_ref() != Some(journal) { return false; }
+        // Do not overwrite a preference changed independently since staging.
+        if self.confirmed_modes.get(&journal.candidate.connector) != Some(&journal.candidate) { return false; }
+        if finalized {
+            self.record_confirmed_mode(journal.candidate.clone());
+        } else if let Some(previous) = journal.previous.as_ref() {
+            self.confirmed_modes.insert(previous.connector.clone(), previous.clone());
+        } else {
+            self.confirmed_modes.remove(&journal.candidate.connector);
+        }
+        self.pending_mode_save = None;
+        true
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn record_confirmed_mode(&mut self, record: ConfirmedOutputMode) {
+        let exact = record.mode;
+        let rounded = DisplayMode::new(exact.width, exact.height, exact.mhz.saturating_add(500) / 1000);
+        if rounded.is_valid() {
+            if let Some(profile) = self.saved_profiles.get_mut(&record.connector) { profile.display_mode = rounded; }
+            if self.active_plan.connector_id == record.connector
+                && matches!(self.active_plan.mode_state, DockMode::Docked { .. }) {
+                self.active_plan.display_mode = rounded;
+            }
+        }
+        self.confirmed_modes.insert(record.connector.clone(), record);
     }
 
     /// Atomically persist the dock profiles to [`Self::default_store_path`].
@@ -370,6 +511,293 @@ impl DockStateMachine {
             }
         }
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+mod managed_mode_adapter {
+    use super::*;
+    use crate::odin_sway::output_mode as backend;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    pub(super) struct Adapter {
+        active: Option<ModeTransaction>,
+        recovery_ready: bool,
+        settled: Option<(u64, ConfirmedOutputMode)>,
+        error: Option<(u64, u64, String)>,
+        scale_edits: Vec<(u64, String, ScalingMode)>,
+    }
+    pub(super) static STATE: Mutex<Adapter> = Mutex::new(Adapter {
+        active: None, recovery_ready: false, settled: None, error: None, scale_edits: Vec::new(),
+    });
+
+    fn finalized(journal: &PendingModeSave, snap: &ModeSnapshot) -> bool {
+        snap.phase == ModePhase::Confirmed && snap.remaining_ms == 0 && snap.ticket == Some(journal.ticket)
+            && journal.candidate.matches_current(snap) && snap.automatic == journal.candidate.automatic
+    }
+
+    fn journal_busy(journal: &PendingModeSave, snap: &ModeSnapshot) -> bool {
+        snap.generation == journal.candidate.generation && snap.connector == journal.candidate.connector
+            && snap.ticket == Some(journal.ticket)
+            && (matches!(snap.phase, ModePhase::Applying | ModePhase::Preview)
+                || snap.phase == ModePhase::Confirmed && snap.remaining_ms > 0)
+    }
+
+    /// Compare the same durable journal and candidate before restoring or
+    /// clearing it; do not replace an independently changed store.
+    fn settle_disk(path: &Path, journal: &PendingModeSave, committed: bool) -> Result<(), String> {
+        let mut disk = DockStateMachine::read_confirmable_store(path).map_err(|e| e.to_string())?;
+        if !disk.settle_mode_save(journal, committed) { return Err("Saved mode journal changed".into()); }
+        disk.save_to_path(path).map_err(|e| e.to_string())
+    }
+
+    fn recover_disk(state: &mut Adapter, snap: &ModeSnapshot) -> Result<DockStateMachine, String> {
+        let path = DockStateMachine::default_store_path().ok_or("Dock profile path unavailable")?;
+        let mut disk = DockStateMachine::read_confirmable_store(&path).map_err(|e| e.to_string())?;
+        if let Some(journal) = disk.pending_mode_save.clone() {
+            // No old pending ticket is replayed. An active guardian must
+            // settle first; only same-ticket FINALIZED can promote the save.
+            if state.active.is_some() || snap.phase == ModePhase::Unavailable || snap.generation == 0 || journal_busy(&journal, snap) {
+                state.recovery_ready = false;
+                return Ok(disk);
+            }
+            let committed = finalized(&journal, snap);
+            settle_disk(&path, &journal, committed)?;
+            state.settled = committed.then_some((journal.ticket, journal.candidate));
+            disk = DockStateMachine::read_confirmable_store(&path).map_err(|e| e.to_string())?;
+        }
+        if snap.phase == ModePhase::Confirmed && snap.remaining_ms == 0
+            && let Some(ticket) = snap.ticket
+            && let Some(saved) = disk.confirmed_modes.get(&snap.connector)
+            && saved.matches_current(snap) && saved.automatic == snap.automatic {
+            state.settled = Some((ticket, saved.clone()));
+        }
+        state.recovery_ready = true;
+        Ok(disk)
+    }
+
+    impl Adapter {
+        pub(super) fn blocked(&self, snap: &ModeSnapshot) -> bool {
+            self.active.is_some() || !self.recovery_ready || matches!(snap.phase, ModePhase::Unavailable | ModePhase::Applying | ModePhase::Preview)
+                || snap.phase == ModePhase::Confirmed && snap.remaining_ms > 0
+        }
+        fn refresh_unconfirmed(&mut self, snap: &ModeSnapshot) {
+            if let Some(txn) = self.active.as_ref().filter(|t| !t.confirm_requested) {
+                if (txn.same_scope(snap) && matches!(snap.phase, ModePhase::Reverted | ModePhase::Failed))
+                    || snap.generation != 0 && snap.generation != txn.generation
+                    || Instant::now() >= txn.deadline {
+                    self.active = None;
+                }
+            }
+        }
+        pub(super) fn recover_for_refresh(&mut self, snap: &ModeSnapshot) -> Result<DockStateMachine, String> {
+            self.refresh_unconfirmed(snap);
+            if self.active.is_some() { return Ok(DockStateMachine::load_from_disk()); }
+            match recover_disk(self, snap) {
+                Ok(disk) => Ok(disk),
+                Err(err) => { self.recovery_ready = false; Err(err) }
+            }
+        }
+        pub(super) fn take_scale_edit(&mut self, snap: &ModeSnapshot) -> Option<ScalingMode> {
+            let queued = std::mem::take(&mut self.scale_edits);
+            if self.blocked(snap) { return None; }
+            queued.into_iter().rev().find_map(|(generation, connector, scale)|
+                (generation == snap.generation && connector == snap.connector).then_some(scale))
+        }
+    }
+
+    pub(super) fn snapshot() -> ModeSnapshot {
+        let mut snap = backend::snapshot();
+        let Ok(mut state) = STATE.try_lock() else {
+            if snap.phase == ModePhase::Confirmed {
+                snap.phase = ModePhase::Applying; snap.detail = "Verifying mode preference save".into();
+            }
+            return snap;
+        };
+        state.refresh_unconfirmed(&snap);
+        let success = state.settled.as_ref().is_some_and(|(ticket, saved)|
+            snap.ticket == Some(*ticket) && saved.matches_current(&snap) && saved.automatic == snap.automatic);
+        if snap.phase == ModePhase::Confirmed && (snap.remaining_ms > 0 || !success) {
+            if state.active.is_some() || !state.recovery_ready || snap.remaining_ms > 0 {
+                snap.phase = ModePhase::Applying; snap.detail = "Verifying mode preference save".into();
+            } else {
+                snap.phase = ModePhase::Idle; snap.ticket = None; snap.detail = "Previous mode receipt is not a current saved choice".into();
+            }
+        } else if state.active.as_ref().is_some_and(|txn| txn.confirm_requested && txn.same_scope(&snap))
+            && matches!(snap.phase, ModePhase::Reverted | ModePhase::Failed) {
+            snap.phase = ModePhase::Applying; snap.detail = "Restoring saved mode preference".into();
+        }
+        if let Some((generation, ticket, detail)) = state.error.as_ref() {
+            if snap.generation == *generation && snap.ticket == Some(*ticket) {
+                snap.detail = format!("{}; {detail}", snap.detail);
+            }
+        }
+        snap
+    }
+
+    pub(super) fn begin(generation: u64, target: Option<OutputMode>) -> Result<u64, String> {
+        let mut state = STATE.try_lock().map_err(|_| "Dock settings transaction busy")?;
+        let snap = backend::snapshot();
+        state.refresh_unconfirmed(&snap);
+        if state.blocked(&snap) { return Err("Dock settings transaction or preference recovery busy".into()); }
+        let mut txn = ModeTransaction::prepare(&snap, generation, target, Instant::now())?;
+        // Never let an earlier rounded-mode or scaling edit run during this ticket.
+        state.scale_edits.clear();
+        let ticket = backend::begin(generation, target)?;
+        if ticket == 0 { return Err("Invalid output preview ticket".into()); }
+        txn.ticket = ticket;
+        state.active = Some(txn); state.settled = None; state.error = None;
+        Ok(ticket)
+    }
+
+    pub(super) fn enqueue_scale(connector: String, scale: ScalingMode) -> Result<(), String> {
+        let mut state = STATE.try_lock().map_err(|_| "Dock settings transaction busy")?;
+        let snap = backend::snapshot();
+        state.refresh_unconfirmed(&snap);
+        if state.blocked(&snap) || snap.generation == 0 || snap.connector != connector
+            || !is_external_connector_name(&connector) || snap.current.is_none_or(|m| !snap.modes.contains(&m)) {
+            return Err("No unambiguous current external output or mode preview is active".into());
+        }
+        state.scale_edits.retain(|(_, name, _)| name != &connector);
+        state.scale_edits.push((snap.generation, connector, scale));
+        Ok(())
+    }
+
+    pub(super) fn confirm(ticket: u64) -> Result<(), String> {
+        let mut state = STATE.try_lock().map_err(|_| "Dock settings transaction busy")?;
+        let txn = state.active.as_mut().filter(|txn| txn.ticket == ticket).ok_or("Preview ticket is not current")?;
+        if !txn.may_confirm(&backend::snapshot(), Instant::now()) { return Err("Preview is stale, unverified or expired".into()); }
+        backend::confirm(ticket)?;
+        txn.confirm_requested = true;
+        // The independent guardian, not this worker's lifetime, owns timeout
+        // and restoration. The worker handles durable save and final receipt.
+        if let Err(err) = std::thread::Builder::new().name("dock-mode-save".into()).spawn(move || finish_confirmation(ticket)) {
+            txn.cancelled = true; txn.confirm_requested = false; let _ = backend::cancel(ticket);
+            return Err(format!("Mode preference worker unavailable: {err}"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel(ticket: u64) -> Result<(), String> {
+        let mut state = STATE.try_lock().map_err(|_| "Dock settings transaction busy")?;
+        let txn = state.active.as_mut().filter(|txn| txn.ticket == ticket).ok_or("Preview ticket is not current")?;
+        txn.cancelled = true;
+        backend::cancel(ticket)
+    }
+
+    fn failure(state: &mut Adapter, txn: &ModeTransaction, detail: String, staged: Option<&(PathBuf, PendingModeSave)>) {
+        let detail = staged.map_or(detail.clone(), |(path, journal)| {
+            match settle_disk(path, journal, false) {
+                Ok(()) => format!("{detail}; previous confirmed preference restored"),
+                Err(err) => format!("{detail}; saved preference recovery pending: {err}"),
+            }
+        });
+        // C09 validates the same ticket and connection before restoration;
+        // no connector name or fallback command can target a replacement head.
+        let _ = backend::cancel(txn.ticket);
+        state.error = Some((txn.generation, txn.ticket, detail));
+        state.active = None; state.recovery_ready = false;
+    }
+
+    fn finish_confirmation(ticket: u64) {
+        let mut staged: Option<(PathBuf, PendingModeSave)> = None;
+        let mut cancellation_issued = false;
+        loop {
+            let snap = backend::snapshot();
+            let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(txn) = state.active.as_ref().filter(|t| t.ticket == ticket).cloned() else { return; };
+            // The guardian is the race arbiter: a real finalized receipt wins
+            // over local deadline/cancel observed after it completed.
+            if let Some((path, journal)) = staged.as_ref().filter(|(_, journal)| finalized(journal, &snap)) {
+                let cleanup = settle_disk(path, journal, true);
+                // Candidate is already durable/read-back. Cleanup only removes
+                // the recovery journal; failure can be revalidated on restart.
+                state.settled = Some((ticket, journal.candidate.clone()));
+                state.error = cleanup.err().map(|e| (txn.generation, ticket, format!("Mode saved; journal cleanup pending: {e}")));
+                state.active = None; state.recovery_ready = state.error.is_none();
+                return;
+            }
+            let terminal = txn.same_scope(&snap) && matches!(snap.phase, ModePhase::Reverted | ModePhase::Failed);
+            let now = Instant::now();
+            let scope_lost = snap.generation != 0 && snap.generation != txn.generation;
+            if terminal || scope_lost {
+                failure(&mut state, &txn, "Mode preference was not finalized".into(), staged.as_ref()); return;
+            }
+            if txn.cancelled || now >= txn.deadline || snap.phase == ModePhase::Unavailable {
+                if staged.is_none() {
+                    failure(&mut state, &txn, "Mode preference was not finalized".into(), None); return;
+                }
+                // FINALIZE was accepted; only the guardian can decide its
+                // race with CANCEL/expiry. Keep the durable journal until a
+                // real final/reverted/new-generation receipt resolves it.
+                if !cancellation_issued { let _ = backend::cancel(txn.ticket); cancellation_issued = true; }
+                if snap.phase == ModePhase::Unavailable || now >= txn.deadline + Duration::from_secs(2) {
+                    state.error = Some((txn.generation, ticket, "Finalization receipt unavailable; saved journal recovery pending".into()));
+                    state.active = None; state.recovery_ready = false; return;
+                }
+                drop(state); std::thread::sleep(Duration::from_millis(40)); continue;
+            }
+            if staged.is_none() && txn.same_scope(&snap) && snap.phase == ModePhase::Confirmed
+                && txn.confirmed_record(&snap, Instant::now()).is_none() {
+                failure(&mut state, &txn, "Confirmed preview does not match the pending exact request".into(), None); return;
+            }
+            if staged.is_none() && let Some(record) = txn.confirmed_record(&snap, Instant::now()) {
+                let result = (|| -> Result<(PathBuf, PendingModeSave), String> {
+                    let path = DockStateMachine::default_store_path().ok_or("Dock profile path unavailable")?;
+                    let mut next = DockStateMachine::read_confirmable_store(&path).map_err(|e| e.to_string())?;
+                    next.stage_mode_save(ticket, record)?;
+                    let journal = next.pending_mode_save.clone().ok_or("Missing staged mode journal")?;
+                    if let Err(err) = next.save_to_path(&path) {
+                        // Atomic replacement may have succeeded before its
+                        // readback failed. Restore only our exact candidate.
+                        let restore = settle_disk(&path, &journal, false);
+                        return Err(format!("Mode preference persistence failed: {err}; recovery: {restore:?}"));
+                    }
+                    Ok((path, journal))
+                })();
+                match result {
+                    Ok(saved) => {
+                        staged = Some(saved);
+                        let current = backend::snapshot();
+                        if txn.confirmed_record(&current, Instant::now()).as_ref() != staged.as_ref().map(|(_, j)| &j.candidate) {
+                            failure(&mut state, &txn, "External mode changed during preference save".into(), staged.as_ref()); return;
+                        }
+                        if let Err(err) = backend::finalize(ticket) {
+                            failure(&mut state, &txn, format!("Mode finalization rejected: {err}"), staged.as_ref()); return;
+                        }
+                    }
+                    Err(err) => { failure(&mut state, &txn, err, None); return; }
+                }
+            }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+pub(crate) fn mode_snapshot() -> ModeSnapshot {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { managed_mode_adapter::snapshot() }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { unavailable_mode_snapshot("Managed external output modes are unavailable on this platform") }
+}
+pub(crate) fn begin_preview(generation: u64, target: Option<OutputMode>) -> Result<u64, String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { managed_mode_adapter::begin(generation, target) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (generation, target); Err("Managed external output modes are unavailable".into()) }
+}
+pub(crate) fn confirm_preview(ticket: u64) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { managed_mode_adapter::confirm(ticket) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = ticket; Err("Managed external output modes are unavailable".into()) }
+}
+pub(crate) fn cancel_preview(ticket: u64) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { managed_mode_adapter::cancel(ticket) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = ticket; Err("Managed external output modes are unavailable".into()) }
 }
 
 /// Returns `true` only for safe external DP / HDMI DRM connector names (never `DSI-1` or `eDP-*`).
@@ -726,27 +1154,208 @@ static EDITS: std::sync::Mutex<Vec<DockEdit>> = std::sync::Mutex::new(Vec::new()
 
 #[cfg(target_os="linux")]
 pub(crate) fn enqueue_dock_edit(edit: DockEdit) {
-    let mut edits=EDITS.lock().unwrap_or_else(|e|e.into_inner());
-    // Preserve the latest click per connector and setting, before handing it to a worker.
-    // Multiple workers may start out of order; never let an older edit win the race.
-    edits.retain(|old| !match (old,&edit) {
-        (DockEdit::Scale(a,_),DockEdit::Scale(b,_)) | (DockEdit::Mode(a,_),DockEdit::Mode(b,_)) => a==b,
-        _ => false,
-    });
-    edits.push(edit);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let result = match edit {
+            DockEdit::Scale(id, scale) => managed_mode_adapter::enqueue_scale(id, scale),
+            DockEdit::Mode(_, _) => Err("Use the exact managed output mode preview".into()),
+        };
+        if let Err(detail) = result {
+            let mut receipt = dock_receipt(); receipt.detail = detail;
+            *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = edit;
+        let mut receipt = dock_receipt(); receipt.detail = "Managed dock settings are unavailable on this platform".into();
+        *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
+    }
 }
 
 #[cfg(target_os="linux")]
 pub(crate) fn live_dock_session() -> bool {
-    std::env::var("AURORA_ODIN_SESSION").as_deref()==Ok("1")
+    cfg!(target_arch = "aarch64") && std::env::var("AURORA_ODIN_SESSION").as_deref()==Ok("1")
         && std::env::var_os("SWAYSOCK").is_some_and(|s| !s.is_empty())
         && std::env::var("AURORA_SWAY_PID").ok().and_then(|s| s.parse::<u32>().ok()).is_some_and(|p|p>1)
         && ["AURORA_WAYLAND_PROBE","AURORA_MENU_PROBE","AURORA_ISOLATED_PROBE"].iter().all(|k|std::env::var_os(k).is_none())
 }
 
-/// One writer serializes Settings, the background hotplug poll and user edits.
-/// Only a kernel/compositor-observed connection or an explicit edit can apply.
-#[cfg(target_os="linux")]
+// Managed native mode control and legacy image scale are fenced above; the
+// old rounded-mode/enable route is never available on the managed target.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn exact_sway_mode(value: &serde_json::Value) -> Option<OutputMode> {
+    Some(OutputMode {width: u32::try_from(value["width"].as_u64()?).ok()?,
+        height: u32::try_from(value["height"].as_u64()?).ok()?,
+        mhz: u32::try_from(value["refresh"].as_u64()?).ok()?})
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn exact_active_sway_output<'a>(outputs: &'a serde_json::Value, snap: &ModeSnapshot) -> Option<&'a serde_json::Value> {
+    if snap.generation == 0 || !is_external_connector_name(&snap.connector) || snap.current.is_none() { return None; }
+    let mut found = outputs.as_array()?.iter().filter(|o| o["name"].as_str() == Some(snap.connector.as_str()));
+    let output = found.next()?;
+    if found.next().is_some() || output["active"].as_bool() != Some(true)
+        || exact_sway_mode(&output["current_mode"]) != snap.current { return None; }
+    Some(output)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn observed_legacy_mode(mode: OutputMode) -> Option<DisplayMode> {
+    let legacy = DisplayMode::new(mode.width, mode.height, mode.mhz.checked_add(500)? / 1000);
+    legacy.is_valid().then_some(legacy)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn same_managed_mode(old: &ModeSnapshot, new: &ModeSnapshot) -> bool {
+    old.generation != 0 && old.generation == new.generation && old.connector == new.connector
+        && old.current.is_some() && old.current == new.current && new.current.is_some_and(|m| new.modes.contains(&m))
+        && !matches!(new.phase, ModePhase::Unavailable | ModePhase::Applying | ModePhase::Preview)
+        && !(new.phase == ModePhase::Confirmed && new.remaining_ms > 0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn apply_managed_scale(plan: &ActiveOutputPlan, old: &ModeSnapshot, before: &serde_json::Value) -> Result<(), String> {
+    use crate::odin_sway::output_mode;
+    if plan.connector_id != old.connector || exact_active_sway_output(before, old).is_none()
+        || !same_managed_mode(old, &output_mode::snapshot()) { return Err("External output changed before scale edit".into()); }
+    let (scale, filter) = output_scale(plan)?;
+    // Explicit pre-existing image-scale control only. Never enable the head,
+    // write its mode, change the internal display or call old physical route.
+    sway_cmd(&["--".into(), "output".into(), plan.connector_id.clone(), "scale".into(),
+        format!("{scale:.6}"), "scale_filter".into(), filter.into()])?;
+    let after = sway_outputs()?;
+    let current = output_mode::snapshot();
+    if !same_managed_mode(old, &current) || !exact_active_sway_output(&after, &current)
+        .is_some_and(|o| o["scale"].as_f64().is_some_and(|v| (v-scale).abs() <= 1.0/120.0)) {
+        return Err("External scale readback or same mode not confirmed".into());
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn restore_managed_scale(previous: &ActiveOutputPlan, attempted: &ActiveOutputPlan, before: &ModeSnapshot) -> bool {
+    let current = crate::odin_sway::output_mode::snapshot();
+    if !same_managed_mode(before, &current) { return false; }
+    let Ok(observed) = sway_outputs() else { return false; };
+    let Some(actual) = exact_active_sway_output(&observed, &current).and_then(|o| o["scale"].as_f64()) else { return false; };
+    let Ok((prior, _)) = output_scale(previous) else { return false; };
+    let Ok((wanted, _)) = output_scale(attempted) else { return false; };
+    // An already restored observation needs no new call; a third value
+    // belongs to another edit and cannot be overwritten by this rollback.
+    if (actual-prior).abs() <= 1.0/120.0 { return true; }
+    if (actual-wanted).abs() > 1.0/120.0 { return false; }
+    apply_managed_scale(previous, &current, &observed).is_ok()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProbe>) {
+    use crate::odin_sway::output_mode;
+    if !live_dock_session() { return (DockStateMachine::with_defaults(), Vec::new()); }
+    // The same adapter mutex serializes preview, persistence, scale edits and
+    // hotplug poll. Read-only polling never reapplies a rounded saved mode.
+    let mut state = managed_mode_adapter::STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let snap = output_mode::snapshot();
+    let persisted = state.recover_for_refresh(&snap);
+    let before = sway_outputs();
+    let probes = probe_with_outputs(before.as_ref().ok());
+    let mut receipt = DockReceipt::default();
+    let mut dock = match persisted {
+        Ok(dock) => dock,
+        Err(err) => { receipt.detail = format!("Saved mode preference recovery pending: {err}");
+            let _ = state.take_scale_edit(&snap);
+            *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
+            return (DockStateMachine::load_from_disk(), probes); }
+    };
+    let disk_before = dock.clone();
+    let edit = state.take_scale_edit(&snap);
+    let verified = before.as_ref().ok().and_then(|all| exact_active_sway_output(all, &snap));
+    let probed = probes.iter().find(|p| p.connector_id == snap.connector && p.connected && p.mode.is_some());
+    if let (Some(output), Some(probe), Some(mode)) = (verified, probed, snap.current.and_then(observed_legacy_mode)) {
+        dock.reconcile_hotplug(std::slice::from_ref(probe));
+        // An observed mode is presentation state, not a new confirmed choice.
+        dock.active_plan.display_mode = mode;
+        receipt.detail = snap.detail.clone();
+        for (_, exact) in snap.modes.iter().copied().filter_map(|m| observed_legacy_mode(m).map(|v| (m, v))) {
+            if !receipt.modes.contains(&exact) { receipt.modes.push(exact); }
+        }
+        receipt.modes.sort_by_key(|m| (m.width, m.height, m.refresh_hz));
+        if !state.blocked(&snap) {
+            let previous = dock.clone();
+            if let Some(scale) = edit {
+                dock.set_active_scaling(scale);
+                let mut plan = dock.active_plan.clone();
+                plan.display_mode = mode;
+                receipt.requested = Some(plan.clone());
+                let old_scale_verified = output_scale(previous.active_plan()).is_ok_and(|(scale, _)|
+                    output["scale"].as_f64().is_some_and(|actual| (actual-scale).abs() <= 1.0/120.0));
+                let result = if !old_scale_verified { Err("Current external scale is not safely restorable".into()) }
+                    else if let Ok(all) = &before { apply_managed_scale(&plan, &snap, all) }
+                    else { Err("No current Sway output".into()) };
+                match result {
+                    Ok(()) => {
+                        // The exact confirmed mode map is unchanged. Persist
+                        // only an explicit image-scale edit after its readback.
+                        if let Err(err) = dock.save_to_disk() {
+                            receipt.detail = format!("External scale applied; profile not saved: {err}");
+                            let restored = restore_managed_scale(previous.active_plan(), &plan, &snap);
+                            receipt.detail.push_str(if restored { "; previous image scale confirmed" } else { "; previous image scale not confirmed" });
+                            dock = previous;
+                        } else {
+                            receipt.detail = format!("{}: {}x{}@{}.{:03}Hz, {:?}", snap.connector, mode.width, mode.height,
+                                snap.current.unwrap().mhz/1000, snap.current.unwrap().mhz%1000, plan.scaling);
+                        }
+                    }
+                    Err(err) => {
+                        receipt.detail = err;
+                        if old_scale_verified {
+                            let restored = restore_managed_scale(previous.active_plan(), &plan, &snap);
+                            receipt.detail.push_str(if restored { "; previous image scale confirmed" } else { "; previous image scale not confirmed" });
+                        }
+                        dock = previous;
+                    }
+                }
+            } else if output_scale(dock.active_plan()).is_ok_and(|(scale, _)|
+                output["scale"].as_f64().is_some_and(|v| (v-scale).abs() <= 1.0/120.0)) {
+                // Readback only; no drift retry and no mode/enable command.
+                let exact = snap.current.unwrap();
+                receipt.requested = Some(dock.active_plan.clone());
+                receipt.detail = format!("{}: {}x{}@{}.{:03}Hz, {:?}", snap.connector, exact.width, exact.height,
+                    exact.mhz/1000, exact.mhz%1000, dock.active_plan.scaling);
+                // Preserve the pre-existing hotplug profile's observed metadata
+                // for the image-scale controls, but only on a verified idle
+                // same-generation route. Do not alter confirmed exact choices
+                // or let a concurrent independent preference be overwritten.
+                if dock != disk_before && dock.confirmed_modes == disk_before.confirmed_modes
+                    && dock.pending_mode_save == disk_before.pending_mode_save && dock.pending_mode_save.is_none()
+                    && same_managed_mode(&snap, &output_mode::snapshot()) {
+                    let saved = DockStateMachine::default_store_path().ok_or("Dock profile path unavailable".to_owned()).and_then(|path| {
+                        let current = DockStateMachine::read_confirmable_store(&path).map_err(|e| e.to_string())?;
+                        if current != disk_before { return Err("Dock preference independently changed".into()); }
+                        dock.save_to_path(&path).map_err(|e| e.to_string())
+                    });
+                    if let Err(err) = saved { receipt.detail.push_str(&format!("; profile not saved: {err}")); }
+                }
+            } else {
+                receipt.detail = "External image scale not confirmed; no automatic mode or scale rewrite".into();
+            }
+        } else {
+            receipt.detail = "External mode preview or recovery in progress; old dock writes suspended".into();
+        }
+    } else {
+        // Read-only hotplug presentation while a safe protocol/identity or
+        // precise current mode is not established. No internal fallback write.
+        let actual_probes: Vec<_> = probes.iter().filter(|p| p.connected && p.mode.is_some()).cloned().collect();
+        dock.reconcile_hotplug(&actual_probes);
+        if let Some(probe) = probes.iter().find(|p| p.connected && p.connector_id == dock.active_plan.connector_id)
+            && let Some(mode) = probe.mode { dock.active_plan.display_mode = mode; }
+        receipt.detail = format!("Managed external output not confirmed: {}", snap.detail);
+    }
+    *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
+    (dock, probes)
+}
+
+#[cfg(all(target_os="linux", not(target_arch="aarch64")))]
 pub(crate) fn refresh_dock_linux()
     -> (DockStateMachine,Vec<ExternalDisplayProbe>) {
     use std::time::{Duration,Instant};
@@ -821,6 +1430,99 @@ pub(crate) fn refresh_dock_linux()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mode_fixture(generation: u64, ticket: Option<u64>, current: OutputMode, phase: ModePhase, automatic: bool) -> ModeSnapshot {
+        ModeSnapshot { generation, connector: "DP-1".into(), current: Some(current), modes: vec![
+            OutputMode{width:1920,height:1080,mhz:59940}, OutputMode{width:1920,height:1080,mhz:60000}],
+            automatic, ticket, phase, remaining_ms: 3000, detail: String::new() }
+    }
+
+    #[test]
+    fn w24_mode_preview_needs_exact_advertised_millihertz_ticket_and_generation() {
+        let now = std::time::Instant::now();
+        let low = OutputMode {width:1920,height:1080,mhz:59940};
+        let high = OutputMode {mhz:60000,..low};
+        let idle = mode_fixture(7, None, low, ModePhase::Idle, false);
+        assert!(ModeTransaction::prepare(&idle, 8, Some(high), now).is_err());
+        assert!(ModeTransaction::prepare(&idle, 7, Some(OutputMode{mhz:59999,..low}), now).is_err());
+        let mut unsafe_output = idle.clone(); unsafe_output.connector = "DSI-1".into();
+        assert!(ModeTransaction::prepare(&unsafe_output, 7, Some(high), now).is_err());
+        let mut missing_original = idle.clone(); missing_original.modes = vec![high];
+        assert!(ModeTransaction::prepare(&missing_original, 7, Some(high), now).is_err());
+        let mut txn = ModeTransaction::prepare(&idle, 7, Some(high), now).unwrap(); txn.ticket=11;
+        let preview = mode_fixture(7, Some(11), high, ModePhase::Preview, false);
+        assert!(txn.may_confirm(&preview, now));
+        assert!(!txn.may_confirm(&mode_fixture(8, Some(11), high, ModePhase::Preview, false), now));
+        assert!(!txn.may_confirm(&mode_fixture(7, Some(12), high, ModePhase::Preview, false), now));
+        assert!(!txn.may_confirm(&mode_fixture(7, Some(11), low, ModePhase::Preview, false), now));
+        assert!(!txn.may_confirm(&preview, now+std::time::Duration::from_secs(15)));
+        assert!(txn.confirmed_record(&preview, now).is_none());
+        txn.confirm_requested=true;
+        let allowed = mode_fixture(7, Some(11), high, ModePhase::Confirmed, false);
+        let record=txn.confirmed_record(&allowed, now).unwrap();
+        assert_eq!(record.mode.mhz,60000);
+        assert!(!record.matches_current(&mode_fixture(8,Some(11),high,ModePhase::Idle,false)));
+        assert!(!record.matches_current(&mode_fixture(7,Some(11),low,ModePhase::Idle,false)));
+        assert!(record.matches_current(&allowed));
+        let mut final_only=allowed.clone(); final_only.remaining_ms=0;
+        assert!(txn.confirmed_record(&final_only,now).is_none());
+        txn.cancelled=true; assert!(txn.confirmed_record(&allowed, now).is_none());
+    }
+
+    #[test]
+    fn w24_mode_automatic_journal_preserves_saved_exact_choice_until_finalized() {
+        let now = std::time::Instant::now();
+        let low = OutputMode {width:1920,height:1080,mhz:59940};
+        let high = OutputMode {mhz:60000,..low};
+        let idle=mode_fixture(7,None,low,ModePhase::Idle,false);
+        let mut txn=ModeTransaction::prepare(&idle,7,None,now).unwrap(); txn.ticket=9;
+        assert!(txn.may_confirm(&mode_fixture(7,Some(9),high,ModePhase::Preview,true),now));
+        assert!(!txn.may_confirm(&mode_fixture(7,Some(9),high,ModePhase::Preview,false),now));
+        txn.confirm_requested=true;
+        let candidate=txn.confirmed_record(&mode_fixture(7,Some(9),high,ModePhase::Confirmed,true),now).unwrap();
+        let prior=ConfirmedOutputMode{generation:7,connector:"DP-1".into(),mode:low.into(),automatic:false};
+        let mut store=DockStateMachine::with_defaults(); store.record_confirmed_mode(prior.clone());
+        let initial=store.clone();
+        store.stage_mode_save(9,candidate.clone()).unwrap();
+        let journal=store.pending_mode_save.clone().unwrap();
+        assert_eq!(journal.previous,Some(prior.clone()));
+        assert!(store.stage_mode_save(10,candidate.clone()).is_err());
+        // Simulated process restart: the durable staged record retains both
+        // sides; rollback drops only this candidate, not unrelated profiles.
+        let serialized=serde_json::to_string(&store).unwrap();
+        let mut restarted:DockStateMachine=serde_json::from_str(&serialized).unwrap();
+        assert!(restarted.settle_mode_save(&journal,false)); assert_eq!(restarted,initial);
+        assert!(store.settle_mode_save(&journal,true));
+        assert_eq!(store.confirmed_modes.get("DP-1"),Some(&candidate));
+        assert!(store.pending_mode_save.is_none());
+        assert_eq!(store.handheld_plan,initial.handheld_plan);
+        let mut changed:DockStateMachine=serde_json::from_str(&serialized).unwrap();
+        changed.confirmed_modes.insert("DP-1".into(), prior.clone());
+        assert!(!changed.settle_mode_save(&journal,false));
+        assert_eq!(changed.confirmed_modes.get("DP-1"),Some(&prior));
+    }
+
+    #[test]
+    fn w24_saved_exact_mode_roundtrip_and_failed_target_do_not_materialize_unconfirmed_choice() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("dock-profiles.json");
+        let mode=OutputMode{width:1920,height:1080,mhz:59940};
+        let mut store=DockStateMachine::with_defaults();
+        store.record_confirmed_mode(ConfirmedOutputMode{generation:8,connector:"HDMI-A-1".into(),mode:mode.into(),automatic:false});
+        store.save_to_path(&path).unwrap();
+        assert_eq!(DockStateMachine::read_confirmable_store(&path).unwrap(),store);
+        let bad_target=dir.path().join("directory-not-file"); std::fs::create_dir(&bad_target).unwrap();
+        assert!(store.save_to_path(&bad_target).is_err());
+        assert_eq!(DockStateMachine::read_confirmable_store(&path).unwrap(),store);
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w24_nonmanaged_mode_api_never_writes_output() {
+        let snapshot=mode_snapshot();
+        assert_eq!(snapshot.phase,ModePhase::Unavailable); assert!(snapshot.modes.is_empty());
+        assert!(begin_preview(1,None).is_err()); assert!(confirm_preview(1).is_err()); assert!(cancel_preview(1).is_err());
+    }
 
     #[test]
     fn dock_mode_uses_advertised_millihertz_and_verified_scaling() {
