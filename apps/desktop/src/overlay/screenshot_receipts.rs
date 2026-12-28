@@ -50,7 +50,17 @@ impl CaptureGate {
     }
 
     pub(super) fn settled(&mut self, key: CaptureKey, now: std::time::Instant) {
-        if client::ingame::parent_screenshot_allowed() { self.recent = Some((key, now)); }
+        self.settled_allowed(client::ingame::parent_screenshot_allowed(),key,now);
+    }
+
+    fn settled_allowed(&mut self,allowed:bool,key:CaptureKey,now:std::time::Instant) {
+        // Completion is not a new input edge. A real second capture after
+        // the original debounce interval must not wait another 300 ms.
+        // A stale worker never overwrites a new launch's claim.
+        if allowed&&self.recent.is_some_and(|(current,at)|current==key
+            &&now.checked_duration_since(at).is_some_and(|age|age>=CAPTURE_DEBOUNCE)) {
+            self.recent=None;
+        }
     }
 }
 
@@ -59,12 +69,13 @@ pub(super) struct CaptureWorker {
     pub(super) key: CaptureKey,
     pub(super) deadline: std::time::Instant,
     rx: tokio::sync::oneshot::Receiver<SaveResult>,
+    terminal: bool,
 }
 
 impl CaptureWorker {
     pub(super) fn new(key: CaptureKey, now: std::time::Instant) -> (Self, tokio::sync::oneshot::Sender<SaveResult>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        (Self { key, deadline: now + WORKER_TIMEOUT, rx }, tx)
+        (Self { key, deadline: now + WORKER_TIMEOUT, rx, terminal:false }, tx)
     }
 
     pub(super) fn poll(&mut self, now: std::time::Instant) -> Option<SaveResult> {
@@ -72,7 +83,9 @@ impl CaptureWorker {
     }
 
     fn poll_allowed(&mut self, allowed: bool, now: std::time::Instant) -> Option<SaveResult> {
+        if self.terminal {return None;}
         if !allowed {
+            self.terminal=true;
             // Retire both a live worker and a queued completion. No success,
             // failure, path or late gallery open can escape QA via a receipt.
             self.rx.close();
@@ -81,15 +94,18 @@ impl CaptureWorker {
         }
         // Even a delivered result is no longer allowed to refresh after expiry.
         if now >= self.deadline {
+            self.terminal=true;
             self.rx.close();
             return Some(Err(t!("Screenshot save worker stopped.").into()));
         }
-        match self.rx.try_recv() {
+        let result=match self.rx.try_recv() {
             Ok(result) => Some(result),
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) =>
                 Some(Err(t!("Screenshot save worker stopped.").into())),
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
-        }
+        };
+        self.terminal=result.is_some();
+        result
     }
 }
 
@@ -316,13 +332,16 @@ pub(super) struct ReceiptLog {
 }
 
 impl ReceiptLog {
-    pub(super) fn record_saved(&mut self, app_id: AppId, account_id: u32, path: Option<PathBuf>) {
+    /// True only for a newly admitted saved receipt. Unknown-path renderer
+    /// acknowledgements have no stable receipt identity and must retain the
+    /// existing capture-edge gate, rather than inventing a pathname or ID.
+    pub(super) fn record_saved(&mut self, app_id: AppId, account_id: u32, path: Option<PathBuf>) -> bool {
         self.push(ScreenshotReceipt {
             app_id,
             account_id,
             outcome: ReceiptOutcome::Saved { path },
             upload: UploadDisposition::LocalOnly,
-        });
+        })
     }
 
     pub(super) fn record_failed(&mut self, app_id: AppId, account_id: u32, reason: impl Into<String>) {
@@ -334,18 +353,25 @@ impl ReceiptLog {
         });
     }
 
-    fn push(&mut self, receipt: ScreenshotReceipt) {
-        self.push_allowed(client::ingame::parent_screenshot_allowed(),receipt);
+    fn push(&mut self, receipt: ScreenshotReceipt) -> bool {
+        self.push_allowed(client::ingame::parent_screenshot_allowed(),receipt)
     }
 
-    fn push_allowed(&mut self, allowed: bool, receipt: ScreenshotReceipt) {
-        if !allowed { return; }
-        // An anonymous receipt has no session owner. The caller can still show an immediate error.
-        if receipt.account_id == 0 { return; }
+    fn push_allowed(&mut self, allowed: bool, receipt: ScreenshotReceipt) -> bool {
+        if !allowed || receipt.account_id==0 {return false;}
+        if let ReceiptOutcome::Saved{path:Some(path)}=&receipt.outcome
+            && self.entries.iter().any(|old|old.account_id==receipt.account_id
+                && old.app_id==receipt.app_id
+                && matches!(&old.outcome,ReceiptOutcome::Saved{path:Some(previous)} if previous==path)) {
+            // Exact known receipt only. Never swallow a different named
+            // screenshot taken in the same second or a new failure.
+            return false;
+        }
         if self.entries.len() >= MAX_RECEIPTS {
             self.entries.pop_front();
         }
         self.entries.push_back(receipt);
+        true
     }
 
     pub(super) fn latest_for(&self, app_id: AppId, account_id: u32) -> Option<&ScreenshotReceipt> {
@@ -1299,6 +1325,54 @@ mod tests {
         assert_eq!(validate_and_resolve_local_target_allowed(false,Path::new("relative"),42,17,true,false),Err(TargetError::PrivateQa));
         assert_eq!(validate_and_resolve_local_target_allowed(false,Path::new("relative"),0,0,false,true),Err(TargetError::PrivateQa));
         assert_eq!(validate_and_resolve_local_target_allowed(true,Path::new("relative"),42,17,true,false),Err(TargetError::RootUnavailable));
+    }
+
+    #[test]
+    fn w37_named_screenshot_receipt_once_and_distinct_same_second_paths() {
+        let mut log=ReceiptLog::default();
+        let saved=|app,account,path:&str|ScreenshotReceipt{app_id:app,account_id:account,
+            outcome:ReceiptOutcome::Saved{path:Some(PathBuf::from(path))},upload:UploadDisposition::LocalOnly};
+        let one=saved(7,11,"fixture/one.png");
+        assert!(log.push_allowed(true,one.clone()));
+        assert!(!log.push_allowed(true,one.clone()));
+        assert!(log.push_allowed(true,saved(7,11,"fixture/two.png")));
+        let failure=ScreenshotReceipt{app_id:7,account_id:11,outcome:ReceiptOutcome::Failed{reason:"fixture error".into()},upload:UploadDisposition::LocalOnly};
+        assert!(log.push_allowed(true,failure.clone()));
+        assert!(!log.push_allowed(true,one.clone()));
+        assert_eq!(log.entries.back(),Some(&failure),"old success cannot overwrite newer failure");
+        assert!(log.push_allowed(true,saved(7,12,"fixture/one.png")));
+        assert!(log.push_allowed(true,saved(8,11,"fixture/one.png")));
+        log.clear();
+        assert!(log.entries.is_empty());
+        assert!(!log.push_allowed(false,one));
+    }
+
+    #[test]
+    fn w37_capture_completion_does_not_extend_edge_and_terminal_never_replays(){
+        use std::time::{Duration,Instant};
+        let t=Instant::now();
+        let key=CaptureKey::for_game(7,11,Some((7,t))).unwrap();
+        let next=CaptureKey::for_game(8,11,Some((8,t))).unwrap();
+        let mut gate=CaptureGate::default();
+        assert!(gate.claim_allowed(true,key,false,t));
+        assert!(!gate.claim_allowed(true,key,false,t+Duration::from_millis(100)));
+        gate.settled_allowed(true,key,t+Duration::from_millis(400));
+        assert!(gate.claim_allowed(true,key,false,t+Duration::from_millis(401)));
+        assert!(gate.claim_allowed(true,next,false,t+Duration::from_millis(402)));
+        gate.settled_allowed(true,key,t+Duration::from_millis(500));
+        assert!(!gate.claim_allowed(true,next,false,t+Duration::from_millis(510)));
+        let (mut worker,tx)=CaptureWorker::new(key,t);
+        tx.send(Ok(PathBuf::from("fixture/one.png"))).unwrap();
+        assert!(worker.poll_allowed(true,t).unwrap().is_ok());
+        assert!(worker.poll_allowed(true,t+WORKER_TIMEOUT).is_none());
+        let (mut worker,tx)=CaptureWorker::new(key,t);
+        tx.send(Ok(PathBuf::from("fixture/cancelled.png"))).unwrap();
+        assert!(worker.poll_allowed(false,t).is_none());
+        assert!(worker.poll_allowed(true,t+WORKER_TIMEOUT).is_none());
+        let (mut worker,tx)=CaptureWorker::new(key,t);
+        assert!(worker.poll_allowed(true,t+WORKER_TIMEOUT).unwrap().is_err());
+        assert!(tx.send(Ok(PathBuf::from("fixture/late.png"))).is_err());
+        assert!(worker.poll_allowed(true,t+WORKER_TIMEOUT).is_none());
     }
 
     #[test]

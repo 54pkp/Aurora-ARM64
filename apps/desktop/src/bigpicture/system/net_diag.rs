@@ -448,37 +448,23 @@ pub(super) fn nm_object_path(value: &str, prefix: &str) -> bool {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(super) fn active_wifi_identity(raw: &str) -> Option<WifiLinkIdentity> {
-    const DEVICE: &str = "GENERAL.DEVICE:";
-    let mut connected = None;
-    for record in raw.split(DEVICE).skip(1) {
-        let mut fields = record.lines();
-        let device = fields.next()?.trim();
-        let unique = |key: &str| {
-            let mut found = record.lines().skip(1).filter_map(|line| line.strip_prefix(key));
-            let value = found.next()?.trim();
-            found.next().is_none().then_some(value)
-        };
-        let kind = unique("GENERAL.TYPE:");
-        let state = unique("GENERAL.STATE:").and_then(|v| v.split_whitespace().next());
-        if !matches!(kind, Some("wifi" | "802-11-wireless")) || state != Some("100") {
-            continue;
-        }
-        let device_path = unique("GENERAL.DBUS-PATH:")?;
-        let activation_path = unique("GENERAL.CON-PATH:")?;
-        if !is_valid_net_device(device)
-            || !nm_object_path(device_path, "/org/freedesktop/NetworkManager/Devices/")
-            || !nm_object_path(activation_path, "/org/freedesktop/NetworkManager/ActiveConnection/")
-            || connected.is_some()
-        {
-            return None;
-        }
-        connected = Some(WifiLinkIdentity {
-            device: device.to_owned(),
-            device_path: device_path.to_owned(),
-            activation_path: activation_path.to_owned(),
-        });
+    // Use the same latest-record and uniqueness rules as route readback. The
+    // post-read bracket must not authenticate a retired record from this read.
+    let sample = select_nmcli_wifi(raw).ok()?;
+    if sample.identity_changed
+        || !nm_object_path(&sample.device_path, "/org/freedesktop/NetworkManager/Devices/")
+        || !nm_object_path(
+            &sample.activation_path,
+            "/org/freedesktop/NetworkManager/ActiveConnection/",
+        )
+    {
+        return None;
     }
-    connected
+    Some(WifiLinkIdentity {
+        device: sample.detail.device,
+        device_path: sample.device_path,
+        activation_path: sample.activation_path,
+    })
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -734,116 +720,243 @@ pub(crate) struct WifiDnsFailure<'a> {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub(crate) fn nmcli_wifi_readback_with_dns(raw: &str, failed: Option<WifiDnsFailure<'_>>,
-    now: std::time::Instant) -> WifiLinkReadback {
-    #[derive(Default)]
-    struct Sample {
-        detail: WifiConnectionDetail,
-        kind: String,
-        state: Option<u32>,
-        connectivity: Option<u8>,
-        activation_path: String,
+#[derive(Default)]
+struct NmcliWifiSample {
+    detail: WifiConnectionDetail,
+    kind: String,
+    state: Option<u32>,
+    connectivity: [Option<u8>; 2],
+    device_path: String,
+    activation_path: String,
+    identity_changed: bool,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl NmcliWifiSample {
+    fn clear_lease(&mut self) {
+        self.detail.ssid.clear();
+        self.detail.ip4_address.clear();
+        self.detail.gateway.clear();
+        self.detail.dns.clear();
+        self.connectivity = [None; 2];
     }
-    fn finish(s: &mut Sample, latest: &mut std::collections::BTreeMap<String, Sample>) {
-        let row = std::mem::take(s);
-        if is_valid_net_device(&row.detail.device) {
-            latest.insert(row.detail.device.clone(), row);
+
+    fn is_wifi(&self) -> bool {
+        matches!(self.kind.as_str(), "wifi" | "802-11-wireless")
+    }
+}
+
+/// Reduce a single read to the latest whole record per actual interface name.
+/// An update on another device, including Ethernet, does not extend a lease.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn select_nmcli_wifi(raw: &str) -> Result<NmcliWifiSample, WifiLinkReadback> {
+    fn finish(
+        sample: &mut NmcliWifiSample,
+        latest: &mut std::collections::BTreeMap<String, NmcliWifiSample>,
+    ) {
+        let mut row = std::mem::take(sample);
+        if !is_valid_net_device(&row.detail.device) {
+            return;
         }
+        if row.kind.is_empty() && latest.get(&row.detail.device).is_some_and(|old| old.is_wifi()) {
+            // A partial replacement is not evidence of connection or
+            // disconnection. Remember only that this slot is unresolved Wi-Fi.
+            row.kind = "wifi".to_owned();
+            row.state = None;
+            row.clear_lease();
+        }
+        latest.insert(row.detail.device.clone(), row);
     }
+
     fn indexed(key: &str, field: &str) -> bool {
-        key == field || key.strip_prefix(field).and_then(|s| s.strip_prefix('['))
-            .and_then(|s| s.strip_suffix(']')).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        key == field
+            || key
+                .strip_prefix(field)
+                .and_then(|s| s.strip_prefix('['))
+                .and_then(|s| s.strip_suffix(']'))
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
     }
+
     fn ipv4(s: &str, cidr: bool) -> bool {
         let ip = if let Some((ip, prefix)) = s.split_once('/') {
-            if !cidr || !prefix.parse::<u8>().is_ok_and(|n| n <= 32) { return false; }
+            if !cidr || !prefix.parse::<u8>().is_ok_and(|n| n <= 32) {
+                return false;
+            }
             ip
-        } else { s };
+        } else {
+            s
+        };
         ip.parse::<std::net::Ipv4Addr>().is_ok_and(|a| !a.is_unspecified())
     }
-    let mut row = Sample::default();
+
+    let mut row = NmcliWifiSample::default();
     let mut latest = std::collections::BTreeMap::new();
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() { finish(&mut row, &mut latest); continue; }
+    for line in raw.lines().map(str::trim) {
+        if line.is_empty() {
+            finish(&mut row, &mut latest);
+            continue;
+        }
         let fields = unescape_nmcli_terse_fields(line);
-        if fields.len() < 2 { continue; }
+        if fields.len() < 2 {
+            continue;
+        }
         let key = fields[0].trim();
         let value = fields[1..].join(":");
         let value = value.trim();
-        if key == "GENERAL.DEVICE" {
-            finish(&mut row, &mut latest);
-            row.detail.device = value.to_owned();
-        } else if key == "GENERAL.TYPE" {
-            row.kind = value.to_ascii_lowercase();
-        } else if key == "GENERAL.STATE" {
-            let state = value.split_whitespace().next().and_then(|v| v.parse().ok());
-            if row.state.is_some() && state != row.state {
-                row.detail.ssid.clear();
-                row.detail.ip4_address.clear();
-                row.detail.gateway.clear();
-                row.detail.dns.clear();
-                row.connectivity = None;
-                row.activation_path.clear();
+        match key {
+            "GENERAL.DEVICE" => {
+                finish(&mut row, &mut latest);
+                row.detail.device = value.to_owned();
             }
-            row.state = state;
-        } else if key == "GENERAL.CON-PATH" {
-            // A new activation on the same device/profile is a new lease,
-            // even when NetworkManager repeats STATE=100 (connected).
-            if !row.activation_path.is_empty() && value != row.activation_path {
-                row.detail.ssid.clear();
-                row.detail.ip4_address.clear();
-                row.detail.gateway.clear();
-                row.detail.dns.clear();
-                row.connectivity = None;
+            "GENERAL.TYPE" => {
+                let kind = value.to_ascii_lowercase();
+                if !row.kind.is_empty() && kind != row.kind {
+                    row.clear_lease();
+                    row.activation_path.clear();
+                    row.identity_changed = true;
+                }
+                row.kind = kind;
             }
-            row.activation_path = value.to_owned();
-        } else if key == "GENERAL.IP4-CONNECTIVITY" {
-            row.connectivity = value.split_whitespace().next().and_then(|v| v.parse().ok());
-        } else if key == "GENERAL.CONNECTION" {
-            row.detail.ssid = if value == "--" || value.chars().any(char::is_control) {
-                String::new()
-            } else { value.to_owned() };
-        } else if indexed(key, "IP4.ADDRESS") && row.detail.ip4_address.is_empty() && ipv4(value, true) {
-            row.detail.ip4_address = value.to_owned();
-        } else if key == "IP4.GATEWAY" {
-            row.detail.gateway = if ipv4(value, false) { value.to_owned() } else { String::new() };
-        } else if (indexed(key, "IP4.DNS") || indexed(key, "IP6.DNS"))
-            && let Ok(ip) = value.parse::<std::net::IpAddr>()
-            && !ip.is_unspecified() && row.detail.dns.len() < 8
-        {
-            let server = ip.to_string();
-            if !row.detail.dns.contains(&server) { row.detail.dns.push(server); }
+            "GENERAL.STATE" => {
+                let state = value.split_whitespace().next().and_then(|v| v.parse().ok());
+                if row.state.is_some() && state != row.state {
+                    row.clear_lease();
+                    row.activation_path.clear();
+                    row.identity_changed = true;
+                }
+                row.state = state;
+            }
+            "GENERAL.DBUS-PATH" => {
+                if !row.device_path.is_empty() && value != row.device_path {
+                    row.clear_lease();
+                    row.activation_path.clear();
+                    row.identity_changed = true;
+                }
+                row.device_path = value.to_owned();
+            }
+            "GENERAL.CON-PATH" => {
+                // A new activation on the same interface is a new lease.
+                if !row.activation_path.is_empty() && value != row.activation_path {
+                    row.clear_lease();
+                    row.identity_changed = true;
+                }
+                row.activation_path = value.to_owned();
+            }
+            "GENERAL.IP4-CONNECTIVITY" | "GENERAL.IP6-CONNECTIVITY" => {
+                let family = if key == "GENERAL.IP6-CONNECTIVITY" { 1 } else { 0 };
+                row.connectivity[family] = value
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .filter(|&status| (1..=4).contains(&status));
+            }
+            "GENERAL.CONNECTION" => {
+                row.detail.ssid = if value == "--" || value.chars().any(char::is_control) {
+                    String::new()
+                } else {
+                    value.to_owned()
+                };
+            }
+            _ if indexed(key, "IP4.ADDRESS")
+                && row.detail.ip4_address.is_empty()
+                && ipv4(value, true) =>
+            {
+                row.detail.ip4_address = value.to_owned();
+            }
+            "IP4.GATEWAY" => {
+                row.detail.gateway = if ipv4(value, false) {
+                    value.to_owned()
+                } else {
+                    String::new()
+                };
+            }
+            _ if row.detail.dns.len() < 8 => {
+                let v4 = indexed(key, "IP4.DNS");
+                let v6 = indexed(key, "IP6.DNS");
+                if (v4 || v6)
+                    && let Ok(ip) = value.parse::<std::net::IpAddr>()
+                    && ip.is_ipv4() == v4
+                    && !ip.is_unspecified()
+                {
+                    let server = ip.to_string();
+                    if !row.detail.dns.contains(&server) {
+                        row.detail.dns.push(server);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     finish(&mut row, &mut latest);
 
     let mut active = None;
-    let mut link = WifiLinkReadback::Unknown;
-    for sample in latest.into_values().filter(|s| s.kind == "wifi" || s.kind == "802-11-wireless") {
+    let mut transitioning = false;
+    let mut disconnected = false;
+    let mut unresolved = false;
+    let mut incomplete = false;
+    for sample in latest.into_values().filter(NmcliWifiSample::is_wifi) {
         match sample.state {
             Some(100) => {
-                if active.replace(sample).is_some() { return WifiLinkReadback::Ambiguous; }
+                if active.replace(sample).is_some() {
+                    return Err(WifiLinkReadback::Ambiguous);
+                }
             }
-            Some(40..=99 | 110) => link = WifiLinkReadback::Transition,
-            Some(10 | 20 | 30 | 120) if link == WifiLinkReadback::Unknown => link = WifiLinkReadback::Offline,
-            _ => {}
+            Some(40..=99 | 110) => transitioning = true,
+            Some(30) => disconnected = true,
+            // Unmanaged, temporarily unavailable, failed or missing is not an
+            // affirmative disconnection and must not reuse the previous lease.
+            Some(10 | 20 | 120) => unresolved = true,
+            _ => {
+                unresolved = true;
+                incomplete = true;
+            }
         }
     }
-    let Some(s) = active else { return link };
+    if incomplete && active.is_some() {
+        // A competing Wi-Fi record without a known state cannot establish a
+        // unique active interface. A wired device is filtered out above.
+        return Err(WifiLinkReadback::Unknown);
+    }
+    active.ok_or(if transitioning {
+        WifiLinkReadback::Transition
+    } else if disconnected && !unresolved {
+        WifiLinkReadback::Offline
+    } else {
+        WifiLinkReadback::Unknown
+    })
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn nmcli_wifi_readback_with_dns(
+    raw: &str,
+    failed: Option<WifiDnsFailure<'_>>,
+    now: std::time::Instant,
+) -> WifiLinkReadback {
+    let s = match select_nmcli_wifi(raw) {
+        Ok(sample) => sample,
+        Err(link) => return link,
+    };
     let scoped_failure = failed.is_some_and(|receipt| {
-        receipt.device == s.detail.device && receipt.activation_path == s.activation_path
-            && s.activation_path.strip_prefix("/org/freedesktop/NetworkManager/ActiveConnection/")
-                .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
-            && now.checked_duration_since(receipt.observed_at)
+        !s.identity_changed
+            && receipt.device == s.detail.device
+            && receipt.activation_path == s.activation_path
+            && nm_object_path(
+                &s.activation_path,
+                "/org/freedesktop/NetworkManager/ActiveConnection/",
+            )
+            && now
+                .checked_duration_since(receipt.observed_at)
                 .is_some_and(|age| age < std::time::Duration::from_secs(2))
     });
+    // A missing family is unknown, not "none". One fully connected family
+    // rules out presenting the other family's "none" / limited as link-wide.
+    let full = s.connectivity.contains(&Some(4));
     match s.connectivity {
-        Some(1) => WifiLinkReadback::NoInternet(s.detail),
-        Some(2) => WifiLinkReadback::Portal(s.detail),
-        Some(3) => WifiLinkReadback::Limited(s.detail),
+        [Some(1), Some(1)] => WifiLinkReadback::NoInternet(s.detail),
+        values if !full && values.contains(&Some(2)) => WifiLinkReadback::Portal(s.detail),
+        values if !full && values.contains(&Some(3)) => WifiLinkReadback::Limited(s.detail),
         _ if scoped_failure => WifiLinkReadback::DnsLookupFailed(s.detail),
-        Some(4) => WifiLinkReadback::Full(s.detail),
+        _ if full => WifiLinkReadback::Full(s.detail),
         _ if s.detail.dns.is_empty() => WifiLinkReadback::NoDnsReported(s.detail),
         _ => WifiLinkReadback::Associated(s.detail),
     }
@@ -1356,6 +1469,83 @@ IP4.DNS[2]:8.8.8.8
     }
 
     #[test]
+    fn w38_route_bracket_drops_retired_wifi_records_without_borrowing_wired_data() {
+        let first = concat!(
+            "GENERAL.DEVICE:wlan-test\n",
+            "GENERAL.TYPE:wifi\n",
+            "GENERAL.STATE:100 (connected)\n",
+            "GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/6\n",
+            "GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/9\n",
+            "IP4.ADDRESS[1]:192.0.2.5/24\n",
+            "IP4.GATEWAY:192.0.2.1\n",
+            "IP4.DNS[1]:192.0.2.53\n",
+        );
+        let wired = concat!(
+            "GENERAL.DEVICE:eth-test\n",
+            "GENERAL.TYPE:ethernet\n",
+            "GENERAL.STATE:100 (connected)\n",
+            "IP4.GATEWAY:203.0.113.1\n",
+            "IP4.DNS[1]:203.0.113.53\n",
+        );
+        let both = format!("{first}{wired}");
+        assert_eq!(active_wifi_identity(&both).unwrap().device, "wlan-test");
+        assert_eq!(parse_nmcli_device_detail(&both).unwrap().gateway, "192.0.2.1");
+
+        let gone = format!(
+            "{both}GENERAL.DEVICE:wlan-test\nGENERAL.TYPE:wifi\nGENERAL.STATE:20 (unavailable)\n"
+        );
+        assert_eq!(parse_nmcli_wifi_readback(&gone), WifiLinkReadback::Unknown);
+        assert!(active_wifi_identity(&gone).is_none());
+        let partial = format!("{both}GENERAL.DEVICE:wlan-test\nGENERAL.STATE:100\n");
+        assert_eq!(parse_nmcli_wifi_readback(&partial), WifiLinkReadback::Unknown);
+        assert!(active_wifi_identity(&partial).is_none());
+
+        let new = first
+            .replace("wlan-test", "wlan-new")
+            .replace("/Devices/6", "/Devices/7")
+            .replace("/ActiveConnection/9", "/ActiveConnection/10")
+            .replace("192.0.2.", "198.51.100.");
+        let moved = format!("{gone}{new}");
+        let active = active_wifi_identity(&moved).expect("sole current Wi-Fi");
+        assert_eq!(active.device, "wlan-new");
+        assert!(active.device_path.ends_with("/7"));
+        assert_eq!(parse_nmcli_device_detail(&moved).unwrap().gateway, "198.51.100.1");
+        let competing = format!("{partial}{new}");
+        assert_eq!(parse_nmcli_wifi_readback(&competing), WifiLinkReadback::Unknown);
+        assert!(active_wifi_identity(&competing).is_none());
+
+        let replaced = format!(
+            "{first}GENERAL.DBUS-PATH:/org/freedesktop/NetworkManager/Devices/7\n\
+             GENERAL.CON-PATH:/org/freedesktop/NetworkManager/ActiveConnection/10\n"
+        );
+        assert!(active_wifi_identity(&replaced).is_none());
+        let retired = parse_nmcli_device_detail(&replaced).unwrap();
+        assert!(retired.ip4_address.is_empty() && retired.gateway.is_empty());
+        assert!(retired.dns.is_empty());
+    }
+
+    #[test]
+    fn w38_dual_stack_never_turns_one_familys_observation_into_link_wide_loss() {
+        let base = concat!(
+            "GENERAL.DEVICE:wlan-test\nGENERAL.TYPE:wifi\nGENERAL.STATE:100\n",
+            "IP4.ADDRESS[1]:192.0.2.5/24\nIP4.GATEWAY:192.0.2.1\n",
+            "IP4.DNS[1]:2001\\:db8\\:\\:99\n",
+            "IP6.DNS[1]:2001\\:db8\\:\\:53\n",
+            "IP6.DNS[2]:192.0.2.99\n",
+        );
+        for (v4, v6) in [("1", "4"), ("4", "3"), ("0", "4"), ("2", "4")] {
+            let input = format!("{base}GENERAL.IP4-CONNECTIVITY:{v4}\nGENERAL.IP6-CONNECTIVITY:{v6}\n");
+            let WifiLinkReadback::Full(detail) = parse_nmcli_wifi_readback(&input) else {
+                panic!("known full family must survive the other family's result");
+            };
+            assert_eq!(detail.gateway, "192.0.2.1");
+            assert_eq!(detail.dns, ["2001:db8::53"]);
+        }
+        let unknown = format!("{base}GENERAL.IP4-CONNECTIVITY:1 (none)\n");
+        assert!(matches!(parse_nmcli_wifi_readback(&unknown), WifiLinkReadback::Associated(_)));
+    }
+
+    #[test]
     fn offline_diagnostics_use_cached_inventory_and_never_keep_the_previous_lease() {
         let args = build_nmcli_wifi_scan_args(false);
         assert!(args.windows(2).any(|pair| pair == ["--rescan", "no"]));
@@ -1371,7 +1561,11 @@ IP4.DNS[2]:8.8.8.8
         let base = "GENERAL.DEVICE:wlan0\nGENERAL.TYPE:wifi\nGENERAL.STATE:100 (connected)\nIP4.GATEWAY:--\nIP4.ADDRESS[1]:bad/44\nIP4.DNS[1]:0.0.0.0\n";
         let read = |extra: &str| parse_nmcli_wifi_readback(&format!("{base}{extra}"));
         assert!(matches!(read(""), WifiLinkReadback::NoDnsReported(_)));
-        assert!(matches!(read("GENERAL.IP4-CONNECTIVITY:1 (none)"), WifiLinkReadback::NoInternet(_)));
+        assert!(matches!(read("GENERAL.IP4-CONNECTIVITY:1 (none)"), WifiLinkReadback::NoDnsReported(_)));
+        assert!(matches!(
+            read("GENERAL.IP4-CONNECTIVITY:1 (none)\nGENERAL.IP6-CONNECTIVITY:1 (none)"),
+            WifiLinkReadback::NoInternet(_)
+        ));
         assert!(matches!(read("GENERAL.IP4-CONNECTIVITY:2 (portal)"), WifiLinkReadback::Portal(_)));
         assert!(matches!(read("GENERAL.IP4-CONNECTIVITY:3 (limited)"), WifiLinkReadback::Limited(_)));
         assert!(matches!(read("GENERAL.IP4-CONNECTIVITY:4 (full)"), WifiLinkReadback::Full(_)));

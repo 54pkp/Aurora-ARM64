@@ -140,11 +140,16 @@ impl ControllerQuickAxes {
     }
 }
 
+pub(crate) struct ActionSetPill {
+    pub proof: Id,
+    pub label: String,
+}
+
 pub(crate) struct ControllerQuickSummary {
     pub extended_buttons_enabled: bool,
     pub rear_bindings: [String; 4],
     pub gyro_mode: &'static str,
-    pub action_sets: Vec<String>,
+    pub action_sets: Vec<ActionSetPill>,
     pub active_action_set: Option<usize>,
     pub saved_layout: Option<ControllerSavedLayout>,
     pub axes: Option<ControllerQuickAxes>,
@@ -185,7 +190,7 @@ pub(crate) enum ControllerOverviewAction {
     EditLayout,
     ViewLayout,
     OpenOverviewHelp,
-    SelectActionSet(usize),
+    SelectActionSet(Option<Id>),
     ToggleExtendedButtons(bool), // expected saved value
     OpenPaddle(usize, PaddleSource),
     OpenOverviewGyro,
@@ -317,6 +322,10 @@ fn w34_axis_gain_geometry_and_proof_retire_old_draft() {
         assert!((total-4.0*(row.card.height()+6.0*s)).abs()<0.01);
     }
 }
+pub(crate) fn overview_action_set_id(app_id: AppId, proof: Option<Id>) -> Id {
+    quick_id(app_id, "action-set-pill").with(proof)
+}
+
 pub(crate) fn overview_extended_buttons_id(app_id: AppId) -> Id {
     quick_id(app_id, "extended-buttons")
 }
@@ -1038,22 +1047,45 @@ fn draw_overview_quick(
     let bg = egui::Color32::from_rgb(35, 38, 46);
     let field = egui::Color32::from_rgb(66, 69, 76);
     let right = left + width;
-    // A single actual selection caption/Browse affordance works at narrow
-    // widths and never assumes exactly three action sets or a current index.
-    let chosen = quick.active_action_set.and_then(|i| quick.action_sets.get(i).map(|name| (i, name)));
-    let caption = if let Some((_, chosen)) = chosen {
-        format!("{}: {}",t!("Saved"),chosen)
-    }else if quick.action_sets.is_empty(){t!("Browse Action Sets").into()}
-    else {t!("Select Action Set").into()};
-    let r=Rect::from_min_size(pos2(left,y),vec2(width,pill_h));
-    if quick_control(ui,focus,clip,quick_id(model.app_id,"action-set-pill").with(0),r,&caption,
-        Some(t!("Active Action Set")),egui::Color32::from_rgb(50,55,61),true,
-        model.can_edit && width>=paint::MIN_HIT_TARGET_PX,s) {
-        // The single visible pill opens Action Sets for the shown saved
-        // owner. A stale index cannot name a hidden/removed action set.
-        intent.get_or_insert(Action::SelectActionSet(chosen.map_or(usize::MAX, |(i, _)| i)));
+    if quick.action_sets.is_empty() {
+        let r = Rect::from_min_size(pos2(left, y), vec2(width, pill_h));
+        if quick_control(ui, focus, clip, overview_action_set_id(model.app_id, None), r,
+            t!("Browse Action Sets"), None, egui::Color32::from_rgb(50,55,61), true,
+            model.can_edit && width >= paint::MIN_HIT_TARGET_PX, s) {
+            intent.get_or_insert(Action::SelectActionSet(None));
+        }
+        y += pill_h;
+    } else {
+        let columns = if width >= (180.0 * s + gap).max(2.0 * paint::MIN_HIT_TARGET_PX + gap) {
+            2
+        } else {
+            1
+        };
+        let pill_w = ((width - gap * (columns - 1) as f32) / columns as f32).min(200.0 * s);
+        let pill_w = pill_w.max(paint::MIN_HIT_TARGET_PX.min(width));
+        for (row, pills) in quick.action_sets.chunks(columns).enumerate() {
+            let row_w = pill_w * pills.len() as f32 + gap * (pills.len() - 1) as f32;
+            let row_left = left + (width - row_w) / 2.0;
+            for (col, pill) in pills.iter().enumerate() {
+                let selected = quick.active_action_set == Some(row * columns + col);
+                let caption = if selected {
+                    format!("{}: {}", t!("Saved"), pill.label)
+                } else {
+                    pill.label.clone()
+                };
+                let r = Rect::from_min_size(pos2(row_left + col as f32 * (pill_w + gap), y), vec2(pill_w, pill_h));
+                let fill = if selected { egui::Color32::from_rgb(50,55,61) } else { egui::Color32::TRANSPARENT };
+                let proof = Some(pill.proof);
+                if quick_control(ui, focus, clip, overview_action_set_id(model.app_id, proof), r, &caption,
+                    Some(&pill.label), fill, true, model.can_edit && pill_w >= paint::MIN_HIT_TARGET_PX, s) {
+                    intent.get_or_insert(Action::SelectActionSet(proof));
+                }
+            }
+            y += pill_h + gap;
+        }
+        y -= gap;
     }
-    y += pill_h + 12.0 * s;
+    y += 12.0 * s;
 
     // The switch is the persisted per-game preference, not a hardware status.
     let toggle = Rect::from_min_size(pos2(left, y), vec2(width, toggle_h));
@@ -1588,6 +1620,11 @@ mod tests {
         assert_eq!(safe_device_label(&generic), t!("Controller"));
     }
 
+    fn test_action_sets() -> Vec<ActionSetPill> {
+        ["Combat", "Menu"].into_iter()
+            .map(|label| ActionSetPill { proof: Id::new(label), label: label.to_owned() }).collect()
+    }
+
     #[test]
     fn controller_overview_pointer_routes_visible_controls_without_legacy_list() {
         use ControllerOverviewAction as Action;
@@ -1603,7 +1640,7 @@ mod tests {
             quick: Some(ControllerQuickSummary {
                 extended_buttons_enabled: true,
                 rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
-                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(2), saved_layout: None, axes: None,
+                gyro_mode: "Off", action_sets: test_action_sets(), active_action_set: Some(1), saved_layout: None, axes: None,
             }),
         };
         for (point, expected) in [
@@ -1612,9 +1649,9 @@ mod tests {
             (Some(layout.inspect.center()), Action::ViewLayout),
             (Some(layout.settings.center()), Action::OpenControllerSettings),
             (Some(overview_help_rect(&layout, 0.0, 1.0).center()), Action::OpenOverviewHelp),
-            (None, Action::SelectActionSet(1)),
-            (None, Action::SelectActionSet(2)),
-            (None, Action::SelectActionSet(usize::MAX)),
+            (None, Action::SelectActionSet(Some(Id::new("Combat")))),
+            (None, Action::SelectActionSet(Some(Id::new("Menu")))),
+            (None, Action::SelectActionSet(None)),
             (Some(pos2(view.center().x, layout.top_h + 48.0
                 + quick_geometry(layout.width, 1.0).2 + 12.0 + quick_geometry(layout.width, 1.0).3 / 2.0)),
                 Action::ToggleExtendedButtons(true)),
@@ -1622,9 +1659,12 @@ mod tests {
             let ctx = egui::Context::default();
             let mut focus = Focus::default();
             let mut actual = None;
-            if let Action::SelectActionSet(index) = expected {
-                fixture.quick.as_mut().unwrap().active_action_set =
-                    Some(if index == usize::MAX { 99 } else { index });
+            let quick = fixture.quick.as_mut().unwrap();
+            quick.action_sets = test_action_sets();
+            quick.active_action_set = Some(1);
+            if expected == Action::SelectActionSet(None) {
+                quick.action_sets.clear();
+                quick.active_action_set = None;
             }
             let mut target = point;
             let pointer = |pos, pressed| egui::Event::PointerButton {
@@ -1651,17 +1691,21 @@ mod tests {
                 assert!(labels.contains(&t!("Quick Settings")));
                 assert!(!labels.contains(&t!("Enable Steam Input")));
                 if target.is_none() {
-                    // There is one real pill, not three coordinate-derived
-                    // buttons. Use its live hit rectangle and visible caption.
-                    let id = quick_id(fixture.app_id, "action-set-pill").with(0);
-                    let hit = ctx.read_response(id).expect("real Action Sets picker");
+                    let Action::SelectActionSet(proof) = expected else { unreachable!() };
+                    let id = overview_action_set_id(fixture.app_id, proof);
+                    let hit = ctx.read_response(id).expect("real Action Set pill");
                     assert!(hit.interact_rect.is_positive() && view.contains_rect(hit.interact_rect));
-                    let caption = match expected {
-                        Action::SelectActionSet(1) => "Combat",
-                        Action::SelectActionSet(2) => "Menu",
-                        _ => t!("Select Action Set"),
-                    };
-                    assert!(labels.iter().any(|label| label.contains(caption)));
+                    if let Some(proof) = proof {
+                        let other = if proof == Id::new("Combat") { "Menu" } else { "Combat" };
+                        let other_hit = ctx.read_response(overview_action_set_id(fixture.app_id, Some(Id::new(other))))
+                            .expect("both independently focusable pills");
+                        assert!(!hit.interact_rect.intersects(other_hit.interact_rect));
+                        assert!(labels.iter().any(|label| label.contains("Combat")));
+                        assert!(labels.iter().any(|label| label.contains("Menu")));
+                    } else {
+                        assert!(labels.contains(&t!("Browse Action Sets")));
+                        assert!(ctx.read_response(overview_action_set_id(fixture.app_id, Some(Id::new("Combat")))).is_none());
+                    }
                     target = Some(hit.interact_rect.center());
                 }
                 if time < 1.09 {
@@ -1682,7 +1726,7 @@ mod tests {
             device_preset_label: None, observed: None, layout_name: "Fixture layout",
             can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false, rumble_enabled: false,
             quick: Some(ControllerQuickSummary { extended_buttons_enabled: true, rear_bindings: ["A", "B", "X", "Y"].map(str::to_owned),
-                gyro_mode: "Off", action_sets: ["Default", "Combat", "Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0), saved_layout: None, axes: None, }),
+                gyro_mode: "Off", action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None, }),
         };
         for (target, expected) in [
             (overview_paddle_id(42, 2, false), Some(Action::OpenPaddle(2, PaddleSource::Binding))),
@@ -1720,7 +1764,7 @@ mod tests {
                 can_edit: true, can_view: true, can_open_input: false, can_open_calibration: false,
                 rumble_enabled: false, quick: Some(ControllerQuickSummary {
                     extended_buttons_enabled: enabled, rear_bindings: ["A","B","X","Y"].map(str::to_owned),
-                    gyro_mode: "Off", action_sets: ["Default","Combat","Menu"].map(str::to_owned).to_vec(), active_action_set: Some(0), saved_layout: None, axes: None,
+                    gyro_mode: "Off", action_sets: test_action_sets(), active_action_set: Some(0), saved_layout: None, axes: None,
                 }),
             };
             let ctx = egui::Context::default();

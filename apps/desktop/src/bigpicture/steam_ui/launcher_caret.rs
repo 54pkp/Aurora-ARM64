@@ -10,6 +10,7 @@ pub(crate) fn osk_cluster_spans(text: &str) -> Vec<(usize, usize)> {
             0x0300..=0x036f | 0x0483..=0x0489 | 0x0591..=0x05bd | 0x05bf |
             0x05c1..=0x05c2 | 0x05c4..=0x05c5 | 0x0610..=0x061a |
             0x064b..=0x065f | 0x0670 | 0x06d6..=0x06ed |
+            0x08ca..=0x08e1 | 0x08e3..=0x08ff |
             0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff |
             0xfe00..=0xfe0f | 0xfe20..=0xfe2f | 0x1f3fb..=0x1f3ff |
             0xe0020..=0xe007f | 0xe0100..=0xe01ef)
@@ -79,7 +80,15 @@ pub(crate) fn osk_snap_caret(text: &str, caret: usize) -> usize {
 pub(crate) fn launcher_caret_from_paint(
     text: &str, galley: &egui::Galley, origin: Pos2, at: Pos2,
 ) -> usize {
-    let rel = at - origin;
+    let mut rel = at - origin;
+    if galley.rows.len() == 1 {
+        // Interactive launcher fields can be taller than their painted line.
+        // Their caller has already admitted the visible field hit. Galley's
+        // multiline drag semantics would map the same column above/below
+        // the glyphs to begin/end. Use that row's actual logical baseline
+        // band for the horizontal inversion; no scale or DPR conversion.
+        rel.y = galley.pos_from_cursor(egui::text::CCursor::new(0)).center().y;
+    }
     // The vendored Galley returns a typed Unicode scalar CharIndex, not a byte
     // offset. Convert once at the editor boundary, preserving scalar clamping.
     let scalar = usize::from(galley.cursor_from_pos(rel).index).min(text.chars().count());
@@ -121,6 +130,38 @@ mod tests {
         });
         // This measurement-only fixture has no texture renderer.
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w37_launcher_touch_projects_to_the_drawn_single_line_at_fractional_scale() {
+        let tests = [
+            ("\u{4f60}\u{597d}\u{1f469}\u{200d}\u{1f680}Z", [0, 1, 2, 5, 6]),
+            ("X\u{0628}\u{08f0}\u{062a}Z", [0, 1, 3, 4, 5]),
+        ];
+        for (scale, dpr) in [(1.25, 1.0), (1.25, 1.25), (1.5, 1.5), (1.42, 1.42)] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(dpr);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for (text, stops) in tests {
+                    let galley = ui.painter().layout_no_wrap(
+                        text.to_owned(), egui::FontId::proportional(16.0 * scale), egui::Color32::WHITE,
+                    );
+                    assert_eq!(galley.rows.len(), 1);
+                    let origin = egui::pos2(-29.0 * scale, 72.0);
+                    let y = origin.y + galley.size().y * 0.5;
+                    for scalar in 0..=text.chars().count() {
+                        let x = origin.x + galley.pos_from_cursor(egui::text::CCursor::new(scalar)).min.x;
+                        let col = |y| launcher_caret_from_paint(text, &galley, origin, egui::pos2(x, y));
+                        let expected = col(y);
+                        assert!(stops.contains(&expected));
+                        assert_eq!(col(origin.y - 7.0 * scale), expected);
+                        assert_eq!(col(origin.y + galley.size().y + 7.0 * scale), expected);
+                    }
+                }
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(osk_cluster("X\u{0628}\u{08f0}\u{062a}Z", 2, false), Some((1, 3)));
     }
 
     #[test]

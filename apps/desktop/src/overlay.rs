@@ -3317,14 +3317,16 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
                 tracing::debug!("screenshot worker completed for app {origin_app}");
                 let late = ended && app.overlay.post_game_shots.late_saved(origin_app, origin_account, launch,
                     current_account, idle, receipt_now);
-                if current && let Some(start) = launch {
-                    app.overlay.post_game_shots.record(origin_app, origin_account, start);
-                }
                 // Post-game management has its own opt-in lease; it must not
-                // repopulate the retired in-game receipt log.
-                if current || launcher_shot {
-                    app.overlay.last_shot_origin = Some((key, source));
-                    app.overlay.screenshot_receipts.record_saved(origin_app, origin_account, Some(path));
+                // repopulate the retired in-game receipt log. A known duplicate
+                // named success must not replay a toast or overwrite newer feedback.
+                let newly_saved=(current||launcher_shot)
+                    && app.overlay.screenshot_receipts.record_saved(origin_app,origin_account,Some(path));
+                if newly_saved {
+                    app.overlay.last_shot_origin=Some((key,source));
+                    if current && let Some(start)=launch {
+                        app.overlay.post_game_shots.record(origin_app,origin_account,start);
+                    }
                 }
                 if late && app.prefs.bp_manage_screenshots_after_game && !app.demo
                     && app.state.phase == client::state::Phase::LoggedIn {
@@ -3338,7 +3340,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
                 } else {
                     app.state.app_name(origin_app).map(str::to_owned).unwrap_or_else(|| t!("App {id}", id = origin_app))
                 };
-                if current || late || launcher_shot { present_saved_screenshot(app, now, &source); }
+                if newly_saved || late { present_saved_screenshot(app, now, &source); }
             }
             Err(e) => {
                 tracing::warn!("streamed screenshot save failed");
@@ -3644,12 +3646,12 @@ fn deliver_capture(app: &mut SteamApp, ctx: &egui::Context, origin_app: AppId, r
         let now = ctx.input(|i| i.time);
         if ok {
             if !app.overlay.claim_capture(key, Instant::now()) { return; }
+            if !app.overlay.screenshot_receipts.record_saved(origin_app,account_id,None){return;}
             app.overlay.screenshots_dirty = true;
             if let Some((_, since)) = app.overlay.game {
                 app.overlay.post_game_shots.record(origin_app, account_id, since);
             }
             app.overlay.last_shot_origin = Some((key, ShotOrigin::RendererReceipt));
-            app.overlay.screenshot_receipts.record_saved(origin_app, account_id, None);
             present_saved_screenshot(app, now, "");
         } else {
             #[cfg(target_os = "linux")]

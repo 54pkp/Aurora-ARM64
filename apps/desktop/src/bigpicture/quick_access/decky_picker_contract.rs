@@ -2,6 +2,46 @@
 //! Linux scope/read-permission validation is still performed by the caller.
 use std::path::Path;
 
+/// Keep the pointer retired through release, even if the row layout becomes
+/// stable again while the same button stays down. Gamepad navigation keeps its
+/// own focus/press state; this witness never grants a selection.
+#[derive(Default)]
+pub(super) struct PickerPointer {
+    previous: Option<(u64, [f32; 8])>,
+    blocked_frame: bool,
+    wait_release: bool,
+}
+
+impl PickerPointer {
+    pub(super) fn allows(
+        &mut self,
+        frame: u64,
+        geometry: [f32; 8],
+        scrolling: bool,
+        primary_down: bool,
+        primary_event: bool,
+    ) -> bool {
+        let same_frame = self.previous.is_some_and(|(last, _)| last == frame);
+        let settled = self.previous.is_some_and(|(last, painted)| {
+            (last == frame || last.checked_add(1) == Some(frame)) && painted == geometry
+        }) && geometry.iter().all(|x| x.is_finite());
+        if !same_frame {
+            self.blocked_frame = false;
+        }
+        if !settled || scrolling {
+            self.blocked_frame = true;
+            self.wait_release |= primary_down || primary_event;
+        }
+        let allowed = !self.blocked_frame && !self.wait_release;
+        if self.wait_release && !primary_down {
+            self.wait_release = false;
+            self.blocked_frame = true;
+        }
+        self.previous = Some((frame, geometry));
+        allowed
+    }
+}
+
 pub(super) fn accepts_folder(selection_type: u8) -> bool {
     selection_type == 1
 }
@@ -80,6 +120,25 @@ mod tests {
             allow_all_files: false,
             extensions: ext,
         }
+    }
+
+    #[test]
+    fn picker_pointer_retires_motion_until_release_and_next_fresh_frame() {
+        let geometry = [100.0, 20.0, 560.0, 880.0, 112.0, 548.0, 24.0, 1.42];
+        let mut moved = geometry;
+        moved[6] -= 10.0;
+        let mut p = PickerPointer::default();
+        assert!(!p.allows(1, geometry, false, false, false));
+        assert!(p.allows(2, geometry, false, true, true));
+        assert!(!p.allows(3, moved, true, true, false));
+        // Moving out and back can't make the original contact live again.
+        assert!(!p.allows(4, geometry, false, true, false));
+        assert!(!p.allows(5, geometry, false, false, true));
+        assert!(!p.allows(5, geometry, false, false, true));
+        assert!(p.allows(6, geometry, false, false, true));
+        // An unobserved visit gap may not keep a prior frame's input witness.
+        assert!(!p.allows(9, geometry, false, false, true));
+        assert!(p.allows(10, geometry, false, false, true));
     }
 
     #[test]
