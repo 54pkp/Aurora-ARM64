@@ -6844,3 +6844,16 @@
 "These filters affect all library views and collections." = "这些筛选条件适用于所有库视图和合集。"
 "Connected without Internet" = "已连接，但无法访问互联网"
 "Ethernet" = "以太网"
+
+# W49 C09: signed Friends and Store settings
+"Example friend" = "示例好友"
+"Example: {name}" = "示例：{name}"
+"Show nicknames in parentheses" = "在括号中显示昵称"
+"Group friends by game" = "按游戏对好友分组"
+"Sort friends by online status" = "按在线状态排列好友"
+"Compact friends list" = "紧凑好友列表"
+"Compact friends in Quick Access" = "在快速访问中使用紧凑好友列表"
+"Chat notifications" = "聊天通知"
+"Operating systems" = "操作系统"
+"All platforms" = "所有平台"
+"No selection shows all platforms." = "未选择时显示所有平台。"
