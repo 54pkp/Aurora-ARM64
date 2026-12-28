@@ -95,7 +95,7 @@ impl Error {
 #[allow(dead_code)]
 pub(super) mod presentation {
     use super::Error;
-    use egui::{Color32, ColorImage, CornerRadius, Painter, Rect, pos2, vec2};
+    use egui::{Color32, ColorImage, CornerRadius, Painter, Pos2, Rect, pos2, vec2};
 
     /// Steam Game Mode QAM surface tokens (`sp.css`): `#23262e` elevated surface,
     /// `#0e141b` recessed canvas, `#1a9fff` active accent.
@@ -179,6 +179,49 @@ pub(super) mod presentation {
             QAM_MIN_HEIGHT as usize
         };
         [w, h]
+    }
+
+    /// Invert the full-UV WebKit texture quad after testing visibility against
+    /// the drawer clip. Clipping does not change the source CSS viewport.
+    #[derive(Clone, Copy)]
+    pub(in super::super) struct TextureHitMap {
+        rect: Rect,
+        visible: Rect,
+        size: [u32; 2],
+    }
+
+    impl TextureHitMap {
+        pub(in super::super) fn new(rect: Rect, clip: Rect, size: [u32; 2]) -> Option<Self> {
+            if !rect.is_finite() || !rect.is_positive() || !clip.is_positive() || size.contains(&0) {
+                return None;
+            }
+            let visible = rect.intersect(clip);
+            visible.is_positive().then_some(Self { rect, visible, size })
+        }
+
+        pub(in super::super) fn contains(self, pos: Pos2) -> bool {
+            self.visible.left() <= pos.x
+                && pos.x < self.visible.right()
+                && self.visible.top() <= pos.y
+                && pos.y < self.visible.bottom()
+        }
+
+        pub(in super::super) fn page_pixel(self, pos: Pos2) -> Option<[i32; 2]> {
+            if !self.contains(pos) {
+                return None;
+            }
+            // The image covers [0, width) × [0, height) in CSS coordinates.
+            // Rounding to the closest of width-1 pixel centers shifts a tap
+            // across DOM boundaries on the right/bottom half of the texture.
+            let axis = |p: f32, min: f32, max: f32, size: u32| {
+                let n = (f64::from(p) - f64::from(min)) * f64::from(size);
+                (n / (f64::from(max) - f64::from(min))) as i32
+            };
+            Some([
+                axis(pos.x, self.rect.left(), self.rect.right(), self.size[0]),
+                axis(pos.y, self.rect.top(), self.rect.bottom(), self.size[1]),
+            ])
+        }
     }
 
     /// Fits `surface` inside the QAM drawer `clip` rect starting at `start_y`
