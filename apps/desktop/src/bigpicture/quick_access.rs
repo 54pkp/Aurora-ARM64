@@ -7204,7 +7204,7 @@ fn qa_toggle(
     rows.focus.mark_steppable(item);
     let (rect, hit) = if is_steam_skin(rows.ui.ctx()) {
         let palette = SteamSkinPalette::steam_deck_dark();
-        let rect = steam_qam_field_rect(rows, 48.0);
+        let rect = steam_qam_switch_rect(rows, item, icon, label);
         let clip = if rows.active { rows.clip } else { Rect::NOTHING };
         let hit = rows.focus.item(rows.ui, item, rect, clip, rows.place);
         paint_steam_sp_toggle_row(rows.ui.painter(), rect, item, icon, label, on, hit.focused, rows.s, &palette);
@@ -7453,6 +7453,21 @@ fn toggle_value(on: bool) -> &'static str {
     if on { t!("On") } else { t!("Off") }
 }
 
+fn is_stock_performance_switch(item: Id) -> bool {
+    ["perf-profile-fps-disabled", "perf-profile-tearing", "perf-profile-half-rate-shading", "perf-manual-gpu"]
+        .into_iter().any(|key| item == qa_id(key))
+}
+
+fn steam_qam_switch_rect(rows: &mut DrawerRows<'_>, item: Id, icon: &str, label: &str) -> Rect {
+    let height = if is_stock_performance_switch(item) {
+        let width = rows.span.span() + 2.0 * steam_skin_panels::QAM_CONTENT_PAD_X * rows.s;
+        super::steam_ui::qam::performance::stock_performance_toggle_height(rows.ui.painter(), width, icon, label, rows.s)
+    } else {
+        48.0
+    };
+    steam_qam_field_rect(rows, height)
+}
+
 fn toggle_row(
     rows: &mut DrawerRows<'_>,
     steam_skin: bool,
@@ -7465,7 +7480,7 @@ fn toggle_row(
     if !steam_skin {
         return rows.button(id, icon, label, toggle_value(on), false);
     }
-    let rect = steam_qam_field_rect(rows, 48.0);
+    let rect = steam_qam_switch_rect(rows, id, icon, label);
     let clip = if rows.active { rows.clip } else { Rect::NOTHING };
     let hit = rows.focus.item(rows.ui, id, rect, clip, rows.place);
     paint_steam_sp_toggle_row(rows.ui.painter(), rect, id, icon, label, on, hit.focused, rows.s, palette);
@@ -7533,6 +7548,11 @@ fn paint_steam_sp_toggle_row_state(
     reason: Option<&str>,
     opacity: f32,
 ) {
+    if reason.is_none() && is_stock_performance_switch(item) && let Some(on) = on {
+        super::steam_ui::qam::performance::paint_stock_performance_toggle(
+            painter, rect, icon, label, on, focused, s, palette);
+        return;
+    }
     let mut disabled = painter.clone();
     if reason.is_some() {
         disabled.set_opacity(opacity * 0.55);
@@ -7742,6 +7762,52 @@ fn w25_unavailable_scaling_captions_are_typed_not_inferred_from_the_label() {
     }
     assert_ne!(PerfUnavailableReason::Native(NativePerfPhase::Pending).label(),
         PerfUnavailableReason::Native(NativePerfPhase::Delegated).label());
+}
+
+#[test]
+fn w49_native_performance_switches_share_measured_row_pitch_and_real_hit_id() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(920.0, 520.0));
+    let theme = Theme::daylight();
+    let parts = [
+        ("perf-profile-fps-disabled", icons::CHART_BAR, "Disable frame limit"),
+        ("perf-profile-tearing", icons::SWAP, "Allow tearing"),
+        ("perf-profile-half-rate-shading", icons::GRID, "Half-rate shading"),
+        ("perf-manual-gpu", icons::CLOCK, "Manual GPU clock"),
+    ];
+    for s in [1.0_f32, 1.25, 1.42, 1.5] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), super::steam_skin_switch::ActiveSkin::SteamGameMode));
+        let x = 95.0;
+        let y = 40.0;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut focus = crate::bigpicture::focus::Focus::default();
+            focus.begin(ui, None, false);
+            let mut rows = DrawerRows {
+                ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: Rangef::new(x + 16.0 * s, x + 284.0 * s), y, s,
+                active: true, place: Place::Page, open_style: true,
+            };
+            for (i, (key, glyph, label)) in parts.into_iter().enumerate() {
+                let id = qa_id(key);
+                assert_eq!(qa_toggle(&mut rows, Step { item: None, delta: 0 }, id, glyph, label, i % 2 == 0), None);
+                assert!(rows.focus.exists(id));
+                assert!((rows.y - y - 42.0 * s * (i + 1) as f32).abs() < 0.001);
+            }
+        });
+        out.textures_delta.clear();
+        for (i, (_, _, label)) in parts.into_iter().enumerate() {
+            let (caption, clip) = out.shapes.iter().find_map(|draw| match &draw.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some((t, draw.clip_rect)),
+                _ => None,
+            }).expect("live painted stock caption");
+            let expected_top = y + i as f32 * 42.0 * s;
+            assert!((caption.pos.x - (x + 62.0 * s)).abs() < 0.001);
+            assert!((clip.top() - expected_top).abs() < 0.001);
+            assert!((clip.bottom() - (expected_top + 42.0 * s)).abs() < 0.001);
+            assert!(clip.expand(0.01).contains_rect(Rect::from_min_size(caption.pos, caption.galley.size())));
+        }
+    }
 }
 
 #[test]
