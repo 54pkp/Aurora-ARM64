@@ -648,6 +648,14 @@ enum ManagePhase {
     Pending(ManageIntent, ScopedGroupPending, std::time::Instant),
     Result(ManageIntent, ManageOutcome),
 }
+#[derive(Clone, Copy, PartialEq)]
+struct VoiceManageLayout {
+    clip: Rect,
+    origin: egui::Pos2,
+    width: f32,
+    scale: f32,
+}
+
 #[derive(Clone)]
 struct ManageForm {
     kind: ManageKind,
@@ -661,6 +669,7 @@ struct ManageForm {
     phase: ManagePhase,
     first: u64,
     armed: Option<(Id,u64)>,
+    voice_layout: Option<VoiceManageLayout>,
     return_focus: Id,
     status: Option<&'static str>,
     refreshed_unknown: bool,
@@ -699,6 +708,14 @@ impl ManageForm {
     fn reset(&mut self, frame: u64) {
         self.first = frame;
         self.armed = None;
+    }
+    fn sync_voice_layout(&mut self, frame: u64, layout: VoiceManageLayout) {
+        if matches!(self.kind, ManageKind::Voice(_)) && self.voice_layout != Some(layout) {
+            // Preserve the exact logical focus ID, but not an arming witness
+            // measured before resizing or before the content moved.
+            self.voice_layout = Some(layout);
+            self.reset(frame);
+        }
     }
     fn retire(&mut self) {
         if let ManagePhase::Pending(intent,pending,_) = &self.phase {
@@ -792,9 +809,30 @@ pub(super) fn close_group_management_tab(bp: &mut BigPicture, ui: &Ui) {
 fn manage_note(ui: &Ui, f: &Frame<'_>, left: f32, y: &mut f32, width: f32, s: f32, text: &str) {
     let g = ui.painter().layout(text.to_owned(), super::w::font_medium(17.0*s),
         f.t.text, (width-20.0*s).max(1.0));
+    draw_manage_note(ui, left, y, s, g, f.t.text);
+}
+fn voice_manage_note(ui: &Ui, f: &Frame<'_>, left: f32, y: &mut f32, width: f32, s: f32, text: &str) {
+    let g = voice_manage_galley(ui, width, s, text, f.t.text);
+    draw_manage_note(ui, left, y, s, g, f.t.text);
+}
+fn draw_manage_note(ui: &Ui, left: f32, y: &mut f32, s: f32,
+    g: std::sync::Arc<egui::Galley>, color: egui::Color32)
+{
     let h = g.size().y + 12.0*s;
-    ui.painter().galley(pos2(left+10.0*s,*y+4.0*s),g,f.t.text);
+    ui.painter().galley(pos2(left+10.0*s,*y+4.0*s),g,color);
     *y += h;
+}
+fn voice_manage_galley(ui: &Ui, width: f32, scale: f32, text: &str, color: egui::Color32)
+    -> std::sync::Arc<egui::Galley>
+{
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(),
+        super::w::font_medium(17.0 * scale), color, (width - 20.0 * scale).max(1.0));
+    // A long unbroken channel name must use wrapping too, never elision.
+    job.wrap.break_anywhere = true;
+    ui.painter().layout_job(job)
+}
+fn voice_draft_label(name: &str) -> String {
+    format!("{}: {}", t!("Channel name"), name)
 }
 fn manage_row(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>, id: Id, left: f32, y: &mut f32,
     width: f32, s: f32, label: &str, detail: Option<&str>, enabled: bool) -> (bool,bool)
@@ -881,6 +919,12 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
         state.open=false;
     }
     state.frame=Some(frame);
+    if let GroupManagePlace::Voice(group) = place
+        && login.is_some()
+        && let Some(name) = super::group_voice::current_group_display_name(&f.app.state, group)
+    {
+        voice_manage_note(ui, f, left, &mut y, width, s, &format!("{}: {}", t!("Group"), name));
+    }
     let kinds: Vec<_> = match place {
         GroupManagePlace::Roster=>vec![ManageKind::Create],
         GroupManagePlace::Group(g)=>vec![ManageKind::Invite(g),ManageKind::Voice(g)],
@@ -904,7 +948,7 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                 } else if permitted {
                     state.form=Some(ManageForm {kind,login,place,visit:bp.page_focus_epoch,name:String::new(),
                         selected:vec![],page:0,keyboard:false,phase:ManagePhase::Edit,first:frame,armed:None,
-                        return_focus:entry,status:None,refreshed_unknown:false});
+                        voice_layout:None,return_focus:entry,status:None,refreshed_unknown:false});
                 }
                 state.open=state.form.is_some();
                 if state.open {
@@ -921,6 +965,8 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
     }
     let Some(mut form)=state.form.take() else {return (y,false);};
     if !active { form.armed = None; }
+    form.sync_voice_layout(frame, VoiceManageLayout { clip: ui.clip_rect().intersect(f.view),
+        origin: pos2(left, y), width, scale: s });
     form.poll(ui.ctx(),frame);
     manage_note(ui,f,left,&mut y,width,s,kind_label(form.kind));
     let permitted = login == Some(form.login) && manage_permitted(&f.app.state,form.login,form.kind);
@@ -952,7 +998,18 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
             ManagePhase::Edit => {
                 if matches!(form.kind,ManageKind::Create | ManageKind::Voice(_)) {
                     let name_id=form.key("name",0);
-                    let label=if form.name.is_empty(){t!("Name").to_owned()}else{format!("{}: {}",t!("Name"),form.name)};
+                    let label = if matches!(form.kind, ManageKind::Voice(_)) {
+                        if !form.name.is_empty() {
+                            // Disclosure scrolls with the page, but cannot make
+                            // the actionable Edit card taller than the viewport.
+                            voice_manage_note(ui, f, left, &mut y, width, s, &voice_draft_label(&form.name));
+                        }
+                        t!("Channel name").to_owned()
+                    } else if form.name.is_empty() {
+                        t!("Name").to_owned()
+                    } else {
+                        format!("{}: {}", t!("Name"), form.name)
+                    };
                     let (focus,hit)=manage_row(bp,ui,f,name_id,left,&mut y,width,s,&label,Some(t!("Edit")),editable);
                     if (matches!(form.kind,ManageKind::Voice(_)) || !form.name.trim().is_empty())
                         && !valid_group_name(form.name.trim()){
@@ -1900,7 +1957,8 @@ mod tests {
         let mut form = ManageForm {
             kind: ManageKind::Voice(3), login, place: GroupManagePlace::Voice(3), visit: 5,
             name: "fixture".into(), selected: vec![], page: 0, keyboard: false, phase: ManagePhase::Edit,
-            first: 1, armed: None, return_focus: Id::unique("fixture-entry"), status: None,
+            first: 1, armed: None, voice_layout: None,
+            return_focus: Id::unique("fixture-entry"), status: None,
             refreshed_unknown: false,
         };
         let key = form.key("confirm", 42);
@@ -1915,6 +1973,40 @@ mod tests {
         assert!(!form.stable(key, 6, true, true));
         assert!(!form.stable(key, 7, true, false));
         assert!(!form.stable(key, 9, true, true));
+
+        let layout = VoiceManageLayout { clip: Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 240.0)),
+            origin: pos2(0.0, 12.0), width: 320.0, scale: 1.0 };
+        form.sync_voice_layout(10, layout);
+        assert!(!form.stable(key, 10, true, false));
+        form.sync_voice_layout(11, VoiceManageLayout { scale: 1.5, ..layout });
+        assert_eq!(key, form.key("confirm", 42), "reflow retains logical focus ID");
+        assert!(!form.stable(key, 11, true, true), "old geometry cannot arm the resized row");
+        assert!(!form.stable(key, 12, true, false));
+        assert!(form.stable(key, 13, true, true));
+    }
+
+    #[test]
+    fn w44_voice_manager_wraps_the_full_unbroken_name_in_scroll_content() {
+        let ctx = egui::Context::default();
+        // Use egui's embedded synthetic font fixture for the production
+        // family so this test never discovers system fonts or uses assets.
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(super::super::w::font_medium(17.0).family, fallback);
+        ctx.set_fonts(fonts);
+        let name = "WideChannel".repeat(9);
+        let label = voice_draft_label(&name);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.25, 1.5] {
+                for width in [240.0, 320.0, 480.0] {
+                    let galley = voice_manage_galley(ui, width, scale, &label, egui::Color32::WHITE);
+                    assert!(galley.rows.len() > 1);
+                    assert!(!galley.elided);
+                    assert!(galley.size().x <= width);
+                }
+            }
+        });
+        out.textures_delta.clear();
     }
 
     #[test]
