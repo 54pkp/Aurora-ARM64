@@ -552,6 +552,16 @@ fn compact_library_label(path: &Path, full: &str, fits: bool) -> String {
     volume.map_or_else(|| full.to_owned(), |name| format!("{name} ({full})"))
 }
 
+// Keep storage's intentional two-line header cap in sync with paint::wrapped.
+// Network readouts now use uncapped, independently scaled galleys; borrowing
+// their geometry would change this header and every subsequent hit rectangle.
+fn wrapped_header_height(p: &egui::Painter, text: &str, font: egui::FontId, width: f32) -> f32 {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, egui::Color32::WHITE, width.max(1.0));
+    job.wrap.max_rows = 2;
+    job.wrap.overflow_character = Some('…');
+    p.layout_job(job).size().y.ceil()
+}
+
 /// Rows expose the existing received inventory only. The sorting action is
 /// presentation-local and never dispatches a storage, mount or app mutation.
 /// The only host transition returned by this read-only child remains Back.
@@ -592,9 +602,9 @@ fn draw_detail(
     let font = w::font_bold(SpTypography::FIELD_LABEL * s);
     let path = compact_library_label(requested_root, &path,
         paint::text_width(&painter, &path, font.clone()) <= width);
-    let path_h = super::network_details::wrapped_height(&painter, &path, font.clone(), width);
+    let path_h = wrapped_header_height(&painter, &path, font.clone(), width);
     let meta = w::font(SpTypography::ACTIVITY_META * s);
-    let meta_h = view.map_or(0.0, |v| super::network_details::wrapped_height(&painter, &v.summary, meta.clone(), width));
+    let meta_h = view.map_or(0.0, |v| wrapped_header_height(&painter, &v.summary, meta.clone(), width));
     let header = row(y, 70.0_f32.max((path_h + meta_h) / s + 26.0));
     y = header.bottom();
     let left = header.left() + 14.0 * s;
@@ -815,6 +825,61 @@ mod tests {
             last_frame = Some(frame);
         }
         assert_eq!(view.games, baseline);
+    }
+
+    #[test]
+    fn w34_storage_wrapped_header_keeps_painted_height_and_focused_row_aligned() {
+        let root = Path::new("/fixture/library");
+        let long = "Synthetic storage library with a long label ".repeat(8);
+        let summary = "Synthetic capacity and available space summary ".repeat(8);
+        let view = DetailView {
+            library: long,
+            summary,
+            games: vec![GameLine { app_id: 2, name: "fixture game".into(), bytes: 20 }],
+        };
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 1000.0));
+        for s in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            focus.current = Some(game_focus_id(root, &view.games[0], 0));
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, ..Default::default()
+            }, |ui| {
+                let clip = Rect::from_min_size(ui.max_rect().min, egui::vec2(260.0 * s, 600.0 * s));
+                let p = ui.painter().with_clip_rect(clip);
+                let width = (clip.width() - 28.0 * s).max(1.0);
+                let title_font = w::font_bold(SpTypography::FIELD_LABEL * s);
+                let meta_font = w::font(SpTypography::ACTIVITY_META * s);
+                let title = compact_library_label(root, &view.library,
+                    paint::text_width(&p, &view.library, title_font.clone()) <= width);
+                // Measure the actual existing capped text painter, not a guessed
+                // number of lines or a new network readout convention.
+                let title_paint = paint::wrapped(&p, clip.min, &title, title_font.clone(),
+                    SpPalette::HIGH_EMPHASIS, width, 2);
+                let meta_paint = paint::wrapped(&p, clip.min, &view.summary, meta_font.clone(),
+                    SpPalette::FIELD_LABEL, width, 2);
+                let title_h = wrapped_header_height(&p, &title, title_font.clone(), width);
+                let meta_h = wrapped_header_height(&p, &view.summary, meta_font.clone(), width);
+                assert_eq!(title_h, title_paint.height().ceil());
+                assert_eq!(meta_h, meta_paint.height().ceil());
+                assert!(title_h > p.layout_no_wrap("short".into(), title_font, SpPalette::HIGH_EMPHASIS).size().y);
+                assert!(meta_h > p.layout_no_wrap("short".into(), meta_font, SpPalette::FIELD_LABEL).size().y);
+                let header_height = paint::row_height(70.0_f32.max((title_h + meta_h) / s + 26.0), s);
+                let expected_top = clip.top() + paint::row_height(52.0, s) + header_height
+                    + paint::row_height(48.0, s);
+                focus.begin(ui, None, false);
+                let result = draw(ui, &mut focus, clip, clip.top(), s, true, root, Some(&view));
+                let (bounds, place) = focus.focused().expect("actual game inspection row");
+                assert_eq!(place, Place::Page);
+                assert_eq!(bounds.x_range(), clip.x_range());
+                assert!((bounds.top() - expected_top).abs() < 0.01);
+                assert!((result.next_y - bounds.bottom()).abs() < 0.01);
+                assert!(clip.contains_rect(bounds));
+                assert!(focus.exists(back_id()));
+                assert!(!result.back && !result.manage && result.media.is_none());
+            });
+            out.textures_delta.clear();
+        }
     }
 
     #[test]
