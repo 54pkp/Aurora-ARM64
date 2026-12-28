@@ -87,7 +87,12 @@ pub enum EngineEvent {
     Talking(Vec<u32>),
     /// Scoped speaker identity snapshots. Each tuple is (who,revision,ssrc);
     /// active is a subset of the full roster from the same mixer lock.
-    TalkingScoped { roster: Vec<(u64,u64,u32)>, active: Vec<(u64,u64,u32)>, me: bool },
+    TalkingScoped {
+        generation: TalkingGeneration,
+        roster: Vec<(u64, u64, u32)>,
+        active: Vec<(u64, u64, u32)>,
+        me: bool,
+    },
     Failed(String),
 }
 /// Must post events without synchronously calling back into Engine control methods.
@@ -95,6 +100,15 @@ pub type OnEvent = Box<dyn Fn(EngineEvent) + Send>;
 /// Wake the actor after mixer ownership changes; carries no device or Settings
 /// ticket. Only the originating engine's live gate can supply a playback proof.
 pub type OnOutputChanged = Box<dyn Fn() + Send>;
+
+/// In-process evidence for one sampled activity snapshot, not authorization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TalkingGeneration {
+    pub capture_generation: u64,
+    pub key_epoch: u64,
+    pub receive_revision: u64,
+    pub capture_live: bool,
+}
 
 /// Origin captured at the actor's explicit grant. None of these identities
 /// grants capture by itself: the current local Gate and physical key do.
@@ -306,20 +320,20 @@ impl ReceivePolicy {
         audible
     }
 
-    fn talking_snapshot(&self,mut ids:Vec<u32>,me:bool)->EngineEvent{
+    fn talking_snapshot(&self,mut ids:Vec<u32>,me:bool,generation:TalkingGeneration)->EngineEvent{
         if self.scope.is_none(){
             if me{ids.insert(0,ME);}
             return EngineEvent::Talking(ids);
         }
         let roster:Vec<_>=self.members.iter().map(|m|(m.who,m.revision,m.ssrc)).collect();
         let active=roster.iter().copied().filter(|m|ids.contains(&m.2)).collect();
-        EngineEvent::TalkingScoped{roster,active,me}
+        EngineEvent::TalkingScoped{generation,roster,active,me}
     }
 
-    fn talking_event(&self,me:bool)->EngineEvent{
+    fn talking_event(&self,me:bool,generation:TalkingGeneration)->EngineEvent{
         // Caller holds the one receive lock: Mixer::talking and the member
         // identities cannot straddle a roster replacement or SSRC reuse.
-        self.talking_snapshot(self.mix.talking(),me)
+        self.talking_snapshot(self.mix.talking(),me,generation)
     }
 }
 
@@ -355,6 +369,38 @@ impl Shared {
     fn reset_key(&self) {
         let _life = self.life.lock().unwrap_or_else(|p| p.into_inner());
         if !self.retired.load(Ordering::Acquire) { self.reset_owned_keys(false); }
+    }
+
+    // The sampler and the reducer handoff both read one coherent gate/key/
+    // receive state. Keep the worker's gate -> lifetime -> key lock order.
+    fn with_talking_generation<R>(
+        &self,
+        observe: impl FnOnce(TalkingGeneration, &ReceivePolicy, Option<Permit>) -> R,
+    ) -> Option<R> {
+        let gate = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+        let _life = self.life.lock().unwrap_or_else(|p| p.into_inner());
+        if gate.stop || !gate.connected || self.retired.load(Ordering::Acquire) {
+            return None;
+        }
+        ptt::with_key(gate.key.as_deref(), |key| {
+            let permit = gate.permit(key);
+            let capture_live = permit.is_some_and(|permit| {
+                gate.live_capture.as_ref().is_some_and(|live| {
+                    let proof = &live.proof;
+                    proof.permit() == permit
+                        && gate.capture_context == Some(proof.context)
+                        && gate.input_route.as_ref() == Some(&proof.route)
+                        && live.confirms(proof)
+                })
+            });
+            let rx = self.receive.lock().unwrap_or_else(|p| p.into_inner());
+            Some(observe(TalkingGeneration {
+                capture_generation: gate.generation,
+                key_epoch: key.epoch,
+                receive_revision: rx.version,
+                capture_live,
+            }, &rx, permit))
+        })
     }
 
     fn retire(&self) {
@@ -478,6 +524,20 @@ impl Engine {
             || !gate.live_capture.as_ref().is_some_and(|live| live.confirms(proof)) { return None; }
         ptt::with_key(gate.key.as_deref(), |key|
             (gate.permit(key) == Some(proof.permit())).then(accept))
+    }
+
+    /// Apply only a pure in-memory activity update. No I/O, external locks
+    /// or Engine reentry in the closure. The generation check and acceptance
+    /// are held against route/permission/roster transitions as one operation.
+    pub fn with_current_talking<R>(
+        &self,
+        scope: ptt::PadCall,
+        sampled: TalkingGeneration,
+        accept: impl FnOnce(TalkingGeneration) -> R,
+    ) -> Option<R> {
+        self.shared.with_talking_generation(|current, rx, _| {
+            (scope.valid() && rx.scope == Some(scope) && current == sampled).then(|| accept(current))
+        }).flatten()
     }
 
     fn grant_for(&self,scope:Option<ptt::PadCall>, context: Option<InputCaptureContext>) {
@@ -1285,12 +1345,13 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
         }
         if checked.elapsed() >= Duration::from_millis(100) {
             checked = Instant::now();
-            let me=sender.talking>0 && !shared.retired.load(Ordering::Acquire)
-                && shared.gate.lock().unwrap_or_else(|p|p.into_inner()).current().is_some();
-            let now={
-                let rx=shared.receive.lock().unwrap_or_else(|p|p.into_inner());
-                rx.talking_event(me && !shared.retired.load(Ordering::Acquire))
-            };
+            let Some(now) = shared.with_talking_generation(|generation, rx, permit| {
+                // The sender's talk hangover belongs to the permit of the
+                // frame that produced it, not a later mute/unmute or PTT press.
+                let me = sender.talking > 0 && permit.is_some() && permit == transport_epoch
+                    && (rx.scope.is_none() || generation.capture_live);
+                rx.talking_event(me, generation)
+            }) else { continue; };
             // Preserve legacy initial-empty behaviour, but send the complete
             // scoped initial/changed roster even when nobody is talking.
             let initial_legacy_empty=talking.is_none() && matches!(&now,EngineEvent::Talking(ids) if ids.is_empty());
@@ -1317,13 +1378,8 @@ fn run(mut transport: Box<dyn Transport>, config: EngineConfig, backend: Box<dyn
     // whose barrier was queued at shutdown cannot deadlock.
     drop(controls);
     if let Some(proof) = retired_proof { on_event(EngineEvent::InputCaptureClosed(proof)); }
-    // A scoped engine that leaves before the next 100ms sample still owes
-    // its final empty snapshot. The actor will match both call and complete
-    // roster, so a late empty from this call cannot clear a replacement.
-    let final_talking=shared.receive.lock().unwrap_or_else(|p|p.into_inner()).talking_event(false);
-    if matches!(&final_talking,EngineEvent::TalkingScoped{..}) && talking.as_ref()!=Some(&final_talking){
-        on_event(final_talking);
-    }
+    // A retired generation cannot publish activity, even a late empty
+    // snapshot. The scoped failure/leave paths clear the actor's call state.
     if let Some(e) = failure { on_event(EngineEvent::Failed(e)); }
 }
 
@@ -2399,22 +2455,26 @@ mod tests {
     #[test]
     fn w31_scoped_talking_tracks_full_roster_same_ssrc_new_speaker_and_me(){
         let mut rx=ReceivePolicy{scope:Some(proof_context(1).call),version:0,members:Vec::new(),output_ready:true,mix:Mixer::new(1.0)};
-        assert_eq!(rx.talking_event(false),EngineEvent::TalkingScoped{roster:vec![],active:vec![],me:false});
+        let stamp = |rx: &ReceivePolicy| TalkingGeneration {
+            capture_generation: 1, key_epoch: 0, receive_revision: rx.version, capture_live: true,
+        };
+        assert_eq!(rx.talking_event(false, stamp(&rx)),EngineEvent::TalkingScoped{
+            generation:stamp(&rx),roster:vec![],active:vec![],me:false});
         let a=ReceiveMember{who:11,revision:1,ssrc:7,gain:1.0,muted:false};
         let b=ReceiveMember{who:22,revision:2,ssrc:8,gain:1.0,muted:false};
         rx.replace(vec![b,a]);
-        let first=rx.talking_snapshot(vec![7,99],true);
+        let first=rx.talking_snapshot(vec![7,99],true,stamp(&rx));
         assert_eq!(first,EngineEvent::TalkingScoped{
-            roster:vec![(11,1,7),(22,2,8)],active:vec![(11,1,7)],me:true});
+            generation:stamp(&rx),roster:vec![(11,1,7),(22,2,8)],active:vec![(11,1,7)],me:true});
         // Reorder alone is not a new publication; same SSRC/new identity is.
         rx.replace(vec![a,b]);
-        assert_eq!(rx.talking_snapshot(vec![7],true),first);
+        assert_eq!(rx.talking_snapshot(vec![7],true,stamp(&rx)),first);
         let old_version=rx.version;
         let new=ReceiveMember{who:33,revision:3,..a};
         rx.replace(vec![new,b]);
         assert!(!rx.receive(old_version,7,1,&[]));
-        assert_eq!(rx.talking_event(false),EngineEvent::TalkingScoped{
-            roster:vec![(33,3,7),(22,2,8)],active:vec![],me:false});
+        assert_eq!(rx.talking_event(false,stamp(&rx)),EngineEvent::TalkingScoped{
+            generation:stamp(&rx),roster:vec![(33,3,7),(22,2,8)],active:vec![],me:false});
         // Only numeric synthetic frames exercise the actual new mixer
         // publication, not a service or physical microphone/speaker.
         let version=rx.version;
@@ -2425,16 +2485,75 @@ mod tests {
             assert!(rx.receive(version,7,seq as u64,&packet[..n]));
         }
         for _ in 0..6{rx.mix.pull(&mut [0.0;FRAME]);}
-        let next=rx.talking_event(false);
+        let next=rx.talking_event(false,stamp(&rx));
         assert_eq!(next,EngineEvent::TalkingScoped{
-            roster:vec![(33,3,7),(22,2,8)],active:vec![(33,3,7)],me:false});
+            generation:stamp(&rx),roster:vec![(33,3,7),(22,2,8)],active:vec![(33,3,7)],me:false});
         assert_ne!(first,next);
-        assert_eq!(rx.talking_event(true),EngineEvent::TalkingScoped{
-            roster:vec![(33,3,7),(22,2,8)],active:vec![(33,3,7)],me:true});
+        assert_eq!(rx.talking_event(true,stamp(&rx)),EngineEvent::TalkingScoped{
+            generation:stamp(&rx),roster:vec![(33,3,7),(22,2,8)],active:vec![(33,3,7)],me:true});
         rx.replace(Vec::new());
-        assert_eq!(rx.talking_event(false),EngineEvent::TalkingScoped{roster:vec![],active:vec![],me:false});
+        assert_eq!(rx.talking_event(false,stamp(&rx)),EngineEvent::TalkingScoped{
+            generation:stamp(&rx),roster:vec![],active:vec![],me:false});
         rx.scope=None;
-        assert_eq!(rx.talking_snapshot(vec![7],true),EngineEvent::Talking(vec![ME,7]));
+        assert_eq!(rx.talking_snapshot(vec![7],true,stamp(&rx)),EngineEvent::Talking(vec![ME,7]));
+    }
+
+    #[test]
+    fn w46_talking_stamp_rejects_old_capture_key_and_receive_generations() {
+        let _serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let context = proof_context(1);
+        let call = context.call;
+        let (e, f, events) = engine_bound(
+            EngineConfig { push_to_talk: Some("F20".into()), ..Default::default() }, Some(call));
+        wait_for(|| e.with_active_output(|_, _| ()).is_some());
+        e.set_receive_members(call, vec![ReceiveMember { who: 11, revision: 1, ssrc: 7, gain: 1.0, muted: false }]);
+        let sample = || e.shared.with_talking_generation(|stamp, _, _| stamp).unwrap();
+        let before_deaf = sample();
+        assert_eq!(e.with_current_talking(call, before_deaf, |s| s), Some(before_deaf));
+        e.set_deaf(true);
+        e.set_deaf(false);
+        let after_deaf = sample();
+        assert_ne!(before_deaf.receive_revision, after_deaf.receive_revision);
+        assert_eq!(e.with_current_talking(call, before_deaf, |_| ()), None);
+        assert_eq!(e.with_current_talking(call, after_deaf, |_| ()), Some(()));
+
+        f.input_serial.store(77, Ordering::SeqCst);
+        authorize_proof(&e, context);
+        ptt::set_key("F20", true);
+        next_opened(&events);
+        let first = sample();
+        assert!(first.capture_live);
+        assert_eq!(e.with_current_talking(call, after_deaf, |_| ()), None);
+        assert_eq!(e.with_current_talking(call, first, |_| ()), Some(()));
+        ptt::set_key("F20", false);
+        assert_eq!(e.with_current_talking(call, first, |_| ()), None);
+        ptt::set_key("F20", true);
+        next_opened(&events);
+        let pressed_again = sample();
+        assert!(pressed_again.capture_live);
+        assert_ne!(pressed_again.key_epoch, first.key_epoch);
+        assert_eq!(e.with_current_talking(call, first, |_| ()), None);
+        assert_eq!(e.with_current_talking(call, pressed_again, |_| ()), Some(()));
+
+        f.input_actual_serial.store(78, Ordering::SeqCst);
+        // The matching capture route is no longer live even if the worker's
+        // fault notification has not reached the actor yet.
+        assert_eq!(e.with_current_talking(call, pressed_again, |_| ()), None);
+        e.revoke_microphone();
+        let after_loss = sample();
+        assert!(!after_loss.capture_live);
+        assert_eq!(e.with_current_talking(call, after_loss, |_| ()), Some(()));
+        // A renewed explicit grant may use the very same call and route,
+        // but activity from before device loss must never light that grant.
+        f.input_actual_serial.store(77, Ordering::SeqCst);
+        authorize_proof(&e, InputCaptureContext { capture_revision: context.capture_revision + 1, ..context });
+        ptt::set_key("F20", true);
+        next_opened(&events);
+        let regranted = sample();
+        assert!(regranted.capture_live);
+        assert_ne!(regranted.capture_generation, pressed_again.capture_generation);
+        assert_eq!(e.with_current_talking(call, pressed_again, |_| ()), None);
+        assert_eq!(e.with_current_talking(call, regranted, |_| ()), Some(()));
     }
 
     #[test]
