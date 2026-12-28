@@ -2059,6 +2059,9 @@ pub(crate) fn draw(
     let create_program = std::cell::Cell::new(false);
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let glyph_family = bp.active_glyph_family(pad_mode);
+    // Exact live filter scope and device hints, including the covered Library
+    // paint under its own drawer; no input or main-grid layout is changed.
+    gap16_filter::publish_filter_hint(ui, model, bp.gap6_keyboard_hints(f.app.prefs.bigpicture_hints), glyph_family);
     let reduced_motion =
         f.app.prefs.bigpicture_instant_menus || paint::is_reduced_motion_ctx(ui.ctx());
     let other_overlay = bp.in_game() || bp.menu.is_some() || bp.quick_access.is_some()
@@ -12257,6 +12260,15 @@ mod tests {
         assert_eq!(frame(&mut drawer), (None, false, vec![]));
         drawer.focus.current = Some(Id::unique("bp-filter-cancel"));
         assert!(!drawer.focus.exists(Id::unique("bp-filter-apply")));
+        // The original offscreen tail is not an immediate cancel; first
+        // reveal the focused content row and settle its current paint.
+        assert!(!drawer.handle_press(Press::A, 0.4));
+        assert_eq!(frame(&mut drawer), (None, false, vec![]));
+        assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-cancel")));
+        assert!(drawer.scroll.target > 0.0);
+        drawer.scroll.pos = drawer.scroll.target;
+        assert_eq!(frame(&mut drawer), (None, false, vec![]));
+        assert_eq!(frame(&mut drawer), (None, false, vec![]));
         assert!(!drawer.handle_press(Press::Move(Dir::Right), 0.5));
         assert_eq!(frame(&mut drawer), (None, false, vec![]));
         assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-cancel")),
@@ -12283,6 +12295,9 @@ mod tests {
         assert!(!drawer.handle_press(Press::Move(Dir::Right), 1.4));
         assert_eq!(frame(&mut drawer), (None, false, vec![]));
         assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-apply")));
+        drawer.scroll.pos = drawer.scroll.target;
+        assert_eq!(frame(&mut drawer), (None, false, vec![]));
+        assert_eq!(frame(&mut drawer), (None, false, vec![]));
         assert!(!drawer.handle_press(Press::A, 2.0));
         let (action, close, batch) = frame(&mut drawer);
         assert!(close && batch.is_empty());
@@ -12594,7 +12609,13 @@ mod tests {
                 assert_eq!(run(&mut drawer, 2.1, vec![]), (None, false));
                 drawer.focus.current = Some(Id::unique("bp-filter-apply"));
                 assert!(!drawer.handle_press(Press::A, 2.2));
-                let (action, close) = run(&mut drawer, 2.2, vec![]);
+                assert_eq!(run(&mut drawer, 2.2, vec![]), (None, false));
+                assert!(drawer.draft_dirty());
+                drawer.scroll.pos = drawer.scroll.target;
+                assert_eq!(run(&mut drawer, 2.3, vec![]), (None, false));
+                assert_eq!(run(&mut drawer, 2.4, vec![]), (None, false));
+                assert!(!drawer.handle_press(Press::A, 2.5));
+                let (action, close) = run(&mut drawer, 2.5, vec![]);
                 assert!(close);
                 let Some(LibraryAction::ApplyFilters(draft)) = action else {
                     panic!("explicit Apply must emit one whole draft");
@@ -12706,9 +12727,9 @@ mod tests {
         assert!(!drawer.draft_dirty(), "expansion cannot stage a hidden row");
         assert!(!drawer.handle_press(Press::Move(Dir::Down), 0.61));
         assert_eq!(frame(&mut drawer).0, (None, false));
-        assert_eq!(drawer.focus.current, Some(drawer_scope_id(InstallScope::InstalledLocal)));
-        assert!(!drawer.handle_press(Press::Move(Dir::Down), 0.62));
-        assert_eq!(frame(&mut drawer).0, (None, false));
+        // The official Installed summary is not a focusable intervening row.
+        // Its actual toggle is still registered in the Play state group.
+        assert!(drawer.focus.exists(drawer_scope_id(InstallScope::InstalledLocal)));
         assert_eq!(drawer.focus.current, Some(verified));
         drawer.scroll.pos = drawer.scroll.target;
         assert_eq!(frame(&mut drawer).0, (None, false));
@@ -12727,6 +12748,12 @@ mod tests {
         assert_eq!(frame(&mut drawer).0, (None, false));
         assert_eq!(drawer.focus.current, Some(Id::unique("bp-filter-apply")));
         assert!(!drawer.handle_press(Press::A, 0.9));
+        assert_eq!(frame(&mut drawer).0, (None, false), "A while revealing the tail is not Apply");
+        assert_eq!(drawer.filter_draft.as_ref().unwrap().draft, expected);
+        drawer.scroll.pos = drawer.scroll.target;
+        assert_eq!(frame(&mut drawer).0, (None, false));
+        assert_eq!(frame(&mut drawer).0, (None, false));
+        assert!(!drawer.handle_press(Press::A, 1.1));
         assert_eq!(frame(&mut drawer).0, (Some(LibraryAction::ApplyFilters(expected)), true));
         assert_eq!(frame(&mut drawer).0, (None, true), "no replay after Apply");
         assert_eq!(model.deck_filter, DeckFilter::Any);
@@ -13110,6 +13137,9 @@ mod tests {
         assert_eq!(frame(&mut drawer, &model, 1.3), (None, false, vec![]));
         drawer.focus.current = Some(drawer_scope_id(InstallScope::InstalledLocal));
         assert_eq!(frame(&mut drawer, &model, 1.4), (None, false, vec![]));
+        drawer.scroll.pos = drawer.scroll.target;
+        assert_eq!(frame(&mut drawer, &model, 1.41), (None, false, vec![]));
+        assert_eq!(frame(&mut drawer, &model, 1.42), (None, false, vec![]));
         assert!(!drawer.handle_press(Press::A, 1.5));
         assert_eq!(frame(&mut drawer, &model, 1.5), (None, false, vec![]));
         assert_eq!(model.install_scope, InstallScope::All);
@@ -13117,7 +13147,13 @@ mod tests {
         drawer.focus.current = Some(Id::unique("bp-filter-apply"));
         assert_eq!(frame(&mut drawer, &model, 1.6), (None, false, vec![]));
         assert!(!drawer.handle_press(Press::A, 1.7));
-        let (action, close, batch) = frame(&mut drawer, &model, 1.7);
+        assert_eq!(frame(&mut drawer, &model, 1.7), (None, false, vec![]));
+        assert!(drawer.draft_dirty());
+        drawer.scroll.pos = drawer.scroll.target;
+        assert_eq!(frame(&mut drawer, &model, 1.71), (None, false, vec![]));
+        assert_eq!(frame(&mut drawer, &model, 1.72), (None, false, vec![]));
+        assert!(!drawer.handle_press(Press::A, 1.73));
+        let (action, close, batch) = frame(&mut drawer, &model, 1.73);
         assert!(close && batch.is_empty());
         let Some(LibraryAction::ScopedFilter { scope: accepted_scope, change }) = action else {
             panic!("one scoped Apply expected even on an empty grid");
