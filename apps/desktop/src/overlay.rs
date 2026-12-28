@@ -524,6 +524,302 @@ pub(crate) struct ManagedGameHudReceipt {
 
 const MANAGED_HUD_SAMPLE_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// Producer is the native foreground/session owner (not the QAM's selected
+/// detail page). Unknown provenance or external policy is explicit withdrawal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ManagedRenderScope {
+    pub owner: u64,
+    pub app_id: AppId,
+    pub playing_revision: u64,
+    pub output_generation: u64,
+    pub peer_pid: u32,
+    pub peer_start_ticks: u64,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ManagedRenderIntent {
+    pub scope: ManagedRenderScope,
+    pub half_rate: bool,
+    pub target_fps: Option<u32>,
+    pub no_frame_generation: bool,
+    pub no_external_limiter: bool,
+}
+impl ManagedRenderIntent {
+    /// Use the resolved, same-launch profile, not current list selection or a measured FPS.
+    pub(crate) fn from_profile(
+        scope: ManagedRenderScope,
+        profile: &client::perf_profile::PerformanceProfile,
+        no_frame_generation: bool,
+        no_external_limiter: bool,
+    ) -> Self {
+        Self {
+            scope,
+            half_rate: profile.half_rate_shading,
+            target_fps: profile.fps_limit.as_u32(),
+            no_frame_generation,
+            no_external_limiter,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ManagedRenderPhase {
+    #[default]
+    Unavailable,
+    Ready,
+    Requested,
+    Armed,
+    Observed,
+    Rejected,
+    NextLaunchRequired,
+    TimedOut,
+    Released,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ManagedRenderLane {
+    pub connection_generation: u64,
+    pub resource_generation: u64,
+    pub request_id: u64,
+    pub phase: ManagedRenderPhase,
+    pub target: u32,
+    pub sequence: u64,
+    pub evidence: Option<client::ingame::wire::RenderReply>,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ManagedRenderStatus {
+    pub half_rate: ManagedRenderLane,
+    pub frame_pacing: ManagedRenderLane,
+}
+const RENDER_FRESH: std::time::Duration = std::time::Duration::from_millis(1500);
+type RenderFeedback = (Instant, ManagedRenderScope, ManagedRenderStatus);
+type RenderIntentStamp = (Instant, ManagedRenderIntent);
+use crate::bigpicture::quick_access::perf_profile::{
+    native_perf_selection, publish_native_frame_pacing, publish_native_half_rate,
+};
+use client::perf_profile::{
+    NativePerfContext, NativePerfFeedback, NativePerfPhase, NativePerfTicket,
+};
+fn perf_owner(scope: ManagedRenderScope) -> NativePerfContext {
+    NativePerfContext {
+        owner: scope.owner,
+        app: scope.app_id,
+        playing_revision: scope.playing_revision,
+    }
+}
+fn retire_native_feedback(ctx: &egui::Context, scope: ManagedRenderScope) {
+    let c = perf_owner(scope);
+    let _ = publish_native_half_rate(ctx, c, None);
+    let _ = publish_native_frame_pacing(ctx, c, None);
+}
+fn native_feedback<T>(
+    scope: ManagedRenderScope,
+    lane: ManagedRenderLane,
+    desired: T,
+    raw: u32,
+    shading: bool,
+) -> Option<NativePerfFeedback<T>> {
+    use ManagedRenderPhase as P;
+    if lane.connection_generation == 0 || lane.resource_generation == 0 || lane.request_id == 0 {
+        return None;
+    }
+    if lane.target != raw && !matches!(lane.phase, P::Ready | P::Unavailable) {
+        return None;
+    }
+    let phase = match lane.phase {
+        P::Ready => NativePerfPhase::Ready,
+        P::Unavailable => NativePerfPhase::Unavailable,
+        P::Requested | P::Armed => NativePerfPhase::Pending,
+        P::Rejected => NativePerfPhase::Rejected,
+        P::NextLaunchRequired => NativePerfPhase::NextLaunch,
+        P::TimedOut => NativePerfPhase::TimedOut,
+        P::Released => NativePerfPhase::Restored,
+        P::Observed => match (shading, lane.evidence) {
+            (
+                true,
+                Some(client::ingame::wire::RenderReply::Shaded {
+                    submit_sequence,
+                    covered_draws,
+                    ..
+                }),
+            ) if submit_sequence != 0 && submit_sequence == lane.sequence && covered_draws != 0 => {
+                // Proven covered draws only. Never claim full-game coverage.
+                NativePerfPhase::Partial {
+                    sequence: submit_sequence,
+                }
+            }
+            (
+                false,
+                Some(client::ingame::wire::RenderReply::Paced {
+                    present_sequence,
+                    target_fps,
+                    waited_ns,
+                    interval_ns,
+                    present_result,
+                    per_chain_result,
+                    ..
+                }),
+            ) if present_sequence != 0
+                && present_sequence == lane.sequence
+                && target_fps == raw
+                && waited_ns != 0
+                && interval_ns != 0
+                && matches!(present_result, 0 | 1000001003)
+                && per_chain_result.is_none_or(|r| matches!(r, 0 | 1000001003)) =>
+            {
+                NativePerfPhase::Applied {
+                    sequence: present_sequence,
+                }
+            }
+            _ => return None,
+        },
+    };
+    Some(NativePerfFeedback {
+        ticket: NativePerfTicket {
+            context: perf_owner(scope),
+            connection_generation: lane.connection_generation,
+            output_generation: scope.output_generation,
+            resource_generation: lane.resource_generation,
+            request_id: lane.request_id,
+        },
+        desired,
+        phase,
+    })
+}
+fn selected_intent(ctx: &egui::Context, i: ManagedRenderIntent) -> Option<ManagedRenderIntent> {
+    // Before the first QAM snapshot, C13's same-launch canonical profile is
+    // the source of intent. Once a QAM value exists, require agreement per
+    // feature; a stale FPS selection must not tear down a valid shading lease.
+    let Some(p) = native_perf_selection(ctx, perf_owner(i.scope)) else {
+        return Some(i);
+    };
+    Some(ManagedRenderIntent {
+        half_rate: i.half_rate && p.half_rate_shading,
+        target_fps: if i.target_fps == p.fps_limit.as_u32() {
+            i.target_fps
+        } else {
+            None
+        },
+        ..i
+    })
+}
+fn render_input_id() -> egui::Id {
+    egui::Id::new("aurora.native-render.v1.intent")
+}
+fn render_result_id() -> egui::Id {
+    egui::Id::new("aurora.native-render.v1.report")
+}
+/// Supply every authoritative native session tick, including None on exit.
+pub(crate) fn sync_managed_render(ctx: &egui::Context, intent: Option<ManagedRenderIntent>) {
+    let now = Instant::now();
+    let intent = intent.filter(|i| {
+        i.scope.owner != 0
+            && i.scope.app_id != 0
+            && i.scope.playing_revision != 0
+            && i.scope.output_generation != 0
+            && i.scope.peer_pid != 0
+            && i.scope.peer_start_ticks != 0
+    });
+    let (changed, retired) = ctx.data_mut(|d| {
+        let old = d
+            .get_temp::<RenderIntentStamp>(render_input_id())
+            .map(|(_, i)| i);
+        let changed_owner = old.map(|v| v.scope) != intent.map(|v| v.scope);
+        if changed_owner {
+            d.remove::<RenderFeedback>(render_result_id());
+        }
+        if let Some(v) = intent {
+            d.insert_temp(render_input_id(), (now, v));
+        } else {
+            d.remove::<RenderIntentStamp>(render_input_id());
+        }
+        (
+            old != intent,
+            old.filter(|_| changed_owner).map(|v| v.scope),
+        )
+    });
+    if let Some(key) = retired {
+        retire_native_feedback(ctx, key);
+    }
+    if changed {
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+}
+fn current_render_intent(ctx: &egui::Context) -> Option<ManagedRenderIntent> {
+    let (at, i) = ctx.data(|d| d.get_temp::<RenderIntentStamp>(render_input_id()))?;
+    (at.elapsed() < RENDER_FRESH).then_some(i)
+}
+pub(crate) fn managed_render_status(
+    ctx: &egui::Context,
+    scope: ManagedRenderScope,
+) -> Option<ManagedRenderStatus> {
+    if current_render_intent(ctx)?.scope != scope {
+        return None;
+    }
+    let (at, key, status) = ctx.data(|d| d.get_temp::<RenderFeedback>(render_result_id()))?;
+    (key == scope && at.elapsed() < RENDER_FRESH).then_some(status)
+}
+fn write_render_status(
+    ctx: &egui::Context,
+    value: Option<(ManagedRenderScope, ManagedRenderStatus)>,
+) {
+    let before = ctx
+        .data(|d| d.get_temp::<RenderFeedback>(render_result_id()))
+        .map(|(_, k, s)| (k, s));
+    if let Some(key) = before
+        .map(|v| v.0)
+        .filter(|k| Some(*k) != value.map(|v| v.0))
+    {
+        retire_native_feedback(ctx, key);
+    }
+    // C07 repaints on accepted publication. Do not feed that repaint back
+    // into an identical publication on every ROOT frame.
+    if let Some((key, status)) = value.filter(|v| Some(*v) != before) {
+        let c = perf_owner(key);
+        if let Some(p) = native_perf_selection(ctx, c) {
+            let h = native_feedback(
+                key,
+                status.half_rate,
+                p.half_rate_shading,
+                u32::from(p.half_rate_shading),
+                true,
+            );
+            let f = native_feedback(
+                key,
+                status.frame_pacing,
+                p.fps_limit,
+                p.fps_limit.as_u32().unwrap_or(0),
+                false,
+            );
+            // A publisher may reject a terminal transition or a retired ticket.
+            // Never leave old Applied visible solely because the fresh negative
+            // report was declined. Retire that feature only; don't drop its sibling.
+            let terminal = |p| {
+                matches!(
+                    p,
+                    ManagedRenderPhase::Rejected
+                        | ManagedRenderPhase::NextLaunchRequired
+                        | ManagedRenderPhase::TimedOut
+                        | ManagedRenderPhase::Unavailable
+                        | ManagedRenderPhase::Released
+                )
+            };
+            if !publish_native_half_rate(ctx, c, h) && terminal(status.half_rate.phase) {
+                let _ = publish_native_half_rate(ctx, c, None);
+            }
+            if !publish_native_frame_pacing(ctx, c, f) && terminal(status.frame_pacing.phase) {
+                let _ = publish_native_frame_pacing(ctx, c, None);
+            }
+        } else {
+            retire_native_feedback(ctx, key);
+        }
+    }
+    ctx.data_mut(|d| {
+        if let Some((key, status)) = value {
+            d.insert_temp(render_result_id(), (Instant::now(), key, status));
+        } else {
+            d.remove::<RenderFeedback>(render_result_id());
+        }
+    });
+}
+
 type ScopedHookSample = (ManagedGameHudKey, Instant, u32);
 type ScopedLayerPresent = (ManagedGameHudKey, PerfOverlayLevel, u64);
 
@@ -2259,9 +2555,32 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         app.overlay.request_screenshot();
     }
     process_screenshot_request(app, ctx, current);
-    let Some(s) = app.overlay.ingame.as_mut() else { return };
+    let wanted = current_render_intent(ctx)
+        .and_then(|i| selected_intent(ctx, i))
+        .filter(|i| {
+            is_steam_skin(app, ctx)
+                && !app.demo
+                && !app.overlay.suspended
+                && app.state.phase == client::state::Phase::LoggedIn
+                && app.state.steam_id == i.scope.owner
+                && current == Some(i.scope.app_id)
+                && app.state.playing == Some(i.scope.app_id)
+                && app.state.playing_revision == i.scope.playing_revision
+        });
+    let Some(s) = app.overlay.ingame.as_mut() else {
+        write_render_status(ctx, None);
+        return;
+    };
     let origin_app = s.conn.app_id;
     let res = s.poll();
+    let feedback = s.sync_render(wanted);
+    write_render_status(ctx, feedback);
+    if wanted.is_some() && res.alive {
+        ctx.request_repaint_after_for(
+            std::time::Duration::from_millis(350),
+            egui::ViewportId::ROOT,
+        );
+    }
     // A screenshot ends this poll early. Drain any queued input or EOF next frame.
     if res.screenshot_saved.is_some() || res.screenshot_rgb.is_some() {
         ctx.request_repaint();

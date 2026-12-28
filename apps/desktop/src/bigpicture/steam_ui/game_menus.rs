@@ -2997,8 +2997,9 @@ fn property_resolution_readout(mode: &str, physical_mode: Option<(u32, u32)>) ->
     }
 }
 
-/// Probe only the verified live native output. A per-visit cache cannot claim
-/// this is a title render-buffer size, a saved cap, or a prior visit's mode.
+/// Probe only the verified live native output's post-transform physical axes.
+/// A per-visit cache cannot claim this is a title render-buffer size, a saved
+/// cap, or a prior visit's mode.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn property_current_output_mode(
     ctx: &egui::Context,
@@ -3026,7 +3027,7 @@ fn property_current_output_mode(
     if start {
         let ctx = ctx.clone();
         let _ = f.app._rt.spawn(async move {
-            let mode = request.read_current_mode().await.map(|mode| (mode.width_px, mode.height_px));
+            let mode = request.read_property_display_size().await;
             ctx.data_mut(|data| {
                 if data.get_temp::<Sample>(key).is_some_and(|(at, _)| at == now) {
                     data.insert_temp::<Sample>(key, (now, mode.map(|mode| (Instant::now(), mode))));
@@ -3044,6 +3045,7 @@ fn w13_properties_global_resolution_never_guesses_a_title_buffer_or_missing_outp
     assert_eq!(property_resolution_readout("Default", None), resolution_label("Default"));
     assert_eq!(property_resolution_readout("Default", Some((0, 800))), resolution_label("Default"));
     assert!(property_resolution_readout("Default", Some((1280, 800))).contains("1280×800"));
+    assert!(property_resolution_readout("Default", Some((1920, 1080))).contains("1920×1080"));
     assert_eq!(property_resolution_readout("Native", Some((1280, 800))), resolution_label("Native"));
     assert_eq!(property_resolution_readout("640x360", Some((1280, 800))), "640x360");
 }
