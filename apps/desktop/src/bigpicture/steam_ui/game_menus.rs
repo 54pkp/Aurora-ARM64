@@ -8328,6 +8328,9 @@ fn draw_properties_inner(
                 // The filter belongs to the local preferences, not to this
                 // game's visit/sheet. An unknown scope never borrows its value.
                 let show_all = compat_scope.as_ref().and_then(|_| f.app.compatibility_show_all());
+                #[cfg(test)]
+                let show_all = show_all.or_else(|| compat_scope.as_ref().and_then(|_|
+                    f.app.properties_compatibility_fixture_show_all()));
                 let summary = owned.as_ref().zip(compat_scope.as_ref()).map(|(app, scope)| {
                     cached_steam_compat_tool_summary(ui, bp, scope.owner, id, installed.as_ref(), app)
                 });
@@ -9242,6 +9245,10 @@ mod tests {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = crate::app::SteamApp::new(&cc, None);
         assert!(app.demo);
+        #[cfg(target_os = "linux")]
+        if !cloud_only {
+            app.seed_properties_compatibility_fixture(profile.path());
+        }
         // Select the normal presentation using synthetic account/library data.
         // The constructed client remains the demo client; the store is disabled.
         app.demo = false;
@@ -9437,6 +9444,14 @@ mod tests {
 
             // The real Steam Play page has exactly two focusable rows on
             // either platform, for installed and uninstalled games alike.
+            #[cfg(target_os = "linux")]
+            {
+                assert!(!scene.app.compatibility_controls_writable(),
+                    "the isolated preview never gets ordinary write permission");
+                assert_eq!(scene.app.compatibility_show_all(), None);
+                assert_eq!(scene.app.properties_compatibility_fixture_show_all(), Some(false),
+                    "focus fixture uses a genuinely persisted, read-back synthetic receipt");
+            }
             scene.shoulder(1, compat);
             let tool = scene.enter(compat, false, installed);
             let all = Id::unique(("w194-compat-all", scene.app.state.steam_id, id));
