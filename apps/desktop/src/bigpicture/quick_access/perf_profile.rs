@@ -2048,10 +2048,10 @@ impl Panel {
                                 && let Some(next) = gpu_notch_target(targets, i)
                             { configured = Some(next); }
                         }
-                        Some(index) => rows.note(t!("Only one supported target: {value}", value = telemetry_quantity(targets[index], "MHz"))),
+                        Some(index) => rows.note(&t!("Only one supported target: {value}", value = telemetry_quantity(targets[index], "MHz"))),
                         None => {
                             if let Some(old) = configured {
-                                rows.note(t!("Saved target {value} is not a currently authorized GPU step.", value = telemetry_quantity(old, "MHz")));
+                                rows.note(&t!("Saved target {value} is not a currently authorized GPU step.", value = telemetry_quantity(old, "MHz")));
                             }
                             // Invalid old candidate remains intact until an
                             // explicit fresh edit. No forged slider index.

@@ -4757,7 +4757,8 @@ fn w14_osk_scroll_and_clip_retire_real_pointer_capture() {
     assert_eq!(run(vec![button(false)], screen), (true, false));
     assert_eq!(run(vec![button(true)], screen), (false, true));
     assert_eq!(run(vec![egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 12.0), modifiers: egui::Modifiers::NONE,
+        unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, 12.0),
+        phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE,
     }], screen), (false, false));
     assert_eq!(run(vec![button(false)], screen), (false, false));
     for _ in 0..60 { run(vec![], screen); }

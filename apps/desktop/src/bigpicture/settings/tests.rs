@@ -90,7 +90,8 @@ fn w11_initial_steam_section_respects_deep_links_and_aurora_keeps_its_display_ro
 fn w11_accessibility_moves_only_existing_real_effects() {
     let mut bp = BigPicture::default();
     bp.settings.accessibility_loaded = true; // isolated; never read home-state in this test.
-    let rows = accessibility_rows(&mut bp, false, true);
+    let ctx = egui::Context::default();
+    let rows = accessibility_rows(&mut bp, false, true, Some(&ctx));
     assert!(matches!(rows.as_slice(), [
         Row::Choice { key: a, wide_slider: Some(WideSlider { kind: WideSliderKind::TextScale, .. }), .. }, Row::Toggle { key: b, act: Act::Effect(_), .. },
         Row::Toggle { key: c, act: Act::Effect(_), .. }, Row::Choice { key: d, .. },

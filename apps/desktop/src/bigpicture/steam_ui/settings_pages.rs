@@ -2834,6 +2834,7 @@ mod columns {
 
             // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
             if bp.settings.section != section {
+                let ctx = ui.ctx();
                 display::refresh_scale_preview(ctx, bp.settings.section, false);
                 super::settings_paint::publish_settings_text_preview(ctx, None);
                 if preview.is_some() { ctx.request_repaint(); }

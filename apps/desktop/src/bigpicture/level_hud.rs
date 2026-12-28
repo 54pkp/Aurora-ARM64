@@ -181,7 +181,7 @@ impl LevelHud {
         };
         let Some(qam) = qam else { return false; };
         let (section, focused, complete_rect, _) = qam.qa_snapshot();
-        if section != super::quick_access::Section::System { return false; }
+        if !matches!(section, super::quick_access::QaTabReport::Stock(super::quick_access::Section::System)) { return false; }
         let id = Id::unique(("bp-qa", key));
         focused == Some(id) && complete_rect.is_some_and(|rect| rect.is_finite() && rect.is_positive()
             && ctx.content_rect().contains_rect(rect) && ctx.read_response(id).is_some_and(|response|
