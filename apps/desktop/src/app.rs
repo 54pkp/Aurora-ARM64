@@ -8150,9 +8150,9 @@ impl SteamApp {
             policy.dispatch_notification(kind, playback, |effect| match effect {
                 NotificationEffect::Popup => {
                     let title = match notice.kind {
-                        ControllerNoticeKind::Connected => t!("Controller connected"),
-                        ControllerNoticeKind::Disconnected => t!("Controller disconnected"),
-                        ControllerNoticeKind::LowBattery => t!("Controller battery low"),
+                        ControllerNoticeKind::Connected => i18n::t!("Controller connected"),
+                        ControllerNoticeKind::Disconnected => i18n::t!("Controller disconnected"),
+                        ControllerNoticeKind::LowBattery => i18n::t!("Controller battery low"),
                     };
                     self.push_toast(kind, time, title, "");
                 }

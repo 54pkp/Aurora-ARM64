@@ -1326,7 +1326,7 @@ fn move_row_galley(p: &egui::Painter, text: &str, font: egui::FontId,
     p.layout_job(job)
 }
 #[allow(clippy::too_many_arguments)]
-fn draw_move_target_row(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, id: Id,
+fn draw_move_target_row(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: Id,
     left: f32, y: f32, width: f32, min_h: f32, label: &str, status: &str)
     -> (super::super::focus::Hit, Rect)
 {
