@@ -767,8 +767,8 @@ fn draw_detail(
     let crumb_layout = layout(t!("Storage"), "", Some(icons::CARET_LEFT));
     let crumb_height = crumb_layout.height(52.0, s);
     if view.is_none() {
-        // Recover from a stale offset by painting at the visible pane, but
-        // report content height from the incoming origin so the host can clamp.
+        // Keep the safe Back action anchored while the disabled details are
+        // replaced. The recovery text still needs to respond to host scrolling.
         if active {
             ui.ctx().data_mut(|d| {
                 d.remove::<(u64, DetailOrder)>(scope(sort_id(requested_root)).with("order"));
@@ -787,16 +787,26 @@ fn draw_detail(
         let reason = issue.map_or(t!("Unavailable"), storage_issue_label);
         let status = layout(t!("Library details"), reason, None);
         let status_rect = row(crumb.bottom(), status.height(60.0, s));
-        info(&status, recover(status_rect));
         // Back returns to the real Storage screen, whose Refresh owns rescan.
-        let next_y = if matches!(issue, Some(VolumeIssue::Scanning)) {
-            status_rect.bottom()
-        } else {
-            let retry = layout(t!("Storage"), t!("Refresh storage info"), None);
-            let rect = row(status_rect.bottom(), retry.height(43.0, s));
-            info(&retry, recover(rect));
-            rect.bottom()
-        };
+        let retry = (!matches!(issue, Some(VolumeIssue::Scanning))).then(|| {
+            let layout = layout(t!("Storage"), t!("Refresh storage info"), None);
+            let rect = row(status_rect.bottom(), layout.height(43.0, s));
+            (layout, rect)
+        });
+        let next_y = retry.as_ref().map_or(status_rect.bottom(), |(_, rect)| rect.bottom());
+        // When the recovery fits, an old detail scroll must not hide anything.
+        // Otherwise project only the status and hint below the pinned Back row,
+        // using the same content extent handed back to the host scroller.
+        let recover_scroll = (clip.top() - origin).clamp(0.0, (next_y - clip.height()).max(0.0));
+        let status_clip = Rect::from_min_max(pos2(clip.left(), painted_crumb.bottom()), clip.max);
+        if status_clip.is_positive() {
+            let p = painter.with_clip_rect(status_clip);
+            let project = |rect: Rect| rect.translate(egui::vec2(0.0, clip.top() - recover_scroll));
+            status.paint(&p, project(status_rect), false, false, s);
+            if let Some((layout, rect)) = retry {
+                layout.paint(&p, project(rect), false, false, s);
+            }
+        }
         return BodyResult {
             next_y: origin + next_y, back: whole && back, manage: false, media: None,
         };
@@ -1592,6 +1602,67 @@ mod tests {
                     _ => false,
                 }));
             }
+        }
+    }
+
+    #[test]
+    fn w43_storage_recovery_scrolls_guidance_without_moving_back() {
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(950.0, 720.0));
+        let old = w37_observed_entry("/fixture/internal", 900, 17);
+        let fresh = w37_observed_entry("/fixture/card", 0, 23);
+        let receipt = Instant::now();
+        let selected = ReadOnlyLibrarySelection::from_visible_row(receipt, &fresh.path);
+        let old_focus = sort_id(&old.path);
+        let mut failed = fresh.clone();
+        failed.breakdown.free_space_bytes = None;
+        let failed = [old.clone(), failed];
+        let ready = [old, fresh];
+        let (model, usage) = observed_detail(&selected, VolumeSnapshot::Ready {
+            receipt, entries: &ready,
+        }, |_| String::new()).expect("a successful exact receipt shows only the selected drive");
+        assert_eq!(model.games.iter().map(|g| g.app_id).collect::<Vec<_>>(), [23]);
+        assert_eq!(usage.observed[5], Some(0));
+        for (s, text) in [(1.0, 1.0), (1.25, 1.25), (1.42, 1.5), (1.5, 1.5)] {
+            let pane = Rect::from_min_size(pos2(180.0, 18.0), egui::vec2(300.0 * s, 123.0 * s));
+            let ctx = egui::Context::default();
+            let mut focus = Focus::default();
+            focus.current = Some(old_focus);
+            let mut draw_recovery = |offset: f32, press: bool, scanning: bool| {
+                let mut measurement = (0.0, Rect::NOTHING);
+                let origin = pane.top() - offset;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, press);
+                    let snapshot = if scanning { VolumeSnapshot::Scanning }
+                        else { VolumeSnapshot::Ready { receipt, entries: &failed } };
+                    let result = draw_observed(ui, &mut focus, pane, origin, s, text, true,
+                        &selected, snapshot, None, false, &[],
+                        |_| panic!("failed or in-flight readout must withhold cached data"));
+                    assert!(!result.back && !result.manage && result.media.is_none());
+                    assert_eq!(focus.current, Some(back_id()));
+                    measurement = (result.next_y - origin,
+                        focus.focused().expect("pinned Back").0);
+                });
+                out.textures_delta.clear();
+                (measurement, out.shapes)
+            };
+            let ((extent, back), top) = draw_recovery(0.0, true, false);
+            let limit = extent - pane.height();
+            assert!(limit > 0.0);
+            assert!(pane.contains_rect(back));
+            let ((_, after_back), bottom) = draw_recovery(limit, false, false);
+            assert_eq!(back, after_back);
+            let carries_hint = |shape: &egui::epaint::ClippedShape, require_visible: bool| {
+                let egui::Shape::Text(t) = &shape.shape else { return false; };
+                t.galley.job.text == t!("Refresh storage info")
+                    && (!require_visible || shape.clip_rect.expand(0.5)
+                        .contains_rect(t.galley.rect.translate(t.pos.to_vec2())))
+            };
+            assert!(!top.iter().any(|shape| carries_hint(shape, true)));
+            assert!(bottom.iter().any(|shape| carries_hint(shape, true)));
+            let (_, scanning) = draw_recovery(limit, false, true);
+            assert!(!scanning.iter().any(|shape| carries_hint(shape, false)));
         }
     }
 
