@@ -5078,6 +5078,29 @@ mod w20_cloud_source_tests {
     }
 
     #[test]
+    fn w45_held_refresh_request_binds_scope_token_and_copy_without_launch_args() {
+        let a = fixture("A", 10, 3);
+        let b = fixture("B", 11, 3);
+        let scope = crate::LaunchScope { owner: 7, login_epoch: 3, app_id: 42,
+            turn: 5, phase: crate::LaunchPhase::Cloud };
+        let token = std::sync::Arc::new(());
+        let report = model::CloudReport { app_id: 42, review: Some(token.clone()), ..Default::default() };
+        let (cmd, request) = crate::held_cloud_copy_command(a.clone(), scope, &report).unwrap();
+        assert!(matches!(cmd, crate::Command::CheckHeldCloudCopy {
+            source, scope: exact, review, request: id
+        } if source == a && exact == scope && std::sync::Arc::ptr_eq(&review, &token) && id == request && id != 0));
+        let (_, other) = crate::held_cloud_copy_command(a.clone(), scope, &report).unwrap();
+        assert_ne!(request, other);
+        assert!(crate::held_cloud_copy_command(a.clone(), crate::LaunchScope { owner: 8, ..scope }, &report).is_none());
+        assert!(crate::held_cloud_copy_command(a.clone(), crate::LaunchScope { login_epoch: 4, ..scope }, &report).is_none());
+        assert!(crate::held_cloud_copy_command(a.clone(), crate::LaunchScope { turn: 0, ..scope }, &report).is_none());
+        let mut s = state(3);
+        s.apply(&Event::CloudSourceReadRejected { source: b.clone(), request, busy: true });
+        assert!(!s.cloud_check_rejected(&a, request));
+        assert!(s.cloud_check_busy(&b, request));
+    }
+
+    #[test]
     fn old_copy_and_old_selection_turn_never_supply_an_empty_or_conflicting_read() {
         let a = fixture("A", 10, 3);
         let b = fixture("B", 11, 3);

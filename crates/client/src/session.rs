@@ -10194,8 +10194,8 @@ async fn online(
                     tokio::spawn(async move {
                         let mut review = crate::cloud::Review::new(&target, None, None);
                         let valid = || permit.valid() && source.still_current();
-                        let claim = offline::pending_claim(target.steam_id, app_id, &target.install_dir);
                         let (report, limit) = if valid() {
+                            let claim = offline::pending_claim(target.steam_id, app_id, &target.install_dir);
                             crate::cloud::sync_reviewed_with_quota(&conn, &target, crate::cloud::Mode::Check,
                                 &[], &[], &valid, &mut review, &claim, false).await
                         } else {
