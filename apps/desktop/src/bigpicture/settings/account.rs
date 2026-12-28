@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) const SIZES: [f32; 5] = [0.85, 1.0, 1.15, 1.3, 1.5];
+pub(super) const SIZES: [f32; 6] = [0.85, 1.0, 1.15, 1.25, 1.3, 1.5];
 pub(super) const SCROLL_SPEEDS: [f32; 7] = [0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
 pub(super) const DEFAULT_BP_SCALE: f32 = 1.0;
 pub(super) const DEFAULT_SCROLL_SPEED: f32 = 2.0;
@@ -60,6 +60,19 @@ pub(super) fn step_f32(list: &[f32], now: f32, delta: i32) -> f32 {
 
 pub(crate) fn step_bp_scale(current: f32, delta: i32) -> f32 {
     step_f32(&SIZES, clamp_bp_scale(current), delta)
+}
+
+#[cfg(test)]
+#[test]
+fn w36_view_scale_preserves_exact_125_percent_detent() {
+    assert_eq!(SIZES, [0.85, 1.0, 1.15, 1.25, 1.3, 1.5]);
+    assert_eq!(SIZES.iter().position(|size| *size == 1.25), Some(3));
+    assert_eq!(nearest_f32_index(&SIZES, 1.25), 3);
+    assert_eq!(step_bp_scale(1.15, 1), 1.25);
+    assert_eq!(step_bp_scale(1.3, -1), 1.25);
+    assert_eq!(step_bp_scale(1.25, -1), 1.15);
+    assert_eq!(step_bp_scale(1.25, 1), 1.3);
+    assert_eq!(clamp_bp_scale(1.25), 1.25);
 }
 
 pub(crate) fn step_scroll_speed(current: f32, delta: i32) -> f32 {
