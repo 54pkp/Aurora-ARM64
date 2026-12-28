@@ -138,7 +138,12 @@
             };
             let row = Rect::from_min_size(pos2(left, y), vec2(width, if odin_body { card_detail_h } else { row_h }));
             y = row.bottom() + if odin_body { card_gap } else { 0.0 };
+            // Reuse the picker identity, and reject old edges from focus changes or another widget.
+            let policy_input_scope = identity.filter(|_| policy_ready && !focus_rebased
+                && !retired_dropdown && !controller_handoff && !f.lb && !f.lt && !f.rb && !f.rt && !f.x && !f.y);
             let policy_act = if !policy_ready {
+                // A disabled/removed row cannot retain an earlier press.
+                ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(policy_id.with("complete-row-input")));
                 // Preserve the actual disabled dropdown well when global Off
                 // (official reference node 55), with a noninteractive cause.
                 if odin_body && row.intersects(clip) {
@@ -170,11 +175,11 @@
                 }
                 false
             } else if odin_body {
-                guarded_complete_property_row(ui,&mut bp.focus,policy_id,row,clip,identity,|ui,focus|
+                guarded_complete_property_row(ui,&mut bp.focus,policy_id,row,clip,policy_input_scope,|ui,focus|
                     paint_properties_card_dropdown(ui,focus,policy_id,row,clip,title,
                         Some(t!("Capture settings")),policy_value,s))
             } else {
-                guarded_complete_property_row(ui,&mut bp.focus,policy_id,row,clip,identity,|ui,focus|
+                guarded_complete_property_row(ui,&mut bp.focus,policy_id,row,clip,policy_input_scope,|ui,focus|
                     primitives::sp_row_action(ui,focus,policy_id,row,clip,title,
                         Some(t!("Capture settings")),Some(policy_value),false,s).activated)
             };
