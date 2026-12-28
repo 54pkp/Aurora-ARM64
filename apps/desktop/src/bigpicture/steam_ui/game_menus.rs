@@ -5236,6 +5236,55 @@ fn paint_locked_property(
     }
 }
 
+/// Capacity is account/app metadata, not a verification of this installed
+/// copy. Only a current paired quota RPC may label bytes as available; neither
+/// PICS nor the legacy integer in a copy report can authorize that label.
+fn properties_cloud_quota(state: &client::State, app: AppId) -> Option<(u64, u64)> {
+    if app == 0 || state.cloud_pending.contains(&app) {
+        return None;
+    }
+    let owner = identity::viewer(state)?;
+    let stamp = state.cloud_readout_stamp(app)?;
+    if stamp.owner != owner
+        || stamp.epoch == 0
+        || stamp.app_id != app
+        || !stamp.quota_finished
+        || stamp.quota_read == 0
+    {
+        return None;
+    }
+    let limit = stamp.quota_limit?;
+    let capacity = state.cloud_capacity(app);
+    let used = capacity.used?;
+    (capacity.limit_source == client::cloud::CloudCapacitySource::Measured
+        && capacity.limit == Some(limit))
+    .then_some((used, limit.saturating_sub(used)))
+}
+
+fn paint_properties_cloud_quota(ui: &Ui, rect: Rect, clip: Rect, quota: (u64, u64), s: f32) {
+    let clip = clip.intersect(rect);
+    if !clip.is_positive() {
+        return;
+    }
+    let (used, available) = quota;
+    let used = t!("Used: {size}", size = ui::bytes(used));
+    let available = t!("Available: {size}", size = ui::bytes(available));
+    let mut job = egui::text::LayoutJob::default();
+    let font = w::font(13.0 * s);
+    let muted = SpPalette::GREYNEUTRAL_11;
+    job.append(&used, 0.0, egui::TextFormat::simple(font.clone(), muted));
+    job.append(" / ", 0.0, egui::TextFormat::simple(font.clone(), muted));
+    job.append(&available, 0.0, egui::TextFormat::simple(font, SpPalette::BLUE_8));
+    job.wrap.max_width = rect.width().max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let label = job.text.clone();
+    let painter = ui.painter().with_clip_rect(clip);
+    let galley = painter.layout_job(job);
+    paint::line_galley(&painter, rect.right_center(), Align2::RIGHT_CENTER, &label, galley, muted);
+}
+
 fn paint_properties_card_info(ui: &Ui, rect: Rect, clip: Rect, label: &str, value: &str, s: f32) {
     let visible = rect.intersect(clip);
     if !visible.is_positive() {
@@ -7566,7 +7615,7 @@ fn draw_properties_inner(
                     + 12.0 * s;
             }
             if (!secondary || (client::STANDALONE_ARM && !f.app.demo))
-                && let Some(cloud_cfg) = owned.as_ref().and_then(|o| o.cloud.as_ref()) {
+                && owned.as_ref().is_some_and(|o| o.cloud.is_some()) {
                 if !compact {
                     if odin_body {
                         y += 14.0 * s;
@@ -7670,15 +7719,14 @@ fn draw_properties_inner(
                 }
                 y += cloud_h + if !compact && odin_body { card_gap } else { 0.0 };
 
-                let quota = report
-                    .as_ref()
-                    .map(|r| r.quota_bytes)
-                    .filter(|q| *q > 0)
-                    .unwrap_or(cloud_cfg.quota);
-                let used = report
-                    .as_ref()
-                    .map(|r| ui::bytes(r.cloud_bytes))
-                    .unwrap_or_else(|| "—".into());
+                // Never substitute a scoped file check or configured limit
+                // for a paired capacity receipt. Painting this does not send
+                // a command or change the original switch/retry identities.
+                let quota = if live && !activity.locks_actions() && bp.page() == Page::GameManage(id) {
+                    properties_cloud_quota(&f.app.state, id)
+                } else {
+                    None
+                };
                 let cloud_locked = !unchanged || checking || activity.locks_actions()
                     || !live
                     || launch_pending
@@ -7727,20 +7775,22 @@ fn draw_properties_inner(
                             down = r.downloaded
                         )
                     } else {
-                        format!(
-                            "{used} / {} · {}",
-                            ui::bytes(quota),
-                            t!(
-                                "{n} files in the cloud · checked {when}",
-                                n = r.cloud_files,
-                                when = ui::ago(r.finished)
-                            )
+                        t!(
+                            "{n} files in the cloud · checked {when}",
+                            n = r.cloud_files,
+                            when = ui::ago(r.finished)
                         )
                     }
                 } else {
-                    format!("{used} / {}", ui::bytes(quota))
+                    t!("Not verified").to_string()
                 };
                 if !compact {
+                    if let Some(quota) = quota {
+                        let quota_h = 22.0 * s;
+                        let rect = Rect::from_min_size(pos2(left, y), vec2(width, quota_h));
+                        paint_properties_cloud_quota(ui, rect, clip, quota, s);
+                        y += quota_h;
+                    }
                     if odin_body {
                         paint_properties_card_info(
                             ui, Rect::from_min_size(pos2(left, y), vec2(width, card_single_h)),
@@ -7759,7 +7809,13 @@ fn draw_properties_inner(
                     }
                 }
 
-                if compact { form.text(ui, clip, Band::Quota, &summary, true, true); }
+                if compact {
+                    if let Some(quota) = quota {
+                        paint_properties_cloud_quota(ui, form.rect(Band::Quota), clip, quota, unit);
+                    } else {
+                        form.text(ui, clip, Band::Quota, &summary, true, true);
+                    }
+                }
                 if !compact && let Some(g) = &installed {
                     let refresh_id = cloud_row_id("bp-manage-cloud-check");
                     let refresh_label = if retry_failed { t!("Retry cloud verification") } else { t!("Refresh cloud files") };
@@ -9094,6 +9150,76 @@ mod tests {
 
 
 
+    fn w43_quota_begin(state: &mut client::State, app_id: AppId, read: u64) {
+        let (owner, epoch) = (state.steam_id, state.launch_epoch);
+        state.apply(&client::Event::CloudSyncing { app_id });
+        state.apply(&client::Event::CloudQuotaReadStarted { owner, epoch, app_id, read });
+    }
+
+    fn w43_quota_report(state: &mut client::State, app_id: AppId, used: u64) {
+        state.apply(&client::Event::CloudReport {
+            report: model::CloudReport {
+                app_id, finished: 1, cloud_bytes: used, ..Default::default()
+            },
+            held_launch: None,
+        });
+    }
+
+    fn w43_quota_finish(state: &mut client::State, app_id: AppId, read: u64, limit: Option<u64>) {
+        let (owner, epoch) = (state.steam_id, state.launch_epoch);
+        state.apply(&client::Event::CloudQuotaReadFinished { owner, epoch, app_id, read, limit });
+    }
+
+    #[test]
+    fn w43_properties_quota_requires_current_paired_capacity() {
+        const APP: AppId = 81;
+        const OTHER: AppId = 82;
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "quota-fixture".into();
+        state.launch_epoch = 9;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.apps = Some([APP, OTHER].map(|app_id| (app_id, model::OwnedApp {
+            app_id,
+            cloud: Some(model::CloudConfig { quota: 900, ..Default::default() }),
+            ..Default::default()
+        })).into_iter().collect());
+        assert_eq!(properties_cloud_quota(&state, APP), None, "PICS alone is not telemetry");
+        w43_quota_begin(&mut state, APP, 1);
+        w43_quota_report(&mut state, APP, 120);
+        w43_quota_finish(&mut state, APP, 2, Some(500));
+        state.apply(&client::Event::CloudQuotaReadFinished {
+            owner: 8, epoch: 9, app_id: APP, read: 1, limit: Some(500),
+        });
+        assert_eq!(properties_cloud_quota(&state, APP), None, "wrong read or account");
+        w43_quota_finish(&mut state, APP, 1, Some(500));
+        assert_eq!(properties_cloud_quota(&state, APP), Some((120, 380)));
+        assert_eq!(properties_cloud_quota(&state, OTHER), None, "cannot borrow the other game's sample");
+        state.cloud_pending.insert(APP);
+        assert_eq!(properties_cloud_quota(&state, APP), None, "do not mask pending saves");
+        state.cloud_pending.remove(&APP);
+        w43_quota_begin(&mut state, OTHER, 2);
+        w43_quota_report(&mut state, OTHER, 0);
+        w43_quota_finish(&mut state, OTHER, 2, Some(0));
+        assert_eq!(properties_cloud_quota(&state, OTHER), Some((0, 0)), "real zeros are not missing");
+        assert_eq!(properties_cloud_quota(&state, APP), Some((120, 380)));
+        w43_quota_begin(&mut state, APP, 3);
+        assert_eq!(properties_cloud_quota(&state, APP), None, "new read retires the previous pair");
+        w43_quota_report(&mut state, APP, 120);
+        w43_quota_finish(&mut state, APP, 3, None);
+        assert_eq!(properties_cloud_quota(&state, APP), None, "missing limit cannot inherit PICS");
+        w43_quota_begin(&mut state, APP, 4);
+        w43_quota_report(&mut state, APP, 120);
+        w43_quota_finish(&mut state, APP, 4, Some(90));
+        assert_eq!(properties_cloud_quota(&state, APP), Some((120, 0)), "over-limit cannot underflow");
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert_eq!(properties_cloud_quota(&state, APP), None);
+        assert_eq!(properties_cloud_quota(&state, OTHER), None);
+        state.apply(&client::Event::Link(client::Link::Online));
+        assert_eq!(properties_cloud_quota(&state, APP), None, "reconnect does not revive old metadata");
+    }
+
     // Render the production page, not stand-in focus items. The application's
     // constructor chooses its transport from argv, so select its isolated demo
     // transport in a child instead of mutating process-wide config in other tests.
@@ -9286,6 +9412,13 @@ mod tests {
                 scene.w105_general_cloud_traversal();
                 if let Some(rx) = &mut cloud_rx {
                     scene.w105_scoped_cloud_readback(rx);
+                }
+                scene.w43_quota_on_a_cold_properties_frame();
+                if let Some(rx) = &mut cloud_rx {
+                    while let Ok(cmd) = rx.try_recv() {
+                        assert!(!matches!(cmd, Command::CloudSync { .. } | Command::CheckCloudCopy { .. }),
+                            "the passive quota readout never dispatches cloud work");
+                    }
                 }
                 println!("{DONE}");
                 return;
@@ -9856,6 +9989,47 @@ mod tests {
                 assert!(!matches!(cmd,Command::CloudSync { .. } | Command::CheckCloudCopy { .. }),
                     "revoked focus must not deliver a cloud action");
             }
+        }
+
+        fn w43_quota_on_a_cold_properties_frame(&mut self) {
+            let id = self.id;
+            let general = GamePropertiesTab::General;
+            // Direct Home Properties is passive, and account capacity is not
+            // an authorization to verify an install, even when auto-sync is off.
+            self.app.prefs.cloud = false;
+            self.bp.switch_tab(crate::bigpicture::Tab::Home, 1.5, false);
+            self.bp.open(Page::GameManage(id), 1.6);
+            self.bp.manage.property_tab = general;
+            self.bp.focus = Focus::default();
+            self.bp.focus.current = Some(general.id());
+            self.scroll = Scroller::default();
+
+            let state = &mut self.app.state;
+            state.apps.as_mut().unwrap().get_mut(&id).unwrap().cloud.as_mut().unwrap().quota = 65_536;
+            w43_quota_begin(state, id, 700);
+            w43_quota_report(state, id, 32_768);
+            w43_quota_finish(state, id, 700, Some(65_536));
+            assert!(self.bp.manage.cloud_selection.report(state).is_none(),
+                "the fixture intentionally supplies no copy verification receipt");
+
+            let used = t!("Used: {size}", size = ui::bytes(32_768));
+            let available = t!("Available: {size}", size = ui::bytes(32_768));
+            let label = format!("{used} / {available}");
+            assert!(!self.frame(None, false, 0), "global sync off uses expanded General");
+            assert!(self.last_labels.iter().any(|text| text == &label),
+                "the first actual Properties frame paints both paired values");
+
+            let owner = self.app.state.steam_id;
+            let advanced = Id::unique(("general-fold-advanced", owner, id));
+            self.ctx.data_mut(|data| data.remove::<bool>(advanced));
+            self.app.prefs.cloud = true;
+            assert!(self.frame(None, false, 0), "the default General fold uses the same paired values");
+            assert!(self.last_labels.iter().any(|text| text == &label));
+            assert!(self.bp.focus.exists(Id::unique(("bp-manage-cloud-toggle", id))));
+
+            self.app.state.apply(&client::Event::Link(client::Link::Offline));
+            self.frame(None, false, 0);
+            assert!(!self.last_labels.iter().any(|text| text == &label));
         }
 
         fn at(&self, tab: GamePropertiesTab, place: Place) {
