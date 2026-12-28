@@ -1,12 +1,12 @@
 //! Gap10: an R5 press submenu, not a keyboard picker or an input injector.
 use super::{GameControllerConfig, GameControllerConfigStore, R5Button, R5Press, R5Program};
-use super::{r5_effective, r5_press_label, save_r5_to};
+use super::{gap9::FrameChoice, r5_effective, r5_press_label, save_r5_to};
 use crate::bigpicture::{
     focus::{Focus, Place},
     paint,
 };
 use i18n::t;
-use egui::{Align2, Color32, Id, Rect, Ui, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, Sense, Ui, pos2, vec2};
 use model::AppId;
 use ui::{icons, widgets as w};
 
@@ -209,7 +209,7 @@ pub(super) fn draw(
     {
         focus.current = Some(key(selected));
     }
-    let mut pick = None;
+    let mut pick = FrameChoice::Empty;
     let back_hit = focus.item(ui, back_id, back, clip, Place::Page);
     if back_hit.focused {
         focus.hide_ring();
@@ -241,21 +241,34 @@ pub(super) fn draw(
             );
         }
         if hit.activated {
-            pick = Some(Intent::Pick(mode));
+            pick.offer(Intent::Pick(mode));
         }
     }
-    let outside = ui.input(|i| {
-        i.pointer.primary_clicked()
-            && i.pointer.interact_pos().is_some_and(|pt| {
-                clip.contains(pt) && !parent.contains(pt) && !choices.contains(pt)
-            })
-    });
+    // Register only the dim backdrop. A raw release position is not an
+    // owned backdrop click (the gesture may have begun on a command card).
+    let outside = [
+        Rect::from_min_max(clip.min, pos2(clip.right(), parent.top())),
+        Rect::from_min_max(pos2(clip.left(), parent.bottom()), clip.max),
+        Rect::from_min_max(pos2(clip.left(), parent.top()), parent.left_bottom()),
+        Rect::from_min_max(
+            pos2(choices.right(), parent.top()),
+            pos2(clip.right(), parent.bottom()),
+        ),
+        Rect::from_min_max(parent.right_top(), choices.right_top()),
+        Rect::from_min_max(choices.left_bottom(), pos2(choices.right(), parent.bottom())),
+    ];
+    let mut dismissed = false;
+    for (i, r) in outside.into_iter().enumerate() {
+        let visible = r.intersect(clip);
+        dismissed |= visible.is_positive()
+            && ui.interact(visible, base.with(("press-backdrop", i)), Sense::click()).clicked();
+    }
     if !ready {
         None
-    } else if back_hit.activated || outside {
+    } else if back_hit.activated || dismissed || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         Some(Intent::Back)
     } else {
-        pick
+        pick.unique()
     }
 }
 
@@ -344,6 +357,58 @@ mod tests {
         }));
         assert_eq!(store.get(77), expected);
         assert_eq!(store.get(78), other);
+    }
+
+
+    #[test]
+    fn w38_gap10_backdrop_release_only_cancels_its_own_gesture() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(w::font_medium(30.0).family, fallback);
+        ctx.set_fonts(fonts);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let sheet = Sheet::fit(screen, screen, 1.0).unwrap();
+        let base = Id::unique("w38-press-backdrop");
+        let mut focus = Focus::default();
+        let mut frame = |events| {
+            let mut out = None;
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    focus.begin(ui, None, false);
+                    out = draw(
+                        ui, &mut focus, sheet, screen, base, R5Program::default(), false, true,
+                        false,
+                    );
+                },
+            );
+            out
+        };
+        let y = sheet.parent.top() + 20.0;
+        let inside = pos2(sheet.parent.left() + 1.0, y);
+        let outside = pos2(sheet.parent.left() - 1.0, y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame(vec![]), None);
+        assert_eq!(
+            frame(vec![egui::Event::PointerMoved(inside), button(inside, true)]),
+            None
+        );
+        assert_eq!(
+            frame(vec![egui::Event::PointerMoved(outside), button(outside, false)]),
+            None
+        );
+        assert_eq!(frame(vec![button(outside, true)]), None);
+        assert_eq!(frame(vec![button(outside, false)]), Some(Intent::Back));
     }
 
     #[test]
