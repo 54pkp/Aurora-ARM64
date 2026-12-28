@@ -207,9 +207,9 @@ fn article_title(raw: &str) -> String {
     // The full reader scrolls. A row-preview character limit must not
     // discard the end of the actual article title.
     if !src.contains(['<', '[']) {
-        return clean_title(src, usize::MAX);
+        return clean_article_heading(src);
     }
-    clean_title(&body(&rich::parse(src).blocks, &[], false).0, usize::MAX)
+    clean_article_heading(&body(&rich::parse(src).blocks, &[], false).0)
 }
 
 fn safe_body_char(c: char) -> bool {
@@ -217,24 +217,23 @@ fn safe_body_char(c: char) -> bool {
         && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-fn sanitize_title(raw: &str) -> String {
-    clean_title(raw, 96)
+// Keep author line breaks for the scrolling article. Normalize CRLF once,
+// strip controls/bidi overrides, and do not let a run of empty lines swallow
+// the reading viewport. Previews deliberately fold the same text to spaces.
+fn clean_article_heading(raw: &str) -> String {
+    raw.split(['\r', '\n', '\u{2028}', '\u{2029}'])
+        .filter_map(|line| {
+            let safe: String = line.chars().filter(|&c| safe_body_char(c)).collect();
+            let line = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!line.is_empty()).then_some(line)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn clean_title(raw: &str, max_chars: usize) -> String {
-    let clean: String = raw
-        .chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                )
-        })
-        .skip_while(|c| c.is_whitespace())
-        .take(max_chars)
-        .collect();
-    clean.trim().to_owned()
+fn sanitize_title(raw: &str) -> String {
+    let preview = clean_article_heading(raw).replace('\n', " ");
+    preview.chars().take(96).collect::<String>().trim_end().to_owned()
 }
 
 fn adjacent_gid(gids: &[u64], target: u64) -> Option<u64> {
@@ -259,6 +258,20 @@ fn resolve_post_focus(
         .filter(|n| gids.contains(n))
         .or_else(|| gids.first().copied())
         .map(|id| post_row_id(owner, app, id))
+}
+
+// A restored/fallback focus is not a confirm for the row that now occupies
+// the old slot. A fresh controller edge or touch is required on a later pass.
+fn reveal_news_anchor(bp: &mut BigPicture, target: Id) {
+    bp.focus.take_press();
+    bp.focus.current = Some(target);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    bp.preferred = Some(target);
+}
+
+fn news_row_fully_visible(row: Rect, clip: Rect) -> bool {
+    row.is_finite() && row.is_positive() && clip.is_finite() && clip.contains_rect(row)
 }
 
 fn request(f: &mut Frame, owner: SteamId, app: AppId, retry: bool) -> bool {
@@ -573,9 +586,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     if let Some((who, target)) = session.pending_return_focus {
         if who == owner && matches!(view, View::Games(_)) {
             session.pending_return_focus = None;
-            bp.focus.current = Some(target);
-            bp.focus.by_pointer = false;
-            bp.preferred = Some(target);
+            reveal_news_anchor(bp, target);
             reveal_return = true;
         }
     }
@@ -639,11 +650,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         };
         // Back normally restores the exact scroll offset. If a feed refresh
         // moved this item outside the viewport, reveal it once on return.
-        if hit.focused && reveal_now && !f.view.contains_rect(rect) {
+        let visible = news_row_fully_visible(rect, f.view.intersect(ui.clip_rect()));
+        if hit.focused && (reveal_now || (active && hit.activated)) && !visible {
             bp.scroller("page").reveal(y - top, y - top + rect.height(), height, 12.0 * s);
+            ui.ctx().request_repaint();
         }
         y += row_h + (10.0 * s).max(6.0);
-        (hit.focused, active && hit.activated && !bp.focus.moved)
+        (hit.focused, active && visible && hit.activated && !bp.focus.moved)
     };
     match (view, headline_read) {
         (View::Games(games), _) => {
@@ -704,9 +717,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                     if (reveal_return || focused_vanished)
                         && let Some(target) = resolve_post_focus(owner, app, &gids, session.post_anchor)
                     {
-                        bp.focus.current = Some(target);
-                        bp.focus.by_pointer = false;
-                        bp.preferred = Some(target);
+                        reveal_news_anchor(bp, target);
                         reveal_return = true;
                     }
                     for (gid, post) in posts {
@@ -1087,6 +1098,36 @@ mod tests {
             Some(post_row_id(owner, app, 30)));
         cache.retire_news();
         assert!(headline_rows(&cache.news_read(owner, app, language, NEWS_LIST, false)).is_empty());
+    }
+
+    #[test]
+    fn w43_article_heading_preserves_segments_without_injecting_breaks_into_preview() {
+        let src = "  第一段\r\n\r\n  Editorial\tupdate\n末尾\u{202e}  ";
+        assert_eq!(article_title(src), "第一段\nEditorial update\n末尾");
+        assert_eq!(sanitize_title(src), "第一段 Editorial update 末尾");
+        assert_eq!(article_title("<p>First group</p><p>Second group</p>"), "First group\nSecond group");
+    }
+
+    #[test]
+    fn w43_refresh_fallback_reveals_without_retargeting_old_a() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 220.0));
+        let mut bp = BigPicture::default();
+        let gone = post_row_id(7, 42, 20);
+        let target = resolve_post_focus(7, 42, &[30, 10], Some((7, 42, 20, Some(30)))).unwrap();
+        let row = Rect::from_min_size(pos2(16.0, 30.0), vec2(288.0, 52.0));
+        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            bp.focus.current = Some(gone);
+            bp.focus.begin(ui, None, true);
+            reveal_news_anchor(&mut bp, target);
+            let hit = bp.focus.item(ui, target, row, screen, Place::Page);
+            assert!(hit.focused && !hit.activated && bp.focus.moved);
+            assert_eq!(bp.preferred, Some(target));
+            assert!(news_row_fully_visible(row, screen));
+            let clipped = Rect::from_min_max(screen.min, pos2(320.0, 65.0));
+            assert!(!news_row_fully_visible(row, clipped));
+            assert!(!news_row_fully_visible(Rect::NOTHING, screen));
+        });
     }
 
     #[test]
