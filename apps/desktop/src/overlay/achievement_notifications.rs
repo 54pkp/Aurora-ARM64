@@ -11,11 +11,11 @@ use ui::{Theme, icons, widgets as w};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(15);
 const TOAST_DURATION: Duration = Duration::from_secs(5);
-// One visible card and at most two waiting; never replay minutes of old unlocks.
+// One active card and at most two ready cards while it is on screen.
 const MAX_QUEUED_TOASTS: usize = 3;
 // Keep a short simultaneous burst separate from the active presentation budget.
 const MAX_WAITING_TOASTS: usize = 8;
-const WAITING_TOAST_TTL: Duration = Duration::from_secs(20);
+const PENDING_TOAST_TTL: Duration = Duration::from_secs(20);
 const MAX_TOAST_TITLE_CHARS: usize = 96;
 const MAX_TOAST_BODY_CHARS: usize = 160;
 
@@ -29,11 +29,35 @@ pub(super) struct Notifications {
     seen: HashSet<u32>,
     seen_keys: HashMap<AchievementDedupKey, AchievementDelivery>,
     seen_unnamed_stored: bool,
-    queue: VecDeque<Achievement>,
-    waiting: VecDeque<(Instant, Achievement)>,
-    expires: Option<Instant>,
+    queue: VecDeque<PendingAchievement>,
+    waiting: VecDeque<PendingAchievement>,
+    active: Option<ActiveAchievement>,
     quiet: bool,
     private: bool,
+}
+
+struct PendingAchievement {
+    admitted: Instant,
+    achievement: Achievement,
+}
+
+impl PendingAchievement {
+    fn is_fresh_at(&self, now: Instant) -> bool {
+        now.checked_duration_since(self.admitted)
+            .is_some_and(|age| age < PENDING_TOAST_TTL)
+    }
+}
+
+struct ActiveAchievement {
+    achievement: Achievement,
+    until: Instant,
+}
+
+fn redact_achievement(achievement: &mut Achievement) {
+    achievement.name.clear();
+    achievement.description.clear();
+    achievement.icon.clear();
+    achievement.global_percent = f32::NAN;
 }
 
 pub(super) fn sanitize_scale(scale: f32) -> f32 {
@@ -143,14 +167,18 @@ impl Notifications {
         self.session = Some((app_id, self.last_since));
     }
 
+    fn clear_presentation(&mut self) {
+        self.active = None;
+        self.queue.clear();
+        self.waiting.clear();
+    }
+
     pub(super) fn set_quiet(&mut self, quiet: bool) {
         if self.quiet == quiet {
             return;
         }
         self.quiet = quiet;
-        self.queue.clear();
-        self.waiting.clear();
-        self.expires = None;
+        self.clear_presentation();
         self.next_poll = None;
         if !quiet && let Some((_, since)) = &mut self.session {
             // CheckAchievementUnlocks compares inclusive, whole-second timestamps.
@@ -165,16 +193,14 @@ impl Notifications {
     }
 
     pub(super) fn set_private(&mut self, private: bool) {
-        // Pending notices survive a preference change, but their copy must not
-        // become readable again. Apply this also on exit from private mode to
-        // cover a notice queued since the previous frame. Dedupe still uses the
-        // admitted identity, not the redacted presentation copy.
+        // Keep delivery, but never recover a preview that was admitted or
+        // displayed in private mode. Dedupe uses the original identity.
         if self.private || private {
-            for achievement in self.queue.iter_mut().chain(self.waiting.iter_mut().map(|(_, achievement)| achievement)) {
-                achievement.name.clear();
-                achievement.description.clear();
-                achievement.icon.clear();
-                achievement.global_percent = f32::NAN;
+            if let Some(active) = self.active.as_mut() {
+                redact_achievement(&mut active.achievement);
+            }
+            for toast in self.queue.iter_mut().chain(self.waiting.iter_mut()) {
+                redact_achievement(&mut toast.achievement);
             }
         }
         self.private = private;
@@ -200,20 +226,38 @@ impl Notifications {
         }
     }
 
-    fn promote_waiting(&mut self,now:Instant) {
-        self.waiting.retain(|(at,_)|now.checked_duration_since(*at).is_some_and(|age|age<=WAITING_TOAST_TTL));
-        while self.queue.len()<MAX_QUEUED_TOASTS {
-            let Some((_,achievement))=self.waiting.pop_front() else{break;};
-            self.queue.push_back(achievement);
+    fn ready_len(&self) -> usize {
+        self.queue.len() + usize::from(self.active.is_some())
+    }
+
+    fn promote_waiting(&mut self, now: Instant) {
+        if self.active.as_ref().is_some_and(|toast| now >= toast.until) {
+            self.active = None;
+        }
+        self.queue.retain(|toast| toast.is_fresh_at(now));
+        self.waiting.retain(|toast| toast.is_fresh_at(now));
+        while self.ready_len() < MAX_QUEUED_TOASTS {
+            let Some(toast) = self.waiting.pop_front() else { break };
+            // Promotion does not restart the original admission deadline.
+            self.queue.push_back(toast);
         }
     }
 
-    fn queue_completion(&mut self,a:&Achievement,now:Instant) {
+    fn queue_completion(&mut self, achievement: &Achievement, now: Instant) {
         self.promote_waiting(now);
-        if self.queue.len()<MAX_QUEUED_TOASTS {
-            self.queue.push_back(a.clone());
-        }else if self.waiting.len()<MAX_WAITING_TOASTS {
-            self.waiting.push_back((now,a.clone()));
+        let ready = self.ready_len() < MAX_QUEUED_TOASTS;
+        if !ready && self.waiting.len() >= MAX_WAITING_TOASTS {
+            return;
+        }
+        let mut achievement = achievement.clone();
+        if self.private {
+            redact_achievement(&mut achievement);
+        }
+        let toast = PendingAchievement { admitted: now, achievement };
+        if ready {
+            self.queue.push_back(toast);
+        } else {
+            self.waiting.push_back(toast);
         }
     }
 
@@ -262,29 +306,35 @@ impl Notifications {
         }
     }
 
-    pub(super) fn update(&mut self, visible: bool, ctx: &egui::Context) {
+    fn advance(&mut self, now: Instant, visible: bool) -> Option<Instant> {
         if self.quiet {
-            self.queue.clear();
-            self.waiting.clear();
-            self.expires = None;
-            return;
+            self.clear_presentation();
+            return None;
         }
-        let now = Instant::now();
-        if self.expires.is_some_and(|until| now >= until) {
-            self.queue.pop_front();
-            self.expires = None;
+        if !visible {
+            // Finish only the card that started displaying. The next card has
+            // its own admission deadline and may still be fresh on re-entry.
+            self.active = None;
         }
         self.promote_waiting(now);
-        if visible && !self.queue.is_empty() && self.expires.is_none() {
-            self.expires = Some(now + TOAST_DURATION);
+        if visible && self.active.is_none() {
+            self.active = self.queue.pop_front().map(|toast| ActiveAchievement {
+                achievement: toast.achievement,
+                until: now + TOAST_DURATION,
+            });
         }
-        if let Some(until) = self.expires {
+        self.active.as_ref().map(|toast| toast.until)
+    }
+
+    pub(super) fn update(&mut self, visible: bool, ctx: &egui::Context) {
+        let now = Instant::now();
+        if let Some(until) = self.advance(now, visible) {
             ctx.request_repaint_after_for(until.saturating_duration_since(now), egui::ViewportId::ROOT);
         }
     }
 
     pub(super) fn visible(&self) -> bool {
-        !self.quiet && self.expires.is_some() && !self.queue.is_empty()
+        !self.quiet && self.active.as_ref().is_some_and(|toast| Instant::now() < toast.until)
     }
 
     fn displayed_title(&self, achievement: &Achievement) -> Option<String> {
@@ -331,13 +381,13 @@ impl Notifications {
     pub(super) fn show_at(
         &self, ctx: &egui::Context, theme: &Theme, placement: ToastPlacement, reduced_motion: bool,
     ) -> Option<Rect> {
-        let achievement = self.queue.front().filter(|_| self.visible())?;
+        let active = self.active.as_ref().filter(|_| !self.quiet)?;
+        let achievement = &active.achievement;
         let content = placement.bounds;
         if !content.width().is_finite() || !content.height().is_finite() || !content.is_positive() {
             return None;
         }
-        let until = self.expires?;
-        let remaining = until.checked_duration_since(Instant::now())?;
+        let remaining = active.until.checked_duration_since(Instant::now())?;
         if remaining.is_zero() { return None; }
         let duration_ms = TOAST_DURATION.as_millis() as u32;
         let elapsed_ms = TOAST_DURATION.saturating_sub(remaining).as_millis() as u32;
@@ -423,7 +473,8 @@ mod tests {
                 let mut notices = Notifications::default();
                 notices.start(7);
                 notices.enqueue_stored(7, &[Achievement { name: "Ach probe".into(), ..Default::default() }]);
-                notices.expires = Some(Instant::now() + Duration::from_secs(3));
+                let _ = notices.advance(Instant::now(), true);
+                notices.active.as_mut().unwrap().until = Instant::now() + Duration::from_secs(3);
                 let render = || {
                     let mut achievement = None;
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -472,12 +523,12 @@ mod tests {
         n.session = Some((7, 1));
         n.enqueue(7, 1, &[(1, Achievement::default())]);
         n.enqueue_stored(7, &[Achievement::default()]);
-        n.expires = Some(Instant::now() + TOAST_DURATION);
-        assert!(n.visible() && n.queue.len() == 2);
+        let _ = n.advance(Instant::now(), true);
+        assert!(n.visible() && n.ready_len() == 2);
         n.set_quiet(true);
         n.enqueue(7, 1, &[(2, Achievement::default())]);
         n.enqueue_stored(7, &[Achievement::default()]);
-        assert!(n.queue.is_empty() && !n.visible() && n.expires.is_none());
+        assert!(n.queue.is_empty() && !n.visible() && n.active.is_none());
         n.set_quiet(false);
         let (_, since) = n.session.unwrap();
         assert!(since > 1);
@@ -523,9 +574,65 @@ mod tests {
         let ctx = egui::Context::default();
         notices.update(true, &ctx);
         assert!(notices.visible());
-        notices.expires = Some(Instant::now());
+        notices.active.as_mut().unwrap().until = Instant::now();
         notices.update(true, &ctx);
         assert!(!notices.visible());
+    }
+
+    #[test]
+    fn w41_focus_loss_retires_only_the_card_that_started_displaying() {
+        let mut n = Notifications::default();
+        n.start(440);
+        let admitted = Instant::now();
+        for (name, icon) in [("First unlock", "first.png"), ("Next unlock", "next.png")] {
+            n.queue_completion(&Achievement {
+                name: name.into(), icon: icon.into(), ..Achievement::default()
+            }, admitted);
+        }
+        assert_eq!(n.advance(admitted, true), Some(admitted + TOAST_DURATION));
+        assert_eq!(n.active.as_ref().unwrap().achievement.name, "First unlock");
+        assert_eq!(n.ready_len(), 2);
+
+        assert_eq!(n.advance(admitted + Duration::from_secs(1), false), None);
+        assert!(n.active.is_none());
+        assert_eq!(n.queue.len(), 1);
+
+        let reentered = admitted + TOAST_DURATION + Duration::from_secs(1);
+        assert_eq!(n.advance(reentered, true), Some(reentered + TOAST_DURATION));
+        let active = n.active.as_ref().unwrap();
+        assert_eq!(active.achievement.name, "Next unlock");
+        assert_eq!(active.achievement.icon, "next.png");
+        assert_eq!(n.advance(reentered + TOAST_DURATION, true), None);
+        assert!(n.queue.is_empty());
+    }
+
+    #[test]
+    fn w41_hidden_backlog_expires_at_admission_even_after_promotion() {
+        let mut n = Notifications::default();
+        n.start(440);
+        let admitted = Instant::now();
+        for i in 0..=MAX_QUEUED_TOASTS {
+            n.queue_completion(&Achievement {
+                name: format!("Old {i}"), icon: format!("old-{i}.png"), ..Achievement::default()
+            }, admitted);
+        }
+        assert_eq!(n.waiting.len(), 1);
+        let _ = n.advance(admitted, true);
+        let _ = n.advance(admitted + Duration::from_secs(1), false);
+        assert!(n.waiting.is_empty());
+        assert_eq!(n.queue.back().unwrap().admitted, admitted);
+        assert_eq!(n.queue.back().unwrap().achievement.name, "Old 3");
+
+        let reentered = admitted + PENDING_TOAST_TTL;
+        n.queue_completion(&Achievement {
+            name: "Fresh unlock".into(), icon: "fresh.png".into(), ..Achievement::default()
+        }, reentered - Duration::from_secs(1));
+        assert_eq!(n.waiting.len(), 1);
+        assert_eq!(n.advance(reentered, true), Some(reentered + TOAST_DURATION));
+        let active = n.active.as_ref().unwrap();
+        assert_eq!(active.achievement.name, "Fresh unlock");
+        assert_eq!(active.achievement.icon, "fresh.png");
+        assert!(n.queue.is_empty() && n.waiting.is_empty());
     }
 
     #[test]
@@ -600,9 +707,10 @@ mod tests {
         assert_eq!(clean_toast_title(&a.name),clean_toast_title(&b.name));
         n.enqueue_stored(7,&[a,b]);
         assert_eq!(n.waiting.len(),3,"elided display titles are not dedupe keys");
-        n.expires=Some(Instant::now());
+        let _ = n.advance(Instant::now(), true);
+        n.active.as_mut().unwrap().until = Instant::now();
         n.update(true,&egui::Context::default());
-        assert_eq!(n.queue.back().unwrap().icon,"different.png");
+        assert_eq!(n.queue.back().unwrap().achievement.icon,"different.png");
         assert_eq!(n.waiting.len(),2);
         n.start(8);
         assert!(n.waiting.is_empty()&&n.queue.is_empty());
@@ -640,6 +748,8 @@ mod tests {
         assert_eq!(n.displayed_title(&secret).as_deref(), Some("Secret Boss"));
 
         n.set_private(true);
+        let active = &n.active.as_ref().unwrap().achievement;
+        assert!(active.name.is_empty() && active.icon.is_empty());
         assert_eq!(n.displayed_title(&secret), None);
 
         // Render pass under 1080p @ 150% (1280x720 logical) stays bounded and omits redacted title.
@@ -683,7 +793,7 @@ mod tests {
         let ctx = egui::Context::default();
         n.set_quiet(true);
         n.update(true, &ctx);
-        assert!(!n.visible() && n.queue.is_empty() && n.expires.is_none());
+        assert!(!n.visible() && n.queue.is_empty() && n.active.is_none());
     }
 
     #[test]
@@ -706,7 +816,7 @@ mod tests {
         assert!(matches!(notices.steam_achievement_kind(&first),
             SteamToastKind::AchievementUnlock { title, description, rare_percent }
                 if title == t!("Achievement unlocked") && description.is_empty() && rare_percent.is_nan()));
-        assert!(notices.queue[0].name.is_empty());
+        assert!(notices.queue[0].achievement.name.is_empty());
 
         // An unlock arrives after the last rendered private frame and before
         // the preference is turned off. Its generic notification still has a
@@ -716,11 +826,11 @@ mod tests {
         let waiting = Achievement { name: "Deferred synthetic unlock".into(), ..first.clone() };
         notices.enqueue(440, generation, &[(2, second.clone()), (3, third), (4, waiting.clone())]);
         assert_eq!(notices.queue.len(), MAX_QUEUED_TOASTS);
-        let waiting_admitted_at = notices.waiting.front().unwrap().0;
+        let waiting_admitted_at = notices.waiting.front().unwrap().admitted;
         notices.set_private(false);
         assert_eq!(notices.queue.len(), MAX_QUEUED_TOASTS);
         assert_eq!(notices.waiting.len(), 1);
-        for queued in notices.queue.iter().chain(notices.waiting.iter().map(|(_, achievement)| achievement)) {
+        for queued in notices.queue.iter().chain(&notices.waiting).map(|toast| &toast.achievement) {
             assert!(queued.name.is_empty() && queued.icon.is_empty() && queued.description.is_empty());
             assert!(matches!(notices.steam_achievement_kind(queued),
                 SteamToastKind::AchievementUnlock { title, description, rare_percent }
@@ -734,12 +844,12 @@ mod tests {
         notices.queue.pop_front();
         notices.promote_waiting(waiting_admitted_at);
         assert!(notices.waiting.is_empty());
-        assert!(notices.displayed_title(notices.queue.back().unwrap()).is_none());
+        assert!(notices.displayed_title(&notices.queue.back().unwrap().achievement).is_none());
         notices.queue.pop_front();
         let new = Achievement { name: "Public new unlock".into(), ..first };
         notices.enqueue(440, generation, &[(5, new)]);
         assert_eq!(notices.queue.len(), MAX_QUEUED_TOASTS);
-        assert_eq!(notices.displayed_title(notices.queue.back().unwrap()).as_deref(), Some("Public new unlock"));
+        assert_eq!(notices.displayed_title(&notices.queue.back().unwrap().achievement).as_deref(), Some("Public new unlock"));
     }
 
     #[test]
@@ -776,7 +886,8 @@ mod tests {
                 ..Achievement::default()
             }],
         );
-        n.expires = Some(Instant::now() + Duration::from_secs(3));
+        let _ = n.advance(Instant::now(), true);
+        n.active.as_mut().unwrap().until = Instant::now() + Duration::from_secs(3);
 
         let ctx = egui::Context::default();
         ctx.data_mut(|d| {
@@ -885,7 +996,7 @@ mod tests {
             if n.visible() {
                 // Sample the real stable paint phase rather than waiting out
                 // the animation (or mistaking a transparent entry for no cue).
-                n.expires = Some(Instant::now() + Duration::from_secs(3));
+                n.active.as_mut().unwrap().until = Instant::now() + Duration::from_secs(3);
             }
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let _ = n.show(ui.ctx(), &theme, ToastCorner::BottomRight, false, false);
@@ -930,7 +1041,7 @@ mod tests {
             if rows.len() == 1 && rows[0].name == ALPHA && rows[0].unlocked && rows[0].unlock_time == since));
         assert!(matches!(state.achievement_list.get(&B), Some(Ok(rows))
             if rows.len() == 1 && rows[0].name == BETA && !rows[0].unlocked));
-        n.expires = Some(Instant::now());
+        n.active.as_mut().unwrap().until = Instant::now();
         assert_eq!(render(&mut n), [0, 0, 0], "after the actual expiry, no duplicate title may surface");
 
         n.start(B);

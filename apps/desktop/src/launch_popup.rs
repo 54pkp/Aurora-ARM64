@@ -1055,6 +1055,7 @@ pub struct LaunchPopup {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     prefix_cleanup_scope: Option<client::LaunchScope>,
     preparation_detail: Option<String>,
+    shader_detail: Option<String>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     cancel_arm: CancelArm,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1301,6 +1302,7 @@ impl LaunchPopup {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             prefix_cleanup_scope: None,
             preparation_detail: None,
+            shader_detail: None,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             cancel_arm: CancelArm::default(),
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -2345,15 +2347,61 @@ pub(crate) fn show_failure(app: &mut SteamApp, ctx: &egui::Context, dismiss: boo
 
 
 
+fn shader_count_detail(done: u32, total: u32) -> String {
+    if total > 0 && done < total {
+        t!("Processing Vulkan shaders: {done} / {total}", done = done, total = total).to_string()
+    } else {
+        t!("Processing Vulkan shaders…").to_owned()
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn shader_stage_detail(stage: client::LaunchPreparationStage) -> Option<String> {
+    use client::LaunchPreparationStage::*;
+    Some(match stage {
+        ShaderCompiling { done, total } => return Some(shader_count_detail(done, total)),
+        ShaderSkipRequested => t!("Stopping Vulkan shader processing…"),
+        ShaderReaping => t!("Finishing…"),
+        ShaderReapFailed => t!("Could not stop the shader worker."),
+        ShaderReaped => t!("Vulkan shader processing stopped."),
+        ShaderCompiled => t!("Vulkan shaders processed."),
+        ShaderSkipped => t!("Vulkan shader processing skipped."),
+        ShaderDegraded => t!("Vulkan shader processing could not be completed."),
+        ShaderNotStarted => t!("Vulkan shader processing did not start."),
+        _ => return None,
+    }.to_owned())
+}
+
+fn popup_shader_detail(state: &client::State, progress: &LaunchProgress, popup: &LaunchPopup) -> Option<String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        // No guessing from the AppID or the unscoped legacy table. An
+        // unadmitted/replaced card has only its ordinary preparing state.
+        if !matches!(popup.stage, Stage::Launching) || popup.copy_pending.is_some() {
+            return None;
+        }
+        let scope = state.launch_scope?;
+        let (copy, admitted) = popup.copy_origin.as_ref()?;
+        if !copy_owner_valid(state, copy) || !admitted.is_some_and(|s| s.same_turn(&scope))
+            || !progress.scoped_popup.is_some_and(|bound|
+                bound.matches(scope.owner, scope.login_epoch, popup.app_id, scope.turn, popup.instance))
+        {
+            return None;
+        }
+        shader_stage_detail(copy.read_shader_preparation(state, &scope)?)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (state, progress, popup); None }
+}
+
 fn preparation_detail(state: &client::State, app: AppId) -> Option<String> {
     if let Some(step) = state.install_script.get(&app) {
         return Some(if step.is_empty() { t!("Running install script…").to_owned() }
             else { t!("Running install script: {step}", step = step).to_string() });
     }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     if let Some(&(done, total)) = state.shader_compiling.get(&app) {
-        return Some(if total > 0 && done <= total {
-            t!("Processing Vulkan shaders: {done} / {total}", done = done, total = total).to_string()
-        } else { t!("Processing Vulkan shaders…").to_owned() });
+        return Some(shader_count_detail(done, total));
     }
     state.cloud_syncing.contains(&app).then(|| t!("Syncing Steam Cloud…").to_owned())
 }
@@ -2379,6 +2427,7 @@ pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option
     sync_cancel_presentation(app, ctx.input(|i| i.time));
     if let Some(p) = app.launch_popup.as_mut() {
         p.cancel_request.expire(ctx.input(|i| i.time));
+        p.shader_detail = popup_shader_detail(&app.state, &app.launch_progress, p);
         p.preparation_detail = preparation_detail(&app.state, p.app_id);
     }
     let Some(p) = &app.launch_popup else { return };
@@ -3069,9 +3118,10 @@ fn paint_steam_launch_stage(
                     preparing, presentation.reduced_motion, visible, focused, eco,
                 );
                 animate_visible_spinner = paint_steamos_launch_spinner(&p, stage_rect, css_s, now, spinner);
-                if let Some(text) = popup.cancel_request.feedback(popup.cancel_unavailable) {
-                    // Only show a real cancellation state; the normal loading
-                    // stage is unchanged. Wrap before painting on short screens.
+                let shader = if preparing { popup.shader_detail.as_deref() } else { None };
+                if let Some(text) = popup.cancel_request.feedback(popup.cancel_unavailable).or(shader) {
+                    // Show only evidence owned by this card. The ordinary
+                    // spinner-only stage and cancellation precedence stay unchanged.
                     let width = (stage_rect.width() - 32.0 * css_s).max(1.0);
                     let galley = p.layout(text.to_owned(), w::font(18.0 * css_s), SpPalette::GREYNEUTRAL_12, width);
                     let center = pos2(stage_rect.center().x,
@@ -3081,7 +3131,7 @@ fn paint_steam_launch_stage(
                 // Official Um (mod 23644) invokes Hu.j (mod 76387) with
                 // showFooter/doneLoading ONLY: LoadingStatus renders the
                 // supplied children, which are absent here. Do not invent
-                // a label, phase or percentage not present in this route.
+                // a label, phase or percentage without a specific live receipt.
                 let hit_rects = chrome::paint_footer_chrome(&p, footer_rect, &prompts, family, css_s, false);
                 if focused && (can_cancel || close_only) {
                     if let Some((_, item_rect)) = hit_rects.iter().find(|(idx, _)| *idx == 1) {
@@ -3207,6 +3257,7 @@ fn progress_card_scaled_with_abort(
                         ui.label(w::text(t!("Steam is starting the game. Closing this message won’t cancel the launch."), (14.5 * s).max(13.5), t.text_dim));
                     } else if preparing {
                         let label = popup.cancel_request.feedback(popup.cancel_unavailable).map(str::to_owned)
+                            .or_else(|| popup.shader_detail.clone())
                             .or_else(|| popup.preparation_detail.clone())
                             .unwrap_or_else(|| t!("Preparing to launch…").to_owned());
                         ui.label(w::text(label, (14.5 * s).max(13.5), t.text_dim));
@@ -3334,6 +3385,8 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
                                     ui.add(egui::Spinner::new().color(t.accent));
                                     let detail = app.launch_popup.as_ref().and_then(|p|
                                         p.cancel_request.feedback(p.cancel_unavailable)).map(str::to_owned)
+                                        .or_else(|| app.launch_popup.as_ref().and_then(|p|
+                                            popup_shader_detail(&app.state, &app.launch_progress, p)))
                                         .or_else(|| preparation_detail(&app.state, app_id));
                                     ui.label(w::text(detail.as_deref().unwrap_or(t!("Preparing to launch…")), 13.5, t.text_dim));
                                 });
@@ -3458,7 +3511,10 @@ mod tests {
         state.shader_compiling.insert(43, (4, 12));
         state.cloud_syncing.insert(44);
         assert!(preparation_detail(&state, 42).unwrap().contains("fixture"));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         assert!(preparation_detail(&state, 43).unwrap().contains("12"));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(preparation_detail(&state, 43), None); // legacy input cannot feed a native card
         assert!(preparation_detail(&state, 44).is_some());
         assert_eq!(preparation_detail(&state, 45), None);
     }
@@ -3496,6 +3552,23 @@ mod tests {
             assert_eq!(progress_deadline(&p, None, None),
                 if request == CancelRequest::Idle { Some(47.0) } else { None });
         }
+    }
+
+    #[test]
+    fn w39_shader_detail_uses_only_real_counts_and_terminal_stages() {
+        use client::LaunchPreparationStage::*;
+        let waiting = shader_stage_detail(ShaderCompiling { done: 0, total: 0 });
+        assert_eq!(waiting.as_deref(), Some(t!("Processing Vulkan shaders…")));
+        for (done, total) in [(1, 0), (4, 3), (4, 4)] {
+            assert_eq!(shader_stage_detail(ShaderCompiling { done, total }), waiting);
+        }
+        let running = shader_stage_detail(ShaderCompiling { done: 2, total: 6 }).unwrap();
+        assert!(running.contains('2') && running.contains('6'));
+        assert_eq!(shader_stage_detail(ShaderCompiled).as_deref(), Some(t!("Vulkan shaders processed.")));
+        assert_ne!(shader_stage_detail(ShaderSkipped), shader_stage_detail(ShaderSkipRequested));
+        assert_ne!(shader_stage_detail(ShaderDegraded), shader_stage_detail(ShaderNotStarted));
+        assert_ne!(shader_stage_detail(ShaderReapFailed), shader_stage_detail(ShaderReaped));
+        assert_eq!(shader_stage_detail(InstallPreparing), None);
     }
 
     #[test]
