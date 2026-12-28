@@ -1,5 +1,5 @@
 {
-    use crate::bigpicture::settings::game_input::{self, PropertyInputPolicy};
+    use crate::bigpicture::settings::property_input::{self, PropertyInputPolicy};
 
     let policy_access = has_manage_snapshot && dropdown_owner.is_some() && id != 0 && !f.app.demo;
     let settings = policy_access.then(client::controller_settings);
@@ -89,9 +89,9 @@
     let connections = if !f.app.demo && has_manage_snapshot {
         let pads = bp.pads;
         let (observed, _) = bp.settings.observe_controllers(pads, ui.ctx());
-        game_input::property_input_connections(Some(observed))
+        property_input::property_input_connections(Some(observed))
     } else {
-        game_input::property_input_connections(None)
+        property_input::property_input_connections(None)
     };
 
     // One status panel, separate configured policy and observed connection.
@@ -121,7 +121,7 @@
         let policy_x = panel.left() + (178.0 * s).min(matrix_w * 0.38);
         let connection_x = panel.left() + (0.74 * matrix_w).min(matrix_w - pad);
         for (i, ((label, family), count)) in rows.into_iter()
-            .zip(game_input::PROPERTY_INPUT_FAMILIES).zip(connections).enumerate()
+            .zip(property_input::PROPERTY_INPUT_FAMILIES).zip(connections).enumerate()
         {
             let cy = panel.top() + 2.0 * s + (i as f32 + 0.5) * row;
             let policy_label = policy.family_label(family, globals);

@@ -986,6 +986,18 @@ fn verified_settings_bt_card<'a>(snapshot: &'a SettingsAudioSnapshot, name: &str
     (first.target.serial > 0 && matches.next().is_none()).then_some(first)
 }
 
+// Preserve the native BlueZ description when it is unknown; localize only
+// established catalog labels. Both the selected value and choice menu use this.
+fn audio_profile_label(key: &str) -> String {
+    match key {
+        "High Fidelity (A2DP)" => t!("High Fidelity (A2DP)").into(),
+        "Handsfree (HFP/HSP)" => t!("Handsfree (HFP/HSP)").into(),
+        "Off" => t!("Off").into(),
+        "Default" => t!("Default").into(),
+        other => i18n::tr_dyn(other),
+    }
+}
+
 fn audio_gain_row(
     key: &'static str, title: &str, node: Option<&SettingsAudioNode>, max: u8,
     ready: bool, why: &str, ctx: &egui::Context,
@@ -1347,12 +1359,12 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                 };
                 let current = &card.profiles[current_idx];
                 let value = if current.description.is_empty() { current.name.clone() }
-                    else { current.description.clone() };
+                    else { audio_profile_label(&current.description) };
                 let active = active.to_owned();
                 let profiles = card.profiles.iter().filter(|option| option.available && node.profiles.contains(&option.name)
                     && unique_bt_active_profile(&card.profiles, &option.name, |p| p.name.as_str()).is_some())
                     .map(|option| (option.name.clone(), if option.description.is_empty() { option.name.clone() }
-                        else { option.description.clone() })).collect::<Vec<_>>();
+                        else { audio_profile_label(&option.description) })).collect::<Vec<_>>();
                 let selected = unique_bt_active_profile(&profiles, &active, |(key, _)| key.as_str());
                 let editable = ready && snap.captures_idle == Some(true)
                     && profiles.iter().any(|(name, _)| name != &active);
@@ -3917,8 +3929,8 @@ mod wave8_settings_tests {
     #[test]
     fn localized_audio_badges_distinguish_output_kinds_and_profile_fallback() {
         use audio_mixer::AudioDeviceKind::*;
-        assert_eq!(audio_output_label(WiredHeadphones), t!("Wired Headphones"));
-        assert_eq!(audio_output_label(BluetoothHandsfree), t!("Bluetooth Headset (HFP/HSP)"));
+        assert_eq!(WiredHeadphones.display_name(false), t!("Wired Headphones"));
+        assert_eq!(BluetoothHandsfree.display_name(false), t!("Bluetooth Headset (HFP/HSP)"));
         assert_eq!(audio_profile_label("High Fidelity (A2DP)"), t!("High Fidelity (A2DP)"));
         assert_eq!(audio_profile_label("Off"), t!("Off"));
         assert_eq!(audio_profile_label("Unlisted vendor profile"), "Unlisted vendor profile");

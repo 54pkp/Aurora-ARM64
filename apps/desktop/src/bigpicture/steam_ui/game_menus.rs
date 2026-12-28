@@ -5107,7 +5107,7 @@ fn draw_properties_inner(
                     PropertiesDropdownKind::SteamInput => {
                         if let (Some(expected), Some(choice)) =
                             (steam_input_choice_value(selected), steam_input_choice_value(idx))
-                            && !super::super::settings::game_input::commit_property_steam_input(
+                            && !super::super::settings::property_input::commit_property_steam_input(
                                 expected, client::app_controller(id), choice, |value| {
                                     with_library(f.app, f.actions, |lib, _| {
                                         lib.set_game_controller(id, value);

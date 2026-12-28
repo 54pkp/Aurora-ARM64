@@ -63,8 +63,12 @@
             let base_enabled = property_view_clear(bp, ui, id, false)
                 && !f.app.demo && !f.app.exiting;
             let fresh = base_enabled && !bp.focus.moved && ui.ctx().current_pass_index() == 0;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let current_copies = &f.app.local.installations;
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let current_copies = &f.app.local.games;
             let copy_live = f.app.local.libraries.contains(&g.library)
-                && f.app.local.installations.iter().any(|found| {
+                && current_copies.iter().any(|found| {
                     found.app_id == id
                         && found.library == g.library && found.install_dir == g.install_dir
                         && found.size_on_disk == g.size_on_disk && found.last_updated == g.last_updated

@@ -183,7 +183,7 @@ fn device_detail_is_live(bp: &BigPicture, ctx: &egui::Context, owner: &DeviceDet
         && owner.endpoint.resolve(&client::poll_controllers().controllers).is_some()
 }
 
-fn device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context, mut visit: DeviceDetailVisit) -> Vec<Row> {
+fn legacy_device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context, mut visit: DeviceDetailVisit) -> Vec<Row> {
     // The client returns its live reader's snapshot. Do not use the settings
     // inventory's settled cache: an unplug plus add can keep the same count.
     let snapshot = client::poll_controllers();
@@ -243,7 +243,7 @@ pub(super) fn controller_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Co
     let panel = current_controller_panel(bp);
     if steam_skin && let Some(visit) = device_detail_visit(ctx) {
         if panel == Some(ControllerPanel::Tests) {
-            return device_detail_rows(bp, ctx, visit);
+            return legacy_device_detail_rows(bp, ctx, visit);
         }
         if bp.settings.controller_calibration_parent.is_none() {
             // Only the child Back path sets this owner marker. A skin/category
@@ -594,7 +594,10 @@ fn restore_device_card(bp: &mut BigPicture, hub: ControllerHub) {
 }
 
 fn device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
-    let snapshot = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
+    // The open card is tied to a live full inventory, not the settled count/cache.
+    let snapshot = client::poll_controllers();
+    bp.settings.controller_cache = Some((Instant::now(), snapshot.clone()));
+    ctx.request_repaint_after(std::time::Duration::from_millis(250));
     let mut rows = vec![panel_button(DEVICE_BACK, icons::CARET_LEFT, t!("Back to Controller"),
         act(|bp, _, _| { back_hub(bp); }))];
     let Some(index) = bp.settings.controller_hub.as_mut()
@@ -616,8 +619,20 @@ fn device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
     if pad.has_rumble && cfg.calibration.rumble_enabled {
         let address = pad_test::ProbeAddress::from(pad);
         let label = address.annotate(ctx, t!("Test a short vibration pulse").into());
+        let owner = bp.settings.controller_hub.as_ref().and_then(|hub| hub.device.clone());
         rows.push(panel_button("ctrl-w13-device-pulse", icons::CONTROLLER, &label,
-            act(move |_, _, ctx| { address.request(ctx); })));
+            act(move |bp, _, ctx| {
+                let live = client::poll_controllers();
+                if controller_calibration_scope(bp) && bp.settings.input_test.is_none()
+                    && bp.settings.controller_hub.as_ref().is_some_and(|hub| {
+                        hub.pane == HubPane::Details && hub.device.as_ref().zip(owner.as_ref())
+                            .is_some_and(|(current, owner)| current.index(&live.controllers)
+                                .is_some_and(|i| owner.index(&live.controllers) == Some(i)))
+                    })
+                {
+                    address.request(ctx);
+                }
+            })));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(result) = client::pads::diagnostic_pulse_feedback(&pad.id) {
             use client::pads::haptics::PulseFeedback;
@@ -641,7 +656,17 @@ fn device_detail_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
         |c| &mut c.calibration.rumble_enabled));
     rows.push(pad_details::rumble_intensity_row());
     rows.push(panel_button(DEVICE_CALIBRATION, icons::CONTROLLER, controller_calibration_title(),
-        act(|bp, _, _| { open_device_calibration(bp); })));
+        act(|bp, _, ctx| {
+            let live = client::poll_controllers();
+            if let Some(device) = bp.settings.controller_hub.as_mut()
+                .and_then(|hub| hub.device.as_mut())
+            {
+                device.observe(&live.controllers);
+            }
+            bp.settings.controller_cache = Some((Instant::now(), live));
+            open_device_calibration(bp);
+            ctx.request_repaint();
+        })));
     rows
 }
 
@@ -768,7 +793,16 @@ pub(super) fn controller_panel_rows(bp: &mut BigPicture, ctx: &egui::Context, pa
     let mut out = Vec::new();
     match panel {
         ControllerPanel::Tests => {
-            let mut devices = bp.settings.observe_controllers(bp.pads, ctx).0.clone();
+            let has_selected = bp.settings.controller_calibration_parent.as_ref()
+                .and_then(|parent| parent.return_hub.as_ref())
+                .and_then(|hub| hub.device.as_ref()).is_some();
+            let mut devices = if has_selected {
+                let live = client::poll_controllers();
+                bp.settings.controller_cache = Some((Instant::now(), live.clone()));
+                live
+            } else {
+                bp.settings.observe_controllers(bp.pads, ctx).0.clone()
+            };
             let selected = bp.settings.controller_calibration_parent.as_mut()
                 .and_then(|parent| parent.return_hub.as_mut())
                 .and_then(|hub| hub.device.as_mut());
