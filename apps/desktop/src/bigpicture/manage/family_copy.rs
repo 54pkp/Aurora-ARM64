@@ -43,6 +43,9 @@ struct Catalog {
     scope: Option<client::family::FamilyGuardScope>,
     key: Key,
     family: u64,
+    // Membership/role/rejoin changes invalidate a reviewed preference even
+    // when all copies of this particular game still have the same owners.
+    roster: Vec<(SteamId, i32, u64)>,
     preferred: Option<SteamId>,
     copies: Vec<CopyInfo>,
     // Equal counts do not prove that the same DLC was reviewed.
@@ -78,6 +81,14 @@ impl Catalog {
 
     fn copy_use(&self, owner: SteamId) -> CopyUse {
         self.occupancy.as_ref().map_or(CopyUse::Unknown, |pool| pool.copy_use(owner))
+    }
+
+    fn roster(family: &Family) -> Vec<(SteamId, i32, u64)> {
+        let mut roster: Vec<_> = family.members.iter().map(|member| {
+            (member.steam_id, member.role.to_steam(), member.joined)
+        }).collect();
+        roster.sort_unstable();
+        roster
     }
 
     fn build(family: &Family, key: Key) -> Option<Self> {
@@ -123,6 +134,7 @@ impl Catalog {
             scope: None,
             key,
             family: family.id,
+            roster: Self::roster(family),
             preferred: family.preferred_copy(key.1),
             copies,
             common,
@@ -153,6 +165,7 @@ impl Catalog {
             && self.scope == current.scope
             && self.key == current.key
             && self.family == current.family
+            && self.roster == current.roster
             && self.copies == current.copies
             && self.common == current.common
             && self.complete == current.complete
@@ -278,6 +291,26 @@ impl Panel {
             }
         }
         false
+    }
+
+    // Roster can change while the card remains visible. Do not leave the old
+    // review armed or show its confirmation until the next input.
+    fn refresh_roster(&mut self, state: &State) -> bool {
+        let Some(book) = &self.catalog else { return false; };
+        let key = book.key;
+        if identity::selectable_family(state, key.1)
+            .is_some_and(|family| Catalog::roster(family) == book.roster)
+        {
+            return false;
+        }
+        let previous = self.review.take();
+        self.catalog = Catalog::read(state, key);
+        self.dlc_pages.clear();
+        if let Some(previous) = previous {
+            self.return_focus = Some(previous.lender);
+            self.notice = Some(t!("Family details changed. Review the copies again."));
+        }
+        true
     }
 
     // Refresh in place for a reused card. If an armed review showed a
@@ -541,6 +574,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         && bp.menu.is_none()
         && bp.quick_access.is_none()
         && !bp.launch_dialog
+        && !bp.pin_modal_open()
         && bp.manage.review.is_none()
         && !bp.manage.confirm_uninstall
         && bp.manage.launch.is_none()
@@ -552,7 +586,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     if panel.catalog.as_ref().is_some_and(|book| book.key != key || book.scope != scope) {
         review_retired |= panel.review.is_some();
         panel.clear_view();
-    } else if enabled && panel.refresh_occupancy(&f.app.state) {
+    } else if enabled && (panel.refresh_roster(&f.app.state) || panel.refresh_occupancy(&f.app.state)) {
         review_retired = true;
         ui.ctx().request_repaint();
     }
@@ -813,9 +847,11 @@ mod tests {
         state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         state.apply(&Event::InventoryAccess { owner: 7, key: key.clone() });
         let mut group = group.clone();
-        group.members = [7, 8].into_iter().map(|steam_id| model::FamilyMember {
-            steam_id, role: model::FamilyRole::Adult, ..Default::default()
-        }).collect();
+        if group.members.is_empty() {
+            group.members = [7, 8].into_iter().map(|steam_id| model::FamilyMember {
+                steam_id, role: model::FamilyRole::Adult, ..Default::default()
+            }).collect();
+        }
         state.apply(&Event::Family { steam_id: 7, result: Ok(model::FamilyStatus {
             role: model::FamilyRole::Adult, family: Some(group.clone()), ..Default::default()
         }) });
@@ -833,6 +869,24 @@ mod tests {
         assert!(!before.confirms_readback(&scoped_book(&owner, &group()), 8));
         saved.shared_dlc[1].name = "changed".into();
         assert!(!before.confirms_readback(&scoped_book(&owner, &saved), 8));
+    }
+
+    #[test]
+    fn w41_copy_confirmation_and_readback_dont_adopt_changed_roster() {
+        let key = std::sync::Arc::new(());
+        let before = scoped_book(&key, &group());
+        let mut changed = group();
+        changed.members = [7, 8, 9].into_iter().map(|steam_id| model::FamilyMember {
+            steam_id, role: model::FamilyRole::Adult, ..Default::default()
+        }).collect();
+        let live = scoped_book(&key, &changed);
+        assert!(before.scope == live.scope && before.copies == live.copies);
+        let mut panel = ready();
+        panel.catalog = Some(before.clone());
+        assert!(panel.confirm(Some(&live), 11, None).is_none());
+        assert!(panel.pending.is_none());
+        changed.preferred = vec![(91, 8)];
+        assert!(!before.confirms_readback(&scoped_book(&key, &changed), 8));
     }
 
     #[test]

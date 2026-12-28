@@ -372,16 +372,19 @@ impl GameEvent {
         };
         let body = parse_bbcode(&e.announcement_body.body);
         let join_runs = |runs: &[(String, bool)]| runs.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join(" ");
+        let join_linked = |runs: &[crate::html::ArticleRun]| runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" ");
         let summary = body
             .iter()
             .find_map(|b| match b {
                 Block::Paragraph(runs) => Some(join_runs(runs)),
+                Block::Linked { kind: crate::html::ArticleTextKind::Paragraph, runs } => Some(join_linked(runs)),
                 _ => None,
             })
             .or_else(|| event_image(&json.localized_summary, language).or_else(|| event_image(&json.localized_subtitle, language)).map(|s| s.trim().to_string()))
             .or_else(|| body.iter().find_map(|b| match b {
                 Block::Bullet(runs) => Some(join_runs(runs)),
                 Block::Heading(h) => Some(h.clone()),
+                Block::Linked { runs, .. } => Some(join_linked(runs)),
                 _ => None,
             }))
             .unwrap_or_default();
@@ -403,38 +406,47 @@ impl GameEvent {
 
 /// Steam BBCode → layout blocks. Handles the tags Steam posts use.
 pub fn parse_bbcode(src: &str) -> Vec<Block> {
-    let src = src
-        .replace("{STEAM_CLAN_LOC_IMAGE}", CLAN_IMAGES)
-        .replace("{STEAM_CLAN_IMAGE}", CLAN_IMAGES);
+    use crate::html::{ArticleLink, ArticleRun, ArticleTextKind, flush_article_runs, push_article_run};
     let mut blocks = Vec::new();
-    let mut runs: Vec<(String, bool)> = Vec::new();
+    let mut runs: Vec<ArticleRun> = Vec::new();
+    let mut link: Option<ArticleLink> = None;
+    let mut url_depth = 0usize;
     let mut bold = 0i32;
     let mut heading = false;
     let mut in_item = false;
     let mut buf = String::new();
 
-    fn push(runs: &mut Vec<(String, bool)>, buf: &mut String, bold: bool) {
+    fn push(runs: &mut Vec<ArticleRun>, buf: &mut String, bold: bool, link: Option<&ArticleLink>) {
         let t = crate::html::text(buf);
         buf.clear();
-        if t.is_empty() {
-            return;
-        }
-        match runs.last_mut() {
-            Some((prev, b)) if *b == bold => {
-                prev.push(' ');
-                prev.push_str(&t);
-            }
-            _ => runs.push((t, bold)),
-        }
+        push_article_run(runs, t, bold, link);
     }
-    fn flush(blocks: &mut Vec<Block>, runs: &mut Vec<(String, bool)>, item: bool) {
-        if !runs.is_empty() {
-            let r = std::mem::take(runs);
-            blocks.push(if item { Block::Bullet(r) } else { Block::Paragraph(r) });
-        }
+    fn flush(blocks: &mut Vec<Block>, runs: &mut Vec<ArticleRun>, item: bool) {
+        flush_article_runs(blocks, runs, if item { ArticleTextKind::Bullet } else { ArticleTextKind::Paragraph });
     }
 
-    let mut rest = src.as_str();
+    // The address must be a literal opening-tag attribute followed by a
+    // definite close in the same inline scope, with no nested URL or block.
+    fn explicit_pair(tag: &str, rest: &str) -> Option<ArticleLink> {
+        let raw = tag.get(3..)?.strip_prefix('=')?;
+        let raw = if let Some(quoted) = raw.strip_prefix('"') {
+            quoted.strip_suffix('"')?
+        } else if let Some(quoted) = raw.strip_prefix('\'') {
+            quoted.strip_suffix('\'')?
+        } else { raw };
+        if raw.contains(['"', '\'', '[', ']']) { return None; }
+        let lower = rest.to_ascii_lowercase();
+        let close = lower.find("[/url]")?;
+        let contents = &lower[..close];
+        if ["[url", "[p", "[/p", "[list", "[/list", "[olist", "[/olist",
+            "[h1", "[h2", "[h3", "[/h1", "[/h2", "[/h3", "[*", "[img", "[previewyoutube",
+            "[quote", "[/quote", "[table", "[/table", "[tr", "[/tr", "[hr"]
+            .iter().any(|tag| contents.contains(*tag))
+        { return None; }
+        ArticleLink::from_explicit(raw)
+    }
+
+    let mut rest = src;
     while let Some(start) = rest.find('[') {
         buf.push_str(&rest[..start]);
         let Some(end) = rest[start..].find(']') else {
@@ -450,38 +462,43 @@ pub fn parse_bbcode(src: &str) -> Vec<Block> {
         rest = after;
         match name.as_str() {
             "b" | "u" => {
-                push(&mut runs, &mut buf, bold > 0);
+                push(&mut runs, &mut buf, bold > 0, link.as_ref());
                 bold = (bold + if closing { -1 } else { 1 }).max(0);
             }
             "h1" | "h2" | "h3" => {
                 if closing {
-                    let t = crate::html::text(&buf);
-                    buf.clear();
-                    if !t.is_empty() {
-                        blocks.push(Block::Heading(t));
-                    }
+                    push(&mut runs, &mut buf, bold > 0, link.as_ref());
+                    flush_article_runs(&mut blocks, &mut runs, ArticleTextKind::Heading);
                     heading = false;
                 } else {
-                    push(&mut runs, &mut buf, bold > 0);
+                    push(&mut runs, &mut buf, bold > 0, link.as_ref());
                     flush(&mut blocks, &mut runs, in_item);
                     heading = true;
                 }
+                link = None;
+                url_depth = 0;
             }
             "p" | "list" | "olist" | "hr" | "quote" | "table" | "tr" if !heading => {
-                push(&mut runs, &mut buf, bold > 0);
+                push(&mut runs, &mut buf, bold > 0, link.as_ref());
                 flush(&mut blocks, &mut runs, in_item);
+                link = None;
+                url_depth = 0;
                 if name == "list" || name == "olist" {
                     in_item = false;
                 }
             }
             "*" => {
-                push(&mut runs, &mut buf, bold > 0);
+                push(&mut runs, &mut buf, bold > 0, link.as_ref());
                 flush(&mut blocks, &mut runs, in_item);
+                link = None;
+                url_depth = 0;
                 in_item = true;
             }
             "img" if !closing => {
-                push(&mut runs, &mut buf, bold > 0);
+                push(&mut runs, &mut buf, bold > 0, link.as_ref());
                 flush(&mut blocks, &mut runs, in_item);
+                link = None;
+                url_depth = 0;
                 // [img src="..."][/img] or [img]url[/img]
                 let url = attr(tag, "src").or_else(|| {
                     let close = rest.to_ascii_lowercase().find("[/img]")?;
@@ -489,13 +506,17 @@ pub fn parse_bbcode(src: &str) -> Vec<Block> {
                     rest = &rest[close + 6..];
                     Some(u)
                 });
-                if let Some(u) = url.and_then(|u| crate::html::valid_http_url(&u)) {
+                if let Some(u) = url.and_then(|u| crate::html::valid_http_url(&u
+                    .replace("{STEAM_CLAN_LOC_IMAGE}", CLAN_IMAGES)
+                    .replace("{STEAM_CLAN_IMAGE}", CLAN_IMAGES))) {
                     blocks.push(Block::Image(u));
                 }
             }
             "previewyoutube" if !closing => {
-                push(&mut runs, &mut buf, bold > 0);
+                push(&mut runs, &mut buf, bold > 0, link.as_ref());
                 flush(&mut blocks, &mut runs, in_item);
+                link = None;
+                url_depth = 0;
                 if let Some(v) = tag.split('=').nth(1) {
                     let id = v.trim_matches('"').split(';').next().unwrap_or_default();
                     if let Some(id) = crate::html::valid_youtube_id(id) {
@@ -504,19 +525,27 @@ pub fn parse_bbcode(src: &str) -> Vec<Block> {
                 }
             }
             "url" if !closing => {
-                // Keep the link text; the URL itself isn't shown inline.
+                if url_depth == 0 && let Some(target) = explicit_pair(tag, rest) {
+                    push(&mut runs, &mut buf, bold > 0, None);
+                    link = Some(target);
+                }
+                url_depth = url_depth.saturating_add(1);
+            }
+            "url" if closing && tag.eq_ignore_ascii_case("/url") => {
+                if link.is_some() {
+                    push(&mut runs, &mut buf, bold > 0, link.as_ref());
+                    link = None;
+                }
+                url_depth = url_depth.saturating_sub(1);
             }
             _ => {}
         }
     }
     buf.push_str(rest);
+    push(&mut runs, &mut buf, bold > 0, link.as_ref());
     if heading {
-        let t = crate::html::text(&buf);
-        if !t.is_empty() {
-            blocks.push(Block::Heading(t));
-        }
+        flush_article_runs(&mut blocks, &mut runs, ArticleTextKind::Heading);
     } else {
-        push(&mut runs, &mut buf, bold > 0);
         flush(&mut blocks, &mut runs, in_item);
     }
     blocks
@@ -721,6 +750,39 @@ mod tests {
             assert_eq!(read.events[2].title,"public");
         }
         assert!(parse_events(&json!({"events":[payload["events"][0].clone()]}),0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn w41_explicit_article_targets_keep_styled_text_and_do_not_infer_addresses() {
+        use crate::html::{ArticleTextKind, ArticleLink};
+        let target = "https://example.invalid/guide?q=1&part=2";
+        let long = "中文章节".repeat(90);
+        let blocks = parse_bbcode(&format!("[p]前文 [URL='{target}'][b]{long}[/b] 尾部[/URL] 后文[/p]"));
+        let [Block::Linked { kind, runs }] = blocks.as_slice() else { panic!("expected linked paragraph") };
+        assert_eq!(*kind, ArticleTextKind::Paragraph);
+        assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            ["前文", long.as_str(), "尾部", "后文"]);
+        assert_eq!(runs.iter().map(|r| r.bold).collect::<Vec<_>>(), [false, true, false, false]);
+        assert!(runs[0].link.is_none() && runs[3].link.is_none());
+        assert_eq!(runs[1].link.as_ref().map(ArticleLink::as_str), Some(target));
+        assert_eq!(runs[2].link.as_ref().map(ArticleLink::as_str), Some(target));
+
+        for source in [
+            "[url]https://example.invalid/not-an-explicit-target[/url]",
+            "[url=file:///fixture]caption[/url]",
+            "[url=https://user@example.invalid]caption[/url]",
+            "[url=https://example.invalid]unclosed",
+            "[url=https://example.invalid]outer[url=https://other.invalid]inner[/url][/url]",
+            "[url={STEAM_CLAN_IMAGE}/1/a.png]caption[/url]",
+            "[url=https://example.invalid][p]cross-block[/p][/url]",
+        ] {
+            let blocks = parse_bbcode(source);
+            assert!(!blocks.iter().any(|b| matches!(b, Block::Linked { .. })), "{source}");
+            assert!(!blocks.is_empty(), "{source}");
+        }
+        let h = parse_bbcode("[h2][url=\"https://example.invalid/h\"][b]标题[/b][/url][/h2][list][*][url=https://example.invalid/b]项目[/url][/list]");
+        assert!(matches!(&h[0], Block::Linked { kind: ArticleTextKind::Heading, runs } if runs[0].text == "标题"));
+        assert!(matches!(&h[1], Block::Linked { kind: ArticleTextKind::Bullet, runs } if runs[0].text == "项目"));
     }
 
     #[test]

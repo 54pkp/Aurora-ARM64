@@ -93,18 +93,16 @@ pub(super) fn family_readout_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui
         bp.settings.family_readout.revoke();
         return vec![Row::Info { label: t!("Family data").into(), value: t!("Unavailable").into() }];
     }
-    let account = family_action_session(&f.app.state);
+    let origin = SettingsOrigin::capture(bp);
+    let account = family_action_session(&f.app.state)
+        .filter(|_| origin.same_visit(bp, &f.app.state, f.app.demo));
     if account.is_none() {
         bp.settings.family_readout.revoke();
     }
     if bp.in_game() {
         return bp.settings.family_readout.rows(ctx, &f.app.state, now);
     }
-    let origin = SettingsOrigin::capture(bp);
-    let account = account.filter(|_| origin.same_visit(bp, &f.app.state, f.app.demo));
-    if account.is_none() {
-        bp.settings.family_readout.revoke();
-    } else if bp.settings.family_readout.begin_refresh(&f.app.state, now, false) {
+    if account.is_some() && bp.settings.family_readout.begin_refresh(&f.app.state, now, false) {
         f.app.client.send(Command::LoadFamily { language: i18n::language().steam_name().to_owned() });
     }
     let mut rows = bp.settings.family_readout.rows(ctx, &f.app.state, now);
