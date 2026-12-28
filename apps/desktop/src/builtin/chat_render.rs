@@ -83,8 +83,11 @@ pub(crate) fn chat_token_len(s: &str) -> Option<usize> {
 /// Steam's explicit U+02D0 delimiter is unambiguous even when a sender puts
 /// it directly after an ASCII word. Never reinterpret a code span or a link.
 pub(crate) fn chat_pieces(text: &str) -> Vec<ui::steam_text::Piece> {
+    chat_token_pieces(text, ui::steam_text::parse(text, ui::steam_text::Mode::Chat))
+}
+
+fn chat_token_pieces(text: &str, parsed: Vec<ui::steam_text::Piece>) -> Vec<ui::steam_text::Piece> {
     use ui::steam_text::Piece;
-    let parsed = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
     if !text.contains('ː') { return parsed; }
     let mut out = Vec::with_capacity(parsed.len());
     for piece in parsed {
@@ -136,7 +139,9 @@ pub fn copy_text(text: &str, media: &[ChatMedia]) -> String {
     } else {
         media
             .iter()
-            .map(|m| m.url.as_str())
+            .map(|m| if m.kind == ChatMediaKind::Sticker {
+                format!("[{}]", model::chat::received_sticker_key(m).unwrap_or("sticker"))
+            } else { m.url.clone() })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -172,6 +177,7 @@ pub fn toast_preview(text: &str, media: &[ChatMedia]) -> String {
         return match m.kind {
             ChatMediaKind::Image => t!("[Image]").to_string(),
             ChatMediaKind::Video => t!("[Video]").to_string(),
+            ChatMediaKind::Sticker => format!("[{}]", model::chat::received_sticker_key(m).unwrap_or("sticker")),
             ChatMediaKind::Link => m
                 .label
                 .as_deref()
@@ -195,7 +201,7 @@ pub fn collect_urls(text: &str, media: &[ChatMedia]) -> Vec<String> {
         }
     }
     for m in media {
-        if links::validate_http_url(&m.url).is_some() && !urls.contains(&m.url) {
+        if m.kind != ChatMediaKind::Sticker && links::validate_http_url(&m.url).is_some() && !urls.contains(&m.url) {
             urls.push(m.url.clone());
             if urls.len() >= 4 {
                 return urls;
@@ -248,7 +254,7 @@ pub fn render_message_text(
     _media: &[ChatMedia],
     text_color: Color32,
 ) -> egui::Response {
-    let pieces = chat_pieces(text);
+    let pieces = chat_token_pieces(text, ui::steam_text::parse_received_text(text));
     if ui::steam_text::has_inline_media(&pieces) {
         let mut clicked = None;
         let inner = ui.scope(|ui| {
@@ -396,6 +402,11 @@ pub fn render_media(ui: &mut Ui, t: &Theme, text: &str, media: &[ChatMedia]) {
             continue;
         }
         match m.kind {
+            // Legacy desktop callers lack a preview-policy ticket; retain the model text instead.
+            ChatMediaKind::Sticker => {},
+            // Older caches may have classified a user-provided sticker URL as
+            // an Image. Do not let that stale classification enter HTTP/lightbox.
+            ChatMediaKind::Image if model::chat::is_sticker_resource_url(&m.url) => {},
             ChatMediaKind::Image => {
                 ui.add_space(4.0);
                 if m.trusted || revealed.contains(&m.url) {

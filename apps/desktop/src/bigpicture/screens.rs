@@ -20239,6 +20239,72 @@ fn chat_layout_stamp(now: u64, tz: i64, lang: i18n::Lang, scale: f32, wrap: f32,
     (chat_history::unix_day_number(now, tz), tz, lang.code(), scale.to_bits(), wrap.to_bits(), pixels.to_bits())
 }
 
+// One transient projection per row; no reusable media grant or persisted UI
+// token. Measure and paint only the same checked attachments, never labels.
+#[derive(Default)]
+struct ChatStickerRow(Vec<String>);
+
+impl ChatStickerRow {
+    fn scoped(target: ChatTarget, record: ChatTarget, owner: model::SteamId, from: model::SteamId,
+        allowed: bool, media: &[model::ChatMedia]) -> Self {
+        if !allowed || owner == 0 || from == 0 || from == owner || target != record { return Self::default(); }
+        match target {
+            ChatTarget::Friend(peer) if peer == from => {},
+            ChatTarget::Group(group, room) if group != 0 && room != 0 => {},
+            _ => return Self::default(),
+        }
+        Self(media.iter().take(8).filter_map(model::chat::received_sticker_key).map(str::to_owned).collect())
+    }
+    fn body<'a>(&self, text: &'a str) -> &'a str {
+        // Standalone sticker already has an accessible short fallback painted
+        // in its media box. A mixed message keeps all its literal prose.
+        if let [key] = &self.0[..]
+            && text.strip_prefix('[').and_then(|x| x.strip_suffix(']')) == Some(key.as_str()) { "" } else { text }
+    }
+    fn geometry(&self, wrap: f32, scale: f32) -> (f32, f32, f32) {
+        if self.0.is_empty() { return (0.0, 0.0, 0.0); }
+        let side = (128.0 * scale).min(wrap.max(1.0));
+        let gap = 6.0 * scale;
+        let n = self.0.len() as f32;
+        (side, gap, side * n + gap * (n - 1.0))
+    }
+}
+
+#[cfg(test)]
+mod received_sticker_row_tests {
+    use super::*;
+
+    #[test]
+    fn actual_message_media_is_never_borrowed_across_conversations_or_policy() {
+        let p = model::chat::parse_message("[sticker type=Fixture_A][/sticker]");
+        let dm = ChatTarget::Friend(22);
+        let group = ChatTarget::Group(33, 44);
+        let row = |target, record, who, enabled| ChatStickerRow::scoped(target, record, 11, who, enabled, &p.media);
+        let direct = row(dm, dm, 22, true);
+        assert_eq!(direct.0.as_slice(), &["Fixture_A"]);
+        assert_eq!(direct.body(&p.text), "");
+        assert_eq!(direct.body("real prose [Fixture_A]"), "real prose [Fixture_A]");
+        assert!(!row(group, group, 55, true).0.is_empty());
+        for denied in [row(dm, dm, 55, true), row(dm, group, 22, true),
+            row(group, ChatTarget::Group(33, 45), 55, true), row(group, group, 11, true),
+            row(group, group, 0, true), row(dm, dm, 22, false)] {
+            assert!(denied.0.is_empty());
+            assert_eq!(denied.body(&p.text), "[Fixture_A]");
+            assert_eq!(denied.geometry(24.0, 1.0), (0.0, 0.0, 0.0));
+        }
+        let plain = model::chat::parse_message("[Fixture_A] https://example.invalid/sticker/Fixture_A");
+        assert!(ChatStickerRow::scoped(dm, dm, 11, 22, true, &plain.media).0.is_empty());
+    }
+
+    #[test]
+    fn sticker_stack_reserves_its_actual_narrow_rects_without_inflating_plain_text() {
+        let two = ChatStickerRow(vec!["A".into(), "B".into()]);
+        assert_eq!(two.geometry(31.0, 1.0), (31.0, 6.0, 68.0));
+        assert_eq!(two.geometry(700.0, 1.0), (128.0, 6.0, 262.0));
+        assert_eq!(ChatStickerRow::default().geometry(31.0, 1.0), (0.0, 0.0, 0.0));
+    }
+}
+
 fn chat_row_gaps(is_group: bool, meta: chat_history::BubbleGroupMeta, has_day: bool, scale: f32) -> (f32, f32, f32) {
     let day = if has_day { 34.0 } else { 0.0 };
     let sender = if is_group && meta.show_sender { 22.0 } else { 0.0 };
@@ -21012,8 +21078,18 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         && !bp.chat_keys && !bp.chat_emoticon_picker && bp.chat_visible(target, ui.ctx())
         && super::handoff::focused(ui.ctx()) && ui.opacity() >= 0.99;
     let mut group_invite_ui = chat_invites::GroupInviteUi::begin(bp, ui, f, target, invite_active);
+    // Login identity, visibility and preview policy must still hold in THIS frame.
+    // Offline/no identity keeps the parsed short name; never acquires fresh bytes.
+    let sticker_previews = !private_invite && !f.app.demo && !f.app.exiting && me != 0
+        && f.app.state.phase == client::state::Phase::LoggedIn && f.app.qam_identity_epochs().0 != 0
+        && chat_interactive && bp.chat_visible(target, ui.ctx()) && ui.opacity() >= 0.99
+        && match target {
+            ChatTarget::Friend(peer) => f.app.state.friends.get(&peer) == Some(&model::Relationship::Friend),
+            ChatTarget::Group(group, room) => f.app.state.chat_groups.get(&group)
+                .is_some_and(|g| g.id == group && g.channel(room).is_some_and(|c| !c.voice_allowed)),
+        };
     let project_message = |index, from, time, ordinal, raw: &str, game: Option<&model::GameInvite>,
-        group: Option<&model::GroupInviteRef>, valid_origin: bool| {
+        group: Option<&model::GroupInviteRef>, valid_origin: bool, record: ChatTarget, media: &[model::ChatMedia]| {
         let ticket = if valid_origin { group_invite_ui.ticket(target, from, time, ordinal, index, raw, group) } else { None };
         let mut text = chat_invites::group_body(&f.app.state, raw, game, group, private_invite);
         let phase = if !private_invite && let Some(ticket) = &ticket {
@@ -21022,16 +21098,20 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             text.push_str(&label);
             phase
         } else { 0 };
-        (from, time, text, game.is_some() || group.is_some(), ticket, phase, index, group.is_some())
+        let sticker = ChatStickerRow::scoped(target, record, me, from, sticker_previews && valid_origin
+            && game.is_none() && group.is_none() && !matches!(f.app.state.friends.get(&from),
+                Some(model::Relationship::Blocked | model::Relationship::Ignored)), media);
+        (from, time, text, game.is_some() || group.is_some(), ticket, phase, index, group.is_some(), sticker)
     };
     let messages: Vec<_> = match target {
         ChatTarget::Friend(id) => f.app.state.chats.get(&id).into_iter().flatten().enumerate()
             .map(|(index, m)| project_message(index, m.from, m.time, 0, &m.text, m.invite.as_ref(),
-                m.group_invite.as_ref(), m.friend == id)).collect(),
+                m.group_invite.as_ref(), m.friend == id, ChatTarget::Friend(m.friend), &m.media)).collect(),
         ChatTarget::Group(group, room) => f.app.state.group_messages.get(&(group, room)).into_iter().flatten()
             .enumerate().filter(|(_, m)| chat_invites::visible(m))
             .map(|(index, m)| project_message(index, m.from, m.time, m.ordinal, &m.text, m.invite.as_ref(),
-                m.group_invite.as_ref(), m.group_id == group && m.chat_id == room && m.server_msg.is_none()))
+                m.group_invite.as_ref(), m.group_id == group && m.chat_id == room && m.server_msg.is_none(),
+                ChatTarget::Group(m.group_id, m.chat_id), &m.media))
             .collect(),
     };
     let hist = shelf_hit(chat_interactive, || {
@@ -21071,6 +21151,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     }
     let pad = 22.0 * s;
     let wrap = (area.width() * 0.68).max(200.0 * s);
+    let sticker_wrap = wrap.min((area.width() - 2.0 * pad - 36.0 * s).max(1.0));
     let wrap_tenths = (wrap * 10.0).round() as i32;
     let font_tenths = (22.0 * s * 10.0).round() as i32;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -21084,7 +21165,9 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (me, steam_skin, bubble_fg.to_array(), chat_layout_stamp(now, tz, lang, s, wrap, ui.ctx().pixels_per_point())).hash(&mut h);
         messages.len().hash(&mut h);
-        for (from, time, text, _, ticket, phase, index, structured) in &messages {
+        sticker_wrap.to_bits().hash(&mut h);
+        for (from, time, text, _, ticket, phase, index, structured, sticker) in &messages {
+            sticker.0.hash(&mut h);
             from.hash(&mut h);
             time.hash(&mut h);
             text.hash(&mut h);
@@ -21115,17 +21198,25 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let body = w::font(22.0 * s);
         let mut laid = Vec::with_capacity(messages.len());
         let mut total = pad;
-        for ((from, time, text, _, _, _, _, _), (meta, separator)) in messages.iter().zip(rows.iter()) {
+        for ((from, time, text, _, _, _, _, _, sticker), (meta, separator)) in messages.iter().zip(rows.iter()) {
             let (day_h, sender_h, footer_h) = chat_row_gaps(is_group, *meta, separator.is_some(), s);
             total += day_h + sender_h;
-            let job = chat_history::transcript_layout_job(text, body.clone(), bubble_fg, wrap);
+            let display = sticker.body(text);
+            let row_wrap = if sticker.0.is_empty() { wrap } else { sticker_wrap };
+            let job = chat_history::transcript_layout_job(display, body.clone(), bubble_fg, row_wrap);
             let g = ui.fonts_mut(|fonts| fonts.layout_job(job));
-            let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
-            let mut size = g.size() + vec2(36.0 * s, 24.0 * s);
+            let pieces = ui::steam_text::parse_received_text(display);
+            let mut size = if display.is_empty() && !sticker.0.is_empty() { egui::Vec2::ZERO } else { g.size() }
+                + vec2(36.0 * s, 24.0 * s);
             if chat_emoticons::has_preview_media(&pieces) {
-                let min_size = chat_emoticons::media_bubble_min_size(&pieces, 22.0 * s, s, wrap);
+                let min_size = chat_emoticons::media_bubble_min_size(&pieces, 22.0 * s, s, row_wrap);
                 size.x = size.x.max(min_size.x);
                 size.y = size.y.max(min_size.y);
+            }
+            if !sticker.0.is_empty() {
+                let (side, gap, stack) = sticker.geometry(sticker_wrap, s);
+                size.x = size.x.max(side + 36.0 * s).min(row_wrap + 36.0 * s);
+                size.y += stack + if display.is_empty() { 0.0 } else { gap };
             }
             laid.push((total, size, *from == me, g, *time));
             total += size.y + footer_h;
@@ -21173,7 +21264,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     // The scroll target may reach the bottom before the animated viewport does.
     let visible = connected && !f.app.demo && ui.opacity() >= 0.99 && edges.1 && bp.chat_visible(target, ui.ctx())
         && f.app.state.phase == client::state::Phase::LoggedIn;
-    let tail = messages.last().map(|(_, time, _, _, _, _, _, _)| *time);
+    let tail = messages.last().map(|m| m.1);
     // Match the exact laid tail (not another same-second row or merely the
     // scroll target). A private hidden invite is not evidence of its body read.
     let tail_row_visible = bp.chat_layout_cache.as_ref().and_then(|cache| cache.laid.last())
@@ -21247,7 +21338,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     // Borrow cache temporarily without cloning the entire layout vector.
     let cache = bp.chat_layout_cache.take();
     if let Some(cache) = cache {
-        for (((at, size, mine, g, time), (from, _, text, invited, group_ticket, phase, _, group_structured)), (meta, separator)) in
+        for (((at, size, mine, g, time), (from, _, text, invited, group_ticket, phase, _, group_structured, sticker)), (meta, separator)) in
             cache.laid.iter().zip(&messages).zip(rows.iter())
         {
             let (at, size, mine, time) = (*at, *size, *mine, *time);
@@ -21270,7 +21361,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             let link = if *invited { None } else { text.split_whitespace().find_map(|word| {
                 crate::builtin::hub::route(word.trim_matches(|ch| matches!(ch, '(' | ')' | '<' | '>' | ',' | '.')))
             }) };
-            let pieces = ui::steam_text::parse(text, ui::steam_text::Mode::Chat);
+            let display = sticker.body(text);
+            let pieces = ui::steam_text::parse_received_text(display);
             let external_url = if *invited {
                 None
             } else {
@@ -21357,10 +21449,15 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                     egui::StrokeKind::Inside,
                 );
             }
+            let inner = bubble.shrink2(vec2(18.0 * s, 12.0 * s));
+            let (side, gap, stack) = sticker.geometry(sticker_wrap, s);
+            let mut text_rect = inner;
+            if stack > 0.0 { text_rect.max.y = (inner.bottom() - stack - gap).max(inner.top()); }
             if !*group_structured && ui::steam_text::has_rich_content(&pieces) {
-                let inner = bubble.shrink2(vec2(18.0 * s, 12.0 * s));
+                let inner = text_rect;
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
-                child.set_clip_rect(child.clip_rect().intersect(area.shrink(2.0)));
+                let outer = child.clip_rect().intersect(area.shrink(2.0));
+                child.set_clip_rect(if stack > 0.0 { outer.intersect(inner) } else { outer });
                 if !chat_interactive {
                     child.disable();
                 }
@@ -21373,8 +21470,21 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                         ui.ctx().request_repaint();
                     }
                 }
-            } else {
-                clip.galley(bubble.min + vec2(18.0 * s, 12.0 * s), g.clone(), bubble_fg);
+            } else if !display.is_empty() {
+                if stack > 0.0 {
+                    clip.with_clip_rect(clip.clip_rect().intersect(text_rect)).galley(inner.min, g.clone(), bubble_fg);
+                } else {
+                    clip.galley(inner.min, g.clone(), bubble_fg);
+                }
+            }
+            if stack > 0.0 {
+                let mut media_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+                media_ui.set_clip_rect(ui.clip_rect().intersect(area.shrink(2.0)).intersect(inner));
+                for (i, key) in sticker.0.iter().enumerate() {
+                    let y = inner.bottom() - stack + i as f32 * (side + gap);
+                    let frame = Rect::from_min_size(pos2(inner.left(), y), vec2(side, side));
+                    ui::steam_text::paint_received_sticker(&media_ui, frame, key, 22.0 * s, bubble_fg);
+                }
             }
             let (anchor, align) = if mine { (bubble.right_bottom() + vec2(-4.0 * s, 4.0 * s), Align2::RIGHT_TOP) } else { (bubble.left_bottom() + vec2(4.0 * s, 4.0 * s), Align2::LEFT_TOP) };
             if meta.show_timestamp && time != 0 {
