@@ -1264,22 +1264,71 @@ fn device_calibration_edit(bp: &BigPicture, f: &mut Frame, ctx: &egui::Context,
     ctx.request_repaint();
 }
 
+// The same backend accepts continuous fractions (including per-game layout
+// raw values), not only the coarse 5% Settings grid. Read back the actual
+// observed value; direction steps to the neighbouring grid point rather than
+// rounding first and hiding a still-available endpoint.
+fn deadzone_readback(value: f32) -> Option<String> {
+    if !value.is_finite() || !(0.0..=0.5).contains(&value) {
+        return None;
+    }
+    let percent = format!("{:.3}", value * 100.0);
+    Some(format!("{}%", percent.trim_end_matches('0').trim_end_matches('.')))
+}
+
+fn deadzone_step(value: f32, delta: i32) -> Option<f32> {
+    if !value.is_finite() || !(0.0..=0.5).contains(&value) {
+        return None;
+    }
+    if delta == 0 { return Some(value); }
+    if value == 0.5 && delta > 1 { return Some(0.0); }
+    let scaled = value * 20.0;
+    // Avoid floating representation noise on values already on the grid.
+    let nearest = scaled.round();
+    let scaled = if (scaled - nearest).abs() < 1e-5 { nearest } else { scaled };
+    let next = if delta < 0 { scaled.ceil() - 1.0 } else { scaled.floor() + 1.0 };
+    Some(next.clamp(0.0, 10.0) / 20.0)
+}
+
+#[cfg(test)]
+#[test]
+fn w48_continuous_deadzone_readback_and_endpoints_are_not_rounded_to_the_grid() {
+    assert_eq!(deadzone_readback(0.024).as_deref(), Some("2.4%"));
+    assert_eq!(deadzone_readback(0.49).as_deref(), Some("49%"));
+    assert_eq!(deadzone_readback(0.15).as_deref(), Some("15%"));
+    assert_eq!(deadzone_readback(0.5).as_deref(), Some("50%"));
+    assert_eq!(deadzone_readback(0.0).as_deref(), Some("0%"));
+    assert_eq!(deadzone_readback(f32::NAN), None);
+    assert_eq!(deadzone_step(0.024, -1), Some(0.0));
+    assert_eq!(deadzone_step(0.024, 1), Some(0.05));
+    assert_eq!(deadzone_step(0.49, 1), Some(0.5));
+    assert_eq!(deadzone_step(0.49, -1), Some(0.45));
+    assert_eq!(deadzone_step(0.15, -1), Some(0.10));
+    assert_eq!(deadzone_step(0.15, 1), Some(0.20));
+    assert_eq!(deadzone_step(0.5, 2), Some(0.0));
+    assert_eq!(deadzone_step(f32::INFINITY, 1), None);
+}
+
 fn device_deadzone_row(key: &str, label: &str, owner: &DeviceDetailVisit,
     target: &LocalCalibrationTarget, shown: client::PadCalibration,
     shown_override: Option<client::PadCalibration>, field: fn(&mut client::PadCalibration) -> &mut f32,
 ) -> Row {
     let mut read = shown;
-    let cur = (*field(&mut read) * 20.0).round().clamp(0.0,10.0) as usize;
+    let cur = *field(&mut read);
+    let Some(readback) = deadzone_readback(cur) else {
+        return Row::Info { label: label.into(), value: t!("Unavailable").into() };
+    };
     let owner = owner.clone();
     let target = target.clone();
-    choice(key,label,t!("Left/Right adjusts by 5% (0%–50%)."),format!("{}%",cur*5),cur==0,cur==10,
+    choice(key,label,t!("Left/Right adjusts by 5% (0%–50%)."),readback,cur==0.0,cur==0.5,
         step_act(move |bp,f,ctx,delta| {
             device_calibration_edit(bp,f,ctx,&owner,&target,shown,shown_override,|next| {
                 let mut cal = shown;
                 let v = field(&mut cal);
-                let old = (*v * 20.0).round().clamp(0.0,10.0) as usize;
-                *v = step_index(11,old,delta,delta>1) as f32 / 20.0;
-                next.set_device_calibration(target.key.clone(),cal);
+                if let Some(value) = deadzone_step(*v, delta) {
+                    *v = value;
+                    next.set_device_calibration(target.key.clone(),cal);
+                }
             });
         }))
 }
@@ -1352,21 +1401,22 @@ pub(super) fn controller_toggle(key: &str, label: &str, value: bool, field: fn(&
 }
 
 pub(super) fn deadzone(key: &str, label: &str, value: f32, field: fn(&mut client::PadCalibration) -> &mut f32) -> Row {
-    let cur = (value * 20.0).round().clamp(0.0, 10.0) as usize;
+    let Some(readback) = deadzone_readback(value) else {
+        return Row::Info { label: label.into(), value: t!("Unavailable").into() };
+    };
     choice(
         key,
         label,
         t!("Left/Right adjusts by 5% (0%–50%)."),
-        format!("{}%", cur * 5),
-        cur == 0,
-        cur == 10,
+        readback,
+        value == 0.0,
+        value == 0.5,
         step_act(move |_, f, ctx, delta| {
             let before = client::controller_settings();
             let mut settings = before.clone();
             let v = field(&mut settings.calibration);
-            let now = (*v * 20.0).round().clamp(0.0, 10.0) as usize;
-            let next = step_index(11, now, delta, delta > 1);
-            *v = next as f32 / 20.0;
+            let Some(next) = deadzone_step(*v, delta) else { return; };
+            *v = next;
             commit_controller_row(f, ctx, &before, settings, || true);
         }),
     )
