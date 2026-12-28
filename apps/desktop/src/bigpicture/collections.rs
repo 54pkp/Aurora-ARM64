@@ -1,5 +1,5 @@
 //! Aurora-only groups, separate from the Steam collection merge.
-use super::screens::library_search::{copy_titles, usable_title};
+use super::screens::library_search::{copy_titles, usable_title, LibraryFilterState, LibraryInstallScope, SteamOsFilter};
 use super::steam_skin::SpPalette;
 use super::steam_ui::modals::zoo;
 use super::{BigPicture, Frame, Page, screens::{compact_row, heading}};
@@ -120,7 +120,7 @@ struct MembershipTarget {
 impl MembershipTarget {
     fn confirmed_edit(self, live: MembershipVisit, shelf: &Shelf) -> Option<Edit<'static>> {
         if self.visit != live || live.owner == 0 || live.login == 0 || live.app == 0
-            || self.generation != shelf.generation() || shelf.title_rule(self.key).is_some()
+            || self.generation != shelf.generation() || shelf.title_rule(self.key).is_some() || shelf.facet_rule(self.key).is_some()
         {
             return None;
         }
@@ -382,6 +382,9 @@ impl Local {
         if let Some(shelf) = &self.shelf {
             for (i, _) in shelf.groups().iter().enumerate() {
                 let id = shelf.id(i);
+                // This compatibility list has no current catalog. Never
+                // publish an empty membership cache as observed membership.
+                if shelf.facet_rule(id).is_some() { continue; }
                 groups.push((self.key(id), shelf.native_member_ids(id).unwrap_or_default()));
             }
         }
@@ -395,7 +398,16 @@ impl Local {
         if owner == 0 || self.owner != owner || catalog.iter().any(|row| row.owner != owner) { return None; }
         let id = key.rsplit('/').next()?.parse().ok()?;
         if self.key(id) != key { return None; }
-        let members = self.shelf.as_ref()?.members(id).ok()?;
+        let shelf = self.shelf.as_ref()?;
+        if let Some(rule) = shelf.facet_rule(id) {
+            // No write/Steam backfill on open: re-evaluate against this owner's
+            // current catalog. Retained old IDs, titles or counts are not proof.
+            let members = project_catalog(owner, rule, catalog).ok()?;
+            let mut rows: Vec<_> = catalog.iter().filter(|r| members.contains(&r.member)).cloned().collect();
+            rows.sort_by(|a,b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then(a.member.cmp(&b.member)));
+            return Some(CollectionResolution { rows, missing: 0 });
+        }
+        let members = shelf.members(id).ok()?;
         Some(resolve_collection_set(owner, &members, catalog))
     }
 
@@ -414,10 +426,14 @@ impl Local {
             .groups()
             .iter()
             .enumerate()
-            .map(|(i, group)| {
+            .filter_map(|(i, group)| {
                 let key = shelf.id(i);
-                (key, group.name.clone(), shelf.member_count(key).unwrap_or(0),
-                    app != 0 && shelf.native_member_ids(key).is_ok_and(|ids| ids.contains(&app)))
+                // app==0 enumerates identities only: the SteamGameMode index
+                // obtains counts/contents from resolve_members. Per-app manual
+                // membership editors cannot edit or guess a rule's contents.
+                if app != 0 && shelf.facet_rule(key).is_some() { return None; }
+                Some((key, group.name.clone(), shelf.member_count(key).unwrap_or(0),
+                    app != 0 && shelf.native_member_ids(key).is_ok_and(|ids| ids.contains(&app))))
             })
             .collect()
     }
@@ -1207,14 +1223,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         }
 
         for (idx, (key, name, count, member, collage)) in groups.iter().enumerate() {
-            let dynamic = bp.local_groups.shelf.as_ref().is_some_and(|s| s.title_rule(*key).is_some());
+            let facet = bp.local_groups.shelf.as_ref().is_some_and(|s| s.facet_rule(*key).is_some());
+            let dynamic = facet || bp.local_groups.shelf.as_ref().is_some_and(|s| s.title_rule(*key).is_some());
             let slot = idx + 1;
             let col = slot % cols;
             let row_idx = slot / cols;
             let tx = left + col as f32 * (tile_side + gap);
             let ty = y + row_idx as f32 * (tile_side + gap);
             let tile_r = Rect::from_min_size(pos2(tx, ty), vec2(tile_side, tile_side));
-            let count_text = if dynamic { format!("{} · {count}", t!("Dynamic collections")) } else { format!("({count})") };
+            let count_text = if facet { t!("Dynamic collections").to_owned() } else if dynamic { format!("{} · {count}", t!("Dynamic collections")) } else { format!("({count})") };
             let id = item(4, *key);
             let controller = grid_open && bp.focus.controller_press_on(id);
             let tile_hit = paint_steam_collection_tile(
@@ -1320,11 +1337,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 } else {
                     t!("Add to collection")
                 };
-                let dynamic = bp.local_groups.shelf.as_ref().is_some_and(|s| s.title_rule(key).is_some());
+                let facet = bp.local_groups.shelf.as_ref().is_some_and(|s| s.facet_rule(key).is_some());
+                let dynamic = facet || bp.local_groups.shelf.as_ref().is_some_and(|s| s.title_rule(key).is_some());
                 let rule_label = format!("{} · {}", t!("Local"), t!("Dynamic collections"));
                 let rows_spec = [
                     (11u8, toggle_lbl, true, !dynamic),
-                    (12u8, rule_label.as_str(), false, true),
+                    (12u8, rule_label.as_str(), false, !facet),
                     (5u8, t!("Rename local collection"), false, true),
                     (6u8, t!("Delete local collection"), true, true),
                     (0u8, t!("Cancel"), false, true),
@@ -1335,7 +1353,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 let mut intent = None;
                 for (code, label, div_after, enabled) in rows_spec {
                     let rid = item(code, key);
-                    if code == if dynamic { 12 } else { 11 } {
+                    if code == if facet { 5 } else if dynamic { 12 } else { 11 } {
                         bp.preferred = Some(rid);
                     }
                     let r = Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), row_h));
@@ -1374,7 +1392,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             membership = Some(MembershipTarget { visit, key, member: *member, generation });
                             close_opts = true;
                         }
-                        Some(12) if preview_ui_active(ui) => {
+                        Some(12) if !facet && preview_ui_active(ui) => {
                             let draft = bp.local_groups.shelf.as_ref().and_then(|s| s.title_rule(key))
                                 .map(|r| r.query().to_owned()).unwrap_or_default();
                             bp.local_groups.rule_editor = Some(RuleEditor::new(owner, bp.page_focus_epoch, key));
@@ -2379,7 +2397,7 @@ fn draw_create_preview(ui: &mut Ui, focus: &mut super::focus::Focus, input: &mut
 
 /// Only these typed routes may be used by the Collection consumer. The
 /// shortcut key is an ephemeral current catalog route, not its storage ID.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CollectionMemberRoute { Steam(AppId), Shortcut(Id) }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2388,6 +2406,8 @@ pub(crate) struct CollectionCatalogRow {
     pub(crate) member: Member,
     pub(crate) title: String,
     pub(crate) route: CollectionMemberRoute,
+    login: u64,
+    facts: local::FacetFacts,
 }
 
 impl CollectionCatalogRow {
@@ -2434,6 +2454,104 @@ pub(crate) fn resolve_collection_set(owner: SteamId, members: &BTreeSet<Member>,
     CollectionResolution { rows, missing }
 }
 
+/// Convert real library predicates, rejecting rather than dropping filters we
+/// cannot re-evaluate. Sort controls the presentation, never membership.
+pub(crate) fn dynamic_rule(filter: &LibraryFilterState) -> Result<local::FacetRule,Error> {
+    if filter.deck_verified_only || filter.deck_playable_or_verified || filter.controller_full
+        || filter.steamos != SteamOsFilter::All || filter.ready_only || filter.genre_tag.is_some()
+        || filter.extra.played.is_some() { return Err(Error::Stale); }
+    let install = match filter.install_scope {
+        LibraryInstallScope::All => BTreeSet::new(),
+        LibraryInstallScope::InstalledLocal => BTreeSet::from([local::FacetInstall::Local]),
+        LibraryInstallScope::NotInstalled => BTreeSet::from([local::FacetInstall::NotInstalled]),
+        LibraryInstallScope::InstalledRemote => return Err(Error::Stale),
+    };
+    local::FacetRule::new(filter.extra.categories.iter().copied().collect(),install,
+        filter.extra.language.iter().cloned().collect())
+}
+
+/// Supply the current owner's same-login folder result (None until ready).
+/// Remote state is optional evidence, never a request to run Remote Play.
+/// Never attach Steam evidence to a shortcut with the same numeric AppID.
+pub(crate) fn bind_dynamic_install(rows: &mut [CollectionCatalogRow], owner: SteamId,
+    mut read: impl FnMut(AppId) -> (Option<bool>,Option<bool>)) {
+    for row in rows {
+        let (local, remote) = if row.valid(owner) && row.login != 0 {
+            match row.member { Member::Steam(id) => read(id), _ => (None,None) }
+        } else { (None,None) };
+        row.facts.installed_local = local;
+        row.facts.installed_remote = remote;
+    }
+}
+
+fn project_catalog(owner: SteamId, rule: &local::FacetRule, rows: &[CollectionCatalogRow])
+    -> Result<BTreeSet<Member>,Error> {
+    if owner == 0 { return Err(Error::Account); }
+    let login = rows.first().map(|r| r.login);
+    let mut routes = std::collections::HashSet::new();
+    for row in rows {
+        if row.owner != owner { return Err(Error::Account); }
+        if row.login == 0 || Some(row.login) != login || !row.valid(owner) || !routes.insert(row.route)
+            || (matches!(row.member, Member::Steam(_)) && rule.install_unconfirmed(&row.facts)) {
+            return Err(Error::Stale);
+        }
+    }
+    rule.project(owner, rows.iter().map(|r| (&r.member, &r.facts)))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DynamicReview {
+    owner: SteamId,
+    login: u64,
+    generation: u64,
+    name: String,
+    rule: local::FacetRule,
+    members: BTreeSet<Member>,
+}
+impl DynamicReview {
+    pub(crate) fn count(&self) -> usize { self.members.len() }
+}
+
+/// Installation observations are transient, not part of the persisted rule.
+/// Verify the caller's catalog still matches the actual account catalog (typed
+/// identity, route, title and metadata) at each positive boundary.
+fn validate_dynamic_rows(f: &mut Frame, owner: SteamId, supplied: &[CollectionCatalogRow]) -> Result<u64,Error> {
+    if owner == 0 || f.app.demo || super::identity::viewer(&f.app.state) != Some(owner) { return Err(Error::Account); }
+    let login = f.app.state.launch_epoch;
+    if login == 0 { return Err(Error::Account); }
+    let current = collection_catalog(f, owner).ok_or(Error::Stale)?;
+    if current.len() != supplied.len() || !current.iter().zip(supplied).all(|(a,b)|
+        a.owner == owner && b.owner == owner && a.login == login && b.login == login
+        && a.member == b.member && a.route == b.route && a.title == b.title
+        && a.facts.categories == b.facts.categories && a.facts.languages == b.facts.languages) {
+        return Err(Error::Stale);
+    }
+    Ok(login)
+}
+
+pub(crate) fn prepare_dynamic(f: &mut Frame, owner: SteamId, name: &str,
+    filter: &LibraryFilterState, rows: &[CollectionCatalogRow]) -> Result<DynamicReview,Error> {
+    let login = validate_dynamic_rows(f,owner,rows)?;
+    let rule = dynamic_rule(filter)?;
+    let members = project_catalog(owner,&rule,rows)?;
+    let shelf = Shelf::load(owner)?;
+    let generation = shelf.generation();
+    shelf.validate_facet_create(owner,generation,name,&rule)?;
+    Ok(DynamicReview { owner,login,generation,name:name.to_owned(),rule,members })
+}
+
+/// Confirm the prior review with a fresh catalog, fresh install observations,
+/// current login, same members, and the Shelf's existing locked generation CAS.
+pub(crate) fn commit_dynamic(f: &mut Frame, review: &DynamicReview, fresh_rows: &[CollectionCatalogRow])
+    -> Result<local::CreatedCollection,Error> {
+    let owner = review.owner;
+    if validate_dynamic_rows(f,owner,fresh_rows)? != review.login { return Err(Error::Account); }
+    if project_catalog(owner,&review.rule,fresh_rows)? != review.members { return Err(Error::Stale); }
+    let mut shelf = Shelf::load(owner)?;
+    shelf.create_facet(owner,review.generation,&review.name,&review.rule,
+        fresh_rows.iter().map(|r| (&r.member,&r.facts)),&review.members)
+}
+
 pub(crate) fn collection_catalog(f: &mut Frame, owner: SteamId) -> Option<Vec<CollectionCatalogRow>> {
     if f.app.demo || super::identity::viewer(&f.app.state) != Some(owner) { return None; }
     super::screens::with_library(f.app, f.actions, |lib, ctx| {
@@ -2449,6 +2567,8 @@ pub(crate) fn collection_catalog(f: &mut Frame, owner: SteamId) -> Option<Vec<Co
                 || !lib.visible_to_plugins(id) { continue; }
             insert_create_candidate(&mut by_id, CollectionCatalogRow {
                 owner, member: Member::Steam(id), title: app.name.clone(), route: CollectionMemberRoute::Steam(id),
+                login: ctx.state.launch_epoch, facts: local::FacetFacts { categories: app.categories.clone(),
+                    languages: app.supported_languages.clone(), ..Default::default() },
             });
         }
         for row in lib.collection_shortcut_members(owner) {
@@ -2458,6 +2578,7 @@ pub(crate) fn collection_catalog(f: &mut Frame, owner: SteamId) -> Option<Vec<Co
                 if apps.contains_key(&id) { by_id.insert(id, None); }
                 else { insert_create_candidate(&mut by_id, CollectionCatalogRow {
                     owner, member: row.member, title: row.title, route: CollectionMemberRoute::Shortcut(row.key),
+                    login: ctx.state.launch_epoch, facts: Default::default(),
                 }); }
             }
         }
@@ -3538,16 +3659,42 @@ mod tests {
     }
 
     #[test]
+    fn w35_saved_filter_uses_live_typed_rows_and_rejects_partial_filters() {
+        let mut filter=LibraryFilterState::default();
+        assert!(dynamic_rule(&filter).is_err());
+        filter.extra.categories=vec![2,3];
+        filter.extra.language=Some("schinese".into());
+        filter.install_scope=LibraryInstallScope::InstalledLocal;
+        let rule=dynamic_rule(&filter).unwrap();
+        let mk=|id,cat,lang:&str| CollectionCatalogRow { owner:41,login:4,
+            member:Member::Steam(id),title:format!("Game {id}"), route:CollectionMemberRoute::Steam(id),
+            facts:local::FacetFacts {categories:vec![cat],languages:vec![lang.into()],..Default::default()} };
+        let mut rows=vec![mk(7,2,"schinese"),mk(8,3,"english"),mk(9,3,"japanese")];
+        assert!(project_catalog(41,&rule,&rows).is_err()); // no FolderCheck receipt
+        bind_dynamic_install(&mut rows,41,|_|(Some(true),None));
+        assert_eq!(project_catalog(41,&rule,&rows).unwrap(),[Member::Steam(7)].into());
+        rows[2].facts.languages=vec!["schinese".into()];
+        bind_dynamic_install(&mut rows,41,|id|(Some(id!=7),None));
+        assert_eq!(project_catalog(41,&rule,&rows).unwrap(),[Member::Steam(9)].into());
+        assert_eq!(project_catalog(42,&rule,&rows),Err(Error::Account));
+        rows[2].login=5;
+        assert_eq!(project_catalog(41,&rule,&rows),Err(Error::Stale));
+        filter.ready_only=true;
+        assert!(dynamic_rule(&filter).is_err());
+        filter.ready_only=false;filter.install_scope=LibraryInstallScope::InstalledRemote;
+        assert!(dynamic_rule(&filter).is_err());
+    }
+    #[test]
     fn w29_collection_resolver_never_falls_back_to_reused_number_or_title() {
         use client::collections::local::ShortcutSource;
         let old = Member::Shortcut { owner: 41, app_id: 77, source: ShortcutSource::Plugin, entity: "a".repeat(64) };
         let replacement = Member::Shortcut { owner: 41, app_id: 77, source: ShortcutSource::Plugin, entity: "b".repeat(64) };
-        let make = |member, owner, key| CollectionCatalogRow { owner, member,
+        let make = |member, owner, key| CollectionCatalogRow { owner, member, login: 1, facts: Default::default(),
             title: "Same title".into(), route: CollectionMemberRoute::Shortcut(Id::new(key)) };
         let original = make(old.clone(), 41, "old");
         let reused = make(replacement, 41, "new");
         let changed_key = make(old.clone(), 41, "same-entity-new-target");
-        let steam = CollectionCatalogRow { owner: 41, member: Member::Steam(77),
+        let steam = CollectionCatalogRow { owner: 41, login: 1, facts: Default::default(), member: Member::Steam(77),
             title: "Same title".into(), route: CollectionMemberRoute::Steam(77) };
         assert_eq!(resolve_collection_member(41, &old, &[original.clone()]), Some(original.clone()));
         assert_eq!(resolve_collection_member(41, &old, &[changed_key.clone()]), Some(changed_key.clone()));
@@ -3570,8 +3717,8 @@ mod tests {
 
     #[test]
     fn w09_create_selection_rejects_wrong_visit_reused_id_and_empty() {
-        let owned = CollectionCatalogRow { owner: 41, member: Member::Steam(7), title: "Example title".into(), route: CollectionMemberRoute::Steam(7) };
-        let shortcut = CollectionCatalogRow { owner: 41, member: Member::Shortcut { owner: 41, app_id: 7,
+        let owned = CollectionCatalogRow { owner: 41, login: 1, facts: Default::default(), member: Member::Steam(7), title: "Example title".into(), route: CollectionMemberRoute::Steam(7) };
+        let shortcut = CollectionCatalogRow { owner: 41, login: 1, facts: Default::default(), member: Member::Shortcut { owner: 41, app_id: 7,
             source: local::ShortcutSource::UserImport, entity: "a".repeat(64) }, title: "Other source".into(), route: CollectionMemberRoute::Shortcut(Id::new("other")) };
         let mut editor = AccountCreateEditor::new(41, 99);
         assert!(editor.bound(41, 99));

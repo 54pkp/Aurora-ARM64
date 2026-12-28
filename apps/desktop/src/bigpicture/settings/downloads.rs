@@ -3277,6 +3277,54 @@ mod volume_snapshot_tests {
     }
 
     #[test]
+    fn w35_storage_details_header_scale_and_back_keep_both_volume_tickets() {
+        use super::super::super::steam_ui::settings_paint;
+        let now = Instant::now();
+        let roots = [PathBuf::from("/fixture/internal"), PathBuf::from("/fixture/removable")];
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 640.0));
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(STORAGE, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.settings.storage_cache = Some((now, roots.iter().map(|r| entry(r)).collect(), 0));
+        let v = 1.25;
+        for pct in [100_u8, 125, 150] {
+            settings_paint::publish_native_text_scale(&ctx, pct);
+            for (index, root) in roots.iter().enumerate() {
+                let selection = storage_details::ReadOnlyLibrarySelection::from_visible_row(now, root);
+                let pos = 22.0 + 10.0 * index as f32;
+                let old_target = pos + 12.0;
+                bp.settings.last_row_index = Some(index);
+                let scroll = bp.scroller("rows");
+                scroll.pos = pos;
+                scroll.target = old_target;
+                assert!(enter_storage_details(&mut bp, &roots, now, selection.clone()));
+                apply_storage_transition_focus(&mut bp);
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    draw_cached_storage_details(&mut bp, ui, screen, 20.0, v, &roots, now);
+                });
+                output.textures_delta.clear();
+                let heading = output.shapes.iter().find_map(|entry| match &entry.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == t!("Library details") => Some(text),
+                    _ => None,
+                }).expect("real Storage details header");
+                let size = heading.galley.job.sections[0].format.font_id.size;
+                assert!((size - 38.0 * v * f32::from(pct) / 100.0).abs() < 0.01);
+                assert_eq!(bp.settings.storage_detail_parent.as_ref().unwrap().selected, selection);
+                assert!(consume_active_settings_back(&mut bp));
+                apply_storage_transition_focus(&mut bp);
+                assert_eq!(bp.focus.current, Some(selection.row_id()));
+                assert_eq!(bp.settings.last_row_index, Some(index));
+                assert_eq!(bp.scroller("rows").pos, pos);
+                assert_eq!(bp.scroller("rows").target, old_target);
+                assert_eq!(bp.page(), Page::Settings);
+            }
+        }
+    }
+
+    #[test]
     fn w12_root_details_expose_only_its_received_slice_and_never_retarget() {
         let mut bp = BigPicture::default();
         let now = Instant::now();
@@ -3326,6 +3374,8 @@ pub(super) fn draw_cached_storage_details(
 }
 
 pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
+    let text_pct = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct;
+    super::super::steam_ui::settings_paint::publish_native_text_scale(ui.ctx(), text_pct);
     let now = Instant::now();
     let requested = bp.settings.storage_detail_parent.as_ref().and_then(|parent| parent.copy.clone());
     let can_manage = requested.as_ref().is_some_and(|copy| storage_manage_copy_is_current(bp, f, copy));
@@ -3367,16 +3417,22 @@ fn draw_storage_details_body(
     let selection = parent.selected.clone();
     let copy = parent.copy.clone();
 
+    use super::super::steam_ui::settings_paint;
     let s = primitives::sanitize_scale(scale);
+    let text = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(ui.ctx()));
     let clip = view.intersect(ui.clip_rect());
     if !clip.is_positive() { return (false, None); }
+    let pad = pad.max(0.0).min(clip.width() * 0.2);
     let left = clip.left() + pad;
+    let right = clip.right() - pad;
     let top = clip.top() + 8.0 * s;
-    ui.painter().text(pos2(left, top), Align2::LEFT_TOP, t!("Library details"),
-        w::font_bold(38.0 * s), steam_skin_settings::COLOR_TEXT_PRIMARY);
+    let painter = ui.painter().with_clip_rect(clip);
+    let title = storage_details::storage_text_galley(&painter, t!("Library details"),
+        settings_paint::with_text_scale(w::font_bold(38.0 * s), text), right - left);
+    let body_top = (top + (68.0 * s).max(title.size().y.ceil() + 16.0 * s)).min(clip.bottom());
+    painter.galley(pos2(left, top), title, steam_skin_settings::COLOR_TEXT_PRIMARY);
     let body = Rect::from_min_max(
-        pos2(left, (top + 68.0 * s).min(clip.bottom())),
-        pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
+        pos2(left, body_top), pos2(right, (clip.bottom() - 6.0 * s).max(body_top)),
     ).intersect(clip);
     if !body.is_positive() { return (false, None); }
     bp.preferred = Some(storage_details::back_id());
@@ -3408,7 +3464,7 @@ fn draw_storage_details_body(
     }
     if !valid_scope { snapshot = storage_details::VolumeSnapshot::Expired; }
     let result = storage_details::draw_observed(
-        ui, &mut bp.focus, body, origin, s, ui.is_enabled(), &selection, snapshot, copy.as_ref(), can_manage, media,
+        ui, &mut bp.focus, body, origin, s, text, ui.is_enabled(), &selection, snapshot, copy.as_ref(), can_manage, media,
         observed_storage_summary,
     );
     if result.back {

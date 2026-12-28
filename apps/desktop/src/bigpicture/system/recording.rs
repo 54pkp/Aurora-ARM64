@@ -2069,7 +2069,7 @@ fn trim_duration(source: &Path) -> Option<u32> {
     { None }
 }
 
-/// Verify the container written by the copy muxer, not just its exit status.
+/// Verify the staged MP4 structure as a guard, not as a frame-coverage receipt.
 /// A header-only MOV can carry a valid duration but has no playable media.
 fn staged_mp4_ready(file: &mut fs::File) -> bool {
     use std::io::{Read, Seek, SeekFrom};
@@ -2117,52 +2117,6 @@ fn mux_output(cmd: &mut std::process::Command, phase: &'static str, duration_sec
             None
         }
     }
-}
-
-fn copy_trim_with(ffmpeg: &Path, source: &Path, pinned: Option<fs::File>, range: ClipTrimRange, mut staged: fs::File) -> Result<(), &'static str> {
-    use std::io::{Seek, SeekFrom};
-    use std::process::Stdio;
-    // Only inherited, already-open file descriptors are offered to the output
-    // muxer and validation decoder. A gallery/user pathname is never writable.
-    #[cfg(target_os = "linux")]
-    let (sink, check) = ("/proc/self/fd/1", "/proc/self/fd/0");
-    #[cfg(not(target_os = "linux"))]
-    let (sink, check) = ("fd:", "fd:");
-    let writer = staged.try_clone().map_err(|_| i18n::t!("Failed to trim clip locally"))?;
-    let mut cmd = media_command(ffmpeg);
-    cmd.args(["-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
-              "-format_whitelist", TRIM_FORMATS, "-ss", &range.start_secs.to_string(), "-i"]);
-    if let Some(file) = pinned {
-        cmd.arg("/proc/self/fd/0").stdin(Stdio::from(file));
-    } else {
-        cmd.arg(source).stdin(Stdio::null());
-    }
-    let encoded = mux_output(cmd
-        .args(["-t", &range.duration_secs().to_string(), "-map", "0:v:0", "-map", "0:a?",
-               "-c", "copy", "-f", "mp4", sink])
-        .stdout(writer).stderr(Stdio::null()), "trim", range.duration_secs());
-    if encoded.is_none() { return Err(i18n::t!("FFmpeg could not export the clip")); }
-    if staged.metadata().map_err(|_| i18n::t!("Failed to trim clip locally"))?.len() == 0 {
-        return Err(i18n::t!("Trim produced an empty clip"));
-    }
-    let measured = local::media_manager::clip_duration_secs(&mut staged);
-    if measured.is_none() || staged.seek(SeekFrom::Start(0)).is_err() {
-        tracing::warn!(codec = "stream-copy", requested_duration_secs = range.duration_secs(),
-            "trim produced an unreadable container duration");
-        return Err(i18n::t!("This video can't be played"));
-    }
-    tracing::debug!(codec = "stream-copy", requested_duration_secs = range.duration_secs(),
-        measured_duration_secs = ?measured, "measured staged trim");
-    // Empty tracks can exit successfully too. Require an actual decoded video
-    // frame before publication, without transcoding the saved stream-copy.
-    let verified = mux_output(media_command(ffmpeg)
-        .args(["-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,fd",
-               "-f", "mov", "-i", check, "-map", "0:v:0", "-frames:v", "1", "-an",
-               "-progress", "pipe:1", "-f", "null", "-"])
-        .stdin(staged).stdout(Stdio::piped()).stderr(Stdio::null()), "trim-first-frame", range.duration_secs());
-    let decodes = verified.is_some_and(|out| std::str::from_utf8(&out.stdout).is_ok_and(|text|
-        text.lines().any(|line| line.strip_prefix("frame=").is_some_and(|n| n.trim() == "1"))));
-    if decodes { Ok(()) } else { Err(i18n::t!("This video can't be played")) }
 }
 
 #[cfg(test)]
@@ -4045,7 +3999,7 @@ impl RecordingManager {
         Ok(expected)
     }
 
-    /// Stream-copy a measured half-open time range without rewriting the source.
+    /// Export a proved half-open video range without rewriting the source.
     /// Strictly rejects invalid ranges (`start >= end`), symlink traversal, and
     /// non-regular files. Never modifies `source` or any Steam VDF.
     #[cfg(test)]
@@ -4140,17 +4094,30 @@ impl RecordingManager {
             // /proc/self/fd/0 uses the verified original descriptor; the
             // gallery pathname is never reopened as an encoder input.
             let input = pinned.try_clone().map_err(|_|CHANGED)?;
-            let render=|output|copy_trim_with(ffmpeg,&validated,Some(input),range,output);
+            let used=saved_recording_usage(&root).map_err(|_|"Recording quota unavailable")?.saved_bytes;
+            let proof=std::cell::Cell::new(None);
+            let render=|mut output|{
+                let stamp=render_proved_trim(ffmpeg,probe,&input,&mut output,range,&current,
+                    &|bytes|quota.check(used,bytes).is_ok())?;
+                proof.set(Some(stamp));
+                Ok(())
+            };
             return export_trim_with_publication(&root,&validated,before,&out_path,render,|stage|{
                 if !current() || !permit.valid(){return Err(CHANGED);}
-                let measured=verified_video(ffmpeg,probe,stage.path()).ok_or("Trim output could not be decoded")?;
-                if !tail_output_duration_ok(measured,u64::from(range.duration_secs())*1000){return Err("Trim duration mismatch");}
+                let stamp=proof.get().ok_or("Trim frame evidence unavailable")?;
+                let path=stage.path().to_owned();
+                if !trim_asset_metadata_matches(stage.as_file(),stamp)||TrimSourceStamp::read(&path).ok()!=Some(stamp){
+                    return Err("Verified trim candidate changed");
+                }
+                // Additional full-stream decode (including optional audio); the duration
+                // recorded below comes from the already proved presentation interval.
+                verified_video(ffmpeg,probe,&path).ok_or("Trim output could not be decoded")?;
+                let measured=u64::from(range.duration_secs())*1000;
                 if digest_open_asset(&mut pinned,&validated,before,&current).ok().as_deref()!=Some(asset.sha256.as_str()) {
                     return Err(CHANGED);
                 }
-                let path=stage.path().to_owned();
-                let stamp=TrimSourceStamp::read(&path)?;
                 let source_current=|| {
+                    if TrimSourceStamp::read(&path).ok()!=Some(stamp){return Err("Verified trim candidate changed");}
                     if !current() || !trim_asset_metadata_matches(&pinned,before)
                         || read_published_asset(&root,asset.scope.account,asset.job_id).as_ref()!=Some(asset)
                     {return Err(CHANGED);}
@@ -4164,13 +4131,16 @@ impl RecordingManager {
                 })
             });
         }
-        let _=(owner,current);
-        #[cfg(test)]
+        let _=(owner,&current);
+        #[cfg(all(test,target_os="linux"))]
         {
-            let render=|output|copy_trim_with(ffmpeg,&validated,None,range,output);
+            use std::os::unix::fs::OpenOptionsExt;
+            let src=fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK)
+                .open(&validated).map_err(|_|"Recording source unavailable")?;
+            let render=|mut out|render_proved_trim(ffmpeg,probe,&src,&mut out,range,&current,&|_|true).map(|_|());
             export_trim_in(&root,&validated,before,&out_path,render)
         }
-        #[cfg(not(test))]
+        #[cfg(not(all(test,target_os="linux")))]
         { Err("Recording source authorization unavailable") }
     }
 }
@@ -4543,15 +4513,19 @@ fn bounded_media_output(cmd:&mut std::process::Command, timeout:Duration)->Optio
 }
 #[cfg(target_os="linux")]
 fn bounded_media_output_while(cmd:&mut std::process::Command, timeout:Duration,current:&impl Fn()->bool)->Option<String>{
+    bounded_media_output_with_input(cmd,timeout,current,std::process::Stdio::null(),1024*1024)
+}
+#[cfg(target_os="linux")]
+fn bounded_media_output_with_input(cmd:&mut std::process::Command,timeout:Duration,current:&impl Fn()->bool,
+    input:std::process::Stdio, max_output:u64)->Option<String>{
     use std::io::{Read,Seek,SeekFrom};
     use std::process::Stdio;
-    const MAX_OUTPUT:u64=1024*1024;
     if !current(){return None;}
     let until=Instant::now().checked_add(timeout)?;
     let mut file=tempfile::tempfile().ok()?;
-    let mut child=cmd.stdin(Stdio::null()).stderr(Stdio::null()).stdout(file.try_clone().ok()?).spawn().ok()?;
+    let mut child=cmd.stdin(input).stderr(Stdio::null()).stdout(file.try_clone().ok()?).spawn().ok()?;
     let ok=loop{
-        if !current()||Instant::now()>=until||!file.metadata().is_ok_and(|m|m.len()<=MAX_OUTPUT){
+        if !current()||Instant::now()>=until||!file.metadata().is_ok_and(|m|m.len()<=max_output){
             terminate_and_reap(&mut child);break false;
         }
         match child.try_wait(){
@@ -4561,10 +4535,10 @@ fn bounded_media_output_while(cmd:&mut std::process::Command, timeout:Duration,c
             _=>{terminate_and_reap(&mut child);break false;}
         }
     };
-    if !ok||!current()||file.metadata().ok()?.len()>MAX_OUTPUT{return None;}
+    if !ok||!current()||file.metadata().ok()?.len()>max_output{return None;}
     file.seek(SeekFrom::Start(0)).ok()?;
-    let mut text=String::new();file.take(MAX_OUTPUT+1).read_to_string(&mut text).ok()?;
-    (current()&&text.len() as u64<=MAX_OUTPUT).then_some(text)
+    let mut text=String::new();file.take(max_output+1).read_to_string(&mut text).ok()?;
+    (current()&&text.len() as u64<=max_output).then_some(text)
 }
 #[cfg(target_os="linux")]
 fn measured_video_duration(probe:&Path,path:&Path)->Option<u64>{
@@ -4597,6 +4571,310 @@ fn verified_video(ffmpeg:&Path,probe:&Path,path:&Path)->Option<u64>{
     let frames=text.lines().filter_map(|s|s.strip_prefix("frame=")?.trim().parse::<u64>().ok()).max()?;
     (frames>0 && TrimSourceStamp::read(path).ok()==Some(stamp)).then_some(ms)
 }
+// Score only decoded video presentations on the player's container-relative clock.
+// Audio and the container's declared duration are never coverage witnesses.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TrimFrame { pts: i64, duration: Option<i64>, key: bool }
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+struct TrimFramesPlan {
+    first: usize,
+    last: usize,
+    copy_aligned: bool,
+    first_pts: i64,
+    last_pts: i64,
+    spans: Vec<(i64, i64)>, // expected clipped [PTS, end), relative to selection
+}
+#[cfg(any(target_os = "linux", test))]
+fn trim_frame_table(text: &str) -> Option<Vec<TrimFrame>> {
+    let mut origin = None;
+    let mut frames = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split('|');
+        let kind = fields.next()?;
+        let get = |k: &str| fields.clone().filter_map(|f| f.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| v);
+        match kind {
+            "format" => {
+                if origin.is_some() { return None; }
+                origin = Some(replay_timestamp_us(get("start_time")?)?);
+            }
+            "frame" => {
+                let pts = replay_timestamp_us(get("pts_time")?)?;
+                if frames.last().is_some_and(|f: &TrimFrame| f.pts >= pts) { return None; }
+                let duration = match get("duration_time").filter(|s| *s != "N/A").or_else(|| get("pkt_duration_time")) {
+                    None | Some("N/A") => None,
+                    Some(value) => Some(replay_timestamp_us(value)?),
+                };
+                if duration.is_some_and(|d| d <= 0) { return None; }
+                frames.push(TrimFrame { pts, duration, key: get("key_frame") == Some("1") });
+            }
+            _ => {}
+        }
+    }
+    let origin = origin?;
+    for f in &mut frames { f.pts = f.pts.checked_sub(origin)?; }
+    (!frames.is_empty()).then_some(frames)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn trim_frame_plan(frames: &[TrimFrame], range: ClipTrimRange) -> Option<TrimFramesPlan> {
+    let start = i64::from(range.start_secs) * 1_000_000;
+    let end = i64::from(range.end_secs) * 1_000_000;
+    if !range.is_valid() { return None; }
+    let first = frames.partition_point(|f| f.pts <= start).checked_sub(1)?;
+    let last = frames.partition_point(|f| f.pts < end).checked_sub(1)?;
+    let mut spans = Vec::new();
+    let mut covered = start;
+    for i in first..=last {
+        let f = frames[i];
+        let next = frames.get(i+1).map(|n| n.pts);
+        // With no declared duration, the next presentation is the only
+        // available display boundary. Never invent a final frame's length.
+        let stop = match (f.duration, next) {
+            (Some(d), Some(n)) => {
+                let declared = f.pts.checked_add(d)?;
+                // Individual tick-to-microsecond conversions can differ by 1us.
+                if declared < n && declared < end && declared.abs_diff(n) > 2 { return None; }
+                n.min(end)
+            }
+            (Some(d), None) => f.pts.checked_add(d)?.min(end),
+            (None, Some(n)) => n.min(end),
+            (None, None) => return None,
+        };
+        let left = f.pts.max(start);
+        if left.abs_diff(covered) > 2 || stop <= left { return None; }
+        spans.push((left - start, stop - start));
+        covered = stop;
+    }
+    if end.abs_diff(covered) > 2 { return None; }
+    let copy_aligned = frames[first].key && frames[first].pts == start &&
+        frames[last].duration.and_then(|d| frames[last].pts.checked_add(d)).is_some_and(|p| p.abs_diff(end)<=2);
+    Some(TrimFramesPlan { first, last, copy_aligned, first_pts: frames[first].pts, last_pts: frames[last].pts, spans })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn trim_output_matches(expected: &TrimFramesPlan, frames: &[TrimFrame], range: ClipTrimRange) -> bool {
+    let candidate = ClipTrimRange { start_secs: 0, end_secs: range.duration_secs() };
+    let Some(check) = trim_frame_plan(frames, candidate) else { return false; };
+    // Do not normalize a delayed start away, crop extra pictures, or clip the
+    // declared duration while checking the actual final presented sample.
+    frames.first().is_some_and(|f| f.pts.abs_diff(0) <= 2)
+        && frames.last().and_then(|f| f.pts.checked_add(f.duration?))
+            .is_some_and(|e| e.abs_diff(i64::from(candidate.end_secs) * 1_000_000) <= 2)
+        && check.first == 0 && check.last + 1 == frames.len() && expected.spans.len() == frames.len()
+        && check.spans.iter().zip(&expected.spans)
+            .all(|(&(a,b), &(x,y))| a.abs_diff(x) <= 2 && b.abs_diff(y) <= 2)
+}
+
+#[cfg(target_os = "linux")]
+fn trim_probe_frames(probe: &Path, input: &fs::File, current: &impl Fn() -> bool) -> Option<Vec<TrimFrame>> {
+    let text = bounded_media_output_with_input(media_command(probe).args(["-v","error","-protocol_whitelist","file",
+        "-format_whitelist",TRIM_FORMATS,"-select_streams","v:0","-show_frames",
+        "-show_entries","frame=key_frame,pts_time,duration_time,pkt_duration_time:format=start_time",
+        "-of","compact=p=1:nk=0","-i","/proc/self/fd/0"]),Duration::from_secs(75),current,
+        input.try_clone().ok()?.into(), 16 * 1024 * 1024)?;
+    trim_frame_table(&text)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn trim_preview_endpoints(input: &fs::File, range: ClipTrimRange, current: &impl Fn()->bool)
+    -> Option<[(usize, i64); 2]>
+{
+    let frames = trim_probe_frames(&find_executable_in_path("ffprobe")?, input, current)?;
+    let plan = trim_frame_plan(&frames, range)?;
+    Some([(plan.first,plan.first_pts), (plan.last,plan.last_pts)])
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn trim_frame_hashes(text: &str) -> Option<(&str,Vec<&str>)> {
+    let mut dimensions = None;
+    let mut sha = false;
+    let mut hashes = Vec::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("#dimensions 0:") { dimensions = Some(v.trim()); continue; }
+        if let Some(v) = line.strip_prefix("#hash:") { sha = v.trim().eq_ignore_ascii_case("SHA256"); continue; }
+        if line.starts_with('#') || line.trim().is_empty() { continue; }
+        let fields: Vec<_> = line.split(',').map(str::trim).collect();
+        if fields.len() != 6 || fields[0] != "0" || fields[4].parse::<usize>().ok()? == 0
+            || fields[5].len() != 64 || !fields[5].bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        hashes.push(fields[5]);
+    }
+    let dims = dimensions?;
+    let (w,h) = dims.split_once('x')?;
+    if !sha || hashes.is_empty() || w.parse::<u32>().ok()? == 0 || h.parse::<u32>().ok()? == 0 { return None; }
+    Some((dims,hashes))
+}
+
+#[cfg(target_os = "linux")]
+fn trim_picture_witness(ffmpeg:&Path, input:&fs::File, select:Option<&TrimFramesPlan>,
+    current:&impl Fn()->bool) -> Option<String> {
+    let mut cmd=media_command(ffmpeg);
+    cmd.args(["-nostdin","-v","error","-xerror","-protocol_whitelist","file","-format_whitelist",TRIM_FORMATS,
+        "-i","/proc/self/fd/0","-map","0:v:0","-an","-sn","-dn"]);
+    if let Some(p) = select {
+        cmd.args(["-vf",&format!("trim=start_frame={}:end_frame={}",p.first,p.last.checked_add(1)?)]);
+    }
+    cmd.args(["-fps_mode","passthrough","-enc_time_base:v","1:1000000","-c:v","rawvideo","-threads:v","1",
+        "-f","framehash","-hash","sha256","pipe:1"]);
+    bounded_media_output_with_input(&mut cmd,Duration::from_secs(90),current,input.try_clone().ok()?.into(),16*1024*1024)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn trim_frames_equal(a:&str,b:&str,count:usize)->bool {
+    matches!((trim_frame_hashes(a),trim_frame_hashes(b)),(Some(x),Some(y)) if x.1.len()==count && x==y)
+}
+
+#[cfg(target_os = "linux")]
+fn trim_mux_attempt(ffmpeg: &Path, input: &fs::File, output: &mut fs::File, range: ClipTrimRange,
+    plan: &TrimFramesPlan, copy: bool, current: &impl Fn()->bool, size_ok:&impl Fn(u64)->bool) -> Option<()> {
+    use std::io::{Seek, SeekFrom};
+    use std::process::Stdio;
+    // Only discard this job's private candidate between attempts, never a source or published name.
+    if !current() { return None; }
+    output.set_len(0).ok()?;
+    output.seek(SeekFrom::Start(0)).ok()?;
+    let mut cmd = media_command(ffmpeg);
+    cmd.args(["-nostdin","-y","-v","error","-xerror","-protocol_whitelist","file","-format_whitelist",TRIM_FORMATS]);
+    if copy { cmd.args(["-ss",&range.start_secs.to_string()]); }
+    else { cmd.args(["-copyts","-start_at_zero"]); }
+    cmd.args(["-i","/proc/self/fd/0","-map","0:v:0","-map","0:a:0?","-sn","-dn"]);
+    if copy {
+        cmd.args(["-c","copy"]);
+    } else {
+        // Decode through the GOP and select displayed frame ordinals from the same v:0
+        // decoder used by review. Clip a straddling first/last frame to the actual interval.
+        let start = i64::from(range.start_secs)*1_000_000;
+        let last_duration = plan.spans.last()?.1 - plan.spans.last()?.0;
+        let video = format!("trim=start_frame={}:end_frame={},settb=1/1000000,setpts=max(0\\,PTS-{})",
+            plan.first, plan.last.checked_add(1)?, start);
+        let audio = format!("atrim=start={}:end={},asetpts=PTS-{}/TB",range.start_secs,range.end_secs,range.start_secs);
+        let last_packet = plan.spans.len().checked_sub(1)?;
+        let bsf = format!("setts=duration=if(eq(N\\,{last_packet})\\,{last_duration}\\,DURATION)");
+        // Never silently convert a lossy substitute into an exact match: raw decoded
+        // frame fingerprints below must still agree. An unavailable encoder is failure.
+        cmd.args(["-vf",&video,"-af",&audio,"-c:v","libx264","-preset","ultrafast","-qp","0","-bf","0",
+            "-threads:v","2","-fps_mode","passthrough","-enc_time_base:v","1:1000000",
+            "-bsf:v",&bsf,"-c:a","aac"]);
+    }
+    let seconds = range.duration_secs();
+    cmd.args(["-t",&seconds.to_string(),"-video_track_timescale","1000000","-avoid_negative_ts","disabled",
+        "-f","mp4","/proc/self/fd/1"]);
+    let mut child=cmd.stdin(Stdio::from(input.try_clone().ok()?)).stdout(Stdio::from(output.try_clone().ok()?))
+        .stderr(Stdio::null()).spawn().ok()?;
+    let until=Instant::now()+Duration::from_secs(90);
+    loop {
+        if !current() || Instant::now()>=until || !output.metadata().is_ok_and(|m|size_ok(m.len().max(1))) {
+            terminate_and_reap(&mut child); return None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success().then_some(()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+            Err(_) => {terminate_and_reap(&mut child); return None;}
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+fn render_proved_trim(ffmpeg:&Path,probe:&Path,input:&fs::File,output:&mut fs::File,range:ClipTrimRange,
+    current:&impl Fn()->bool,size_ok:&impl Fn(u64)->bool)->Result<TrimSourceStamp,&'static str>{
+    use std::os::unix::fs::MetadataExt;
+    const UNPROVED:&str="Could not verify the selected video frames; original recording kept";
+    let source=trim_probe_frames(probe,input,current).ok_or(UNPROVED)?;
+    let plan=trim_frame_plan(&source,range).ok_or(UNPROVED)?;
+    let reference=trim_picture_witness(ffmpeg,input,Some(&plan),current).ok_or(UNPROVED)?;
+    if !trim_frame_hashes(&reference).is_some_and(|(_,v)|v.len()==plan.spans.len()){return Err(UNPROVED);}
+    for copy in [true,false] {
+        if !current(){return Err("Recording source authorization changed");}
+        if copy && !plan.copy_aligned {continue;}
+        if trim_mux_attempt(ffmpeg,input,output,range,&plan,copy,current,size_ok).is_none() {continue;}
+        let m=output.metadata().map_err(|_|UNPROVED)?;
+        let stamp=TrimSourceStamp{len:m.len(),modified:m.modified().map_err(|_|UNPROVED)?,
+            unix:(m.dev(),m.ino(),m.ctime(),m.ctime_nsec())};
+        if !trim_asset_metadata_matches(output,stamp){return Err(UNPROVED);}
+        if !trim_probe_frames(probe,output,current).is_some_and(|f|trim_output_matches(&plan,&f,range)){continue;}
+        if !trim_picture_witness(ffmpeg,output,None,current)
+            .is_some_and(|hashes|trim_frames_equal(&reference,&hashes,plan.spans.len())) {continue;}
+        if !current(){return Err("Recording source authorization changed");}
+        if !trim_asset_metadata_matches(output,stamp){return Err(UNPROVED);}
+        return Ok(stamp);
+    }
+    Err(UNPROVED)
+}
+
+#[cfg(test)]
+mod w35_frame_trim {
+    use super::*;
+    fn range(s:u32,e:u32)->ClipTrimRange{ClipTrimRange{start_secs:s,end_secs:e}}
+    fn f(pts:i64,duration:i64,key:bool)->TrimFrame{TrimFrame{pts,duration:Some(duration),key}}
+    fn hashes(values:&[u8])->String{
+        let mut s=String::from("#hash: SHA256\n#dimensions 0: 16x16\n");
+        for (n,v) in values.iter().enumerate(){
+            s.push_str(&format!("0, {n}, {n}, 1, 384, {}\n",format!("{v:02x}").repeat(32)));
+        }
+        s
+    }
+    #[test]
+    fn nonzero_origin_vfr_and_half_open_last_preview_use_display_pts(){
+        let data="frame|key_frame=1|pts_time=7.250000|duration_time=1.200000\nframe|key_frame=0|pts_time=8.450000|duration_time=0.100000\nframe|pts_time=8.550000|duration_time=0.400000\nframe|pts_time=8.950000|duration_time=0.700000\nformat|start_time=7.250000";
+        let parsed=trim_frame_table(data).unwrap();
+        let p=trim_frame_plan(&parsed,range(1,2)).unwrap();
+        assert_eq!((p.first,p.last,p.first_pts,p.last_pts),(0,3,0,1_700_000));
+        assert!(!p.copy_aligned);
+        assert_eq!(p.spans,vec![(0,200_000),(200_000,300_000),(300_000,700_000),(700_000,1_000_000)]);
+        let good=[f(0,200_000,true),f(200_000,100_000,false),f(300_000,400_000,false),f(700_000,300_000,false)];
+        assert!(trim_output_matches(&p,&good,range(1,2)));
+        assert!(!trim_output_matches(&p,&good[..3],range(1,2)));
+        let mut stretched=good;stretched[3].duration=Some(350_000);
+        assert!(!trim_output_matches(&p,&stretched,range(1,2)));
+    }
+    #[test]
+    fn same_length_wrong_gop_or_alternate_source_never_publishes(){
+        let frames=(0..10).map(|i|f(i*1_000_000,1_000_000,i%4==0)).collect::<Vec<_>>();
+        let selected=trim_frame_plan(&frames,range(5,9)).unwrap();
+        assert_eq!((selected.first,selected.last),(5,8));assert!(!selected.copy_aligned);
+        assert!(trim_frame_plan(&frames,range(4,8)).unwrap().copy_aligned);
+        assert!(trim_output_matches(&selected,&frames[..4],range(5,9))); // same clock alone is insufficient
+        let want=hashes(&[5,6,7,8]);
+        assert!(trim_frames_equal(&want,&hashes(&[5,6,7,8]),4));
+        assert!(!trim_frames_equal(&want,&hashes(&[4,5,6,7]),4)); // previous GOP
+        assert!(!trim_frames_equal(&want,&hashes(&[5,6,99,8]),4)); // same edges, wrong interior
+        assert!(!trim_frames_equal(&want,&hashes(&[5,6,7]),4));
+    }
+    #[test]
+    fn gaps_duplicate_pts_or_audio_only_tail_do_not_prove_coverage(){
+        let cut=range(0,2);
+        let gap=[f(0,500_000,true),f(650_000,1_350_000,false)];
+        assert!(trim_frame_plan(&gap,cut).is_none());
+        assert!(trim_frame_plan(&[f(0,1_600_000,true)],cut).is_none());
+        let no_last=[TrimFrame{pts:0,duration:None,key:true}];
+        assert!(trim_frame_plan(&no_last,cut).is_none());
+        assert!(trim_frame_table("frame|pts_time=7.100000\nframe|pts_time=7.100000\nformat|start_time=7.000000").is_none());
+        assert!(trim_frame_table("frame|pts_time=N/A\nformat|start_time=7.000000").is_none());
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="Offline synthetic-only integration; requires ffmpeg/ffprobe with libx264"]
+    fn non_keyframe_export_proves_actual_decoded_frames_and_retains_source(){
+        use std::process::Stdio;
+        let ffmpeg=ffmpeg_binary().unwrap();let probe=find_executable_in_path("ffprobe").unwrap();
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("synthetic.mkv");
+        let ok=media_command(&ffmpeg).args(["-nostdin","-v","error","-f","lavfi","-i",
+            "testsrc2=size=64x48:rate=10:duration=10","-an","-c:v","libx264","-g","40","-keyint_min","40",
+            "-sc_threshold","0","-bf","2","-output_ts_offset","7"]).arg(&path)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap();
+        assert!(ok.success());
+        let before=fs::read(&path).unwrap();
+        let src=fs::File::open(&path).unwrap();let mut stage=tempfile::tempfile().unwrap();
+        let denied=render_proved_trim(&ffmpeg,&probe,&src,&mut stage,range(5,9),&||false,&|_|true);
+        assert!(denied.is_err());
+        let proof=render_proved_trim(&ffmpeg,&probe,&src,&mut stage,range(5,9),&||true,&|_|true).unwrap();
+        assert_eq!(proof.len,stage.metadata().unwrap().len());
+        assert_eq!(fs::read(&path).unwrap(),before);
+    }
+}
+
 fn tail_range_ms(total_ms:u64,requested_secs:u32)->Option<(u64,u64)>{
     let length=total_ms.min(u64::from(requested_secs).checked_mul(1000)?);
     (length>0).then_some((total_ms-length,length))

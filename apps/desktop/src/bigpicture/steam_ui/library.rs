@@ -1407,8 +1407,6 @@ struct LibraryDrawInput<'a> {
     strip_unit: Option<f32>,
     shelf: Option<gap15::Reference<'a>>,
     game_art: Option<gap15::PortraitArt<'a>>,
-    /// Separate production path for a settled, disabled sort background.
-    sort_backdrop_contrast: Option<bool>,
     family_state: Option<&'a client::state::State>,
     remote_active_count: Option<usize>,
     caret_scope: Option<osk::LauncherCaretScope>,
@@ -1733,18 +1731,19 @@ pub(crate) fn draw(
     let available = steam_layout && !other_overlay && !f.app.demo
         && !bp.settings.ensure_accessibility_loaded().high_contrast && !is_high_contrast_ctx(ui.ctx());
     let responsive = super::gap14::reference(f.view, ui.ctx().pixels_per_point(), f.s, available);
-    // The FPS overlay's bright ink is not the user's high-contrast UI choice.
-    // The grid is painted before its modal, so publish the actual setting for
-    // THIS F4 frame only. An unrelated drawer or stale frame cannot opt in.
-    if sort_open && steam_layout && !other_overlay && !f.app.demo && bp.is_steam_skin() {
+    // Prove the Library body belongs to this paint pass, not a game layer,
+    // another modal, or a stale root. Its controls may be disabled under the sheet.
+    if bp.library_filter_drawer.is_some() && steam_layout && !other_overlay && !f.app.demo
+        && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+    {
         let actual = bp.settings.ensure_accessibility_loaded().high_contrast;
-        let frame = ui.ctx().cumulative_frame_nr();
-        ui.data_mut(|d| d.insert_temp(Id::unique("bp-f4-host-ui-contrast"), (frame, actual)));
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(Id::unique("bp-library-dialog-pass"), (pass, actual)));
+        if sort_open {
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.data_mut(|d| d.insert_temp(Id::unique("bp-f4-host-ui-contrast"), (frame, actual)));
+        }
     }
-    let sort_backdrop_contrast = library_disabled_sort_contrast(
-        steam_layout, sort_open, other_overlay, ui, model,
-        || bp.settings.ensure_accessibility_loaded().high_contrast,
-    );
     let strip_unit = responsive.filter(|_| !model.search_open
         && model.search_query.is_empty() && model.drilled_collection.is_none());
     // Always use the album's own square shelf; fallback art must identify the same AppId.
@@ -1828,7 +1827,6 @@ pub(crate) fn draw(
             game_art: (!f.app.demo).then_some((
                 &f.app.local.steam_root, f.app._rt.handle(), model::steam_id_to_account(f.app.state.steam_id),
             )),
-            sort_backdrop_contrast,
             family_state: (!covered && !f.app.demo).then_some(&f.app.state),
             remote_active_count: Some(remote_count),
             caret_scope,
@@ -2276,22 +2274,6 @@ fn library_interface_contrast(
     (steam_layout && !covered && ordinary_game_gallery(model.active_tab)
         && model.active_filter_count == 0 && !model.search_open && model.search_query.is_empty())
         .then(read)
-}
-
-fn library_disabled_sort_contrast(
-    steam_layout: bool, sort_open: bool, other_overlay: bool, ui: &Ui,
-    model: &LibraryModel, read: impl FnOnce() -> bool,
-) -> Option<bool> {
-    let disabled_alpha = ui.visuals().disabled_alpha();
-    let opacity = ui.opacity();
-    // The real host disables the entire background. Compare with the
-    // disabled alpha rather than requiring an interactive, opaque painter.
-    let settled_disabled = !ui.is_enabled() && ui.is_visible()
-        && (0.0..=1.0).contains(&disabled_alpha) && disabled_alpha > 0.0
-        && (disabled_alpha * 0.99..=disabled_alpha + 0.001).contains(&opacity);
-    library_interface_contrast(
-        steam_layout, other_overlay || !sort_open || !settled_disabled, model, read,
-    )
 }
 
 pub(in crate::bigpicture) fn uses_steam_facets(tab: LibraryTab) -> bool {
@@ -2898,18 +2880,17 @@ fn recover_repacked_game_focus(
     revealing
 }
 
-// The modal does not need a full frame readback or extra textures: give
-// visible poster covers a small texture-reuse budget while it is open.
-const MAX_SORT_SOFT_POSTERS: usize = 16;
+// Isolated legacy-skin fixture only; excluded from ordinary and compact Steam dialogs.
+const MAX_LEGACY_SORT_POSTERS: usize = 16;
 
-struct SortBackdropSoftening {
+struct LegacySortArt {
     remaining: usize,
     spread: f32,
 }
 
-impl SortBackdropSoftening {
+impl LegacySortArt {
     fn new(open: bool, may_soften: bool, s: f32) -> Self {
-        let remaining = if open && may_soften { MAX_SORT_SOFT_POSTERS } else { 0 };
+        let remaining = if open && may_soften { MAX_LEGACY_SORT_POSTERS } else { 0 };
         Self { remaining, spread: 5.0 * primitives::sanitize_scale(s) }
     }
 
@@ -3314,12 +3295,11 @@ fn draw_capsule_grid(
     }
 
     let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
-    let dimmed_sort_backdrop = sort_open && input.sort_backdrop_contrast == Some(false);
-    let may_soften = input.sort_backdrop_contrast.map_or_else(
-        || !is_high_contrast_ctx(ui.ctx()) && ui.opacity() >= 0.99,
-        |high_contrast| !high_contrast,
-    );
-    let mut backdrop = SortBackdropSoftening::new(sort_open, may_soften, s);
+    // Steam (including compact/fallback layouts) always submits one sharp
+    // body under the dialog. Spatially offset capsule copies must never stand
+    // in for sampling this frame, not even when a Glow capture is unavailable.
+    let mut backdrop = LegacySortArt::new(sort_open && !bp.is_steam_skin(),
+        !is_high_contrast_ctx(ui.ctx()) && ui.opacity() >= 0.99, s);
     // The ordinary Odin gallery keeps its quieter edge on ready portraits.
     // Modal, accessible and legacy paint styles stay distinct.
     let quiet_portrait_edge = input.gallery_contrast == Some(false)
@@ -3357,7 +3337,7 @@ fn draw_capsule_grid(
         let shown = paint_shelf_or_capsule(
             input.shelf, input.game_art, ui, rect, rect, item, hit,
             LibraryPosterPaint {
-                spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack, dimmed_sort_backdrop,
+                spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack,
             },
             SpCapsuleStyle {
                 glow_alpha: 0.0,
@@ -3415,7 +3395,7 @@ fn draw_capsule_grid(
             paint_shelf_or_capsule(
                 input.shelf, input.game_art, ui, resting, rect, item, hit,
                 LibraryPosterPaint {
-                    spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack, dimmed_sort_backdrop,
+                    spread, quiet_portrait_edge: quiet_portrait_edge && !item.soundtrack,
                 },
                 SpCapsuleStyle {
                     glow_alpha: if spread > 0.0 { 0.0 } else { 0.35 },
@@ -3819,7 +3799,6 @@ impl FocusArtCache {
 struct LibraryPosterPaint {
     spread: f32,
     quiet_portrait_edge: bool,
-    dimmed_sort_backdrop: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3921,9 +3900,7 @@ fn paint_game_capsule_with_base(
         }
         paint_missing_game_title(p, shown, &item.title, s, item.soundtrack);
     };
-    let (treatment, spread) = if poster.dimmed_sort_backdrop && poster.spread > 0.0 {
-        (primitives::CapsuleArtTreatment::DimmedLibrarySort, poster.spread)
-    } else if quiet_portrait_edge && !hit.focused && hit.glow == 0.0 {
+    let (treatment, spread) = if quiet_portrait_edge && !hit.focused && hit.glow == 0.0 {
         // Official o-34 ordinary posters have no heavy interior rim. Reuse
         // the single-physical-pixel edge; the shared painter still requires
         // a ready portrait, so pending/placeholder/fallback art keeps its edge.
@@ -4964,7 +4941,7 @@ fn sort_picker_reference(bounds: Rect, screen: Rect, s: f32, ppp: f32) -> Option
         || !s.is_finite() || s <= 0.0 || !ppp.is_finite() || ppp <= 0.0 { return None; }
     // These are design units, not framebuffer pixels. Text zoom sets a
     // lower bound; excess rows scroll within the available height.
-    let unit = (screen.width() / WIDE_GALLERY_REFERENCE_WIDTH).max(s / 1.8);
+    let unit = library_dialog_design_unit(screen, s);
     let row_h = SORT_PICKER_REFERENCE_PITCH * unit;
     if (W201_SORT_RASTER_PITCH * unit * ppp).floor() / ppp < paint::MIN_HIT_TARGET_PX {
         return None;
@@ -5274,11 +5251,42 @@ fn sort_picker_scroll_height(ui: &Ui, viewport: Rect, row_h: f32, text: SortPick
     content
 }
 
-fn draw_reference_sort_picker_shell(ui: &Ui, bounds: Rect, card: Rect) -> bool {
-    // One black layer (~85% from o-34 -> o-35). Unlike a titled modal, this
-    // picker has no extra drop shadow/border. Keep click-on-release on the four
-    // disjoint outside strips, not a click catcher across the list.
-    ui.painter().with_clip_rect(bounds).rect_filled(bounds, CornerRadius::ZERO, Color32::from_black_alpha(217));
+fn library_dialog_contrast(ui: &Ui) -> Option<bool> {
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data(|d| d.get_temp::<(u64, bool)>(Id::unique("bp-library-dialog-pass")))
+        .filter(|(seen, _)| *seen == pass).map(|(_, contrast)| contrast)
+}
+
+// Both layouts use the same CSS design units as the sort geometry, before
+// clipping. The GPU kernel alone converts these logical points to pixels.
+fn library_dialog_design_unit(screen: Rect, s: f32) -> f32 {
+    (screen.width() / WIDE_GALLERY_REFERENCE_WIDTH).max(s / 1.8)
+}
+
+fn library_dialog_css_unit(screen: Rect, s: f32) -> f32 {
+    library_dialog_design_unit(screen, s) * 1.42
+}
+
+fn paint_library_dialog_backdrop(ui: &Ui, screen: Rect, bounds: Rect, s: f32) {
+    paint_library_dialog_backdrop_with(ui, screen, bounds, s, super::modal_backdrop_gl::paint_dialog_backdrop);
+}
+
+fn paint_library_dialog_backdrop_with(
+    ui: &Ui, screen: Rect, bounds: Rect, s: f32, sample: impl FnOnce(&Painter, Rect, f32, f32),
+) {
+    let p = ui.painter().with_clip_rect(bounds);
+    if ui.ctx().viewport_id() == egui::ViewportId::ROOT && library_dialog_contrast(ui) == Some(false) {
+        sample(&p, bounds, library_dialog_css_unit(screen, s), 1.0);
+    } else {
+        // No verified same-pass launcher body: just the shared 85% dim.
+        // No cached image, screenshot, animation clock or repaint request.
+        super::modal_backdrop_paint::paint_power_backdrop(&p, bounds, 0.0, 1.0, |_| None);
+    }
+}
+
+fn reference_sort_outside_clicked(ui: &Ui, bounds: Rect, card: Rect) -> bool {
+    // Flat reference picker: click-on-release on the original four disjoint
+    // strips, with no second veil, shadow, border or list-wide click catcher.
     let outer = [
         Rect::from_min_max(bounds.min, pos2(bounds.right(), card.top())),
         Rect::from_min_max(pos2(bounds.left(), card.bottom()), bounds.max),
@@ -5501,13 +5509,19 @@ fn draw_sort_picker(
     if !card.is_positive() {
         return (None, false);
     }
-    let (viewport, dismissed) = if reference.is_some() {
-        (card, draw_reference_sort_picker_shell(ui, bounds, card))
+    let steam_dialog = steam_layout && !high_contrast
+        && crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx());
+    if steam_dialog {
+        paint_library_dialog_backdrop(ui, screen, bounds, s);
     } else {
-        // Preserve the existing accessible/compact/non-Odin modal and scrim.
-        ui.painter().with_clip_rect(bounds).rect_filled(bounds, CornerRadius::ZERO,
-            Color32::from_black_alpha(191));
-        let shell = primitives::sp_modal_shell(ui, bounds, card, 1.0, None, s);
+        // Accessible/legacy: the old 75% + 40% layers compose to 85%.
+        // Keep the solid contrast and exact input chrome without double shading.
+        super::modal_backdrop_paint::paint_power_backdrop(ui.painter(), bounds, 0.0, 1.0, |_| None);
+    }
+    let (viewport, dismissed) = if reference.is_some() {
+        (card, reference_sort_outside_clicked(ui, bounds, card))
+    } else {
+        let shell = primitives::sp_modal_shell_without_scrim(ui, bounds, card, None, s);
         (shell.content_rect.intersect(bounds), shell.dismissed_outside)
     };
     if !viewport.is_positive() {
@@ -6236,7 +6250,7 @@ mod tests {
                 } else {
                     paint_game_capsule(
                         ui, card, &game, &hit,
-                        LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: true, dimmed_sort_backdrop: false },
+                        LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: true },
                         SpCapsuleStyle::default(), 1.8,
                     )
                 };
@@ -6275,7 +6289,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_clip_rect(screen);
             let shown = paint_game_capsule_scoped(ui, card, &game, &hit,
-                LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: true, dimmed_sort_backdrop: false },
+                LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: true },
                 SpCapsuleStyle::default(), 1.0, true, None);
             assert_eq!(shown, card);
         });
@@ -6296,7 +6310,7 @@ mod tests {
     }
 
     #[test]
-    fn w30_library_sort_blur_reaches_the_disabled_host_and_keeps_focus_and_target() {
+    fn w35_library_sort_does_not_repeat_disabled_poster_or_change_focus_and_target() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
         let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(1920.0, 1008.0));
         let theme = Theme::default();
@@ -6333,9 +6347,10 @@ mod tests {
                 }
                 let mut input = base_draw_input(view, &theme);
                 input.scale = 1.8;
-                input.sort_backdrop_contrast = library_disabled_sort_contrast(
-                    verified, menu == 1, other, &child, &model, || real_high,
-                );
+                if verified && menu == 1 && !other {
+                    let pass = child.ctx().cumulative_pass_nr();
+                    child.data_mut(|d| d.insert_temp(Id::unique("bp-library-dialog-pass"), (pass, real_high)));
+                }
                 let (_, action) = draw_inner(bp, &mut child, input, &model);
                 let region = child.ctx().read_response(game.focus_id).expect("same registered capsule").interact_rect;
                 result = Some((action, region));
@@ -6355,7 +6370,7 @@ mod tests {
             panic!("opening gallery uses one sharp texture");
         };
         for (menu, verified, other, fade, real_high, taps) in [
-            (1, true, false, 1.0, false, 9),
+            (1, true, false, 1.0, false, 1),
             (1, true, false, 1.0, true, 1),
             (1, false, false, 1.0, false, 1),
             (1, true, true, 1.0, false, 1),
@@ -6403,7 +6418,7 @@ mod tests {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     ui.set_clip_rect(screen);
                     let shown = paint_game_capsule(
-                        ui, card, &game, &hit, LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: gallery, dimmed_sort_backdrop: false },
+                        ui, card, &game, &hit, LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: gallery },
                         SpCapsuleStyle::default(), 1.8,
                     );
                     assert_eq!(shown, primitives::sp_capsule_card_rect(
@@ -6540,7 +6555,7 @@ mod tests {
                     ui.set_clip_rect(screen);
                     let shown = paint_game_capsule(
                         ui, card, &item, &hit,
-                        LibraryPosterPaint { spread: 0.0, quiet_portrait_edge, dimmed_sort_backdrop: false },
+                        LibraryPosterPaint { spread: 0.0, quiet_portrait_edge },
                         SpCapsuleStyle::default(), 1.8,
                     );
                     assert_eq!(shown, card);
@@ -6578,7 +6593,7 @@ mod tests {
         let mut out = dense_ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_clip_rect(screen);
             let shown = paint_game_capsule(ui, card, &item, &hit,
-                LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: false, dimmed_sort_backdrop: false },
+                LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: false },
                 SpCapsuleStyle::default(), 1.8);
             assert_eq!(shown, card);
         });
@@ -6645,7 +6660,7 @@ mod tests {
                 ui.set_clip_rect(screen);
                 assert_eq!(paint_game_capsule(
                     ui, card, &item, &hit,
-                    LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: false, dimmed_sort_backdrop: false },
+                    LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: false },
                     SpCapsuleStyle::default(), 1.0,
                 ), card);
             });
@@ -6713,7 +6728,7 @@ mod tests {
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                     ui.set_clip_rect(screen);
                     let shown = paint_game_capsule_scoped(ui, card, &item, &hit,
-                        LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: false, dimmed_sort_backdrop: false },
+                        LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: false },
                         SpCapsuleStyle::default(), 1.0, false, Some((root, rt.handle(), *account)));
                     assert_eq!(shown, card);
                 });
@@ -7015,8 +7030,123 @@ mod tests {
         (texture, waiting_ready)
     }
 
+
     #[test]
-    fn w18_sort_backdrop_softens_same_poster_texture_and_restores_the_opening_card() {
+    fn w35_default_sort_and_filter_fallback_has_one_body_veil_and_sharp_chrome() {
+        for (w, h, scale) in [(1920., 1080., 1.8), (700., 480., 1.5)] {
+            for sort in [true, false] {
+                let ctx = egui::Context::default();
+                let full = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+                let drawer = Rect::from_min_max(full.min, pos2(w, h - chrome::footer_height(full, scale)));
+                let body = Rect::from_min_max(pos2(0., chrome::header_height(drawer, scale)), drawer.max);
+                let model = sample_model(LibraryTab::AllGames);
+                let mut state = if sort { LibraryFilterDrawerState::sort_menu(0.) }
+                    else { LibraryFilterDrawerState::new(0.) };
+                let (_, close, shapes) = w07_sort_frame(&ctx, &mut state, full, scale, &model, vec![]);
+                assert!(!close);
+                // Real entry point, no Glow context: no invented callback. Only
+                // the body rect is shaded, never the header or the footer.
+                assert!(!shapes.iter().any(|shape| matches!(shape, Shape::Callback(_))));
+                let veils = shapes.iter().enumerate().filter_map(|(i, shape)| match shape {
+                    Shape::Rect(r) if r.rect == body && r.fill != Color32::TRANSPARENT => Some((i, r.fill)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert_eq!(veils.len(), 1, "sort={sort} body={body:?}: {veils:?}");
+                assert_eq!(veils[0].1, Color32::from_black_alpha(217));
+                assert!(shapes[veils[0].0 + 1..].iter().any(|s| matches!(s, Shape::Text(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn w35_current_root_marker_precedes_one_veil_and_sharp_foreground() {
+        use super::super::modal_backdrop_paint::{BackdropBlur, paint_power_backdrop};
+        use std::sync::Arc;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        let body = screen.shrink2(vec2(10., 45.));
+        let card = body.shrink2(vec2(200., 80.));
+        let foreground = Color32::from_rgb(255, 13, 119);
+        for (stamp, reduced, want_marker) in [(true, false, true), (false, false, false),
+            (true, true, true)] {
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint::set_reduced_motion_ctx(ui.ctx(), reduced);
+                if stamp {
+                    let pass = ui.ctx().cumulative_pass_nr();
+                    ui.data_mut(|d| d.insert_temp(Id::unique("bp-library-dialog-pass"), (pass, false)));
+                }
+                ui.painter().rect_filled(body, 0., Color32::BLUE);
+                paint_library_dialog_backdrop_with(ui, screen, body, 1.2, |p, rect, css, extent| {
+                    assert_eq!(extent, 1.0, "first visible pass is stable even in reduced motion");
+                    paint_power_backdrop(p, rect, css, extent, |blur| Some(Arc::new(blur)));
+                });
+                ui.painter().rect_filled(card, 0., foreground);
+            });
+            let shapes = flatten_clipped_shapes(&out.shapes);
+            let mut order = Vec::new();
+            for shape in &shapes {
+                match shape {
+                    Shape::Rect(r) if r.rect == body && r.fill == Color32::BLUE => order.push(0),
+                    Shape::Callback(c) => {
+                        assert_eq!(c.rect, body);
+                        let blur = c.callback.downcast_ref::<BackdropBlur>().expect("typed same-frame marker");
+                        assert!((blur.sigma_points() - 2.84).abs() < 0.001);
+                        order.push(1);
+                    }
+                    Shape::Rect(r) if r.rect == body && r.fill == Color32::from_black_alpha(217) => order.push(2),
+                    Shape::Rect(r) if r.rect == card && r.fill == foreground => order.push(3),
+                    _ => (),
+                }
+            }
+            assert_eq!(order, if want_marker { vec![0, 1, 2, 3] } else { vec![0, 2, 3] });
+        }
+    }
+
+    #[test]
+    fn w35_synthetic_cross_seam_gaussian_is_symmetric_and_never_reuses_previous_pixels() {
+        use super::super::modal_backdrop_paint::{BlurKernel, blur_rgba8};
+        for (width, height, ppp, expect_radius) in [(1280usize, 720usize, 1.0, 9), (1920, 1080, 1.42, 13)] {
+            let scale = width as f32 / WIDE_GALLERY_REFERENCE_WIDTH * 1.8 / ppp;
+            let logical = Rect::from_min_size(Pos2::ZERO, vec2(width as f32 / ppp, height as f32 / ppp));
+            let kernel = BlurKernel::new(3. * library_dialog_css_unit(logical, scale), ppp).unwrap();
+            assert_eq!(kernel.radius, expect_radius);
+            let (cx, cy) = (width / 2, height / 2);
+            let roi = Rect::from_center_size(pos2(cx as f32, cy as f32), vec2(48., 48.));
+            let offset = |x: usize, y: usize| 4 * (y * width + x);
+            let mut rgba = vec![255u8; width * height * 4];
+            for y in cy-44..=cy+44 {
+                for x in cx-44..=cx+44 {
+                    let at = offset(x,y);
+                    let checker = ((x + y) % 2) as u8 * 16;
+                    // Horizontal/vertical 1px lines, two adjoining high-contrast covers and fine print.
+                    rgba[at..at+4].copy_from_slice(&[if x==cx {255} else {0}, if y==cy {255} else {0},
+                        if x<cx {checker} else {224+checker}, 255]);
+                }
+            }
+            let outside = rgba[offset(cx-25,cy)..offset(cx-25,cy)+4].to_vec();
+            assert!(blur_rgba8(&mut rgba,width,height,roi,&kernel));
+            for c in 0..2 {
+                let line = |d: isize| if c == 0 { rgba[offset((cx as isize + d) as usize,cy)] }
+                    else { rgba[offset(cx,(cy as isize + d) as usize)+1] };
+                assert!(line(0) > 0 && line(0) < 255);
+                for i in 1..=kernel.radius as isize {
+                    assert_eq!(line(-i),line(i));
+                    assert!(line(i-1) >= line(i), "no displaced secondary image");
+                }
+            }
+            assert!(rgba[offset(cx-1,cy)+2] > 16 && rgba[offset(cx,cy)+2] < 224);
+            assert_eq!(&rgba[offset(cx-25,cy)..offset(cx-25,cy)+4], outside.as_slice());
+            assert_eq!(rgba[offset(cx,cy)+3], 255);
+            // Second frame, same modal and same dimensions: constant/DC input
+            // stays constant, with neither line nor any old cover leaking in.
+            for px in rgba.chunks_exact_mut(4) { px.copy_from_slice(&[3, 147, 89, 255]); }
+            assert!(blur_rgba8(&mut rgba,width,height,roi,&kernel));
+            assert_eq!(&rgba[offset(cx,cy)..offset(cx,cy)+4], &[3,147,89,255]);
+        }
+    }
+
+    #[test]
+    fn w35_default_sort_and_filter_keep_one_sharp_poster_texture_and_original_target() {
         use std::sync::{Arc, Mutex};
         use egui::load::{TextureLoadResult, TextureLoader, TexturePoll, SizeHint, LoadError, SizedTexture};
         struct SortedCoverFixture {
@@ -7082,7 +7212,7 @@ mod tests {
         let (sorted, under_sort) = frame(&mut bp, Some(LibraryFilterDrawerState::sort_menu(0.0)));
         let (filtered, under_filter) = frame(&mut bp, Some(LibraryFilterDrawerState::new(0.0)));
         let (restored, after) = frame(&mut bp, None);
-        assert_eq!((normal, sorted, filtered, restored), (1, 9, 1, 1));
+        assert_eq!((normal, sorted, filtered, restored), (1, 1, 1, 1));
         assert_eq!((under_sort, under_filter, after), (rect, rect, rect));
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 4, "never request a separate decode or one texture per tap");
@@ -7090,17 +7220,17 @@ mod tests {
     }
 
     #[test]
-    fn w18_sort_backdrop_budget_ignores_offscreen_and_high_contrast_art() {
+    fn legacy_sort_art_budget_ignores_offscreen_and_high_contrast_art() {
         let clip = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 360.0));
         let card = Rect::from_min_size(pos2(30.0, 120.0), vec2(120.0, 180.0));
-        let mut bg = SortBackdropSoftening::new(true, true, 1.8);
+        let mut bg = LegacySortArt::new(true, true, 1.8);
         assert_eq!(bg.for_card(card.translate(vec2(640.0, 0.0)), clip), 0.0);
-        for _ in 0..MAX_SORT_SOFT_POSTERS {
+        for _ in 0..MAX_LEGACY_SORT_POSTERS {
             assert!((bg.for_card(card, clip) - 9.0).abs() < 0.01);
         }
         assert_eq!(bg.for_card(card, clip), 0.0);
-        assert_eq!(SortBackdropSoftening::new(true, false, 1.8).for_card(card, clip), 0.0);
-        assert_eq!(SortBackdropSoftening::new(false, true, 1.8).for_card(card, clip), 0.0);
+        assert_eq!(LegacySortArt::new(true, false, 1.8).for_card(card, clip), 0.0);
+        assert_eq!(LegacySortArt::new(false, true, 1.8).for_card(card, clip), 0.0);
     }
 
     #[test]
@@ -8421,7 +8551,6 @@ mod tests {
             strip_unit: None,
             shelf: None,
             game_art: None,
-            sort_backdrop_contrast: None,
             family_state: None,
             remote_active_count: None,
             caret_scope: None,
@@ -11984,7 +12113,7 @@ mod tests {
                     paint_rect,
                     &item,
                     &hit,
-                    LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: true, dimmed_sort_backdrop: false },
+                    LibraryPosterPaint { spread: 0.0, quiet_portrait_edge: true },
                     SpCapsuleStyle::default(),
                     1.42,
                     false,
