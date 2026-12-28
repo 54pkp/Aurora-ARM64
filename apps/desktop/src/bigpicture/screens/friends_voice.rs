@@ -10,6 +10,7 @@ use super::{BigPicture, Frame, Id, Rect, Ui, pos2, vec2, steam_views_scale};
 use crate::bigpicture::steam_ui::primitives::sp_row_action;
 use crate::bigpicture::steam_skin::SpPalette;
 use crate::bigpicture::focus::Place;
+use crate::bigpicture::{Page, steam_ui::VoiceRoute};
 use crate::bigpicture::paint;
 use i18n::t;
 use model::{Relationship, SteamId};
@@ -28,6 +29,14 @@ pub(super) enum View {
 }
 
 impl View {
+    fn from_voice_page(page: Page, owner: VoiceSessionScope) -> Option<Self> {
+        match page {
+            Page::Voice(scope, VoiceRoute::Friends(peer)) if scope == owner => Some(Self::Friend(peer)),
+            Page::Voice(scope, VoiceRoute::Group(group)) if scope == owner => Some(Self::Group(group)),
+            _ => None,
+        }
+    }
+
     fn includes(self, target: CallTarget) -> bool {
         match (self, target) {
             (Self::Friend(None), CallTarget::Friend(_)) => true,
@@ -38,12 +47,23 @@ impl View {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Confirm {
     Start(CallTarget),
     JoinRoom(VoiceRoomTicket),
     Accept(VoiceInviteTicket),
     Microphone(VoiceCallScope, u64),
+}
+
+impl Confirm {
+    fn target(self) -> CallTarget {
+        match self {
+            Self::Start(target) => target,
+            Self::JoinRoom(ticket) => ticket.target(),
+            Self::Accept(ticket) => CallTarget::Friend(ticket.peer),
+            Self::Microphone(scope, _) => scope.target,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +80,7 @@ struct Pending {
 impl Pending {
     fn valid(self, view: View, session: Option<VoiceSessionScope>, visit: u64, frame: u64) -> bool {
         self.view == view && Some(self.session) == session && self.visit == visit
+            && view.includes(self.action.target())
             && (frame == self.seen_frame || frame == self.seen_frame.saturating_add(1))
     }
 
@@ -115,7 +136,7 @@ impl EndNotice {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FeedbackPlace {
     view: View,
     session: VoiceSessionScope,
@@ -124,9 +145,12 @@ struct FeedbackPlace {
 }
 
 impl FeedbackPlace {
-    fn follows(self, old: Self) -> bool {
+    fn same_visit(self, old: Self) -> bool {
         self.view == old.view && self.session == old.session && self.visit == old.visit
-            && (self.frame == old.frame || old.frame.checked_add(1) == Some(self.frame))
+    }
+
+    fn follows(self, old: Self) -> bool {
+        self.same_visit(old) && (self.frame == old.frame || old.frame.checked_add(1) == Some(self.frame))
     }
 }
 
@@ -201,6 +225,7 @@ fn voice_problem_stamp(state: &State) -> Option<Id> {
 #[derive(Clone, Copy, PartialEq)]
 struct AdmissionAwait {
     action: Confirm,
+    place: Option<FeedbackPlace>,
     since: f64,
     before_end: Option<EndNotice>,
     before_problem: Option<Id>,
@@ -208,12 +233,7 @@ struct AdmissionAwait {
 
 impl AdmissionAwait {
     fn target(self) -> CallTarget {
-        match self.action {
-            Confirm::Start(target) => target,
-            Confirm::JoinRoom(ticket) => ticket.target(),
-            Confirm::Accept(ticket) => CallTarget::Friend(ticket.peer),
-            Confirm::Microphone(..) => unreachable!("only admission actions are recorded"),
-        }
+        self.action.target()
     }
 
     fn terminal(self, state: &State) -> bool {
@@ -264,6 +284,25 @@ impl VoiceRequests {
         self.admission.is_none() && self.leaving.is_none()
     }
 
+    // The wire is globally single-flight, but a different page, visit or
+    // replacement lease cannot claim the original request's presentation.
+    fn visible_admission(&self, place: FeedbackPlace, state: &State,
+        live_room: impl Fn(VoiceRoomTicket) -> bool) -> Option<AdmissionAwait> {
+        let admission = self.admission?;
+        if self.session != Some(place.session) || session_scope(state) != Some(place.session)
+            || !admission.place.is_some_and(|origin| place.same_visit(origin))
+            || !place.view.includes(admission.target()) || !target_allowed(state, admission.target()) {
+            return None;
+        }
+        let exact = match admission.action {
+            Confirm::Accept(ticket) => current_invite(state, ticket),
+            Confirm::JoinRoom(ticket) => live_room(ticket),
+            Confirm::Start(CallTarget::Friend(_)) => true,
+            _ => false,
+        };
+        exact.then_some(admission)
+    }
+
     fn declining(&self, ticket: VoiceInviteTicket) -> Option<f64> {
         self.declining.iter().find(|(old, _)| *old == ticket).map(|(_, since)| *since)
     }
@@ -287,21 +326,21 @@ impl VoiceRequests {
         }
     }
 
-    fn note_admission(&mut self, action: Confirm, state: &State, now: f64) {
+    fn note_admission(&mut self, action: Confirm, place: Option<FeedbackPlace>, state: &State, now: f64) {
         if matches!(action, Confirm::Start(_) | Confirm::JoinRoom(_) | Confirm::Accept(_)) {
             self.admission = Some(AdmissionAwait {
-                action, since: now, before_end: EndNotice::read(state),
+                action, place, since: now, before_end: EndNotice::read(state),
                 before_problem: voice_problem_stamp(state),
             });
         }
     }
 
-    fn note_other(&mut self, command: &Command, state: &State, now: f64) {
+    fn note_other(&mut self, command: &Command, place: Option<FeedbackPlace>, state: &State, now: f64) {
         match command {
             Command::VoiceSessionScoped(_, VoiceOp::CallFriend(peer)) =>
-                self.note_admission(Confirm::Start(CallTarget::Friend(*peer)), state, now),
+                self.note_admission(Confirm::Start(CallTarget::Friend(*peer)), place, state, now),
             Command::VoiceSessionScoped(_, VoiceOp::Accept(ticket)) =>
-                self.note_admission(Confirm::Accept(*ticket), state, now),
+                self.note_admission(Confirm::Accept(*ticket), place, state, now),
             Command::VoiceSessionScoped(_, VoiceOp::Decline(ticket)) => {
                 if self.declining(*ticket).is_none() { self.declining.push((*ticket, now)); }
             }
@@ -592,6 +631,24 @@ fn route(state: &State, expected: VoiceSessionScope, intent: Intent,
     Some(out)
 }
 
+fn call_settings_in_view(state: &State, view: View) -> bool {
+    // Even nominally global preferences carry the active call on the actor
+    // ticket, and e.g. an input change revokes that call's capture permission.
+    state.voice.call.is_none() || call_scope(state).is_some_and(|scope| view.includes(scope.target))
+}
+
+fn route_visible(state: &State, view: View, expected: VoiceSessionScope, intent: Intent,
+    live_room: impl Fn(VoiceRoomTicket) -> bool) -> Option<Command> {
+    let belongs = match &intent {
+        Intent::Confirmed(action) => view.includes(action.target()),
+        Intent::Decline(ticket) => view.includes(CallTarget::Friend(ticket.peer)),
+        Intent::Scoped(scope, _) => view.includes(scope.target),
+        Intent::Settings(_) | Intent::Device { .. } | Intent::Devices => call_settings_in_view(state, view),
+    };
+    if !belongs { return None; }
+    route(state, expected, intent, live_room)
+}
+
 fn settings_allowed(state: &State, change: &VoiceSettingsChange) -> bool {
     use VoiceSettingsChange::*;
     let Some(session) = session_scope(state) else { return false; };
@@ -601,8 +658,12 @@ fn settings_allowed(state: &State, change: &VoiceSettingsChange) -> bool {
         return false;
     }
     let member = |id: SteamId, revision: u64| id != 0 && id != state.steam_id && revision != 0
-        && call.is_some_and(|c| c.phase == CallPhase::InCall && c.people.iter()
-            .filter(|p| p.steam_id == id && p.stream_revision == revision).count() == 1);
+        && call.is_some_and(|c| {
+            let mut people = c.people.iter().filter(|p| p.steam_id == id);
+            c.phase == CallPhase::InCall
+                && people.next().is_some_and(|p| p.stream_revision == revision)
+                && people.next().is_none()
+        });
     let gain_valid = |gain: f32| gain.is_finite() && (0.0..=4.0).contains(&gain);
     match change {
         Input(selected) | Output(selected) => {
@@ -1080,10 +1141,7 @@ fn invite_armed_tickets(view: View, visit: u64, frame: u64,
 }
 
 fn confirmation_id(action: Confirm, label: &'static str) -> Id {
-    match action {
-        Confirm::Accept(ticket) => voice_id((ticket, label)),
-        _ => voice_id(label),
-    }
+    voice_id((action, label))
 }
 
 fn confirm_allowed(state: &State, action: Confirm, live_room: impl Fn(VoiceRoomTicket) -> bool) -> bool {
@@ -1150,14 +1208,14 @@ fn return_to_row(bp: &mut BigPicture, origin: Id) {
 // Both dismiss routes keep their original same-frame fences. Do not restore
 // focus to a prior visit, but do quarantine its pointer/pad input on retirement.
 fn panel_input_fence(ctx: &egui::Context, frame: u64, old_picker: bool,
-    retired_picker: bool, expired_invite: bool) -> bool {
-    let picker_fence=voice_id("device-picker-dismissed");
-    let invite_fence=voice_id("invite-dismissed");
+    retired_picker: bool, retired_confirmation: bool) -> bool {
+    let picker_fence = voice_id("device-picker-dismissed");
+    let confirmation_fence = voice_id("confirmation-dismissed");
     ctx.data_mut(|d| {
         if retired_picker { d.insert_temp(picker_fence, frame); }
-        if expired_invite { d.insert_temp(invite_fence, frame); }
-        old_picker || d.get_temp::<u64>(picker_fence)==Some(frame)
-            || d.get_temp::<u64>(invite_fence)==Some(frame)
+        if retired_confirmation { d.insert_temp(confirmation_fence, frame); }
+        old_picker || d.get_temp::<u64>(picker_fence) == Some(frame)
+            || d.get_temp::<u64>(confirmation_fence) == Some(frame)
     })
 }
 
@@ -1181,12 +1239,14 @@ struct Controls {
 /// Focus is restored only to the currently armed visit's origin.
 pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
     owner: VoiceSessionScope, visit: u64) -> bool {
+    if bp.page_focus_epoch != visit { return false; }
+    let Some(view) = View::from_voice_page(bp.page(), owner) else { return false; };
     let key = voice_id("confirmation");
     let frame = ctx.cumulative_frame_nr();
     let picker = ctx.data_mut(|d| {
         let key = voice_id("device-picker");
         let p = d.get_temp::<DevicePicker>(key)?;
-        if !p.same_visit(p.view, Some(owner), visit, frame) { return None; }
+        if !p.same_visit(view, Some(owner), visit, frame) { return None; }
         d.remove::<DevicePicker>(key);
         d.insert_temp(voice_id("device-picker-dismissed"), frame);
         Some(p)
@@ -1198,11 +1258,9 @@ pub(crate) fn cancel_pending(bp: &mut BigPicture, ctx: &egui::Context,
     }
     let pending = ctx.data_mut(|d| {
         let p = d.get_temp::<Pending>(key)?;
-        if !p.valid(p.view, Some(owner), visit, frame) { return None; }
+        if !p.valid(view, Some(owner), visit, frame) { return None; }
         d.remove::<Pending>(key);
-        if matches!(p.action, Confirm::Accept(_)) {
-            d.insert_temp(voice_id("invite-dismissed"), frame);
-        }
+        d.insert_temp(voice_id("confirmation-dismissed"), frame);
         Some(p)
     });
     let Some(p) = pending else { return false; };
@@ -1248,26 +1306,26 @@ impl Controls {
             d.get_temp::<u64>(voice_id("device-picker-dismissed")) == Some(frame),
         ));
         let from_this_visit = old_picker.filter(|p| p.same_visit(view, session, visit, frame));
-        let mut device_picker = from_this_visit.filter(|p| pending.is_none() && requests.ordinary_ready() && p.current(&f.app.state));
+        let mut device_picker = from_this_visit.filter(|p| pending.is_none() && requests.ordinary_ready()
+            && call_settings_in_view(&f.app.state, view) && p.current(&f.app.state));
         if let Some(p) = device_picker.as_mut() { p.seen = frame; }
         if let Some(p) = from_this_visit.filter(|_| device_picker.is_none()) {
             return_to_row(bp, p.origin);
         }
         // Keep the old picker fence even across account, call or page visits.
-        // Expired/replaced invite input may not fall through to a new row at
-        // the same coordinates. Retire the marker for this entire UI frame,
-        // including a repeat layout pass after Controls::finish removed it.
-        let expired_invite = pending.is_none() && previous.is_some_and(|p|
-            matches!(p.action, Confirm::Accept(_)));
+        // Any expired/replaced review may leave a same-frame input edge,
+        // including for the independent group management entry. The fence
+        // survives an egui repeat pass after Controls::finish removes it.
+        let retired_confirmation = pending.is_none() && previous.is_some();
         let block_panel = panel_input_fence(ui.ctx(), frame, old_picker.is_some(),
-            old_picker.is_some() && device_picker.is_none(), expired_invite) || dismissed || request_transition;
+            old_picker.is_some() && device_picker.is_none(), retired_confirmation) || dismissed || request_transition;
         Self { view, session, frame, visit, key, pending, device_picker, requests, block_panel, intent: None, enabled }
     }
 
     fn activate(&mut self, bp: &mut BigPicture, origin: Id, action: Confirm) {
         let Some(session) = self.session else { return };
         if self.pending.is_some() || self.device_picker.is_some() || self.block_panel || self.intent.is_some()
-            || !self.requests.allows_confirm(action) { return; }
+            || !self.view.includes(action.target()) || !self.requests.allows_confirm(action) { return; }
         self.pending = Some(Pending { view: self.view, session, action,
             visit: self.visit, armed_frame: self.frame, seen_frame: self.frame, origin });
         bp.preferred = Some(confirmation_id(action, "confirm-cancel"));
@@ -1380,7 +1438,7 @@ impl Controls {
                     _ => None,
                 };
                 let feedback = voice_id("room-join-rejected");
-                if let Some(cmd) = route(&f.app.state, session, intent,
+                if let Some(cmd) = route_visible(&f.app.state, self.view, session, intent,
                     |ticket| current_room_ticket(&f.app.state, &f.app.client, ticket)) {
                     let requested = place.and_then(|place| {
                         let (target, call) = match &cmd {
@@ -1410,7 +1468,7 @@ impl Controls {
                             // same ticket; no fallback to bare JoinRoom.
                             let queued = f.app.client.try_join_voice_room(ticket);
                             if queued {
-                                requests.note_admission(Confirm::JoinRoom(ticket), &f.app.state, f.now);
+                                requests.note_admission(Confirm::JoinRoom(ticket), place, &f.app.state, f.now);
                             }
                             ui.ctx().data_mut(|d| {
                                 d.insert_temp(request_key, requests);
@@ -1427,7 +1485,7 @@ impl Controls {
                                 ui.ctx().data_mut(|d| d.insert_temp(voice_id("settings-request"),
                                     (self.view, self.visit, *ticket)));
                             }
-                            requests.note_other(&other, &f.app.state, f.now);
+                            requests.note_other(&other, place, &f.app.state, f.now);
                             f.app.client.send(other);
                             ui.ctx().data_mut(|d| d.insert_temp(request_key, requests));
                             if let Some(requested) = requested {
@@ -1797,8 +1855,10 @@ fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mu
 
 fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls: &mut Controls) {
     let Some(session) = controls.session else { return };
-    let enabled = controls.pending.is_none() && controls.intent.is_none() && controls.requests.ordinary_ready();
     let state = &f.app.state;
+    let in_view = call_settings_in_view(state, controls.view);
+    let enabled = controls.pending.is_none() && controls.intent.is_none()
+        && controls.requests.ordinary_ready() && in_view;
     let s = &state.voice_settings;
     let scope_ready = s.readback.session == Some(session);
     let baseline = SettingsBaseline::observed(state);
@@ -1826,7 +1886,7 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
         if inputs.is_empty() { panel.text(ui, t!("No microphone devices found"), false); }
         if outputs.is_empty() { panel.text(ui, t!("No output devices found"), false); }
         device_row(bp, ui, panel, controls, state, true, inputs, enabled && live && scope_ready);
-        if state.voice.call.as_ref().is_some_and(|c| !c.muted) {
+        if call_in_view(state, controls.view).is_some_and(|(call, _)| !call.muted) {
             panel.text(ui, t!("Changing microphones revokes microphone permission for this call."), false);
         }
         device_row(bp, ui, panel, controls, state, false, outputs, enabled && live && scope_ready);
@@ -1940,10 +2000,10 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
     if let Some(ended) = ended {
         panel.text(ui, ended.label(), false);
     }
-    if let Some(admission) = controls.requests.admission {
-        if view.includes(admission.target()) && target_allowed(state, admission.target()) {
-            panel.text(ui, &target_name(state, admission.target()), true);
-        }
+    let visible_admission = controls.feedback_place().and_then(|place| controls.requests.visible_admission(
+        place, state, |ticket| current_room_ticket(state, &f.app.client, ticket)));
+    if let Some(admission) = visible_admission {
+        panel.text(ui, &target_name(state, admission.target()), true);
         let label = request_label(f.now, admission.since);
         panel.text(ui, label, false);
         if label == t!("Not confirmed") {
@@ -2001,15 +2061,15 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 let armed = armed_tickets.contains(&ticket);
                 panel.text(ui, &state.persona(id).display_name(), true);
                 let decline_since = controls.requests.declining(ticket);
-                let answering = controls.requests.admission.is_some_and(|a| a.action == Confirm::Accept(ticket));
+                let answering = visible_admission.filter(|a| a.action == Confirm::Accept(ticket));
                 if let Some(since) = decline_since {
                     let label = request_label(f.now, since);
                     panel.text(ui, label, false);
                     if label != t!("Not confirmed") {
                         ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
                     }
-                } else if answering {
-                    panel.text(ui, request_label(f.now, controls.requests.admission.unwrap().since), false);
+                } else if let Some(admission) = answering {
+                    panel.text(ui, request_label(f.now, admission.since), false);
                 } else {
                     panel.text(ui, t!("Calling you…"), false);
                 }
@@ -2045,7 +2105,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 for id in friends {
                     let name = state.persona(id).display_name();
                     let key = voice_id((controls.session, id, "call"));
-                    let request = controls.requests.admission.filter(|a| a.target() == CallTarget::Friend(id));
+                    let request = visible_admission.filter(|a| a.target() == CallTarget::Friend(id));
                     let action = request.map_or(t!("Start a voice call"), |a| request_label(f.now, a.since));
                     if panel.row(bp, ui, key, &name, friend_presence(state, id), Some(action), false,
                         controls.requests.ordinary_ready()) {
@@ -2065,7 +2125,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 let members = t!("{n} people in voice", n = room.members);
                 let target = CallTarget::Room { group, room: room.id };
                 if state.voice.call.as_ref().is_some_and(|call| call.target == target) { continue; }
-                let action = controls.requests.admission.filter(|a| a.target() == target)
+                let action = visible_admission.filter(|a| a.target() == target)
                     .map_or(t!("Join voice"), |a| request_label(f.now, a.since));
                 if panel.row(bp, ui, key, &room.name, Some(&members), Some(action), false,
                     state.voice.call.is_none() && ticket.is_some() && controls.requests.ordinary_ready()) {
@@ -3121,7 +3181,7 @@ mod tests {
         assert!(requests.reconcile(&state));
         assert!(requests.ordinary_ready());
         let start = Confirm::Start(CallTarget::Friend(9));
-        requests.note_other(&Command::VoiceSessionScoped(session, VoiceOp::CallFriend(9)), &state, 10.0);
+        requests.note_other(&Command::VoiceSessionScoped(session, VoiceOp::CallFriend(9)), None, &state, 10.0);
         assert!(!requests.allows_confirm(start));
         assert!(!requests.allows_confirm(Confirm::Start(CallTarget::Friend(10))));
         assert!(!requests.allows_confirm(Confirm::JoinRoom(room)));
@@ -3155,7 +3215,7 @@ mod tests {
         let mut requests = VoiceRequests::default();
         requests.reconcile(&state);
         let cmd = Command::VoiceSessionScoped(session, VoiceOp::CallFriend(9));
-        requests.note_other(&cmd, &state, 1.0);
+        requests.note_other(&cmd, None, &state, 1.0);
         assert!(!requests.reconcile(&state));
         assert!(!requests.ordinary_ready());
         assert_eq!(request_label(100.0, 1.0), t!("Not confirmed"));
@@ -3164,7 +3224,7 @@ mod tests {
         // Only a new explicit consent may use the re-enabled action.
         assert!(requests.allows_confirm(Confirm::Start(CallTarget::Friend(9))));
         assert!(state.voice.call.is_none());
-        requests.note_other(&cmd, &state, 101.0);
+        requests.note_other(&cmd, None, &state, 101.0);
         state.voice_problem = None;
         state.voice_ended = None;
         requests.reconcile(&state);
@@ -3186,7 +3246,7 @@ mod tests {
         state.voice.incoming_tickets = vec![a];
         let mut requests = VoiceRequests::default();
         requests.reconcile(&state);
-        requests.note_other(&Command::VoiceSessionScoped(session, VoiceOp::Decline(a)), &state, 2.0);
+        requests.note_other(&Command::VoiceSessionScoped(session, VoiceOp::Decline(a)), None, &state, 2.0);
         assert!(!requests.allows_intent(&Intent::Decline(a)));
         assert!(!requests.allows_confirm(Confirm::Accept(a)));
         state.voice.incoming_tickets = vec![b];
@@ -3194,7 +3254,7 @@ mod tests {
         assert!(requests.allows_confirm(Confirm::Accept(b)));
         assert!(!confirm_allowed(&state, Confirm::Accept(a), |_| false));
         assert!(confirm_allowed(&state, Confirm::Accept(b), |_| false));
-        requests.note_other(&Command::VoiceSessionScoped(session, VoiceOp::Accept(b)), &state, 3.0);
+        requests.note_other(&Command::VoiceSessionScoped(session, VoiceOp::Accept(b)), None, &state, 3.0);
         assert!(!requests.allows_confirm(Confirm::Accept(b)));
         assert!(!requests.allows_intent(&Intent::Decline(b)));
         // A cancellation that removes the original invitation with no call
@@ -3215,7 +3275,7 @@ mod tests {
         let (mut state, session, old) = w17_state(w36_room());
         let mut requests = VoiceRequests::default();
         requests.reconcile(&state);
-        requests.note_other(&Command::VoiceScoped(old, VoiceOp::Leave), &state, 4.0);
+        requests.note_other(&Command::VoiceScoped(old, VoiceOp::Leave), None, &state, 4.0);
         assert!(!requests.allows_intent(&Intent::Scoped(old, VoiceOp::Leave)));
         assert!(requests.allows_intent(&Intent::Scoped(old, VoiceOp::SetMuted(true))));
         assert!(!requests.allows_confirm(Confirm::Microphone(old, 4)));
@@ -3227,11 +3287,109 @@ mod tests {
         state.voice_call_scope = None;
         assert!(requests.reconcile(&state));
         assert!(requests.allows_confirm(Confirm::JoinRoom(other)));
-        requests.note_admission(Confirm::JoinRoom(other), &state, 5.0);
+        requests.note_admission(Confirm::JoinRoom(other), None, &state, 5.0);
         state.voice_session_scope = Some(VoiceSessionScope { epoch: session.epoch + 1, ..session });
         assert!(requests.reconcile(&state));
         assert!(requests.ordinary_ready());
         assert!(route(&state, session, Intent::Confirmed(Confirm::JoinRoom(other)), |_| true).is_none());
+    }
+
+    #[test]
+    fn w42_voice_reentry_does_not_claim_another_view_or_visit_admission() {
+        let (mut state, session, _) = w17_state(CallTarget::Friend(9));
+        state.voice.call = None;
+        state.voice_call_scope = None;
+        state.friends.insert(9, Relationship::Friend);
+        let old = VoiceInviteTicket { session, peer: 9, voice_chat: 40, generation: 2 };
+        let new = VoiceInviteTicket { voice_chat: 41, generation: 3, ..old };
+        state.voice.incoming_tickets = vec![old];
+        let origin = FeedbackPlace { view: View::Friend(Some(9)), session, visit: 7, frame: 10 };
+        let mut requests = VoiceRequests::default();
+        requests.reconcile(&state);
+        requests.note_admission(Confirm::Accept(old), Some(origin), &state, 1.0);
+        assert!(requests.visible_admission(FeedbackPlace { frame: 11, ..origin }, &state, |_| false).is_some());
+        for other in [
+            FeedbackPlace { view: View::Group(22), ..origin },
+            FeedbackPlace { view: View::Friend(None), ..origin },
+            FeedbackPlace { visit: 8, ..origin },
+        ] {
+            assert!(requests.visible_admission(other, &state, |_| false).is_none());
+        }
+        assert!(!requests.ordinary_ready()); // Hiding feedback does not fake release.
+        state.voice.incoming_tickets = vec![new];
+        assert!(requests.visible_admission(origin, &state, |_| false).is_none());
+        assert!(route_visible(&state, origin.view, session, Intent::Confirmed(Confirm::Accept(old)), |_| false).is_none());
+        assert!(route_visible(&state, View::Group(22), session, Intent::Decline(new), |_| false).is_none());
+        assert!(requests.reconcile(&state));
+        assert!(requests.ordinary_ready());
+        assert!(route_visible(&state, origin.view, session, Intent::Decline(new), |_| false).is_some());
+    }
+
+    #[test]
+    fn w42_voice_actions_stay_in_displayed_room_and_call_generation() {
+        let (mut state, session, old) = w17_state(w36_room());
+        let shown = View::Group(22);
+        let foreign = View::Group(23);
+        let setting = || SettingsBaseline::observed(&state).unwrap().press(
+            SettingsEdit::gain(GainTarget::Input, state.voice_settings.input_volume, Some(0.5)));
+        assert!(route_visible(&state, shown, session, Intent::Settings(setting()), |_| false).is_some());
+        assert!(route_visible(&state, foreign, session, Intent::Settings(setting()), |_| false).is_none());
+        assert!(route_visible(&state, View::Friend(None), session, Intent::Scoped(old, VoiceOp::Leave), |_| false).is_none());
+        assert!(route_visible(&state, shown, session, Intent::Scoped(old, VoiceOp::Leave), |_| false).is_some());
+        let replacement = VoiceCallScope { generation: old.generation + 1, ..old };
+        state.voice_call_scope = Some(replacement);
+        assert!(route_visible(&state, shown, session, Intent::Scoped(old, VoiceOp::SetMuted(true)), |_| false).is_none());
+        assert!(matches!(
+            route_visible(&state, shown, session, Intent::Scoped(replacement, VoiceOp::SetMuted(true)), |_| false),
+            Some(Command::VoiceScoped(scope, VoiceOp::SetMuted(true))) if scope == replacement));
+        state.voice_call_scope = None;
+        assert!(!call_settings_in_view(&state, shown));
+    }
+
+    #[test]
+    fn w42_voice_cancel_and_retirement_never_rearm_another_row_in_the_same_frame() {
+        let session = VoiceSessionScope { account: 7, epoch: 3 };
+        let view = View::Group(22);
+        let ticket = VoiceRoomTicket { session, group: 22, room: 8, lease: 4 };
+        let action = Confirm::JoinRoom(ticket);
+        let pending = Pending { view, session, action, visit: 8, armed_frame: 9, seen_frame: 10,
+            origin: voice_id((ticket, "room")) };
+        let page = Page::Voice(session, VoiceRoute::Group(22));
+        assert_eq!(View::from_voice_page(page, session), Some(view));
+        assert_eq!(View::from_voice_page(Page::Voice(session, VoiceRoute::Friends(Some(9))),
+            VoiceSessionScope { epoch: 4, ..session }), None);
+        assert!(!pending.valid(View::Group(23), Some(session), 8, 10));
+        assert!(!pending.valid(view, Some(session), 9, 10));
+        assert!(pending.valid(view, Some(session), 8, 10));
+        assert_ne!(confirmation_id(action, "confirm-apply"),
+            confirmation_id(Confirm::JoinRoom(VoiceRoomTicket { lease: 5, ..ticket }), "confirm-apply"));
+        let ctx = egui::Context::default();
+        assert!(panel_input_fence(&ctx, 10, false, false, true));
+        assert!(panel_input_fence(&ctx, 10, false, false, false));
+        assert!(!panel_input_fence(&ctx, 11, false, false, false));
+        ctx.data_mut(|d| d.insert_temp(voice_id("confirmation-dismissed"), 11u64));
+        assert!(panel_input_fence(&ctx, 11, false, false, false));
+        assert!(!panel_input_fence(&ctx, 12, false, false, false));
+    }
+
+    #[test]
+    fn w42_voice_member_requires_one_identity_and_the_exact_stream_incarnation() {
+        let (mut state, session, _) = w17_state(w36_room());
+        let member = model::voice::Participant { steam_id: 9, stream_revision: 4, ..Default::default() };
+        state.voice.call.as_mut().unwrap().people = vec![member.clone()];
+        let mute = |state: &State| {
+            let baseline = SettingsBaseline::observed(state).unwrap();
+            let press = baseline.press(SettingsEdit::PersonMute { who: 9, stream_revision: 4,
+                original: false, desired: true });
+            route_visible(state, View::Group(22), session, Intent::Settings(press), |_| false)
+        };
+        assert!(mute(&state).is_some());
+        state.voice.call.as_mut().unwrap().people.push(model::voice::Participant {
+            stream_revision: 5, ..member
+        });
+        assert!(mute(&state).is_none());
+        state.voice.call.as_mut().unwrap().people.remove(0);
+        assert!(mute(&state).is_none());
     }
 
     #[test]
