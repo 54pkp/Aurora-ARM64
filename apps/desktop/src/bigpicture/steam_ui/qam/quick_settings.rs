@@ -571,9 +571,8 @@ struct QuickRow {
     enabled: bool,
 }
 
-// Group equal adjacent control reasons without rewording the authoritative
-// provider text. The reason is a separate readable, non-interactive note,
-// never part of a switch label or its hit rectangle.
+// Group equal display reasons. The reason is a readable non-interactive
+// note, never part of a switch label or its hit rectangle.
 fn grouped_toggle_reasons<const N: usize>(entries: [(&str, Option<&str>); N]) -> Vec<String> {
     let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
     for (label, reason) in entries {
@@ -591,11 +590,23 @@ fn toggle_reason<'a>(on: Option<bool>, disabled: Option<&'a str>) -> Option<&'a 
     disabled.or_else(|| on.is_none().then(|| t!("Unknown")))
 }
 
+// Shorten only the renderer's known SSH guard copy. Availability and the
+// authoritative readback are consumed unchanged by input and dispatch.
+fn radio_reason_for_display(reason: Option<&str>) -> Option<&str> {
+    reason.map(|why| if why == t!("Wi-Fi changes blocked while SSH is active") {
+        t!("SSH safety guard")
+    } else {
+        why
+    })
+}
+
 fn quick_reason_notes(model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability) -> [Vec<String>; 2] {
     [
         grouped_toggle_reasons([
-            (t!("Airplane mode"), toggle_reason(model.airplane_mode, availability.airplane_disabled)),
-            (t!("Wi-Fi"), toggle_reason(model.wifi_enabled, availability.wifi_disabled)),
+            (t!("Airplane mode"), radio_reason_for_display(toggle_reason(
+                model.airplane_mode, availability.airplane_disabled))),
+            (t!("Wi-Fi"), radio_reason_for_display(toggle_reason(
+                model.wifi_enabled, availability.wifi_disabled))),
             (t!("Bluetooth"), toggle_reason(model.bluetooth_enabled, availability.bluetooth_disabled)),
             (t!("Night mode"), toggle_reason(model.night_mode, availability.night_mode_disabled)),
         ]),
@@ -664,30 +675,38 @@ impl QuickRowsLayout {
                 rows[index] = Some(QuickRow { id: row_id(QUICK_ROWS[index]), rect, enabled: enabled[index] });
                 y = rect.bottom();
             }
+            let next_stock_section = y + panel_paint::SECTION_GAP_CSS * s;
             let group = section.checked_sub(2).and_then(|i| reason_notes.get(i));
             if let Some(group) = group.filter(|group| !group.is_empty()) {
-                // Use the measured complete text as part of the same scroll
-                // layout; reserve no permanent extra row in the healthy case.
-                y += 5.0 * s;
+                // A single short reason fits between stock groups. At high
+                // zoom or in a narrow pane reserve the complete measured
+                // text, without hiding it or overlapping the next header.
+                y += 3.0 * s;
                 for galley in group {
                     let rect = Rect::from_min_size(egui::pos2(span.min, y),
                         egui::vec2(span.span().max(1.0), galley.size().y.max(s)));
                     notes.push((rect, galley.clone()));
                     y = rect.bottom() + 3.0 * s;
                 }
-                if section != 3 { y += 9.0 * s; }
-            } else if section != 3 {
-                y += panel_paint::SECTION_GAP_CSS * s;
+            }
+            if section != 3 {
+                y = y.max(next_stock_section);
             }
         }
         Self { headers, rows, notes, end: y }
     }
 
     fn neighbor(&self, from: Id, dir: Dir, clip: Rect) -> Option<QuickRow> {
-        let index = self.rows.iter().position(|r| r.is_some_and(|r| r.id == from && r.enabled))?;
         let can_reveal = |row: QuickRow| row.enabled && row.rect.is_positive() && row.rect.is_finite()
             && row.rect.height() <= clip.height()
             && row.rect.left() >= clip.left() && row.rect.right() <= clip.right();
+        // The host registers this real first extension card even while
+        // scrolling. Returning from it must resolve the stock neighbour
+        // before the visible-list fallback, which omits a clipped Auto row.
+        if dir == Dir::Up && from == row_id("system-output") {
+            return self.rows.iter().rev().flatten().copied().find(|r| can_reveal(*r));
+        }
+        let index = self.rows.iter().position(|r| r.is_some_and(|r| r.id == from && r.enabled))?;
         match dir {
             Dir::Up => self.rows[..index].iter().rev().flatten().copied().find(|r| can_reveal(*r)),
             Dir::Down => self.rows[index + 1..].iter().flatten().copied().find(|r| can_reveal(*r)),
@@ -723,6 +742,30 @@ pub(crate) fn begin_row_reveal_pass(ctx: &egui::Context, scroll_pos: f32, manual
     ctx.data_mut(|d| d.insert_temp(key, RowRevealPass {
         pass, scroll_pos, manual, offer: None, settled: false,
     }));
+}
+
+/// Keep the stock first page intact. The real Aurora audio device controls
+/// continue in the same scroll body below its first viewport, not as a
+/// partially visible ninth stock row. Use the unscrolled fold so the mount
+/// never chases the current scroll position or the moving ancestor clip.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn native_audio_continuation(
+    span: egui::Rangef, viewport: Rect, stock_end: f32, scroll_px: f32, s: f32,
+) -> Option<(Rect, f32)> {
+    if !viewport.is_positive() || !viewport.is_finite() || !stock_end.is_finite()
+        || !scroll_px.is_finite() || scroll_px < 0.0 || !s.is_finite() || s <= 0.0
+        || !span.min.is_finite() || !span.max.is_finite() || span.span() <= 0.0
+    {
+        return None;
+    }
+    let top = (stock_end + panel_paint::SECTION_GAP_CSS * s)
+        .max(viewport.bottom() - scroll_px);
+    let header = Rect::from_min_max(
+        egui::pos2(span.min, top),
+        egui::pos2(span.max, top + panel_paint::SECTION_HEADER_HEIGHT_CSS * s),
+    );
+    let next = header.bottom() + panel_paint::SECTION_HEADER_GAP_CSS * s;
+    (header.is_finite() && next.is_finite()).then_some((header, next))
 }
 
 pub(crate) fn take_row_reveal(ctx: &egui::Context) -> Option<(Id, Rect)> {
@@ -1394,6 +1437,24 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         });
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(pass) = ui.ctx().data(|d| {
+        d.get_temp::<RowRevealPass>(row_reveal_key(ui.ctx(), "pass"))
+    }).filter(|pass| pass.pass == ui.ctx().cumulative_pass_nr())
+        && let Some((header, next)) = native_audio_continuation(
+            span, viewport, layout.end, pass.scroll_pos, s,
+        )
+    {
+        if let Some(visible) = rail::visible_whole_row(header, viewport, ui_clip, false) {
+            panel_paint::paint_qam_section_header(
+                &ui.painter().with_clip_rect(visible), header, t!("Audio device"), s,
+            );
+        }
+        // The host immediately appends its existing endpoint-bound cards.
+        // No reparenting, new selector, hidden action or cached readback.
+        return (next, intent);
+    }
+
     (layout.end, intent)
 }
 
@@ -1489,6 +1550,7 @@ mod tests {
         now: f64,
         tab: Id,
         volume_endpoint: Option<u64>,
+        native_output: bool,
     }
 
     impl RevealHarness {
@@ -1510,7 +1572,7 @@ mod tests {
                     ..Default::default()
                 },
                 scale, visit: 1, now: 2.0, tab: Id::new("w21-quick-settings-test-tab"),
-                volume_endpoint: None,
+                volume_endpoint: None, native_output: false,
             }
         }
 
@@ -1548,19 +1610,37 @@ mod tests {
                     drawer: 6, visit: self.visit, page_visit: 7, configure: Some(8),
                     viewport: ctx.viewport_id(), pixels_per_point: ctx.pixels_per_point().to_bits(), bounds: view,
                 };
-                let (_, intent) = draw_scoped_quick_settings_sections(
+                let (end, intent) = draw_scoped_quick_settings_sections(
                     ui, &mut self.focus, frame.step.0, frame.step.1, view, view, view.top() - pos,
                     self.scale, true, pos > 0.5, Place::Page, &self.model, self.availability,
                     QuickSettingsDragTargets {
                         scope: Some(scope), volume: self.volume_endpoint, ..Default::default()
                     },
                 );
-                // A later native Mixer row appears in the old registration
-                // list. The logical Quick Settings neighbor must win instead.
-                let mixer = Id::new("w21-test-mixer");
-                self.focus.item(ui, mixer, Rect::from_min_size(view.min, vec2(1.0, 1.0)), view, Place::Page);
+                let settled = row_reveal_focus_committed(&ctx);
                 let offer = take_row_reveal(&ctx);
                 assert!(take_row_reveal(&ctx).is_none(), "one offer per paint pass");
+                if self.native_output {
+                    // Match the native host: register only when no body reveal
+                    // claimed this pass. The Windows harness projects the
+                    // same native mount without calling a platform backend.
+                    if offer.is_none() && !settled {
+                        let span = panel_paint::qam_content_span(view, self.scale);
+                        let top = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+                            end
+                        } else {
+                            native_audio_continuation(span, view, end, pos, self.scale).unwrap().1
+                        };
+                        let rect = Rect::from_min_size(egui::pos2(span.min, top),
+                            vec2(span.span(), 88.0 * self.scale));
+                        self.focus.item(ui, row_id("system-output"), rect, view, Place::Page);
+                    }
+                } else {
+                    // A later Mixer row appears in the old registration
+                    // list. The logical Quick Settings neighbour wins first.
+                    let mixer = Id::new("w21-test-mixer");
+                    self.focus.item(ui, mixer, Rect::from_min_size(view.min, vec2(1.0, 1.0)), view, Place::Page);
+                }
                 if offer.is_none() {
                     if frame.entered_empty {
                         self.focus.end_drawer_entry(&[], self.tab);
@@ -1568,7 +1648,7 @@ mod tests {
                         self.focus.end(&[], self.tab);
                     }
                 }
-                result = (offer, row_reveal_focus_committed(&ctx), intent);
+                result = (offer, settled, intent);
             }).textures_delta.clear();
             result
         }
@@ -1913,6 +1993,98 @@ mod tests {
             assert_eq!(h.frame(bottom_css + 2.0, None, true, false).2,
                 Some(QuickSettingsSectionIntent::ToggleAutoScaleUi));
         }
+    }
+
+    #[test]
+    fn w48_qam_ssh_short_reason_fits_stock_gap_keeps_writes_locked_and_wraps_if_needed() {
+        let long = t!("Wi-Fi changes blocked while SSH is active");
+        let short = t!("SSH safety guard");
+        assert_ne!(long, short);
+        assert_eq!(radio_reason_for_display(Some("Busy")), Some("Busy"));
+        assert_eq!(radio_reason_for_display(None), None);
+        let mut h = RevealHarness::new(true, 580.0, 420.0);
+        h.model.wifi_enabled = Some(true);
+        h.availability.airplane_disabled = Some(long);
+        h.availability.wifi_disabled = Some(long);
+        h.availability.bluetooth_disabled = None;
+        h.availability.auto_scale_disabled = None;
+        let [radio_notes, scale_notes] = quick_reason_notes(&h.model, h.availability);
+        assert_eq!(radio_notes, vec![format!("{} / {}: {short}", t!("Airplane mode"), t!("Wi-Fi"))]);
+        assert!(scale_notes.is_empty());
+
+        let ctx = h.ctx.clone();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        ui::install_fonts(&ctx);
+        for (width_css, scale) in [(268.0, 1.42), (65.0, 1.42 * 1.30)] {
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let pane = Rect::from_min_size(egui::pos2(300.0, 100.0),
+                    vec2((width_css + 32.0) * scale, 590.0 * scale));
+                let span = panel_paint::qam_content_span(pane, scale);
+                let galley = quick_reason_galley(ui.painter(), span, scale, &radio_notes[0]);
+                let stock = QuickRowsLayout::new(pane, span, pane.top(), scale, &h.model, h.availability);
+                let warned = QuickRowsLayout::with_notes(pane, span, pane.top(), scale,
+                    &h.model, h.availability, [vec![galley.clone()], vec![]]);
+                assert_eq!(galley.text(), radio_notes[0]);
+                assert!(!warned.rows[3].unwrap().enabled && !warned.rows[4].unwrap().enabled);
+                assert_eq!(warned.rows[4].unwrap().rect, stock.rows[4].unwrap().rect);
+                assert!(warned.notes[0].0.bottom() <= warned.headers[3].top());
+                if galley.size().y + 6.0 * scale <= panel_paint::SECTION_GAP_CSS * scale {
+                    assert_eq!(warned.headers[3], stock.headers[3]);
+                }
+            }).textures_delta.clear();
+        }
+        h.focus.current = Some(row_id("system-wifi"));
+        assert_eq!(h.frame(0.0, None, true, false).2, None);
+        assert!(!h.focus.exists(row_id("system-wifi")));
+    }
+
+    #[test]
+    fn w48_qam_native_audio_continuation_is_below_default_fold_and_scrolls_in_content_space() {
+        for (width_css, height_css, stock_css, s) in [
+            (268.0, 618.5, 552.0, 1.42_f32),
+            (142.0, 355.0, 586.0, 1.42 * 1.3),
+            (226.0, 650.0, 554.0, 1.42 * 1.5),
+        ] {
+            let v = Rect::from_min_size(egui::pos2(100.0, 100.0),
+                vec2(width_css * s, height_css * s));
+            let span = egui::Rangef::new(v.left(), v.right());
+            let end = v.top() + stock_css * s;
+            let (header, output_top) = native_audio_continuation(span, v, end, 0.0, s).unwrap();
+            assert!(header.top() >= v.bottom());
+            assert!(output_top > header.bottom());
+            assert!(rail::visible_whole_row(header, v, v, false).is_none());
+            let scroll = output_top + 116.0 * s - v.bottom();
+            let (revealed_header, revealed_top) =
+                native_audio_continuation(span, v, end - scroll, scroll, s).unwrap();
+            assert!((revealed_header.top() + scroll - header.top()).abs() < 0.01);
+            assert!((revealed_top + scroll - output_top).abs() < 0.01);
+            let output = Rect::from_min_size(egui::pos2(span.min, revealed_top),
+                vec2(span.span(), 88.0 * s));
+            assert!(v.contains_rect(output));
+            assert!(rail::visible_whole_row(revealed_header, v, v, false).is_some());
+        }
+    }
+
+    #[test]
+    fn w48_qam_up_from_audio_reveals_auto_before_new_confirm() {
+        let mut h = RevealHarness::new(true, 261.05, 300.0);
+        h.native_output = true;
+        h.availability.auto_scale_disabled = None;
+        let auto = row_id("auto-scale-ui");
+        let audio = row_id("system-output");
+        h.focus.current = Some(audio);
+        assert_eq!(h.frame(550.0, None, false, false), (None, false, None));
+        assert!(h.focus.exists(audio));
+        assert!(!h.focus.exists(auto));
+        let (offer, settled, intent) = h.frame(550.0, Some(Dir::Up), true, false);
+        let (id, rect) = offer.expect("clipped stock neighbour must be revealed");
+        assert_eq!((id, settled, intent), (auto, false, None));
+        assert_eq!(h.focus.current, Some(audio));
+        let scroll_css = rect.top() / h.scale - 8.0;
+        assert_eq!(h.frame(scroll_css, None, true, false), (None, true, None));
+        assert_eq!(h.focus.current, Some(auto));
+        assert_eq!(h.frame(scroll_css, None, true, false).2,
+            Some(QuickSettingsSectionIntent::ToggleAutoScaleUi));
     }
 
     #[test]
