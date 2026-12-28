@@ -3326,8 +3326,8 @@ mod tests {
         let scope = w34_dependency_row_scope();
         let ctx = egui::Context::default();
         let mut focus = crate::bigpicture::focus::Focus::default();
-        let _ = ctx.run(egui::RawInput { screen_rect: Some(scope.clip), ..Default::default() }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(scope.clip), ..Default::default() }, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.set_clip_rect(scope.clip);
                 let hit = focus.item(ui, Id::new("w34-fixture-full"), scope.bounds, scope.clip, Place::Page);
                 assert!(dependency_full_response(scope, &hit));
@@ -3338,6 +3338,7 @@ mod tests {
                 assert!(!dependency_full_response(DependencyRowScope { clip, ..scope }, &hit));
             });
         });
+        output.textures_delta.clear();
     }
 
     fn w34_apply_signed_dependencies(
