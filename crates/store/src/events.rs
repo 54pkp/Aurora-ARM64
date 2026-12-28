@@ -168,12 +168,14 @@ impl StoreClient {
         if app == 0 || count == 0 {
             return Ok(Vec::new());
         }
-        // Saved for an hour: news doesn't change that often.
-        // The request's lang_list also separates the cache entries by locale.
+        // The legacy Vec cannot distinguish a stale fallback from an
+        // authoritative result. It must not expose old cached bodies after
+        // a failed revalidation; use the same permission parser as snapshots.
         let (index, req) = self.events_request(app, count)?;
-        // Same checked parser for cache hits, network bytes and stale fallback.
-        self.cached_json_checked(req, std::time::Duration::from_secs(60 * 60),
-            "events-v2", |resp| parse_events(resp, index)).await
+        let (events, verified) = self.cached_json_checked_observed(req, None,
+            "events-legacy-v3", |resp| parse_events(resp, index)).await?;
+        if !verified { return Err(event_payload_error("news cache is not revalidated")); }
+        Ok(events)
     }
 
     /// A scoped revalidated feed. The caller owns its bounded freshness;
@@ -184,7 +186,7 @@ impl StoreClient {
             return Ok(EventRead { verified: true, ..Default::default() });
         }
         let (index, req) = self.events_request(app, count)?;
-        let namespace = format!("events-v3|{owner}|{}", self.language);
+        let namespace = format!("events-v4|{owner}|{}", self.language);
         let (mut read, verified) = self.cached_json_checked_observed(req, None, &namespace,
             |resp| parse_event_read(resp, index, event_unix_now(), true)).await?;
         read.verified = verified;
@@ -266,6 +268,31 @@ fn event_boundary(raw: &serde_json::Value, key: &str) -> Option<u64> {
     u32::try_from(n).ok().map(u64::from)
 }
 
+// Both the enclosing event and the announcement have their own visibility.
+// A missing optional announcement (including legacy null) is compatible;
+// an explicit hidden/banned flag vetoes the entire card, not just its body.
+// The announcement's own gid is a different identity from its event_gid.
+fn numeric_gid(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|n| *n != 0)
+}
+
+fn announcement_allowed(raw: &serde_json::Value, gid: u64) -> Option<bool> {
+    let Some(body) = raw.get("announcement_body").filter(|value| !value.is_null()) else {
+        return Some(true);
+    };
+    if !body.is_object() { return None; }
+    let hidden = event_flag(body, "hidden", false);
+    let banned = event_flag(body, "banned", false);
+    // A definitive veto remains a withdrawal even if other fields are missing.
+    if hidden == Some(true) || banned == Some(true) { return Some(false); }
+    hidden?;
+    banned?;
+    if let Some(link) = body.get("event_gid").filter(|value| !value.is_null()) {
+        if numeric_gid(link) != Some(gid) { return None; }
+    }
+    Some(true)
+}
+
 fn parse_events(resp: &serde_json::Value, language: usize) -> Result<Vec<GameEvent>> {
     parse_event_read(resp, language, event_unix_now(), false).map(|read| read.events)
 }
@@ -275,29 +302,44 @@ fn parse_event_read(resp: &serde_json::Value, language: usize, now: u64, strict:
         .ok_or_else(|| event_payload_error("invalid or missing events array"))?;
     let mut read = EventRead::default();
     let mut invalid = 0usize;
-    let mut gids = std::collections::HashSet::new();
+    // Do not make duplicate identities order-dependent, including on the
+    // legacy partial decoder: a visible sibling must not bypass a withdrawal.
+    let mut gids = std::collections::HashMap::new();
     for raw in events {
-        let (Some(published), Some(hidden), Some(start), Some(end)) = (
-            event_flag(raw, "published", true),
-            event_flag(raw, "hidden", false),
+        if let Some(gid) = raw.get("gid").and_then(numeric_gid) {
+            *gids.entry(gid).or_insert(0usize) += 1;
+        }
+    }
+    for raw in events {
+        let Some(gid) = raw.get("gid").and_then(numeric_gid) else { invalid += 1; continue };
+        if gids.get(&gid) != Some(&1) { invalid += 1; continue; }
+        let published = event_flag(raw, "published", true);
+        let hidden = event_flag(raw, "hidden", false);
+        let banned = event_flag(raw, "banned", false);
+        // A known withdrawal does not require decodable body/images or dates.
+        if published == Some(false) || hidden == Some(true) || banned == Some(true) {
+            continue;
+        }
+        let announcement = announcement_allowed(raw, gid);
+        if announcement == Some(false) { continue; }
+        let (Some(true), Some(false), Some(false), Some(true), Some(start), Some(end)) = (
+            published, hidden, banned, announcement,
             event_boundary(raw, "rtime32_visibility_start"),
             event_boundary(raw, "rtime32_visibility_end"),
         ) else { invalid += 1; continue };
-        let Ok(event) = serde_json::from_value::<RawEvent>(raw.clone()) else {
-            invalid += 1;
-            continue;
-        };
-        let Ok(gid) = event.gid.trim().parse::<u64>() else { invalid += 1; continue };
-        if gid == 0 || (end != 0 && start >= end) || (strict && !gids.insert(gid)) {
-            invalid += 1;
-            continue;
-        }
-        // Explicit withdrawal and hard-end expiry do not require body content.
-        if !published || hidden || (end != 0 && end <= now) { continue; }
+        if end != 0 && start >= end { invalid += 1; continue; }
+        if end != 0 && end <= now { continue; }
         if start > now {
             read.next_boundary = Some(read.next_boundary.map_or(start, |v| v.min(start)));
             continue;
         }
+        // No content deserialization, localization or artwork until both
+        // visibility scopes and the linked event identity have been checked.
+        let Ok(mut event) = serde_json::from_value::<RawEvent>(raw.clone()) else {
+            invalid += 1;
+            continue;
+        };
+        event.gid = gid.to_string();
         let content = !event.event_name.trim().is_empty()
             || !event.announcement_body.headline.trim().is_empty()
             || !event.announcement_body.body.trim().is_empty();
@@ -501,6 +543,11 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+fn event_gid_string<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(numeric_gid(&value).map(|gid| gid.to_string()).unwrap_or_default())
+}
+
 fn int_or_str<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0))
@@ -516,7 +563,7 @@ fn null_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>
 
 #[derive(Deserialize)]
 struct RawEvent {
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "event_gid_string")]
     gid: String,
     #[serde(default, deserialize_with = "null_default")]
     event_name: String,
@@ -647,6 +694,59 @@ mod tests {
         assert_eq!(list[0].summary, "简体摘要");
         assert_eq!(list[1].title, "Live Event");
         assert_eq!(list[1].capsule, None);
+    }
+
+    #[test]
+    fn w29_announcement_permissions_are_checked_before_card_or_body_decode() {
+        use serde_json::json;
+        let payload = json!({"events":[
+            {"gid":"7","published":true,"event_name":"top public","announcement_body":
+                {"hidden":true,"headline":"must not leak","body":"synthetic private"}},
+            {"gid":"8","event_name":"hidden","hidden":"1","announcement_body":{"body":17}},
+            {"gid":"9","event_name":"banned body","announcement_body":{"banned":1,"body":17}},
+            {"gid":"10","event_name":"legacy banned","banned":true},
+            {"gid":"11","event_name":"no optional announcement"},
+            {"gid":"12","event_name":"compatible null","announcement_body":null},
+            {"gid":"0013","event_name":"visible","announcement_body":
+                {"gid":991,"event_gid":"13","hidden":false,"banned":"0","headline":"public"}},
+            {"gid":14,"event_name":"numerical fixed64","announcement_body":{"event_gid":14}}
+        ]});
+        // All cache and live bytes go through the same checked decoder.
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let cached: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        for strict in [false,true] {
+            let read = parse_event_read(&cached,0,100,strict).unwrap();
+            assert_eq!(read.events.iter().map(|e| e.gid.as_str()).collect::<Vec<_>>(),
+                ["11","12","13","14"]);
+            assert_eq!(read.events[2].title,"public");
+        }
+        assert!(parse_events(&json!({"events":[payload["events"][0].clone()]}),0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn w29_mismatched_link_and_ambiguous_duplicate_cannot_publish_in_any_order() {
+        use serde_json::json;
+        let visible = json!({"gid":"7","event_name":"safe event"});
+        let withdrawn = json!({"gid":"0007","announcement_body":{"event_gid":7,"hidden":true}});
+        let sibling = json!({"gid":"8","event_name":"independent"});
+        for rows in [vec![visible.clone(),withdrawn.clone(),sibling.clone()],
+                     vec![withdrawn.clone(),sibling.clone(),visible.clone()]] {
+            let response = json!({"events":rows});
+            assert!(parse_event_read(&response,0,100,true).is_err());
+            let old = parse_events(&response,0).unwrap();
+            assert_eq!(old.iter().map(|e| e.gid.as_str()).collect::<Vec<_>>(), ["8"]);
+        }
+        for bad in [
+            json!({"gid":"7","event_name":"wrong link","announcement_body":{"event_gid":8,"headline":"other post"}}),
+            json!({"gid":"7","event_name":"invalid link","announcement_body":{"event_gid":"oops"}}),
+            json!({"gid":"7","event_name":"invalid flag","announcement_body":{"hidden":"oops"}}),
+            json!({"gid":"7","event_name":"invalid flag","announcement_body":{"banned":3}}),
+        ] {
+            let response = json!({"events":[bad,sibling.clone()]});
+            assert!(parse_event_read(&response,0,100,true).is_err());
+            let old = parse_events(&response,0).unwrap();
+            assert_eq!(old.iter().map(|e| e.gid.as_str()).collect::<Vec<_>>(), ["8"]);
+        }
     }
 
     #[test]
