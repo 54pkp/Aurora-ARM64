@@ -56,6 +56,12 @@ impl Review {
         // between frames. A reconnect can also finish within one frame.
         self.expired |= match event {
             Event::DownloadQueue(_) => matches!(self.target, Target::Queued { .. }),
+            Event::Download(d) if d.app_id == self.id => match self.target {
+                Target::Active { job, .. } => {
+                    active_target(self.id, Some((self.id, job)), Some(d)) != Some(self.target)
+                }
+                Target::Queued { .. } => false,
+            },
             Event::DownloadFinished { app_id, .. } => *app_id == self.id,
             Event::HeldDownloads { owner, state } if *owner == self.owner => match self.target {
                 Target::Active { job, .. } => state.worker() != Some((self.id, job)),
@@ -455,6 +461,76 @@ fn cancel_buttons_visible(keep: egui::Rect, stop: egui::Rect, clip: egui::Rect) 
         && keep.right() <= stop.left()
 }
 
+// The raw State map is keyed by AppId. A fresh worker id can arrive before
+// its first progress sample, including a restart of the same AppId.
+fn active_review_is_sampled(
+    review: Review, frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
+) -> bool {
+    let Target::Active { job, .. } = review.target else { return true; };
+    frame.is_some_and(|frame| {
+        frame.worker == Some((review.id, job)) && frame.current.is_some_and(|live| {
+            live.cancellable && (live.owner, live.login_epoch, live.app, live.job)
+                == (review.owner, review.login_epoch, review.id, job)
+        })
+    })
+}
+
+#[derive(Clone, Copy)]
+struct StopContact {
+    frame: u64,
+    rect: egui::Rect,
+    clip: egui::Rect,
+    down: Option<super::super::RecordingContactDown>,
+}
+
+impl StopContact {
+    fn continues(self, frame: u64, rect: egui::Rect, clip: egui::Rect) -> bool {
+        self.frame.checked_add(1) == Some(frame) && self.rect == rect && self.clip == clip
+    }
+}
+
+fn review_stop_input(
+    ui: &Ui,
+    key: Id,
+    rect: egui::Rect,
+    clip: egui::Rect,
+    moved: bool,
+    controller: bool,
+    hit: &super::Hit,
+) -> (bool, bool) {
+    let ctx = ui.ctx();
+    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+        return (false, false);
+    }
+    let clip = clip.intersect(ui.clip_rect()).intersect(ctx.content_rect());
+    let frame = ctx.cumulative_frame_nr();
+    let visible = !moved && super::super::recording_full_rect(rect, clip);
+    let prior = ctx.data(|d| d.get_temp::<StopContact>(key));
+    let continuous = visible && prior.is_some_and(|p| p.continues(frame, rect, clip));
+    let (down, released, pointer_busy) = ui.input(|i| {
+        let pointer_busy = i.pointer.primary_down() || i.pointer.primary_pressed()
+            || i.pointer.primary_released()
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+        let (down, released) = super::super::recording_contact_edges(
+            &i.events, rect,
+            prior.filter(|_| continuous && !controller).and_then(|p| p.down),
+            continuous && !controller,
+        );
+        (down, released, pointer_busy)
+    });
+    ctx.data_mut(|d| {
+        if visible && !(controller && pointer_busy) {
+            d.insert_temp(key, StopContact { frame, rect, clip, down });
+        } else {
+            d.remove::<StopContact>(key);
+        }
+    });
+    let clicked = continuous && released && hit.response.as_ref().is_some_and(|r| {
+        r.clicked_by(egui::PointerButton::Primary)
+    });
+    (clicked || (continuous && controller && !pointer_busy && hit.activated), clicked)
+}
+
 fn keep_requested(first: bool, moved: bool, activated: bool, clicked: bool, outside: bool) -> bool {
     // A held over from opening the review must not close it; a real pointer
     // dismissal still has precedence over any simultaneous stop intent.
@@ -496,7 +572,7 @@ fn stop_and_return(bp: &mut BigPicture, ui: &Ui, f: &Frame, review: Review, inpu
     ui.ctx().request_repaint();
 }
 
-pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review: Review) -> f32 {
+pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, review: Review) -> f32 {
     use super::super::steam_skin::{SpMetrics, SpTypography};
     use super::super::steam_ui::primitives::{
         SpButtonKind, sp_button, sp_modal_dialog_shell, sp_warning_callout,
@@ -513,10 +589,29 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
         Target::Queued { .. } => (t!("Remove from queue"), t!("Removing this task may stop automatic updates for this version.")),
         Target::Active { .. } => (t!("Cancel download"), t!("Canceling may delete partial files and stop automatic updates for this version.")),
     };
-    let status = f.app.state.downloads.get(&review.id);
+    let live = if matches!(review.target, Target::Active { .. }) {
+        super::with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten()
+    } else {
+        None
+    };
+    if !active_review_is_sampled(review, live.as_ref()) {
+        // Lost proof retires the review itself (including any held press).
+        // Never rebind an open confirmation to a new worker or show its bytes.
+        if ui.ctx().current_pass_index() == 0 {
+            f.actions.push(extensions::Action::Toast(t!("Unavailable").to_owned()));
+        }
+        bp.back(f.now);
+        ui.ctx().request_repaint();
+        return 0.0;
+    }
+    let status = match review.target {
+        Target::Active { .. } => f.app.state.downloads.get(&review.id),
+        Target::Queued { .. } => None,
+    };
     let state = transfer_state_for_app(&f.app.state, review.id, review.target, status);
 
-    let key = Id::unique(("bp-download-review", review.owner, review.login_epoch, review.id, bp.page_since.to_bits()));
+    let key = Id::unique(("bp-download-review", ui.ctx().viewport_id(), review.owner,
+        review.login_epoch, review.id, bp.page_focus_epoch, bp.page_since.to_bits()));
     let back = key.with("back");
     let accept = key.with("accept");
     bp.preferred = Some(back);
@@ -641,13 +736,16 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
             super::super::qa_state::record_focus_label(back, back_rect, t!("Cancel"));
             super::super::qa_state::record_focus_label(accept, accept_rect, label);
             let keep = sp_button(ui, &mut bp.focus, back, back_rect, clip, None, t!("Cancel"), SpButtonKind::Neutral, None, s);
-            let focused = bp.focus.current == Some(accept);
+            let controller = bp.focus.controller_press_on(accept);
             let cancel = sp_button(ui, &mut bp.focus, accept, accept_rect, clip, Some(icons::TRASH), label, SpButtonKind::Danger, None, s);
             let primary = |hit: &super::Hit| hit.response.as_ref()
                 .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
             let moved = bp.focus.moved;
             let dismiss = keep_requested(first, moved, keep.activated, primary(&keep), chrome.dismissed_outside);
-            match cancel_decision(first, moved, dismiss, cancel.activated, focused, primary(&cancel)) {
+            let (stop, clicked) = review_stop_input(
+                ui, accept.with("contact"), accept_rect, clip, moved, controller, &cancel,
+            );
+            match cancel_decision(first, moved, dismiss, stop, controller, clicked) {
                 Some(CancelDecision::Dismiss) => { bp.back(f.now); }
                 Some(CancelDecision::StopTransfer) if ui.ctx().current_pass_index() == 0 => {
                     stop_and_return(bp, ui, f, review, input.as_ref());
@@ -740,11 +838,13 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     let (back_rect, keep) = button(bp, ui, f, back, pos2(left, y), btn_w, None, back_label, Kind::Primary, None);
     super::super::qa_state::record_focus_label(back, back_rect, back_label);
     y += layout.button_step;
-    let focused = bp.focus.current == Some(accept);
+    let controller = bp.focus.controller_press_on(accept);
     let (accept_rect, cancel) = button(bp, ui, f, accept, pos2(left, y), btn_w, Some(icons::TRASH), label, Kind::Danger, None);
     super::super::qa_state::record_focus_label(accept, accept_rect, label);
-    let clicked = cancel.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
-    match cancel_decision(first, bp.focus.moved, keep.activated, cancel.activated, focused, clicked) {
+    let (stop, clicked) = review_stop_input(
+        ui, accept.with("contact"), accept_rect, ui.clip_rect(), bp.focus.moved, controller, &cancel,
+    );
+    match cancel_decision(first, bp.focus.moved, keep.activated, stop, controller, clicked) {
         Some(CancelDecision::Dismiss) => { bp.back(f.now); }
         Some(CancelDecision::StopTransfer) if ui.ctx().current_pass_index() == 0 => {
             review.send(input.as_ref(), |command| f.app.client.send(command));
@@ -969,6 +1069,90 @@ mod tests {
     }
 
     use model::DownloadPhase as Phase;
+
+    fn active_review_fixture() -> Review {
+        Review {
+            owner: 7,
+            login_epoch: 3,
+            id: 42,
+            target: Target::Active { job: 12, paused: false },
+            online: true,
+            stamp: None,
+            expired: false,
+        }
+    }
+
+    #[test]
+    fn w40_cancel_review_needs_an_exact_sample_for_the_same_worker() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+
+        let review = active_review_fixture();
+        let status = DownloadStatus {
+            app_id: review.id, phase: Phase::Downloading, downloaded: 80,
+            download_total: 100, speed: 7000, ..Default::default()
+        };
+        let mut frame = NativeQueueFrame {
+            worker: Some((review.id, 12)), current: None, upcoming: vec![],
+            queue_published: true, catalog_ready: true, last_result: None,
+        };
+        // Raw AppId-keyed bytes still look actionable, even before a new job ticks.
+        assert_eq!(active_target(review.id, frame.worker, Some(&status)), Some(review.target));
+        assert!(!active_review_is_sampled(review, Some(&frame)));
+        let live = NativeTransfer {
+            owner: review.owner, login_epoch: review.login_epoch, app: review.id, job: 12,
+            metrics: client::download::transfer_readback(&status, true, None),
+            cancellable: true, pausable: true, resumable: false,
+        };
+        for invalid in [
+            NativeTransfer { job: 11, ..live },
+            NativeTransfer { app: 99, ..live },
+            NativeTransfer { login_epoch: 2, ..live },
+            NativeTransfer { owner: 6, ..live },
+            NativeTransfer { cancellable: false, ..live },
+        ] {
+            frame.current = Some(invalid);
+            assert!(!active_review_is_sampled(review, Some(&frame)));
+        }
+        frame.current = Some(live);
+        assert!(active_review_is_sampled(review, Some(&frame)));
+        frame.worker = Some((review.id, 13));
+        assert!(!active_review_is_sampled(review, Some(&frame)));
+        assert!(!active_review_is_sampled(review, None));
+        assert!(active_review_is_sampled(Review { target: Target::Queued { revision: 8 }, ..review }, None));
+    }
+
+    #[test]
+    fn w40_cancel_review_never_rearms_after_a_same_app_pause_round_trip() {
+        let mut review = active_review_fixture();
+        let mut status = DownloadStatus { app_id: 99, phase: Phase::Downloading, paused: true, ..Default::default() };
+        review.observe(&client::Event::Download(status.clone()));
+        assert!(!review.expired);
+        status.app_id = review.id;
+        status.paused = false;
+        review.observe(&client::Event::Download(status.clone()));
+        assert!(!review.expired);
+        status.paused = true;
+        review.observe(&client::Event::Download(status.clone()));
+        status.paused = false;
+        review.observe(&client::Event::Download(status));
+        assert!(review.expired);
+        review.send(None, |_| panic!("same-app pause cycle must not dispatch the old review"));
+    }
+
+    #[test]
+    fn w40_cancel_contact_expires_on_relayout_or_a_missing_paint() {
+        let view = egui::Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1080.0, 650.0));
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let card = d01_cancel_modal_rect(view, scale, true);
+            let layout = steam_cancel_layout(card, scale, QueueVisualState::Active).unwrap();
+            let prior = StopContact { frame: 12, rect: layout.stop, clip: card, down: None };
+            assert!(prior.continues(13, layout.stop, card));
+            assert!(!prior.continues(12, layout.stop, card));
+            assert!(!prior.continues(14, layout.stop, card));
+            assert!(!prior.continues(13, layout.stop.translate(egui::vec2(0.0, 2.0)), card));
+            assert!(!prior.continues(13, layout.stop, card.shrink(1.0)));
+        }
+    }
 
     #[test]
     fn progress_preserves_review_but_pause_replacement_and_publication_do_not() {

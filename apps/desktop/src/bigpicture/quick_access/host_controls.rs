@@ -5,7 +5,7 @@ use super::{
     BigPicture, DrawerRows, Frame, Step, icons, level, play_sound, qa_button, qa_caption, qa_id,
     qa_tile, qa_toggle, t,
 };
-use super::{app_volume_target::{AudioScope, ShortcutAuthority, ShortcutIdentity}, paint, w};
+use super::{app_volume_target::{AudioScope, Intent, ShortcutAuthority, ShortcutIdentity}, paint, w};
 use super::super::Playback;
 use egui::{Align2, pos2};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -620,6 +620,31 @@ impl GameVolumeView {
     }
 }
 
+// Track state belongs to a current exact gesture lease as well as the
+// monitor's monotonic request ID. It cannot follow a rebuilt mixer row.
+struct TrackReceipt {
+    request: u64,
+    target: Intent,
+    handled_failure: bool,
+}
+
+impl TrackReceipt {
+    fn new(request: u64, target: Intent) -> Self {
+        Self { request, target, handled_failure: false }
+    }
+
+    fn take_failure(&mut self, sys: &SystemStatus) -> bool {
+        if self.handled_failure {
+            return false;
+        }
+        self.handled_failure = sys.controls.qam_mixer_receipt().is_some_and(|receipt| {
+            receipt.request_id() == self.request && (receipt.is_timed_out()
+                || receipt.is_rejected_stale() || receipt.is_unconfirmed())
+        });
+        self.handled_failure
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
@@ -634,9 +659,8 @@ pub(super) struct Panel {
     audio_visit: Option<Arc<AtomicBool>>,
     mic_mute: MicMuteGate,
     game_volume_view: Option<GameVolumeView>,
-    game_mixer_track: Option<egui::Id>,
-    game_mixer_request: Option<u64>,
-    per_app_mixer_request: Option<u64>,
+    game_mixer_request: Option<TrackReceipt>,
+    per_app_mixer_request: Option<TrackReceipt>,
     mic_mute_request: Option<u64>,
     last_bluetooth: Option<(Option<bool>, bool)>,
     last_airplane: Option<bool>,
@@ -695,7 +719,6 @@ impl Panel {
             self.mixer.reset();
             self.mic_mute = MicMuteGate::default();
             self.game_volume_view = None;
-            self.game_mixer_track = None;
             self.game_mixer_request = None;
             self.per_app_mixer_request = None;
             self.mic_mute_request = None;
@@ -733,7 +756,6 @@ impl Panel {
             // independent general mixer keeps its invocation and row leases.
             self.app_volume.reset();
             self.game_mixer_request = None;
-            self.game_mixer_track = None;
             self.game_volume_view = view;
         }
     }
@@ -784,6 +806,10 @@ impl Panel {
             .flatten();
         let pending = control.pending_mixer;
         let ctx = rows.ui.ctx().clone();
+        if let Some(failed) = self.game_mixer_request.as_mut()
+            && failed.take_failure(&bp.sys_status) {
+            self.app_volume.cancel_receipt_gesture(&failed.target);
+        }
         let intent = match view {
             GameVolumeView::Steam(game) =>
                 self.app_volume.draw_live_game(rows, step, game, publication, owner.is_some() && action_free, pending),
@@ -798,23 +824,23 @@ impl Panel {
         };
         // Retire the presentation receipt if the same running instance's
         // stream was replaced, unproven, obscured or changed its identity.
-        if self.game_mixer_track != self.app_volume.current_track() {
-            self.game_mixer_track = None;
-            self.game_mixer_request = None;
-        }
+        self.game_mixer_request = self.game_mixer_request.take()
+            .filter(|r| self.app_volume.owns_receipt(&r.target));
         if let Some(intent) = intent {
-            let track = intent.track_id();
+            let target = intent.clone();
             let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
-            if let Some(request_id) = result.accepted_request_id() {
-                self.game_mixer_track = Some(track);
-                self.game_mixer_request = Some(request_id);
+            if let Some(request) = result.accepted_request_id() {
+                self.game_mixer_request = Some(TrackReceipt::new(request, target));
                 play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 ctx.request_repaint();
                 return true;
             }
+            if !result.is_busy() {
+                self.app_volume.cancel_receipt_gesture(&target);
+            }
             rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
         } else {
-            Self::note_mixer_receipt(rows, &bp.sys_status, self.game_mixer_request);
+            Self::note_mixer_receipt(rows, &bp.sys_status, self.game_mixer_request.as_ref().map(|r| r.request));
         }
         false
     }
@@ -865,25 +891,35 @@ impl Panel {
         let eligible = rows.active && super::super::handoff::focused(&ctx) && !ctx.will_discard();
         let owner = self.sync_audio_scope(bp, f, eligible);
         let control = &bp.sys_status.controls;
-        let publication = (!control.unavailable && !control.loading && !control.switching)
+        let publication = (!f.app.demo && !control.unavailable && !control.loading && !control.switching)
             .then(|| control.app_stream_backend.map(|backend| super::app_volume_target::Publication {
                 backend, owner, streams: &control.app_streams,
             }))
             .flatten();
+        if let Some(failed) = self.per_app_mixer_request.as_mut()
+            && failed.take_failure(&bp.sys_status) {
+            self.mixer.cancel_receipt_gesture(&failed.target);
+        }
         let intent = self.mixer.draw(
             rows, step, publication, owner.is_some() && action_free, control.pending_mixer,
         );
+        self.per_app_mixer_request = self.per_app_mixer_request.take()
+            .filter(|r| self.mixer.owns_receipt(&r.target));
         if let Some(intent) = intent {
+            let target = intent.clone();
             let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
-            if let Some(request_id) = result.accepted_request_id() {
-                self.per_app_mixer_request = Some(request_id);
+            if let Some(request) = result.accepted_request_id() {
+                self.per_app_mixer_request = Some(TrackReceipt::new(request, target));
                 play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 ctx.request_repaint();
                 return true;
             }
+            if !result.is_busy() {
+                self.mixer.cancel_receipt_gesture(&target);
+            }
             rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
         } else {
-            Self::note_mixer_receipt(rows, &bp.sys_status, self.per_app_mixer_request);
+            Self::note_mixer_receipt(rows, &bp.sys_status, self.per_app_mixer_request.as_ref().map(|r| r.request));
         }
         false
     }
@@ -912,7 +948,6 @@ impl Panel {
         self.audio_owner = None;
         self.mic_mute = MicMuteGate::default();
         self.game_volume_view = None;
-        self.game_mixer_track = None;
         self.game_mixer_request = None;
         self.mic_mute_request = None;
     }
@@ -1428,28 +1463,36 @@ impl Panel {
                 }
                 ctx.request_repaint();
             }
-            let publication = controls.app_stream_backend.map(|backend| super::app_volume_target::Publication {
-                backend,
-                owner,
-                streams: &controls.app_streams,
-            });
+            let publication = (!f.app.demo && !controls.loading && !controls.unavailable && !controls.switching)
+                .then(|| controls.app_stream_backend.map(|backend| super::app_volume_target::Publication {
+                    backend, owner, streams: &controls.app_streams,
+                })).flatten();
+            if let Some(failed) = self.game_mixer_request.as_mut()
+                && failed.take_failure(sys) {
+                self.app_volume.cancel_receipt_gesture(&failed.target);
+            }
+            let intent = self.app_volume.draw(
+                rows, step, f.app.state.playing, publication, owner.is_some(), controls.pending_mixer,
+            );
+            self.game_mixer_request = self.game_mixer_request.take()
+                .filter(|r| self.app_volume.owns_receipt(&r.target));
             let mut action_claimed = false;
-            if let Some(intent) = self.app_volume.draw(
-                rows, step, f.app.state.playing, publication,
-                owner.is_some() && !controls.loading && !controls.unavailable && !controls.switching,
-                controls.pending_mixer,
-            ) {
+            if let Some(intent) = intent {
+                let target = intent.clone();
                 let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
-                if let Some(request_id) = result.accepted_request_id() {
-                    self.game_mixer_request = Some(request_id);
+                if let Some(request) = result.accepted_request_id() {
+                    self.game_mixer_request = Some(TrackReceipt::new(request, target));
                     action_claimed = true;
                     play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                     ctx.request_repaint();
                 } else {
+                    if !result.is_busy() {
+                        self.app_volume.cancel_receipt_gesture(&target);
+                    }
                     rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
                 }
             } else {
-                Self::note_mixer_receipt(rows, sys, self.game_mixer_request);
+                Self::note_mixer_receipt(rows, sys, self.game_mixer_request.as_ref().map(|r| r.request));
             }
             if self.show_mic_mute_in_scope(rows, sys, &mut bp.system, step, !action_claimed, owner) {
                 play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
@@ -1514,24 +1557,22 @@ mod tests {
         let mut panel = Panel::default();
         let single = GameVolumeView::resolve(Playback::Steam(42), Some(42));
         panel.set_game_volume_view(single);
-        panel.game_mixer_track = Some(egui::Id::new("old-game-track"));
-        panel.game_mixer_request = Some(12);
-        panel.per_app_mixer_request = Some(13);
+        panel.game_mixer_request = Some(TrackReceipt::new(12, Intent::receipt_fixture()));
+        panel.per_app_mixer_request = Some(TrackReceipt::new(13, Intent::receipt_fixture()));
         panel.mixer_open = true;
         let invocation = Arc::new(AtomicBool::new(true));
         panel.audio_visit = Some(Arc::clone(&invocation));
         panel.set_game_volume_view(single);
-        assert_eq!(panel.game_mixer_request, Some(12));
+        assert_eq!(panel.game_mixer_request.as_ref().map(|r| r.request), Some(12));
         for raw in [Some(42), None] {
             panel.set_game_volume_view(GameVolumeView::resolve(Playback::Multiple, raw));
-            assert_eq!(panel.game_mixer_track, None);
-            assert_eq!(panel.game_mixer_request, None, "old dedicated receipt cannot follow Multiple");
+            assert!(panel.game_mixer_request.is_none(), "old dedicated receipt cannot follow Multiple");
             assert_eq!(panel.app_volume.current_track(), None);
-            assert_eq!(panel.per_app_mixer_request, Some(13));
+            assert_eq!(panel.per_app_mixer_request.as_ref().map(|r| r.request), Some(13));
             assert!(panel.mixer_open && invocation.load(Ordering::Acquire));
         }
         panel.set_game_volume_view(single);
-        assert_eq!(panel.game_mixer_request, None, "a late old receipt is not readmitted on return");
+        assert!(panel.game_mixer_request.is_none(), "a late old receipt is not readmitted on return");
     }
 
     fn w19_mic_sample(source: &str, muted: bool) -> MicMuteSample {

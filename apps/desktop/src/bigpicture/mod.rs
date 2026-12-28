@@ -1107,6 +1107,8 @@ pub struct BigPicture {
     magnifier_active: bool,
     /// Hold-Guide shortcut chord cheat-sheet overlay visibility (event-driven from `input.rs`).
     guide_chord_sheet: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    save30_witness: Option<Save30Witness>,
     /// One real Guide+B producer ticket, bound to the originating game/page.
     force_quit: Option<menu::ForceQuitAdmission>,
     /// Live Big Picture visual skin switcher (`AuroraDefault` <-> `SteamGameMode`).
@@ -1176,6 +1178,7 @@ pub struct BigPicture {
     submitted: String,
     pub(crate) search_osk_open: bool,
     pub(crate) detail_status: Option<steam_ui::detail::DetailStatusDraft>,
+    status_parked: HashMap<steam_ui::detail::StatusDraftKey, steam_ui::detail::ParkedStatusDraft>,
     pub(crate) status_intent: Option<steam_ui::detail::StatusIntent>,
     status_serial: u64,
     status_retired_notice: Option<(SteamId,u64)>,
@@ -2475,15 +2478,19 @@ impl BigPicture {
         self.stack.last().cloned().unwrap_or(Page::Tab(self.tab))
     }
 
-    // Status posts have one local draft across the two native entry points.
-    // The view identity is recomputed against live state both at input and
-    // receipt; old page/account/locale witnesses are never reusable.
-    fn status_scope(&self, app: &SteamApp, app_id: Option<AppId>) -> Option<steam_ui::detail::StatusScope> {
-        use steam_ui::{detail::{StatusScope, DetailTab, status_language}, home::HomeTab};
-        let owner = crate::offline_ui::session_owner(&app.state)?;
-        if app.demo || app.exiting || app.state.launch_epoch == 0 || !self.is_steam_skin() || self.in_game() {
+    // One active editor across the two native entry points. Parked text is
+    // session/source-bound; UI and receipt witnesses are always visit-bound.
+    fn status_draft_session(&self, app: &SteamApp) -> Option<(SteamId, u64)> {
+        if app.demo || app.exiting || app.state.launch_epoch == 0 || !self.is_steam_skin() {
             return None;
         }
+        crate::offline_ui::session_owner(&app.state).map(|owner| (owner, app.state.launch_epoch))
+    }
+
+    fn status_scope(&self, app: &SteamApp, app_id: Option<AppId>) -> Option<steam_ui::detail::StatusScope> {
+        use steam_ui::{detail::{StatusScope, DetailTab, status_language}, home::HomeTab};
+        let (owner, login) = self.status_draft_session(app)?;
+        if self.in_game() { return None; }
         let surface = match app_id {
             None => self.page() == Page::Tab(Tab::Home) && self.steam_home_tab == HomeTab::Friends,
             Some(id) => id != 0 && self.page() == Page::Game(id) && self.steam_detail_tab == DetailTab::Activity
@@ -2491,7 +2498,7 @@ impl BigPicture {
                     .is_some_and(|game| game.app_id == id && !game.is_dlc()
                         && game.kind != "music" && game.kind != "soundtrack"),
         };
-        surface.then_some(StatusScope {owner, login:app.state.launch_epoch, app_id,
+        surface.then_some(StatusScope {owner, login, app_id,
             visit:self.page_focus_epoch, language:status_language(app_id)})
     }
 
@@ -2503,6 +2510,11 @@ impl BigPicture {
             })
     }
 
+    fn status_osk_target(&self, page: &Page) -> Option<Id> {
+        let draft = self.detail_status.as_ref().filter(|_| self.status_editing_for(page))?;
+        Some(Id::unique(("status-draft-input", draft.scope, draft.serial, draft.revision)))
+    }
+
     fn restore_status_opener(&mut self, app_id: Option<AppId>) {
         self.focus.current = Some(steam_ui::detail::status_scope_editor_id(app_id));
         self.focus.by_pointer = false;
@@ -2510,16 +2522,45 @@ impl BigPicture {
         self.osk.reset_focus();
     }
 
-    fn retire_status_draft(&mut self) {
+    fn take_status_draft(&mut self) -> Option<steam_ui::detail::DetailStatusDraft> {
         use steam_ui::detail::StatusFeedback;
-        if let Some(d) = self.detail_status.take() {
-            if matches!(d.feedback,StatusFeedback::Sending | StatusFeedback::Unknown) {
-                self.status_retired_notice = Some((d.scope.owner,d.scope.login));
-            }
-            // The handle's Drop revokes delivery; do not expose the old body.
+        let draft = self.detail_status.take();
+        if let Some(d) = &draft
+            && (d.pending.is_some() || matches!(d.feedback, StatusFeedback::Sending | StatusFeedback::Unknown))
+        {
+            self.status_retired_notice = Some((d.scope.owner, d.scope.login));
         }
         self.status_intent = None;
         self.status_home_refresh = None;
+        draft
+    }
+
+    fn park_status_draft(&mut self) {
+        if let Some(draft) = self.take_status_draft() {
+            let key = draft.scope.draft_key();
+            if let Some(text) = draft.park() {
+                self.status_parked.insert(key, text);
+            }
+        }
+    }
+
+    fn retire_status_draft(&mut self) {
+        // Session teardown is not ordinary navigation: clear the private cache
+        // along with the editor, dropping any old delivery handle.
+        drop(self.take_status_draft());
+        self.status_parked.clear();
+    }
+
+    fn open_status_draft(&mut self, scope: steam_ui::detail::StatusScope) -> bool {
+        if self.detail_status.is_some() { return false; }
+        let Some(serial) = self.status_serial.checked_add(1) else { return false; };
+        self.status_serial = serial;
+        self.detail_status = Some(match self.status_parked.remove(&scope.draft_key()) {
+            Some(text) => text.reopen(scope, serial),
+            None => steam_ui::detail::DetailStatusDraft::new(scope, serial),
+        });
+        self.restore_status_opener(scope.app_id);
+        true
     }
 
     fn cancel_status_draft(&mut self) -> bool {
@@ -2539,19 +2580,17 @@ impl BigPicture {
     }
 
     fn apply_status_intent(&mut self, intent: steam_ui::detail::StatusIntent, app: &mut SteamApp, ctx: &egui::Context) {
-        use steam_ui::detail::{DetailStatusDraft, StatusAction, StatusFeedback};
+        use steam_ui::detail::{StatusAction, StatusFeedback};
         if self.status_scope(app, intent.scope.app_id) != Some(intent.scope) || !app.state.online()
-            || !handoff::focused(ctx) || ctx.will_discard() || self.launch_dialog
+            || !handoff::focused(ctx) || ctx.will_discard() || ctx.current_pass_index() != 0
+            || (intent.action == StatusAction::Confirm && self.osk_open()) || self.launch_dialog
             || self.shortcut_picker.is_some() || self.guide_chord_sheet || self.menu.is_some()
             || self.quick_access.is_some() || self.game_gear_menu.is_some() || self.pin_modal_open()
             || self.cloud_conflict.is_open() || self.activate_product.is_open() {
             return;
         }
         if intent.action == StatusAction::Open {
-            if intent.serial == 0 && self.detail_status.is_none() {
-                self.status_serial = self.status_serial.wrapping_add(1).max(1);
-                self.detail_status = Some(DetailStatusDraft::new(intent.scope, self.status_serial));
-                self.restore_status_opener(intent.scope.app_id);
+            if intent.serial == 0 && intent.revision == 0 && self.open_status_draft(intent.scope) {
                 ctx.request_repaint();
             }
             return;
@@ -2563,36 +2602,23 @@ impl BigPicture {
             return;
         }
         let d = self.detail_status.as_mut().expect("same draft");
-        match intent.action {
-            StatusAction::Edit if !d.editing && d.pending.is_none()
-                && matches!(d.feedback, StatusFeedback::None | StatusFeedback::Rejected) => {
-                d.editing = true;
-                d.reviewed = false;
-                d.feedback = StatusFeedback::None;
-                d.reason = None;
-                d.revision = d.revision.wrapping_add(1);
-                self.restore_status_opener(intent.scope.app_id);
+        if d.start_edit(intent) {
+            self.restore_status_opener(intent.scope.app_id);
+        } else if let Some(text) = d.take_reviewed_text(intent) {
+            let wake = ctx.clone();
+            // One explicit second action after review, never OSK Enter or an
+            // automatic retry. Retain the existing scoped client admission.
+            if let Some(pending) = app.client.try_post_status(intent.scope.owner, intent.scope.login,
+                intent.scope.app_id, intent.scope.language.to_owned(), text,
+                move || wake.request_repaint()) {
+                d.submitted = Some(d.text.clone());
+                d.pending = Some(pending);
+                d.feedback = StatusFeedback::Sending;
+            } else {
+                // No accepted new ticket. Keep the original draft editable.
+                d.feedback = StatusFeedback::Rejected;
+                d.reason = Some(t!("The post could not be queued.").to_owned());
             }
-            StatusAction::Confirm if d.can_confirm() => {
-                let text = d.text.trim().to_owned();
-                let wake = ctx.clone();
-                // One explicit second action after review, not OSK Enter,
-                // not an automatic retry and not the legacy fire-and-forget command.
-                d.reviewed = false;
-                d.revision = d.revision.wrapping_add(1);
-                if let Some(pending) = app.client.try_post_status(intent.scope.owner, intent.scope.login,
-                    intent.scope.app_id, intent.scope.language.to_owned(), text.clone(),
-                    move || wake.request_repaint()) {
-                    d.submitted = Some(d.text.clone());
-                    d.pending = Some(pending);
-                    d.feedback = StatusFeedback::Sending;
-                } else {
-                    // No accepted new ticket. Keep the original draft editable.
-                    d.feedback = StatusFeedback::Rejected;
-                    d.reason = Some(t!("The post could not be queued.").to_owned());
-                }
-            }
-            _ => {}
         }
         ctx.request_repaint();
     }
@@ -2600,9 +2626,15 @@ impl BigPicture {
     fn poll_status_post(&mut self, app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) {
         use steam_ui::detail::StatusFeedback;
         use client::feed::StatusPostReceipt;
+        let session = self.status_draft_session(app);
+        self.status_parked.retain(|key, _| Some(key.session()) == session);
         let Some(scope) = self.detail_status.as_ref().map(|d| d.scope) else { return; };
         if self.status_scope(app, scope.app_id) != Some(scope) {
-            self.retire_status_draft();
+            if Some(scope.draft_key().session()) == session {
+                self.park_status_draft();
+            } else {
+                self.retire_status_draft();
+            }
             self.osk.reset_focus();
             return;
         }
@@ -3124,7 +3156,7 @@ impl BigPicture {
         self.chat_nudge = 0.0;
         self.chat_edges = (false, false);
         self.manage.launch = None;
-        self.retire_status_draft();
+        self.park_status_draft();
         self.manage.clear_uninstall_review();
         self.select_page();
         shortcuts::close_picker(self);
@@ -4316,9 +4348,16 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     }
     let Some(rx) = bp.pad.take() else { return false };
     let mut show_window = false;
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let mut save_clip_requested = false;
     let mut had_pad_activity = false;
     let events: Vec<_> = rx.try_iter().collect();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut replay_requests = Vec::new();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let replay_cover_edge = events.iter().any(|e| matches!(e,
+        PadEvent::Press(Press::Guide | Press::QuickAccess | Press::ToggleOsk | Press::B | Press::ForceQuitPrompt)
+        | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_))));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_back = unbridged && events.iter().any(|e| matches!(e, PadEvent::Press(Press::B)));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4421,6 +4460,13 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             PadEvent::Press(Press::Screenshot) if playing => {
                 app.overlay.request_screenshot();
             }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            PadEvent::Replay(queued) => {
+                if playing && !replay_cover_edge { replay_requests.push(queued); }
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            PadEvent::Press(Press::SaveClip) => {} // no unscoped native fallback
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             PadEvent::Press(Press::SaveClip) if playing => {
                 save_clip_requested = true;
             }
@@ -4450,6 +4496,13 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     if had_pad_activity {
         app.on_user_input_activity();
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    for queued in replay_requests {
+        // Native Guard and SDL edges enter one dispatch window. A Guide/QAM
+        // opener from either source must win over a same-drain replay.
+        app.bigpicture.odin.enqueue_scoped_replay(queued);
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     if save_clip_requested {
         trigger_save_clip(app, ctx.input(|i| i.time));
     }
@@ -4482,6 +4535,8 @@ fn background_drawer_press(playing: bool, focused: bool, drawer_owns_input: bool
 
 fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     match event {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        PadEvent::Replay(_) => true,
         PadEvent::Press(_) | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
         PadEvent::ConfirmDown(true, _, _) => true,
         PadEvent::GuideChordSheet(true) => true,
@@ -4543,16 +4598,19 @@ pub(crate) enum GameRecordingPolicy {
     Inherit,
     Disabled,
     RequestBackground,
+    // Appended to preserve the existing serialized preference spellings.
+    RequestManual,
 }
 
 impl GameRecordingPolicy {
-    pub(crate) const OPTIONS: [Self; 3] = [Self::Inherit, Self::Disabled, Self::RequestBackground];
+    pub(crate) const OPTIONS: [Self; 4] = [Self::Inherit, Self::Disabled, Self::RequestManual, Self::RequestBackground];
 
     fn resolve(self, global: RecordingMode) -> RecordingMode {
         match (self, global) {
             (_, RecordingMode::Off) | (Self::Disabled, _) => RecordingMode::Off,
             (Self::Inherit, mode) => mode,
             (Self::RequestBackground, _) => RecordingMode::Background,
+            (Self::RequestManual, _) => RecordingMode::Manual,
         }
     }
 }
@@ -4994,9 +5052,139 @@ fn recording_identity(app: &SteamApp) -> Option<RecordingIdentity> {
     Some((account, app_id, app.state.playing_revision))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplayQueueTarget {
+    scope: RecordingScope,
+    launch_epoch: u64,
+    login_generation: u64,
+    game_instance: u64,
+}
+
+// This proof is copied at the actual native queue producer, never synthesized
+// from the game that happens to be running when the receiver drains.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReplayQueueStamp {
+    target: ReplayQueueTarget,
+    generation: u64,
+    queued_at: Instant,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct ReplayQueueOwner {
+    target: Option<ReplayQueueTarget>,
+    generation: u64,
+    debounce: quick_access::chord_bridge::ChordDebouncer,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ReplayQueueOwner {
+    fn publish(&mut self, target: Option<ReplayQueueTarget>) {
+        if self.target != target {
+            self.generation = self.generation.saturating_add(1);
+            self.target = if self.generation != u64::MAX { target } else { None };
+            self.debounce = Default::default();
+        }
+    }
+
+    fn stamp(&self, queued_at: Instant) -> Option<ReplayQueueStamp> {
+        let target = self.target.clone()?;
+        (self.generation != 0).then_some(ReplayQueueStamp { target, generation: self.generation, queued_at })
+    }
+
+    fn admit(&mut self, queued: &ReplayQueueStamp, live: Option<&ReplayQueueTarget>, now: Instant) -> bool {
+        use quick_access::chord_bridge::{CAPTURE_ACK_LIMIT, ChordTrigger};
+        self.generation != 0 && queued.generation == self.generation
+            && self.target.as_ref() == Some(&queued.target) && live == Some(&queued.target)
+            && now.checked_duration_since(queued.queued_at).is_some_and(|age| age <= CAPTURE_ACK_LIMIT)
+            && self.debounce.try_accept(ChordTrigger::SaveClip, queued.queued_at)
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn recording_private_cover(app: &SteamApp) -> bool {
-    let bp = &app.bigpicture;
+fn replay_queue_owner() -> &'static std::sync::Mutex<ReplayQueueOwner> {
+    static OWNER: std::sync::OnceLock<std::sync::Mutex<ReplayQueueOwner>> = std::sync::OnceLock::new();
+    OWNER.get_or_init(Default::default)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn replay_queue_target(app: &SteamApp) -> Option<ReplayQueueTarget> {
+    if !crate::odin_session::is_drm_session() { return None; }
+    let launch = recording_identity(app)?;
+    let launch_epoch = app.state.launch_epoch;
+    if !app.recording_ui.matches_session(launch.0, launch_epoch, Some(launch)) {
+        return None;
+    }
+    let (login_generation, game_instance) = app.qam_identity_epochs();
+    let scope = app.recording_ui.target(Some(launch))?.clone();
+    Some(ReplayQueueTarget { scope, launch_epoch, login_generation, game_instance })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn publish_replay_queue_target(target: Option<ReplayQueueTarget>) {
+    replay_queue_owner().lock().unwrap_or_else(|e| e.into_inner()).publish(target);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn capture_replay_queue_stamp() -> Option<ReplayQueueStamp> {
+    replay_queue_owner().lock().unwrap_or_else(|e| e.into_inner()).stamp(Instant::now())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn trigger_scoped_replay(app: &mut SteamApp, now: f64, uncovered: bool, queued: ReplayQueueStamp) {
+    if !uncovered { return; }
+    let live = replay_queue_target(app);
+    let admitted = replay_queue_owner().lock().unwrap_or_else(|e| e.into_inner())
+        .admit(&queued, live.as_ref(), Instant::now());
+    if admitted {
+        // Existing real authorization, active manager scope and 30s save
+        // admission are still the sole authority. A stamp is not a grant.
+        if let Err(reason) = request_recording_control_inner(app, RecordingSurface::Hotkey,
+            RecordingUiAction::SaveRecent, Some(&queued.target.scope)) {
+            app.toast(now, t!("Recording"), i18n::tr(reason));
+        }
+    }
+}
+
+#[test]
+fn w37_replay_queue_rejects_owner_cover_output_and_repeated_edge() {
+    use std::time::Duration;
+    let t0 = Instant::now();
+    let a = ReplayQueueTarget {
+        scope: RecordingScope { account: 1, app_id: 2, session: 3, output: "synthetic".into() },
+        launch_epoch: 4, login_generation: 5, game_instance: 6,
+    };
+    let mut q = ReplayQueueOwner::default();
+    assert!(q.stamp(t0).is_none());
+    q.publish(Some(a.clone()));
+    let old = q.stamp(t0).unwrap();
+    assert!(q.admit(&old, Some(&a), t0));
+    assert!(!q.admit(&old, Some(&a), t0 + Duration::from_millis(200)));
+    let other_source = q.stamp(t0 + Duration::from_millis(20)).unwrap();
+    assert!(!q.admit(&other_source, Some(&a), t0 + Duration::from_millis(250)));
+    q.publish(None); // cover, exit or unavailable observation
+    assert!(q.stamp(t0).is_none());
+    q.publish(Some(a.clone())); // reopening the same game is a new generation
+    assert!(!q.admit(&old, Some(&a), t0 + Duration::from_millis(300)));
+    let fresh = q.stamp(t0 + Duration::from_millis(300)).unwrap();
+    let mut b = a.clone();
+    b.scope.app_id = 9;
+    assert!(!q.admit(&fresh, Some(&b), t0 + Duration::from_millis(301)));
+    b = a.clone(); b.login_generation += 1;
+    assert!(!q.admit(&fresh, Some(&b), t0 + Duration::from_millis(301)));
+    b = a.clone(); b.game_instance += 1;
+    assert!(!q.admit(&fresh, Some(&b), t0 + Duration::from_millis(301)));
+    b = a.clone(); b.scope.output = "other".into();
+    assert!(!q.admit(&fresh, Some(&b), t0 + Duration::from_millis(301)));
+    assert!(q.admit(&fresh, Some(&a), t0 + Duration::from_millis(301)));
+    let stale = q.stamp(t0 + Duration::from_millis(500)).unwrap();
+    assert!(!q.admit(&stale, Some(&a), t0 + Duration::from_secs(2)));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn recording_private_cover(app: &SteamApp, bp: &BigPicture) -> bool {
     app.recording_private_surface() || bp.odin.recording_private_cover() || bp.pin_modal_open()
         || bp.cloud_conflict.is_open()
         || bp.activate_product.is_open()
@@ -5007,27 +5195,24 @@ fn recording_private_cover(app: &SteamApp) -> bool {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn recording_ordinary_menu(app: &SteamApp) -> bool {
-    let bp = &app.bigpicture;
+fn recording_ordinary_menu(bp: &BigPicture) -> bool {
     bp.menu.is_some() || bp.quick_access.is_some() || bp.odin.recording_cover_is_menu()
         || bp.queued.iter().any(|p| matches!(p, Press::Guide | Press::QuickAccess))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn recording_game_cover(app: &SteamApp, app_id: u32) -> bool {
-    let bp = &app.bigpicture;
+fn recording_game_cover(app: &SteamApp, bp: &BigPicture, app_id: u32) -> bool {
     bp.active && bp.playback == Playback::Steam(app_id)
-        && !recording_private_cover(app)
-        && (bp.in_game() || recording_ordinary_menu(app) || app.overlay.recording_covers_game())
+        && !recording_private_cover(app, bp)
+        && (bp.in_game() || recording_ordinary_menu(bp) || app.overlay.recording_covers_game())
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn recording_uncovered(app: &SteamApp, app_id: u32, now: f64) -> bool {
-    let bp = &app.bigpicture;
+fn recording_uncovered(app: &SteamApp, bp: &BigPicture, app_id: u32, now: f64) -> bool {
     bp.active && bp.playback == Playback::Steam(app_id)
         && bp.focus_arbitrator.active_game_for_focus_restore() == Some(app_id)
-        && !recording_game_cover(app, app_id)
-        && !recording_private_cover(app)
+        && !recording_game_cover(app, bp, app_id)
+        && !recording_private_cover(app, bp)
         && !bp.guide_chord_sheet
         && bp.game_gear_menu.is_none()
         && bp.library_filter_drawer.is_none()
@@ -5058,6 +5243,7 @@ fn hard_recording_boundary(owner: Option<u64>, launch: Option<RecordingIdentity>
 /// only do that once per actual transition, not on normal repeated frames.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn fence_recording_inactive(app: &mut SteamApp) {
+    publish_replay_queue_target(None);
     let edge = hard_recording_boundary(signed_recording_owner(app), recording_identity(app), true);
     clear_property_recording_review();
     app.recording_ui.revoke();
@@ -5090,10 +5276,11 @@ pub(crate) fn revoke_capture_for_mode_change(app: &mut SteamApp) {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) fn fence_recording_cover(app: &mut SteamApp, ordinary_menu: bool) {
+    publish_replay_queue_target(None);
     if app.demo || client::store::qa_transfers_active() { return; }
     let launch = recording_identity(app);
     let mut manager = RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner());
-    if ordinary_menu && !recording_private_cover(app)
+    if ordinary_menu && !recording_private_cover(app, &app.bigpicture)
         && launch.is_some_and(|(owner, _, _)| app.recording_ui.matches_session(
             owner, app.state.launch_epoch, launch))
     {
@@ -5177,6 +5364,8 @@ fn drain_recording_save_receipts<Manager, Receipt>(
 /// Returns whether ROOT needs a follow-up recording tick.
 pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     app.bigpicture.power.publish_review_scope(current_power_review_scope(app));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { app.bigpicture.save30_witness = None; }
     if app.demo { return false; }
     let current_owner = signed_recording_owner(app);
     let launch = recording_identity(app);
@@ -5184,11 +5373,14 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (covered, private, uncovered, ordinary_menu) = {
         let app_id = launch.map_or(0, |(_, id, _)| id);
-        (app_id != 0 && recording_game_cover(app, app_id), recording_private_cover(app),
-            app_id != 0 && recording_uncovered(app, app_id, now), recording_ordinary_menu(app))
+        let bp = &app.bigpicture;
+        (app_id != 0 && recording_game_cover(app, bp, app_id), recording_private_cover(app, bp),
+            app_id != 0 && recording_uncovered(app, bp, app_id, now), recording_ordinary_menu(bp))
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let (covered, private, uncovered, ordinary_menu) = (false, false, false, false);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    publish_replay_queue_target(uncovered.then(|| replay_queue_target(app)).flatten());
 
     let instant = Instant::now();
     let (notices, mode, saving_before_drain) = {
@@ -5285,8 +5477,8 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 notices.push((t!("Recording"), t!("Recording scope changed or expired").to_owned()));
             }
         }
-        if manager.active_scope().is_some_and(|s| Some(recording_scope_identity(&s)) == launch)
-            && let Some(reason) = manager.reconcile_early_exit()
+        let active_scope = manager.active_scope().filter(|s| Some(recording_scope_identity(s)) == launch);
+        if active_scope.is_some() && let Some(reason) = manager.reconcile_early_exit()
         {
             notices.push((t!("Recording"), i18n::tr(reason).to_owned()));
         }
@@ -5320,6 +5512,19 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 }
             },
         );
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if uncovered && !hard && mode == RecordingMode::Background && !saving_before_drain
+            && !app.recording_ui.recent_busy(launch)
+            && let Some(scope) = live_replay_scope(launch, active_scope, manager.running_scope().as_ref())
+            && app.recording_ui.target(launch) == Some(&scope)
+            && manager.scope_capability_readback(&scope).is_some_and(|evidence|
+                matches!(evidence.phase, system::recording::RecordingReadbackPhase::Healthy { .. })
+                    && evidence.sealed_replay_ms.is_some_and(|ms| ms > 0))
+        {
+            app.bigpicture.save30_witness = Some(Save30Witness {
+                scope, frame_time: now, login_generation: app.state.launch_epoch,
+            });
+        }
         (notices, mode, saving_before_drain)
     };
     for (title, body) in notices {
@@ -5527,6 +5732,11 @@ pub(crate) fn recording_game_status(app: &SteamApp) -> (bool, u64) {
 
 pub(crate) fn request_recording_control(app: &mut SteamApp, surface: RecordingSurface,
     action: RecordingUiAction) -> Result<(), &'static str> {
+    request_recording_control_inner(app, surface, action, None)
+}
+
+fn request_recording_control_inner(app: &mut SteamApp, surface: RecordingSurface,
+    action: RecordingUiAction, replay_scope: Option<&RecordingScope>) -> Result<(), &'static str> {
     if surface == RecordingSurface::RunningMenu && action != RecordingUiAction::SaveRecent {
         // This surface has no consent rows; opening it cannot issue a grant.
         return Err("Recording state changed");
@@ -5619,14 +5829,15 @@ pub(crate) fn request_recording_control(app: &mut SteamApp, surface: RecordingSu
             if app.recording_ui.recent_busy(launch) {
                 return Err("Replay save is busy");
             }
-            if surface != RecordingSurface::Hotkey {
+            if surface != RecordingSurface::Hotkey
+                || cfg!(all(target_os = "linux", target_arch = "aarch64")) && replay_scope.is_none()
+            {
                 return Err("No authorized saved replay is available");
             }
             // Only a current, uncovered game admits a new background save.
-            let scope = manager.active_scope().filter(|scope| {
-                Some(recording_scope_identity(scope)) == launch
-                    && manager.running_scope().as_ref() == Some(scope)
-            }).ok_or("Recording scope changed or expired")?;
+            let scope = live_replay_scope(launch, manager.active_scope(), manager.running_scope().as_ref())
+                .filter(|scope| replay_scope.is_none_or(|expected| expected == scope))
+                .ok_or("Recording scope changed or expired")?;
             let admission = manager.save_recent_clip_scoped(&scope, 30)?;
             app.recording_ui.record_recent_admission(admission.scope, admission.job_id, false);
             Ok(())
@@ -5655,16 +5866,103 @@ fn recording_trim_needs_wake(app: &SteamApp) -> bool {
     { let _ = app; false }
 }
 
+/// The action still requires the manager's exact currently active grant
+/// and observed scope; owner/AppID alone never match a different launch/output.
+fn live_replay_scope(
+    launch: Option<RecordingIdentity>, active: Option<RecordingScope>, observed: Option<&RecordingScope>,
+) -> Option<RecordingScope> {
+    active.filter(|scope| Some(recording_scope_identity(scope)) == launch && observed == Some(scope))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct Save30Witness {
+    scope: RecordingScope,
+    frame_time: f64,
+    login_generation: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn save30_shortcut_ready(
+    mode: Option<RecordingMode>,
+    launch: Option<RecordingIdentity>,
+    target: Option<&RecordingScope>,
+    current: Option<&RecordingScope>,
+    proven: Option<&RecordingScope>,
+    uncovered: bool,
+    busy: bool,
+    tools: bool,
+) -> bool {
+    uncovered && !busy && tools && mode == Some(RecordingMode::Background)
+        && proven.is_some_and(|scope| Some(recording_scope_identity(scope)) == launch
+            && target == Some(scope) && current == Some(scope))
+}
+
+/// Disclosure only. Consume this frame's ROOT witness and cached tool
+/// availability. Never check a process, initialize the manager, admit a read
+/// ticket, or warm the backend probe from either shortcut sheet.
+pub(super) fn show_save30_shortcut(app: &SteamApp, bp: &BigPicture, now: f64) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let Some(launch @ (owner, app_id, _)) = recording_identity(app) else { return false };
+        let Some(proof) = bp.save30_witness.as_ref().filter(|proof|
+            proof.frame_time == now && proof.login_generation == app.state.launch_epoch)
+        else { return false };
+        if !app.recording_ui.matches_session(owner, proof.login_generation, Some(launch))
+            || !recording_uncovered(app, bp, app_id, now)
+        { return false; }
+        let Some(manager) = RecordingManager::try_global().and_then(|manager| manager.try_lock().ok())
+        else { return false };
+        return save30_shortcut_ready(
+            try_effective_recording_mode(Some(launch), manager.config().mode),
+            Some(launch), app.recording_ui.target(Some(launch)), manager.running_scope().as_ref(),
+            Some(&proof.scope), true, app.recording_ui.recent_busy(Some(launch)),
+            system::recording::cached_clip_export_supported(),
+        );
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (app, bp, now); false }
+}
+
+fn save30_unavailable_caption() -> String {
+    format!("{}: {}", t!("Save 30s clip"), t!("Unavailable"))
+}
+
+#[cfg(test)]
+#[test]
+fn w40_save30_shortcut_requires_fresh_exact_background_scope() {
+    let scope = RecordingScope { account: 1, app_id: 2, session: 10, output: "DSI-1".into() };
+    let old = RecordingScope { session: 9, ..scope.clone() };
+    let other_output = RecordingScope { output: "DSI-2".into(), ..scope.clone() };
+    let launch = Some(recording_scope_identity(&scope));
+    let current = Some(&scope);
+    let background = Some(RecordingMode::Background);
+    assert!(save30_shortcut_ready(background, launch, current, current, current, true, false, true));
+    for mode in [None, Some(RecordingMode::Off), Some(RecordingMode::Manual)] {
+        assert!(!save30_shortcut_ready(mode, launch, current, current, current, true, false, true));
+    }
+    for proven in [None, Some(&old), Some(&other_output)] {
+        assert!(!save30_shortcut_ready(background, launch, current, current, proven, true, false, true));
+    }
+    assert!(!save30_shortcut_ready(background, launch, current, None, current, true, false, true));
+    assert!(!save30_shortcut_ready(background, launch, current, current, current, false, false, true));
+    assert!(!save30_shortcut_ready(background, launch, current, current, current, true, true, true));
+    assert!(!save30_shortcut_ready(background, launch, current, current, current, true, false, false));
+    assert!(live_replay_scope(launch, Some(scope.clone()), current).is_some());
+    assert!(live_replay_scope(launch, Some(old), current).is_none());
+}
+
 /// The controller chord never starts/rearms capture. Root applies the same
 /// owner and publication policy as the Settings and QAM save affordances.
 pub(crate) fn trigger_save_clip(app: &mut SteamApp, now: f64) {
+    // Bare Press::SaveClip lacks the original native producer proof. Never
+    // infer a new native target from the game present at consumption time.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let live = recording_identity(app).is_some_and(|(_, app_id, _)| recording_uncovered(app, app_id, now));
+    let _ = (app, now);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let live = false;
-    trigger_save_clip_after_cover_check(app, now, live);
+    trigger_save_clip_after_cover_check(app, now, false);
 }
 
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 fn trigger_save_clip_after_cover_check(app: &mut SteamApp, now: f64, live: bool) {
     if app.demo || client::store::qa_transfers_active() { return; }
     // Covered hotkeys cannot create a new background replay save. Only an
@@ -5679,6 +5977,33 @@ fn trigger_save_clip_after_cover_check(app: &mut SteamApp, now: f64, live: bool)
 mod w20_recording_wake_tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn w39_game_recording_policy_old_serialization_and_explicit_manual_keep_master_ceiling() {
+        use GameRecordingPolicy::{Disabled, Inherit, RequestBackground, RequestManual};
+        assert_eq!(GameRecordingPolicy::OPTIONS,[Inherit,Disabled,RequestManual,RequestBackground]);
+        for (policy, wire) in [(Inherit,"Inherit"),(Disabled,"Disabled"),
+            (RequestBackground,"RequestBackground"),(RequestManual,"RequestManual")]
+        {
+            let json=format!("\"{wire}\"");
+            assert_eq!(serde_json::from_str::<GameRecordingPolicy>(&json).unwrap(),policy);
+            assert_eq!(serde_json::to_string(&policy).unwrap(),json);
+            assert_eq!(policy.resolve(RecordingMode::Off),RecordingMode::Off);
+        }
+        let old: GameRecordingPolicies=serde_json::from_str(r#"{"11":"RequestBackground","22":"Disabled"}"#).unwrap();
+        assert_eq!(old.get(&11),Some(&RequestBackground));
+        assert_eq!(old.get(&22),Some(&Disabled));
+        assert_eq!(old.get(&33).copied().unwrap_or_default(),Inherit);
+        for global in [RecordingMode::Manual,RecordingMode::Background] {
+            assert_eq!(Inherit.resolve(global),global);
+            assert_eq!(Disabled.resolve(global),RecordingMode::Off);
+            assert_eq!(RequestManual.resolve(global),RecordingMode::Manual);
+            assert_eq!(RequestBackground.resolve(global),RecordingMode::Background);
+        }
+        assert_eq!(recording_mode_for_policy(RecordingMode::Background,Err("fixture")),RecordingMode::Off);
+        // Preference by itself is not a launch, a sealed receipt or a grant.
+        assert!(!recording_poll_needs_wake(RequestManual.resolve(RecordingMode::Background),false,false,false,false));
+    }
 
     #[test]
     fn w20_recording_wake_off_disabled_and_config_error_do_not_request_idle_ticks() {
@@ -6922,6 +7247,9 @@ impl BigPicture {
         }
         self.status_intent = None;
         let status_typing = self.status_editing_for(&page) && app.state.online();
+        let status_input_origin = if status_typing && !self.activate_product.is_open() {
+            self.status_osk_target(&page)
+        } else { None };
         // Retire a previous account/login draft before it can be drawn or
         // receive an input edge. Same-account revision conflicts keep the draft.
         if self.manage.launch.as_ref().is_some_and(|edit| !matches!(page,
@@ -8542,7 +8870,12 @@ impl BigPicture {
                         continue;
                     }
                 }
-                if status_keyboard && (!handoff::focused(&ctx) || self.page() != page
+                // An opener/retry rendered this frame did not own the events
+                // collected at its start. Shield the newly opened OSK too.
+                if status_keyboard && (status_input_origin.is_none()
+                    || self.status_osk_target(&page) != status_input_origin
+                    || ctx.will_discard() || ctx.current_pass_index() != 0
+                    || !handoff::focused(&ctx) || self.page() != page
                     || self.page_focus_epoch != input_page_epoch || !f.app.state.online()
                     || self.detail_status.as_ref().is_none_or(|d| self.status_scope(f.app,d.scope.app_id) != Some(d.scope))
                     || !launch_draft_overlay_action_allowed(action,true,self.osk.physical_draft_frame(&ctx))) {
@@ -8657,6 +8990,7 @@ impl BigPicture {
                 screen,
                 1.0,
                 self.active_glyph_family(pad_mode),
+                show_save30_shortcut(f.app, self, now),
             );
         }
         let intro_reduced_motion=paint::is_reduced_motion_ctx(ui.ctx());
@@ -9945,8 +10279,8 @@ fn typing_target_id(bp: &BigPicture, page: &Page) -> Option<Id> {
     if bp.activate_product.is_open() {
         return Some(activate_product::key_field_id());
     }
-    if bp.status_editing_for(page) {
-        return bp.detail_status.as_ref().map(|d| steam_ui::detail::status_scope_editor_id(d.scope.app_id));
+    if let Some(target) = bp.status_osk_target(page) {
+        return Some(target);
     }
     match page {
         Page::GameManage(id) if bp.manage.launch.is_some() => Some(Id::unique(("bp-launch-options", *id))),

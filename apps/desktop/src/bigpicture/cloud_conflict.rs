@@ -441,6 +441,16 @@ pub(crate) fn cloud_restore_choice(report: &CloudReport) -> client::cloud::Confl
     }
 }
 
+/// The current held review is an actor observation, not merely the modal's
+/// remembered AppID, turn or previous failure.
+fn current_held_review(state: &client::State, scope: client::LaunchScope) -> Option<&CloudReport> {
+    let report = state.cloud.get(&scope.app_id)?;
+    (state.launch_scope == Some(scope)
+        && state.matches_applied_launch_outcome(&scope, &client::LaunchOutcome::HeldCloudReview)
+        && verified_origin(state, report) == Some(Some(scope)))
+    .then_some(report)
+}
+
 /// The report capability and its exact origin must come from the current actor.
 pub(crate) fn verified_origin(state: &client::State, report: &CloudReport) -> Option<Option<client::LaunchScope>> {
     if state.steam_id == 0 || state.launch_epoch == 0 || !crate::offline_ui::cloud_live(state) { return None; }
@@ -647,6 +657,30 @@ impl ReviewSession {
     pub(crate) fn same_receipt(&self, owner: SteamId, app_id: AppId, report: &CloudReport) -> bool {
         self.owner == owner && self.app_id == app_id && report.app_id == app_id
             && same_live_report(&self.report, report)
+    }
+
+    /// An ordinary Back from a held offer cancels this exact live review.
+    /// A submitted choice instead keeps its existing independent cancel ticket.
+    fn held_cancel_scope(&self, state: &client::State) -> Option<client::LaunchScope> {
+        let origin = self.origin?;
+        let report = current_held_review(state, origin)?;
+        (self.login_epoch == state.launch_epoch && self.same_receipt(state.steam_id, origin.app_id, report))
+            .then_some(origin)
+    }
+
+    fn displaced_by_held_review(&self, state: &client::State) -> bool {
+        let Some(old) = self.origin else { return false };
+        // A rejected cancel is not an in-flight operation. Keep the failure
+        // and Cancel only while this exact offer is still the actor's offer.
+        if self.hold_cancel_rejected && self.watch.is_none() && self.hold_cancel.is_none()
+            && self.held_cancel_scope(state).is_none()
+        {
+            return true;
+        }
+        // A distinct verified turn retires the presentation, not an old
+        // receipt. Same-turn in-flight choice/cancel still owns its reply.
+        state.launch_scope.is_some_and(|current|
+            !old.same_turn(&current) && current_held_review(state, current).is_some())
     }
 
     pub(crate) fn summary(&self) -> ConflictSummary {
@@ -910,9 +944,13 @@ impl ReviewSession {
         &mut self, presses: &[(Press, bool)], frame: u64,
         ready: bool, visible: Option<&[ReviewControl]>, mut focus_moved: impl FnMut(),
     ) -> Option<ConflictAction> {
-        // B/Escape is never delayed by animation, nor can a same-frame A win.
+        // Back vetoes A even when it is an inherited/repeated event. Only a
+        // fresh Back on an already-owned review may cancel; an animation on
+        // that review need not finish first.
         if presses.iter().any(|&(press, _)| press == Press::B) {
-            return self.handle_press(Press::B, frame);
+            return if presses.iter().any(|&(press, repeated)| press == Press::B && !repeated) {
+                self.handle_press(Press::B, frame)
+            } else { None };
         }
         if !ready { return None; } // consume, do not queue opener/held presses
         let moved = presses.iter().any(|(press, _)| matches!(press, Press::Move(_)));
@@ -932,9 +970,11 @@ impl ReviewSession {
 
     pub(crate) fn handle_press(&mut self, press: Press, frame: u64) -> Option<ConflictAction> {
         match press {
-            // Back/Escape cancels even on the opening frame. The caller scans
-            // all inputs first, so same-frame A cannot win.
-            Press::B => {
+            // The opening/replacement frame may still contain the previous
+            // card's Back. The input batch is consumed, not reinterpreted.
+            Press::B if self.armed(frame)
+                && self.control_enabled(ReviewControl::Action(ConflictAction::Cancel)) =>
+            {
                 self.pending_source = None;
                 self.reset_focus();
                 Some(ConflictAction::Cancel)
@@ -955,11 +995,27 @@ impl ReviewSession {
 pub(crate) struct ReviewModal {
     session: Option<ReviewSession>,
     unavailable_hold: Option<client::LaunchScope>,
+    // One input pass with no rendered card: drain the old owner's queued
+    // input instead of delivering it to the page or a replacement modal.
+    retiring_frame: Option<u64>,
 }
 
 impl ReviewModal {
     pub(crate) fn is_open(&self) -> bool {
+        self.session.is_some() || self.retiring_frame.is_some()
+    }
+
+    fn begin_sync(&mut self, frame: u64) -> bool {
+        if self.retiring_frame != Some(frame) {
+            self.retiring_frame = None;
+        }
         self.session.is_some()
+    }
+
+    fn finish_sync(&mut self, had_review: bool, frame: u64) {
+        if had_review && self.session.is_none() {
+            self.retiring_frame = Some(frame);
+        }
     }
 
     pub(crate) fn close(&mut self) {
@@ -1016,7 +1072,12 @@ impl ReviewModal {
     ) {
         if !source.still_current() || verified_origin(state, report) != Some(None)
             || !state.cloud_report_for(&source, read).is_some_and(|r| same_live_report(report, r)) {
-            if self.session.as_ref().is_some_and(|s| s.held_launch.is_none()) { self.close(); }
+            // An expired opener from another copy/visit must not dismiss the
+            // newer open review. The normal live sync validates that review.
+            if self.session.as_ref().is_some_and(|s| s.manual_copy.as_ref()
+                .is_some_and(|(old, old_read, old_visit)|
+                    old == &source && *old_read == read && *old_visit == Some(visit)))
+            { self.close(); }
             return;
         }
         self.open_manual(state.steam_id, source.app_id(), source.install_dir().to_owned(), report.clone(), drive, frame);
@@ -1226,6 +1287,7 @@ pub(crate) fn sync_state(
     actions: &mut Vec<extensions::Action>,
     frame: u64,
 ) {
+    let had_review = bp.cloud_conflict.begin_sync(frame);
     let owner = app.state.steam_id;
     let epoch = app.state.launch_epoch;
     let live = (!app.demo || crate::demo::mock_cloud_active()) && crate::offline_ui::cloud_live(&app.state);
@@ -1233,7 +1295,8 @@ pub(crate) fn sync_state(
         bp.cloud_conflict.unavailable_hold = None;
     }
     if bp.cloud_conflict.session.as_ref().is_some_and(|s| !live || owner == 0 || s.owner != owner
-        || (s.login_epoch != 0 && s.login_epoch != epoch)) { bp.cloud_conflict.close(); }
+        || (s.login_epoch != 0 && s.login_epoch != epoch) || s.displaced_by_held_review(&app.state))
+    { bp.cloud_conflict.close(); }
 
     // Other existing manual entry points (e.g. Settings) must prove the
     // same worker copy before they can display or act on a generic report.
@@ -1257,19 +1320,39 @@ pub(crate) fn sync_state(
             session.origin == Some(*scope) && same_live_report(&session.report, report))
         {
             // The same token may have been submitted/cancelled in desktop mode.
+            let mut control_changed = false;
             if let Some(watch) = shared_watch {
                 if session.watch.is_none() || session.watch.as_ref().is_some_and(|local|
                     local.ticket == watch.ticket && local.cancelling.is_none() && watch.cancelling.is_some())
-                { session.watch = Some(watch.clone()); session.pending_source = None; }
+                {
+                    session.watch = Some(watch.clone());
+                    control_changed = true;
+                }
             }
-            if session.hold_cancel.is_none() && shared_cancel.is_some() { session.hold_cancel = *shared_cancel; }
-            if *rejected { session.hold_cancel_rejected = true; }
+            if session.hold_cancel.is_none() && shared_cancel.is_some() {
+                session.hold_cancel = *shared_cancel;
+                control_changed = true;
+            }
+            if *rejected && !session.hold_cancel_rejected {
+                session.hold_cancel_rejected = true;
+                control_changed = true;
+            }
+            if control_changed { session.reset_controls(frame); }
         }
     }
     let mut retire = None;
     let mut finished = false;
     if let Some(session) = bp.cloud_conflict.session.as_mut() {
         if session.login_epoch == 0 { session.login_epoch = epoch; }
+        // A receipt can turn Back from cancel to close (or expose retry).
+        // Do not deliver a gesture queued for the former set of controls.
+        if let Some(watch) = session.watch.as_mut() {
+            let before = (watch.cancel_label(), watch.can_cancel(), watch.failed());
+            watch.observe(&app.state);
+            if before != (watch.cancel_label(), watch.can_cancel(), watch.failed()) {
+                session.reset_controls(frame);
+            }
+        }
         if session.hold_cancel.is_some() {
             finished=session.origin.is_some_and(|scope|app.state.matches_applied_launch_outcome(&scope,&client::LaunchOutcome::Cancelled));
             if !finished&&session.origin.is_some_and(|scope|app.state.cloud_hold_cancel_rejected==Some(scope)){
@@ -1278,7 +1361,6 @@ pub(crate) fn sync_state(
             if finished{retire=session.origin.map(|scope|(scope,session.report.clone()));}
             if session.origin.is_some_and(|scope|app.state.launch_scope.is_some_and(|current|!scope.same_turn(&current))){finished=true;}
         } else if let Some(watch) = session.watch.as_mut() {
-            watch.observe(&app.state);
             let replacement=replacement_for_choice(&app.state,&session.report,session.origin,watch).and_then(|report| {
                 if let Some((source, _, _)) = &session.manual_copy {
                     let (issued, read) = app.state.cloud_source_for_manual_review(session.app_id, &session.install_dir, report)?;
@@ -1322,6 +1404,17 @@ pub(crate) fn sync_state(
     // review. The Library retains the same exact pending ticket for desktop.
     if bp.cloud_conflict.session.is_none() && live {
         let pending = screens::with_library(app, actions, |lib, ctx| lib.pending_scoped_cloud_hold(ctx.state)).flatten();
+        let active_hold = app.state.launch_scope.filter(|scope| current_held_review(&app.state, *scope).is_some());
+        // An old library presentation is not authority to re-open over a new
+        // held turn. Active same-turn choice/cancel receipts remain separate.
+        let pending = pending.filter(|(scope, report, _, watch, cancel_wait, _)| {
+            if watch.is_some() || cancel_wait.is_some() {
+                active_hold.is_none_or(|current| scope.same_turn(&current))
+            } else {
+                // A rejection alone can't resurrect a removed/replaced offer.
+                current_held_review(&app.state, *scope).is_some_and(|current| same_live_report(report, current))
+            }
+        });
         if let Some((scope, report, args, mut watch, cancel_wait, cancel_rejected)) = pending {
             let mut show = true;
             if let Some(watch) = watch.as_mut() {
@@ -1452,6 +1545,7 @@ pub(crate) fn sync_state(
                 lib.remember_scoped_cloud_work(scope, &session.report, watch, cancel_wait, rejected));
         }
     }
+    bp.cloud_conflict.finish_sync(had_review, frame);
     if bp.cloud_conflict.is_open() {
         bp.menu = None;
         bp.quick_access = None;
@@ -1467,7 +1561,9 @@ fn apply_review_pointer(
     clicked: Option<ReviewControl>,
     frame: u64,
 ) -> Option<ConflictAction> {
-    if clicked == Some(ReviewControl::Action(ConflictAction::Cancel)) && session.armed(frame) {
+    if clicked == Some(ReviewControl::Action(ConflictAction::Cancel)) && session.armed(frame)
+        && session.control_enabled(ReviewControl::Action(ConflictAction::Cancel))
+    {
         return Some(ConflictAction::Cancel);
     }
     if hardware.is_some() || hardware_activation {
@@ -1533,7 +1629,8 @@ pub(crate) fn show(
     screen: Rect,
     presses: &[(Press, bool)],
 ) {
-    if !bp.cloud_conflict.is_open() {
+    if bp.cloud_conflict.session.is_none() {
+        if bp.cloud_conflict.is_open() { ui.ctx().request_repaint(); }
         return;
     }
     if bp.cloud_conflict.session.as_ref().is_some_and(|s| !manual_copy_current(bp, f.app, s)) {
@@ -2008,7 +2105,7 @@ pub(crate) fn show(
     let discarded = ui.ctx().will_discard();
     if discarded { session.reset_controls(frame); }
     let ready = ready && !discarded;
-    let hardware = if window_focused && input_pass {
+    let hardware = if input_visible && input_pass && !discarded {
         session.choose_presented_frame_press(presses, frame, ready,
             Some(visible_controls.as_slice()), || {
                 nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
@@ -2091,8 +2188,7 @@ pub(crate) fn show(
                         // The actor rejected this ticket before accepting it.
                         // Cancel the original held launch by its own scope, never
                         // silently discard it or send a new launch.
-                        let scope=session.origin.unwrap();
-                        if verified_origin(&f.app.state,&session.report)==Some(Some(scope)){
+                        if let Some(scope) = session.held_cancel_scope(&f.app.state) {
                             f.app.state.clear_cloud_hold_cancel_rejected(&scope);
                             session.hold_cancel_rejected=false;
                             let sent=f.app.client.try_cancel_held_cloud_launch(scope);
@@ -2105,14 +2201,12 @@ pub(crate) fn show(
                             let sent = f.app.client.try_cancel_cloud_choice(&watch.ticket);
                             watch.requested_cancel(sent);
                         }
-                    } else if let Some(scope) = session.origin {
-                        if session.hold_cancel.is_none() {
-                            f.app.state.clear_cloud_hold_cancel_rejected(&scope);
-                            session.hold_cancel_rejected = false;
-                            let sent = f.app.client.try_cancel_held_cloud_launch(scope);
-                            session.hold_cancel_failed = !sent;
-                            if sent { session.hold_cancel = Some(std::time::Instant::now()); }
-                        }
+                    } else if let Some(scope) = session.held_cancel_scope(&f.app.state) {
+                        f.app.state.clear_cloud_hold_cancel_rejected(&scope);
+                        session.hold_cancel_rejected = false;
+                        let sent = f.app.client.try_cancel_held_cloud_launch(scope);
+                        session.hold_cancel_failed = !sent;
+                        if sent { session.hold_cancel = Some(std::time::Instant::now()); }
                     } else { close = true; }
                 }
                 if close {
@@ -2422,7 +2516,9 @@ mod tests {
 
         let mut another = inert_launch_review();
         let s = another.session.as_mut().unwrap();
-        assert_eq!(s.choose_presented_frame_press(&[(Press::A,false),(Press::B,false)], 10, false, Some(&[]), || {}), Some(Cancel));
+        assert_eq!(s.choose_presented_frame_press(&[(Press::A,false),(Press::B,false)], 10, false, Some(&[]), || {}), None);
+        assert_eq!(s.choose_presented_frame_press(&[(Press::A,false),(Press::B,true)], 11, false, Some(&[]), || {}), None);
+        assert_eq!(s.choose_presented_frame_press(&[(Press::B,false)], 12, false, Some(&[]), || {}), Some(Cancel));
         assert!(s.selected_source().is_none());
     }
 
@@ -2971,8 +3067,9 @@ mod tests {
 
         // Pressing A on the next frame with default focus chooses Cancel (non-destructive).
         assert_eq!(modal.handle_press(Press::A, 11), Some(ConflictAction::Cancel));
-        // Pressing B always cancels safely even on the opening frame.
-        assert_eq!(modal.handle_press(Press::B, 10), Some(ConflictAction::Cancel));
+        // Back from the previous surface cannot cancel the opening review.
+        assert_eq!(modal.handle_press(Press::B, 10), None);
+        assert_eq!(modal.handle_press(Press::B, 12), Some(ConflictAction::Cancel));
     }
 
     #[test]
@@ -3533,7 +3630,9 @@ mod tests {
         );
         assert_eq!(modal.focused(), Some(ConflictAction::Cancel));
         assert_eq!(modal.handle_press(Press::A, 20), None);
-        assert_eq!(modal.handle_press(Press::A, 21), Some(ConflictAction::Cancel));
+        assert_eq!(modal.handle_press(Press::B, 20), None);
+        assert_eq!(modal.choose_frame_press(&[(Press::B, true)], 21, || {}), None);
+        assert_eq!(modal.handle_press(Press::B, 22), Some(ConflictAction::Cancel));
 
         // Dropping the hold closes the modal.
         modal.sync_launch_hold(owner, None, 22);
@@ -3837,6 +3936,79 @@ mod tests {
         assert!(wcag_contrast_ratio(pal.button_focused_text, pal.button_focused_fill) >= 15.0);
         assert!(wcag_contrast_ratio(pal.button_focused_text, pal.accent_blue) >= 4.5);
     }
+    #[test]
+    fn w38_retired_review_reserves_only_the_retirement_input_frame() {
+        let mut modal = inert_launch_review();
+        assert!(modal.begin_sync(11));
+        modal.close();
+        modal.finish_sync(true, 11);
+        assert!(modal.is_open(), "parent still routes this input batch to the retired modal");
+        assert!(modal.session.is_none());
+        assert_eq!(modal.choose_frame_press(&[(Press::A, false), (Press::B, false)], 11, || {}), None);
+        assert!(!modal.begin_sync(11), "another layout pass must not restore a card");
+        assert!(modal.is_open(), "keep the input fence through all passes of the frame");
+        assert!(!modal.begin_sync(12));
+        assert!(!modal.is_open(), "restore normal page input on the next frame");
+    }
+
+    #[test]
+    fn w38_held_back_requires_current_report_and_turn_after_reopen() {
+        use client::{LaunchOutcome, LaunchPhase, LaunchScope};
+        let old = sample_report(true);
+        let fresh = sample_report(true);
+        let first = LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11, phase: LaunchPhase::Cloud };
+        let second = LaunchScope { turn: 12, ..first };
+        let mut state = client::State::default();
+        state.steam_id = first.owner;
+        state.account = "fixture".into();
+        state.launch_epoch = first.login_epoch;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.launch_scope = Some(first);
+        state.launch_outcome = Some(LaunchOutcome::HeldCloudReview);
+        state.cloud.insert(first.app_id, old.clone());
+        state.cloud_review_origins.insert(first.app_id, (old.review.clone().unwrap(), Some(first)));
+        let args = client::LaunchArgs::user(String::new());
+        let mut prior = ReviewSession::open(first.owner, first.app_id, "fixture/game".into(),
+            old, Some(args.clone()), DriveLocation::Internal, 10);
+        prior.origin = Some(first);
+        prior.login_epoch = first.login_epoch;
+        assert_eq!(prior.held_cancel_scope(&state), Some(first));
+        prior.hold_cancel_rejected = true;
+        let removed = state.cloud.remove(&first.app_id).unwrap();
+        assert!(prior.displaced_by_held_review(&state), "a removed rejected offer cannot keep owning input");
+        state.cloud.insert(first.app_id, removed);
+        assert!(!prior.displaced_by_held_review(&state), "keep the visible rejection for the exact offer");
+        prior.hold_cancel_rejected = false;
+
+        state.cloud.insert(first.app_id, fresh.clone());
+        state.cloud_review_origins.insert(first.app_id, (fresh.review.clone().unwrap(), Some(first)));
+        assert_eq!(prior.held_cancel_scope(&state), None, "an AppID/scope match alone is not the reviewed report");
+        assert!(!prior.displaced_by_held_review(&state));
+        prior.hold_cancel_rejected = true;
+        assert!(prior.displaced_by_held_review(&state));
+        prior.hold_cancel = Some(std::time::Instant::now());
+        assert!(!prior.displaced_by_held_review(&state), "same-turn cancel receipt remains authoritative");
+
+        state.launch_scope = Some(second);
+        state.cloud_review_origins.insert(second.app_id, (fresh.review.clone().unwrap(), Some(second)));
+        assert!(prior.displaced_by_held_review(&state));
+        assert_eq!(prior.held_cancel_scope(&state), None);
+        let mut next = ReviewSession::open(second.owner, second.app_id, "fixture/game".into(),
+            fresh, Some(args), DriveLocation::Internal, 20);
+        next.origin = Some(second);
+        next.login_epoch = second.login_epoch;
+        assert_eq!(next.held_cancel_scope(&state), Some(second));
+        assert_eq!(next.choose_presented_frame_press(&[(Press::B, false), (Press::A, false)],
+            20, true, None, || {}), None);
+        assert_eq!(next.choose_presented_frame_press(&[(Press::B, true), (Press::A, false)],
+            21, true, None, || {}), None);
+        assert_eq!(next.choose_presented_frame_press(&[(Press::B, false), (Press::A, false)],
+            22, false, None, || {}), Some(ConflictAction::Cancel));
+        state.launch_epoch += 1;
+        assert_eq!(next.held_cancel_scope(&state), None, "same account re-login invalidates consent");
+    }
+
     #[test]
     fn w13_new_conflict_waits_for_old_exact_terminal_and_cannot_bypass() {
         use client::{CloudChoiceStatus as S, CloudChoiceTicket, LaunchScope, LaunchPhase, LaunchOutcome};

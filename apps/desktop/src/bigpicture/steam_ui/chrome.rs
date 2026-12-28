@@ -187,6 +187,23 @@ fn re5_enter_rail(ctx: &egui::Context, layout: &mut TopBarLayout, page: &Page, n
     }
 }
 
+/// The app-scoped gear is always registered by the actual overview painter, even
+/// where editing is unavailable. Focus::exists reads only this frame's items.
+/// The picker, editor, read-only preview and system Controller settings do not
+/// register that overview control, even where they share Page::Controller.
+fn launcher_controller_overview_title(
+    page: &Page,
+    group: SteamHeaderGroup,
+    launcher_root: bool,
+    focus: &super::super::focus::Focus,
+) -> Option<&'static str> {
+    let Page::Controller(app) = page else { return None };
+    (launcher_root
+        && group == (SteamHeaderGroup::ScrollFade { left: SteamHeaderLeftSlot::Native })
+        && focus.exists(super::controller::settings_id(*app)))
+        .then(|| t!("Controller settings"))
+}
+
 /// A browser document and an explicit title are inputs, not aliases for the route name.
 /// Native Store/Community are not WebViews. No native route sets a document title here.
 fn re5_left(page: &Page, group: SteamHeaderGroup, signed_in: bool, browser: bool, title: Option<&str>) -> Re5Left {
@@ -1633,7 +1650,12 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         || voice.label())).flatten();
     let frame_ctx = ui.ctx().clone();
     let frame_time = f.now;
-    let frame_layout = |page: &Page, group| {
+    let launcher_root = steam_skin && !bp.in_game()
+        && frame_ctx.viewport_id() == egui::ViewportId::ROOT;
+    let initial_title = launcher_controller_overview_title(
+        &route_page, initial_group, launcher_root, &bp.focus,
+    );
+    let frame_layout = |page: &Page, group, overview_title: Option<&str>| {
         let reason_width = if matches!(group, SteamHeaderGroup::OverlaySuppressed { .. } | SteamHeaderGroup::Hidden) {
             None
         } else {
@@ -1641,15 +1663,20 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
                 frame_ctx.fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(),
                     w::font(18.0 * chrome_s), SpPalette::HIGH_EMPHASIS).size().x) + 20.0 * chrome_s)
         };
+        let left = if overview_title.is_some() {
+            Re5Left::ControllerTitle
+        } else {
+            re5_left(page, group, signed_in, false, None)
+        };
         let mut l = re5_header_layout_with_reason(
-            screen, chrome_s, re5_left(page, group, signed_in, false, None),
+            screen, chrome_s, left,
             Re5Indicators {download:flags.download && *page!=Page::Tab(Tab::Downloads),..flags},
             battery_text, reason_width);
         re5_enter_rail(&frame_ctx,&mut l,page,frame_time);
         l
     };
     let search_open_before = bp.search_osk_open;
-    let mut layout = frame_layout(&route_page,initial_group);
+    let mut layout = frame_layout(&route_page, initial_group, initial_title);
     adjust_launcher_search_field(bp, &frame_ctx, screen, s, &route_page, initial_group, &mut layout);
     let mut search_focused = false;
     let mut gear_focused = None;
@@ -1802,11 +1829,15 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
     let suppressed = matches!(group, SteamHeaderGroup::OverlaySuppressed { .. });
     let mut appearance = appearance_for_header_group(group, &page, high_contrast);
-    let paint_layout = if page == route_page && group == initial_group
+    let page_title = launcher_controller_overview_title(
+        &page, group, steam_skin && !bp.in_game() && frame_ctx.viewport_id() == egui::ViewportId::ROOT,
+        &bp.focus,
+    );
+    let paint_layout = if page == route_page && group == initial_group && page_title == initial_title
         && bp.search_osk_open == search_open_before {
         layout
     } else {
-        let mut next = frame_layout(&page, group);
+        let mut next = frame_layout(&page, group, page_title);
         adjust_launcher_search_field(bp, &frame_ctx, screen, s, &page, group, &mut next);
         next
     };
@@ -1939,7 +1970,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let state = TopBarState {
         bg_opacity,
         opaque,
-        page_title: None,
+        page_title,
         search_focused: search_active,
         home_edge_search: false,
         search_placeholder: search_text,
@@ -3293,6 +3324,81 @@ mod tests {
             }),
             SteamHeaderGroup::Hidden
         );
+    }
+
+    #[test]
+    fn w40_controller_title_requires_the_current_launcher_overview_gear() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 450.0));
+        let input = || egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut focus = super::super::super::focus::Focus::default();
+        let page = Page::Controller(42);
+        let group = SteamHeaderGroup::for_route(&page);
+        let _ = ctx.run_ui(input(), |ui| {
+            focus.begin(ui, None, false);
+            // Same route with a picker/editor/preview rather than the overview
+            // is not a title witness. An overview for another app isn't either.
+            focus.item(ui, super::super::controller::settings_id(41), screen, screen, Place::Page);
+            assert_eq!(launcher_controller_overview_title(&page, group, true, &focus), None);
+            focus.item(ui, super::super::controller::settings_id(42), screen, screen, Place::Page);
+            assert_eq!(launcher_controller_overview_title(&page, group, true, &focus),
+                Some(t!("Controller settings")));
+            assert_eq!(launcher_controller_overview_title(&page, group, false, &focus), None);
+            for other in [Page::Settings, Page::ControllerCalibration(7, 42), Page::Game(42),
+                Page::GameManage(42), Page::Tab(Tab::Home), Page::Search] {
+                let other_group = SteamHeaderGroup::for_route(&other);
+                assert_eq!(launcher_controller_overview_title(&other, other_group, true, &focus), None);
+            }
+            for backdrop in [SteamOverlayBackdrop::LeftMenuScrim, SteamOverlayBackdrop::QamPassThrough,
+                SteamOverlayBackdrop::ModalPassThrough] {
+                assert_eq!(launcher_controller_overview_title(&page,
+                    SteamHeaderGroup::OverlaySuppressed { backdrop }, true, &focus), None);
+            }
+            assert_eq!(launcher_controller_overview_title(&page, SteamHeaderGroup::Hidden, true, &focus), None);
+        });
+        let _ = ctx.run_ui(input(), |ui| {
+            focus.begin(ui, None, false);
+            assert_eq!(launcher_controller_overview_title(&page, group, true, &focus), None);
+        });
+    }
+
+    #[test]
+    fn w40_controller_title_ink_stays_in_the_left_cell_at_manual_and_auto_scale() {
+        let ctx = egui::Context::default();
+        install_chrome_footer_test_fonts(&ctx);
+        let label = "Controller settings / Настройки контроллера / Ajustes del mando / إعدادات";
+        let page = Page::Controller(42);
+        let group = SteamHeaderGroup::for_route(&page);
+        for scale in [1.25, 1.42, 1.50] {
+            for width in [320.0, 500.0, 1353.5] {
+                let screen = Rect::from_min_size(pos2(11.0, 7.0), vec2(width, 420.0));
+                let layout = re5_header_layout_with_reason(screen, scale, Re5Left::ControllerTitle,
+                    Re5Indicators { controller:true, download:true, settings:true, support:true,
+                        bell:true, chat:true, recording:true, party:true, bluetooth:true, battery:true, avatar:true },
+                    true, Some(180.0 * scale));
+                let live = layout.live.unwrap();
+                let cell = controller_title_text_cell(layout.search_rect, layout.status_unit).unwrap();
+                if width >= 1353.5 {
+                    assert!((cell.left() - layout.bar_rect.left() - 38.0 * layout.status_unit).abs() < 0.01);
+                }
+                let mut state = sample_top_state();
+                state.page_title = Some(label);
+                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                    |ui| paint_top_bar_with_home_marks(ui.painter(), &layout, &state,
+                        appearance_for_header_group(group, &page, false), None));
+                let title_shapes: Vec<_> = out.shapes.iter().filter(|shape|
+                    matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == label)).collect();
+                assert_eq!(title_shapes.len(), 1);
+                let title = title_shapes[0];
+                assert!(cell.expand(0.01).contains_rect(title.clip_rect));
+                for trailing in [live.reason, live.controller, layout.download_rect, live.settings,
+                    live.support, Some(layout.bell_rect), live.chat, layout.recording_rect, live.party,
+                    layout.bt_rect, Some(layout.wifi_rect), layout.battery_rect, Some(layout.clock_rect),
+                    live.avatar_hit].into_iter().flatten().filter(|r| r.is_positive()) {
+                    assert!(title.clip_rect.right() <= trailing.left() + 0.01);
+                }
+            }
+        }
     }
 
     #[test]

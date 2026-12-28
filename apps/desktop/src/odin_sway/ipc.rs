@@ -688,6 +688,53 @@ async fn connect_verified_socket(path: &str, pid: u32, role: &str) -> Result<Uni
     Ok(fd)
 }
 
+// Nominate only the exact managed Aurora PID. No game id, BIND, AUTO_SDR,
+// color/headroom switch or output command belongs on this stream. An ACK
+// attests the parent/child identity only, never a game ticket or a flip.
+async fn sdr_owner_lease<S: AsyncRead + AsyncWrite + Unpin>(mut socket: S, app: u32) -> Result<()> {
+    if !(2..=i32::MAX as u32).contains(&app) {
+        return Err("invalid managed Aurora PID".into());
+    }
+    let packet = encode_ipc_request(ODIN_OWNER, &format!("TEAR_OWNER1 {app}"))?;
+    tokio::time::timeout(IPC_WRITE_TIMEOUT, async {
+        socket.write_all(&packet).await?;
+        socket.flush().await
+    }).await??;
+    let bytes = tokio::time::timeout(IPC_READ_TIMEOUT, async {
+        let (len, kind) = recv_header(&mut socket).await?;
+        if kind != ODIN_OWNER || !(1..=128).contains(&len) {
+            return Err("unexpected SDR supervisor receipt".into());
+        }
+        let mut body = vec![0; len];
+        socket.read_exact(&mut body).await?;
+        Ok::<_, Box<dyn std::error::Error>>(body)
+    }).await??;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Ack { success: bool }
+    // JSON struct deserializers may also accept a positional array. Require
+    // an actual object; the typed pass rejects duplicate/unknown fields.
+    if !bytes.iter().copied().filter(|b| !b.is_ascii_whitespace()).take(2).eq(b"[{".iter().copied())
+        || !matches!(serde_json::from_slice::<[Ack; 1]>(&bytes), Ok([Ack { success: true }]))
+    {
+        return Err("SDR supervisor identity not accepted".into());
+    }
+    // No further messages are supported. EOF, error, unexpected bytes,
+    // or cancellation by the supervisor all release just this connection.
+    let _ = socket.read(&mut [0u8; 1]).await;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn hold_sdr_tear_owner(path: &str, sway: u32, app: u32) {
+    // Never demote to another socket, to an unauthenticated BIND or to
+    // global allow_tearing on rejection, timeout or older compositors.
+    if let Ok(socket) = connect_verified_socket(path, sway, "SDR supervisor").await {
+        let _ = sdr_owner_lease(socket, app).await;
+    }
+    std::future::pending::<()>().await
+}
+
 #[cfg(target_os = "linux")]
 pub(super) async fn register_hdr_owner(path: &str, sway: u32, app: u32, selected: Option<u32>) -> Result<UnixStream> {
     let mut socket = connect_verified_socket(path, sway, "native HDR owner").await?;
@@ -2636,6 +2683,71 @@ fn restore_target_ignoring(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn w38_sdr_owner_nominates_only_child_and_drops_exact_silent_lease() {
+        let (stream, mut peer) = tokio::io::duplex(256);
+        let lease = sdr_owner_lease(stream, 42);
+        tokio::pin!(lease);
+        let expected = encode_ipc_request(ODIN_OWNER, "TEAR_OWNER1 42").unwrap();
+        let mut sent = vec![0; expected.len()];
+        tokio::select! {
+            _ = &mut lease => panic!("ended before owner receipt"),
+            n = peer.read_exact(&mut sent) => { n.unwrap(); }
+        }
+        assert_eq!(sent, expected);
+        peer.write_all(&encode_ipc_request(ODIN_OWNER, r#"[{"success":true}]"#).unwrap())
+            .await.unwrap();
+        // No second command, including TEAR1, HDR BIND or CLEAR.
+        tokio::select! {
+            biased;
+            _ = &mut lease => panic!("successful owner must retain its stream"),
+            _ = peer.read_u8() => panic!("unexpected second request"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(peer);
+        lease.await.unwrap();
+
+        // Cancellation, including managed replacement, releases the peer
+        // without any command on a fresh connection.
+        let (stream, mut peer) = tokio::io::duplex(256);
+        let mut lease = Box::pin(sdr_owner_lease(stream, 43));
+        let expected = encode_ipc_request(ODIN_OWNER, "TEAR_OWNER1 43").unwrap();
+        tokio::select! {
+            _ = &mut lease => panic!("ended before receipt"),
+            n = peer.read_exact(&mut sent) => { n.unwrap(); }
+        }
+        assert_eq!(sent, expected);
+        drop(lease);
+        let mut byte = [0; 1];
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn w38_sdr_unsupported_ambiguous_or_unmatched_owner_is_not_a_grant() {
+        for response in [
+            encode_ipc_request(ODIN_OWNER, r#"[{"success":false}]"#).unwrap(),
+            encode_ipc_request(ODIN_OWNER, "[[true]]").unwrap(),
+            encode_ipc_request(ODIN_OWNER, r#"[{"success":true,"ticket":1}]"#).unwrap(),
+            encode_ipc_request(ODIN_OWNER, r#"[{"success":false,"success":true}]"#).unwrap(),
+            encode_ipc_request(2, r#"[{"success":true}]"#).unwrap(),
+            encode_ipc_request(ODIN_OWNER, &" ".repeat(129)).unwrap(),
+        ] {
+            let (stream, mut peer) = tokio::io::duplex(256);
+            peer.write_all(&response).await.unwrap();
+            assert!(sdr_owner_lease(stream, 9).await.is_err());
+            let mut sent = vec![];
+            peer.read_to_end(&mut sent).await.unwrap();
+            assert_eq!(sent, encode_ipc_request(ODIN_OWNER, "TEAR_OWNER1 9").unwrap());
+        }
+        for pid in [0, 1, u32::MAX] {
+            let (stream, mut peer) = tokio::io::duplex(256);
+            assert!(sdr_owner_lease(stream, pid).await.is_err());
+            let mut sent = vec![];
+            peer.read_to_end(&mut sent).await.unwrap();
+            assert!(sent.is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn headroom_fragmented_owner_frames_and_fail_closed_errors() {

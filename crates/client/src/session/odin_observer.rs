@@ -271,6 +271,11 @@ async fn send_frame(socket: &mut UnixStream, kind: u32, body: &[u8]) -> io::Resu
 }
 
 async fn read_frame(socket: &mut UnixStream, kind: u32, limit: usize) -> io::Result<Value> {
+    let bytes = read_payload(socket, kind, limit).await?;
+    serde_json::from_slice(&bytes).map_err(|_| ErrorKind::InvalidData.into())
+}
+
+async fn read_payload(socket: &mut UnixStream, kind: u32, limit: usize) -> io::Result<Vec<u8>> {
     let mut header = [0u8; 14];
     socket.read_exact(&mut header).await?;
     let len = u32::from_ne_bytes(header[6..10].try_into().unwrap()) as usize;
@@ -279,7 +284,7 @@ async fn read_frame(socket: &mut UnixStream, kind: u32, limit: usize) -> io::Res
     }
     let mut bytes = vec![0; len];
     socket.read_exact(&mut bytes).await?;
-    serde_json::from_slice(&bytes).map_err(|_| ErrorKind::InvalidData.into())
+    Ok(bytes)
 }
 
 async fn subscribe_windows(path: &Path, sway: i32, uid: u32) -> io::Result<UnixStream> {
@@ -510,8 +515,9 @@ impl Probe {
         }))
     }
 
-    pub(super) fn wait(self, child: Child, stop: &Arc<AtomicBool>, tx: &LaunchTx, owner: model::SteamId, epoch: u64) {
-        self.wait_with_login(child, stop, tx, Some((owner, epoch)), |_, raw, unit| {
+    pub(super) fn wait(self, child: Child, stop: &Arc<AtomicBool>, tx: &LaunchTx, owner: model::SteamId, epoch: u64,
+        tearing: Option<crate::launch::TearingLaunch>) {
+        self.wait_with_login(child, stop, tx, Some((owner, epoch)), tearing, |_, raw, unit| {
             observed_scope_root(raw, unit).map(|p| Path::new("/sys/fs/cgroup").join(p))
         });
     }
@@ -520,11 +526,12 @@ impl Probe {
     // tests. The process, IPC credentials, pinned identity and FIFO are real.
     #[cfg(test)]
     fn wait_with(self, child: Child, stop: &Arc<AtomicBool>, tx: &LaunchTx, group: impl Fn(u32, &str, &str) -> Option<PathBuf>) {
-        self.wait_with_login(child, stop, tx, None, group);
+        self.wait_with_login(child, stop, tx, None, None, group);
     }
 
     fn wait_with_login(mut self, mut child: Child, stop: &Arc<AtomicBool>, tx: &LaunchTx,
-        login: Option<(model::SteamId, u64)>, group: impl Fn(u32, &str, &str) -> Option<PathBuf>) {
+        login: Option<(model::SteamId, u64)>, tearing: Option<crate::launch::TearingLaunch>,
+        group: impl Fn(u32, &str, &str) -> Option<PathBuf>) {
         let start = Instant::now();
         let mut state = State::default();
         let mut warned = false;
@@ -613,7 +620,7 @@ impl Probe {
                     let (reply, decision) = std::sync::mpsc::channel();
                     let hdr = match (&target, &peer) {
                         (Some(scope), Some(peer)) if !cancelled =>
-                            hdr::Candidate::capture(&self, scope, peer, Arc::downgrade(stop)).map(Box::new),
+                            hdr::Candidate::capture(&self, scope, peer, Arc::downgrade(stop), tearing).map(Box::new),
                         _ => None,
                     };
                     if send(Edge::Start { after_cancel: cancelled, fresh_direct, target, peer, hdr, reply }).is_err() { break; }

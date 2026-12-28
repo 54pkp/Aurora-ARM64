@@ -499,7 +499,7 @@ fn compute_top_bar_layout(
 
 /// Read-only frame evidence. A false/unknown predicate gets no rectangle, no ink and no input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Re5Left { Browser, Title, Expanded, Icon, Hidden }
+enum Re5Left { Browser, Title, ControllerTitle, Expanded, Icon, Hidden }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Re5Indicators {
@@ -558,20 +558,42 @@ fn re5_header_layout_with_reason(
     // badge. With no actual message the old geometry remains unchanged.
     let reason_desired = reason_width.filter(|w| w.is_finite() && *w > 0.0)
         .map_or(0.0, |w| w.clamp(32.0 * nominal, 320.0 * nominal));
-    let reason_floor = reason_desired.min(84.0 * nominal);
+    let mut reason_floor = reason_desired.min(32.0 * nominal).min(42.0);
     // The expanded field is an actual input, not leftover decoration.
     // Without a floor, a full cluster could consume its entire rect even
     // when there is no connection reason. Reserve ink beyond the magnifier
     // in either case; wide, unconstrained cells keep their measured widths.
-    let left_reserve = if matches!(left, Re5Left::Expanded | Re5Left::Title | Re5Left::Browser)
+    let left_preferred = if matches!(left, Re5Left::Expanded | Re5Left::Title | Re5Left::ControllerTitle | Re5Left::Browser)
     { (96.0 * nominal).min(space * 0.20) } else { 0.0 };
-    let allocation_space = (space - left_reserve).max(0.0);
-    // Under pressure, decorative cells/i.e. text surrender width before
-    // gamepad/touch targets. The same disjoint cells drive paint and hit testing.
-    let floors: [f32; 14] = std::array::from_fn(|i| {
+    // Keep useful space for the time and opt-in battery reading before
+    // returning surplus to long status copy. Keep the normal CSS widths when
+    // room permits and retain a separate live cell for every present status.
+    let mut floors: [f32; 14] = std::array::from_fn(|i| {
         if !shown[i] { return 0.0; }
-        desired[i].min(if actionable[i] { 32.0 } else { 12.0 })
+        desired[i].min(match i {
+            12 => 48.0, // clock, including a localized day-period suffix
+            11 if battery_text => 48.0,
+            _ if actionable[i] => 32.0,
+            _ => 12.0,
+        })
     });
+    let minimum = floors.iter().sum::<f32>() + reason_floor;
+    let left_reserve = left_preferred.min((space - minimum).max(left_preferred.min(40.0)));
+    let allocation_space = (space - left_reserve).max(0.0);
+    // Tight widths give up reason and decorative padding before the clock
+    // or a control. If even the reduced floors cannot fit, scale them as a
+    // last resort; do not overlap, invent or drop a live cell.
+    let reason_slack = (reason_floor - 26.0).max(0.0);
+    let decoration_slack = |i: usize, floor: f32| {
+        if i != 12 && !actionable[i] { (floor - 8.0).max(0.0) } else { 0.0 }
+    };
+    let slack = floors.iter().enumerate().map(|(i, &f)| decoration_slack(i, f)).sum::<f32>()
+        + reason_slack;
+    let trim = ((minimum - allocation_space) / slack.max(0.001)).clamp(0.0, 1.0);
+    for (i, floor) in floors.iter_mut().enumerate() {
+        *floor -= decoration_slack(i, *floor) * trim;
+    }
+    reason_floor -= reason_slack * trim;
     let ideal = desired.iter().zip(shown).filter(|(_, on)| *on).map(|(w, _)| *w).sum::<f32>() + reason_desired;
     let minimum = floors.iter().sum::<f32>() + reason_floor;
     let compression = ((allocation_space - minimum) / (ideal - minimum).max(0.001)).clamp(0.0, 1.0);
@@ -916,6 +938,20 @@ fn home_top_controls_keep_known_positions_and_reserve_live_status_space() {
 }
 
 /// Pure painter for the SteamOS `40px` Top Bar.
+/// Uncovered Controller Overview: the stock title starts 38 CSS px into the
+/// left slot. Preserve a bounded amount of space for the actual label in a
+/// compressed bar, and never let even a localized glyph overhang the cluster.
+fn controller_title_text_cell(slot: Rect, s: f32) -> Option<Rect> {
+    if !slot.is_positive() || !primitives::rect_is_finite(slot) { return None; }
+    let leading = (38.0 * s).min(slot.width() * 0.32);
+    let trailing = (8.0 * s).min(slot.width() * 0.10);
+    let cell = Rect::from_min_max(
+        pos2(slot.left() + leading, slot.top()),
+        pos2(slot.right() - trailing, slot.bottom()),
+    );
+    (cell.width() >= 1.0).then_some(cell)
+}
+
 fn paint_top_bar_chrome(
     p: &Painter,
     layout: &TopBarLayout,
@@ -980,6 +1016,14 @@ fn paint_top_bar_with_home_marks(
                 paint_search_bar(p, layout.search_rect, appearance.search_page_input || state.search_focused,
                     state.search_placeholder, None, s, false, appearance);
             }
+            Re5Left::ControllerTitle => {
+                if let (Some(label), Some(cell)) =
+                    (title, controller_title_text_cell(layout.search_rect, s))
+                {
+                    paint::line(&p.with_clip_rect(cell), cell.left_center(), Align2::LEFT_CENTER,
+                        label, w::font_medium(16.0 * s), SpPalette::HIGH_EMPHASIS, cell.width());
+                }
+            }
             Re5Left::Title | Re5Left::Browser => {
                 let r = layout.search_rect;
                 let inset = (16.0 * s).min(r.width() * 0.25);
@@ -992,7 +1036,8 @@ fn paint_top_bar_with_home_marks(
         }
         for (cell, glyph) in [(live.controller, icons::CONTROLLER), (live.support, "!")] {
             if let Some(r) = cell {
-                p.with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, glyph, w::font(18.0*s), SpPalette::HIGH_EMPHASIS);
+                paint_complete_header_text(p, r, glyph, w::font(18.0 * s),
+                    SpPalette::HIGH_EMPHASIS, false);
             }
         }
         if let Some(r) = live.party.filter(|r| r.is_positive()) {
@@ -1088,13 +1133,14 @@ fn paint_top_bar_with_home_marks(
         && bat_rect.is_positive()
     {
         let p = p.with_clip_rect(bat_rect);
-        if layout.live.is_some_and(|c| c.battery_text) && bat_rect.width() >= 42.0 * s {
-            let icon = Rect::from_min_size(bat_rect.min, vec2(30.0 * s, bat_rect.height()));
-            paint_battery_indicator(&p, icon, pct, state.battery_charging, s);
+        if layout.live.is_some_and(|c| c.battery_text) {
+            let icon_w = (30.0 * s).min(bat_rect.width() * 0.52);
+            let icon = Rect::from_min_size(bat_rect.min, vec2(icon_w, bat_rect.height()));
+            paint_battery_indicator(&p.with_clip_rect(icon), icon, pct, state.battery_charging, s);
             let inner = Rect::from_min_max(pos2(icon.right(), bat_rect.top()), bat_rect.max);
             let text = format!("{}%", pct.min(100));
-            paint::line(&p, inner.center(), Align2::CENTER_CENTER, &text, w::font_medium(14.0 * s),
-                SpPalette::HIGH_EMPHASIS, inner.width());
+            paint_complete_header_text(&p, inner, &text, w::font_medium(14.0 * s),
+                SpPalette::HIGH_EMPHASIS, false);
         } else {
             paint_battery_indicator(&p, bat_rect, pct, state.battery_charging, s);
         }
@@ -1104,23 +1150,9 @@ fn paint_top_bar_with_home_marks(
     if layout.clock_rect.is_positive() && !state.clock_text.is_empty() {
         let cell = layout.clock_rect;
         let pad_x = (10.0 * home_css_unit(s)).min(cell.width() * 0.18);
-        let inner = Rect::from_min_max(
-            pos2(cell.left() + pad_x, cell.top()),
-            pos2((cell.right() - pad_x).max(cell.left() + pad_x + 1.0), cell.bottom()),
-        );
-        let mut font: FontId = w::font_medium(16.0 * if layout.live.is_some() { s } else { home_css_unit(s) });
-        // Keep the complete localized clock (including AM/PM) in its own
-        // cell at fractional scale; do not elide digits or steal avatar space.
-        let ink = SpPalette::HIGH_EMPHASIS;
-        let measured = p.layout_no_wrap(state.clock_text.to_owned(), font.clone(), ink);
-        let fit = (inner.width() / measured.size().x.max(1.0))
-            .min(inner.height() / measured.size().y.max(1.0)).min(1.0);
-        font.size *= fit;
-        let galley = if fit < 1.0 {
-            p.layout_no_wrap(state.clock_text.to_owned(), font, ink)
-        } else { measured };
-        let origin = Align2::CENTER_CENTER.anchor_size(inner.center(), galley.size()).min;
-        p.with_clip_rect(cell).galley(origin, galley, ink);
+        let inner = cell.shrink2(vec2(pad_x, 0.0));
+        let font = w::font_medium(16.0 * if layout.live.is_some() { s } else { home_css_unit(s) });
+        paint_complete_header_text(p, inner, state.clock_text, font, SpPalette::HIGH_EMPHASIS, false);
     }
 
     // 10. Square 32 CSS px user avatar with 2px micro-radius + 3px right presence strip.
@@ -1351,6 +1383,41 @@ fn paint_search_bar(
     }
 }
 
+/// Fit one complete reading or glyph in its owned slot. Actual ink can exceed
+/// the logical advance due to glyph overhang. Remeasure after adjusting the
+/// font because pixel snapping need not be linear, especially at fractional DPI.
+fn paint_complete_header_text(
+    p: &Painter,
+    cell: Rect,
+    text: &str,
+    mut font: FontId,
+    ink: Color32,
+    leading: bool,
+) {
+    if !cell.is_positive() || !primitives::rect_is_finite(cell) || text.is_empty() {
+        return;
+    }
+    for _ in 0..4 {
+        if font.size < 1.0 || !font.size.is_finite() { return; }
+        let galley = p.layout_no_wrap(text.to_owned(), font.clone(), ink);
+        let logical = Rect::from_min_size(Pos2::ZERO, galley.size());
+        let bounds = if galley.mesh_bounds.is_positive() { logical.union(galley.mesh_bounds) } else { logical };
+        if bounds.width() <= cell.width() && bounds.height() <= cell.height() {
+            let origin = if leading {
+                cell.left_center() - bounds.left_center().to_vec2()
+            } else {
+                cell.center() - bounds.center().to_vec2()
+            };
+            p.with_clip_rect(cell).galley(origin, galley, ink);
+            return;
+        }
+        let fit = (cell.width() / bounds.width().max(1.0))
+            .min(cell.height() / bounds.height().max(1.0));
+        font.size *= fit * 0.97;
+    }
+    // An unfit numeric run is not a partial or ellipsized reading.
+}
+
 fn paint_download_capsule(
     p: &Painter,
     rect: Rect,
@@ -1392,8 +1459,8 @@ fn paint_download_capsule(
         }
     };
     let Some((fraction, label)) = progress else {
-        p.text(rect.center(), Align2::CENTER_CENTER, icon, w::font(13.0 * s),
-            if focused { fg } else { ink });
+        paint_complete_header_text(p, rect, icon, w::font(13.0 * s),
+            if focused { fg } else { ink }, false);
         return;
     };
     let frac = fraction.clamp(0.0, 1.0);
@@ -1411,29 +1478,17 @@ fn paint_download_capsule(
         );
     }
 
-    // A shared status unit follows the cluster's Wi-Fi cell, not this
-    // capsule. Under compression fit the real percentage and its icon
-    // together before drawing: never crop a measured "99%" into "9…".
-    let number_size = SpTypography::BADGE_TINY + 1.5;
-    let measured = p.layout_no_wrap(label.to_owned(), w::font_bold(number_size * s), fg);
-    let ink_s = s.min(rect.width() / (30.0 + measured.size().x / s).max(1.0));
-    let cy = rect.center().y;
-    p.text(
-        pos2(rect.left() + 8.0 * ink_s, cy),
-        Align2::LEFT_CENTER,
-        icon,
-        w::font(13.0 * ink_s),
-        if focused { fg } else { ink },
-    );
-    let x = rect.left() + 24.0 * ink_s;
-    let galley = if ink_s < s {
-        p.layout_no_wrap(label.to_owned(), w::font_bold(number_size * ink_s), fg)
-    } else {
-        measured
-    };
-    let number_rect = Rect::from_min_max(pos2(x, rect.top()), rect.max);
-    let origin = Align2::LEFT_CENTER.anchor_size(pos2(x, cy), galley.size()).min;
-    p.with_clip_rect(number_rect).galley(origin, galley, fg);
+    // The icon and whole percentage have separate measured ink bounds, so
+    // a compressed icon can neither overlap nor truncate the real reading.
+    let divider = rect.left() + (24.0 * s).min(rect.width() * 0.46);
+    let left = rect.left() + (8.0 * s).min(rect.width() * 0.12);
+    let right = rect.right() - (6.0 * s).min(rect.width() * 0.12);
+    let icon_rect = Rect::from_min_max(pos2(left, rect.top()), pos2(divider, rect.bottom()));
+    let number_rect = Rect::from_min_max(pos2(divider, rect.top()), pos2(right, rect.bottom()));
+    paint_complete_header_text(p, icon_rect, icon, w::font(13.0 * s),
+        if focused { fg } else { ink }, true);
+    paint_complete_header_text(p, number_rect, label,
+        w::font_bold((SpTypography::BADGE_TINY + 1.5) * s), fg, true);
 }
 
 fn paint_bell_cell(p: &Painter, rect: Rect, unread: usize, focused: bool, s: f32) {
@@ -1633,25 +1688,17 @@ fn paint_battery_indicator(p: &Painter, rect: Rect, percent: u8, charging: bool,
 }
 
 fn paint_avatar_fallback(p: &Painter, rect: Rect, initials: &str, s: f32) {
+    if !rect.is_positive() || !primitives::rect_is_finite(rect) { return; }
     let r_sm = primitives::corner_radius(SpMetrics::RADIUS_SM * s);
+    let p = p.with_clip_rect(rect);
     p.rect_filled(rect, r_sm, SpPalette::GREYNEUTRAL_7);
-    if !initials.is_empty() {
-        p.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            initials,
-            w::font_bold(13.0 * s),
-            SpPalette::HIGH_EMPHASIS,
-        );
+    let (label, font) = if initials.is_empty() {
+        (icons::USER, w::font(15.0 * s))
     } else {
-        p.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            icons::USER,
-            w::font(15.0 * s),
-            SpPalette::HIGH_EMPHASIS,
-        );
-    }
+        (initials, w::font_bold(13.0 * s))
+    };
+    let pad = s.min(rect.width().min(rect.height()) * 0.1);
+    paint_complete_header_text(&p, rect.shrink(pad), label, font, SpPalette::HIGH_EMPHASIS, false);
 }
 
 fn paint_avatar_presence_border(
@@ -2320,6 +2367,80 @@ mod footer_flow {
 #[cfg(test)]
 mod chrome_footer_material_tests {
     use super::*;
+
+    #[test]
+    fn w39_dense_header_measures_whole_readings_inside_their_live_cells() {
+        let reason = "Steam Offline · \u{062a}\u{0646}\u{0628}\u{064a}\u{0647} \u{0637}\u{0648}\u{064a}\u{0644} · \u{79bb}\u{7ebf}\u{72b6}\u{6001} · ".repeat(8);
+        let clock = "23:59 \u{0645}\u{0633}\u{0627}\u{0621}";
+        let initials = "A\u{754c}V\u{05d0}";
+        let flags = Re5Indicators {
+            controller: true, download: true, settings: true, support: true, bell: true,
+            chat: true, recording: true, party: true, bluetooth: true, battery: true, avatar: true,
+        };
+        for (width, scale, left) in [
+            (360.0, 1.25, Re5Left::Icon),
+            (500.0, 1.50, Re5Left::Expanded),
+            (320.0, 1.50, Re5Left::Expanded),
+            (480.0, 1.42, Re5Left::Icon),
+            (1353.5, 1.42, Re5Left::Icon),
+        ] {
+            let ctx = egui::Context::default();
+            super::install_chrome_footer_test_fonts(&ctx);
+            ctx.set_pixels_per_point(scale);
+            let screen = Rect::from_min_size(pos2(13.0, 7.0), vec2(width, 360.0));
+            let used = std::cell::Cell::new(None);
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter();
+                // Match the production reason measurement, without private state or device input.
+                let measured = p.layout_no_wrap(reason.clone(), w::font(18.0 * scale),
+                    SpPalette::HIGH_EMPHASIS).size().x + 20.0 * scale;
+                let l = re5_header_layout_with_reason(screen, scale, left, flags, true, Some(measured));
+                used.set(Some(l));
+                let state = TopBarState {
+                    bg_opacity: 0.0, opaque: false, page_title: None, search_focused: true,
+                    home_edge_search: false, search_placeholder: &reason,
+                    download_summary: Some(HeaderDownload::Task {
+                        phase: CapsulePhase::Network, progress: Some((0.97, "97%")),
+                    }),
+                    download_focused: true, unread_notifications: 3, bell_focused: true,
+                    recording: HeaderRecording::Recording, bluetooth: HeaderBluetooth::Connected,
+                    wifi_strength: Some(0), battery_percent: Some(100), battery_charging: true,
+                    clock_text: clock, avatar_initials: initials, presence: UserPresence::Offline,
+                    avatar_focused: true, skip_avatar_fill: false,
+                };
+                paint_top_bar_with_home_marks(p, &l, &state, Some(PageChrome::Home), None);
+            });
+            let l = used.get().unwrap();
+            let live = l.live.unwrap();
+            let cells = [
+                l.search_rect, live.reason.unwrap(), live.controller.unwrap(), l.download_rect.unwrap(),
+                live.settings.unwrap(), live.support.unwrap(), l.bell_rect, live.chat.unwrap(),
+                l.recording_rect.unwrap(), live.party.unwrap(), l.bt_rect.unwrap(), l.wifi_rect,
+                l.battery_rect.unwrap(), l.clock_rect, live.avatar_hit.unwrap(),
+            ];
+            assert!(cells.iter().all(|r| r.is_positive() && l.bar_rect.contains_rect(*r)));
+            assert!(cells.windows(2).all(|pair| pair[0].right() <= pair[1].left()));
+            assert!(l.clock_rect.width() >= 32.0, "clock no longer gets a passive icon floor");
+            if width >= 480.0 {
+                assert!(l.clock_rect.width() >= 47.99);
+                assert!(l.download_rect.unwrap().width() >= 31.99);
+                assert!(live.avatar_hit.unwrap().width() >= 31.99);
+            }
+            for (label, owner) in [
+                (clock, l.clock_rect), ("97%", l.download_rect.unwrap()),
+                ("100%", l.battery_rect.unwrap()), (initials, l.avatar_rect),
+            ] {
+                let (shape, text) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => Some((shape, text)),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing whole {label:?} at width {width} scale {scale}"));
+                assert!(!text.galley.elided);
+                assert!(owner.expand(0.01).contains_rect(shape.clip_rect));
+                assert!(shape.clip_rect.expand(0.51).contains_rect(text.visual_bounding_rect()),
+                    "clipped {label:?} at width {width} scale {scale}");
+            }
+        }
+    }
 
     #[test]
     fn w13_download_task_capsule_uses_phase_and_only_measured_progress() {

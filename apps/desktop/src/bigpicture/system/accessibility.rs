@@ -4,6 +4,7 @@
 //! tests identically on Linux ARM64 and Windows.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Resolves **fixed** labels requested for a specific language. Production UI
 /// calls use the normal `t!` lookup. The i18n crate only exposes the current
@@ -211,6 +212,18 @@ impl AccessibilityLabels {
     }
 }
 
+/// Top-level settings that this build does not interpret. Keep them opaque
+/// so saving a view mode cannot discard preferences owned by another version.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct OpaqueAccessibilityFields(BTreeMap<String, serde_json::Value>);
+
+impl std::fmt::Debug for OpaqueAccessibilityFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpaqueAccessibilityFields")
+    }
+}
+
 /// Persistent accessibility configuration for Steam Game Mode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -225,6 +238,8 @@ pub struct AccessibilityConfig {
     pub colorblind_strength: f32,
     pub magnifier_zoom: MagnifierZoom,
     pub screen_reader_hints: bool,
+    #[serde(flatten)]
+    pub(crate) opaque_fields: OpaqueAccessibilityFields,
 }
 
 impl Default for AccessibilityConfig {
@@ -238,6 +253,7 @@ impl Default for AccessibilityConfig {
             colorblind_strength: DEFAULT_COLORBLIND_STRENGTH,
             magnifier_zoom: MagnifierZoom::X2_0,
             screen_reader_hints: false,
+            opaque_fields: Default::default(),
         }
     }
 }
@@ -360,6 +376,107 @@ mod tests {
     }
 
     #[test]
+    fn w38_view_save_round_trips_without_dropping_sibling_preferences() {
+        use super::super::display_ergonomics::{
+            ViewScalePreference as View, view_scale_preference,
+        };
+        use serde_json::json;
+
+        for serialized_restore in [0.85_f64, 1.0, 1.25, 1.5] {
+            let restore = serialized_restore as f32;
+            let mut expected = json!({
+                "high_contrast": true,
+                "reduced_motion": true,
+                "ui_text_scale_pct": 125,
+                "colorblind_mode": "deuteranopia",
+                "colorblind_strength": 0.625,
+                "magnifier_zoom": "3.0x",
+                "screen_reader_hints": true,
+                "future_appearance": {"layout": ["synthetic", 7, null], "enabled": false},
+            });
+            let manual = View::Manual(restore);
+            let mut cfg = AccessibilityConfig::from_json(&expected.to_string()).unwrap();
+            // The old schema has only the legacy manual input. Leaving V unset
+            // must still omit the field, not persist a made-up mode.
+            assert_eq!(view_scale_preference(&cfg, restore), Some(manual));
+            let old: serde_json::Value =
+                serde_json::from_str(&cfg.to_json_pretty().unwrap()).unwrap();
+            assert_eq!(old, expected);
+
+            for text in [150, 100, 125] {
+                let previous_text = cfg.ui_text_scale_pct;
+                let auto = view_scale_preference(&cfg, restore)
+                    .unwrap()
+                    .request_auto(true)
+                    .unwrap();
+                assert_eq!(auto.effective_multiplier(), 1.0);
+                cfg.ui_view_scale = Some(auto);
+                expected["ui_view_scale"] = json!({"auto": {"restore": serialized_restore}});
+
+                let saved_auto = cfg.to_json_pretty().unwrap();
+                let raw: serde_json::Value = serde_json::from_str(&saved_auto).unwrap();
+                assert_eq!(raw, expected);
+                // Reopen with a different legacy input as after process restart.
+                cfg = AccessibilityConfig::from_json(&saved_auto).unwrap();
+                assert_eq!(view_scale_preference(&cfg, 1.0), Some(auto));
+                assert_eq!(cfg.ui_text_scale_pct, previous_text);
+
+                cfg.set_ui_text_scale_pct(text);
+                expected["ui_text_scale_pct"] = json!(text);
+                let saved_text = cfg.to_json_pretty().unwrap();
+                let raw: serde_json::Value = serde_json::from_str(&saved_text).unwrap();
+                assert_eq!(raw, expected);
+                cfg = AccessibilityConfig::from_json(&saved_text).unwrap();
+                assert_eq!(cfg.ui_text_scale_factor(), f32::from(text) / 100.0);
+                assert_eq!(cfg.ui_view_scale, Some(auto));
+
+                let restored = view_scale_preference(&cfg, 1.0)
+                    .unwrap()
+                    .request_auto(false)
+                    .unwrap();
+                assert_eq!(restored, manual);
+                cfg.ui_view_scale = Some(restored);
+                expected["ui_view_scale"] = json!({"manual": serialized_restore});
+                let saved_manual = cfg.to_json_pretty().unwrap();
+                let raw: serde_json::Value = serde_json::from_str(&saved_manual).unwrap();
+                assert_eq!(raw, expected);
+                cfg = AccessibilityConfig::from_json(&saved_manual).unwrap();
+                assert_eq!(cfg.ui_text_scale_pct, text);
+                assert_eq!(view_scale_preference(&cfg, 1.0), Some(manual));
+            }
+        }
+    }
+
+    #[test]
+    fn w38_unknown_field_passthrough_keeps_existing_seed_shape_when_empty() {
+        // Synthetic canonical 269-byte Auto seed; no real seed or user path.
+        let seed = r#"{
+  "high_contrast": false,
+  "reduced_motion": false,
+  "ui_text_scale_pct": 125,
+  "ui_view_scale": {
+    "auto": {
+      "restore": 1.5
+    }
+  },
+  "colorblind_mode": "none",
+  "colorblind_strength": 1.0,
+  "magnifier_zoom": "2.0x",
+  "screen_reader_hints": false
+}"#;
+        assert_eq!(seed.len(), 269);
+        let auto = AccessibilityConfig::from_json(seed).unwrap();
+        assert_eq!(auto.to_json_pretty().unwrap(), seed);
+
+        let mut legacy = auto;
+        legacy.ui_view_scale = None;
+        let legacy_wire = legacy.to_json_pretty().unwrap();
+        assert!(!legacy_wire.contains("ui_view_scale"));
+        assert!(!legacy_wire.contains("opaque_fields"));
+        assert_eq!(AccessibilityConfig::from_json(&legacy_wire).unwrap(), legacy);
+    }
+
+    #[test]
     fn serde_json_round_trip_and_sanitization() {
         let cfg = AccessibilityConfig {
             high_contrast: true,
@@ -370,6 +487,7 @@ mod tests {
             colorblind_strength: 0.65,
             magnifier_zoom: MagnifierZoom::X3_0,
             screen_reader_hints: true,
+            ..Default::default()
         };
         let json = cfg.to_json_pretty().expect("serialize AccessibilityConfig");
         let decoded = AccessibilityConfig::from_json(&json).expect("deserialize AccessibilityConfig");

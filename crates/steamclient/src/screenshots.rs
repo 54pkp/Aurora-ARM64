@@ -45,15 +45,35 @@ pub fn imp(name: &str) -> Option<Fp> {
     }
 }
 
-/// `<Steam>/userdata/<account>/760/remote/<app>/screenshots`.
-fn folder() -> Option<PathBuf> {
-    let g = lock();
-    let s = g.session.as_ref()?;
-    if s.steam_root.is_empty() {
-        return None;
+/// Capture the requesting login and game before decode or asynchronous capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SaveScope {
+    identity: (u32, u64, u64),
+    folder: PathBuf,
+}
+
+impl SaveScope {
+    fn from_parts(identity: (u32, u64, u64), root: &Path) -> Option<Self> {
+        let (app, owner, epoch) = identity;
+        let account = owner as u32;
+        if app == 0 || account == 0 || epoch == 0 || !root.is_absolute() { return None; }
+        let folder = root.join("userdata").join(account.to_string()).join("760")
+            .join("remote").join(app.to_string()).join("screenshots");
+        Some(Self { identity, folder })
     }
-    let account = (s.steam_id & 0xFFFF_FFFF) as u32;
-    Some(PathBuf::from(&s.steam_root).join("userdata").join(account.to_string()).join("760").join("remote").join(s.app_id.to_string()).join("screenshots"))
+
+    fn from_global(g: &crate::state::Global) -> Option<Self> {
+        let root = Path::new(&g.session.as_ref()?.steam_root);
+        Self::from_parts(g.stats_scope()?, root)
+    }
+
+    fn matches(&self, g: &crate::state::Global) -> bool {
+        Self::from_global(g).as_ref() == Some(self)
+    }
+}
+
+fn save_scope() -> Option<SaveScope> {
+    SaveScope::from_global(&lock())
 }
 
 /// A new file name like Steam's: `YYYYMMDDHHMMSS_N.jpg`.
@@ -107,8 +127,32 @@ fn rgb_size(width: u32, height: u32) -> Option<usize> {
 }
 
 /// Save an RGB image (and its thumbnail) into the library.
-fn save_rgb(rgb: Vec<u8>, width: u32, height: u32) -> Result<PathBuf, String> {
-    save_in(&folder().ok_or("no Steam folder for screenshots")?, rgb, width, height)
+fn save_rgb(scope: &SaveScope, rgb: Vec<u8>, width: u32, height: u32) -> Result<PathBuf, String> {
+    if !scope.matches(&lock()) {
+        return Err("screenshot request session changed".into());
+    }
+    // An already authorized write may complete on its original disk path;
+    // never resolve the destination from the later account/game.
+    save_in(&scope.folder, rgb, width, height)
+}
+
+fn saved_file_matches(file: &std::fs::File, path: &Path) -> bool {
+    let (Ok(open), Ok(named)) = (file.metadata(), std::fs::symlink_metadata(path)) else { return false };
+    if !open.is_file() || !named.is_file() || open.len() == 0 || open.len() != named.len()
+        || open.modified().ok().is_none() || open.modified().ok() != named.modified().ok()
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        open.dev() == named.dev() && open.ino() == named.ino()
+            && open.ctime() == named.ctime() && open.ctime_nsec() == named.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        open.created().ok().is_some() && open.created().ok() == named.created().ok()
+    }
 }
 
 fn save_in(dir: &Path, rgb: Vec<u8>, width: u32, height: u32) -> Result<PathBuf, String> {
@@ -121,50 +165,55 @@ fn save_in(dir: &Path, rgb: Vec<u8>, width: u32, height: u32) -> Result<PathBuf,
         let thumb = image::imageops::thumbnail(&img, th, (height as u64 * th as u64 / width as u64).max(1) as u32);
         thumb.write_to(&mut thumb_file, image::ImageFormat::Jpeg)
     });
+    let committed = result.is_ok() && file.sync_all().is_ok() && thumb_file.sync_all().is_ok()
+        && saved_file_matches(&file, &path) && saved_file_matches(&thumb_file, &thumb_path);
     drop((file, thumb_file));
     if let Err(err) = result {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&thumb_path);
         return Err(err.to_string());
     }
+    // Do not claim success for moved/replaced paths or an unsuccessful sync.
+    // In that case leave the existing files alone, including a replacement.
+    if !committed { return Err("screenshot output identity could not be confirmed".into()); }
     Ok(path)
 }
 
-/// ScreenshotReady_t: handle, EResult.
-fn ready(handle: u32, result: i32) {
-    let mut b = Bytes::new(8);
-    b.u32(0, handle).i32(4, result);
-    lock().post(READY, b.0);
-}
-
-fn finish(r: Result<PathBuf, String>) -> u32 {
-    match r {
-        Ok(p) => {
+/// ScreenshotReady_t: handle, EResult. Compare and post under one lock so
+/// a delayed result cannot become a success or failure callback for a new game.
+fn finish(scope: &SaveScope, r: Result<PathBuf, String>) -> u32 {
+    let mut g = lock();
+    if !scope.matches(&g) { return INVALID; }
+    let (handle, result) = match r {
+        Ok(_) => {
             let h = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
                 |n| Some(n.wrapping_add(1).max(1))).expect("infallible handle update");
-            crate::log!("screenshot saved: {}", p.display());
-            ready(h, OK);
-            h
+            crate::log!("screenshot saved");
+            (h, OK)
         }
         Err(e) => {
             crate::log!("screenshot failed: {e}");
-            ready(INVALID, FAIL);
-            INVALID
+            (INVALID, FAIL)
         }
-    }
+    };
+    let mut b = Bytes::new(8);
+    b.u32(0, handle).i32(4, result);
+    g.post(READY, b.0);
+    handle
 }
 
 extern "C" fn write(_t: This, rgb: *const u8, size: u32, width: i32, height: i32) -> u32 {
+    let Some(scope) = save_scope() else { return INVALID };
     let (w, h) = (width.max(0) as u32, height.max(0) as u32);
     let Some(bytes) = rgb_size(w, h).filter(|n| !rgb.is_null() && *n <= size as usize) else {
-        return finish(Err("bad screenshot dimensions or short RGB buffer".into()));
+        return finish(&scope, Err("bad screenshot dimensions or short RGB buffer".into()));
     };
     let data = slice(rgb, bytes).to_vec();
-    finish(save_rgb(data, w, h))
+    finish(&scope, save_rgb(&scope, data, w, h))
 }
 
 /// Copy a file the game wrote (JPEG, or anything `image` reads) into the library.
-fn add_file(file: &str, declared: Option<(u32, u32)>) -> Result<PathBuf, String> {
+fn add_file(scope: &SaveScope, file: &str, declared: Option<(u32, u32)>) -> Result<PathBuf, String> {
     use image::ImageDecoder;
     let reader = image::ImageReader::open(file).map_err(|e| e.to_string())?
         .with_guessed_format().map_err(|e| e.to_string())?;
@@ -174,19 +223,21 @@ fn add_file(file: &str, declared: Option<(u32, u32)>) -> Result<PathBuf, String>
         return Err("invalid or mismatched screenshot dimensions".into());
     }
     let img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?.to_rgb8();
-    save_rgb(img.into_raw(), w, h)
+    save_rgb(scope, img.into_raw(), w, h)
 }
 
 extern "C" fn add(_t: This, file: *const c_char, _thumbnail: *const c_char, w: i32, h: i32) -> u32 {
+    let Some(scope) = save_scope() else { return INVALID };
     let (w, h) = (w.max(0) as u32, h.max(0) as u32);
-    if rgb_size(w, h).is_none() { return finish(Err("invalid declared screenshot dimensions".into())); }
+    if rgb_size(w, h).is_none() { return finish(&scope, Err("invalid declared screenshot dimensions".into())); }
     let f = unsafe { text(file) };
-    finish(add_file(&f, Some((w, h))))
+    finish(&scope, add_file(&scope, &f, Some((w, h))))
 }
 
 extern "C" fn add_vr(_t: This, _kind: i32, file: *const c_char, _vr_file: *const c_char) -> u32 {
+    let Some(scope) = save_scope() else { return INVALID };
     let f = unsafe { text(file) };
-    finish(add_file(&f, None))
+    finish(&scope, add_file(&scope, &f, None))
 }
 
 // overlay::screenshot_key makes the renderer decision and then calls
@@ -216,14 +267,19 @@ pub fn requested_by_key() {
 }
 
 extern "C" fn trigger(_t: This) {
+    let Some(scope) = save_scope() else { return };
     if HOOKED.load(Ordering::Acquire) {
-        lock().post(REQUESTED, vec![0]);
+        let mut g = lock();
+        if scope.matches(&g) { g.post(REQUESTED, vec![0]); }
         return;
     }
-    if std::thread::Builder::new().name("aurora-screenshot".into()).spawn(|| {
-        let r = capture::game_window().ok_or_else(|| "couldn't capture the game window".to_string()).and_then(|(rgb, w, h)| save_rgb(rgb, w, h));
-        finish(r);
-    }).is_err() { finish(Err("could not start screenshot capture".into())); }
+    let worker = scope.clone();
+    if std::thread::Builder::new().name("aurora-screenshot".into()).spawn(move || {
+        if !worker.matches(&lock()) { return; }
+        let r = capture::game_window().ok_or_else(|| "couldn't capture the game window".to_string())
+            .and_then(|(rgb, w, h)| save_rgb(&worker, rgb, w, h));
+        finish(&worker, r);
+    }).is_err() { finish(&scope, Err("could not start screenshot capture".into())); }
 }
 
 extern "C" fn hook(_t: This, on: bool) {
@@ -345,6 +401,35 @@ mod capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w37_save_scope_binds_login_game_and_absolute_destination() {
+        let root = if cfg!(windows) { Path::new("D:/fixture") } else { Path::new("/fixture") };
+        let id = (42, 76561197960265729, 7);
+        let original = SaveScope::from_parts(id, root).unwrap();
+        assert!(original.folder.ends_with("userdata/1/760/remote/42/screenshots"));
+        assert_ne!(Some(original.clone()), SaveScope::from_parts((43, id.1, id.2), root));
+        assert_ne!(Some(original.clone()), SaveScope::from_parts((42, id.1 + 1, id.2), root));
+        assert_ne!(Some(original.clone()), SaveScope::from_parts((42, id.1, id.2 + 1), root));
+        assert_ne!(Some(original.clone()), SaveScope::from_parts(id, &root.join("other")));
+        assert!(SaveScope::from_parts((0, id.1, id.2), root).is_none());
+        assert!(SaveScope::from_parts((42, 0, id.2), root).is_none());
+        assert!(SaveScope::from_parts((42, id.1, 0), root).is_none());
+        assert!(SaveScope::from_parts(id, Path::new("relative")).is_none());
+
+        let mut g = crate::state::Global::default();
+        g.session = Some(crate::protocol::Session { app_id: id.0, steam_id: id.1,
+            steam_root: root.to_string_lossy().into_owned(), ..Default::default() });
+        g.stats.session_epoch = id.2;
+        assert!(original.matches(&g));
+        g.stats.session_epoch += 1;
+        assert!(!original.matches(&g));
+        g.stats.session_epoch = id.2;
+        g.session.as_mut().unwrap().app_id = 99;
+        assert!(!original.matches(&g));
+        g.session = None;
+        assert!(!original.matches(&g));
+    }
 
     #[test]
     fn one_key_press_cannot_route_to_both_renderer_and_game() {
