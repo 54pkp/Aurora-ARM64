@@ -1,7 +1,7 @@
 {
     // Included only by GamePropertiesTab::Betas. The parent keeps the existing
-    // public version/installation permissions. This volatile editor never
-    // chooses a branch, applies an install, or persists a private code.
+    // public version/installation permissions. The separate volatile private
+    // editor never chooses a branch, applies an install, or persists a code.
     use egui::StrokeKind;
     use super::super::osk::{OskInput, OskState, OverlayAction};
     use std::{
@@ -63,7 +63,6 @@
             use i18n::Lang;
             let lang = i18n::language();
             let official = match self {
-                Self::Granted => Some(("#AppProperties_Beta_AccessCodeSuccess", "Success! Beta unlocked.")),
                 Self::Rejected => Some(("#AppProperties_Beta_AccessCodeInvalid", "Beta access code invalid")),
                 _ => None,
             };
@@ -79,7 +78,8 @@
                 Self::Changed => ("Steam session changed. Enter the code again.", "Steam 会话已变更。请重新输入代码。", "Сеанс Steam изменился. Введите код снова.", "La session Steam a changé. Saisissez de nouveau le code.", "La sesión de Steam cambió. Vuelve a introducir el código."),
                 Self::Invalid => ("Could not verify the reply. Enter the code again.", "无法核验回执。请重新输入代码。", "Не удалось проверить ответ. Введите код снова.", "Impossible de vérifier la réponse. Saisissez de nouveau le code.", "No se pudo verificar la respuesta. Vuelve a introducir el código."),
                 Self::Expired => ("Draft expired. Enter the code again.", "草稿已过期。请重新输入代码。", "Срок черновика истёк. Введите код снова.", "Le brouillon a expiré. Saisissez de nouveau le code.", "El borrador caducó. Vuelve a introducir el código."),
-                Self::Granted | Self::Rejected => unreachable!(),
+                Self::Granted => ("Eligible private versions received", "已获取符合条件的私密版本", "Получены доступные закрытые версии", "Versions privées admissibles reçues", "Versiones privadas elegibles recibidas"),
+                Self::Rejected => unreachable!(),
             };
             match lang {
                 Lang::English => en,
@@ -130,6 +130,10 @@
         }
 
         fn start_edit(&mut self, frame: u64, now: Instant) {
+            // A new deliberate code review retires the previous metadata
+            // list; it must never carry forward an apparent grant.
+            self.grant = None;
+            self.last_request = None;
             let mut keyboard = OskState::local_draft();
             keyboard.allow_pinyin(false);
             keyboard.discard_presses();
@@ -261,7 +265,7 @@
             // Never use DepotInfo::manifest here: it falls back to public.
             let mut entries = depot.manifests.iter().filter(|m| m.0 == branch);
             if let Some((_, gid, bytes)) = entries.next() {
-                if entries.next().is_some() { return Err(PublicBetaHold::Metadata); }
+                if depot.id == 0 || entries.next().is_some() { return Err(PublicBetaHold::Metadata); }
                 if *gid == 0 { zero = true; }
                 else { exact.push((depot.id, *gid, *bytes)); }
             }
@@ -269,6 +273,7 @@
         if zero { return Err(PublicBetaHold::ManifestZero); }
         if exact.is_empty() { return Err(PublicBetaHold::ManifestMissing); }
         exact.sort_unstable();
+        if exact.windows(2).any(|p| p[0].0 == p[1].0) { return Err(PublicBetaHold::Metadata); }
         Ok((target, exact))
     }
 
@@ -283,17 +288,17 @@
         for branch in branches {
             *names.entry(branch.name.as_str()).or_insert(0usize) += 1;
         }
-        let mut rows = manage::version_rows(branches, installed, chosen);
-        rows.retain(|branch| !branch.name.is_empty() && branch.name.trim() == branch.name
-            && names.get(branch.name.as_str()) == Some(&1));
-        if steam_table && rows.is_empty() && installed == "public" && chosen == "public"
-            && names.get("public") == Some(&1)
-            && let Some(default) = branches.iter().find(|branch| branch.name == "public"
-                && !branch.password && (!client::STANDALONE_ARM || branch.build_id != 0))
-        {
-            rows.push(default);
+        let selectable = |branch: &&model::Branch| !branch.password && branch.build_id != 0
+            && !branch.name.is_empty() && branch.name.trim() == branch.name
+            && names.get(branch.name.as_str()) == Some(&1);
+        if steam_table {
+            // Never hide the only remaining legal row, even if a persisted
+            // beta was withdrawn or the installed branch is no longer public.
+            // No fabricated default when the real metadata is missing.
+            branches.iter().filter(selectable).collect()
+        } else {
+            manage::version_rows(branches, installed, chosen).into_iter().filter(selectable).collect()
         }
-        rows
     }
 
     fn beta_branch_input_scope(view: Id, branch: &model::Branch) -> Id {
@@ -389,6 +394,9 @@
             assert!(matches!(public_beta_manifest(&owned, 7, "preview"), Err(PublicBetaHold::ManifestZero)));
             owned.depots[0].manifests[1].1 = 31;
             assert_eq!(public_beta_manifest(&owned, 7, "preview").unwrap().1, vec![(11, 31, 45)]);
+            owned.depots.push(owned.depots[0].clone());
+            assert!(matches!(public_beta_manifest(&owned, 7, "preview"), Err(PublicBetaHold::Metadata)));
+            owned.depots.pop();
 
             let first = manage::BetaSwitchPreview {
                 app_id: 7, from_branch: "public".into(), from_build: 99,
@@ -406,6 +414,11 @@
             assert_eq!(beta_focus_return(None, Some((opener, scope)), Some(selected), tab), opener);
             let default = model::Branch { name: "public".into(), build_id: 99, ..Default::default() };
             assert_eq!(beta_table_rows(std::slice::from_ref(&default), "public", "public", true)[0].name, "public");
+            assert_eq!(beta_table_rows(std::slice::from_ref(&default), "withdrawn", "withdrawn", true)[0].name, "public");
+            assert_eq!(beta_table_rows(std::slice::from_ref(&default), "withdrawn", "rejected", true)[0].name, "public");
+            assert!(beta_table_rows(&[], "withdrawn", "withdrawn", true).is_empty());
+            assert!(beta_table_rows(&[model::Branch { build_id: 0, ..default.clone() }],
+                "withdrawn", "withdrawn", true).is_empty());
             let same_name_private = model::Branch { password: true, ..default.clone() };
             assert!(beta_table_rows(&[default.clone(), same_name_private], "public", "public", true).is_empty());
             let another = model::Branch { name: "release-long".repeat(48), build_id: 100, ..Default::default() };
@@ -480,6 +493,11 @@
                     assert_eq!(v.granted_names(), ["synthetic"]);
                 }
             }
+            // Reopen the code editor retires the old metadata even if the
+            // next edit is canceled; it cannot supply a private install ticket.
+            v.start_edit(7, now);
+            assert!(v.granted_names().is_empty());
+            v.cancel_edit(7);
             v.draft.push('x');
             let (tx, rx) = tokio::sync::oneshot::channel();
             v.send_check(8, now, |_, _, _| Some(rx));
@@ -641,7 +659,18 @@
 
     let review_key = Id::new(("w18-public-beta-review", viewport_id, id));
     let visit = (bp.page_since.to_bits(), bp.page_focus_epoch);
-    let note_scope = (properties_owner, state.launch_epoch, visit);
+    let live_owner = super::super::identity::viewer(state).filter(|owner| *owner == state.steam_id
+        && state.launch_epoch != 0 && state.online() && !state.account.is_empty() && !f.app.demo
+        && has_manage_snapshot && owned.as_ref().is_some_and(|app| app.app_id == id && !app.is_dlc()));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let live_owner = live_owner.filter(|_| state.held.catalog_ready);
+    let note_scope = (live_owner, state.launch_epoch, visit);
+    let volume_key = review_key.with("volume");
+    let frozen_volume = ui.ctx().data(|d| d.get_temp::<Option<local::odin_storage::LibraryId>>(volume_key)).flatten();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let live_volume = installed.as_ref().and_then(|g| local::odin_storage::scanned_library(&g.library).ok());
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let live_volume: Option<local::odin_storage::LibraryId> = None;
     let note_key = review_key.with("changed");
     let branch_failure_key = review_key.with("preference-unavailable");
     let fence_key = review_key.with("fence");
@@ -649,8 +678,6 @@
     let touch_cancel = ui.input(|input| input.events.iter().any(|event| {
         matches!(event, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })
     }));
-    let live_owner = properties_owner.filter(|owner| *owner == state.steam_id
-        && state.launch_epoch != 0 && state.phase == client::state::Phase::LoggedIn);
     let visibility_ok = property_view_clear(bp, ui, id,
         bp.manage.confirm_uninstall || bp.manage.cleanup_plan.is_some() || bp.manage.dlc_plan.is_some());
     let switch_id = installed.as_ref().filter(|_| chosen != installed_branch).map(|g| {
@@ -669,7 +696,12 @@
             return Err(PublicBetaHold::Busy);
         }
         let g = installed.as_ref().filter(|g| g.app_id == id).ok_or(PublicBetaHold::Metadata)?;
-        let owner = live_owner.filter(|_| has_manage_snapshot && bp.manage.installed_build.0 != 0).ok_or(PublicBetaHold::Metadata)?;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if live_volume.is_none() {
+            return Err(PublicBetaHold::Metadata);
+        }
+        let owner = live_owner.filter(|owner| properties_owner == Some(*owner)
+            && has_manage_snapshot && bp.manage.installed_build.0 != 0).ok_or(PublicBetaHold::Metadata)?;
         let o = owned.as_ref().ok_or(PublicBetaHold::Metadata)?;
         let (target, exact) = public_beta_manifest(o, id, &chosen)?;
         let mut preview = manage::build_beta_switch_preview(
@@ -681,7 +713,8 @@
         preview.estimated_target_bytes = exact.iter()
             .fold(0u64, |sum, (_, _, bytes)| sum.saturating_add(*bytes));
         let signature = Id::new((owner, login_epoch, visit, id, &g.library, &g.install_dir,
-            g.last_updated, &bp.manage.installed_build, target.build_id, target.updated, exact));
+            (g.last_updated, g.last_update_bytes, g.size_on_disk), &bp.manage.installed_build,
+            &snap.branch, target.build_id, target.updated, exact));
         Ok((preview, signature))
     };
     let candidate = switch_id.map(|_| current_review(bp));
@@ -695,7 +728,8 @@
         same_branch, GamePropertiesTab::Betas.id());
     let frozen = bp.manage.beta_preview.clone();
     let review_current = frozen.as_ref().is_some_and(|preview| {
-        public_beta_still_current(preview, receipt, live.map(|(preview, scope)| (preview, *scope)))
+        frozen_volume == live_volume
+            && public_beta_still_current(preview, receipt, live.map(|(preview, scope)| (preview, *scope)))
     });
     let invalid = frozen.is_some() && !review_current;
     let retire_preview = (frozen.is_some() && (invalid || touch_cancel))
@@ -711,6 +745,7 @@
         pending_focus = (focus_return != GamePropertiesTab::Betas.id()).then_some(focus_return);
         ui.ctx().data_mut(|d| {
             d.remove::<PublicBetaReview>(review_key);
+            d.remove::<Option<local::odin_storage::LibraryId>>(volume_key);
             d.insert_temp(fence_key, frame);
             if invalid { d.insert_temp(note_key, note_scope); }
         });
@@ -757,11 +792,11 @@
     let mut picked = false;
     let branch_view = (visibility_ok && !blocked_by_game && !exiting && !bp.in_game()
         && !private_beta_input_fenced(ui.ctx()) && !no_reuse
-        && !private_blocks_mutation && frozen.is_none()
+        && public_review_available && !private_blocks_mutation && frozen.is_none()
         && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
         && !(f.lb || f.rb || f.lt || f.rt)
-        && (!steam_launcher || properties_owner.is_some()))
-        .then(|| Id::new(("beta-branch-input", viewport_id, id, note_scope)));
+        && live_owner.is_some())
+        .then(|| Id::new(("beta-branch-input", viewport_id, id, note_scope, &snap.branch)));
     for (index, &branch) in public_branches.iter().enumerate() {
         let public_default = branch.name == "public";
         let title = if public_default {
@@ -890,8 +925,10 @@
         if activated {
             picked = true;
             if !selected {
-                let target = branch.name.clone();
-                let saved = with_library(f.app, f.actions, |lib, _| lib.set_game_branch(id, target)).is_some();
+                let saved = live_owner.is_some_and(|owner| with_library(f.app, f.actions, |lib, cx| {
+                    lib.select_public_beta(cx, owner, login_epoch, id, &snap.branch,
+                        &branch.name, branch.build_id, branch.updated)
+                }).unwrap_or(false));
                 ui.ctx().data_mut(|d| {
                     if saved { d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(branch_failure_key); }
                     else { d.insert_temp(branch_failure_key, note_scope); }
@@ -900,6 +937,13 @@
             }
         }
         y += height + if wide_fields.is_none() && odin_body { card_gap } else { 0.0 };
+    }
+
+    if !public_branches.is_empty() && live_owner.is_none() {
+        let reason = if !online { t!("Go online to apply changes") } else { t!("Unavailable") };
+        y = paint::wrapped(&ui.painter().with_clip_rect(clip), pos2(left, y),
+            reason, w::font(14.0 * s), SpPalette::FIELD_LABEL,
+            width, usize::MAX).bottom() + 8.0 * s;
     }
 
     let action_label = t!("Switch now");
@@ -965,24 +1009,29 @@
                 bp.preferred = Some(focus_return);
                 pending_focus = (focus_return != GamePropertiesTab::Betas.id()).then_some(focus_return);
                 let mut dispatched = false;
-                if public_beta_can_send(matches, confirmed, cancel || picked, fresh)
-                    && let Some(g) = &installed
+                if public_beta_can_send(matches && frozen_volume == live_volume, confirmed, cancel || picked, fresh)
+                    && let (Some(g), Some(owner), Some(o)) = (&installed, live_owner, owned.as_ref())
+                    && let Ok((target, manifests)) = public_beta_manifest(o, id, &chosen)
                 {
+                    // Real current Library preference, copy and plan admission
+                    // are checked again. A true return is a request, not proof
+                    // that the worker accepted it or that files changed.
                     dispatched = with_library(f.app, f.actions, |lib, cx| {
-                        // A changed preference must not borrow approval for this
-                        // preview, even if the worker would accept the new target.
-                        let branch = lib.game_manage_snapshot(id).branch;
-                        if crate::builtin::library::display_branch(&branch, &installed_branch) != chosen {
-                            return false;
-                        }
-                        lib.apply_game_changes(cx, id, g.library.clone());
-                        true
+                        lib.submit_public_beta_switch(cx, owner, login_epoch, g,
+                            &bp.manage.installed_build, &target.name, target.build_id, target.updated,
+                            &manifests, frozen_volume.as_ref())
                     }).unwrap_or(false);
                 }
                 ui.ctx().data_mut(|d| {
                     d.remove::<PublicBetaReview>(review_key);
+                    d.remove::<Option<local::odin_storage::LibraryId>>(volume_key);
                     d.insert_temp(fence_key, frame);
-                    if picked || (confirmed && !dispatched) { d.insert_temp(note_key, note_scope); }
+                    if confirmed && !dispatched && !cancel {
+                        d.insert_temp(note_key, note_scope);
+                    }
+                    if dispatched {
+                        d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(note_key);
+                    }
                 });
                 ui.ctx().request_repaint();
             }
@@ -1005,6 +1054,7 @@
                     ui.ctx().data_mut(|d| {
                         d.remove::<(Option<model::SteamId>, u64, (u64, u64))>(note_key);
                         d.insert_temp(review_key, PublicBetaReview { signature, opened_frame: frame, opener: switch });
+                        d.insert_temp(volume_key, live_volume.clone());
                         d.insert_temp(fence_key, frame);
                     });
                     ui.ctx().request_repaint();
@@ -1253,15 +1303,17 @@
                 // Deliberately separate from the public version selector and
                 // switch/manifest path. Grants only identify eligible versions.
                 let unchanged = match i18n::language() {
-                    i18n::Lang::English => "No installation changes were made.",
-                    i18n::Lang::SimplifiedChinese => "未更改安装。",
-                    i18n::Lang::Russian => "Установленные файлы не изменены.",
-                    i18n::Lang::French => "Aucun fichier installé n’a été modifié.",
-                    i18n::Lang::Spanish => "No se modificó la instalación.",
+                    i18n::Lang::English => "Private installation authorization unavailable. No installation changes were made.",
+                    i18n::Lang::SimplifiedChinese => "尚无私密版本安装授权。未更改安装。",
+                    i18n::Lang::Russian => "Разрешение на закрытую установку недоступно. Установленные файлы не изменены.",
+                    i18n::Lang::French => "Autorisation d’installation privée indisponible. Aucun fichier installé n’a été modifié.",
+                    i18n::Lang::Spanish => "Autorización de instalación privada no disponible. No se modificó la instalación.",
                 };
-                paint::line(&painter, pos2(left, y), Align2::LEFT_TOP, unchanged,
-                    w::font(14.0 * unit), SpPalette::FIELD_LABEL, width);
-                y += 24.0 * unit;
+                let notice = beta_wrapped_text(&painter, unchanged, w::font(14.0 * unit),
+                    SpPalette::FIELD_LABEL, width);
+                let notice_rect = paint::line_galley(&painter, pos2(left, y), Align2::LEFT_TOP,
+                    unchanged, notice, SpPalette::FIELD_LABEL);
+                y += (24.0 * unit).max(notice_rect.height() + 4.0 * unit);
                 for name in granted {
                     let inset = (12.0 * unit).min(width * 0.1);
                     let galley = beta_wrapped_text(&painter, name, w::font(16.0 * unit),
