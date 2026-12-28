@@ -32,6 +32,20 @@ const FOOTER_X: [f32; 3] = [235., 640., 1045.];
 const FOOTER_Y: f32 = 659.;
 const FOOTER_W: f32 = 375.;
 const FOOTER_H: f32 = 54.;
+const TAB_X: f32 = 700.;
+const TAB_STEP: f32 = 148.;
+const TAB_W: f32 = 136.;
+const TAB_H: f32 = 48.;
+
+fn visual_canvas(max_rect: Rect, clip_rect: Rect) -> Option<(Rect, Pos2, f32)> {
+    let visible = max_rect.intersect(clip_rect);
+    if !visible.is_finite() || !visible.is_positive() {
+        return None;
+    }
+    let scale = (visible.width() / 1280.0).min(visible.height() / 720.0);
+    (scale.is_finite() && scale > 0.0)
+        .then(|| (visible, visible.center() - vec2(640., 360.) * scale, scale))
+}
 
 fn sanitize_axis(v: f32) -> f32 {
     if !v.is_finite() {
@@ -93,7 +107,7 @@ fn format_motion_axis(v: f32) -> String {
     format!("{:+.1}", sanitize_motion(v))
 }
 
-fn format_device_subtitle(pad: &Device) -> String {
+fn device_subtitle(pad: &Device) -> (&str, String) {
     let backend = pad.backend.trim();
     let id = match (backend.is_empty(), pad.vendor == 0 && pad.product == 0) {
         (false, true) => backend.to_string(),
@@ -102,12 +116,16 @@ fn format_device_subtitle(pad: &Device) -> String {
         (true, true) => String::new(),
     };
     let name = pad.name.trim();
-    match (name.is_empty(), id.is_empty()) {
-        (false, false) => format!("{name}     {id}"),
-        (false, true) => name.to_string(),
-        (true, false) => id,
-        (true, true) => t!("Unknown").to_string(),
-    }
+    (if name.is_empty() && id.is_empty() { t!("Unknown") } else { name }, id)
+}
+
+#[derive(Clone, Copy, Default)]
+struct TouchWitness {
+    shown: Option<(Id, Rect)>,
+    frame: u64,
+    armed: bool,
+    down: bool,
+    consumed: Option<u64>,
 }
 
 /// A fixed aspect ratio keeps both analog readouts comparable and avoids
@@ -119,6 +137,7 @@ struct Canvas<'a> {
     at: Pos2,
     s: f32,
     text_scale: f32,
+    touch_scope: Id,
 }
 
 impl Canvas<'_> {
@@ -149,10 +168,52 @@ impl Canvas<'_> {
     fn box_at(&self, x: f32, y: f32, width: f32, height: f32) -> Rect {
         Rect::from_center_size(self.point(x, y), vec2(width, height) * self.s)
     }
+    // Keep the old widget IDs (keyboard/accessibility focus), but only authorize a touch
+    // against the same, completely presented target throughout its down/up gesture.
+    fn button(&self, ui: &Ui, rect: Rect, id: Id, enabled: bool) -> (egui::Response, bool) {
+        let enabled = enabled && ui.is_enabled() && rect.is_positive()
+            && self.p.clip_rect().contains_rect(rect);
+        let hit = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+        let key = id.with(("pad-test-touch", ui.ctx().viewport_id()));
+        let frame = ui.ctx().cumulative_frame_nr();
+        let primary = egui::PointerButton::Primary;
+        let (pressed, released, down, origin, pos, scrolled) = ui.input(|i| (
+            i.pointer.button_pressed(primary),
+            i.pointer.button_released(primary),
+            i.pointer.primary_down(),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+            i.raw_scroll_delta != Vec2::ZERO,
+        ));
+        let shown = enabled.then_some((self.touch_scope, rect));
+        let pointer_clicked = hit.clicked_by(primary);
+        let pointer_ok = ui.ctx().data_mut(|data| {
+            let before = data.get_temp::<TouchWitness>(key).unwrap_or_default();
+            let stable = shown.is_some() && shown == before.shown
+                && frame <= before.frame.saturating_add(1);
+            let armed = stable && !scrolled && if pressed {
+                down && !released && hit.is_pointer_button_down_on()
+                    && origin.is_some_and(|p| rect.contains(p))
+            } else {
+                down && !released && before.armed
+            };
+            // egui can batch a clean tap into one input frame. An older held contact
+            // never borrows that later press to validate its own release.
+            let click = pointer_clicked && stable && !scrolled && released && before.consumed != Some(frame)
+                && (before.armed || (pressed && !before.down && !down))
+                && pos.is_some_and(|p| rect.contains(p));
+            let consumed = if click { Some(frame) } else { before.consumed };
+            data.insert_temp(key, TouchWitness { shown, frame, armed, down, consumed });
+            click
+        });
+        let clicked = enabled && if pointer_clicked { pointer_ok } else { hit.clicked() };
+        (hit, clicked)
+    }
+
     fn action(&self, ui: &Ui, id: &'static str, slot: usize, label: &str, enabled: bool) -> bool {
         let cx = FOOTER_X[slot];
         let rect = self.box_at(cx, FOOTER_Y, FOOTER_W, FOOTER_H);
-        let hit = ui.interact(rect, Id::unique(id), if enabled { Sense::click() } else { Sense::hover() });
+        let (hit, clicked) = self.button(ui, rect, Id::unique(id), enabled);
         let hot = enabled && (hit.hovered() || hit.has_focus());
         let (bg, fg) = if hot && self.steam_skin {
             (steam_skin_settings::COLOR_FOCUS_PILL, steam_skin_settings::COLOR_FOCUS_TEXT)
@@ -165,8 +226,72 @@ impl Canvas<'_> {
         self.p.rect_filled(rect, radius, bg);
         self.p.rect_stroke(rect, radius, Stroke::new(1.5 * self.s,
             if hot { self.accent_color() } else { self.t.border }), StrokeKind::Inside);
-        self.center(cx, FOOTER_Y, FOOTER_W - 20., label, fg, 19.);
-        enabled && hit.clicked()
+        self.label_box(rect.shrink2(vec2(10., 3.) * self.s), Align2::CENTER_CENTER, label, fg, 19.);
+        clicked
+    }
+
+    // Shape actual text in a bounded slot, including the line height of the
+    // chosen language/font. Keep the usual position and font when it fits.
+    fn label_box(&self, rect: Rect, align: Align2, label: &str, color: Color32, sz: f32) {
+        if !rect.is_positive() {
+            return;
+        }
+        let shape = |size| {
+            let mut job = egui::text::LayoutJob::simple(
+                label.to_owned(), w::font_semibold(size), color, rect.width(),
+            );
+            job.halign = align.x();
+            job.wrap.max_rows = 2;
+            job.wrap.overflow_character = Some('…');
+            self.p.layout_job(job)
+        };
+        let size = sz * self.text_scale;
+        let mut g = shape(size);
+        if g.size().y > rect.height() {
+            // Account for glyph metrics/rounding without allowing one cell to
+            // draw over its neighbor or into a different touch target.
+            g = shape(size * (rect.height() / g.size().y).clamp(0.65, 1.0) * 0.98);
+        }
+        let p = self.p.with_clip_rect(rect);
+        let at = match align.x() {
+            egui::Align::Min => egui::pos2(rect.left(), rect.center().y),
+            egui::Align::Max => egui::pos2(rect.right(), rect.center().y),
+            egui::Align::Center => rect.center(),
+        };
+        paint::line_galley(&p, at, align, label, g, color);
+    }
+
+    fn device_header(&self, pad: &Device, detail: bool) {
+        let (name, meta) = device_subtitle(pad);
+        let left = 44.0;
+        let width = if detail { TAB_X - TAB_W / 2.0 - left - 18.0 } else { 840.0 };
+        let font = w::font_semibold(19.0 * self.text_scale);
+        let (name_w, meta_x, meta_w) = if meta.is_empty() {
+            (width, left, 0.0)
+        } else if name.is_empty() {
+            (0.0, left, width)
+        } else {
+            let gap = 20.0;
+            // Reserve the measured identity independently; even an arbitrarily
+            // long name cannot elide the exact backend/vendor/product field.
+            let meta_w = (paint::text_width(self.p, &meta, font.clone()) / self.s + 4.0)
+                .min(width * 0.55);
+            let name_w = (paint::text_width(self.p, name, font) / self.s + 2.0)
+                .min(width - meta_w - gap);
+            (name_w, left + name_w + gap, meta_w)
+        };
+        if name_w > 0.0 {
+            self.text(left, 88.0, name_w, Align2::LEFT_CENTER, name, self.text_dim_color(), 19.0);
+        }
+        if meta_w > 0.0 {
+            self.text(meta_x, 88.0, meta_w, Align2::LEFT_CENTER, &meta, self.text_dim_color(), 19.0);
+        }
+    }
+
+    fn motion_title(&self, y: f32, label: &str, color: Color32) {
+        // The three readings have their own fixed columns, never width traded
+        // against or covered by a localized measurement title.
+        self.label_box(self.box_at(536.0, y, 190.0, 38.0), Align2::LEFT_CENTER, label, color, 16.0);
     }
     #[allow(clippy::too_many_arguments)]
     fn text(&self, x: f32, y: f32, width: f32, align: Align2, label: &str, color: Color32, sz: f32) {
@@ -251,11 +376,9 @@ impl Canvas<'_> {
         let threshold = sanitize_calibration_fraction(c.trigger_threshold);
         let rz = sanitize_trigger(rz);
         let cal = sanitize_trigger(cal);
-        self.text(cx - 149., 156., 162., Align2::LEFT_CENTER, label, t.text, 23.);
-        self.text(
-            cx + 149.,
-            156.,
-            134.,
+        self.label_box(self.box_at(cx - 68.0, 156., 162., 46.), Align2::LEFT_CENTER, label, t.text, 23.);
+        self.label_box(
+            self.box_at(cx + 82.0, 156., 134., 46.),
             Align2::RIGHT_CENTER,
             &t!("Deadzone {pct}%", pct = (deadzone * 100.).round() as u32),
             t.text_dim,
@@ -363,7 +486,7 @@ impl Canvas<'_> {
                 (522., t!("Gyroscope (rad/s)"), l.gyro),
                 (561., t!("Accelerometer (m/s²)"), l.accel),
             ] {
-                self.text(455., y, 176., Align2::LEFT_CENTER, label, t.text_dim, 16.);
+                self.motion_title(y, label, t.text_dim);
                 for (i, val) in values.into_iter().enumerate() {
                     self.center(668. + i as f32 * 62., y, 60., &format_motion_axis(val), t.text, 16.);
                 }
@@ -424,11 +547,10 @@ impl Canvas<'_> {
         for (i, (section, label)) in Section::available(motion_capable).iter().copied().zip([
             t!("General"), t!("Left stick"), t!("Right stick"), t!("Motion sensors"),
         ]).enumerate() {
-            let x = 700.0 + i as f32 * 148.0;
-            let rect = self.box_at(x, 86.0, 136.0, 42.0);
+            let x = TAB_X + i as f32 * TAB_STEP;
+            let rect = self.box_at(x, 86.0, TAB_W, TAB_H);
             let enabled = tabs_enabled && ui.is_enabled();
-            let response = ui.interact(rect, Id::unique(("calibration-readback-section", i)),
-                if enabled { Sense::click() } else { Sense::hover() });
+            let (response, clicked) = self.button(ui, rect, Id::unique(("calibration-readback-section", i)), enabled);
             let selected = section == active;
             let hot = enabled && (response.hovered() || response.has_focus());
             let color = if hot && self.steam_skin { steam_skin_settings::COLOR_FOCUS_PILL }
@@ -441,8 +563,8 @@ impl Canvas<'_> {
                 self.p.rect_stroke(rect, self.card_radius(),
                     Stroke::new(2.0 * self.s, self.accent_color()), StrokeKind::Inside);
             }
-            self.center(x, 86.0, 124.0, label, fg, 17.0);
-            if enabled && response.clicked() { picked = Some(section); }
+            self.label_box(rect.shrink2(vec2(6., 3.) * self.s), Align2::CENTER_CENTER, label, fg, 17.0);
+            if clicked { picked = Some(section); }
         }
         picked
     }
@@ -476,7 +598,7 @@ impl Canvas<'_> {
             (522.0, t!("Gyroscope (rad/s)"), sample.gyro_rad_s),
             (561.0, t!("Accelerometer (m/s²)"), sample.accel),
         ] {
-            self.text(455.0, y, 176.0, Align2::LEFT_CENTER, label, self.text_dim_color(), 16.0);
+            self.motion_title(y, label, self.text_dim_color());
             if let Some(values) = values {
                 for (i, value) in values.into_iter().enumerate() {
                     let text = value.map_or_else(|| "—".into(), |v| format!("{v:+.1}"));
@@ -499,7 +621,8 @@ impl Canvas<'_> {
         };
         self.center(640.0, 184.0, 1000.0, heading, self.text_color(), 31.0);
         let line = |y: f32, label: &str, value: &str| {
-            self.text(190.0, y, 344.0, Align2::LEFT_CENTER, label, self.text_dim_color(), 22.0);
+            self.label_box(self.box_at(362.0, y, 344.0, 55.0), Align2::LEFT_CENTER,
+                label, self.text_dim_color(), 22.0);
             self.text(563.0, y, 526.0, Align2::LEFT_CENTER, value, self.text_color(), 22.0);
         };
         if view.disconnected {
@@ -579,37 +702,35 @@ fn draw(
     let gyro = controls.and_then(|actions| actions.gyro);
     let c = c.clamped();
     let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(ui.ctx());
-    let screen = ui.max_rect();
-    let safe_w = if screen.width().is_finite() { screen.width().max(0.0) } else { 0.0 };
-    let safe_h = if screen.height().is_finite() { screen.height().max(0.0) } else { 0.0 };
-    let s = (safe_w / 1280.0).min(safe_h / 720.0).max(0.01);
+    let Some((screen, at, s)) = visual_canvas(ui.max_rect(), ui.clip_rect()) else {
+        return ((false, false, false), None);
+    };
     let text_scale = if user_scale.is_finite() {
         user_scale.clamp(0.94 * s, 1.08 * s)
     } else {
         s
     };
+    let painter = ui.painter().with_clip_rect(screen);
     let d = Canvas {
-        p: ui.painter(),
+        p: &painter,
         t,
         steam_skin,
-        at: screen.center() - vec2(640., 360.) * s,
+        at,
         s,
         text_scale,
+        touch_scope: Id::new((
+            pad.id.as_str(), pad.name.as_str(), pad.backend, pad.vendor, pad.product,
+            view.bound.as_ref().map(|device| std::sync::Arc::as_ptr(device) as usize),
+            detail.map(|(section, _, _, _)| section as u8), swap,
+        )),
     };
     let text_col = d.text_color();
     let dim_col = d.text_dim_color();
     let accent_col = d.accent_color();
     d.p.rect_filled(screen, 0, d.bg_color());
-    d.text(44., 43., 660., Align2::LEFT_CENTER, t!("Controller input test"), text_col, 34.);
-    d.text(
-        44.,
-        88.,
-        if detail.is_some() { 570.0 } else { 840.0 },
-        Align2::LEFT_CENTER,
-        &format_device_subtitle(pad),
-        dim_col,
-        19.,
-    );
+    d.label_box(d.box_at(374.0, 43.0, 660.0, 56.0), Align2::LEFT_CENTER,
+        t!("Controller input test"), text_col, 34.0);
+    d.device_header(pad, detail.is_some());
     let picked = detail.and_then(|(section, _, capable, enabled)|
         d.detail_tabs(ui, section, !leaving && enabled, capable));
     let mut calibrate_clicked = false;
@@ -618,9 +739,10 @@ fn draw(
     } else if let Some(live) = view.live.as_ref()
         .filter(|_| detail.is_none_or(|(_, sample, _, _)| sample.is_some())) {
         d.p.circle_stroke(d.point(951., 47.), 7. * s, Stroke::new(2. * s, text_col));
-        d.text(968., 47., 111., Align2::LEFT_CENTER, t!("Raw"), dim_col, 18.);
+        d.label_box(d.box_at(1019.0, 47.0, 102.0, 52.0), Align2::LEFT_CENTER, t!("Raw"), dim_col, 18.0);
         d.p.circle_filled(d.point(1081., 47.), 7. * s, accent_col);
-        d.text(1098., 47., 146., Align2::LEFT_CENTER, t!("Calibrated"), text_col, 18.);
+        d.label_box(d.box_at(1171.0, 47.0, 146.0, 52.0), Align2::LEFT_CENTER,
+            t!("Calibrated"), text_col, 18.0);
         d.card(222., 362., 360., 484.);
         d.card(1058., 362., 360., 484.);
         d.card(640., 362., 436., 484.);
@@ -768,6 +890,102 @@ mod tests {
     }
 
     #[test]
+    fn w37_pad_locale_slots_keep_metadata_and_actions_inside_visible_clip() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        let clip = Rect::from_min_max(egui::pos2(113., 49.), egui::pos2(1061., 603.));
+        let pad = Device {
+            id: "fixture-long-display".into(),
+            name: "Manette de précision pour jeu en configuration haute définition ".repeat(12),
+            backend: "SDL3", vendor: 0x045E, product: 0x028E, has_gyro: true,
+        };
+        let footer_label = "Calibrer soigneusement la dérive du gyroscope";
+        for scale in [1., 1.25, 1.5, 1.42, f32::NAN] {
+            let ctx = test_context();
+            let mut footer_text_box = Rect::NOTHING;
+            let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.set_clip_rect(clip);
+                let (_, at, s) = visual_canvas(ui.max_rect(), ui.clip_rect()).unwrap();
+                let painter = ui.painter().with_clip_rect(clip);
+                let theme = Theme::default();
+                let d = Canvas {
+                    p: &painter, t: &theme, steam_skin: true, at, s,
+                    text_scale: if scale.is_finite() { scale.clamp(0.94 * s, 1.08 * s) } else { s },
+                    touch_scope: Id::new("fixture-long-display"),
+                };
+                d.device_header(&pad, true);
+                d.motion_title(522., "Capteurs de mouvement et accéléromètre (m/s²)", d.text_dim_color());
+                d.action(ui, "calibrate-gyro-drift", 0, footer_label, true);
+                footer_text_box = d.box_at(FOOTER_X[0], FOOTER_Y, FOOTER_W, FOOTER_H)
+                    .shrink2(vec2(10., 3.) * s);
+            });
+            let texts = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((shape.clip_rect, text)),
+                _ => None,
+            }).collect::<Vec<_>>();
+            let text_rect = |t: &egui::epaint::TextShape| {
+                Rect::from_min_size(t.pos + t.galley.rect.min.to_vec2(), t.galley.size())
+            };
+            let (_, name) = texts.iter().find(|(_, t)| t.galley.text() == pad.name.trim()).unwrap();
+            let (_, meta) = texts.iter().find(|(_, t)| t.galley.text() == "SDL3  ·  045E:028E").unwrap();
+            assert!(name.galley.elided && !meta.galley.elided);
+            assert!(text_rect(name).right() < text_rect(meta).left());
+            let (ink_clip, footer) = texts.iter().find(|(_, t)| t.galley.text() == footer_label).unwrap();
+            assert_eq!(footer.galley.rows.len(), 2);
+            assert!(!footer.galley.elided);
+            assert!(footer_text_box.expand(1.).contains_rect(text_rect(footer)));
+            assert_eq!(*ink_clip, footer_text_box);
+            let hit = ctx.read_response(Id::unique("calibrate-gyro-drift")).unwrap().rect;
+            assert!(clip.contains_rect(hit) && hit.contains_rect(footer_text_box));
+        }
+        assert!(visual_canvas(screen, Rect::NOTHING).is_none());
+    }
+
+    #[test]
+    fn w37_pad_calibration_pointer_requires_the_same_visible_position_and_device() {
+        let ctx = test_context();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+        let after_scroll = Rect::from_min_max(egui::pos2(8., 3.), egui::pos2(1276., 711.));
+        let initial = Device { id: "fixture-A".into(), name: "Same display caption".into(),
+            backend: "SDL3", vendor: 1, product: 2, has_gyro: true };
+        let next = Device { id: "fixture-B".into(), ..initial.clone() };
+        let view = View { live: Some(LiveInput { has_motion: true, ..Default::default() }), ..Default::default() };
+        let controls = TestControls {
+            gyro: Some(GyroCalUi { state: CalibrationState::Idle, progress: 0.0,
+                bias: GyroBias::default(), can_calibrate: true }),
+            can_probe: false, probe_count: 0, probe_interval_ms: None,
+            receipt: super::super::ProbeReceipt::NoEndpoint,
+        };
+        let render = |clip: Rect, pad: &Device, events| {
+            let mut result = (false, false, false);
+            let _ = ctx.run_ui(RawInput { focused: true, screen_rect: Some(screen), events, ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(clip);
+                    result = draw_with_gyro(ui, &Theme::default(), 1.5, pad, &view,
+                        PadCalibration::default(), false, false, Some(controls));
+                });
+            result
+        };
+        let id = Id::unique("calibrate-gyro-drift");
+        let event = |pos, pressed| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        assert_eq!(render(screen, &initial, vec![]), (false, false, false));
+        let old_point = ctx.read_response(id).unwrap().rect.center();
+        assert_eq!(render(screen, &initial, event(old_point, true)), (false, false, false));
+        assert_eq!(render(after_scroll, &initial, event(old_point, false)), (false, false, false));
+        let new_rect = ctx.read_response(id).unwrap().rect;
+        assert!(after_scroll.contains_rect(new_rect) && new_rect.contains(old_point));
+        let tap_point = new_rect.center();
+        assert_eq!(render(after_scroll, &initial, event(tap_point, true)), (false, false, false));
+        assert_eq!(render(after_scroll, &next, event(tap_point, false)), (false, false, false));
+        assert_eq!(render(after_scroll, &next, event(tap_point, true)), (false, false, false));
+        assert_eq!(render(after_scroll, &next, event(tap_point, false)), (false, true, false));
+    }
+
+    #[test]
     fn read_only_general_routes_only_supported_tabs_and_hides_missing_axes() {
         for capable in [false, true] {
             let ctx = test_context();
@@ -834,16 +1052,16 @@ mod tests {
             product: 0x028e,
             has_gyro: false,
         };
-        assert_eq!(format_device_subtitle(&base), "Odin 3     SDL3  ·  045E:028E");
+        assert_eq!(device_subtitle(&base), ("Odin 3", "SDL3  ·  045E:028E".to_owned()));
 
         let no_vid = Device { vendor: 0, product: 0, ..base.clone() };
-        assert_eq!(format_device_subtitle(&no_vid), "Odin 3     SDL3");
+        assert_eq!(device_subtitle(&no_vid), ("Odin 3", "SDL3".to_owned()));
 
         let no_backend = Device { backend: "  ", ..base.clone() };
-        assert_eq!(format_device_subtitle(&no_backend), "Odin 3     045E:028E");
+        assert_eq!(device_subtitle(&no_backend), ("Odin 3", "045E:028E".to_owned()));
 
         let minimal = Device { name: "  ".into(), backend: "", vendor: 0, product: 0, ..base };
-        assert_eq!(format_device_subtitle(&minimal), t!("Unknown"));
+        assert_eq!(device_subtitle(&minimal), (t!("Unknown"), String::new()));
     }
 
     #[test]
