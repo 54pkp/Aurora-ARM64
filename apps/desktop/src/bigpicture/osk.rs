@@ -1169,7 +1169,10 @@ pub struct EditOutcome {
 }
 
 enum PhysicalEdit {
-    Insert(String, Option<(usize, bool)>),
+    Insert(String),
+    // A Key+Text pair already claimed by the frame's visible candidate
+    // page remains a candidate (or a retired event), never literal text.
+    Candidate { slot: usize, repeat: bool },
     Backspace(bool),
     Action(OverlayAction),
 }
@@ -1254,9 +1257,9 @@ pub(super) fn edit_physical_segment(
             if at == start {
                 return false;
             }
-            if at == start + 1 && let Event::Text(text) = event {
+            if at == start + 1 && matches!(event, Event::Text(_)) {
                 pairs.next();
-                edits.push(PhysicalEdit::Insert(text.clone(), Some((slot, repeat))));
+                edits.push(PhysicalEdit::Candidate { slot, repeat });
                 return false;
             }
         }
@@ -1267,7 +1270,7 @@ pub(super) fn edit_physical_segment(
                 tab = if modifiers.shift { -1 } else { 1 };
                 return false;
             }
-            Event::Text(text) | Event::Paste(text) => PhysicalEdit::Insert(text.clone(), None),
+            Event::Text(text) | Event::Paste(text) => PhysicalEdit::Insert(text.clone()),
             Event::Copy => PhysicalEdit::Action(OverlayAction::Copy),
             Event::Cut => PhysicalEdit::Action(OverlayAction::Cut),
             Event::Key { key, pressed: true, modifiers, .. } => {
@@ -1322,29 +1325,33 @@ pub(super) fn edit_physical_segment(
     let max_chars = guard_code.then_some(5);
     let mut handled = false;
     for (index, edit) in edits.into_iter().enumerate() {
-        if !state.pinyin.is_empty() {
-            if let PhysicalEdit::Insert(_, Some((slot, repeat))) = &edit {
-                // A correction or page turn wins. A held key cannot choose
-                // another word from an unseen suffix.
-                if index == 0 && !navigating && !*repeat {
-                    state.reset_preedit_keys();
-                    if let Some(word) = state.pinyin.commit(*slot) {
-                        handled = insert_text_at_caret(state, text, word, None, false);
-                    } else {
-                        // Space also mirrors the OSK's literal spelling fallback.
-                        let raw = state.pinyin.preedit().to_owned();
-                        state.pinyin.clear();
-                        handled = insert_text_at_caret(state, text, &raw, None, false);
-                    }
-                    // A physical pick can turn the focused word key into
-                    // Send before the next pad press. Keep suffixes usable.
-                    if !state.composing() {
-                        state.retire_word_focus();
-                    }
-                    ctx.request_repaint();
+        if let PhysicalEdit::Candidate { slot, repeat } = &edit {
+            // Candidate identity belongs to the visible preedit at capture,
+            // not the current string length. A prior candidate/correction
+            // may retire every syllable; consume the remainder of that queue
+            // instead of reinterpreting its already-consumed Key+Text pairs.
+            // A correction or page turn wins; a held key cannot pick an
+            // unseen suffix. Genuine standalone Text/Paste is still Insert.
+            if !state.pinyin.is_empty() && index == 0 && !navigating && !*repeat {
+                state.reset_preedit_keys();
+                if let Some(word) = state.pinyin.commit(*slot) {
+                    handled = insert_text_at_caret(state, text, word, None, false);
+                } else {
+                    // Space also mirrors the OSK's literal spelling fallback.
+                    let raw = state.pinyin.preedit().to_owned();
+                    state.pinyin.clear();
+                    handled = insert_text_at_caret(state, text, &raw, None, false);
                 }
-                continue;
+                // A physical pick can turn the focused word key into
+                // Send before the next pad press. Keep suffixes usable.
+                if !state.composing() {
+                    state.retire_word_focus();
+                }
+                ctx.request_repaint();
             }
+            continue;
+        }
+        if !state.pinyin.is_empty() {
             // Delete cancels the visible spelling without also erasing the
             // selection in the committed field.
             if matches!(&edit, PhysicalEdit::Action(OverlayAction::ForwardDelete)) {
@@ -1381,9 +1388,12 @@ pub(super) fn edit_physical_segment(
         }
         handled = true;
         match edit {
-            PhysicalEdit::Insert(insert, _) => {
+            PhysicalEdit::Insert(insert) => {
                 insert_text_at_caret(state, text, &insert, max_chars, guard_code);
             }
+            // Fail closed even if this match is later moved or reused:
+            // a candidate has no literal payload and is consumed above.
+            PhysicalEdit::Candidate { .. } => continue,
             PhysicalEdit::Backspace(word) => {
                 delete_before_caret(state, text, word);
             }
@@ -6203,6 +6213,148 @@ mod tests {
             assert!(edit_physical(&mut state, &mut text, &ctx, true, false, allowed));
             assert_eq!(text, literal);
         }
+    }
+
+    #[test]
+    fn w30_retired_same_frame_candidate_pairs_never_become_literal_spaces_or_digits() {
+        use egui::{Event, Key, Modifiers};
+        let key = |key, repeat| Event::Key { key, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE };
+        for (spelling, code, literal, slot) in [
+            ("fps", Key::Space, " ", None),
+            ("shi", Key::Num2, "2", Some(1usize)),
+        ] {
+            let ctx = egui::Context::default();
+            let mut state = OskState::default();
+            let mut text = String::from("旧");
+            state.sync_target(Id::unique("synthetic-retired-candidate"), &text);
+            preedit(&mut state, spelling);
+            let expected = if let Some(slot) = slot {
+                state.pinyin.candidates()[slot].to_owned()
+            } else {
+                assert!(state.pinyin.candidates().is_empty());
+                spelling.to_owned()
+            };
+            let tail = if slot.is_some() { (Key::Num3, "3") } else { (Key::Space, " ") };
+            ctx.input_mut(|i| i.events.extend([
+                key(code, false), Event::Text(literal.into()),
+                key(code, true), Event::Text(literal.into()),
+                key(tail.0, false), Event::Text(tail.1.into()),
+                key(Key::Enter, false),
+            ]));
+            assert!(edit_physical(&mut state, &mut text, &ctx, true, false, true));
+            assert_eq!(text, format!("旧{expected}"));
+            assert!(!state.composing());
+            assert_eq!(state.caret, text.chars().count());
+            assert_eq!(state.preedit_edit_frame, Some(ctx.cumulative_frame_nr()));
+            assert!(!ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(code) || i.key_pressed(tail.0)));
+            assert!(ctx.input(|i| !i.events.iter().any(|e| matches!(e, Event::Text(_)))));
+        }
+    }
+
+    #[test]
+    fn w30_last_syllable_backspace_retires_pairs_but_next_frame_literal_digits_work() {
+        use egui::{Event, Key, Modifiers};
+        let key = |key, repeat| Event::Key { key, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE };
+        let ctx = egui::Context::default();
+        let mut state = OskState::default();
+        let mut text = String::from("旧");
+        state.sync_target(Id::unique("synthetic-correction"), &text);
+        preedit(&mut state, "n");
+        let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,800.0));
+        let mut run = |events: Vec<Event>, now: f64| {
+            let mut handled = None;
+            let mut out = ctx.run_ui(egui::RawInput { events, time: Some(now), screen_rect: Some(screen),
+                ..Default::default() }, |ui| {
+                if handled.is_none() { handled = Some(edit_physical(&mut state, &mut text, ui.ctx(), true, false, true)); }
+            });
+            out.textures_delta.clear();
+            (handled.unwrap(), text.clone(), state.composing(), state.preedit_edit_frame)
+        };
+        let first = run(vec![
+            key(Key::Backspace,false), key(Key::Space,false), Event::Text(" ".into()),
+            key(Key::Space,true), Event::Text(" ".into()),
+            key(Key::Enter,false),
+        ],1.0);
+        assert!(!first.0 && first.1 == "旧" && !first.2);
+        assert!(!ctx.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)));
+        let next = run(vec![key(Key::Num2,false),Event::Text("2".into()),
+            key(Key::Space,false),Event::Text(" ".into())],1.016);
+        assert!(next.0 && next.1 == "旧2 " && !next.2);
+        assert_ne!(first.3, next.3, "fresh next-frame literal is not fenced by retired candidate");
+    }
+
+    #[test]
+    fn w30_retired_candidate_preserves_unpaired_text_paste_and_nonvisible_slots() {
+        use egui::{Event, Key, Modifiers};
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat:false, modifiers:Modifiers::NONE };
+        let ctx=egui::Context::default();
+        let mut state=OskState::default();
+        let mut text=String::from("旧");
+        state.sync_target(Id::unique("synthetic-literal-distinction"),&text);
+        preedit(&mut state,"fps");
+        assert!(state.pinyin.candidates().is_empty());
+        ctx.input_mut(|i| i.events.extend([
+            key(Key::Space),Event::Text(" ".into()),
+            // Num5 had no visible slot; this is genuine literal text.
+            key(Key::Num5),Event::Text("5".into()),
+            key(Key::Space),Event::Text(" ".into()),
+            // Standalone Text and Paste are never guessed to be candidates.
+            Event::Text("5".into()), Event::Paste("!".into()),
+        ]));
+        assert!(edit_physical(&mut state,&mut text,&ctx,true,false,true));
+        assert_eq!(text,"旧fps55!");
+        assert!(!state.composing());
+    }
+
+    #[test]
+    fn w30_preedit_retirement_is_not_a_sticky_english_or_new_composition_mask() {
+        use egui::{Event, Key, Modifiers};
+        let key=|key| Event::Key { key,physical_key:None,pressed:true,repeat:false,modifiers:Modifiers::NONE };
+        let ctx=egui::Context::default();
+        let mut state=OskState::default();
+        let mut text=String::from("旧");
+        state.sync_target(Id::unique("synthetic-language-change"),&text);
+        preedit(&mut state,"n");
+        ctx.input_mut(|i| i.events.extend([key(Key::Delete),key(Key::Space),Event::Text(" ".into())]));
+        assert!(!edit_physical(&mut state,&mut text,&ctx,true,false,true));
+        assert_eq!(text,"旧");
+        assert!(!state.composing());
+        state.allow_pinyin(false);
+        ctx.input_mut(|i| i.events.extend([key(Key::Num1),Event::Text("1".into())]));
+        assert!(edit_physical(&mut state,&mut text,&ctx,true,false,true));
+        assert_eq!(text,"旧1");
+        state.allow_pinyin(true);
+        preedit(&mut state,"shi");
+        let chosen=state.pinyin.candidates()[0].to_owned();
+        ctx.input_mut(|i| i.events.extend([key(Key::Num1),Event::Text("1".into())]));
+        assert!(edit_physical(&mut state,&mut text,&ctx,true,false,true));
+        assert_eq!(text,format!("旧1{chosen}"));
+        assert!(!state.composing());
+    }
+
+    #[test]
+    fn w30_visible_suffix_requires_a_new_candidate_round() {
+        use egui::{Event, Key, Modifiers};
+        let key=|repeat| Event::Key {key:Key::Space,physical_key:None,pressed:true,repeat,modifiers:Modifiers::NONE};
+        let ctx=egui::Context::default();
+        let mut state=OskState::default();
+        let mut text=String::new();
+        state.sync_target(Id::unique("synthetic-visible-suffix"),&text);
+        preedit(&mut state,"nihaoyouxi");
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,800.0));
+        let mut run=|now,events| {
+            let mut handled=None;
+            let mut out=ctx.run_ui(egui::RawInput {events,time:Some(now),screen_rect:Some(screen),..Default::default()},|ui| {
+                if handled.is_none(){handled=Some(edit_physical(&mut state,&mut text,ui.ctx(),true,false,true));}
+            });
+            out.textures_delta.clear();
+            (handled.unwrap(),text.clone(),state.pinyin.preedit().to_owned())
+        };
+        let initial=run(1.0,vec![key(false),Event::Text(" ".into()),key(true),Event::Text(" ".into()),
+            key(false),Event::Text(" ".into())]);
+        assert!(initial.0 && initial.1=="你好" && initial.2=="youxi");
+        let fresh=run(1.016,vec![key(false),Event::Text(" ".into())]);
+        assert!(fresh.0 && fresh.1.starts_with("你好") && fresh.1!="你好" && fresh.2.len()<initial.2.len());
     }
 
     #[test]

@@ -98,6 +98,7 @@ fn steam_modal_card_rect(screen: Rect, s: f32, content_height: f32) -> Rect {
 enum View {
     Main,
     RunningGame(AppId),
+    RunningShortcut(steam_ui::main_menu::ShortcutRunningIdentity),
     RunningNotes(AppId),
     RunningRecording(AppId),
     Power,
@@ -119,7 +120,7 @@ impl View {
         match self {
             Self::Main => None,
             Self::RunningNotes(id) | Self::RunningRecording(id) => Some(Self::RunningGame(id)),
-            Self::RunningGame(_) | Self::Power | Self::ConfirmStop(_) | Self::ConfirmLeave { from_power: false } => Some(Self::Main),
+            Self::RunningGame(_) | Self::RunningShortcut(_) | Self::Power | Self::ConfirmStop(_) | Self::ConfirmLeave { from_power: false } => Some(Self::Main),
             Self::ConfirmLeave { from_power: true } => Some(Self::Power),
             Self::ConfirmClient { .. } | Self::ConfirmQuit | Self::ConfirmDesktop | Self::ConfirmSignOut | Self::SystemPower => Some(Self::Power),
             Self::ConfirmSystem(_) => Some(Self::SystemPower),
@@ -144,6 +145,9 @@ impl View {
     }
 
     fn default_item(self) -> Id {
+        if let Self::RunningShortcut(identity) = self {
+            return steam_ui::main_menu::main_menu_item_id("resume-shortcut").with(identity);
+        }
         menu_id(match self {
             Self::Main => "home",
             Self::RunningGame(_) => "resume-game",
@@ -1101,7 +1105,7 @@ impl Menu {
     /// Visual-only chrome eligibility for the Left Steam Main Menu drawer.
     /// Power/confirmation modals and closing animations keep the covered/protected route.
     pub(super) fn ordinary_launcher_chrome(&self) -> bool {
-        matches!(self.view, View::Main | View::RunningGame(_)) && self.closing.is_none()
+        matches!(self.view, View::Main | View::RunningGame(_) | View::RunningShortcut(_)) && self.closing.is_none()
     }
 
     /// Only the Power list owns its exact footer hints; reviews stay separate.
@@ -1279,6 +1283,7 @@ impl Menu {
             View::RunningRecording(_) => (default_parent, Some(menu_id("running-recording"))),
             View::RunningNotes(_) => (default_parent, Some(menu_id("running-notes"))),
             View::RunningGame(_) => (default_parent, Some(steam_ui::main_menu::running_game_item_id())),
+            View::RunningShortcut(identity) => (default_parent, Some(steam_ui::main_menu::running_shortcut_item_id(identity))),
             View::ConfirmStop(id) if self.stop_from_running_menu => {
                 (View::RunningGame(id), Some(menu_id("stop")))
             }
@@ -1461,7 +1466,7 @@ impl Menu {
         self.cancelled = true;
         // Outside clicks close the drawer from the top-level pages; a
         // confirmation or the system submenu only steps back one layer.
-        if matches!(self.view, View::Main | View::RunningGame(_) | View::Power | View::SystemPower) {
+        if matches!(self.view, View::Main | View::RunningGame(_) | View::RunningShortcut(_) | View::Power | View::SystemPower) {
             self.closing = Some(now);
         } else {
             self.leave_to_parent();
@@ -1607,6 +1612,7 @@ impl Menu {
     fn draw_steam_main(
         &mut self, ui: &mut Ui, screen: Rect, s: f32, extent: f32, now: f64,
         active: bool, is_ingame: bool, model: &steam_ui::main_menu::MainMenuModel,
+        shortcut: Option<&steam_ui::main_menu::MainMenuRunningShortcut>,
         idle_grid: Option<steam_ui::main_menu::IdleLauncherGrid>,
         scope: steam_ui::main_menu::MainMenuScope,
     ) -> Option<steam_ui::main_menu::MainMenuTarget> {
@@ -1616,21 +1622,22 @@ impl Menu {
         let moved = dir.is_some();
         if self.view == View::Main
             && dir == Some(Dir::Right)
-            && self.focus.current == Some(steam_ui::main_menu::running_game_item_id())
+            && (self.focus.current == Some(steam_ui::main_menu::running_game_item_id())
+                || shortcut.is_some_and(|item| self.focus.current == Some(steam_ui::main_menu::running_shortcut_item_id(item.identity))))
         {
             dir = None;
             press = true;
-        } else if matches!(self.view, View::RunningGame(_)) && dir == Some(Dir::Left) {
+        } else if matches!(self.view, View::RunningGame(_) | View::RunningShortcut(_)) && dir == Some(Dir::Left) {
             self.leave_to_parent();
             dir = None;
         }
         self.focus.begin_drawer(ui, dir, press, |_| false, true);
         let stick = std::mem::take(&mut self.stick) * 44.0 * s;
         let stick_input = std::mem::take(&mut self.main_menu_stick_input);
-        let (target, outside) = steam_ui::main_menu::draw(
+        let (target, outside) = steam_ui::main_menu::draw_with_shortcut(
             &mut self.focus, &mut self.scroll, &mut self.main_menu_selection, scope,
             ui, screen, s, extent, stick, stick_input, active, is_ingame,
-            matches!(self.view, View::RunningGame(_)), model, idle_grid,
+            matches!(self.view, View::RunningGame(_) | View::RunningShortcut(_)), model, shortcut, idle_grid,
         );
         if active && outside && self.dismiss_outside(now) {
             ui.ctx().request_repaint();
@@ -2067,6 +2074,18 @@ pub(super) fn show_with_picture_scale(
     {
         menu.set_view(View::Main);
     }
+    // Read the live local running identity without taking a launch/exit event.
+    // The Steam card remains the existing source if a Steam game owns playback.
+    let running_shortcut = if steam_skin {
+        super::shortcuts::running_menu_shortcut(bp, f)
+    } else { None };
+    if let View::RunningShortcut(identity) = menu.view
+        && !running_shortcut.as_ref().is_some_and(|running| running.identity == identity)
+    {
+        menu.set_view(View::Main);
+        menu.wait_pointer_up = true;
+        menu.cancelled = true;
+    }
     if let View::RunningNotes(_) = menu.view
         && (!steam_skin || f.app.demo || !menu.running_notes.as_ref().is_some_and(|n| n.matches(&f.app.state)))
     {
@@ -2122,7 +2141,7 @@ pub(super) fn show_with_picture_scale(
         ui.ctx().request_repaint();
     }
     let width = if steam_skin {
-        steam_ui::main_menu::visible_drawer_width(screen, s, matches!(menu.view, View::RunningGame(_)))
+        steam_ui::main_menu::visible_drawer_width(screen, s, matches!(menu.view, View::RunningGame(_) | View::RunningShortcut(_)))
     } else {
         (560.0 * s).min(screen.width() * 0.92)
     };
@@ -2263,10 +2282,10 @@ pub(super) fn show_with_picture_scale(
                 ui.ctx().request_repaint();
             }
             None
-        } else if matches!(menu.view, View::Main | View::RunningGame(_)) {
+        } else if matches!(menu.view, View::Main | View::RunningGame(_) | View::RunningShortcut(_)) {
             let model = build_main_menu_model(bp, f.app, can_switch_windows);
             let idle_grid = if menu.view == View::Main && bp.surface == super::PictureSurface::Launcher
-                && model.running_game.is_none()
+                && model.running_game.is_none() && running_shortcut.is_none()
             {
                 steam_ui::main_menu::IdleLauncherGrid::responsive(
                     full_screen,
@@ -2285,6 +2304,7 @@ pub(super) fn show_with_picture_scale(
                 active,
                 is_ingame_drawer,
                 &model,
+                running_shortcut.as_ref(),
                 idle_grid,
                 steam_ui::main_menu::MainMenuScope {
                     owner: f.app.state.steam_id,
@@ -2428,6 +2448,21 @@ pub(super) fn show_with_picture_scale(
         return;
     }
     let action = action.filter(|_| active).filter(|action| {
+        // Reobserve the producer after painting; a row held from a prior
+        // shortcut/account/surface cannot follow a replacement, even if named alike.
+        match action {
+            MenuAction::View(View::RunningShortcut(identity)) =>
+                return steam_skin && menu.view == View::Main
+                    && super::shortcuts::running_menu_shortcut(bp, f).is_some_and(|r| r.identity == *identity),
+            MenuAction::ResumeShortcut(identity) =>
+                return steam_skin && menu.view == View::RunningShortcut(*identity) && bp.in_game()
+                    && super::shortcuts::running_menu_shortcut(bp, f).is_some_and(|r| r.identity == *identity && r.in_game),
+            MenuAction::ShortcutDetails(identity) =>
+                return steam_skin && menu.view == View::RunningShortcut(*identity) && !bp.in_game()
+                    && super::shortcuts::running_menu_shortcut(bp, f).is_some_and(|r|
+                        r.identity == *identity && !r.in_game && r.details_available),
+            _ => {}
+        }
         let expected = match action {
             MenuAction::System(kind) => View::ConfirmSystem(*kind),
             MenuAction::Stop(id) => View::ConfirmStop(*id),
@@ -2707,6 +2742,25 @@ pub(super) fn show_with_picture_scale(
             return;
         }
         Some(MenuAction::Fullscreen) => bp.toggle_fullscreen(ui.ctx()),
+        Some(MenuAction::ResumeShortcut(identity)) => {
+            // The existing native shortcut resume closes the overlay only;
+            // this path must never turn into a launcher exit or new launch.
+            if bp.in_game() && super::shortcuts::running_menu_shortcut(bp, f)
+                .is_some_and(|running| running.identity == identity && running.in_game)
+            {
+                bp.leave(ui.ctx());
+                ui.ctx().request_repaint();
+                return;
+            }
+        }
+        Some(MenuAction::ShortcutDetails(identity)) => {
+            if !bp.in_game() && super::shortcuts::running_menu_shortcut(bp, f)
+                .is_some_and(|running| running.identity == identity && !running.in_game && running.details_available)
+                && super::shortcuts::open_shortcut_detail(bp, ui, f, identity.owner, identity.key)
+            {
+                return;
+            }
+        }
         Some(MenuAction::Leave) => {
             if gate_desktop_switch(bp, f.actions, super::pin_modal::current_unix_secs()) {
                 ui.ctx().request_repaint();
@@ -2831,6 +2885,8 @@ enum MenuAction {
     #[cfg(target_os = "linux")]
     OpenRunningRecordingMedia(crate::app::client_lifecycle::RecordingIdentity),
     SwitchRunningWindow(AppId),
+    ResumeShortcut(steam_ui::main_menu::ShortcutRunningIdentity),
+    ShortcutDetails(steam_ui::main_menu::ShortcutRunningIdentity),
     QuickAccess,
     Fullscreen,
     Leave,
@@ -3500,6 +3556,22 @@ fn build_main_menu_model(
     }
 }
 
+#[test]
+fn w30_running_shortcut_back_restores_exact_root_and_no_steam_action() {
+    use steam_ui::main_menu::{MainMenuTarget, ShortcutRunningIdentity};
+    let identity = ShortcutRunningIdentity { owner: 1, login: 3, key: Id::new("shortcut"), serial: 7 };
+    let mut menu = Menu::new(1.0);
+    menu.set_view(View::RunningShortcut(identity));
+    assert!(menu.leave_to_parent());
+    assert_eq!(menu.view, View::Main);
+    assert_eq!(menu.focus.current, Some(steam_ui::main_menu::running_shortcut_item_id(identity)));
+    let state = client::State::default();
+    assert!(matches!(map_main_menu_target(MainMenuTarget::ResumeShortcut(identity), &state),
+        MenuAction::ResumeShortcut(actual) if actual == identity));
+    assert!(matches!(map_main_menu_target(MainMenuTarget::ShortcutDetails(identity), &state),
+        MenuAction::ShortcutDetails(actual) if actual == identity));
+}
+
 fn map_main_menu_target(
     target: steam_ui::main_menu::MainMenuTarget,
     state: &client::State,
@@ -3508,6 +3580,9 @@ fn map_main_menu_target(
 
     match target {
         MainMenuTarget::OpenRunningGame(id) => MenuAction::View(View::RunningGame(id)),
+        MainMenuTarget::OpenRunningShortcut(id) => MenuAction::View(View::RunningShortcut(id)),
+        MainMenuTarget::ResumeShortcut(id) => MenuAction::ResumeShortcut(id),
+        MainMenuTarget::ShortcutDetails(id) => MenuAction::ShortcutDetails(id),
         MainMenuTarget::ResumeGame => MenuAction::Leave,
         MainMenuTarget::ControllerSettings(id) => MenuAction::Page(Page::Controller(id)),
         MainMenuTarget::Achievements(id) => MenuAction::RunningAchievements(id),
@@ -4914,7 +4989,7 @@ mod power_tests {
             };
             let active = menu.closing.is_none();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model, None, Default::default()), None);
+                assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model, None, None, Default::default()), None);
             });
             out.textures_delta.clear();
             assert!(!out.shapes.is_empty());
@@ -5764,7 +5839,7 @@ mod power_tests {
         let _ = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), events, ..Default::default()
         }, |ui| {
-            picked = menu.draw_steam_main(ui, screen, scale, extent, 2.0, active, true, model, None, scope);
+            picked = menu.draw_steam_main(ui, screen, scale, extent, 2.0, active, true, model, None, None, scope);
         });
         picked
     }
@@ -5902,7 +5977,7 @@ mod power_tests {
             let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
             let mut selected = None;
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model, None, Default::default());
+                selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model, None, None, Default::default());
             }).textures_delta.clear();
             selected
         };
