@@ -169,6 +169,11 @@ pub(super) struct GroupInviteTicket {
     text_identity: u64,
     reference: model::GroupInviteRef,
 }
+fn group_text_channel(group: &model::ChatGroup, expected: u64, room: u64) -> bool {
+    expected != 0 && group.id == expected
+        && super::group_voice::unique_channel(group, room).is_some_and(|c| !c.voice_allowed)
+}
+
 impl GroupInviteTicket {
     fn new(login: Option<GroupInviteLogin>, target: ChatTarget, from: SteamId, time: u64,
         ordinal: u32, index: usize, text: &str, reference: Option<&model::GroupInviteRef>) -> Option<Self>
@@ -206,7 +211,7 @@ impl GroupInviteTicket {
                     .then(|| Self::new(login, self.target, m.from, m.time, 0, self.index, &m.text, m.group_invite.as_ref())))
                 .flatten(),
             ChatTarget::Group(group, room) => state.chat_groups.get(&group)
-                .filter(|g| g.id == group && g.channel(room).is_some_and(|c| !c.voice_allowed))
+                .filter(|g| group_text_channel(g, group, room))
                 .and_then(|_| state.group_messages.get(&(group, room)))
                 .and_then(|v| {
                     let mut same_key = v.iter().filter(|m| (m.group_id, m.chat_id, m.time, m.ordinal)
@@ -290,6 +295,11 @@ pub(super) struct GroupInviteUi {
     tap: super::chat_emoticons::VisibleTap,
 }
 const GROUP_INVITE_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn group_preview_expiry_delay(expires: u32, now: u64) -> Option<std::time::Duration> {
+    let remaining = u64::from(expires).checked_sub(now)?;
+    (now != 0 && remaining != 0).then(|| std::time::Duration::from_secs(remaining))
+}
 
 impl GroupInviteUi {
     fn key(_in_game: bool) -> Id { Id::unique("bp-group-invite-ui") }
@@ -379,6 +389,12 @@ impl GroupInviteUi {
                 }
                 _ => {}
             }
+            if let GroupReviewPhase::Preview(info, _) = &review.phase
+                && let Some(delay) = group_preview_expiry_delay(info.expires, super::now_unix())
+            {
+                // Make an idle review repaint at expiry, not only on the next input.
+                ui.ctx().request_repaint_after(delay);
+            }
             this.review = Some(review);
         }
         this
@@ -412,7 +428,7 @@ impl GroupInviteUi {
         ticket.matches_preview(info, now)
             && state.chat_groups.get(&info.group_id).is_none_or(|g| {
                 let perms = g.effective_permissions(model::steam_id_to_account(state.steam_id));
-                g.id == info.group_id && g.channel(info.chat_id).is_some_and(|c| !c.voice_allowed)
+                group_text_channel(g, info.group_id, info.chat_id)
                     && (perms.can_chat || perms.can_view_history)
             })
     }
@@ -420,7 +436,7 @@ impl GroupInviteUi {
     fn open_member(state: &client::State, info: &model::GroupInviteInfo) -> bool {
         state.chat_groups.get(&info.group_id).is_some_and(|g| {
             let perms = g.effective_permissions(model::steam_id_to_account(state.steam_id));
-            g.id == info.group_id && g.channel(info.chat_id).is_some_and(|c| !c.voice_allowed)
+            group_text_channel(g, info.group_id, info.chat_id)
                 && (perms.can_chat || perms.can_view_history)
         })
     }
@@ -662,11 +678,23 @@ impl ManageForm {
         Id::unique(("bp-group-manage", self.login, self.place, self.visit, self.kind, tag, value))
     }
     fn stable(&mut self, key: Id, frame: u64, focus: bool, hit: bool) -> bool {
-        let ready = self.armed.is_some_and(|(id, at)| id == key && at < frame);
-        if focus && !hit && !ready && self.armed.is_none_or(|(id,_)|id != key) {
-            self.armed = Some((key,frame));
+        if !focus {
+            // A clipped row can retain logical focus; it no longer owns a
+            // confirmation. Other rows laid out in this pass do not clear it.
+            if self.armed.is_some_and(|(armed, _)| armed == key) {
+                self.armed = None;
+            }
+            return false;
         }
-        focus && hit && ready && frame > self.first
+        if !hit {
+            self.armed = Some((key, frame));
+            return false;
+        }
+        let ready = self.armed.is_some_and(|(id, at)| {
+            id == key && at.checked_add(1) == Some(frame)
+        });
+        self.armed = None;
+        ready && frame > self.first
     }
     fn reset(&mut self, frame: u64) {
         self.first = frame;
@@ -892,6 +920,7 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
         }
     }
     let Some(mut form)=state.form.take() else {return (y,false);};
+    if !active { form.armed = None; }
     form.poll(ui.ctx(),frame);
     manage_note(ui,f,left,&mut y,width,s,kind_label(form.kind));
     let permitted = login == Some(form.login) && manage_permitted(&f.app.state,form.login,form.kind);
@@ -988,7 +1017,14 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                 }
                 let back=form.key("edit",0);
                 let (focus,hit)=manage_row(bp,ui,f,back,left,&mut y,width,s,t!("Edit"),None,active);
-                if form.stable(back,frame,focus,hit)&&!bp.focus.moved{form.phase=ManagePhase::Edit;form.reset(frame);}
+                if form.stable(back,frame,focus,hit) && !bp.focus.moved {
+                    form.phase = ManagePhase::Edit;
+                    form.reset(frame);
+                    let opener = form.key("review", 0);
+                    bp.focus.current = Some(opener);
+                    bp.preferred = Some(opener);
+                    ui.ctx().request_repaint();
+                }
             }
             ManagePhase::Pending(..)=>manage_note(ui,f,left,&mut y,width,s,t!("Request pending")),
             ManagePhase::Result(intent,outcome)=>{
@@ -1006,7 +1042,8 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                     }
                     ManageOutcome::VoiceCreated(gid,cid)=>{
                         let channel=f.app.state.chat_groups.get(&gid).filter(|g|g.id==gid)
-                            .and_then(|g|g.channel(cid)).filter(|c|c.voice_allowed);
+                            .and_then(|g|super::group_voice::unique_channel(g,cid))
+                            .filter(|c|c.voice_allowed);
                         manage_note(ui,f,left,&mut y,width,s,&format!("{} #{} · {} #{} · {}",
                             t!("Group"),gid,t!("Voice channel"),cid,
                             channel.map(|c|super::chat_history::sanitize_display_text(&c.name)).unwrap_or_else(||t!("Refresh groups").into())));
@@ -1821,6 +1858,63 @@ mod tests {
         assert_eq!(group_ui.presented, Some((via, 1)));
         group_ui.bind_view((origin, false, 5));
         assert!(group_ui.presented.is_none() && group_ui.frame.is_none());
+    }
+
+    #[test]
+    fn w43_group_invite_requires_unique_text_room_and_repaints_at_expiry() {
+        let (mut state, login, tickets) = group_ticket_fixture();
+        let ticket = &tickets[0];
+        let info = model::GroupInviteInfo {
+            key: ticket.reference.key(), group_id: 5, chat_id: 6, name: "same name".into(),
+            avatar_url: None, member_count: 1, banned: false, kick_expires: 0,
+            expires: 20, already_member: true,
+        };
+        state.chat_groups.insert(5, model::ChatGroup {
+            id: 5, my_rank: 50, rooms: vec![model::ChatRoomChannel {
+                id: 6, name: "same name".into(), ..Default::default()
+            }], ..Default::default()
+        });
+        assert!(ticket.live(&state, Some(login)));
+        assert!(GroupInviteUi::info_is_current(&state, ticket, &info, 19));
+        assert!(GroupInviteUi::open_member(&state, &info));
+        assert_eq!(group_preview_expiry_delay(20, 19), Some(std::time::Duration::from_secs(1)));
+        assert_eq!(group_preview_expiry_delay(20, 20), None);
+        assert_eq!(group_preview_expiry_delay(0, 19), None);
+        assert_eq!(group_preview_expiry_delay(20, 0), None);
+        assert!(!GroupInviteUi::info_is_current(&state, ticket, &info, 20));
+
+        state.chat_groups.get_mut(&5).unwrap().rooms.push(model::ChatRoomChannel {
+            id: 6, voice_allowed: true, name: "same name".into(), ..Default::default()
+        });
+        assert!(!GroupInviteUi::info_is_current(&state, ticket, &info, 19));
+        assert!(!GroupInviteUi::open_member(&state, &info));
+        state.chat_groups.get_mut(&3).unwrap().rooms.push(model::ChatRoomChannel {
+            id: 4, ..Default::default()
+        });
+        assert!(!ticket.live(&state, Some(login)));
+    }
+
+    #[test]
+    fn w43_group_management_requires_visible_focus_again_after_clipping() {
+        let (_, login, _) = group_ticket_fixture();
+        let mut form = ManageForm {
+            kind: ManageKind::Voice(3), login, place: GroupManagePlace::Voice(3), visit: 5,
+            name: "fixture".into(), selected: vec![], page: 0, keyboard: false, phase: ManagePhase::Edit,
+            first: 1, armed: None, return_focus: Id::unique("fixture-entry"), status: None,
+            refreshed_unknown: false,
+        };
+        let key = form.key("confirm", 42);
+        let other = form.key("edit", 0);
+        assert!(!form.stable(key, 2, true, false));
+        assert!(!form.stable(other, 2, false, false));
+        assert_eq!(form.armed, Some((key, 2)));
+        assert!(!form.stable(key, 3, false, false));
+        assert!(!form.stable(key, 4, true, true));
+        assert!(!form.stable(key, 5, true, false));
+        assert!(form.stable(key, 6, true, true));
+        assert!(!form.stable(key, 6, true, true));
+        assert!(!form.stable(key, 7, true, false));
+        assert!(!form.stable(key, 9, true, true));
     }
 
     #[test]

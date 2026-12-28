@@ -2676,13 +2676,103 @@ pub(super) fn cards_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
 // Profile Reviews Subpage (`Page::ProfileReviews(SteamId)`)
 // ============================================================================
 
+struct ProfileReviewText {
+    origin: egui::Pos2,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+impl ProfileReviewText {
+    fn bottom(&self) -> f32 {
+        self.origin.y + self.galley.size().y
+    }
+
+    fn paint(self, p: &egui::Painter, text: &str, color: Color32) {
+        paint::line_galley(p, self.origin, Align2::LEFT_TOP, text, self.galley, color);
+    }
+}
+
+fn profile_review_text(
+    p: &egui::Painter, origin: egui::Pos2, width: f32, text: &str,
+    font: egui::FontId, color: Color32, rows: usize,
+) -> Option<ProfileReviewText> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
+    job.wrap.max_rows = rows;
+    job.wrap.overflow_character = Some('…');
+    Some(ProfileReviewText { origin, galley: p.layout_job(job) })
+}
+
+struct ProfileReviewCardLayout {
+    rect: Rect,
+    art: Rect,
+    text: [Option<ProfileReviewText>; 4],
+}
+
+// The measured galleys are also what gets painted. The preview retains its six
+// line cap, but small screens and long Unicode markup don't allocate height by
+// byte count or let the next card/helpful footnote overwrite those lines.
+fn profile_review_card_layout(
+    p: &egui::Painter, top: egui::Pos2, width: f32, s: f32,
+    copy: [&str; 4], colors: [Color32; 4],
+) -> ProfileReviewCardLayout {
+    let pad = (20.0 * s).min(width * 0.15);
+    let inner = (width - 2.0 * pad).max(1.0);
+    let left = top.x + pad;
+    let gap = 14.0 * s;
+    let art_w = (180.0 * s).min(inner);
+    let art = Rect::from_min_size(pos2(left, top.y + pad), vec2(art_w, art_w * (76.0 / 180.0)));
+    let stacked = inner < 392.0 * s;
+    let (title_x, title_top, title_width) = if stacked {
+        (left, art.bottom() + gap, inner)
+    } else {
+        (art.right() + gap, art.top(), inner - art_w - gap)
+    };
+    let [title, meta, body, helpful] = copy;
+    let title_line = profile_review_text(p, pos2(title_x, title_top), title_width, title,
+        w::font_bold(20.5 * s), colors[0], 2);
+    let meta_top = title_line.as_ref().map_or(title_top, |line| line.bottom() + 5.0 * s);
+    let meta_line = profile_review_text(p, pos2(title_x, meta_top), title_width, meta,
+        w::font(16.0 * s), colors[1], 2);
+    let top_end = art.bottom().max(meta_line.as_ref().map_or_else(
+        || title_line.as_ref().map_or(title_top, ProfileReviewText::bottom),
+        ProfileReviewText::bottom,
+    ));
+    let body_line = profile_review_text(p, pos2(left, top_end + gap), inner, body,
+        w::font(17.5 * s), colors[2], 6);
+    let helpful_top = body_line.as_ref().map_or(top_end, ProfileReviewText::bottom) + gap;
+    let helpful_line = profile_review_text(p, pos2(left, helpful_top), inner, helpful,
+        w::font(14.5 * s), colors[3], 2);
+    let bottom = helpful_line.as_ref().map_or_else(
+        || body_line.as_ref().map_or(top_end, ProfileReviewText::bottom),
+        ProfileReviewText::bottom,
+    );
+    ProfileReviewCardLayout {
+        rect: Rect::from_min_max(top, pos2(top.x + width, bottom + pad)),
+        art,
+        text: [title_line, meta_line, body_line, helpful_line],
+    }
+}
+
+// A row activates a game route, not its current array index. Keep duplicate
+// same-game previews distinguishable, while a changed app can't claim old A.
+fn profile_review_row_id(owner: SteamId, page: u32, app: AppId, occurrence: usize) -> Id {
+    Id::unique(("bp-prof-rev", owner, page, app, occurrence))
+}
+
+fn first_profile_review_row(owner: SteamId, page: u32, reviews: &model::UserReviews) -> Option<Id> {
+    reviews.items.first().map(|r| profile_review_row_id(owner, page, r.app_id, 0))
+}
+
 pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, raw_id: SteamId) -> f32 {
     let id = if raw_id == 0 { f.app.state.steam_id } else { raw_id };
     let s = f.s;
     let steam_skin = is_steam_skin(ui.ctx());
     let skin_t = steam_skin.then(|| super::steam_skin_modals::steam_surface_theme(&f.t));
-    let left = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).min(1380.0 * s);
+    let inset = f.pad.min(f.view.width() * 0.22).max(0.0);
+    let left = f.view.left() + inset;
+    let width = (f.view.width() - 2.0 * inset).min(1380.0 * s).max(1.0);
     let mut y = top + 24.0 * s;
 
     if id == 0 {
@@ -2739,47 +2829,44 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         return y - top + 340.0 * s;
     }
 
-    bp.preferred = Some(Id::unique(("bp-prof-rev", id, page, 0usize)));
+    bp.preferred = first_profile_review_row(id, page, &reviews);
     let card_rad = surface_radius(14.0, steam_skin, s);
     let img_rad = surface_radius(8.0, steam_skin, s);
-    for (i, r) in reviews.items.iter().enumerate() {
-        let body_lines = if r.text.is_empty() { 0 } else { ((r.text.len() as f32 / 86.0).ceil() as usize).clamp(1, 6) };
-        let card_h = (118.0 + body_lines as f32 * 25.0 + if r.helpful.is_empty() { 0.0 } else { 26.0 }) * s;
-        let card = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
-        let hit = bp.focus.item(ui, Id::unique(("bp-prof-rev", id, page, i)), card, ui.clip_rect(), Place::Page);
+    let mut occurrences = HashMap::<AppId, usize>::new();
+    for r in &reviews.items {
+        let count = occurrences.entry(r.app_id).or_default();
+        let row_id = profile_review_row_id(id, page, r.app_id, *count);
+        *count += 1;
+        let pt = skin_t.as_ref().unwrap_or(&f.t);
+        let (icon, verdict, color) = if r.recommended {
+            (icons::THUMBS_UP, t!("Recommended|review"), pt.online)
+        } else {
+            (icons::THUMBS_DOWN, t!("Not Recommended"), pt.danger)
+        };
+        let head = match f.app.state.app_name(r.app_id) {
+            Some(gname) => format!("{icon}  {verdict}  ·  {gname}"),
+            None => format!("{icon}  {verdict}"),
+        };
+        let meta = [r.hours.as_str(), r.posted.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
+        let copy = [head.as_str(), meta.as_str(), r.text.as_str(), r.helpful.as_str()];
+        let colors = [color, pt.text_dim, pt.text, pt.text_faint];
+        let layout = profile_review_card_layout(ui.painter(), pos2(left, y), width, s, copy, colors);
+        let card = layout.rect;
+        let hit = bp.focus.item(ui, row_id, card, ui.clip_rect(), Place::Page);
         if card.intersects(ui.clip_rect()) {
-            let pt = skin_t.as_ref().unwrap_or(&f.t);
             ui.painter().rect_filled(card, paint::radius(card_rad), surface_row_fill(&f.t, steam_skin, 0.82, hit.glow));
             if steam_skin {
                 ui.painter().rect_stroke(card, paint::radius(card_rad), surface_border(true, 0), egui::StrokeKind::Inside);
             }
-            let img = Rect::from_min_size(card.min + vec2(18.0 * s, 18.0 * s), vec2(180.0 * s, 76.0 * s));
             let art_url = r.capsule.clone().unwrap_or_else(|| art::header(r.app_id));
-            if !w::paint_cover(ui, img, &art_url, paint::radius(img_rad)) {
-                paint::skeleton(ui, pt, img, paint::radius(img_rad));
+            if !w::paint_cover(ui, layout.art, &art_url, paint::radius(img_rad)) {
+                paint::skeleton(ui, pt, layout.art, paint::radius(img_rad));
             }
-            let tx = img.right() + 20.0 * s;
-            let tw = (card.right() - tx - 22.0 * s).max(100.0);
-            let (icon, verdict, col) = if r.recommended {
-                (icons::THUMBS_UP, t!("Recommended|review"), pt.online)
-            } else {
-                (icons::THUMBS_DOWN, t!("Not Recommended"), pt.danger)
-            };
-            let p = ui.painter();
-            let head = match f.app.state.app_name(r.app_id) {
-                Some(gname) => format!("{icon}  {verdict}  ·  {gname}"),
-                None => format!("{icon}  {verdict}"),
-            };
-            paint::line(p, pos2(tx, card.top() + 20.0 * s), Align2::LEFT_TOP, &head, w::font_bold(20.5 * s), col, tw);
-            let meta = [r.hours.as_str(), r.posted.as_str()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
-            if !meta.is_empty() {
-                paint::line(p, pos2(tx, card.top() + 52.0 * s), Align2::LEFT_TOP, &meta, w::font(16.0 * s), pt.text_dim, tw);
-            }
-            if !r.text.is_empty() {
-                paint::wrapped(p, pos2(card.left() + 20.0 * s, img.bottom() + 14.0 * s), &r.text, w::font(17.5 * s), pt.text, width - 40.0 * s, 6);
-            }
-            if !r.helpful.is_empty() {
-                paint::line(p, pos2(card.left() + 20.0 * s, card.bottom() - 14.0 * s), Align2::LEFT_BOTTOM, &r.helpful, w::font(14.5 * s), pt.text_faint, width - 40.0 * s);
+            let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(card));
+            for ((line, text), ink) in layout.text.into_iter().zip(copy).zip(colors) {
+                if let Some(line) = line {
+                    line.paint(&p, text, ink);
+                }
             }
         }
         if hit.focused {
@@ -2788,7 +2875,7 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         if hit.activated {
             open_game(bp, f, r.app_id);
         }
-        y += card_h + 16.0 * s;
+        y = card.bottom() + 16.0 * s;
     }
 
     let pages = reviews.total.div_ceil(REVIEWS_PER_PAGE).max(1);
@@ -2802,8 +2889,11 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             let (r, hit) = profile_button(bp, ui, f, prev_id, pos2(bx, y), 0.0, Some(icons::CARET_LEFT), t!("Previous"), Kind::Secondary);
             if hit.activated && (online || f.app.state.reviews.contains_key(&(id, page - 1))) {
                 let target_page = page - 1;
+                let target_first = f.app.state.reviews.get(&(id, target_page))
+                    .and_then(|result| result.as_ref().ok())
+                    .and_then(|target| first_profile_review_row(id, target_page, target))
+                    .unwrap_or(prev_id);
                 bp.profile.review_page = target_page;
-                let target_first = Id::unique(("bp-prof-rev", id, target_page, 0usize));
                 set_focus(bp, boundary_pagination_focus(prev_id, next_id, target_first, target_page, pages, true));
             }
             bx = r.right() + 16.0 * s;
@@ -2817,8 +2907,11 @@ pub(super) fn reviews_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
             let (_, hit) = profile_button(bp, ui, f, next_id, pos2(bx, y), 0.0, Some(icons::CARET_RIGHT), t!("Next"), Kind::Secondary);
             if hit.activated && (online || f.app.state.reviews.contains_key(&(id, page + 1))) {
                 let target_page = page + 1;
+                let target_first = f.app.state.reviews.get(&(id, target_page))
+                    .and_then(|result| result.as_ref().ok())
+                    .and_then(|target| first_profile_review_row(id, target_page, target))
+                    .unwrap_or(next_id);
                 bp.profile.review_page = target_page;
-                let target_first = Id::unique(("bp-prof-rev", id, target_page, 0usize));
                 set_focus(bp, boundary_pagination_focus(prev_id, next_id, target_first, target_page, pages, false));
             }
         }
@@ -4169,6 +4262,49 @@ fn paint_profile_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w43_profile_review_cards_measure_wrapping_and_keep_all_lanes_inside() {
+        let ctx = egui::Context::default();
+        let title = "Recommended · Longer game title with several parts";
+        let body = "这是离线示例。 This preview has multiple lines and should not touch its footnote. ".repeat(7);
+        let copy = [title, "Posted at the time · 1,000 hours on record", body.as_str(), "63 people found this helpful"];
+        let colors = [Color32::WHITE; 4];
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for scale in [1.0, 1.5] {
+                for width in [240.0, 940.0] {
+                    let g = profile_review_card_layout(ui.painter(), pos2(20.0, 30.0), width, scale, copy, colors);
+                    let [heading, meta, body, helpful] = g.text.each_ref().map(|line| line.as_ref().unwrap());
+                    assert_eq!(g.rect.width(), width);
+                    assert!(g.rect.contains_rect(g.art));
+                    for line in [heading, meta, body, helpful] {
+                        assert!(g.rect.expand(0.1).contains_rect(Rect::from_min_size(line.origin, line.galley.size())));
+                    }
+                    assert!(meta.origin.y >= heading.bottom());
+                    assert!(body.origin.y >= g.art.bottom().max(meta.bottom()));
+                    assert!(helpful.origin.y >= body.bottom());
+                    assert!(body.galley.rows.len() > 1 && body.galley.rows.len() <= 6);
+                    if width == 240.0 {
+                        assert!(heading.origin.y > g.art.bottom());
+                    } else {
+                        assert!(heading.origin.x > g.art.right());
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn w43_profile_review_focus_follows_game_not_page_index() {
+        let review = |app_id| model::UserReview { app_id, ..Default::default() };
+        let first = model::UserReviews { items: vec![review(42), review(44)], total: 2 };
+        let reordered = model::UserReviews { items: vec![review(44), review(42)], total: 2 };
+        let anchor = first_profile_review_row(7, 1, &first).unwrap();
+        assert_ne!(first_profile_review_row(7, 1, &reordered), Some(anchor));
+        assert_eq!(profile_review_row_id(7, 1, reordered.items[1].app_id, 0), anchor);
+        assert_ne!(profile_review_row_id(7, 1, 42, 1), anchor);
+        assert_ne!(profile_review_row_id(8, 1, 42, 0), anchor);
+    }
 
     #[test]
     fn w26_card_reads_throttle_exact_subject_app_foil_and_do_not_fetch_on_cache_hit() {

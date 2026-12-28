@@ -137,6 +137,7 @@ pub(crate) fn paint_background_glass_blur(
 
 /// Samples only the exposed launcher to the left of the right QAM drawer using
 /// the unified `<BackgroundGlass>` blur helper (`QAM_BLUR_SIGMA_CSS_PX = 6.0 CSS px`).
+#[cfg(test)]
 pub(crate) fn paint_launcher_qam_underlay(
     painter: &Painter,
     bounds: Rect,
@@ -148,11 +149,15 @@ pub(crate) fn paint_launcher_qam_underlay(
     if !bounds.is_finite() || !panel_left.is_finite() {
         return;
     }
-    let exposed = Rect::from_min_max(
+    let exposed = launcher_qam_exposed(bounds, panel_left);
+    paint_background_glass_blur(painter, exposed, QAM_BLUR_SIGMA_CSS_PX, scale, extent, callback);
+}
+
+fn launcher_qam_exposed(bounds: Rect, panel_left: f32) -> Rect {
+    Rect::from_min_max(
         bounds.min,
         egui::pos2(panel_left.min(bounds.right()), bounds.bottom()),
-    );
-    paint_background_glass_blur(painter, exposed, QAM_BLUR_SIGMA_CSS_PX, scale, extent, callback);
+    )
 }
 
 /// Unified outer `<BackgroundGlass>` launcher QAM backdrop (`sp.js` Mod 13434 / 70240)
@@ -167,6 +172,43 @@ pub(crate) fn paint_launcher_qam_backdrop(
     extent: f32,
     callback: impl FnOnce(BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
 ) {
+    let mut callback = Some(callback);
+    paint_launcher_qam_backdrop_with_footer(
+        painter, bounds, panel_left, Rect::NOTHING, scale, extent,
+        |_, blur| callback.take().and_then(|callback| callback(blur)),
+    );
+}
+
+/// Only a full-width launcher aperture on the same root can leave the global
+/// translucent footer below it. Never infer a footer from a cropped child.
+pub(crate) fn launcher_qam_footer_band(bounds: Rect, root: Rect, clip: Rect) -> Rect {
+    if !bounds.is_finite() || !bounds.is_positive() || !root.is_finite()
+        || !root.is_positive() || bounds.left() != root.left() || bounds.right() != root.right()
+        || bounds.top() < root.top()
+    {
+        return Rect::NOTHING;
+    }
+    let band = background_glass_footer_band(bounds, root);
+    if band.is_positive() && band.intersect(clip) == band {
+        band
+    } else {
+        Rect::NOTHING
+    }
+}
+
+/// The optional footer is disjoint from the exposed body. Submit both blur
+/// markers before either veil so Glow can source both from the same pre-glass
+/// root, including the shared Gaussian halo. Dim-only fallback follows the
+/// exact same geometry when the callback is unavailable.
+pub(crate) fn paint_launcher_qam_backdrop_with_footer(
+    painter: &Painter,
+    bounds: Rect,
+    panel_left: f32,
+    footer: Rect,
+    scale: f32,
+    extent: f32,
+    mut callback: impl FnMut(Rect, BackdropBlur) -> Option<Arc<dyn Any + Send + Sync>>,
+) {
     if !bounds.is_finite() || !panel_left.is_finite() || !extent.is_finite() {
         return;
     }
@@ -174,18 +216,14 @@ pub(crate) fn paint_launcher_qam_backdrop(
     if e <= 0.0 {
         return;
     }
-    paint_launcher_qam_underlay(painter, bounds, panel_left, scale, e, callback);
-    let exposed = Rect::from_min_max(
-        bounds.min,
-        egui::pos2(panel_left.min(bounds.right()), bounds.bottom()),
-    )
-    .intersect(painter.clip_rect());
-    if exposed.is_positive() {
-        painter.with_clip_rect(exposed).rect_filled(
-            exposed,
-            0.0,
-            Color32::from_black_alpha((255.0 * QAM_BACKDROP_DIM * e).round() as u8),
-        );
+    let body = launcher_qam_exposed(bounds, panel_left);
+    for region in [body, footer] {
+        let rect = region.intersect(painter.clip_rect());
+        paint_background_glass_blur(painter, rect, QAM_BLUR_SIGMA_CSS_PX, scale, e,
+            |blur| callback(rect, blur));
+    }
+    for region in [body, footer] {
+        paint_background_glass_footer_dim(painter, region, QAM_BACKDROP_DIM, e);
     }
 }
 
@@ -705,6 +743,18 @@ fn qam_backdrop_helper_preserves_qa113_sigma_and_emits_blur_before_dim_veil() {
     let cb_idx = out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Callback(c) if c.rect == exposed)).unwrap();
     let dim_idx = out.shapes.iter().position(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == exposed && r.fill == Color32::from_black_alpha(179))).unwrap();
     assert!(cb_idx < dim_idx, "Gaussian blur must precede 0.70 dim veil");
+}
+
+#[test]
+fn launcher_qam_footer_requires_the_uncropped_root_aperture() {
+    let root = Rect::from_min_max(egui::pos2(9.0, 5.0), egui::pos2(209.0, 125.0));
+    let body = Rect::from_min_max(egui::pos2(9.0, 14.0), egui::pos2(209.0, 110.0));
+    let band = Rect::from_min_max(egui::pos2(9.0, 110.0), root.max);
+    assert_eq!(launcher_qam_footer_band(body, root, root), band);
+    assert!(!body.intersect(band).is_positive());
+    assert_eq!(launcher_qam_footer_band(body, root, body), Rect::NOTHING);
+    assert_eq!(launcher_qam_footer_band(body.shrink(1.0), root, root), Rect::NOTHING);
+    assert_eq!(launcher_qam_footer_band(root, root, root), Rect::NOTHING);
 }
 
 #[test]

@@ -536,12 +536,13 @@ pub(in crate::bigpicture) fn observe_pulse_tracks(
     command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
     only_pid: Option<u32>,
 ) -> Option<Vec<AppAudioStream>> {
-    Some(sample_pulse_tracks(command, only_pid)?.streams)
+    Some(sample_pulse_tracks(command, only_pid, false)?.streams)
 }
 
 fn sample_pulse_tracks(
     command: &mut impl FnMut(&str, &[&str]) -> Option<String>,
     only_pid: Option<u32>,
+    confirm_inventory: bool,
 ) -> Option<PulseStreamSample> {
     let before = command("pactl", &["info"]).as_deref().and_then(server_cookie);
     let mut sample = parse_pulse_stream_sample(&command("pactl", &["list", "sink-inputs"])?);
@@ -565,12 +566,50 @@ fn sample_pulse_tracks(
             });
         }
     }
+    if confirm_inventory {
+        // Route and process probes can outlive the initial list. Re-read the
+        // native rows before admission/readback and use their current levels,
+        // never the old list's gain or mute. Passive mixer polling is unchanged.
+        let mut latest = parse_pulse_stream_sample(&command("pactl", &["list", "sink-inputs"])?);
+        retain_unchanged_track_owners(&sample.streams, &mut latest.streams);
+        sample = latest;
+    }
     if command("pactl", &["info"]).as_deref().and_then(server_cookie) != Some(cookie) {
         for receipt in sample.streams.iter_mut().filter_map(|s| s.pulse_receipt.as_mut()) {
             receipt.track_owner = None;
         }
     }
     Some(sample)
+}
+
+/// Attach the probes only to the same unambiguous row in both inventories.
+fn retain_unchanged_track_owners(earlier: &[AppAudioStream], latest: &mut [AppAudioStream]) {
+    let mut by_id: BTreeMap<u32, Option<&AppAudioStream>> = BTreeMap::new();
+    for row in earlier {
+        if let Some(id) = numeric_id(&row.stream_id) {
+            by_id.entry(id).and_modify(|prior| *prior = None).or_insert(Some(row));
+        }
+    }
+    for row in latest {
+        let owner = (|| {
+            let prior = by_id.get(&numeric_id(&row.stream_id)?)?.as_ref()?;
+            let prior_receipt = prior.pulse_receipt?;
+            let observed = row.pulse_receipt?;
+            let identity = PulseStreamReceipt { track_owner: None, ..prior_receipt };
+            if prior.stream_id != row.stream_id
+                || prior.app_id != row.app_id
+                || prior.app_name != row.app_name
+                || prior.binary_name != row.binary_name
+                || !identity.same_track(observed)
+            {
+                return None;
+            }
+            prior_receipt.track_owner
+        })();
+        if let Some(receipt) = row.pulse_receipt.as_mut() {
+            receipt.track_owner = owner;
+        }
+    }
 }
 
 /// The same runner is used by the worker and fake command sink. Pulse CLI
@@ -590,7 +629,7 @@ pub(in crate::bigpicture) fn execute_pulse(
             return command("pactl", &["list", "sink-inputs"])
                 .as_deref().map(parse_pulse_stream_sample);
         }
-        sample_pulse_tracks(command, intent.binding.receipt.process_pid)
+        sample_pulse_tracks(command, intent.binding.receipt.process_pid, true)
     }
     fn publication(owner: Option<AudioScope>, streams: &[AppAudioStream]) -> Publication<'_> {
         Publication { backend: StreamBackend::ObservedPulseSinkInput, owner, streams }
@@ -2390,6 +2429,93 @@ mod tests {
     }
 
 
+    #[test]
+    fn w43_fresh_inventory_cannot_write_a_reused_or_rerouted_track() {
+        let picked = w15_stream(41, 74, 19, Some(38), "no");
+        let twin = w15_stream(42, 75, 19, Some(62), "no");
+        let old = format!("{picked}{twin}");
+        let intent = w15_intent(&old, TrackChange::Volume(45));
+        let moved = picked.replace("Sink: 9\n", "Sink: 10\n");
+        let renamed = picked.replace("\"Twin\"", "\"Renamed\"");
+        let recycled = w15_stream(41, 81, 19, Some(38), "no");
+        let reused = twin.replacen("Input #42", "Input #41", 1);
+        let new_index = picked.replacen("Input #41", "Input #43", 1);
+        let sinks = format!("{W15_SINK}Sink #10\nProperties:\nobject.serial = \"501\"\n");
+
+        for (label, refreshed) in [
+            ("Bluetooth fallback", Some(format!("{moved}{twin}"))),
+            ("old label replaced", Some(format!("{renamed}{twin}"))),
+            ("recycled id", Some(format!("{recycled}{twin}"))),
+            ("twin takes old id", Some(format!("{new_index}{reused}"))),
+            ("delayed list failed", None),
+        ] {
+            let mut reads = 0;
+            let mut writes = 0;
+            assert!(!execute_pulse(&intent, 80, || true, |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(sinks.clone()),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+                ("pactl", ["list", "sink-inputs"]) => {
+                    reads += 1;
+                    match reads {
+                        1 => Some(old.clone()),
+                        2 => refreshed.clone(),
+                        _ => panic!("unexpected retry after {label}"),
+                    }
+                }
+                ("pactl", ["set-sink-input-volume", ..]) => {
+                    writes += 1;
+                    None
+                }
+                _ => panic!("unexpected fake call {tool} {args:?}"),
+            }), "{label}");
+            assert_eq!((reads, writes), (2, 0), "{label}");
+        }
+    }
+
+    #[test]
+    fn w43_mute_readback_never_uses_a_retired_same_game_input() {
+        let twin = w15_stream(42, 75, 19, Some(62), "no");
+        let unmuted = format!("{}{twin}", w15_stream(41, 74, 19, Some(38), "no"));
+        let muted = format!("{}{twin}", w15_stream(41, 74, 19, Some(38), "yes"));
+        let recycled = format!("{}{twin}", w15_stream(41, 81, 19, Some(38), "yes"));
+        let intent = w15_intent(&unmuted, TrackChange::Mute { was: false, set: true });
+
+        for (last, parked, success) in [(&muted, false, true), (&recycled, false, false), (&muted, true, false)] {
+            let queued = intent.clone();
+            // Each case gets its own visit; closing the drawer after the real
+            // simulated write stops the old callback without unmuting a track.
+            let visit = Arc::new(AtomicBool::new(true));
+            let queued = Intent { visit: Arc::clone(&visit), ..queued };
+            let mut reads = 0;
+            let mut writes = 0;
+            let accepted = execute_pulse(&queued, 80, || true, |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
+                ("pactl", ["list", "sink-inputs"]) => {
+                    reads += 1;
+                    Some(match reads {
+                        1 | 2 => unmuted.clone(),
+                        3 => {
+                            if parked { visit.store(false, Ordering::Release); }
+                            muted.clone()
+                        }
+                        4 => last.to_string(),
+                        _ => panic!("unexpected readback retry"),
+                    })
+                }
+                ("pactl", ["set-sink-input-mute", "41", "1"]) => {
+                    assert_eq!(reads, 2);
+                    writes += 1;
+                    Some(String::new())
+                }
+                _ => panic!("unexpected fake call {tool} {args:?}"),
+            });
+            assert_eq!((accepted, reads, writes), (success, 4, 1));
+        }
+    }
+
     fn w36_stereo(serial: u64, left: u32, right: u32) -> String {
         let percent = |gain: u32| (u64::from(gain) * 100 + 32768) / 65536;
         w15_stream(41, serial, 19, None, "no").replace(
@@ -2417,13 +2543,13 @@ mod tests {
         assert_eq!(observed(&unmapped), None);
 
         for (before, after, request, cap, expected_native, expected_reads, success) in [
-            (&input, Some(&exact), 60, 100, Some(("19661", "58983")), 2, true),
-            (&input, Some(&flat), 60, 100, Some(("19661", "58983")), 2, false),
-            (&input, Some(&reordered), 60, 100, Some(("19661", "58983")), 2, false),
-            (&input, Some(&capped), 100, 80, Some(("17476", "52428")), 2, true),
-            (&input, Some(&capped_one_unit_off), 100, 80, Some(("17476", "52428")), 2, false),
-            (&input, None, 60, 100, Some(("19661", "58983")), 1, false),
-            (&unmapped, Some(&exact), 60, 100, None, 1, false),
+            (&input, Some(&exact), 60, 100, Some(("19661", "58983")), 4, true),
+            (&input, Some(&flat), 60, 100, Some(("19661", "58983")), 4, false),
+            (&input, Some(&reordered), 60, 100, Some(("19661", "58983")), 4, false),
+            (&input, Some(&capped), 100, 80, Some(("17476", "52428")), 4, true),
+            (&input, Some(&capped_one_unit_off), 100, 80, Some(("17476", "52428")), 4, false),
+            (&input, None, 60, 100, Some(("19661", "58983")), 2, false),
+            (&unmapped, Some(&exact), 60, 100, None, 2, false),
         ] {
             let intent = w15_intent(&input, TrackChange::Volume(request));
             let mut reads = 0;
@@ -2434,7 +2560,7 @@ mod tests {
                 ("/usr/bin/cat", ["/proc/19/stat"]) => Some(w15_start(19, 732)),
                 ("pactl", ["list", "sink-inputs"]) => {
                     reads += 1;
-                    if reads == 1 { Some(before.to_string()) } else { after.cloned() }
+                    if writes == 0 { Some(before.to_string()) } else { after.cloned() }
                 }
                 ("pactl", ["set-sink-input-volume", "41", left, right]) => {
                     writes += 1;
