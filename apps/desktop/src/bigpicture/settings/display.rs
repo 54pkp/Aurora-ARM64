@@ -1133,6 +1133,27 @@ mod w09_st04_scale_tests {
     }
 
     #[test]
+    fn w19_settings_preview_never_reuses_an_edit_after_its_saved_baseline_changes() {
+        let original = ViewScalePreference::Manual(1.3);
+        let draft = SettingsScalePreview {
+            section: INTERFACE,
+            frame: 11,
+            edit: ScaleEdit::View { expected: original, next: ViewScalePreference::Manual(1.0) },
+        };
+        assert!(draft.matches_saved(125, Some(original)));
+        assert!(!draft.matches_saved(125, Some(ViewScalePreference::Auto { restore: 1.3 })));
+        assert!(!draft.matches_saved(125, None));
+
+        let text = SettingsScalePreview {
+            section: ACCESSIBILITY,
+            frame: 11,
+            edit: ScaleEdit::Text { expected: 125, next: 150 },
+        };
+        assert!(text.matches_saved(125, Some(original)));
+        assert!(!text.matches_saved(130, Some(original)));
+    }
+
+    #[test]
     fn w14_text_scale_real_choices_do_not_include_the_legacy_readback() {
         for (i, expected) in [100, 110, 120, 130, 140, 150].into_iter().enumerate() {
             assert_eq!(next_text_scale_pct(125, ChoiceChange::Pick(i)), Some(expected));
@@ -1746,18 +1767,25 @@ impl SettingsScalePreview {
         }
     }
 
+    pub(super) fn matches_saved(self, text: u8, view: Option<ViewScalePreference>) -> bool {
+        match self.edit {
+            ScaleEdit::Text { expected, .. } => expected == text,
+            ScaleEdit::View { expected, .. } => Some(expected) == view,
+        }
+    }
+
     fn is_current(self, section: usize, frame: u64) -> bool {
         self.section == section && frame.saturating_sub(self.frame) <= 1 && self.frame <= frame
     }
 }
 
-fn scale_preview_id() -> Id {
-    Id::unique("aurora-settings-scale-local-preview")
+fn scale_preview_id(ctx: &egui::Context) -> Id {
+    Id::new(("aurora-settings-scale-local-preview", ctx.viewport_id()))
 }
 
 pub(super) fn scale_preview(ctx: &egui::Context, section: usize) -> Option<SettingsScalePreview> {
     let frame = ctx.cumulative_frame_nr();
-    ctx.data(|d| d.get_temp::<SettingsScalePreview>(scale_preview_id()))
+    ctx.data(|d| d.get_temp::<SettingsScalePreview>(scale_preview_id(ctx)))
         .filter(|p| p.is_current(section, frame))
 }
 
@@ -1766,11 +1794,12 @@ pub(super) fn refresh_scale_preview(
 ) -> Option<SettingsScalePreview> {
     let frame = ctx.cumulative_frame_nr();
     let preview = if keep { scale_preview(ctx, section) } else { None };
+    let id = scale_preview_id(ctx);
     ctx.data_mut(|d| {
         if let Some(p) = preview {
-            d.insert_temp(scale_preview_id(), SettingsScalePreview { frame, ..p });
+            d.insert_temp(id, SettingsScalePreview { frame, ..p });
         } else {
-            d.remove::<SettingsScalePreview>(scale_preview_id());
+            d.remove::<SettingsScalePreview>(id);
         }
     });
     preview
@@ -1788,7 +1817,8 @@ fn stage_scale(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, edit: Sc
         refresh_scale_preview(ctx, section, false);
     } else {
         let preview = SettingsScalePreview { section, frame: ctx.cumulative_frame_nr(), edit };
-        ctx.data_mut(|d| d.insert_temp(scale_preview_id(), preview));
+        let id = scale_preview_id(ctx);
+        ctx.data_mut(|d| d.insert_temp(id, preview));
     }
     let row = Id::unique(("bp-set-row", section, key));
     bp.focus.redirect_direction(row);
@@ -1803,24 +1833,41 @@ pub(super) fn stage_view_scale(
     stage_scale(bp, f, ctx, ScaleEdit::View { expected, next }, "gen-scale");
 }
 
-pub(super) fn record_settings_page_scale(ctx: &egui::Context, page: f32, css_physical: f32) {
-    let frame = ctx.cumulative_frame_nr();
-    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora-settings-rendered-scale"), (frame, page, css_physical)));
+use super::super::steam_ui::settings_paint::SettingsPaintPass;
+
+type SettingsLayoutScale = (SettingsPaintPass, f32, Option<f32>);
+
+fn settings_layout_scale_id(ctx: &egui::Context) -> Id {
+    Id::new(("aurora-settings-layout-scale", ctx.viewport_id()))
 }
 
-fn same_frame_settings_scale(ctx: &egui::Context) -> Option<(u64, f32, f32)> {
-    let frame = ctx.cumulative_frame_nr();
-    ctx.data(|d| d.get_temp::<(u64, f32, f32)>(Id::unique("aurora-settings-rendered-scale")))
-        .filter(|(at, _, _)| *at == frame)
+/// The prospective numbers used by the row layout and Auto explanation are
+/// separate from the public readback, which is emitted only after painting.
+pub(super) fn record_settings_page_scale(ctx: &egui::Context, scale: Option<(f32, Option<f32>)>) {
+    let stamp = SettingsPaintPass::current(ctx);
+    let id = settings_layout_scale_id(ctx);
+    ctx.data_mut(|d| {
+        if let Some((page, css)) = scale {
+            d.insert_temp(id, (stamp, page, css));
+        } else {
+            d.remove::<SettingsLayoutScale>(id);
+        }
+    });
+}
+
+fn same_pass_settings_scale(ctx: &egui::Context) -> Option<SettingsLayoutScale> {
+    let stamp = SettingsPaintPass::current(ctx);
+    ctx.data(|d| d.get_temp::<SettingsLayoutScale>(settings_layout_scale_id(ctx)))
+        .filter(|(at, _, _)| *at == stamp)
 }
 
 pub(super) fn rendered_settings_scale(ctx: &egui::Context) -> Option<f32> {
-    same_frame_settings_scale(ctx).map(|(_, _, css_physical)| css_physical)
+    same_pass_settings_scale(ctx).and_then(|(_, _, css_physical)| css_physical)
         .filter(|scale| scale.is_finite() && *scale > 0.0)
 }
 
 pub(super) fn recorded_settings_page_scale(ctx: &egui::Context) -> Option<f32> {
-    same_frame_settings_scale(ctx).map(|(_, page, _)| page).filter(|scale| scale.is_finite() && *scale > 0.0)
+    same_pass_settings_scale(ctx).map(|(_, page, _)| page).filter(|scale| scale.is_finite() && *scale > 0.0)
 }
 
 pub(super) fn auto_view_scale_status(effective: Option<f32>, restore: f32) -> String {

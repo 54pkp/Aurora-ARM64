@@ -248,6 +248,9 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
             }
         }
         Group::Status => {
+            if let Some(ready) = selection.ready {
+                add(Id::unique("gap16-ready-to-play"), t!("Ready to Play"), ready, LibraryAction::ToggleReady);
+            }
             for scope in [
                 InstallScope::All,
                 InstallScope::InstalledLocal,
@@ -342,6 +345,13 @@ fn choices(group: Group, m: &LibraryModel, selection: &FilterValues) -> Vec<Choi
     }
     rows
 }
+#[cfg(test)]
+pub(super) fn ready_group_state(m: &LibraryModel, selection: &FilterValues) -> Option<(bool, LibraryAction)> {
+    let row = choices(Group::Status, m, selection).into_iter()
+        .find(|row| row.id == Id::unique("gap16-ready-to-play"))?;
+    Some((row.checked, row.action?))
+}
+
 #[cfg(test)]
 pub(super) fn scope_row_state(m: &LibraryModel, wanted: InstallScope) -> (bool, bool) {
     let row = choices(Group::Status, m, &FilterValues::from_model(m, None))
