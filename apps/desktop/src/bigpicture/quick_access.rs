@@ -1794,7 +1794,7 @@ impl NativeQamWindowScope {
         ctx.data_mut(|data| {
             let last = data.get_temp::<(Self, SteamRailTab)>(key)?;
             if current == Some(last.0) { Some(last.1) } else {
-                data.remove_temp::<(Self, SteamRailTab)>(key);
+                data.remove::<(Self, SteamRailTab)>(key);
                 None
             }
         })

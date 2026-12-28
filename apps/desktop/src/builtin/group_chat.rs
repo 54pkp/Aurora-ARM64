@@ -97,6 +97,14 @@ struct AttachmentVisit {
     generation: u64,
 }
 
+// egui stores the Debug form of the salt in debug builds. Keep the full
+// visit in Hash/Eq, but do not expose any conversation identifiers.
+impl std::fmt::Debug for AttachmentVisit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AttachmentVisit(REDACTED)")
+    }
+}
+
 enum AttachmentStage {
     Picker(ImagePicker),
     Preview { attachment: ChatAttachment, selected_frame: u64 },

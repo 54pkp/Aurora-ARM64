@@ -806,7 +806,12 @@ impl Panel {
             .flatten();
         let pending = control.pending_mixer;
         let ctx = rows.ui.ctx().clone();
-        if let Some(failed) = self.game_mixer_request.as_mut()
+        // Invalidate a held gesture before this frame can consume it, but
+        // only with the same published track and an explicit request receipt.
+        // An absent sample retires visibility through draw, not as failure.
+        if let (Some(latest), Some(failed)) = (publication, self.game_mixer_request.as_mut())
+            && self.app_volume.owns_receipt(&failed.target)
+            && failed.target.authorize(latest).is_some()
             && failed.take_failure(&bp.sys_status) {
             self.app_volume.cancel_receipt_gesture(&failed.target);
         }

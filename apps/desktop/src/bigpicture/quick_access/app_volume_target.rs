@@ -438,6 +438,10 @@ pub(in crate::bigpicture) struct Intent {
 }
 
 impl Intent {
+    fn track_id(&self) -> Id {
+        self.binding.row_id()
+    }
+
     #[cfg(test)]
     pub(super) fn receipt_fixture() -> Self {
         let stream = tests::stream("41", "Fixture", Some(42), 26);
@@ -758,6 +762,16 @@ impl Gate {
     /// A receipt belongs to the exact observed row and the uninterrupted
     /// lease for its particular control, not the reusable slider/stream ID.
     pub(super) fn owns_receipt(&self, intent: &Intent) -> bool {
+        if self.group_rows.is_empty() {
+            return self.owns_local_receipt(intent);
+        }
+        // The numeric ID only locates the candidate. The child still checks
+        // the exact binding and the original view/control leases.
+        self.group_rows.get(&intent.binding.numeric_id)
+            .is_some_and(|gate| gate.owns_local_receipt(intent))
+    }
+
+    fn owns_local_receipt(&self, intent: &Intent) -> bool {
         let visible = match intent.change {
             TrackChange::Volume(_) => self.gain_visible.as_ref(),
             TrackChange::Mute { .. } => self.mute_visible.as_ref(),
@@ -772,13 +786,17 @@ impl Gate {
     /// A refused, stale, or timed-out write requires a new explicit gesture.
     /// Keep the current row's readback and error available for recovery.
     pub(super) fn cancel_receipt_gesture(&mut self, intent: &Intent) {
-        if self.owns_receipt(intent) {
-            self.pointer_owner = false;
-            self.mute_pointer_owner = false;
+        let gate = if self.group_rows.is_empty() {
+            Some(self)
+        } else {
+            self.group_rows.get_mut(&intent.binding.numeric_id)
+        };
+        if let Some(gate) = gate && gate.owns_local_receipt(intent) {
+            gate.pointer_owner = false;
+            gate.mute_pointer_owner = false;
         }
     }
 
-    #[cfg(test)]
     pub(super) fn current_track(&self) -> Option<Id> {
         self.group_current.or_else(|| self.displayed.as_ref().map(Binding::row_id))
     }
@@ -1125,6 +1143,11 @@ impl Gate {
         let mute_same = mute_visible && self.mute_rect == mute_rect;
         if !gain_same {
             self.pointer_owner = false;
+            // A dedicated group child may still be visible after a reflow.
+            // Do not let its old geometry keep a presentation/write lease.
+            if self.group_member {
+                revoke(&mut self.gain_visible);
+            }
         }
         if !mute_same {
             self.mute_pointer_owner = false;
@@ -2493,6 +2516,54 @@ mod tests {
         gate.reset();
         assert!(!fresh_intent.active());
         assert!(!execute_pulse(&fresh_intent, 100, || true, |_,_| panic!("revoked group accessed provider")));
+    }
+
+    #[test]
+    fn w42_failed_dedicated_child_receipt_only_ends_that_tracks_held_drag() {
+        let one = w37_secure_game_track(41, 74, 19, 38);
+        let two = w37_secure_game_track(42, 75, 19, 21);
+        let streams = w33_observed(&format!("{one}{two}"));
+        let latest = w37_live_game(&streams);
+        let first_id = select_bound(BindingKind::Steam(42), latest, &streams[0]).unwrap().row_id();
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut gate = Gate::default();
+        focus.current = Some(first_id);
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
+        let first = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 1, vec![]).unwrap();
+        assert_eq!(first.authorize(latest), Some(("41", TrackChange::Volume(43))));
+
+        let row_offset = gate.group_rows[&42].gain_rect.unwrap().top()
+            - gate.group_rows[&41].gain_rect.unwrap().top();
+        let pos = Pos2::new(538.0, 135.0 + row_offset);
+        let button = |pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        }];
+        let sent = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, button(true))
+            .expect("visible second track owns the real press");
+        assert_eq!(sent.authorize(latest).map(|(id, _)| id), Some("42"));
+        assert!(gate.group_rows[&42].pointer_owner);
+        assert!(gate.owns_receipt(&sent) && gate.owns_receipt(&first));
+
+        // Exercise row-local cancellation without assuming a realistic second
+        // concurrent pointer. Canceling 42 must not clear sibling 41's state.
+        gate.group_rows.get_mut(&41).unwrap().pointer_owner = true;
+        gate.cancel_receipt_gesture(&sent);
+        assert!(gate.group_rows[&41].pointer_owner);
+        assert!(!gate.group_rows[&42].pointer_owner);
+        assert!(gate.owns_receipt(&sent), "the live failure remains attributable");
+        let moved = vec![Event::PointerMoved(Pos2::new(570.0, pos.y))];
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, moved).is_none());
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, button(false)).is_none());
+        let fresh = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, button(true)).unwrap();
+        assert_eq!(fresh.authorize(latest).map(|(id, _)| id), Some("42"));
+
+        let replacement = w37_secure_game_track(42, 99, 19, 21);
+        let replaced_streams = w33_observed(&format!("{one}{replacement}"));
+        let replaced = w37_live_game(&replaced_streams);
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), replaced, 0, button(false)).is_none());
+        assert!(!gate.owns_receipt(&sent) && !gate.owns_receipt(&fresh));
+        assert!(gate.owns_receipt(&first), "unchanged track keeps its own receipt lease");
     }
 
     #[test]
