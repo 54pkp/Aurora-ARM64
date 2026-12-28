@@ -5311,11 +5311,20 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                         && publication_matches(&receipt.result, receipt.duration_ms, &asset.path,
                             asset.duration_ms, asset.container, &asset.sha256)
                 });
-                app.recording_ui.record_recent_result(scope, receipt.job_id, verified.map(|asset| asset.duration_ms));
+                let original = recording_scope_identity(scope);
+                let current_launch = launch == Some(original);
+                if current_launch {
+                    app.recording_ui.record_recent_result(scope, receipt.job_id, verified.map(|asset| asset.duration_ms));
+                }
                 if let Some(asset) = verified {
+                    // The original owner's verified local publication remains
+                    // discoverable after exit/switch; a different launch must
+                    // not receive that job's transient success feedback.
                     app.recording_ui.mark_published(scope.account, scope.app_id);
-                    notices.push((t!("Clip saved locally"), format!("{} ms", asset.duration_ms)));
-                } else {
+                    if recording_notice_current(launch, original, private) {
+                        notices.push((t!("Clip saved locally"), format!("{} ms", asset.duration_ms)));
+                    }
+                } else if recording_notice_current(launch, original, private) {
                     notices.push((t!("Recording"), t!("Unable to save clip").to_owned()));
                 }
             },
@@ -5334,6 +5343,26 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
         app.recording_ui.has_review(),
         recording_trim_needs_wake(app),
     )
+}
+
+// A terminal publication may outlive the game that requested it, but the
+// transient Toast may not cross a launch or privacy boundary.
+fn recording_notice_current(
+    launch: Option<RecordingIdentity>, original: RecordingIdentity, private: bool,
+) -> bool {
+    !private && launch == Some(original)
+}
+
+#[cfg(test)]
+#[test]
+fn w39_recording_notice_never_follows_old_job_to_new_launch() {
+    let original = (11, 7, 13);
+    assert!(recording_notice_current(Some(original), original, false));
+    assert!(!recording_notice_current(Some(original), original, true));
+    assert!(!recording_notice_current(None, original, false));
+    for other in [(12, 7, 13), (11, 8, 13), (11, 7, 14)] {
+        assert!(!recording_notice_current(Some(other), original, false));
+    }
 }
 
 fn publication_matches(
