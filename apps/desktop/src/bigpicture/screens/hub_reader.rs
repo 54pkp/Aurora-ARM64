@@ -1,6 +1,6 @@
-//! Read-only native Game Detail community reader.  The host owns the return
-//! stack; this module owns only the current reader visit and its transitions.
-use super::super::{input::Press, osk};
+//! Read-only native community reader, entered from Game Detail or the current
+//! running game's visible Guides row. The host owns the return stack.
+use super::super::{input::Press, menu::RunningGuidesOrigin, nav_sound, osk};
 use super::{BigPicture, Frame, Page, Place};
 use crate::builtin::hub::{self, HubTab, HubView, Io, ReaderUpdate, ReaderVisit, View};
 use client::{Command, hub::Request};
@@ -29,6 +29,7 @@ struct Visit {
     target: Target,
     generation: u64,
     token: u64,
+    running: bool,
 }
 
 impl Visit {
@@ -38,7 +39,8 @@ impl Visit {
             Target::Guides => "guides",
             Target::Discussions => "discussions",
         };
-        format!("{}/{tab}/{}/{}", self.app, self.generation, self.token)
+        let suffix = if self.running { "/running" } else { "" };
+        format!("{}/{tab}/{}/{}{suffix}", self.app, self.generation, self.token)
     }
 
     fn parse(raw: &str) -> Option<Self> {
@@ -52,12 +54,12 @@ impl Visit {
         };
         let generation = p.next()?.parse().ok()?;
         let token = p.next()?.parse::<u64>().ok().filter(|i| *i != 0)?;
-        p.next().is_none().then_some(Self {
-            app,
-            target,
-            generation,
-            token,
-        })
+        let running = match p.next() {
+            None => false,
+            Some("running") if target == Target::Guides && generation != 0 => true,
+            _ => return None,
+        };
+        p.next().is_none().then_some(Self { app, target, generation, token, running })
     }
 
     fn initial(self) -> View {
@@ -113,8 +115,57 @@ pub(super) fn open(bp: &mut BigPicture, f: &mut Frame, id: AppId, target: Target
         target,
         generation,
         token: VISITS.fetch_add(1, Relaxed),
+        running: false,
     };
     bp.open(Page::Embedded(ROUTE.into(), Some(visit.arg())), f.now);
+}
+
+#[derive(Clone, Copy)]
+struct RunningVisit {
+    visit: Visit,
+    origin: RunningGuidesOrigin,
+    opened_frame: u64,
+}
+
+fn running_slot() -> Id { Id::new((ROUTE, "running-origin")) }
+fn edges_slot() -> Id { Id::new((ROUTE, "running-input")) }
+
+pub(in crate::bigpicture) fn open_from_running(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, origin: RunningGuidesOrigin,
+) -> bool {
+    if origin.app() != id || !origin.source_current(bp, ui, f) {
+        return false;
+    }
+    let visit = Visit {
+        app: id,
+        target: Target::Guides,
+        generation: origin.generation(),
+        token: VISITS.fetch_add(1, Relaxed),
+        running: true,
+    };
+    bp.open(Page::Embedded(ROUTE.into(), Some(visit.arg())), f.now);
+    if !visit.active(bp) || !origin.reader_current(bp, ui, f) {
+        return false;
+    }
+    let ctx = ui.ctx();
+    let opened_frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        d.remove::<Arc<Mutex<Reader>>>(Id::new(ROUTE));
+        d.remove::<RunningEdges>(edges_slot());
+        d.insert_temp(running_slot(), RunningVisit {
+            visit, origin, opened_frame,
+        });
+    });
+    ctx.request_repaint();
+    true
+}
+
+#[derive(Clone)]
+struct RunningEdges {
+    visit: Visit,
+    frame: u64,
+    presses: Vec<(Press, bool)>,
+    interrupted: bool,
 }
 
 struct Reader {
@@ -125,6 +176,7 @@ struct Reader {
     blocked_frame: Option<u64>,
     painted_frame: Option<u64>,
     requested_focus: Option<Id>,
+    wait_pointer_up: bool,
 }
 
 fn page_visit(bp: &BigPicture) -> Option<Visit> {
@@ -176,6 +228,10 @@ pub(in crate::bigpicture) fn route_input(
         return false;
     };
     let reader = ctx.data(|d| d.get_temp::<Arc<Mutex<Reader>>>(Id::new(ROUTE)));
+    if visit.running {
+        route_running_input(visit, ctx, presses, reader.as_ref());
+        return false;
+    }
     let Some(reader) = reader else {
         let back = cancel_edge(presses, false);
         if back {
@@ -189,6 +245,47 @@ pub(in crate::bigpicture) fn route_input(
     if reader.visit != visit {
         return false;
     }
+    reader_input(bp, ctx, presses, &mut reader)
+}
+
+fn route_running_input(
+    visit: Visit, ctx: &egui::Context, presses: &mut Vec<(Press, bool)>,
+    reader: Option<&Arc<Mutex<Reader>>>,
+) {
+    let frame = ctx.cumulative_frame_nr();
+    let keyboard = reader.and_then(|r| r.lock().ok())
+        .is_some_and(|r| r.visit == visit && r.keyboard.is_some());
+    let mut incoming = presses.clone();
+    let interrupted = fence_running_presses(presses, keyboard);
+    if incoming.iter().any(|(press, _)| matches!(press, Press::Move(_))) {
+        incoming.retain(|(press, _)| *press != Press::A);
+    }
+    ctx.data_mut(|d| {
+        let mut edges = d.get_temp::<RunningEdges>(edges_slot())
+            .filter(|e| e.visit == visit && e.frame == frame)
+            .unwrap_or(RunningEdges { visit, frame, presses: Vec::new(), interrupted: false });
+        edges.presses.extend(incoming);
+        edges.interrupted |= interrupted;
+        d.insert_temp(edges_slot(), edges);
+    });
+}
+
+fn fence_running_presses(presses: &mut Vec<(Press, bool)>, keyboard: bool) -> bool {
+    let interrupted = presses.iter().any(|(p, _)| matches!(p, Press::Guide | Press::Start | Press::QuickAccess));
+    let moved = presses.iter().any(|(p, _)| matches!(p, Press::Move(_)));
+    if interrupted || keyboard || cancel_edge(presses, false) {
+        retain_after_back(presses, false);
+    } else {
+        presses.retain(|(p, _)| !matches!(p, Press::ToggleOsk) && (!moved || *p != Press::A));
+    }
+    interrupted
+}
+
+// Used directly by the detail entry; for a running entry only a live draw
+// may call it, after validating the owner/app/login/playing revision again.
+fn reader_input(
+    bp: &mut BigPicture, ctx: &egui::Context, presses: &mut Vec<(Press, bool)>, reader: &mut Reader,
+) -> bool {
     let frame = ctx.cumulative_frame_nr();
     if reader.blocked_frame == Some(frame) {
         retain_after_back(presses, false);
@@ -272,6 +369,21 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     child.set_clip_rect(area.intersect(ui.clip_rect()));
+    let running = ctx.data(|d| d.get_temp::<RunningVisit>(running_slot()));
+    if visit.running && !running.is_some_and(|r| r.visit == visit && r.origin.reader_current(bp, ui, f)) {
+        ctx.data_mut(|d| {
+            d.remove::<Arc<Mutex<Reader>>>(slot);
+            d.remove::<RunningVisit>(running_slot());
+            d.remove::<RunningEdges>(edges_slot());
+        });
+        child.add_space(14.0);
+        child.label(w::text(
+            t!("This game's guide session has ended. Reopen Guides from the running game menu."),
+            15.0, f.t.text_dim,
+        ));
+        return f.view.height();
+    }
+    let running = running.filter(|_| visit.running);
     let owner = hub::native_reader_owner(&f.app.state);
     if f.app.demo || owner.map(|(_, g)| g) != Some(visit.generation) {
         ctx.data_mut(|d| {
@@ -302,6 +414,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
             blocked_frame: None,
             painted_frame: None,
             requested_focus: None,
+            wait_pointer_up: false,
         }));
         d.insert_temp(slot, next.clone());
         next
@@ -310,7 +423,53 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         return f.view.height();
     };
     let frame = ctx.cumulative_frame_nr();
+    let running_input = running.map(|r| {
+        let edges = ctx.data_mut(|d| {
+            let edges = d.get_temp::<RunningEdges>(edges_slot());
+            d.remove::<RunningEdges>(edges_slot());
+            edges.filter(|e| e.visit == visit && e.frame == frame)
+        });
+        let visible = child.is_enabled() && child.is_visible()
+            && child.clip_rect().is_positive()
+            && bp.menu.is_none() && RunningGuidesOrigin::input_visible(bp, ui, f)
+            && r.opened_frame != frame
+            && !edges.as_ref().is_some_and(|e| e.interrupted);
+        let pressed = ctx.input(|i| i.pointer.primary_down()
+            || i.pointer.button_released(egui::PointerButton::Primary));
+        if !visible {
+            reader.wait_pointer_up = true;
+        }
+        let pointer_safe = !reader.wait_pointer_up || !pressed;
+        if pointer_safe && visible {
+            reader.wait_pointer_up = false;
+        }
+        (r, edges.map_or_else(Vec::new, |e| e.presses), visible && pointer_safe)
+    });
+    let running_visible = running_input.as_ref().is_none_or(|(_, _, visible)| *visible);
+    if let Some((running, mut presses, visible)) = running_input {
+        if !visible {
+            reader.keyboard_input = None;
+        } else if reader.painted_frame != Some(frame) {
+            let was_blocked = reader.blocked_frame == Some(frame);
+            let back = cancel_edge(&presses, false);
+            if reader_input(bp, &ctx, &mut presses, &mut reader) {
+                drop(reader);
+                ctx.data_mut(|d| {
+                    d.remove::<Arc<Mutex<Reader>>>(slot);
+                    d.remove::<RunningVisit>(running_slot());
+                    d.remove::<RunningEdges>(edges_slot());
+                });
+                running.origin.restore(bp, ui, f);
+                nav_sound::play_input_cue(&ctx, nav_sound::Cue::Back, true);
+                return f.view.height();
+            }
+            if back && !was_blocked && reader.blocked_frame == Some(frame) {
+                nav_sound::play_input_cue(&ctx, nav_sound::Cue::Back, true);
+            }
+        }
+    }
     let live = child.is_enabled()
+        && running_visible
         && visit.active(bp)
         && super::super::handoff::focused(&ctx)
         && ctx.current_pass_index() == 0
@@ -356,7 +515,10 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, arg: Option<
         reader.view.show(&mut child, &f.t, &mut io);
         io.finish_reader(visit.key())
     };
-    if !live || !visit.active(bp) || hub::native_reader_owner(&f.app.state) != owner {
+    if !live || !visit.active(bp) || hub::native_reader_owner(&f.app.state) != owner
+        || running.is_some_and(|r| !r.origin.reader_current(bp, ui, f)
+            || !RunningGuidesOrigin::input_visible(bp, ui, f))
+    {
         reader.view.retire_reader_commands(&commands);
         return f.view.height();
     }
@@ -456,6 +618,7 @@ mod tests {
             target: Target::Guides,
             generation: 5,
             token: 7,
+            running: false,
         };
         bp.open(Page::Embedded(ROUTE.into(), Some(v.arg())), 0.2);
         bp.back(0.3);
@@ -489,6 +652,35 @@ mod tests {
     }
 
     #[test]
+    fn w20_running_route_has_separate_visit_and_rejects_unscoped_targets() {
+        let detail = Visit::parse("42/guides/5/7").unwrap();
+        let running = Visit::parse("42/guides/5/7/running").unwrap();
+        assert_ne!(detail, running);
+        assert!(!detail.running && running.running);
+        assert_eq!(running.arg(), "42/guides/5/7/running");
+        assert!(Visit::parse("42/hub/5/7/running").is_none());
+        assert!(Visit::parse("42/guides/0/7/running").is_none());
+    }
+
+    #[test]
+    fn w20_running_input_does_not_leak_cancel_or_moved_confirm_to_the_host() {
+        use super::super::super::focus::Dir;
+        let a = (Press::A, false);
+        let down = (Press::Move(Dir::Down), false);
+        let back = (Press::B, false);
+        let qam = (Press::QuickAccess, false);
+        for (mut presses, osk, interrupt, expected) in [
+            (vec![a, down], false, false, vec![down]),
+            (vec![back, a, down, back], false, false, vec![]),
+            (vec![back, a, qam], false, true, vec![qam]),
+            (vec![a, down], true, false, vec![]),
+        ] {
+            assert_eq!(fence_running_presses(&mut presses, osk), interrupt);
+            assert_eq!(presses, expected);
+        }
+    }
+
+    #[test]
     fn w14_reader_root_preserves_app_and_target_and_never_admits_external_routes() {
         for target in [Target::Hub, Target::Guides, Target::Discussions] {
             let v = Visit {
@@ -496,6 +688,7 @@ mod tests {
                 target,
                 generation: 5,
                 token: 7,
+                running: false,
             };
             assert_eq!(Visit::parse(&v.arg()), Some(v));
             assert!(v.allows(&v.initial()));
