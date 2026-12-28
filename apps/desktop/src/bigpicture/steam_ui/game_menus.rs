@@ -11355,23 +11355,35 @@ mod tests {
         // uncovering is discarded; it must neither approve nor move.
         assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 2, Some(Dir::Right), true, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(cancel)));
-        let outcome = w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 3, Some(Dir::Right), true, true, false, &mut dispatch);
-        assert_eq!(outcome, (true, UninstallDialogIntent::Stay, Some(go)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 4, None, true, false, false, &mut dispatch),
-            (false, UninstallDialogIntent::Stay, Some(cancel)));
-        // Focus loss resets the modal to Cancel. Repaint the actual row first;
-        // a fresh direction, not the old interrupted input, re-selects Confirm.
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, Some(Dir::Right), true, true, false, &mut dispatch),
+        // Focus now fences the interrupted Right repeat until a real
+        // neutral frame. A held/right repeat alone cannot move the opener;
+        // an A here would target Cancel, never the destructive button.
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 3, Some(Dir::Right), false, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(cancel)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 6, Some(Dir::Right), false, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 4, None, false, true, false, &mut dispatch),
+            (true, UninstallDialogIntent::Stay, Some(cancel)));
+        let outcome = w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 5, Some(Dir::Right), true, true, false, &mut dispatch);
+        assert_eq!(outcome, (true, UninstallDialogIntent::Stay, Some(go)));
+        assert!(dispatch.is_empty(), "direction + A is not explicit confirmation");
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 6, None, true, false, false, &mut dispatch),
+            (false, UninstallDialogIntent::Stay, Some(cancel)));
+        // Focus loss resets the modal to Cancel. Repaint and wait for
+        // neutral before a genuinely new direction can select Confirm.
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 7, Some(Dir::Right), true, true, false, &mut dispatch),
+            (true, UninstallDialogIntent::Stay, Some(cancel)));
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 8, Some(Dir::Right), false, true, false, &mut dispatch),
+            (true, UninstallDialogIntent::Stay, Some(cancel)));
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 9, None, false, true, false, &mut dispatch),
+            (true, UninstallDialogIntent::Stay, Some(cancel)));
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 10, Some(Dir::Right), false, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
         // Changing locked changes the visible destructive style. Each change
         // invalidates the old review, even if Confirm still has focus.
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 7, None, true, true, true, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 11, None, true, true, true, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 8, None, false, true, true, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 12, None, false, true, true, &mut dispatch).1,
             UninstallDialogIntent::Stay);
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 9, None, true, true, true, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 13, None, true, true, true, &mut dispatch).1,
             UninstallDialogIntent::Locked);
         let mut swapped = game.clone();
         swapped.library = "w20-fixture-other-library".into();
@@ -11385,12 +11397,12 @@ mod tests {
             assert_eq!(prepare_uninstall_dialog(&ctx, &mut bp.focus, copy, scope, cancel), None);
         }
         assert!(dispatch.is_empty());
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 10, None, true, true, false, &mut dispatch),
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 14, None, true, true, false, &mut dispatch),
             (true, UninstallDialogIntent::Stay, Some(go)));
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 11, None, false, true, false, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 15, None, false, true, false, &mut dispatch).1,
             UninstallDialogIntent::Stay);
         assert!(dispatch.is_empty(), "no delayed confirmation after unlocking");
-        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 12, None, true, true, false, &mut dispatch).1,
+        assert_eq!(w20_render_uninstall_review(&mut bp, &ctx, &game, 7, 16, None, true, true, false, &mut dispatch).1,
             UninstallDialogIntent::Submit);
         assert_eq!(dispatch, vec![(7, game.app_id, game.install_dir)]);
         println!("W33_ISOLATED_UNINSTALL_FIXTURE_OK");
@@ -13501,7 +13513,18 @@ mod tests {
             let labels = collect_text_strings(&out.shapes);
             assert!(labels.iter().any(|s| s == label));
             if view == GearMenuView::Manage {
-                assert!(labels.iter().any(|s| s == t!("Local only")));
+                let private_index = indices.iter().position(|row| row.key == "private").unwrap();
+                let private_id = gear_row_id(440, view, "private", private_index);
+                let private_visible = state.input_guard.observed.iter().any(|w|
+                    w.id == private_id && gear_full_rect(w.rect, w.clip));
+                // A lower Controller row may legitimately scroll the
+                // privacy badge out of the compact aperture. The actual
+                // fully drawn private row must still carry the local-only
+                // badge; no need to paint an offscreen duplicate.
+                if key == "private" { assert!(private_visible, "real focused privacy row is visible"); }
+                if private_visible {
+                    assert!(labels.iter().any(|s| s == t!("Local only")));
+                }
             }
             assert_eq!(actual, expected);
             if key == "developer" {
