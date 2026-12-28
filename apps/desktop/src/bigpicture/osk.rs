@@ -22,7 +22,7 @@ use steam_osk::wash::{
     paint_steam_osk_shell, steam_osk_single_css_scale,
 };
 use steam_osk::{
-    CANDIDATE_BAR_HEIGHT_CSS, EMOJI_CATEGORY_BAR_HEIGHT_CSS, EMOJI_CATEGORY_COUNT,
+    CANDIDATE_BAR_HEIGHT_CSS, CandidateBarFocus, EMOJI_CATEGORY_BAR_HEIGHT_CSS, EMOJI_CATEGORY_COUNT,
     EmojiPanelLayout, EMOJI_PANEL_HEIGHT_CSS, STEAM_OSK_SHIFT_LABEL_ALPHA, STEAM_SYMBOL_KEYS,
     SteamOskShiftVisual, layout_candidate_bar, layout_emoji_panel, paint_candidate_bar,
     paint_emoji_panel_chrome, steam_osk_shift_style,
@@ -1066,6 +1066,12 @@ impl OskState {
         self.steam_extra_layout(ctx) && !self.composing()
     }
 
+    fn reanchor_layout_navigation(&mut self, focus: Option<Id>) {
+        self.last_caps.clear();
+        self.focus = Focus::default();
+        self.focus.current = focus;
+    }
+
     fn set_steam_extra_page(&mut self, page: SteamExtraPage) {
         if self.steam_extra_page == page {
             return;
@@ -1100,9 +1106,7 @@ impl OskState {
         self.cancel_confirm();
         // An old page's navigation rectangles and pressed controls no
         // longer describe the keys now visible to this editor.
-        self.last_caps.clear();
-        self.focus = Focus::default();
-        self.focus.current = Some(focus);
+        self.reanchor_layout_navigation(Some(focus));
     }
 
     pub(super) fn sync_owned_asset_view(&mut self, next: Option<Id>) {
@@ -1170,9 +1174,7 @@ impl OskState {
         self.steam_emoji_category = category;
         self.steam_emoji_page = 0;
         self.discard_presses();
-        self.last_caps.clear();
-        self.focus = Focus::default();
-        self.focus.current = Some(emoji_category_id(category));
+        self.reanchor_layout_navigation(Some(emoji_category_id(category)));
     }
 
     fn reset_edit_state(&mut self) {
@@ -1421,7 +1423,6 @@ impl OskState {
         // wraps focus onto a vanished candidate/123 cap on the next frame.
         self.cancel_confirm();
         self.preedit_edit_frame = None;
-        self.last_caps.clear();
         let cycle = self.allowed_layout_cycle();
         let current = self.current_language();
         let next = match cycle.iter().position(|&lang| lang == current) {
@@ -1435,10 +1436,13 @@ impl OskState {
             id == SteamExtraPage::Symbols.entry_id()
                 || (1usize..=7).any(|slot| id == Id::unique(("bp-osk-pinyin", slot)))
         });
-        if dangling_focus {
-            self.focus.current = Some(Id::unique(("bp-osk-k", 4usize, 1usize)));
-            self.focus.by_pointer = false;
-        }
+        let anchor = if dangling_focus {
+            Some(Id::unique(("bp-osk-k", 4usize, 1usize)))
+        } else {
+            self.focus.current
+        };
+        // Focus also owns a previous-pass directional map, separate from last_caps.
+        self.reanchor_layout_navigation(anchor);
     }
 
     pub fn rows(&self) -> [&'static str; 4] {
@@ -2216,7 +2220,15 @@ pub(super) fn insert_owned_emoticon(state: &mut OskState, text: &mut String, nam
     insert_text_at_caret(state, text, &token, Some(LIMIT), false)
 }
 
-/// Delete one character (or one whitespace-delimited word if `word` is true) before `state.caret`.
+fn delete_caret_span(state: &mut OskState, text: &mut String, start: usize, end: usize) -> bool {
+    text.drain(char_to_byte(text, start)..char_to_byte(text, end));
+    // The adjoining text can now form a new cluster, e.g. a pictograph
+    // ending in ZWJ joins its suffix when the intervening scalar is removed.
+    state.caret = osk_snap_caret(text, start);
+    true
+}
+
+/// Delete one cluster (or one whitespace-delimited word if `word` is true) before `state.caret`.
 pub fn delete_before_caret(state: &mut OskState, text: &mut String, word: bool) -> bool {
     if state.selected_all {
         state.selected_all = false;
@@ -2237,9 +2249,7 @@ pub fn delete_before_caret(state: &mut OskState, text: &mut String, word: bool) 
         state.caret = osk_snap_caret(text, state.caret);
     }
     if !word && let Some((start, end)) = osk_cluster(text, state.caret, true) {
-        text.drain(char_to_byte(text, start)..char_to_byte(text, end));
-        state.caret = start;
-        return true;
+        return delete_caret_span(state, text, start, end);
     }
     let new_caret = if word {
         let chars: Vec<char> = text.chars().collect();
@@ -2257,14 +2267,11 @@ pub fn delete_before_caret(state: &mut OskState, text: &mut String, word: bool) 
     // A word boundary must not cut a joined sequence or CRLF.
     let new_caret = osk_cluster(text, new_caret, false)
         .filter(|&(start, _)| start < new_caret).map_or(new_caret, |(start, _)| start);
-    let start_b = char_to_byte(text, new_caret);
-    let end_b = char_to_byte(text, state.caret);
-    text.drain(start_b..end_b);
-    state.caret = new_caret;
-    true
+    let old_caret = state.caret;
+    delete_caret_span(state, text, new_caret, old_caret)
 }
 
-/// Delete the character immediately at `state.caret` (forward Delete).
+/// Delete the cluster at `state.caret` (forward Delete).
 pub fn delete_after_caret(state: &mut OskState, text: &mut String) -> bool {
     if state.selected_all {
         state.selected_all = false;
@@ -2281,14 +2288,9 @@ pub fn delete_after_caret(state: &mut OskState, text: &mut String) -> bool {
     if state.caret >= cur_chars {
         return false;
     }
-    if let Some((start, end)) = osk_cluster(text, state.caret, false) {
-        text.drain(char_to_byte(text, start)..char_to_byte(text, end));
-        state.caret = start;
-        return true;
-    }
-    let b = char_to_byte(text, state.caret);
-    text.remove(b);
-    true
+    let caret = state.caret;
+    let (start, end) = osk_cluster(text, caret, false).unwrap_or((caret, caret + 1));
+    delete_caret_span(state, text, start, end)
 }
 
 /// Apply an [`OverlayAction`] to `text` and `state`, returning high-level side effects.
@@ -2884,7 +2886,7 @@ impl SteamOskGeometry {
         let exact = state.theme_preset == OskThemePreset::SteamDeckDefault;
         if exact && state.steam_extra_page != SteamExtraPage::Emoji {
             let key = (OSK_KEY_HEIGHT_CSS * k).max(paint::MIN_HIT_TARGET_PX);
-            let candidate = if state.pinyin_enabled && !state.pinyin.is_empty() { 28.0 * k } else { 0.0 };
+            let candidate = if state.pinyin_enabled && !state.pinyin.is_empty() { CANDIDATE_BAR_HEIGHT_CSS * k } else { 0.0 };
             let candidate_hit = if candidate > 0.0 { candidate.max(paint::MIN_HIT_TARGET_PX) } else { 0.0 };
             let row_gap = OSK_ROW_GAP_CSS * k;
             let top = OSK_FIRST_FACE_TOP_CSS * k;
@@ -2895,7 +2897,7 @@ impl SteamOskGeometry {
         }
         let key = (OSK_KEY_HEIGHT_CSS * k).max(paint::MIN_HIT_TARGET_PX);
         let composing = state.pinyin_enabled && !state.pinyin.is_empty();
-        let candidate_ink = if composing { 28.0 * k } else { 0.0 };
+        let candidate_ink = if composing { CANDIDATE_BAR_HEIGHT_CSS * k } else { 0.0 };
         let candidate_hit = if composing { key } else { 0.0 };
         // Buy 16 additional hit points out of the ordinary 19 points of
         // vertical gutters, not out of a neighbouring cap. At small zoom,
@@ -3936,6 +3938,7 @@ fn draw_panel(
     let preset = active_osk_theme(ui.ctx(), state);
     let osk_colors = OskSkinColors::for_preset(preset);
     let custom_palette = preset != OskThemePreset::default();
+    let default_steam = steam_skin && !custom_palette;
     let steam_extra_pages = state.steam_extra_pages(ui.ctx());
     let calibrated_shell_layout = steam_skin.then(|| {
         let mode = if steam_extra_pages && state.steam_extra_page == SteamExtraPage::Emoji {
@@ -4090,21 +4093,15 @@ fn draw_panel(
     let mut pointer_down_cap: Option<Id> = None;
     let mut y = keys_top;
 
+    let mut steam_candidate_paint = None;
     // AuroraDefault keeps its stable hint row. Steam opens the strip only for real preedit
     // and paints it via the calibrated `osk_extra_paint` candidate bar painter.
     if state.pinyin_enabled && steam_metrics.is_none_or(|g| g.candidate_hit > 0.0) {
         if let Some(g) = steam_metrics {
             let hit_h = g.candidate_hit;
             let full_band = Rect::from_min_size(pos2(grid_left, y), vec2(grid_w, hit_h));
-            let face_band = g.candidate_face(full_band);
-            let bar_face = if face_band.height() >= CANDIDATE_BAR_HEIGHT_CSS * g.scale {
-                face_band
-            } else {
-                Rect::from_center_size(
-                    full_band.center(),
-                    vec2(full_band.width(), (CANDIDATE_BAR_HEIGHT_CSS * g.scale).min(hit_h)),
-                )
-            };
+            // Keep the exact hit band x-edges and derive only its compact ink height.
+            let bar_face = g.candidate_face(full_band);
             let raw = state.pinyin.preedit();
             let tail = &raw[raw.char_indices().rev().nth(13).map_or(0, |(i, _)| i)..];
             let mut preedit_label = tail.to_owned();
@@ -4114,18 +4111,16 @@ fn draw_panel(
             }
             let cands: Vec<&str> = state.pinyin.candidates().iter().copied().take(5).collect();
             let bar_layout = layout_candidate_bar(bar_face, cands.len(), g.scale);
-            let key_clip = panel.intersect(panel_ui.clip_rect());
-            let mut focused_slot: Option<usize> = None;
             let expand_hit = |r: Rect| Rect::from_min_max(pos2(r.left(), y), pos2(r.right(), y + hit_h));
 
             if state.pinyin.page() > 1 && bar_layout.prev_btn.is_positive() {
                 let id = Id::unique(("bp-osk-pinyin", 1usize));
                 let hit_rect = expand_hit(bar_layout.prev_btn);
-                let hit = cap_scope.focus(&mut state.focus, &panel_ui, id, hit_rect);
-                if hit.activated {
+                let (activated, down) = cap_scope.candidate_gesture(state, &panel_ui, id, hit_rect);
+                if activated {
                     op_triggered = Some((id, KeyOp::Action(OverlayAction::PageUp)));
                 }
-                if cap_scope.pointer_down(&panel_ui, id, hit_rect) {
+                if down {
                     pointer_down_cap = Some(id);
                 }
                 caps.push(RenderedCap {
@@ -4137,14 +4132,11 @@ fn draw_panel(
                 if !slot_rect.is_positive() { continue; }
                 let id = Id::unique(("bp-osk-pinyin", slot + 2));
                 let hit_rect = expand_hit(slot_rect);
-                let hit = cap_scope.focus(&mut state.focus, &panel_ui, id, hit_rect);
-                if hit.focused {
-                    focused_slot = Some(slot);
-                }
-                if hit.activated {
+                let (activated, down) = cap_scope.candidate_gesture(state, &panel_ui, id, hit_rect);
+                if activated {
                     op_triggered = Some((id, KeyOp::Candidate(slot)));
                 }
-                if cap_scope.pointer_down(&panel_ui, id, hit_rect) {
+                if down {
                     pointer_down_cap = Some(id);
                 }
                 caps.push(RenderedCap {
@@ -4155,11 +4147,11 @@ fn draw_panel(
             if state.pinyin.page() < state.pinyin.page_count() && bar_layout.next_btn.is_positive() {
                 let id = Id::unique(("bp-osk-pinyin", 7usize));
                 let hit_rect = expand_hit(bar_layout.next_btn);
-                let hit = cap_scope.focus(&mut state.focus, &panel_ui, id, hit_rect);
-                if hit.activated {
+                let (activated, down) = cap_scope.candidate_gesture(state, &panel_ui, id, hit_rect);
+                if activated {
                     op_triggered = Some((id, KeyOp::Action(OverlayAction::PageDown)));
                 }
-                if cap_scope.pointer_down(&panel_ui, id, hit_rect) {
+                if down {
                     pointer_down_cap = Some(id);
                 }
                 caps.push(RenderedCap {
@@ -4167,17 +4159,9 @@ fn draw_panel(
                     secondary_op: None, secondary_label: None, extended_base: None,
                 });
             }
-            paint_candidate_bar(
-                &panel_ui.painter().with_clip_rect(key_clip),
-                &bar_layout,
-                &preedit_label,
-                &cands,
-                0,
-                focused_slot,
-                state.pinyin.page(),
-                state.pinyin.page_count(),
-                g.scale,
-            );
+            // Paint only after all caps have registered current geometry and
+            // the final-page fallback has selected a live candidate.
+            steam_candidate_paint = Some((bar_layout, preedit_label, cands, g.scale));
             y += hit_h;
         } else {
         let hit_h = master_h;
@@ -4404,19 +4388,12 @@ fn draw_panel(
         .map(|layout| layout.grid_rect);
     let mut painted_steam_emoji_panel = false;
     let home_id = if let Some(emoji_layout) = steam_emoji_layout {
-        let row_h = emoji_layout.grid_rect.height() / 3.0;
         let col_w = emoji_layout.grid_rect.width() / EMOJI_COLS as f32;
-        for (i, &item) in emoji_slice.iter().enumerate() {
-            let ri = i / EMOJI_COLS;
-            let ci = i % EMOJI_COLS;
-            let center = emoji_layout.grid_cells.get(i).map(|cell| cell.center()).unwrap_or_else(|| pos2(
-                emoji_layout.grid_rect.left() + (ci as f32 + 0.5) * col_w,
-                emoji_layout.grid_rect.top() + (ri as f32 + 0.5) * row_h,
-            ));
-            let rect = Rect::from_center_size(
-                center,
-                vec2((col_w - gap_x).max(paint::MIN_HIT_TARGET_PX), row_h.max(paint::MIN_HIT_TARGET_PX)),
-            ).intersect(emoji_layout.grid_rect);
+        for (&item, &slot) in emoji_slice.iter().zip(&emoji_layout.grid_slots) {
+            // The press and focus cap follow the same pitch/center as the ink.
+            // Do not grow the touch floor over the next key or a blank final row.
+            let width = (slot.width() - gap_x).max(paint::MIN_HIT_TARGET_PX).min(slot.width());
+            let rect = Rect::from_center_size(slot.center(), vec2(width, slot.height())).intersect(slot);
             if rect.is_positive() {
                 push_cap(
                     item.id(), rect, item.0, None, None, CapStyle::ExtraCharacter(Some(item.1)),
@@ -4441,7 +4418,7 @@ fn draw_panel(
                 let center = pos2(grid.left() + (ci as f32 + 0.5) * col_w,
                     grid.top() + (ri as f32 + 0.5) * owned_row_h);
                 let rect = Rect::from_center_size(center,
-                    vec2((col_w - gap_x).max(paint::MIN_HIT_TARGET_PX), owned_row_h))
+                    vec2((col_w - gap_x).max(paint::MIN_HIT_TARGET_PX).min(col_w), owned_row_h))
                     .intersect(grid);
                 if !rect.is_positive() { continue; }
                 let index = emoji_start + i;
@@ -4826,6 +4803,41 @@ fn draw_panel(
     );
     }
 
+    // Reconcile a shorter page before drawing focus, not after the visible
+    // rail has already been painted without its highlighted live target.
+    let count = state.pinyin.candidates().len();
+    let candidate = |slot: usize| Id::unique(("bp-osk-pinyin", slot));
+    let candidate_fallback = if count > 0 && state.focus.current == Some(candidate(1)) {
+        Some(candidate(2))
+    } else if count > 0 && (count + 2..=7).any(|i| state.focus.current == Some(candidate(i))) {
+        Some(candidate(count + 1))
+    } else {
+        None
+    };
+    if let Some(target) = candidate_fallback
+        && state.focus.current.is_some_and(|id| !state.focus.exists(id))
+        && state.focus.exists(target)
+    {
+        state.focus.current = Some(target);
+        state.focus.by_pointer = false;
+    }
+    if let Some((layout, preedit, words, scale)) = steam_candidate_paint {
+        let focused = state.focus.current.filter(|&id| state.focus.exists(id));
+        let focus = focused.and_then(|id| {
+            if id == candidate(1) {
+                Some(CandidateBarFocus::Previous)
+            } else if id == candidate(7) {
+                Some(CandidateBarFocus::Next)
+            } else {
+                (0..words.len()).find(|&i| id == candidate(i + 2)).map(CandidateBarFocus::Word)
+            }
+        });
+        paint_candidate_bar(
+            panel_ui.painter(), &layout, &preedit, &words, 0, focus,
+            state.pinyin.page(), state.pinyin.page_count(), scale,
+        );
+    }
+
     // Do not retain or dispatch a pointer/controller/trackpad event from an
     // unarmed frame. Rendering above stays live for the opening animation.
     if !armed {
@@ -4855,14 +4867,18 @@ fn draw_panel(
     caps.retain(|cap| complete_cap(cap.rect, live_clip)
         && (popup_at_start || modifier_transition || state.focus.exists(cap.id)));
     let live = |id| caps.iter().any(|cap| cap.id == id);
+    let previous_caps = &state.last_caps;
+    let held_live = |id| caps.iter().find(|cap| cap.id == id).is_some_and(|cap| {
+        !default_steam || previous_caps.iter().any(|&(old, rect)| old == id && rect == cap.rect)
+    });
     let mut retired_hold = false;
-    if state.pointer_hold.is_some_and(|h| !live(h.id)) {
+    if state.pointer_hold.is_some_and(|h| !held_live(h.id)) {
         state.pointer_hold = None;
         state.ignore_pointer_release = true;
         pointer_down_cap = None;
         retired_hold = true;
     }
-    if state.confirm_hold.is_some_and(|h| !live(h.id)) {
+    if state.confirm_hold.is_some_and(|h| !held_live(h.id)) {
         state.confirm_hold = None;
         // Do not erase an unrelated current A edge when its prior hold is
         // clipped. A release with no new edge has no current authority.
@@ -4870,7 +4886,7 @@ fn draw_panel(
         retired_hold = true;
     }
     for hold in &mut state.pad_holds {
-        if hold.is_some_and(|h| !live(h.id)) {
+        if hold.is_some_and(|h| !held_live(h.id)) {
             *hold = None;
             retired_hold = true;
         }
@@ -4886,11 +4902,12 @@ fn draw_panel(
     // Dual-trackpad projection: project touching fingers onto keys, trigger hover haptics on key transitions, paint hover & L/R reticles.
     let tp_paint = panel_ui.painter();
     let tp_sensitivity = state.prefs.trackpad_sensitivity_factor();
+    let exact_pad_hit = default_steam && (composing || extra_page == SteamExtraPage::Emoji);
     for idx in 0..2usize {
         let finger = state.touchpads[idx];
         if finger.down || finger.click {
             let pos = project_trackpad_pos_with_sensitivity(keys_rect, idx, finger.x, finger.y, tp_sensitivity);
-            let hovered = find_key_at(caps, pos);
+            let hovered = find_key_at(caps, pos, exact_pad_hit);
             let hovered_id = hovered.map(|c| c.id);
             if hovered_id != state.last_hovered_key[idx] {
                 if hovered_id.is_some() && state.effective_hover_haptics() {
@@ -5254,7 +5271,7 @@ fn draw_panel(
         && !is_reduced_motion(ui.ctx(), state) && ui.is_visible();
     for (index, finger) in state.pad_clicks.drain(..) {
         let pos = project_trackpad_pos_with_sensitivity(keys_rect, index, finger.x, finger.y, tp_sensitivity);
-        if screen.contains(pos) && let Some(cap) = find_key_at(caps, pos) {
+        if screen.contains(pos) && let Some(cap) = find_key_at(caps, pos, exact_pad_hit) {
             state.focus.current = Some(cap.id);
             if pad_shine && state.extended_popup.is_none() && cap.rect.intersect(ui.clip_rect()).is_positive() {
                 state.launcher_key_shine = Some((cap.id, now));
@@ -5517,27 +5534,6 @@ fn draw_panel(
         }
     }
 
-    // A shorter final page can remove the highlighted slot. Stay in the
-    // candidate row so the next A does not append the home letter instead.
-    let count = state.pinyin.candidates().len();
-    let candidate = |i: usize| Id::unique(("bp-osk-pinyin", i));
-    // At either end of the list the page arrow itself disappears.
-    // Keep a still-visible arrow, otherwise snap explicitly to the nearest
-    // surviving word before `Focus::end` can fall onto a number-row key.
-    let candidate_fallback = if count > 0 && state.focus.current == Some(candidate(1)) {
-        Some(candidate(2))
-    } else if count > 0 && (count + 2..=7).any(|i| state.focus.current == Some(candidate(i))) {
-        Some(candidate(count + 1))
-    } else {
-        None
-    };
-    if let Some(target) = candidate_fallback
-        && state.focus.current.is_some_and(|c| !state.focus.exists(c))
-        && state.focus.exists(target)
-    {
-        state.focus.current = Some(target);
-        state.focus.by_pointer = false;
-    }
     let symbols_entry = SteamExtraPage::Symbols.entry_id();
     let emoji_entry = SteamExtraPage::Emoji.entry_id();
     if state.focus.current == Some(symbols_entry)
@@ -5668,9 +5664,7 @@ fn draw_panel(
         let changed = if next { emoji_next } else { emoji_prev };
         if changed {
             state.steam_emoji_page = if next { emoji_page + 1 } else { emoji_page - 1 };
-            state.focus.current = Some(emoji_category_id(emoji_category));
-            state.focus.by_pointer = false;
-            state.last_caps.clear();
+            state.reanchor_layout_navigation(Some(emoji_category_id(emoji_category)));
         }
         state.discard_presses();
         ui.ctx().request_repaint();
@@ -5929,6 +5923,18 @@ impl CapScope {
         }
     }
 
+    fn candidate_gesture(self, state: &mut OskState, ui: &Ui, id: Id, rect: Rect) -> (bool, bool) {
+        let hit = self.focus(&mut state.focus, ui, id, rect);
+        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked());
+        let fresh = ui.input(|i| i.pointer.primary_pressed() && !i.pointer.primary_released());
+        let owner_armed = (!state.ignore_pointer_release && !state.extended_release_fence) || fresh;
+        let (click_ok, down) = self.pointer_gesture(ui, id, rect, &hit, owner_armed);
+        // Match the regular caps: a direction+confirm batch only moves, and
+        // a pointer release must belong to the same uninterrupted visible hit.
+        let activated = hit.activated && if clicked { click_ok } else { state.focus.last_dir.is_none() };
+        (activated, down)
+    }
+
     fn pointer_down(self, ui: &Ui, id: Id, rect: Rect) -> bool {
         self.live(rect) && ui.is_visible() && ui.is_enabled() && !osk_pointer_scrolled(ui)
             && ui.ctx().read_response(id).is_some_and(|r| r.is_pointer_button_down_on())
@@ -5995,8 +6001,14 @@ fn w14_osk_scroll_and_clip_retire_real_pointer_capture() {
     assert_eq!(run(vec![button(false)], clipped), (false, false));
 }
 
-fn find_key_at(caps: &[RenderedCap], pos: Pos2) -> Option<&RenderedCap> {
-    caps.iter().find(|c| c.rect.contains(pos)).or_else(|| {
+fn find_key_at(caps: &[RenderedCap], pos: Pos2, exact: bool) -> Option<&RenderedCap> {
+    let mut hits = caps.iter().filter(|c| c.rect.contains(pos));
+    if exact {
+        // A blank slot/seam isn't a shorter way to a neighboring action.
+        let cap = hits.next()?;
+        return hits.next().is_none().then_some(cap);
+    }
+    hits.next().or_else(|| {
         caps.iter()
             .filter(|c| c.rect.distance_to_pos(pos) <= 10.0)
             .min_by(|a, b| a.rect.center().distance_sq(pos).total_cmp(&b.rect.center().distance_sq(pos)))
@@ -10481,6 +10493,25 @@ mod tests {
     }
 
     #[test]
+    fn w40_deleted_separator_resnaps_caret_after_joined_emoji() {
+        for (action, caret) in [(OverlayAction::Backspace, 4), (OverlayAction::ForwardDelete, 3)] {
+            let mut state = OskState::default();
+            let mut value = "甲\u{1f469}\u{200d}x\u{1f4bb}乙".to_owned();
+            assert_eq!(osk_cluster_spans(&value), [(0, 1), (1, 3), (3, 4), (4, 5), (5, 6)]);
+            state.caret = caret;
+            assert!(apply_overlay_action(&mut state, &mut value, action, None, false).changed);
+            assert_eq!(value, "甲\u{1f469}\u{200d}\u{1f4bb}乙");
+            assert_eq!(state.caret, 4);
+            apply_overlay_action(&mut state, &mut value, OverlayAction::CaretLeft, None, false);
+            assert_eq!(state.caret, 1);
+            apply_overlay_action(&mut state, &mut value, OverlayAction::CaretRight, None, false);
+            assert_eq!(state.caret, 4);
+            assert!(apply_overlay_action(&mut state, &mut value, OverlayAction::Backspace, None, false).changed);
+            assert_eq!((value.as_str(), state.caret), ("甲乙", 1));
+        }
+    }
+
+    #[test]
     fn w12_emoji_recent_never_crosses_field_owner_or_private_domain() {
         let mut state = OskState::default();
         let first = Id::unique("w12-recent-first");
@@ -11556,6 +11587,212 @@ mod tests {
         assert_eq!(row[12].right(), 1276.0);
     }
 
+    fn w41_steam_synthetic_frame(
+        ctx: &egui::Context,
+        state: &mut OskState,
+        scale: f32,
+        now: f64,
+        events: Vec<egui::Event>,
+        input: OskInput,
+    ) -> (Vec<OverlayAction>, Vec<egui::epaint::ClippedShape>) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut input = Some(input);
+        let mut actions = Vec::new();
+        let out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
+            |ui| {
+                if let Some(input) = input.take() {
+                    actions = draw_overlay(state, ui, &Theme::default(), scale, screen, now, "Done", input);
+                }
+            },
+        );
+        (actions, out.shapes)
+    }
+
+    fn w41_steam_fixture() -> OskState {
+        OskState { instant_menus: true, nav_sounds: false, ..OskState::local_draft() }
+    }
+
+    fn w41_cap_rect(state: &OskState, id: Id) -> Rect {
+        state.last_caps.iter().find(|&&(key, _)| key == id).expect("published cap").1
+    }
+
+    fn w41_focus_fill(shape: &egui::Shape, rect: Rect) -> bool {
+        match shape {
+            egui::Shape::Rect(r) => r.fill == Color32::WHITE
+                && r.rect.min.distance_sq(rect.min) < 0.01 && r.rect.max.distance_sq(rect.max) < 0.01,
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| w41_focus_fill(s, rect)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn w41_steam_pinyin_page_arrows_and_short_final_word_share_painted_focus() {
+        let candidate = |slot: usize| Id::unique(("bp-osk-pinyin", slot));
+        let a = OskInput { confirm: true, ..Default::default() };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = m5_steam_context();
+            let mut state = w41_steam_fixture();
+            let mut time = 0.0;
+            let mut frame = |state: &mut OskState, input| {
+                time += 0.08;
+                w41_steam_synthetic_frame(&ctx, state, scale, time, vec![], input)
+            };
+            frame(&mut state, OskInput::default());
+            frame(&mut state, OskInput::default());
+            preedit(&mut state, "a");
+            assert!(state.pinyin.page_count() > 1);
+            let next = candidate(7);
+            state.focus.current = Some(next);
+            let (out, shapes) = frame(&mut state, OskInput::default());
+            assert!(out.is_empty());
+            let g = SteamOskGeometry::measure(effective_steam_osk_scale(&ctx, screen, scale, &state), &state);
+            let arrow = g.candidate_face(w41_cap_rect(&state, next));
+            assert!(shapes.iter().any(|s| w41_focus_fill(&s.shape, arrow)), "next arrow at {scale}");
+
+            while state.pinyin.page() < state.pinyin.page_count() {
+                let old = state.pinyin.page();
+                state.focus.current = Some(next);
+                assert!(frame(&mut state, a).0.is_empty(), "paging is not text or Done");
+                assert_eq!(state.pinyin.page(), old + 1);
+            }
+            let (out, shapes) = frame(&mut state, OskInput::default());
+            assert!(out.is_empty());
+            let words = state.pinyin.candidates();
+            assert!(!words.is_empty());
+            let last = candidate(words.len() + 1);
+            assert_eq!(state.focus.current, Some(last));
+            assert!(!state.focus.exists(next));
+            let rect = g.candidate_face(w41_cap_rect(&state, last));
+            assert!(shapes.iter().any(|s| w41_focus_fill(&s.shape, rect)), "final word at {scale}");
+            let expected: Vec<_> = words.last().unwrap().chars().map(OverlayAction::Char).collect();
+            assert_eq!(frame(&mut state, a).0, expected);
+        }
+    }
+
+    #[test]
+    fn w41_candidate_move_and_confirm_never_select_the_retargeted_word() {
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        let frame = |state: &mut OskState, at, input| {
+            w41_steam_synthetic_frame(&ctx, state, 1.42, at, vec![], input).0
+        };
+        frame(&mut state, 1.0, OskInput::default());
+        frame(&mut state, 1.1, OskInput::default());
+        preedit(&mut state, "a");
+        let first = Id::unique(("bp-osk-pinyin", 2usize));
+        state.focus.current = Some(first);
+        frame(&mut state, 1.2, OskInput::default());
+        assert!(frame(&mut state, 1.3, OskInput {
+            dir: Some(Dir::Right), confirm: true, rt: true, ..Default::default()
+        }).is_empty());
+        assert!(state.composing());
+        assert_ne!(state.focus.current, Some(first));
+        let next = Id::unique(("bp-osk-pinyin", 3usize));
+        assert_eq!(state.focus.current, Some(next));
+        let word: Vec<_> = state.pinyin.candidates()[1].chars().map(OverlayAction::Char).collect();
+        assert_eq!(frame(&mut state, 1.4, OskInput { confirm: true, ..Default::default() }), word);
+    }
+
+    #[test]
+    fn w41_candidate_primary_release_needs_the_same_visible_hit_after_zoom() {
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        let cap = Id::unique(("bp-osk-pinyin", 2usize));
+        let frame = |state: &mut OskState, scale, at, events| {
+            w41_steam_synthetic_frame(&ctx, state, scale, at, events, OskInput::default()).0
+        };
+        let edge = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }];
+        frame(&mut state, 1.25, 1.0, vec![]);
+        frame(&mut state, 1.25, 1.1, vec![]);
+        preedit(&mut state, "nihao");
+        frame(&mut state, 1.25, 1.2, vec![]);
+        let old = w41_cap_rect(&state, cap);
+        assert!(frame(&mut state, 1.25, 1.3, edge(old.center(), true)).is_empty());
+        frame(&mut state, 1.26, 1.4, vec![]);
+        let current = w41_cap_rect(&state, cap);
+        assert_ne!(old, current);
+        assert!(current.contains(old.center()), "only layout continuity was lost");
+        assert!(frame(&mut state, 1.26, 1.5, edge(old.center(), false)).is_empty());
+        assert!(state.composing());
+        let word: Vec<_> = state.pinyin.candidates()[0].chars().map(OverlayAction::Char).collect();
+        assert!(frame(&mut state, 1.26, 1.6, edge(current.center(), true)).is_empty());
+        assert_eq!(frame(&mut state, 1.26, 1.7, edge(current.center(), false)), word);
+    }
+
+    #[test]
+    fn w41_emoji_last_page_has_only_current_clusters_and_no_gap_snap() {
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        state.select_emoji_category(5);
+        let frame = |state: &mut OskState, at, input| {
+            w41_steam_synthetic_frame(&ctx, state, 1.5, at, vec![], input).0
+        };
+        for time in [1.0, 1.1] {
+            frame(&mut state, time, OskInput::default());
+        }
+        let a = OskInput { confirm: true, ..Default::default() };
+        state.focus.current = Some(emoji_page_id(true));
+        assert!(frame(&mut state, 1.2, a).is_empty());
+        assert_eq!(state.steam_emoji_page, 1);
+        assert!(frame(&mut state, 1.3, OskInput::default()).is_empty());
+        assert!(!state.focus.exists(emoji_page_id(true)));
+        assert!(!state.focus.exists(EMOJI_FACES[0].id()));
+        let id = EMOJI_DEV.id();
+        let rect = w41_cap_rect(&state, id);
+        let caps = [RenderedCap { id, rect, op: KeyOp::EmojiItem(EMOJI_DEV), secondary_op: None,
+            secondary_label: None, extended_base: None }];
+        let gap = pos2(rect.right() + 1.0, rect.center().y);
+        assert!(find_key_at(&caps, gap, false).is_some(), "old proximity would pick a key");
+        assert!(find_key_at(&caps, gap, true).is_none());
+        assert_eq!(find_key_at(&caps, rect.center(), true).map(|cap| cap.id), Some(id));
+
+        state.focus.current = Some(id);
+        let cluster: Vec<_> = EMOJI_DEV.0.chars().map(OverlayAction::Char).collect();
+        assert!(cluster.len() > 1);
+        assert_eq!(frame(&mut state, 1.4, a), cluster);
+        assert!(frame(&mut state, 1.5, OskInput { lb: true, rt: true, ..Default::default() }).is_empty());
+        assert!(frame(&mut state, 1.6, OskInput { back: true, confirm: true, rt: true,
+            ..Default::default() }).is_empty());
+        assert_eq!(state.steam_extra_page, SteamExtraPage::Keyboard);
+        assert_eq!(frame(&mut state, 1.7, OskInput { rt: true, ..Default::default() }),
+            [OverlayAction::Submit], "an independent fresh Done still edits the actual owner");
+    }
+
+    #[test]
+    fn w41_long_hold_on_reflowed_cap_retires_before_accent_and_b_still_cancels() {
+        let ctx = m5_steam_context();
+        let mut state = w41_steam_fixture();
+        let frame = |state: &mut OskState, scale, at, input| {
+            w41_steam_synthetic_frame(&ctx, state, scale, at, vec![], input).0
+        };
+        frame(&mut state, 1.0, 1.0, OskInput::default());
+        frame(&mut state, 1.0, 1.1, OskInput::default());
+        let id = Id::unique(("bp-osk-k", 2usize, 1usize));
+        let old = w41_cap_rect(&state, id);
+        state.focus.current = Some(id);
+        state.set_confirm_down(true);
+        assert!(frame(&mut state, 1.0, 1.2, OskInput { confirm: true, ..Default::default() }).is_empty());
+        assert!(state.confirm_hold.is_some());
+        assert!(frame(&mut state, 1.5, 1.8, OskInput::default()).is_empty());
+        assert_ne!(w41_cap_rect(&state, id), old);
+        assert!(state.confirm_hold.is_none() && !state.has_extended_popup());
+        state.set_confirm_down(false);
+        assert!(frame(&mut state, 1.5, 1.9, OskInput::default()).is_empty());
+
+        let ctx = m5_steam_context();
+        let mut owned = OskState { instant_menus: true, nav_sounds: false, ..OskState::owned_game_layer_draft() };
+        w41_steam_synthetic_frame(&ctx, &mut owned, 1.5, 2.0, vec![], OskInput::default());
+        preedit(&mut owned, "nihao");
+        let b = OskInput { back: true, confirm: true, rt: true, ..Default::default() };
+        assert_eq!(w41_steam_synthetic_frame(&ctx, &mut owned, 1.5, 2.1, vec![], b).0,
+            [OverlayAction::Hide]);
+        assert!(!owned.composing());
+    }
+
     #[test]
     fn w06_steam_osk_candidate_click_outside_the_28_point_face_commits_once() {
         let ctx = m5_steam_context();
@@ -11736,6 +11973,79 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(actions, vec![OverlayAction::Hide]);
         assert!(state.extended_popup().is_none());
+    }
+
+    #[test]
+    fn w40_scaled_owned_draft_cancel_and_same_label_reopen() {
+        use OverlayAction::{Backspace, CaretLeft, CaretRight, Char, Hide};
+
+        for ppp in [1.0_f32, 1.25, 1.42, 1.5] {
+            let ctx = m5_steam_context();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / ppp);
+            let theme = Theme::default();
+            let mut state = OskState::owned_game_layer_draft();
+            state.nav_sounds = false;
+            let label = "名字";
+            let first = Id::unique(("w40-draft", 1, label));
+            let second = Id::unique(("w40-draft", 2, label));
+            assert_ne!(first, second);
+
+            let draw = |state: &mut OskState, now, input| {
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default()
+                };
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                let mut input = Some(input);
+                let mut actions = Vec::new();
+                let mut frame = ctx.run_ui(raw, |ui| {
+                    if let Some(input) = input.take() {
+                        actions = draw_overlay(state, ui, &theme, 1.0, screen, now, label, input);
+                    }
+                });
+                frame.textures_delta.clear();
+                actions
+            };
+
+            let mut first_draft = "原名".to_owned();
+            state.sync_target(first, &first_draft);
+            assert!(draw(&mut state, 1.0, OskInput::default()).is_empty());
+            assert!(draw(&mut state, 1.3, OskInput::default()).is_empty());
+            preedit(&mut state, "nihao");
+            assert!(state.composing());
+            assert!(draw(&mut state, 1.4, OskInput::default()).is_empty());
+            let back = OskInput { back: true, rt: true, confirm: true, ..Default::default() };
+            let cancelled = draw(&mut state, 1.5, back);
+            assert_eq!(cancelled, [Hide], "scale {ppp}: B must beat word selection and RT");
+            let result = apply_overlay_action(&mut state, &mut first_draft, cancelled[0], None, false);
+            assert!(result.hide && !result.submitted && !result.changed);
+            assert_no_pending_input(&state);
+            assert_eq!(first_draft, "原名");
+
+            // Another owner with the same label starts from its own text.
+            // The synthetic fixture puts the caret through both observable clusters.
+            let mut second_draft = "甲\u{1f469}\u{200d}\u{1f4bb}e\u{301}乙".to_owned();
+            state.sync_target(second, &second_draft);
+            assert_eq!(state.active_target, Some(second));
+            assert_eq!(state.caret, 7);
+            assert!(draw(&mut state, 2.0, OskInput::default()).is_empty());
+            assert!(draw(&mut state, 2.3, OskInput::default()).is_empty());
+            assert!(!state.last_caps.is_empty(), "scale {ppp}: use visible production caps");
+            let left = OskInput { lb: true, ..Default::default() };
+            let right = OskInput { rb: true, ..Default::default() };
+            let erase = OskInput { x: true, rt: true, ..Default::default() };
+            let space = OskInput { y: true, ..Default::default() };
+            for (i, (input, expected, caret)) in [
+                (left, CaretLeft, 6), (left, CaretLeft, 4), (erase, Backspace, 1),
+                (right, CaretRight, 3), (erase, Backspace, 1), (space, Char(' '), 2),
+            ].into_iter().enumerate() {
+                let actions = draw(&mut state, 2.4 + i as f64 * 0.1, input);
+                assert_eq!(actions, [expected], "scale {ppp}, input {i}");
+                let result = apply_overlay_action(&mut state, &mut second_draft, actions[0], None, false);
+                assert!(!result.submitted && !result.hide);
+                assert_eq!(state.caret, caret, "scale {ppp}, input {i}");
+            }
+            assert_eq!((first_draft.as_str(), second_draft.as_str()), ("原名", "甲 乙"));
+        }
     }
 
     #[test]
