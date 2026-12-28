@@ -231,6 +231,27 @@ fn err_offline_id() -> Id {
 fn err_cancel_id() -> Id {
     Id::unique("bp-login-err-cancel")
 }
+// The same rendered scope is used by the host's focus entry, the card,
+// and the input fence. A new recovery visit is never the previous card
+// just because account and offline readiness look identical.
+type RecoveryScope=(u64,Option<u64>,bool);
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct RecoveryPaint {scope:RecoveryScope,first_frame:u64}
+impl RecoveryPaint {
+    fn observe(previous:Option<Self>,scope:RecoveryScope,frame:u64)->Self {
+        previous.filter(|p|p.scope==scope&&p.first_frame<=frame)
+            .unwrap_or(Self{scope,first_frame:frame})
+    }
+    fn armed(self,scope:RecoveryScope,frame:u64)->bool {
+        self.scope==scope && frame>self.first_frame
+    }
+}
+fn recovery_paint_key(ctx:&egui::Context)->Id {
+    Id::new(("bp-login-recovery-scope",ctx.viewport_id()))
+}
+fn preferred_recovery_id(scope:RecoveryScope)->Id {
+    (if scope.2 {err_offline_id()}else{err_retry_id()}).with(scope)
+}
 fn err_auto_id() -> Id {
     Id::unique("bp-login-err-auto")
 }
@@ -476,6 +497,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
         }
     });
     if leave_bp {
+        ctx.data_mut(|d|d.remove::<RecoveryPaint>(recovery_paint_key(&ctx)));
         bp.leave(&ctx);
         ctx.request_repaint();
         return;
@@ -486,6 +508,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     super::pin_modal::retire_session(bp);
     poll_sign_in_deadline(bp, app, &ctx);
     if app.login.cancelling {
+        ctx.data_mut(|d|d.remove::<RecoveryPaint>(recovery_paint_key(&ctx)));
         // Retire queued buttons with this page, not with the next account.
         let _ = bp.drain_pad_and_keys(&ctx, false);
         bp.focus.pause_frame();
@@ -645,6 +668,7 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
     let presses = bp.drain_pad_and_keys(&ctx, typing);
     // Under SteamGameMode (`SteamHeaderGroup::Hidden`), Exit Big Picture lives in `.BasicFooter` (`Start`).
     if steam_skin && !app.login.bp_osk_open && presses.iter().any(|(p, _)| *p == Press::Start) {
+        ctx.data_mut(|d|d.remove::<RecoveryPaint>(recovery_paint_key(&ctx)));
         nav_sound::play_with_policy(Cue::Back, nav_sounds);
         bp.leave(&ctx);
         ctx.request_repaint();
@@ -659,7 +683,17 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
                 true
             }
             LoginScreen::ConnectionError => {
-                crate::offline_ui::dismiss_connection(app);
+                // Retire only the exact current card after the actual Back
+                // action was accepted. A stale/unadmitted card is not a
+                // successful cancellation or reason to clear its error.
+                let accepted=app.login.connection_error.clone().zip(app.login.connection_visit())
+                    .is_some_and(|(err,visit)|crate::offline_ui::choose_connection(
+                        app,&err,visit,crate::offline_ui::ConnectionChoice::Back));
+                if !accepted {
+                    bp.focus.pause_frame();
+                    ctx.request_repaint();
+                    return;
+                }
                 true
             }
             LoginScreen::Form if !app.saved.is_empty() => {
@@ -823,23 +857,32 @@ fn show_inner(bp: &mut BigPicture, app: &mut SteamApp, ui: &mut Ui) {
             bp.focus.by_pointer = false;
             dir = None;
         }
-        if screen_kind == LoginScreen::ConnectionError && let Some(err) = &app.login.connection_error {
-            // The previous screen's exit/splash focus is not an actionable recovery choice.
-            let scope = (app.login.saved_focus, err.offline_ready);
-            let marker = Id::unique("bp-login-recovery-scope");
-            let instance = marker.with((&err.account, scope));
-            if ctx.data(|d| d.get_temp::<Id>(marker)) != Some(instance) {
-                bp.focus.current = Some((if err.offline_ready { err_offline_id() } else { err_retry_id() }).with(scope));
-                bp.focus.by_pointer = false;
-                ctx.data_mut(|d| d.insert_temp(marker, instance));
-                // Positions from the splash cannot navigate the new dialog.
-                if dir.take().is_some() { press = false; }
-            } else if dir.is_some() {
-                // Never activate a different account/row in a move+confirm batch.
-                press = false;
+        if screen_kind == LoginScreen::ConnectionError {
+            let marker=recovery_paint_key(&ctx);
+            let scope=app.login.connection_visit().zip(app.login.connection_error.as_ref())
+                .map(|(visit,err)|(visit,app.login.saved_focus,err.offline_ready));
+            if let Some(scope)=scope.filter(|_|super::handoff::focused(&ctx)) {
+                let frame=ctx.cumulative_frame_nr();
+                let witness=ctx.data_mut(|d|{
+                    let witness=RecoveryPaint::observe(d.get_temp(marker),scope,frame);
+                    d.insert_temp(marker,witness);witness
+                });
+                if !witness.armed(scope,frame) {
+                    bp.focus.current=Some(preferred_recovery_id(scope));
+                    bp.focus.by_pointer=false;
+                    // The full entry frame is presentation only, including
+                    // A without a direction and any previous splash edge.
+                    dir=None;press=false;
+                    ctx.request_repaint();
+                } else if dir.is_some() {
+                    press=false;
+                }
+            } else {
+                dir=None;press=false;bp.focus.current=None;
+                ctx.data_mut(|d|d.remove::<RecoveryPaint>(marker));
             }
         } else {
-            ctx.data_mut(|d| d.remove::<Id>(Id::unique("bp-login-recovery-scope")));
+            ctx.data_mut(|d| d.remove::<RecoveryPaint>(recovery_paint_key(&ctx)));
         }
         bp.focus.begin(ui, dir, press);
         bp.focus.moved |= row.is_some();
@@ -1638,12 +1681,12 @@ fn draw_guard(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, guards: &[Guard],
 
 /// Measure in unscaled points, including translated pill widths, before
 /// centering. Otherwise a stacked action row can fall outside the focus clip.
-fn recovery_layout(width: f32, height: f32, scale: f32, widths: &[f32]) -> (bool, f32, f32, f32) {
+fn recovery_layout(width: f32, height: f32, scale: f32, widths: &[f32], header:f32, notice:f32) -> (bool, f32, f32, f32) {
     let total = widths.iter().sum::<f32>() + 16.0 * widths.len().saturating_sub(1) as f32;
     let stacked = total * scale > width.min(980.0 * scale);
     let rows = if stacked { widths.len() } else { 1 };
     let buttons = if stacked { widths.iter().copied().fold(360.0_f32, f32::max) } else { total };
-    let content = 198.0 + rows as f32 * 68.0 + 94.0;
+    let content = header + rows as f32 * 68.0 + notice + 16.0;
     let s = scale.min(width / buttons.max(480.0)).min(height / content);
     (stacked, s, buttons * s, content * s)
 }
@@ -1655,11 +1698,11 @@ struct RecoveryControls {
     notice: Rect,
 }
 
-fn recovery_controls(view: Rect, width: f32, scale: f32, widths: &[f32]) -> RecoveryControls {
-    let (stacked, s, row_w, total_h) = recovery_layout(width, view.height().max(1.0), scale, widths);
+fn recovery_controls_sized(view: Rect, width: f32, scale: f32, widths: &[f32], header:f32, notice:f32) -> RecoveryControls {
+    let (stacked, s, row_w, total_h) = recovery_layout(width, view.height().max(1.0), scale, widths,header,notice);
     let top = view.center().y - total_h * 0.5;
     let mut x = view.center().x - row_w * 0.5;
-    let mut y = top + 198.0 * s;
+    let mut y = top + header * s;
     let mut buttons = Vec::with_capacity(widths.len());
     for natural in widths {
         let bw = if stacked { row_w } else { *natural * s };
@@ -1674,8 +1717,73 @@ fn recovery_controls(view: Rect, width: f32, scale: f32, widths: &[f32]) -> Reco
         y += 68.0 * s;
     }
     let col_w = width.min(980.0 * s);
-    let notice = Rect::from_min_size(pos2(view.center().x - col_w * 0.5, y), vec2(col_w, 78.0 * s));
+    let notice = Rect::from_min_size(pos2(view.center().x - col_w * 0.5, y), vec2(col_w, notice * s));
     RecoveryControls { scale: s, top, buttons, notice }
+}
+#[cfg(test)]
+fn recovery_controls(view:Rect,width:f32,scale:f32,widths:&[f32])->RecoveryControls{
+    recovery_controls_sized(view,width,scale,widths,198.0,78.0)
+}
+
+// Keep the locally sanitized primary diagnostic legible, including
+// ordinary translated multiline errors. Pathologically large diagnostic
+// payloads must not make Retry/Back unreadably tiny.
+fn recovery_reason(sanitized:&str)->String {
+    const MAX_CHARS:usize=480;
+    if let Some((end,_))=sanitized.char_indices().nth(MAX_CHARS) {
+        format!("{}…",&sanitized[..end])
+    }else{sanitized.to_owned()}
+}
+
+struct RecoveryCopy {
+    galleys: Vec<std::sync::Arc<egui::Galley>>,
+    tops: [f32;4],
+    header: f32,
+    notice: f32,
+}
+fn recovery_copy(p:&egui::Painter, s:f32, width:f32, labels:[&str;4],
+    notice:&str, offline_ready:bool, steam_skin:bool, ink:&LoginInk)->RecoveryCopy {
+    let fonts=[w::font_bold(30.0*s),w::font(18.0*s),w::font(15.0*s),w::font_semibold(20.0*s)];
+    let colors=[ink.text,ink.dim,ink.faint,ink.text];
+    let mut tops=[0.0;4];
+    let min_tops=[50.0,90.0,136.0,161.0];
+    let mut galleys=Vec::with_capacity(4);
+    let mut bottom=0.0_f32;
+    for (i, label) in labels.into_iter().enumerate() {
+        let mut job=egui::text::LayoutJob::simple(label.to_owned(),fonts[i].clone(),colors[i],width.max(1.0));
+        job.wrap.break_anywhere=true;
+        let galley=p.layout_job(job);
+        let top=(min_tops[i]*s).max(bottom+3.0*s);
+        tops[i]=top;bottom=top+galley.size().y;
+        galleys.push(galley);
+    }
+    let notice_w=if offline_ready {
+        if steam_skin {width-(zoo::TOGGLE_WIDTH_CSS+3.0*zoo::CARD_PAD_CSS)*s} else {width-68.0*s}
+    }else{width};
+    let font=w::font(if steam_skin && offline_ready {16.0*s}else{17.0*s});
+    let mut job=egui::text::LayoutJob::simple(notice.to_owned(),font,ink.faint,notice_w.max(1.0));
+    job.wrap.break_anywhere=true;
+    let notice_g=p.layout_job(job);
+    RecoveryCopy{galleys,tops,header:(198.0*s).max(bottom+10.0*s)/s,
+        notice:(78.0*s).max(notice_g.size().y+12.0*s)/s}
+}
+fn recovery_controls_for_copy(p:&egui::Painter, view:Rect,width:f32,scale:f32,widths:&[f32],
+    labels:[&str;4],notice:&str,offline_ready:bool,steam_skin:bool,ink:&LoginInk)->(RecoveryControls,RecoveryCopy){
+    let mut layout=recovery_controls_sized(view,width,scale,widths,198.0,78.0);
+    let mut copy=recovery_copy(p,layout.scale,layout.notice.width(),labels,notice,offline_ready,steam_skin,ink);
+    // The very same wrapped galleys drive the layout. Shrinking only when the
+    // complete measured card exceeds the viewport preserves readable 150%
+    // type on ordinary screens and leaves Cancel inside on short ones.
+    for _ in 0..6 {
+        let next=recovery_controls_sized(view,width,layout.scale,widths,copy.header,copy.notice);
+        let stable=(next.scale-layout.scale).abs()<0.0001;
+        layout=next;
+        if stable { return (layout,copy); }
+        copy=recovery_copy(p,layout.scale,layout.notice.width(),labels,notice,offline_ready,steam_skin,ink);
+    }
+    let layout=recovery_controls_sized(view,width,layout.scale,widths,copy.header,copy.notice);
+    let copy=recovery_copy(p,layout.scale,layout.notice.width(),labels,notice,offline_ready,steam_skin,ink);
+    (layout,copy)
 }
 
 fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Option<Id> {
@@ -1696,25 +1804,38 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
         paint::pill_width(ui, icon.is_some(), label, f.s) / f.s
     }).collect();
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
-    let layout = recovery_controls(f.view, width, f.s, &widths);
-    let s = layout.scale;
-    let col_w = layout.notice.width();
     let p = ui.painter().clone();
     let steam_skin = bp.is_steam_skin();
     let ink = LoginInk::new(steam_skin, &f.t);
-    let cx = f.view.center().x;
-    let at = |line: f32| pos2(cx, layout.top + line * s);
-    p.text(at(0.0), Align2::CENTER_TOP, icons::PLUGS, w::font(40.0 * s), ink.away);
-    paint::line(&p, at(50.0), Align2::CENTER_TOP, t!("Connection error"), w::font_bold(30.0 * s), ink.text, col_w);
     let subtitle = f.app.login.recovery_notice.map_or_else(
         || t!("Aurora can't reach the Steam servers right now."), crate::login::RecoveryNotice::label);
-    let font = w::font(18.0 * s);
-    let sw = paint::text_width(&p, subtitle, font.clone()).min(col_w);
-    paint::wrapped(&p, at(90.0) - vec2(sw * 0.5, 0.0), subtitle, font, ink.dim, sw, 2);
-    paint::line(&p, at(136.0), Align2::CENTER_TOP, &crate::login::login_error_text(&err.message), w::font(15.0 * s), ink.faint, col_w);
-    let who = f.app.saved.iter().find(|a| a.account_name.eq_ignore_ascii_case(&err.account));
-    let name = who.map(|a| a.persona_name.as_str()).filter(|name| !name.is_empty()).unwrap_or(&err.account);
-    paint::line(&p, at(161.0), Align2::CENTER_TOP, name, w::font_semibold(20.0 * s), ink.text, col_w);
+    let error=recovery_reason(&crate::login::login_error_text(&err.message));
+    // An ambiguous or changed saved account cannot lend another account's
+    // display name to this card.
+    let mut who=f.app.saved.iter().filter(|a|a.account_name.eq_ignore_ascii_case(&err.account)
+        && f.app.login.saved_focus.is_none_or(|owner|owner==a.steam_id));
+    let first=who.next();
+    let name=first.filter(|_|who.next().is_none()).map(|a|a.persona_name.as_str())
+        .filter(|name|!name.is_empty()).unwrap_or(&err.account);
+    let labels=[t!("Connection error"),subtitle,error.as_str(),name];
+    let notice_label=if err.offline_ready {
+        t!("Next time, start in offline mode by itself when Steam can't be reached")
+    } else if matches!(f.app.login.recovery_notice,Some(crate::login::RecoveryNotice::CacheUnavailable|crate::login::RecoveryNotice::AccountChanged)) {
+        f.app.login.recovery_notice.map(crate::login::RecoveryNotice::label).unwrap_or(t!("Unavailable"))
+    } else {t!("Offline mode needs one online sign-in on this PC first.")};
+    let (layout,copy)=recovery_controls_for_copy(&p,f.view,width,f.s,&widths,labels,notice_label,err.offline_ready,steam_skin,&ink);
+    let s=layout.scale;
+    let col_w=layout.notice.width();
+    let cx=f.view.center().x;
+    p.text(pos2(cx,layout.top),Align2::CENTER_TOP,icons::PLUGS,w::font(40.0*s),ink.away);
+    for (((label,top),galley),color) in labels.into_iter().zip(copy.tops).zip(copy.galleys)
+        .zip([ink.text,ink.dim,ink.faint,ink.text]) {
+        paint::line_galley(&p,pos2(cx,layout.top+top),Align2::CENTER_TOP,label,galley,color);
+    }
+    let armed = ui.ctx().data(|d|d.get_temp::<RecoveryPaint>(recovery_paint_key(ui.ctx())))
+        .is_some_and(|w|w.armed(scope,ui.ctx().cumulative_frame_nr()))
+        && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
+        && super::handoff::focused(ui.ctx()) && bp.focus.last_dir.is_none() && !bp.focus.moved;
 
     let mut actions = crate::offline_ui::ConnectionActions::default();
     let clip = ui.clip_rect().intersect(f.view);
@@ -1734,7 +1855,7 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
             }
             hit.activated
         };
-        if activated && ui.is_enabled() && ui.is_visible() && rect.is_positive() && clip.contains_rect(rect) {
+        if activated && armed && ui.is_enabled() && ui.is_visible() && rect.is_positive() && clip.contains_rect(rect) {
             actions.record(action);
         }
     }
@@ -1743,7 +1864,7 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
     if err.offline_ready {
         let row_r = layout.notice;
         let hit = bp.focus.item(ui, err_auto_id().with(scope), row_r, f.view, Place::Page);
-        let label = t!("Next time, start in offline mode by itself when Steam can't be reached");
+        let label = notice_label;
         if steam_skin {
             if hit.focused {
                 bp.focus.hide_ring();
@@ -1769,8 +1890,10 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
             let text_w = (toggle_r.left() - row_r.left() - zoo::CARD_PAD_CSS * 2.0 * s).max(1.0);
             let font = w::font(16.0 * s);
             let ink = if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL };
-            let height = p.layout(label.to_string(), font.clone(), ink, text_w).size().y.min(66.0 * s);
-            paint::wrapped(&p, pos2(row_r.left() + zoo::CARD_PAD_CSS * s, row_r.center().y - height * 0.5), label, font, ink, text_w, 3);
+            let mut job=egui::text::LayoutJob::simple(label.to_owned(),font,ink,text_w);
+            job.wrap.break_anywhere=true;
+            let galley=p.layout_job(job);
+            paint::line_galley(&p,pos2(row_r.left()+zoo::CARD_PAD_CSS*s,row_r.center().y),Align2::LEFT_CENTER,label,galley,ink);
         } else {
             p.rect_filled(row_r, paint::radius(12.0 * s), w::mix(f.t.surface, f.t.raised, 0.4 + 0.5 * hit.glow));
             let check_r = Rect::from_center_size(pos2(row_r.left() + 26.0 * s, row_r.center().y), vec2(26.0 * s, 26.0 * s));
@@ -1781,24 +1904,29 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
             }
             let width = (col_w - 68.0 * s).max(1.0);
             let font = w::font(17.0 * s);
-            let height = p.layout(label.to_string(), font.clone(), f.t.text_dim, width).size().y.min(66.0 * s);
-            paint::wrapped(&p, pos2(check_r.right() + 14.0 * s, row_r.center().y - height * 0.5), label, font, f.t.text_dim, width, 3);
+            let mut job=egui::text::LayoutJob::simple(label.to_owned(),font,f.t.text_dim,width);
+            job.wrap.break_anywhere=true;
+            let galley=p.layout_job(job);
+            paint::line_galley(&p,pos2(check_r.right()+14.0*s,row_r.center().y),Align2::LEFT_CENTER,label,galley,f.t.text_dim);
             if hit.focused {
                 bp.focus.ring_around(row_r, 12.0 * s);
             }
         }
-        toggle_auto = hit.activated && ui.is_enabled() && ui.is_visible()
+        toggle_auto = hit.activated && armed && ui.is_enabled() && ui.is_visible()
             && row_r.is_positive() && clip.contains_rect(row_r);
     } else {
-        let label = t!("Offline mode needs one online sign-in on this PC first.");
-        let font = w::font(17.0 * s);
-        let width = paint::text_width(&p, label, font.clone()).min(col_w);
-        paint::wrapped(&p, pos2(cx - width * 0.5, layout.notice.top()), label, font, ink.faint, width, 3);
+        let font=w::font(17.0*s);
+        let mut job=egui::text::LayoutJob::simple(notice_label.to_owned(),font,ink.faint,col_w.max(1.0));
+        job.wrap.break_anywhere=true;
+        let galley=p.layout_job(job);
+        paint::line_galley(&p,pos2(cx,layout.notice.top()),Align2::CENTER_TOP,notice_label,galley,ink.faint);
     }
 
     if let Some(choice) = actions.choice() {
         nav_sound::play_input_cue(ui.ctx(), if choice == Choice::Back { Cue::Back } else { Cue::Confirm }, true);
-        crate::offline_ui::choose_connection(f.app, &err, visit, choice);
+        if crate::offline_ui::choose_connection(f.app, &err, visit, choice) {
+            retire_login_ui(bp,f.app);
+        }
         ui.ctx().request_repaint();
     } else if actions.is_empty() && toggle_auto {
         nav_sound::play_input_cue(ui.ctx(), Cue::Confirm, true);
@@ -1806,7 +1934,55 @@ fn draw_connection_error(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> Opt
         crate::offline_ui::set_auto_offline_for_card(f.app, &err, visit, value);
         ui.ctx().request_repaint();
     }
-    Some(if err.offline_ready { err_offline_id() } else { err_retry_id() }.with(scope))
+    Some(preferred_recovery_id(scope))
+}
+
+#[cfg(test)]
+#[test]
+fn w45_recovery_scope_retires_same_account_new_visit_and_entry_press() {
+    let old=(12,Some(7),true);
+    let new=(13,Some(7),true);
+    let first=RecoveryPaint::observe(None,old,20);
+    assert!(!first.armed(old,20));
+    assert!(first.armed(old,21));
+    let second=RecoveryPaint::observe(Some(first),new,21);
+    assert_ne!(preferred_recovery_id(old),preferred_recovery_id(new));
+    assert_eq!(preferred_recovery_id(new),err_offline_id().with(new));
+    assert!(!second.armed(new,21));
+    assert!(!second.armed(old,22));
+    assert!(second.armed(new,22));
+    let unavailable=(13,Some(7),false);
+    assert!(!RecoveryPaint::observe(Some(second),unavailable,22).armed(unavailable,22));
+    assert_eq!(preferred_recovery_id(unavailable),err_retry_id().with(unavailable));
+}
+
+#[cfg(test)]
+#[test]
+fn w45_recovery_multilingual_reason_and_controls_fit_at_150_percent() {
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let view=Rect::from_min_size(pos2(0.0,25.0),vec2(770.0,360.0));
+    let reason="Connexion indisponible temporairement. Повторите попытку, сохранив текущие настройки. ".repeat(3);
+    let labels=["Connection error","请检查连接并重试",reason.as_str(),"Synthetic account"];
+    let notice="La próxima vez, iniciar automáticamente sin conexión si no se puede contactar con Steam.";
+    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),..Default::default()},|ui|{
+        let ink=LoginInk::new(true,&Theme::default());
+        let (layout,copy)=recovery_controls_for_copy(ui.painter(),view,view.width()-12.0,1.5,
+            &[412.0,468.0,176.0],labels,notice,true,true,&ink);
+        assert!(layout.scale>0.0 && layout.scale<=1.5);
+        assert!(layout.buttons.iter().all(|r|view.contains_rect(*r)));
+        assert!(view.contains_rect(layout.notice));
+        for (i,g) in copy.galleys.iter().enumerate() {
+            assert_eq!(g.job.text,labels[i]);
+            assert!(!g.elided);
+            assert!(layout.top+copy.tops[i]+g.size().y<=layout.buttons[0].top()+0.1);
+        }
+    });
+    out.textures_delta.clear();
+    assert_eq!(recovery_reason(&reason),reason);
+    let bounded=recovery_reason(&"错".repeat(700));
+    assert_eq!(bounded.chars().count(),481);
+    assert!(bounded.ends_with('…'));
 }
 
 #[cfg(test)]
