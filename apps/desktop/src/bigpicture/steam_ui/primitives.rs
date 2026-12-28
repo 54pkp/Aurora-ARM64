@@ -703,7 +703,6 @@ pub(super) enum CapsuleArtTreatment {
     OdinHomeIdle,
     OdinLibraryIdle,
     OdinLibraryMeasuredIdle,
-    DimmedLibrarySort,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -992,10 +991,6 @@ fn paint_capsule_card(
         let a = (255.0 * opacity).round() as u8;
         if a == 0 { return true; }
         match treatment {
-            CapsuleArtTreatment::DimmedLibrarySort => {
-                w::paint_soft_cover_layer(ui, shown, texture, cr, spread, true, opacity);
-                true
-            }
             CapsuleArtTreatment::OdinHomeIdle => {
                 // Keep BasicUI's 90% RGB independent of the transition's opacity.
                 w::paint_tinted_cover_texture_at(ui, shown, texture, cr, Color32::from_rgba_unmultiplied(230, 230, 230, a));
@@ -2358,6 +2353,21 @@ pub(crate) fn sp_modal_shell(
     title: Option<&str>,
     scale: f32,
 ) -> SpModalChrome {
+    let e = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
+    sp_modal_shell_chrome(ui, screen, card_rect, e, title, scale)
+}
+
+/// The caller owns the one backdrop; card, title, layout and dismissal
+/// still belong to the standard shell. Other callers retain their own veil.
+pub(super) fn sp_modal_shell_without_scrim(
+    ui: &Ui, screen: Rect, card_rect: Rect, title: Option<&str>, scale: f32,
+) -> SpModalChrome {
+    sp_modal_shell_chrome(ui, screen, card_rect, 0.0, title, scale)
+}
+
+fn sp_modal_shell_chrome(
+    ui: &Ui, screen: Rect, card_rect: Rect, scrim: f32, title: Option<&str>, scale: f32,
+) -> SpModalChrome {
     if !rect_is_finite(screen) || !rect_is_finite(card_rect) {
         return SpModalChrome {
             content_rect: Rect::from_min_size(sanitize_rect(card_rect).min, Vec2::ZERO),
@@ -2365,16 +2375,11 @@ pub(crate) fn sp_modal_shell(
         };
     }
     let s = sanitize_scale(scale);
-    let e = if extent.is_finite() {
-        extent.clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
     let modal_key = title.unwrap_or("modal");
     let dismissed_outside = sp_modal_outside_clicked(ui, screen, card_rect, |idx| {
         Id::unique(("sp-modal-outside", modal_key, idx))
     });
-    let content_rect = paint_sp_modal_shell(ui.painter(), screen, card_rect, e, title, s, 1.0);
+    let content_rect = paint_sp_modal_shell(ui.painter(), screen, card_rect, scrim, title, s, 1.0);
     SpModalChrome {
         content_rect,
         dismissed_outside,
