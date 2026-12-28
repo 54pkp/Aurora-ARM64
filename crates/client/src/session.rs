@@ -1717,12 +1717,98 @@ fn w33_workshop_item_actor_rejects_old_or_wrong_transport() {
     ] { assert!(!workshop_item_actor_current(link, owner, epoch, asked_owner, asked_epoch)); }
 }
 
+pub(super) const OTHER_DEVICE_PLAYING_REASON: &str =
+    "This Steam account is playing on another device.";
+
 // Read only the real same-account CM 9600 observation, at admission time.
 // An absent, false, stale, future, or offline sample is not a busy reason.
-fn other_device_blocks_play_at(link: Link, observation: Option<(bool, std::time::Instant)>,
+pub(super) fn other_device_blocks_play_at(link: Link, observation: Option<(bool, std::time::Instant)>,
     now: std::time::Instant) -> bool {
     link == Link::Online && observation.is_some_and(|(blocked, at)| blocked
         && now.checked_duration_since(at).is_some_and(|age| age <= Duration::from_secs(60)))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct OtherDeviceLaunchDenied;
+
+// Both queued external routes sample their exact connection immediately before
+// invoking the route. An earlier handoff choice is not a device-busy waiver.
+fn run_queued_external_launch<T>(
+    evidence: Option<&crate::family::FamilyLaunchSnapshot>,
+    scope: crate::LaunchScope,
+    sink: &Sink,
+    route: impl FnOnce() -> Result<T, String>,
+) -> Result<Option<T>, OtherDeviceLaunchDenied> {
+    if let Some(reason) = evidence.and_then(|snapshot|
+        snapshot.worker_block_reason(scope.owner, scope.login_epoch, scope.app_id))
+    {
+        if reason == OTHER_DEVICE_PLAYING_REASON {
+            return Err(OtherDeviceLaunchDenied);
+        }
+        sink(Event::Error(reason.into()));
+        return Ok(None);
+    }
+    match route() {
+        Ok(result) => Ok(Some(result)),
+        Err(error) => {
+            sink(Event::Error(error));
+            Ok(None)
+        }
+    }
+}
+
+#[test]
+fn w34_queued_external_launch_rechecks_late_device_busy() {
+    // The two production route workers both enter the helper below. Synthetic
+    // route bodies are never allowed to reach an external client.
+    for app_id in [41, 42] {
+        let snapshot = crate::family::FamilyLaunchSnapshot::connected(7, 11);
+        let scope = crate::LaunchScope { owner: 7, login_epoch: 11, app_id,
+            turn: 3, phase: crate::LaunchPhase::Spawn };
+        assert_eq!(snapshot.worker_block_reason(7, 11, app_id), None);
+
+        let (queued, worker_queued) = std::sync::mpsc::sync_channel(0);
+        let (resume, worker_resume) = std::sync::mpsc::sync_channel(0);
+        let sink: Sink = std::sync::Arc::new(|_| panic!("only the actor emits the scoped denial"));
+        let worker_snapshot = snapshot.clone();
+        let worker = std::thread::spawn(move || {
+            queued.send(()).unwrap();
+            worker_resume.recv().unwrap();
+            run_queued_external_launch::<()>(Some(&worker_snapshot), scope, &sink,
+                || panic!("late authoritative busy must not invoke an external route"))
+        });
+        worker_queued.recv().unwrap();
+        snapshot.observe_other_device(&Event::OtherDevicePlaying {
+            owner: 7, epoch: 11, blocked: Some(true), app_id: Some(99),
+        });
+        resume.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Err(OtherDeviceLaunchDenied));
+    }
+}
+
+#[test]
+fn w34_queued_external_launch_rejects_retired_scope_without_guessing_busy() {
+    let snapshot = crate::family::FamilyLaunchSnapshot::connected(7, 11);
+    let scope = crate::LaunchScope { owner: 7, login_epoch: 11, app_id: 41,
+        turn: 3, phase: crate::LaunchPhase::Spawn };
+    let clean: Sink = std::sync::Arc::new(|_| panic!("no positive busy evidence"));
+    for (owner, epoch, blocked) in [(8, 11, Some(true)), (7, 10, Some(true)),
+        (7, 11, Some(false)), (7, 11, None)]
+    {
+        snapshot.observe_other_device(&Event::OtherDevicePlaying { owner, epoch, blocked, app_id: None });
+        assert_eq!(run_queued_external_launch(Some(&snapshot), scope, &clean, || Ok(1)), Ok(Some(1)));
+    }
+    snapshot.retire();
+    snapshot.observe_other_device(&Event::OtherDevicePlaying {
+        owner: 7, epoch: 11, blocked: Some(true), app_id: Some(99),
+    });
+    let retired: Sink = std::sync::Arc::new(|event| {
+        assert!(matches!(event, Event::Error(reason) if reason == "Game is unavailable"));
+    });
+    assert_eq!(run_queued_external_launch::<()>(Some(&snapshot), scope, &retired,
+        || panic!("a retired online worker must not invoke its route")), Ok(None));
+    // A worker admitted on the existing offline path has no online snapshot.
+    assert_eq!(run_queued_external_launch(None, scope, &clean, || Ok(1)), Ok(Some(1)));
 }
 
 #[test]
@@ -2652,6 +2738,10 @@ enum LaunchUpdate {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     NativeExited(NativeLauncherTerminal),
     Failed(std::borrow::Cow<'static, str>),
+    ExternalDeviceBusy {
+        scope: crate::LaunchScope,
+        run: std::sync::Weak<std::sync::atomic::AtomicBool>,
+    },
     Exited(Option<std::path::PathBuf>),
 }
 type LaunchTx = mpsc::UnboundedSender<(AppId, LaunchUpdate)>;
@@ -5334,7 +5424,6 @@ struct Online {
     inspection_epoch: InspectionEpoch,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     move_scope: StorageMoveScope,
-    other_device_playing: Option<(bool, std::time::Instant)>,
     handoffs: Handoffs,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     steam_exit: SteamExitReview,
@@ -7840,7 +7929,6 @@ async fn online(
         inspection_epoch: InspectionEpoch::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         move_scope: StorageMoveScope::new(storage.clone()),
-        other_device_playing: None,
         cloud_turn: 0,
         cloud_pending_read: std::sync::atomic::AtomicU64::new(0),
         cloud_report_read: 0,
@@ -9002,7 +9090,7 @@ async fn online(
                     }
                     st.launch_receipt(app_id, crate::LaunchPhase::Prepare, crate::LaunchOutcome::Begun, sink);
                     if st.other_device_blocks_play() {
-                        st.launch_failed(app_id, crate::LaunchPhase::Prepare, "This Steam account is playing on another device.".into(), sink);
+                        st.launch_failed(app_id, crate::LaunchPhase::Prepare, OTHER_DEVICE_PLAYING_REASON.into(), sink);
                         continue;
                     }
                     if let Some(reason) = st.family_play_block(app_id) {
@@ -11113,6 +11201,7 @@ async fn online(
             }
             Some(call) = ipc_rx.recv() => st.ipc_call(call, sink, chat_sink, &mut achievement_reads),
             Some((app_id, update)) = exit_rx.recv() => {
+                let mut external_busy = None;
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let mut native_exit: Option<NativeLauncherTerminal> = None;
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -11254,6 +11343,14 @@ async fn online(
                         native_exit = Some(terminal);
                         (None, None)
                     }
+                    LaunchUpdate::ExternalDeviceBusy { scope, run } => {
+                        let Some(flag) = st.stop_flags.get(&app_id) else { continue; };
+                        if scope.app_id != app_id || !run.ptr_eq(&std::sync::Arc::downgrade(flag)) {
+                            continue;
+                        }
+                        external_busy = Some(scope);
+                        (None, None)
+                    }
                     LaunchUpdate::Exited(dir) => (dir, None),
                 };
                 if st.running.remove(&app_id).is_none() {
@@ -11305,7 +11402,7 @@ async fn online(
                 let superseded = preparations.turn(app_id).is_some_and(|turn| turn != st.cloud_turn);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 preparations.finish(app_id);
-                st.stop_flags.remove(&app_id);
+                let stop_flag = st.stop_flags.remove(&app_id);
                 st.retire_layout_launch(app_id);
                 st.official.remove(&app_id);
                 if st.pad_users.remove(&app_id) {
@@ -11319,12 +11416,25 @@ async fn online(
                     st.ipc.forget(&token);
                     crate::ipc::game_closed(&conn, &st.auth, app_id);
                 }
-                if st.pending_play.remove(&app_id) {
+                if st.pending_play.remove(&app_id) || external_busy.is_some() {
                     // No start edge, no playtime, presence or exit upload.
                     // The directory may have been needed by IPC during startup.
                     st.launched_dirs.remove(&app_id);
                     st.unconnected_play.remove(&app_id);
                     sink(Event::ControllerLayoutRoute { app_id, enabled: false });
+                    if let Some(scope) = external_busy {
+                        // This was an admission refusal, not an unverified
+                        // process exit. Do not report a generic failure or
+                        // retry a different route using the old intent.
+                        st.drm_relaunch.remove(&app_id);
+                        if !stop_flag.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+                            && scope.owner == st.me && scope.login_epoch == st.launch_epoch
+                        {
+                            sink(Event::LaunchScoped { scope,
+                                outcome: crate::LaunchOutcome::Failed(OTHER_DEVICE_PLAYING_REASON.into()) });
+                        }
+                        continue;
+                    }
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     if cancelled {
                         st.drm_relaunch.remove(&app_id);
@@ -11661,9 +11771,10 @@ impl Online {
             9600 => {
                 let n: proto::CMsgClientPlayingSessionState = p.body()?;
                 if self.link == Link::Online {
-                    self.other_device_playing = n.playing_blocked.map(|blocked| (blocked, std::time::Instant::now()));
-                    sink(Event::OtherDevicePlaying { owner: self.me, epoch: self.launch_epoch,
-                        blocked: n.playing_blocked, app_id: n.playing_app.filter(|id| *id != 0) });
+                    let event = Event::OtherDevicePlaying { owner: self.me, epoch: self.launch_epoch,
+                        blocked: n.playing_blocked, app_id: n.playing_app.filter(|id| *id != 0) };
+                    self.family_launch.observe_other_device(&event);
+                    sink(event);
                 }
             }
             emsg::CLIENT_LICENSE_LIST => {
@@ -13735,7 +13846,7 @@ impl Online {
     }
 
     fn other_device_blocks_play(&self) -> bool {
-        other_device_blocks_play_at(self.link, self.other_device_playing, std::time::Instant::now())
+        self.link == Link::Online && self.family_launch.other_device_blocks_play(self.me, self.launch_epoch)
     }
 
     fn family_play_block(&self, app_id: AppId) -> Option<&'static str> {
@@ -13778,7 +13889,7 @@ impl Online {
         });
         let sink = &scoped;
         if self.other_device_blocks_play() {
-            sink(Event::Error("This Steam account is playing on another device.".into()));
+            sink(Event::Error(OTHER_DEVICE_PLAYING_REASON.into()));
             return Ok(());
         }
         if let Some(reason) = self.family_play_block(app_id) {
@@ -13891,8 +14002,7 @@ impl Online {
             sink(Event::Error(reason.into()));
             return Ok(());
         }
-        let family_worker = (self.link == Link::Online)
-            .then(|| (self.family_launch.clone(), self.me, self.launch_epoch));
+        let launch_evidence = (self.link == Link::Online).then(|| self.family_launch.clone());
         match mode {
             crate::LaunchMode::OfficialSteam { .. } => {
                 // The official client runs it; we only follow along. No
@@ -13904,6 +14014,7 @@ impl Online {
                 self.install_stop_route(app_id, odin_stop::Gate::legacy(), &stop_flag, sink);
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let sink = odin_observer::Receipt::route(app_id, &stop_flag, exit_tx.clone());
+                let run = std::sync::Arc::downgrade(&stop_flag);
                 self.stop_flags.insert(app_id, stop_flag);
                 self.official.insert(app_id, dir.to_path_buf());
                 let (tx, sink, args, me, offline) = (exit_tx.clone(), sink.clone(), args.clone(), self.me, self.link != Link::Online);
@@ -13913,18 +14024,15 @@ impl Online {
                         let _ = tx.send((app_id, LaunchUpdate::TransferGameStarted));
                         sink(Event::GameStarted { app_id });
                     };
-                    let veto = family_worker.as_ref().and_then(|(family, owner, epoch)| family.worker_block_reason(*owner, *epoch, app_id));
-                    let result = match veto {
-                        Some(reason) => Err(reason.into()),
-                        None => launch::run_through_steam(app_id, &args, me, offline, started),
+                    let update = match run_queued_external_launch(launch_evidence.as_ref(), scope, &sink,
+                        || launch::run_through_steam(app_id, &args, me, offline, started))
+                    {
+                        Err(OtherDeviceLaunchDenied) => LaunchUpdate::ExternalDeviceBusy { scope, run },
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        Ok(result) => LaunchUpdate::OfficialExited(result.flatten()),
+                        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                        Ok(_) => LaunchUpdate::Exited(None),
                     };
-                    if let Err(e) = &result {
-                        sink(Event::Error(e.clone()));
-                    }
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    let update = LaunchUpdate::OfficialExited(result.ok().flatten());
-                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                    let update = LaunchUpdate::Exited(None);
                     let _ = tx.send((app_id, update));
                 });
                 return Ok(());
@@ -13996,20 +14104,15 @@ impl Online {
                     let ov = overlay.as_ref().map(|(p, t)| (*p, t.as_str()));
                     let overlay_sink = sink.clone();
                     let profile = move |target: SteamId| overlay_sink(Event::GameOverlay { app_id, dialog: "user:steamid".into(), target: target.to_string() });
-                    let veto = family_worker.as_ref().and_then(|(family, owner, epoch)| family.worker_block_reason(*owner, *epoch, app_id));
-                    let result = match veto {
-                        Some(reason) => Err(reason.into()),
-                        None => launch::run_through_host_cancellable(&app, &dir2, &args, &account, &token, me, persona, ov, vpad_started, Some(&stop_flag), started, profile),
+                    let update = match run_queued_external_launch(launch_evidence.as_ref(), scope, &sink,
+                        || launch::run_through_host_cancellable(&app, &dir2, &args, &account, &token, me, persona, ov, vpad_started, Some(&stop_flag), started, profile))
+                    {
+                        Err(OtherDeviceLaunchDenied) => LaunchUpdate::ExternalDeviceBusy {
+                            scope, run: std::sync::Arc::downgrade(&stop_flag),
+                        },
+                        Ok(result) => LaunchUpdate::Exited(result.filter(|_| !steam_drm).map(|_| dir2)),
                     };
-                    let cloud_dir = match result {
-                        Ok(()) if !steam_drm => Some(dir2),
-                        Ok(()) => None,
-                        Err(e) => {
-                            sink(Event::Error(e));
-                            None
-                        }
-                    };
-                    let _ = tx.send((app_id, LaunchUpdate::Exited(cloud_dir)));
+                    let _ = tx.send((app_id, update));
                 });
                 return Ok(());
             }
@@ -15211,7 +15314,6 @@ impl Online {
     fn set_link(&mut self, link: Link, sink: &Sink) {
         if self.link != link {
             if link!=Link::Online {
-                self.other_device_playing = None;
                 self.family_launch.retire();
                 self.family_launch = Default::default();
                 self.store_recs_attempt = 0;
@@ -15360,7 +15462,6 @@ impl Online {
         self.launch_epoch = next_launch_epoch();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         self.move_scope.bind(self.me, self.launch_epoch);
-        self.other_device_playing = None;
         self.download_settings_seen = [0; 2];
         self.cloud_review_origins.clear();
         sink(Event::LaunchEpoch { owner: self.me, epoch: self.launch_epoch });
