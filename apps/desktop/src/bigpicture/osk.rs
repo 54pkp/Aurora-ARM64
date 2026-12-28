@@ -3082,6 +3082,26 @@ fn overlay_metrics(screen: Rect, s: f32, state: &OskState) -> (f32, f32, f32, f3
 pub(super) fn keyboard_neighbor(
     caps: &[(Id, Rect)], source: Option<Id>, dir: Dir, stepped: Option<Id>,
 ) -> Option<Id> {
+    // Pinyin and the first key row can share a hit-band edge. Geometric
+    // Focus then considers a key with a smaller x-gap a horizontal neighbor.
+    // The candidate row owns Left/Right, including its painted page arrows.
+    if matches!(dir, Dir::Left | Dir::Right)
+        && let Some(source) = source
+    {
+        let candidate = |slot: usize| Id::unique(("bp-osk-pinyin", slot));
+        let visible = |id| caps.iter().any(|&(cap, _)| cap == id);
+        if let Some(slot) = (1..=7).find(|&slot| candidate(slot) == source)
+            && visible(source)
+        {
+            let adjacent = if dir == Dir::Right {
+                (slot + 1..=7).chain(1..slot).find(|&i| visible(candidate(i)))
+            } else {
+                (1..slot).rev().chain((slot + 1..=7).rev()).find(|&i| visible(candidate(i)))
+            };
+            // A one-item rail keeps its focus rather than leaking sideways.
+            return Some(adjacent.map_or(source, candidate));
+        }
+    }
     if stepped.is_none() || matches!(dir, Dir::Left | Dir::Right) {
         wrap_focus_target(caps, source, dir).or(stepped)
     } else {
@@ -4065,20 +4085,18 @@ fn draw_panel(
     // but the newly painted legends must be armed for the next fresh press.
     let before_step = state.focus.current;
     state.focus.begin(&panel_ui, input.dir, input.confirm);
-    // Compact Steam keys can also match Focus's chip-strip fallback, which
-    // advances to a different row. At a keyboard edge the same row wins.
-    if let Some(dir) = input.dir {
+    // Honor only directions admitted by this Focus input frame. Then use the
+    // last visible caps, not an unregistered target or a replayed raw direction.
+    if let Some(dir) = state.focus.last_dir {
         scratch.navigation_caps.extend(
             state.last_caps.iter().copied()
                 .filter(|&(_, rect)| complete_cap(rect, cap_scope.clip)),
         );
-        if let Some(wrapped) = keyboard_neighbor(
+        if let Some(neighbor) = keyboard_neighbor(
             &scratch.navigation_caps, before_step, dir, state.focus.current.filter(|_| state.focus.moved),
-        ) && state.focus.current != Some(wrapped)
+        ) && state.focus.current != Some(neighbor)
         {
-            state.focus.current = Some(wrapped);
-            state.focus.moved = true;
-            state.focus.by_pointer = false;
+            state.focus.redirect_direction(neighbor);
             state.focus.changed_at = now;
             panel_ui.ctx().request_repaint();
         }
@@ -11728,17 +11746,48 @@ mod tests {
         frame(&mut state, 1.1, OskInput::default());
         preedit(&mut state, "a");
         let first = Id::unique(("bp-osk-pinyin", 2usize));
+        let next = Id::unique(("bp-osk-pinyin", 3usize));
         state.focus.current = Some(first);
-        frame(&mut state, 1.2, OskInput::default());
+        assert!(frame(&mut state, 1.2, OskInput::default()).is_empty());
+        assert_eq!(state.focus.current, Some(first));
+        assert!(state.last_caps.iter().any(|&(id, _)| id == next), "next candidate was presented");
         assert!(frame(&mut state, 1.3, OskInput {
             dir: Some(Dir::Right), confirm: true, rt: true, ..Default::default()
         }).is_empty());
         assert!(state.composing());
         assert_ne!(state.focus.current, Some(first));
-        let next = Id::unique(("bp-osk-pinyin", 3usize));
         assert_eq!(state.focus.current, Some(next));
         let word: Vec<_> = state.pinyin.candidates()[1].chars().map(OverlayAction::Char).collect();
         assert_eq!(frame(&mut state, 1.4, OskInput { confirm: true, ..Default::default() }), word);
+    }
+
+    #[test]
+    fn w48_candidate_horizontal_prefers_visible_rail_over_touching_key_row() {
+        let id = |slot: usize| Id::unique(("bp-osk-pinyin", slot));
+        let band = Rect::from_min_size(pos2(60.0, 400.0), vec2(1200.0, 44.0));
+        let layout = layout_candidate_bar(band, 3, 1.42);
+        let first = id(2);
+        let second = id(3);
+        let last = id(4);
+        let next = id(7);
+        let key = Id::unique(("bp-osk-k", 0usize, 5usize));
+        let key_rect = Rect::from_min_size(
+            pos2(layout.candidate_rects[0].right(), band.bottom()), vec2(44.0, 44.0),
+        );
+        let caps = [
+            (first, layout.candidate_rects[0]),
+            (second, layout.candidate_rects[1]),
+            (last, layout.candidate_rects[2]),
+            (next, layout.next_btn),
+            (key, key_rect),
+        ];
+        assert_eq!(keyboard_neighbor(&caps, Some(first), Dir::Right, Some(key)), Some(second));
+        assert_eq!(keyboard_neighbor(&caps, Some(second), Dir::Left, Some(key)), Some(first));
+        assert_eq!(keyboard_neighbor(&caps, Some(first), Dir::Left, Some(key)), Some(next));
+        assert_eq!(keyboard_neighbor(&caps, Some(next), Dir::Right, Some(key)), Some(first));
+        assert_eq!(keyboard_neighbor(&caps[1..], Some(second), Dir::Left, Some(key)), Some(next));
+        assert_eq!(keyboard_neighbor(&caps[3..], Some(next), Dir::Right, Some(key)), Some(next));
+        assert_eq!(keyboard_neighbor(&caps, Some(first), Dir::Down, Some(key)), Some(key));
     }
 
     #[test]
