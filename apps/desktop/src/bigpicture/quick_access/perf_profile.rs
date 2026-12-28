@@ -812,7 +812,8 @@ fn format_refresh_error_note(err: &PanelRefreshError) -> String {
 fn edit_scope(
     store: &mut ProfileStore, app: Option<AppId>, running: Option<AppId>, edit: ScopeEdit,
 ) -> (bool, Option<ArmadaPowerProfile>) {
-    let before = armada_target(store.active_profile(app));
+    let before_profile = store.active_profile(app);
+    let before = armada_target(before_profile);
     let changed = match edit {
         ScopeEdit::PerGame(on) => app.is_some_and(|id| store.set_per_game_enabled(id, on)),
         ScopeEdit::Reset => store.reset_active(app),
@@ -821,9 +822,10 @@ fn edit_scope(
         return (changed, None);
     }
     let after = armada_target(store.active_profile(app));
-    // Reset is an explicit request to reconcile the device, even if both stored
-    // profiles resolve to Balanced. A checkbox change alone must not re-apply it.
-    let apply = matches!(edit, ScopeEdit::Reset) || before != after;
+    // A reset of an explicit power override may restore implicit Balanced.
+    // Resetting only an FPS profile/remembered cap is not a power operation.
+    let apply = before != after
+        || (matches!(edit, ScopeEdit::Reset) && before_profile.armada_power_profile.is_some());
     (true, apply.then_some(after))
 }
 
@@ -1229,7 +1231,7 @@ fn publish_native_frame_pacing(
     publish_native_frame_pacing_at(ctx, context, incoming.map(|f| (f, Instant::now())))
 }
 
-fn native_phase_caption(phase: NativePerfPhase) -> &'static str {
+pub(super) fn native_phase_caption(phase: NativePerfPhase) -> &'static str {
     match phase {
         NativePerfPhase::Selected => t!("Selected; awaiting a matching request"),
         NativePerfPhase::Ready => t!("Available for this game"),
@@ -1243,6 +1245,47 @@ fn native_phase_caption(phase: NativePerfPhase) -> &'static str {
         NativePerfPhase::Delegated => t!("Managed by another renderer or launch option"),
         NativePerfPhase::Restored => t!("Original game settings restored"),
     }
+}
+
+// Paint the normal configuration shapes without claiming a stored value,
+// registering a mutation target, or talking to the runtime while loading.
+fn unread_steam_profile(rows: &mut DrawerRows<'_>, has_app: bool, basic: bool,
+    reason: super::PerfUnavailableReason) -> bool {
+    use super::{qa_disabled_perf_choice, qa_disabled_perf_slider_with_reason, qa_unread_perf_toggle};
+    qa_disabled_perf_slider_with_reason(rows, t!("Performance overlay level"),
+        &[t!("Off"), "1", "2", "3", "4"], reason);
+    if !basic && has_app {
+        qa_unread_perf_toggle(rows, qa_id("perf-profile-per-game"), icons::TAG, t!("Use per-game profile"), reason);
+    }
+    qa_steam_perf_preset(rows, Step { item: None, delta: 0 }, t!("Performance profile"), reason.label(), false);
+    let basic = basic ^ view_mode_button(rows, if basic { t!("Advanced View") } else { t!("Basic View") });
+    if basic {
+        return basic;
+    }
+
+    performance_settings_title(rows);
+    qa_disabled_perf_slider_with_reason(rows, t!("FPS limit"), &["24", "120"], reason);
+    for (key, icon, label) in [
+        ("perf-profile-fps-disabled", icons::CHART_BAR, t!("Disable Frame Limit")),
+        ("perf-profile-tearing", icons::LIGHTNING, t!("Allow tearing")),
+        ("perf-profile-half-rate-shading", icons::SLIDERS, t!("Half-rate shading")),
+        ("perf-tdp-limit", icons::LIGHTNING, "TDP"),
+        ("perf-manual-gpu", icons::SLIDERS, t!("Manual GPU clock")),
+    ] {
+        qa_unread_perf_toggle(rows, qa_id(key), icon, label, reason);
+    }
+    qa_disabled_perf_choice(rows, icons::MONITOR, t!("Refresh rate"), reason);
+    let modes = [ScalingMode::Auto, ScalingMode::Integer, ScalingMode::Fit,
+        ScalingMode::Stretch, ScalingMode::Fill].map(scaling_mode_label);
+    qa_disabled_perf_slider_with_reason(rows, t!("Scaling mode"), &modes, reason);
+    qa_disabled_perf_slider_with_reason(rows, t!("Scaling filter"),
+        &ScalingFilter::PRIMARY_FILTERS.map(primary_filter_label), reason);
+    qa_unread_perf_toggle(rows, qa_id("perf-profile-integer-filter"), icons::MONITOR,
+        t!("Integer scaling filter"), reason);
+    qa_disabled_perf_slider_with_reason(rows, t!("Sharpness"), &[], reason);
+    qa_unread_perf_toggle(rows, qa_id("perf-launcher-hud"), icons::EYE, t!("Show Perf Overlay in Steam"), reason);
+    qa_perf_reset(rows, false);
+    basic
 }
 
 fn disabled_native_toggle(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str,
@@ -1629,9 +1672,13 @@ impl ArmadaSample {
         self.telemetry.gpu_capability.as_ref().is_some_and(|cap| cap.permits(mhz))
     }
 
-    fn gpu_target_echo(&self, generation: &armada_power::GpuGeneration, target: u16) -> bool {
+    fn gpu_admits_generation(&self, generation: &armada_power::GpuGeneration, target: u16) -> bool {
         self.telemetry.gpu_capability.as_ref().is_some_and(|cap|
             &cap.generation == generation && cap.permits(target))
+    }
+
+    fn gpu_target_echo(&self, generation: &armada_power::GpuGeneration, target: u16) -> bool {
+        self.gpu_admits_generation(generation, target)
             && gpu_observed_matches(target, gpu_sample(Some(&self.telemetry)))
     }
 }
@@ -1877,12 +1924,26 @@ struct ArmadaCpuProof {
 #[cfg(target_os = "linux")]
 const ARMADA_PUBLISHED_TUNING_KEY: &str = "aurora_armada_published_qam_tuning";
 
+fn fps_scope_key(scope: ProfileScope) -> Option<AppId> {
+    match scope {
+        ProfileScope::Global => None,
+        ProfileScope::PerGame(id) => Some(id),
+    }
+}
+
+struct QamProfileReset {
+    saved_changed: bool,
+    cache_cleared: bool,
+    power_request: Option<ArmadaPowerProfile>,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) preset_preview: PresetDropdown,
     steam_basic_view: bool,
     steam_diagnostics_open: bool,
     last_limited_fps: BTreeMap<Option<AppId>, FpsLimit>,
+    gpu_target_picker: GpuTargetPicker<(ArmadaView, armada_power::GpuGeneration)>,
     panel_mode: PanelModeReadback,
     live_context: Option<(u64, Option<AppId>, u64)>,
     live_context_since: Option<Instant>,
@@ -1927,6 +1988,22 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    fn can_reset_profile(&self, app: Option<AppId>) -> bool {
+        self.store.active_can_reset(app)
+            || self.last_limited_fps.contains_key(&fps_scope_key(self.store.active_scope(app)))
+    }
+
+    fn reset_profile(&mut self, app: Option<AppId>, running: Option<AppId>) -> QamProfileReset {
+        self.gpu_target_picker.clear();
+        let key = fps_scope_key(self.store.active_scope(app));
+        let (saved_changed, power_request) = edit_scope(&mut self.store, app, running, ScopeEdit::Reset);
+        QamProfileReset {
+            saved_changed,
+            cache_cleared: self.last_limited_fps.remove(&key).is_some(),
+            power_request,
+        }
+    }
+
     /// Read the same active profile as QAM, including its live edits. Opening an
     /// overlay before QAM was visited must not create or edit the profile store.
     pub(super) fn managed_game_hud_level(
@@ -2014,6 +2091,7 @@ impl Panel {
         self.saver.flush();
         self.steam_diagnostics_open = false;
         self.last_limited_fps.clear();
+        self.gpu_target_picker.clear();
         self.panel_mode = PanelModeReadback::default();
         self.panel_mode.invalidate(Instant::now());
         self.live_context = None;
@@ -2065,6 +2143,7 @@ impl Panel {
     pub(super) fn observe_app(&mut self, active_app: Option<AppId>) -> bool {
         let normalized = active_app.filter(|&id| id != 0);
         if self.last_app != normalized {
+            self.gpu_target_picker.clear();
             self.preset_preview.dismiss();
             self.saver.request_flush_async();
             self.last_app = normalized;
@@ -2095,6 +2174,7 @@ impl Panel {
     fn observe_live_context(&mut self, owner: u64, running: Option<AppId>, revision: u64) {
         let context = (owner, running.filter(|&id| id != 0), revision);
         if self.live_context != Some(context) {
+            self.gpu_target_picker.clear();
             if self.live_context.is_some() {
                 self.live_context_since = Some(Instant::now());
                 self.preset_preview.dismiss();
@@ -2721,6 +2801,13 @@ impl Panel {
         self.steam_basic_view
     }
 
+    fn draw_view_mode_toggle(&mut self, rows: &mut DrawerRows<'_>) {
+        if view_mode_button(rows, if self.steam_basic_view { t!("Advanced View") } else { t!("Basic View") }) {
+            self.steam_basic_view = !self.steam_basic_view;
+            rows.ui.ctx().request_repaint();
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         rows: &mut DrawerRows<'_>,
@@ -2728,6 +2815,7 @@ impl Panel {
         playing: Option<AppId>,
         step: Step,
     ) {
+        let steam_skin = super::is_steam_skin(rows.ui.ctx());
         let isolated = f.app.demo || std::env::var("AURORA_ISOLATED_PROBE").as_deref() == Ok("1");
         let active_app = playing.filter(|&id| id != 0);
         // Drop in-flight receipts before polling, including when exiting to Home.
@@ -2743,6 +2831,7 @@ impl Panel {
             visit: native_perf_state(rows.ui.ctx()).drawer_visit,
         });
         if self.armada.bind_view(armada_view, rows.ui.ctx().cumulative_frame_nr(), self.preset_preview.owned_pending()) {
+            self.gpu_target_picker.clear();
             self.preset_preview.dismiss();
             self.armada_unconfirmed = None;
             #[cfg(target_os = "linux")]
@@ -2761,8 +2850,22 @@ impl Panel {
             .flatten();
         if !self.store_ready() {
             select_native_perf_scoped(rows.ui.ctx(), native_context, Some(f.app.state.launch_epoch), None);
-            // Never let the default placeholder replace a still-unread multi-game store.
-            rows.note(if self.load_retry.is_some() { t!("Unavailable") } else { t!("Loading…") });
+            self.gpu_target_picker.clear();
+            // The ordinary retry next tick remains the only path to a readable
+            // store. While waiting, the rows are presentation only.
+            let reason = if self.pending_load.is_none() && self.load_retry.is_some() {
+                super::PerfUnavailableReason::Unknown
+            } else {
+                super::PerfUnavailableReason::ProfileLoading
+            };
+            if steam_skin {
+                let basic = unread_steam_profile(rows, active_app.is_some(), self.steam_basic_view, reason);
+                if basic != self.steam_basic_view {
+                    self.steam_basic_view = basic;
+                    rows.ui.ctx().request_repaint();
+                }
+            }
+            rows.note(reason.label());
             return;
         }
         self.ensure_armada_telemetry(isolated, f, rows.ui.ctx().clone());
@@ -2786,7 +2889,6 @@ impl Panel {
             }
         }
 
-        let steam_skin = super::is_steam_skin(rows.ui.ctx());
         let ProfileHeaderEdit {
             mut changed,
             mut scope_changed,
@@ -2833,15 +2935,12 @@ impl Panel {
             }
         }
 
-        if steam_skin
-            && view_mode_button(rows,
-                if self.steam_basic_view { t!("Advanced View") } else { t!("Basic View") })
-            && rows.active
-        {
-            self.steam_basic_view = !self.steam_basic_view;
-            rows.ui.ctx().request_repaint();
+        if steam_skin {
+            self.draw_view_mode_toggle(rows);
         }
         let show_advanced = !steam_skin || !self.steam_basic_view;
+        #[cfg(target_os = "linux")]
+        let mut memory_only_reset = false;
         if show_advanced {
             let scope = self.store.active_scope(active_app);
             if steam_skin {
@@ -2860,7 +2959,7 @@ impl Panel {
                 );
                 let limits = finite_fps_limits();
                 let current = profile.fps_limit.as_u32().map(|_| profile.fps_limit);
-                let scope_key = match scope { ProfileScope::Global => None, ProfileScope::PerGame(id) => Some(id) };
+                let scope_key = fps_scope_key(scope);
                 let remembered = self.store.remembered_fps(active_app).or_else(|| self.last_limited_fps.get(&scope_key).copied());
                 let chosen = current.or(remembered).or_else(|| limits.last().copied());
                 if let Some(chosen) = chosen {
@@ -2965,19 +3064,29 @@ impl Panel {
                 // write. Explicit removal only releases the preference; it
                 // cannot force the daemon to Auto or assume a rollback.
                 let pending_gpu = policy_state == Some(GpuPolicyState::Pending);
+                let picker_key = if can_write && !pending_gpu && configured.is_none() {
+                    sample.zip(capability.as_ref()).map(|(sample, cap)| (sample.ticket.view, cap.generation.clone()))
+                } else {
+                    None
+                };
+                self.gpu_target_picker.retain(picker_key.as_ref());
                 if can_write && !pending_gpu {
                     let targets = targets.expect("writable requires explicit exact set");
-                    if let Some(on) = qa_toggle(rows, step, qa_id("perf-manual-gpu"),
-                        icons::SLIDERS, t!("Manual GPU clock"), configured.is_some()) {
-                        if !on { configured = None; }
-                        else if let Some((true, observed)) = observed_gpu.filter(|(_, mhz)|
+                    let toggled = qa_toggle(rows, step, qa_id("perf-manual-gpu"), icons::SLIDERS,
+                        t!("Manual GPU clock"), configured.is_some() || self.gpu_target_picker.armed());
+                    if let Some(on) = toggled {
+                        if !on {
+                            configured = None;
+                            self.gpu_target_picker.clear();
+                        } else if let Some((true, observed)) = observed_gpu.filter(|(_, mhz)|
                             capability.as_ref().is_some_and(|cap| cap.permits(*mhz))) {
+                            // Preserve an exact already-manual target. Never
+                            // infer one from measured Hz or an Auto-mode echo.
                             configured = Some(observed);
-                        } else {
-                            // No exact current legal target: require a fresh
-                            // explicit step below, not a closest/default write.
-                            rows.note(t!("Choose a supported GPU clock explicitly."));
+                        } else if let Some(key) = &picker_key {
+                            self.gpu_target_picker.arm(key);
                         }
+                        rows.ui.ctx().request_repaint();
                     }
                     match configured.and_then(|mhz| gpu_exact_notch(targets, mhz)) {
                         Some(index) if targets.len() > 1 => {
@@ -2987,6 +3096,7 @@ impl Panel {
                             if let Some(i) = qa_notch_slider(rows, step, "perf-gpu-mhz", icons::SLIDERS,
                                 t!("GPU clock target"), &value, targets.len(), index,
                                 (targets.len() <= 8).then_some(ticks.as_slice()))
+                                && toggled.is_none()
                                 && let Some(next) = gpu_notch_target(targets, i)
                             { configured = Some(next); }
                         }
@@ -2995,12 +3105,22 @@ impl Panel {
                             if let Some(old) = configured {
                                 rows.note(&t!("Selected target {value} is not a currently authorized GPU step.", value = telemetry_quantity(old, "MHz")));
                             }
-                            // Invalid old candidate remains intact until an
-                            // explicit fresh edit. No forged slider index.
-                            let delta = qa_choice(rows, step, qa_id("perf-gpu-select-supported"), icons::SLIDERS,
-                                t!("Select supported GPU clock"), t!("Not selected"));
-                            if delta != 0 {
-                                configured = if delta < 0 { targets.last().copied() } else { targets.first().copied() };
+                            // The off screen never exposes the write-capable
+                            // choice row. A newly armed toggle is not a choice.
+                            if configured.is_some() || self.gpu_target_picker.armed() {
+                                let delta = qa_choice(rows, step, qa_id("perf-gpu-select-supported"), icons::SLIDERS,
+                                    t!("Select supported GPU clock"), t!("Not selected"));
+                                if toggled.is_none()
+                                    && let Some(target) = self.gpu_target_picker.requested_target(configured, targets, delta)
+                                {
+                                    configured = Some(target);
+                                }
+                                if configured.is_none() {
+                                    rows.note(t!("Choose a supported GPU clock explicitly."));
+                                }
+                            } else {
+                                super::qa_disabled_perf_choice(rows, icons::SLIDERS, t!("Select supported GPU clock"),
+                                    super::PerfUnavailableReason::ManualGpuOff);
                             }
                         }
                     }
@@ -3028,6 +3148,11 @@ impl Panel {
                                 |cap| cap.generation == capability.generation && cap.writable_targets().is_some()))
                         && armada_power::retry_gpu_target(f.app.state.steam_id, app, f.app.state.playing_revision, capability)
                     { self.armada.invalidate_probe(); }
+                } else if pending_gpu {
+                    disabled_native_toggle(rows, "perf-manual-gpu", icons::SLIDERS, t!("Manual GPU clock"),
+                        configured.is_some(), t!("Waiting for hardware confirmation"));
+                    super::qa_disabled_perf_choice(rows, icons::SLIDERS, t!("GPU clock target"),
+                        super::PerfUnavailableReason::Busy);
                 } else if configured.is_some() {
                     if qa_toggle(rows, step, qa_id("perf-manual-gpu"), icons::SLIDERS,
                         t!("Manual GPU clock"), true) == Some(false) { configured = None; }
@@ -3035,8 +3160,7 @@ impl Panel {
                 } else {
                     let id = qa_id("perf-manual-gpu");
                     let rect = super::steam_qam_field_rect(rows, 48.0);
-                    let reason = if pending_gpu && can_write { t!("Waiting for hardware confirmation") }
-                        else if capability.is_none() { t!("GPU capabilities not confirmed") }
+                    let reason = if capability.is_none() { t!("GPU capabilities not confirmed") }
                         else { t!("GPU write authorization not confirmed") };
                     super::paint_steam_sp_toggle_row_with_reason(
                         &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
@@ -3066,20 +3190,22 @@ impl Panel {
                         else { t!("Stored auto-mode target (not the measured clock): {value}", value = value) });
                     rows.note(if manual { t!("GPU: manual") } else { t!("GPU: auto") });
                 }
-                if let Some(mhz) = configured {
-                    rows.note(&t!("Selected GPU target: {value}", value = telemetry_quantity(mhz, "MHz")));
-                }
                 if original != configured {
-                    // Let an explicit clear release the old lease without using
-                    // stale capabilities to enable or change a target.
-                    if configured.is_some_and(|target| !self.armada.current_for(view_owner, Instant::now())
-                        .is_some_and(|sample| sample.gpu_admits(target)))
+                    // An explicit clear may release the old preference. A
+                    // target still requires fresh exact same-generation admission.
+                    if configured.is_some_and(|target| !capability.as_ref().is_some_and(|before|
+                        self.armada.current_for(view_owner, Instant::now())
+                            .is_some_and(|fresh| fresh.gpu_admits_generation(&before.generation, target))))
                     {
                         configured = original;
                     } else {
+                        self.gpu_target_picker.clear();
                         changed |= self.store.update_active(active_app, |p| p.manual_gpu_clock_mhz = configured);
                         rows.ui.ctx().request_repaint();
                     }
+                }
+                if let Some(mhz) = configured {
+                    rows.note(&t!("Selected GPU target: {value}", value = telemetry_quantity(mhz, "MHz")));
                 }
                 if !effective_owner && configured.is_some() {
                     rows.note(t!("Applies the next time this game starts, if authorized."));
@@ -3088,7 +3214,9 @@ impl Panel {
                 } else if pending_gpu && can_write {
                     rows.note(t!("GPU clock request unresolved; no repeat write until confirmed."));
                 } else if configured.is_none() {
-                    rows.note(t!("No game GPU clock override; system mode is independent."));
+                    if !self.gpu_target_picker.armed() {
+                        rows.note(t!("No game GPU clock override; system mode is independent."));
+                    }
                 } else if policy_state == Some(GpuPolicyState::ConfirmedTarget)
                     && configured.zip(capability.as_ref()).is_some_and(|(want, cap)|
                         self.armada.current_for(view_owner, Instant::now())
@@ -3146,10 +3274,10 @@ impl Panel {
             } else if steam_skin {
                 let ticks = [ScalingMode::Auto, ScalingMode::Integer, ScalingMode::Fit,
                     ScalingMode::Stretch, ScalingMode::Fill].map(scaling_mode_label);
-                super::qa_disabled_perf_slider(rows, t!("Scaling mode"), &ticks);
+                super::qa_disabled_perf_slider_with_reason(rows, t!("Scaling mode"), &ticks,
+                    super::PerfUnavailableReason::Native(scaling_phase));
                 if owns_native {
                     rows.note(&t!("Selected scaling mode: {mode}", mode = scaling_mode_label(extra.scaling_mode)));
-                    rows.note(native_phase_caption(scaling_phase));
                 }
             }
 
@@ -3186,7 +3314,8 @@ impl Panel {
                 } else {
                     // Do not falsely place an existing Integer filter on a
                     // Linear/Pixel/FSR notch.
-                    super::qa_disabled_perf_slider(rows, t!("Scaling filter"), &filters.map(primary_filter_label));
+                    super::qa_disabled_perf_slider_with_reason(rows, t!("Scaling filter"),
+                        &filters.map(primary_filter_label), super::PerfUnavailableReason::ReadOnly);
                     None
                 };
                 let extension = qa_toggle(rows, step, qa_id("perf-profile-integer-filter"), icons::MONITOR,
@@ -3228,18 +3357,22 @@ impl Panel {
                 launcher_hud_row(rows, step, f, isolated);
             }
             let current_profile = self.store.active_profile(active_app);
-            if reset_profile_row(rows, current_profile != PerformanceProfile::default()) && rows.active
+            if reset_profile_row(rows, self.can_reset_profile(active_app)) && rows.active
             {
                 let before_scope = self.store.active_scope(active_app);
                 let before_refresh = current_profile.refresh_target;
-                let (edited, request) = edit_scope(&mut self.store, active_app, f.app.state.playing, ScopeEdit::Reset);
-                if edited {
-                    let key = match before_scope { ProfileScope::Global => None, ProfileScope::PerGame(id) => Some(id) };
-                    self.last_limited_fps.remove(&key);
+                let QamProfileReset { saved_changed: edited, cache_cleared, power_request: request } =
+                    self.reset_profile(active_app, f.app.state.playing);
+                #[cfg(target_os = "linux")]
+                {
+                    // A disk-only clear must not re-publish GPU/CPU tuning.
+                    memory_only_reset = edited && !changed && current_profile == PerformanceProfile::default();
+                }
+                if cache_cleared {
+                    rows.ui.ctx().request_repaint();
                 }
                 changed |= edited;
                 scope_changed |= edited;
-                live_edit |= edited && active_app.is_some() && active_app == f.app.state.playing && self.store.is_per_game_enabled(active_app);
                 if edited {
                     let after_scope = self.store.active_scope(active_app);
                     let after_refresh = self.store.active_profile(active_app).refresh_target;
@@ -3260,7 +3393,7 @@ impl Panel {
                 }
                 let owns_live = self.store.scope_applies_live(self.store.active_scope(active_app), f.app.state.playing)
                     && pre_launch_target(active_app, f.app.state.playing).is_none();
-                live_edit |= edited && owns_live && f.app.state.playing.is_some();
+                live_edit |= request.is_some() && owns_live && f.app.state.playing.is_some();
                 if !live_edit && owns_live && f.app.state.playing.is_none() && let Some(next_armada) = request
                     && self.armada.current_for(self.armada_owner(&f.app.state, active_app), Instant::now())
                         .and_then(ArmadaSample::preset).is_some()
@@ -3269,6 +3402,7 @@ impl Panel {
                 }
             }
         } else {
+            self.gpu_target_picker.clear();
             publish_hud(rows, self.store.active_profile(active_app).overlay_level);
         }
 
@@ -3403,7 +3537,7 @@ impl Panel {
 
         if changed {
             #[cfg(target_os = "linux")]
-            if !isolated {
+            if !isolated && (!memory_only_reset || self.store.active_profile(active_app) != profile) {
                 self.publish_armada_tuning(&f.app.state, active_app, rows.ui.ctx(), before_tuning,
                     before_tuning_scope, before_saved_tuning);
             }
@@ -3480,13 +3614,19 @@ impl Panel {
             else { self.persistence.status(&self.store, active_app) };
         match persisted {
             ProfilePersistenceStatus::Selected => {
-                rows.note(t!("Performance profile selected; not verified on disk."));
+                if show_advanced {
+                    rows.note(t!("Performance profile selected; not verified on disk."));
+                }
                 if self.corrupt_fallback {
                     rows.note(t!("Saved performance profiles could not be read. Defaults were restored."));
                 }
             }
             ProfilePersistenceStatus::Pending => rows.note(t!("Saving performance profile")),
-            ProfilePersistenceStatus::Verified => rows.note(t!("Performance profile saved and verified")),
+            ProfilePersistenceStatus::Verified => {
+                if show_advanced {
+                    rows.note(t!("Performance profile saved and verified"));
+                }
+            }
             ProfilePersistenceStatus::Failed => {
                 rows.note(t!("Could not save performance profile. Changes remain active for this session."));
                 if !isolated && !changed && rows.active
@@ -3989,6 +4129,47 @@ fn launcher_hud_row(rows: &mut DrawerRows<'_>, step: Step, f: &Frame<'_>, isolat
     }
 }
 
+// Explicit On without a legal current target arms only this visit, owner,
+// scope and provider generation. Arming is never a persisted clock request.
+struct GpuTargetPicker<K>(Option<K>);
+
+impl<K> Default for GpuTargetPicker<K> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<K: Clone + Eq> GpuTargetPicker<K> {
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    fn retain(&mut self, current: Option<&K>) {
+        if self.0.as_ref() != current {
+            self.clear();
+        }
+    }
+
+    fn arm(&mut self, current: &K) {
+        self.0 = Some(current.clone());
+    }
+
+    fn armed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    fn requested_target(&self, configured: Option<u16>, targets: &[u16], delta: i32) -> Option<u16> {
+        if configured.is_none() && !self.armed() {
+            return None;
+        }
+        match delta.cmp(&0) {
+            std::cmp::Ordering::Less => targets.last().copied(),
+            std::cmp::Ordering::Greater => targets.first().copied(),
+            std::cmp::Ordering::Equal => None,
+        }
+    }
+}
+
 // These capabilities have different owners. A telemetry getter, an Odin power
 // preset, or a launch-env hint does not establish a live writable native path.
 fn gpu_sample(tel: Option<&ArmadaPowerTelemetry>) -> Option<(bool, u16)> {
@@ -4045,6 +4226,46 @@ mod w22_armada_freshness_tests {
             gpu_capability: Some(armada_power::GpuCapability::fixture(&[501, 616], gpu_generation, true)),
             cpu_lavd: Some(true), ..Default::default()
         }
+    }
+
+    #[test]
+    fn w25_manual_gpu_clock_off_cannot_step_and_arming_expires_with_owner_or_generation() {
+        let mut picker = GpuTargetPicker::default();
+        let a = view(42);
+        let cap = armada_power::GpuCapability::fixture(&[501, 616], 11, true);
+        let fresh = (a, cap.generation.clone());
+        let targets = cap.writable_targets().unwrap();
+        for delta in [-1, 1, 2] {
+            assert_eq!(picker.requested_target(None, targets, delta), None);
+        }
+        picker.arm(&fresh);
+        assert_eq!(picker.requested_target(None, targets, 0), None, "arming alone is not a request");
+        assert_eq!(picker.requested_target(None, targets, -1), Some(616));
+        assert_eq!(picker.requested_target(None, targets, 2), Some(501));
+        picker.retain(Some(&fresh));
+        assert!(picker.armed());
+
+        let b = view(43);
+        let relaunched = ArmadaView { owner: PresetOwner { revision: a.owner.revision + 1, ..a.owner }, ..a };
+        let revisited = ArmadaView { visit: Some(27), ..a };
+        let new_cap = armada_power::GpuCapability::fixture(&[501, 616], 12, true);
+        for changed in [(b, cap.generation.clone()), (relaunched, cap.generation.clone()),
+            (revisited, cap.generation.clone()), (a, new_cap.generation.clone())] {
+            picker.arm(&fresh);
+            picker.retain(Some(&changed));
+            assert!(!picker.armed());
+            assert_eq!(picker.requested_target(None, targets, 2), None);
+        }
+        picker.arm(&fresh);
+        picker.retain(None); // lost freshness, authority, or unresolved pending write
+        assert_eq!(picker.requested_target(None, targets, 2), None);
+
+        let t0 = Instant::now();
+        let ticket = ArmadaReadTicket { view: a, request: 1, issued: t0 };
+        let sample = armada_fixture_sample(ticket, t0, t0, observed(ArmadaPowerProfile::Eco, 11));
+        assert!(sample.gpu_admits_generation(&cap.generation, 501));
+        assert!(!sample.gpu_admits_generation(&cap.generation, 502));
+        assert!(!sample.gpu_admits_generation(&new_cap.generation, 501));
     }
 
     #[test]
@@ -5738,6 +5959,75 @@ mod tests {
         drop(tx); // cancelled I/O must not masquerade as a successfully empty store
         p.poll_store_load();
         assert!(!p.store_ready());
+    }
+
+    #[test]
+    fn w25_qam_reset_off_clears_both_fps_memories_without_a_power_request() {
+        let mut panel = Panel::default();
+        let game = Some(41);
+        let other = Some(42);
+        for scope in [game, other] {
+            panel.store.set_per_game_enabled(scope.unwrap(), true);
+        }
+        for (scope, cap) in [(None, FpsLimit::Fps60), (game, FpsLimit::Fps40), (other, FpsLimit::Fps90)] {
+            panel.store.update_active(scope, |p| p.fps_limit = cap);
+            panel.store.update_active(scope, |p| p.fps_limit = FpsLimit::Off);
+            panel.last_limited_fps.insert(scope, cap);
+        }
+        assert_eq!(panel.store.active_profile(game), PerformanceProfile::default());
+        assert!(panel.can_reset_profile(game));
+        let before = panel.store.clone();
+        let receipt = panel.reset_profile(game, game);
+        assert!(receipt.saved_changed && receipt.cache_cleared);
+        assert_eq!(receipt.power_request, None);
+        assert_eq!(before.changed_scopes(&panel.store), vec![ProfileScope::PerGame(41)]);
+        assert!(!panel.can_reset_profile(game));
+        assert_eq!(panel.last_limited_fps.get(&None), Some(&FpsLimit::Fps60));
+        assert_eq!(panel.last_limited_fps.get(&other), Some(&FpsLimit::Fps90));
+        assert_eq!(panel.store.remembered_fps(other), Some(FpsLimit::Fps90));
+
+        // A transient-only cap also makes Reset available, but must not force
+        // an otherwise identical disk write or touch another scope.
+        panel.last_limited_fps.insert(game, FpsLimit::Fps40);
+        assert!(panel.can_reset_profile(game));
+        let receipt = panel.reset_profile(game, other);
+        assert!(!receipt.saved_changed && receipt.cache_cleared);
+        assert_eq!(receipt.power_request, None);
+        assert!(!panel.can_reset_profile(game));
+    }
+
+    #[test]
+    fn w25_unread_steam_profile_preserves_rows_without_setting_focus_targets() {
+        use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+        let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 1250.0));
+        let theme = ui::Theme::daylight();
+        for reason in [super::super::PerfUnavailableReason::ProfileLoading, super::super::PerfUnavailableReason::Unknown] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let mut focus = Focus::default();
+                focus.current = Some(qa_id("perf-profile-fps-disabled"));
+                focus.begin(ui, None, true);
+                let mut rows = DrawerRows {
+                    ui, theme: &theme, focus: &mut focus, clip: screen,
+                    span: egui::Rangef::new(40.0, 540.0), y: 20.0, s: 1.0,
+                    active: true, place: Place::Page, open_style: true,
+                };
+                assert!(!unread_steam_profile(&mut rows, true, false, reason));
+                assert!(rows.y > 780.0, "real control shapes must not collapse into one note");
+                for key in ["perf-profile-overlay", "perf-profile-per-game", "perf-armada-profile",
+                    "perf-profile-fps-limit", "perf-profile-fps-disabled", "perf-profile-tearing",
+                    "perf-manual-gpu", "perf-profile-scaling-mode", "perf-profile-reset"] {
+                    assert!(!rows.focus.exists(qa_id(key)), "{key} registered while the store was unread");
+                }
+            });
+            out.textures_delta.clear();
+            for caption in [t!("FPS limit"), t!("Scaling mode"), t!("Performance profile"), reason.label()] {
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.text() == caption)), "{caption} not painted");
+            }
+        }
     }
 
     #[test]
