@@ -6677,3 +6677,8 @@
 "Some required items could not be verified." = "No se pudieron verificar algunos artículos necesarios."
 "No required items." = "No hay artículos necesarios."
 "Known required items: {total} ({missing} missing, {unknown} unconfirmed)." = "Artículos necesarios conocidos: {total} (faltan {missing}, {unknown} sin confirmar)."
+
+"Frame limit requested at launch: {fps} FPS" = "Límite de FPS solicitado al iniciar el juego: {fps} FPS"
+"In-game frame pacing released" = "Se ha liberado el control del ritmo de fotogramas en el juego"
+"Reply" = "Respuesta"
+"Restart the game to change the launch frame limit" = "Reinicia el juego para cambiar el límite de FPS al iniciarlo"
