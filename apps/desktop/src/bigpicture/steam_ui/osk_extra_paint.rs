@@ -396,7 +396,7 @@ fn paint_emoji_category_icon(
                 bg_hole, egui::Stroke::NONE,
             ));
         }
-        crate::bigpicture::osk::EMOJI_TEXT_SYMBOL_CATEGORY => {
+        EmojiPanelLayout::TEXT_SYMBOL_CATEGORY => {
             let p = p.with_clip_rect(rect);
             let label = p.layout_no_wrap(
                 i18n::t!("Text symbols").to_owned(), FontId::proportional(12.0 * s), ink,
@@ -920,6 +920,11 @@ pub(crate) struct EmojiPanelLayout {
     pub grid_rect: Rect,
     pub grid_cells: Vec<Rect>,
     pub bottom_row: [Rect; 7],
+}
+
+impl EmojiPanelLayout {
+    /// Category identity shared by native item selection and standalone painting.
+    pub(crate) const TEXT_SYMBOL_CATEGORY: usize = 3;
 }
 
 /// Compute exact `TB-1d-3` Emoji panel layout (`tb1d3.osk.emoji.layout.json`):
@@ -1670,7 +1675,8 @@ mod tests {
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.category_tabs[1] && r.fill == Color32::WHITE)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.category_tabs[2] && r.fill == EMOJI_TAB_IDLE_BG)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect == layout.separator_slot && r.fill == EMOJI_TAB_SEPARATOR_BG)));
-        let text_tab = layout.category_tabs[crate::bigpicture::osk::EMOJI_TEXT_SYMBOL_CATEGORY];
+        assert_eq!(EmojiPanelLayout::TEXT_SYMBOL_CATEGORY, 3);
+        let text_tab = layout.category_tabs[EmojiPanelLayout::TEXT_SYMBOL_CATEGORY];
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
             if text_tab.contains(text.pos)
                 && (text.galley.text() == i18n::t!("Text symbols") || text.galley.text() == "Aa"))));
