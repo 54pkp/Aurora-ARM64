@@ -710,6 +710,7 @@ pub(super) fn open_stop_review(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppI
         opened_frame: visit.frame,
     }));
     super::enter_move_cancel(bp, keep);
+    bp.manage.review_text_offset = 0.0;
     ui.ctx().request_repaint();
     true
 }
@@ -773,32 +774,43 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
     }
     let gap = 8.0 * s;
     let text_h = rows.iter().map(|(galley, _)| galley.size().y).sum::<f32>() + gap;
-    let wanted = [paint::pill_width(ui, true, keep, s), paint::pill_width(ui, true, stop, s)];
+    let wanted = [
+        move_footer_label_width(ui, icons::X, keep, s),
+        move_footer_label_width(ui, icons::DRIVES, stop, s),
+    ];
     let (card, body, [keep_rect, stop_rect]) = move_confirm_modal_layout(viewport, s, wanted, text_h);
-    let chrome = zoo::paint_d01_modal_shell(ui, viewport, card, 1.0, s, !fresh);
-    let painter = ui.painter().with_clip_rect(body);
-    let mut y = body.top();
-    for (galley, color) in rows {
-        let h = galley.size().y;
-        painter.galley(pos2(body.left(), y), galley, color);
-        y += h + gap;
+    let stop_visible = move_footer_label_visible(ui, stop_rect, card, icons::DRIVES, stop, s);
+    let current = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    if current && !stop_visible && bp.focus.current == Some(stop_id) {
+        super::enter_move_cancel(bp, keep_id);
     }
+    let chrome = zoo::paint_d01_modal_shell(ui, viewport, card, 1.0, s, !fresh && current);
+    let scrolling = paint_move_review_body(
+        ui, body, keep_id.with("body"), rows, text_h, gap, f.stick_scroll,
+        !fresh && current, fresh, &mut bp.manage.review_text_offset,
+    );
 
-    let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(viewport));
-    if fresh || ctx.current_pass_index() != 0 { buttons.disable(); }
-    let back = zoo::zoo_focus_button(
-        &buttons, &mut bp.focus, keep_id, keep_rect, viewport,
+    let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(card));
+    if fresh || !current || scrolling { buttons.disable(); }
+    let back = move_footer_target_visible(keep_rect, card).then(|| zoo::zoo_focus_button(
+        &buttons, &mut bp.focus, keep_id, keep_rect, card,
         Some(icons::X), keep, zoo::ZooButtonState::Idle, false, true, s,
-    );
-    let confirm = zoo::zoo_focus_button(
-        &buttons, &mut bp.focus, stop_id, stop_rect, viewport,
+    ));
+    let confirm = stop_visible.then(|| zoo::zoo_focus_button(
+        &buttons, &mut bp.focus, stop_id, stop_rect, card,
         Some(icons::DRIVES), stop, zoo::ZooButtonState::Idle, false, true, s,
-    );
-    if !fresh && ctx.current_pass_index() == 0 && (chrome.dismissed_outside || back.activated) {
+    ));
+    if !current || ctx.will_discard() {
+        review.visit = visit;
+        bp.manage.review = Some(Review::Stop(review));
+        return f.view.height();
+    }
+    if !fresh && !scrolling
+        && (chrome.dismissed_outside || back.is_some_and(|hit| hit.activated)) {
         close_stop_review(bp, &review.ticket);
         ctx.request_repaint();
-    } else if ctx.current_pass_index() == 0 && confirm.response.is_some()
-        && observed.is_some_and(|phase| stop_confirmed(confirm.activated, bp.focus.moved, visit.frame, review.opened_frame, review.phase, phase))
+    } else if !scrolling && confirm.is_some_and(|hit| hit.response.is_some()
+        && observed.is_some_and(|phase| stop_confirmed(hit.activated, bp.focus.moved, visit.frame, review.opened_frame, review.phase, phase)))
     {
         send_stop_once(&ctx, &review.ticket, review.phase, || {
             let send = || f.app.client.send(Command::CancelMoveScoped { ticket: review.ticket.clone() });
@@ -1575,31 +1587,142 @@ fn move_confirm_modal_layout(view: Rect, s: f32, wanted: [f32; 2], text_h: f32) 
 
     let inset = (18.0 * s).min(view.width().min(view.height()) * 0.04);
     let room = view.shrink(inset);
-    let w = confirm_card_width(room, s).max(320.0 * s).min(room.width().max(1.0));
+    let w = confirm_card_width(room, s).max(320.0 * s).min(room.width());
     let pad = (24.0 * s).min(w * 0.08).min(room.height() * 0.08);
-    let inner_w = (w - 2.0 * pad).max(1.0);
+    let inner_w = w - 2.0 * pad;
     let gap = (12.0 * s).min(inner_w * 0.08).min(room.height() * 0.05);
-    let stack = wanted[0] + gap + wanted[1] > inner_w;
-    let btn_h = (zoo::BUTTON_HEIGHT_CSS * s)
-        .max(paint::MIN_HIT_TARGET_PX)
-        .min((room.height() * 0.24).max(paint::MIN_HIT_TARGET_PX.min(room.height().max(1.0))));
-    let actions_h = if stack { 2.0 * btn_h + gap } else { btn_h };
-    let card_h = (2.0 * pad + text_h + gap + actions_h).min(room.height().max(1.0));
+    let min = paint::MIN_HIT_TARGET_PX;
+    let half_w = (inner_w - gap) * 0.5;
+    // Each real equal-width button must fit, not just the sum of both labels.
+    let stack = half_w < min || wanted.iter().any(|width| *width > half_w);
+    let rows = if stack { 2.0 } else { 1.0 };
+    let between = if stack { gap } else { 0.0 };
+    let room_h = (room.height() - 2.0 * pad).max(0.0);
+    let body_min = text_h.min(24.0 * s);
+    let max_btn_h = (room_h - body_min - gap - between) / rows;
+    let pair = inner_w >= min && max_btn_h >= min;
+    let wrap_h = if stack && wanted.iter().any(|width| *width > inner_w) { 52.0 } else { zoo::BUTTON_HEIGHT_CSS };
+    let preferred = (wrap_h * s).max(min);
+    let cancel_only = !pair && inner_w >= min && room_h >= min;
+    let btn_h = if pair {
+        preferred.min(max_btn_h)
+    } else if cancel_only {
+        preferred.min(room_h)
+    } else {
+        0.0
+    };
+    let actions_h = if pair { rows * btn_h + between } else { btn_h };
+    let footer_gap = if actions_h > 0.0 { gap } else { 0.0 };
+    let card_h = (2.0 * pad + text_h + footer_gap + actions_h).min(room.height());
     let card = Rect::from_center_size(room.center(), vec2(w, card_h));
     let content = card.shrink(pad);
     let y = content.bottom() - actions_h;
-    let (cancel, confirm) = if stack {
-        let c = Rect::from_min_size(pos2(content.left(), y), vec2(inner_w, btn_h));
-        let ok = Rect::from_min_size(pos2(content.left(), c.bottom() + gap), vec2(inner_w, btn_h));
-        (c, ok)
-    } else {
-        let half_w = ((inner_w - gap) * 0.5).max(1.0);
+    let (cancel, confirm) = if pair && !stack {
         let c = Rect::from_min_size(pos2(content.left(), y), vec2(half_w, btn_h));
         let ok = Rect::from_min_size(pos2(c.right() + gap, y), vec2(half_w, btn_h));
         (c, ok)
+    } else if pair {
+        let c = Rect::from_min_size(pos2(content.left(), y), vec2(inner_w, btn_h));
+        let ok = Rect::from_min_size(pos2(content.left(), c.bottom() + gap), vec2(inner_w, btn_h));
+        (c, ok)
+    } else if cancel_only {
+        (Rect::from_min_size(pos2(content.left(), y), vec2(inner_w, btn_h)), Rect::NOTHING)
+    } else {
+        (Rect::NOTHING, Rect::NOTHING)
     };
-    let body = Rect::from_min_max(content.min, pos2(content.right(), (y - gap).max(content.top())));
+    let body = Rect::from_min_max(content.min, pos2(content.right(), (y - footer_gap).max(content.top())));
     (card, body, [cancel, confirm])
+}
+
+fn move_footer_target_visible(rect: Rect, clip: Rect) -> bool {
+    const EPS: f32 = 0.01;
+    let min = paint::MIN_HIT_TARGET_PX;
+    rect.width() + EPS >= min && rect.height() + EPS >= min && clip.contains_rect(rect)
+}
+
+fn move_footer_label_width(ui: &Ui, icon: &str, label: &str, s: f32) -> f32 {
+    use super::super::steam_ui::modals::zoo::BUTTON_PAD_X_CSS;
+    paint::text_width(ui.painter(), &format!("{icon}  {label}"), w::font(16.0 * s))
+        + 2.0 * BUTTON_PAD_X_CSS * s
+}
+
+fn move_footer_label_visible(ui: &Ui, rect: Rect, clip: Rect, icon: &str, label: &str, s: f32) -> bool {
+    use super::super::steam_ui::modals::zoo::{BUTTON_PAD_X_CSS, BUTTON_PAD_Y_CSS};
+
+    if !move_footer_target_visible(rect, clip) {
+        return false;
+    }
+    // Same text, font, padding and row cap as the shared Steam button painter.
+    let pad_x = (BUTTON_PAD_X_CSS * s).min(rect.width() * 0.25);
+    let pad_y = (BUTTON_PAD_Y_CSS * s).min(rect.height() * 0.25);
+    let line_h = 20.0 * s;
+    let text_w = (rect.width() - 2.0 * pad_x).max(1.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.halign = egui::Align::Center;
+    job.append(&format!("{icon}  {label}"), 0.0, egui::TextFormat {
+        font_id: w::font(16.0 * s),
+        line_height: Some(line_h),
+        ..Default::default()
+    });
+    job.wrap.max_width = text_w;
+    job.wrap.overflow_character = Some('…');
+    job.wrap.max_rows = if rect.height() >= 52.0 * s {
+        ((rect.height() - 2.0 * pad_y) / line_h).floor().max(1.0) as usize
+    } else { 1 };
+    let galley = ui.painter().layout_job(job);
+    !galley.elided && galley.size().x <= text_w + 0.01 && galley.size().y <= rect.height()
+}
+
+fn move_review_offset(previous: f32, total_h: f32, visible_h: f32, delta: f32) -> f32 {
+    let previous = if previous.is_finite() { previous } else { 0.0 };
+    let delta = if delta.is_finite() { delta } else { 0.0 };
+    (previous + delta).clamp(0.0, (total_h - visible_h).max(0.0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_move_review_body(
+    ui: &Ui,
+    body: Rect,
+    identity: Id,
+    rows: Vec<(std::sync::Arc<egui::Galley>, egui::Color32)>,
+    total_h: f32,
+    gap: f32,
+    pad_scroll: f32,
+    armed: bool,
+    fresh: bool,
+    offset: &mut f32,
+) -> bool {
+    let clip = body.intersect(ui.clip_rect());
+    if !clip.is_positive() { return false; }
+    let overflow = (total_h - body.height()).max(0.0);
+    let mut scrolling = false;
+    let mut delta = 0.0;
+    if overflow > 0.0 && armed {
+        let response = ui.interact(clip, identity, egui::Sense::drag());
+        let wheel = if response.hovered() {
+            ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
+        } else { 0.0 };
+        delta = pad_scroll - wheel - response.drag_delta().y;
+        scrolling = response.dragged() || response.drag_stopped() || delta.abs() > 0.01;
+    }
+    let position = move_review_offset(if fresh { 0.0 } else { *offset }, total_h, body.height(), delta);
+    if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+        *offset = position;
+    }
+    let p = ui.painter().with_clip_rect(clip);
+    let mut y = body.top() - position;
+    for (galley, ink) in rows {
+        let h = galley.size().y;
+        p.galley(pos2(body.left(), y), galley, ink);
+        y += h + gap;
+    }
+    if overflow > 0.0 {
+        let h = body.height() * body.height() / (body.height() + overflow);
+        let y = body.top() + position / overflow * (body.height() - h);
+        p.rect_filled(Rect::from_min_size(pos2(body.right() - 2.0, y), vec2(2.0, h)),
+            egui::CornerRadius::ZERO, super::super::steam_skin::SpPalette::GREYNEUTRAL_11);
+    }
+    scrolling
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1650,8 +1773,8 @@ fn render_d01_move_modal(
         t!("Confirm move")
     };
     let wanted = [
-        paint::pill_width(ui, true, t!("Cancel"), s),
-        paint::pill_width(ui, true, confirm_label, s),
+        move_footer_label_width(ui, icons::X, t!("Cancel"), s),
+        move_footer_label_width(ui, icons::DRIVES, confirm_label, s),
     ];
     let (_, measure, _) = move_confirm_modal_layout(view, s, wanted, view.height());
 
@@ -1690,68 +1813,60 @@ fn render_d01_move_modal(
     let (card, body, [cancel_rect, confirm_rect]) =
         move_confirm_modal_layout(view, s, wanted, total_h);
 
-    let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, !fresh);
-    let wheel = if ui.rect_contains_pointer(body) {
-        ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y))
-    } else {
-        0.0
-    };
-    let limit = (total_h - body.height()).max(0.0);
-    let offset = &mut bp.manage.review_text_offset;
-    let previous = if fresh { 0.0 } else { *offset };
-    *offset = (previous + f.stick_scroll - wheel).clamp(0.0, limit);
-    let p = ui.painter().with_clip_rect(body);
-    let mut by = body.top() - *offset;
-    for (galley, ink) in rows {
-        let h = galley.size().y;
-        p.galley(pos2(body.left(), by), galley, ink);
-        by += h + gap;
+    let current = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    let confirm_visible = move_footer_label_visible(ui, confirm_rect, card, icons::DRIVES, confirm_label, s);
+    if current && !confirm_visible && bp.focus.current == Some(confirm_id) {
+        super::enter_move_cancel(bp, cancel_id);
     }
+    let chrome = zoo::paint_d01_modal_shell(ui, view, card, 1.0, s, !fresh && current);
+    let scrolling = paint_move_review_body(
+        ui, body, cancel_id.with("body"), rows, total_h, gap, f.stick_scroll,
+        !fresh && current, fresh, &mut bp.manage.review_text_offset,
+    );
 
-    let mut buttons_ui = ui.new_child(egui::UiBuilder::new().max_rect(view));
-    if fresh {
-        buttons_ui.disable();
-    }
-    let cancel_hit = zoo::zoo_focus_button(
+    let mut buttons_ui = ui.new_child(egui::UiBuilder::new().max_rect(card));
+    if fresh || !current || scrolling { buttons_ui.disable(); }
+    let cancel_hit = move_footer_target_visible(cancel_rect, card).then(|| zoo::zoo_focus_button(
         &buttons_ui,
         &mut bp.focus,
         cancel_id,
         cancel_rect,
-        view,
+        card,
         Some(icons::X),
         t!("Cancel"),
         zoo::ZooButtonState::Idle,
         false,
         true,
         s,
-    );
+    ));
     let confirm_enabled = probe.is_some();
     let confirm_idle = if matches!(probe, Some(Ok(_))) {
         zoo::ZooButtonState::PrimaryBlue
     } else {
         zoo::ZooButtonState::Idle
     };
-    let confirm_hit = zoo::zoo_focus_button(
+    let confirm_hit = confirm_visible.then(|| zoo::zoo_focus_button(
         &buttons_ui,
         &mut bp.focus,
         confirm_id,
         confirm_rect,
-        view,
+        card,
         Some(icons::DRIVES),
         confirm_label,
         confirm_idle,
         false,
         confirm_enabled,
         s,
-    );
-    if ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() {
+    ));
+    if !current || ui.ctx().will_discard() {
         bp.manage.review = Some(Review::Start(r));
         return;
     }
-    if !confirm_hit.focused || confirm_hit.response.is_none() {
+    if scrolling || !confirm_hit.as_ref().is_some_and(|hit| hit.focused && hit.response.is_some()) {
         r.confirming = None;
     }
-    let cancel = (!fresh && chrome.dismissed_outside) || (!fresh && !escaped && cancel_hit.activated);
+    let cancel = !fresh && !scrolling && (chrome.dismissed_outside
+        || (!escaped && cancel_hit.is_some_and(|hit| hit.activated)));
     let step = review_step(cancel, r.confirming, probe);
     let rejected = review_step_refusal(step);
     if step == ReviewStep::Cancel {
@@ -1768,8 +1883,9 @@ fn render_d01_move_modal(
         }
         if !fresh
             && !escaped
-            && confirm_hit.response.is_some() && ui.ctx().current_pass_index() == 0
-            && fresh_confirmation(confirm_hit.activated, bp.focus.moved, visit.frame, r.visit.frame)
+            && !scrolling
+            && confirm_hit.is_some_and(|hit| hit.response.is_some()
+                && fresh_confirmation(hit.activated, bp.focus.moved, visit.frame, r.visit.frame))
             && let Some(result) = probe
         {
             r.confirming = result.as_ref().ok().copied();
@@ -3186,6 +3302,43 @@ fn re3_move_confirm_d01_modal_layout_centers_card_and_places_side_by_side_button
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn w45_move_modal_uses_each_measured_action_width_and_keeps_a_safe_exit() {
+    let rect = |width, height| Rect::from_min_size(pos2(20.0, 30.0), vec2(width, height));
+    for s in [1.0, 1.5] {
+        let view = rect(500.0 * s, 380.0 * s);
+        let (card, body, [back, confirm]) =
+            move_confirm_modal_layout(view, s, [92.0 * s, 235.0 * s], 440.0 * s);
+        // The sum fits, but the long action does not fit an equal half.
+        assert!(view.contains_rect(card));
+        assert!(body.is_positive());
+        assert!(body.bottom() < back.top() && back.bottom() < confirm.top());
+        assert!(move_footer_target_visible(back, card));
+        assert!(move_footer_target_visible(confirm, card));
+
+        let (card, _, [back, confirm]) =
+            move_confirm_modal_layout(rect(320.0, 96.0), s, [98.0, 190.0], 900.0);
+        assert!(move_footer_target_visible(back, card));
+        assert!(!confirm.is_positive());
+        let (card, _, [back, confirm]) =
+            move_confirm_modal_layout(rect(32.0, 65.0), s, [98.0, 190.0], 900.0);
+        assert!(!move_footer_target_visible(back, card));
+        assert!(!move_footer_target_visible(confirm, card));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w45_move_review_scroll_clamps_to_measured_body_without_carrying_stale_offset() {
+    assert_eq!(move_review_offset(0.0, 450.0, 125.0, 80.0), 80.0);
+    assert_eq!(move_review_offset(80.0, 450.0, 125.0, 500.0), 325.0);
+    assert_eq!(move_review_offset(250.0, 450.0, 220.0, 0.0), 230.0);
+    assert_eq!(move_review_offset(325.0, 450.0, 125.0, -500.0), 0.0);
+    assert_eq!(move_review_offset(325.0, 120.0, 125.0, 0.0), 0.0);
+    assert_eq!(move_review_offset(f32::NAN, 450.0, 125.0, f32::NAN), 0.0);
+}
 
 #[cfg(test)]
 #[test]
