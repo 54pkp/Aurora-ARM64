@@ -279,36 +279,23 @@ enum RailInput {
     Keys,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RailView {
+    proof: FrameProof,
+    geometry: TimelineGeometry,
+    duration_bits: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RailDraft {
-    proof: FrameProof,
+    view: RailView,
     input: RailInput,
     target: f64,
 }
 
 impl RailDraft {
-    fn current(self, proof: Option<FrameProof>) -> Option<Self> {
-        (proof == Some(self.proof)).then_some(self)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct RailView {
-    proof: FrameProof,
-    rail: Rect,
-    axis: Rect,
-    duration: f64,
-}
-
-#[derive(Default)]
-struct RailWitness(Option<(u64, RailView)>);
-
-impl RailWitness {
-    fn observe(&mut self, frame: u64, view: Option<RailView>) -> bool {
-        let previous = self.0.take();
-        let Some(view) = view else { return false; };
-        self.0 = Some((frame, view));
-        previous.is_some_and(|(old_frame, old)| old_frame.checked_add(1) == Some(frame) && old == view)
+    fn current(self, view: Option<RailView>) -> Option<Self> {
+        (view == Some(self.view)).then_some(self)
     }
 }
 
@@ -326,12 +313,15 @@ impl RailRange {
         Some(Self { position: position.clamp(0.0, duration), duration })
     }
 
+    fn from_presented(pts: f64, duration: f64, ended: bool) -> Option<Self> {
+        if !pts.is_finite() { return None; }
+        // Only a real terminal decoder status reaches the exclusive end.
+        // The final decoded frame itself usually starts before that endpoint.
+        Self::from_readback(if ended { duration } else { pts }, duration)
+    }
+
     fn pointer_target(self, axis: Rect, x: f32) -> Option<f64> {
-        if !x.is_finite() || !axis.is_finite() || axis.width() <= 0.0 {
-            return None;
-        }
-        let fraction = (f64::from(x) - f64::from(axis.left())) / f64::from(axis.width());
-        Some(fraction.clamp(0.0, 1.0) * self.duration)
+        Some(timeline_fraction(axis, x)? * self.duration)
     }
 
     fn shifted(self, base: f64, seconds: f64) -> f64 {
@@ -509,8 +499,8 @@ pub(super) struct Session {
     notice: Option<PlaybackNotice>,
     seek_draft: Option<RailDraft>,
     volume_draft: Option<RailDraft>,
-    seek_view: RailWitness,
-    volume_view: RailWitness,
+    seek_pointer: TimelinePointer<RailView>,
+    volume_pointer: TimelinePointer<RailView>,
     button_gestures: [ButtonGesture; 4],
     preferred: bool,
     selection: Option<SelectionPreview>,
@@ -635,8 +625,9 @@ impl Session {
             login: Login::capture(&app.state), stamp, identity: identity_expected,
             publication, cancelled, initial: Some(InitialCheck { deadline, receipt }), verified: None,
             recheck: None, play_on_frame: selection.is_none(), closing: None, notice: None,
-            seek_draft: None, volume_draft: None, seek_view: RailWitness::default(),
-            volume_view: RailWitness::default(), button_gestures: Default::default(),
+            seek_draft: None, volume_draft: None,
+            seek_pointer: Default::default(), volume_pointer: Default::default(),
+            button_gestures: Default::default(),
             preferred: true, selection,
         })
     }
@@ -732,8 +723,8 @@ impl Session {
     fn stop(&mut self, notice: Option<PlaybackNotice>) {
         self.seek_draft = None;
         self.volume_draft = None;
-        self.seek_view = RailWitness::default();
-        self.volume_view = RailWitness::default();
+        self.seek_pointer = Default::default();
+        self.volume_pointer = Default::default();
         self.button_gestures = Default::default();
         self.cancelled.store(true, Ordering::Release);
         self.lease.cancel();
@@ -762,7 +753,7 @@ impl Session {
         }
     }
 
-    fn playback_action(&mut self, action: PlaybackAction) {
+    fn playback_action(&mut self, action: PlaybackAction, timeline: Option<RailRange>) {
         // Selection actions are handled by their own visible checked controls.
         // Ordinary seek, replay-from-zero or mixer commands cannot escape it.
         if self.selection.is_some() {
@@ -774,12 +765,15 @@ impl Session {
                 match intent {
                     ButtonIntent::Play | ButtonIntent::Replay => self.player.play(),
                     ButtonIntent::Pause => {
-                        let position = self.player.position();
-                        self.player.pause();
-                        self.player.seek(position);
+                        if let Some(timeline) = timeline {
+                            // Freeze the submitted picture, not the interpolated
+                            // audio clock. A seek still retires old buffered PCM.
+                            self.player.pause();
+                            self.player.seek(timeline.position);
+                        }
                     }
                     ButtonIntent::SkipBack | ButtonIntent::SkipForward => {
-                        if let Some(timeline) = RailRange::from_readback(self.player.position(), self.player.duration()) {
+                        if let Some(timeline) = timeline {
                             let delta = if intent == ButtonIntent::SkipBack { -5.0 } else { 5.0 };
                             self.player.seek(timeline.shifted(timeline.position, delta));
                         }
@@ -788,7 +782,11 @@ impl Session {
                     ButtonIntent::SelectionMuted | ButtonIntent::SelectionSound => {},
                 }
             }
-            PlaybackAction::Seek(position) => self.player.seek(position),
+            PlaybackAction::Seek(position) => {
+                if let Some(timeline) = timeline.filter(|_| position.is_finite()) {
+                    self.player.seek(position.clamp(0.0, timeline.duration));
+                }
+            }
             PlaybackAction::Volume(volume) if self.player.has_audio() => {
                 self.player.set_volume(volume);
             }
@@ -813,66 +811,51 @@ impl Session {
 
 fn edit_rail(
     draft: &mut Option<RailDraft>,
-    witness: &mut RailWitness,
+    pointer: &mut TimelinePointer<RailView>,
     focus: &mut crate::bigpicture::focus::Focus,
     ui: &Ui,
     id: Id,
     rail: Rect,
     axis: Rect,
     clip: Rect,
+    scale: f32,
     proof: Option<FrameProof>,
     timeline: Option<RailRange>,
 ) -> (bool, bool, Option<f64>) {
-    let frame = ui.ctx().cumulative_frame_nr();
-    let pointer_live = ui.input(|i| i.raw.focused && !i.raw.events.iter().any(|e| matches!(e,
-        egui::Event::WindowFocused(false) | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })))
-        && !ui.ctx().will_discard();
-    let Some((proof, timeline)) = proof.zip(timeline)
-        .filter(|_| pointer_live && axis.width() > 0.0 && media_d01_visible(ui, rail, clip)) else {
-        *draft = None;
-        witness.observe(frame, None);
-        return (false, false, None);
-    };
-    let continuous = witness.observe(frame, Some(RailView { proof, rail, axis, duration: timeline.duration }));
-    *draft = if continuous { draft.and_then(|draft| draft.current(Some(proof))) } else { None };
-
+    let current = proof.zip(timeline).and_then(|(proof, timeline)| {
+        let geometry = TimelineGeometry::new(rail, axis, ui.ctx().pixels_per_point(), scale)?;
+        (media_d01_visible(ui, rail, clip) && !ui.ctx().will_discard()).then_some(
+            (RailView { proof, geometry, duration_bits: timeline.duration.to_bits() }, timeline),
+        )
+    });
     // The focus owner handles keyboard/controller activation. The separate
-    // widget owns pointer capture. Neither may consume the other's gesture.
-    let response = ui.interact(
-        rail, id.with(("pointer", proof.decode_epoch)), egui::Sense::click_and_drag(),
-    );
-    let primary = egui::PointerButton::Primary;
-    let (pressed, down, released) = ui.input(|i| (
-        i.pointer.button_pressed(primary), i.pointer.primary_down(),
-        i.pointer.button_released(primary),
+    // widget owns only the current pointer gesture.
+    let response = current.map(|(view, _)| ui.interact(
+        rail, id.with(("pointer", view.proof.decode_epoch)), egui::Sense::click_and_drag(),
     ));
-    let clicked = response.clicked_by(primary);
-    let point = response.interact_pointer_pos();
-    if continuous && pressed && (response.is_pointer_button_down_on() || clicked)
-        && let Some(point) = point.filter(|p| rail.contains(*p))
-        && let Some(target) = timeline.pointer_target(axis, point.x)
-    {
-        restore_focus(focus, id);
-        *draft = Some(RailDraft { proof, input: RailInput::Pointer, target });
-    }
+    let sample = TimelinePointerSample::read(ui, rail, clip, response.as_ref());
+    let pressed = sample.pressed;
+    let down = sample.down;
+    let released = ui.input(|input| input.pointer.primary_released()
+        || input.raw.events.iter().any(|event| matches!(event,
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. })));
+    let current = current.filter(|_| sample.live);
+    let pointer = pointer.observe(ui.ctx().cumulative_frame_nr(), current.map(|(view, _)| view), sample);
+    let Some((view, timeline)) = current else {
+        *draft = None;
+        return (false, pointer.blocking, None);
+    };
+    let continuous = pointer.continuous;
+    *draft = if continuous { draft.and_then(|draft| draft.current(Some(view))) } else { None };
 
     let mut target = None;
-    let pointer_active = draft.is_some_and(|draft| draft.input == RailInput::Pointer);
-    if pointer_active {
-        if let Some(draft) = draft
-            && let Some(target) = point.and_then(|p| timeline.pointer_target(axis, p.x))
-        {
-            draft.target = target;
-        }
-        if released || !down {
-            let finished = draft.take();
-            // A cancelled / hidden touch with no real release event never
-            // causes playback to jump, even if its last target was valid.
-            if released && !down && point.is_some() && (clicked || response.drag_stopped()) {
-                target = finished.map(|draft| draft.target);
-            }
-        }
+    if pointer.blocking {
+        if pointer.started { restore_focus(focus, id); }
+        *draft = pointer.preview_x.and_then(|x| timeline.pointer_target(axis, x))
+            .map(|target| RailDraft { view, input: RailInput::Pointer, target });
+        target = pointer.committed_x.and_then(|x| timeline.pointer_target(axis, x));
     } else {
+        if draft.is_some_and(|draft| draft.input == RailInput::Pointer) { *draft = None; }
         let from_rail = focus.direction_source_id() == Some(id);
         if let Some(draft) = draft.as_mut()
             && from_rail
@@ -890,13 +873,13 @@ fn edit_rail(
             if let Some(draft) = draft.take() {
                 target = Some(draft.target);
             } else {
-                *draft = Some(RailDraft { proof, input: RailInput::Keys, target: timeline.position });
+                *draft = Some(RailDraft { view, input: RailInput::Keys, target: timeline.position });
             }
         }
     }
     // Rect::NOTHING prevents a second egui click widget over the same rail.
     let hit = focus.item(ui, id, rail, Rect::NOTHING, Place::Page);
-    (hit.focused, pointer_active, target)
+    (hit.focused, pointer.blocking, target)
 }
 
 fn rail_art(rail: Rect) -> Rect {
@@ -1043,6 +1026,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             Align2::CENTER_CENTER, &text, w::font_bold(16.0 * scale), f.t.text, area.width());
     }
     let mut proof = None;
+    let mut presented_pts = None;
     if let Some(frame) = frame.filter(|frame| frame.ticket == s.lease.ticket()
         && s.selection.as_ref().is_none_or(|p| selection_frame_allowed(p.key.range,
             s.lease.ticket(), frame.ticket, authorized, frame.pts_seconds)))
@@ -1055,6 +1039,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             if s.lease.mark_view_frame(&frame) {
                 proof = Some(FrameProof::from_frame(&frame, verified));
+                presented_pts = Some(frame.pts_seconds);
                 if s.play_on_frame {
                     s.play_on_frame = false;
                     if s.player.status() != video::Status::Ended { s.player.play(); }
@@ -1174,9 +1159,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         return true;
     }
 
-    // Read the media clock only in a frame that could actually be submitted.
-    // After a seek, the new requested position isn't verified until then.
-    let timeline = proof.and_then(|_| RailRange::from_readback(s.player.position(), s.player.duration()));
+    // Until a frame is genuinely submitted, a requested seek target or
+    // interpolated clock is not display evidence. EOF is the one exact end.
+    let timeline = presented_pts.and_then(|pts| RailRange::from_presented(
+        pts, s.player.duration(), s.player.status() == video::Status::Ended,
+    ));
     let audio = proof.is_some() && s.player.has_audio();
     let center_y = stage.bottom() + bar * 0.55;
     let rails = Rect::from_min_max(pos2(area.left(), stage.bottom()), pos2(area.right(), center_y))
@@ -1190,10 +1177,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     let seek_id = s.control(7);
     let volume_id = s.control(8);
     let (seek_focus, seek_pointer, seek) = edit_rail(
-        &mut s.seek_draft, &mut s.seek_view, &mut bp.focus, ui, seek_id, seek_rail, axis(seek_rail), clip, proof, timeline,
+        &mut s.seek_draft, &mut s.seek_pointer, &mut bp.focus, ui, seek_id, seek_rail, axis(seek_rail), clip, scale, proof, timeline,
     );
     let (volume_focus, volume_pointer, changed_volume) = edit_rail(
-        &mut s.volume_draft, &mut s.volume_view, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, proof, volume,
+        &mut s.volume_draft, &mut s.volume_pointer, &mut bp.focus, ui, volume_id, volume_rail, axis(volume_rail), clip, scale, proof, volume,
     );
     if volume_pointer { s.seek_draft = None; }
     let timestamp = if let Some(timeline) = timeline {
@@ -1227,7 +1214,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     let transport = ButtonIntent::transport(s.player.is_paused(), s.player.status() == video::Status::Ended);
     let mute = s.player.muted();
     let controls = [
-        (0, if transport == ButtonIntent::Pause { t!("Pause") } else { t!("Play") }, proof.is_some(), Some(transport)),
+        (0, if transport == ButtonIntent::Pause { t!("Pause") } else { t!("Play") }, (transport != ButtonIntent::Pause && proof.is_some()) || timeline.is_some(), Some(transport)),
         (1, "−5 s", timeline.is_some(), Some(ButtonIntent::SkipBack)),
         (2, "+5 s", timeline.is_some(), Some(ButtonIntent::SkipForward)),
         (5, if mute { t!("Unmute") } else { t!("Mute") }, audio, Some(ButtonIntent::Mute { was_muted: mute })),
@@ -1304,11 +1291,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                         let latest = s.player.local_decoded_frame().zip(s.verified)
                             .map(|(frame, version)| FrameProof::from_frame(&frame, version));
                         let seek_command = matches!(action, PlaybackAction::Seek(_) |
-                            PlaybackAction::Button(ButtonIntent::SkipBack | ButtonIntent::SkipForward));
+                            PlaybackAction::Button(ButtonIntent::SkipBack | ButtonIntent::SkipForward | ButtonIntent::Pause));
                         let same_duration = !seek_command || timeline.is_some_and(|range|
                             range.duration.to_bits() == s.player.duration().to_bits());
                         if proof.is_some() && latest == proof && same_duration {
-                            s.playback_action(action);
+                            s.playback_action(action, timeline);
                         }
                         let after = s.player.local_decoded_frame().zip(s.verified)
                             .map(|(frame, version)| FrameProof::from_frame(&frame, version));
@@ -1318,15 +1305,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                             painter.rect_filled(stage, 0.0, Color32::BLACK);
                             s.seek_draft = None;
                             s.volume_draft = None;
-                            s.seek_view = RailWitness::default();
-                            s.volume_view = RailWitness::default();
+                            s.seek_pointer = Default::default();
+                            s.volume_pointer = Default::default();
                             s.button_gestures = Default::default();
                         }
                     }
                     Authorization::Pending => {
                         painter.rect_filled(stage, 0.0, Color32::BLACK);
                         s.seek_draft = None; s.volume_draft = None;
-                        s.seek_view = RailWitness::default(); s.volume_view = RailWitness::default();
+                        s.seek_pointer = Default::default(); s.volume_pointer = Default::default();
                         s.button_gestures = Default::default();
                     }
                     Authorization::Revoked(reason) => {
@@ -1471,6 +1458,22 @@ mod tests{
     }
 
     #[test]
+    fn w40_c51_scrub_clock_is_the_read_back_frame_until_real_eof() {
+        let duration = 18_123.432_001;
+        let pts = 18_123.400_002;
+        let actual = RailRange::from_presented(pts, duration, false).unwrap();
+        assert_eq!(actual.position, pts);
+        assert_eq!(actual.shifted(actual.position, -5.0), pts - 5.0);
+        assert_eq!(RailRange::from_presented(pts, duration, true).unwrap().position, duration);
+        assert!(RailRange::from_presented(f64::NAN, duration, true).is_none());
+        assert!(RailRange::from_presented(pts, 0.0, false).is_none());
+        let axis = Rect::from_min_max(pos2(8.0, 4.0), pos2(1032.0, 44.0));
+        assert_eq!(actual.pointer_target(axis, axis.left()), Some(0.0));
+        assert_eq!(actual.pointer_target(axis, axis.center().x), Some(duration * 0.5));
+        assert_eq!(actual.pointer_target(axis, axis.right()), Some(duration));
+    }
+
+    #[test]
     fn w25_coder10_scrub_clamps_to_real_clock_and_rejects_unknown_or_invalid_bounds() {
         let axis = Rect::from_min_max(pos2(10.0, 0.0), pos2(110.0, 4.0));
         let t = RailRange::from_readback(18.0, 40.0).unwrap();
@@ -1497,12 +1500,14 @@ mod tests{
             ticket: 11, decode_epoch: 3, verified: Version(1, 2, 3, 4, 5),
         };
         for input in [RailInput::Pointer, RailInput::Keys] {
-            let draft = RailDraft { proof, input, target: 15.0 };
-            assert_eq!(draft.current(Some(proof)).unwrap().target, 15.0);
+            let axis = Rect::from_min_max(pos2(4.0, 1.0), pos2(96.0, 8.0));
+            let view = RailView { proof, geometry: TimelineGeometry::new(axis, axis, 1.0, 1.0).unwrap(), duration_bits: 40.0_f64.to_bits() };
+            let draft = RailDraft { view, input, target: 15.0 };
+            assert_eq!(draft.current(Some(view)).unwrap().target, 15.0);
             assert!(draft.current(None).is_none());
-            assert!(draft.current(Some(FrameProof { ticket: 12, ..proof })).is_none());
-            assert!(draft.current(Some(FrameProof { decode_epoch: 4, ..proof })).is_none());
-            assert!(draft.current(Some(FrameProof { verified: Version(1, 2, 3, 4, 6), ..proof })).is_none());
+            assert!(draft.current(Some(RailView { proof: FrameProof { ticket: 12, ..proof }, ..view })).is_none());
+            assert!(draft.current(Some(RailView { proof: FrameProof { decode_epoch: 4, ..proof }, ..view })).is_none());
+            assert!(draft.current(Some(RailView { proof: FrameProof { verified: Version(1, 2, 3, 4, 6), ..proof }, ..view })).is_none());
         }
     }
 
@@ -1511,20 +1516,23 @@ mod tests{
         let proof=FrameProof { ticket:11, decode_epoch:3, verified:Version(1,2,3,4,5) };
         let rail=Rect::from_min_size(pos2(0.,0.),vec2(100.,20.));
         let axis=Rect::from_min_size(pos2(5.,10.),vec2(90.,4.));
-        let view=RailView { proof, rail, axis, duration:1.2 };
-        let mut witness=RailWitness::default();
-        assert!(!witness.observe(1,None)); // loading
-        assert!(!witness.observe(2,Some(view))); // first ready paint, old down cannot arm
-        assert!(witness.observe(3,Some(view)));
-        assert!(!witness.observe(4,Some(RailView{ duration:1.1,..view })));
-        assert!(!witness.observe(5,Some(view)));
-        assert!(!witness.observe(6,Some(RailView{ axis:axis.translate(vec2(1.,0.)),..view })));
-        assert!(!witness.observe(7,None)); // input cancelled or clipped
-        assert!(!witness.observe(8,Some(view)));
-        assert!(!witness.observe(9,Some(RailView{ proof:FrameProof{ticket:12,..proof},..view })));
-        assert!(!witness.observe(10,Some(view)));
-        assert!(!witness.observe(12,Some(view))); // hidden frame
-        assert!(witness.observe(13,Some(view)));
+        let view=RailView { proof, geometry: TimelineGeometry::new(rail, axis, 1.0, 1.0).unwrap(),
+            duration_bits: 1.2_f64.to_bits() };
+        let mut pointer=TimelinePointer::default();
+        let mut observe = |frame, view| pointer.observe(frame,view,
+            TimelinePointerSample { live:true, ..Default::default() }).continuous;
+        assert!(!observe(1,None)); // loading
+        assert!(!observe(2,Some(view))); // first ready paint, old down cannot arm
+        assert!(observe(3,Some(view)));
+        assert!(!observe(4,Some(RailView{ duration_bits:1.1_f64.to_bits(),..view })));
+        assert!(!observe(5,Some(view)));
+        assert!(!observe(6,Some(RailView{ geometry:TimelineGeometry::new(rail,axis.translate(vec2(1.,0.)),1.0,1.0).unwrap(),..view })));
+        assert!(!observe(7,None)); // input cancelled or clipped
+        assert!(!observe(8,Some(view)));
+        assert!(!observe(9,Some(RailView{ proof:FrameProof{ticket:12,..proof},..view })));
+        assert!(!observe(10,Some(view)));
+        assert!(!observe(12,Some(view))); // hidden frame
+        assert!(observe(13,Some(view)));
     }
 
     #[test]

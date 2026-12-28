@@ -2,7 +2,7 @@
 use super::*;
 use audio_mixer::{
     SettingsAudioEdit, SettingsAudioKind, SettingsAudioNode, SettingsAudioRequest,
-    SettingsAudioSnapshot, SettingsAudioTarget,
+    SettingsAudioSnapshot, SettingsAudioTarget, SettingsRoutePolicy,
 };
 use audio_mixer::SettingsAudioServer;
 
@@ -354,7 +354,8 @@ impl SettingsAudioReadback {
                 if self.expected == Some(packet.ticket) {
                     if let Some(graph) = packet.graph.as_ref() {
                         let server = graph.routes.server;
-                        if settings_audio_peer().is_none_or(|(_, dev, ino)| (dev, ino) != (server.socket_device, server.socket_inode)) {
+                        if settings_audio_peer().is_none_or(|(_, dev, ino)| (dev, ino) != (server.socket_device, server.socket_inode))
+                            || graph.verified.policy.as_ref().is_some_and(|p| settings_wire_peer(server).map(|(_,s)| s) != Some(p.socket)) {
                             self.expected = None;
                             self.attempted_at = None;
                             self.snapshot = None;
@@ -1559,40 +1560,89 @@ fn audio_gain_row(
     )
 }
 
+fn policy_option<'a>(configured: Option<Option<&str>>, names: impl Iterator<Item = &'a str>) -> Option<usize> {
+    match configured {
+        Some(None) => Some(0),
+        Some(Some(name)) => names.enumerate().find_map(|(i, n)| (n == name).then_some(i+1)),
+        None => None,
+    }
+}
+
+#[test]
+fn w40_one_endpoint_default_pin_and_unknown_have_distinct_selection() {
+    let names = || ["endpoint"].into_iter();
+    assert_eq!(policy_option(Some(None), names()), Some(0));
+    assert_eq!(policy_option(Some(Some("endpoint")), names()), Some(1));
+    assert_eq!(policy_option(Some(Some("unplugged")), names()), None);
+    assert_eq!(policy_option(None, names()), None);
+}
+
 fn audio_device_row(
     key: &'static str, label: &str, kind: SettingsAudioKind,
-    snapshot: Option<&SettingsAudioSnapshot>, ready: bool, why: &str, ticket: Option<AudioTicket>,
+    snapshot: Option<&SettingsAudioSnapshot>, ready: bool, why: &str, ticket: Option<AudioTicket>, ceiling: u8,
 ) -> Row {
+    let policy = snapshot.and_then(|s| s.policy.clone());
+    let direction = SettingsRoutePolicy::index(kind);
     let current = snapshot.and_then(|s| s.current(kind));
     let current_target = current.map(|row| row.target.clone());
     let current_mute = current.and_then(|row| row.mute);
     let choices = snapshot.into_iter().flat_map(|snap| snap.nodes.iter())
-        .filter(|r| r.target.kind == kind && r.target.serial > 0 && !r.target.name.is_empty())
+        .filter(|r| r.target.kind == kind && r.target.serial > 0 && !r.target.name.is_empty()
+            && policy.as_ref().is_some_and(|p| p.includes(&r.target)))
         .map(|r| (r.target.clone(), r.label.clone(), r.mute)).collect::<Vec<_>>();
-    let selected = choices.iter().position(|entry| Some(&entry.0) == current_target.as_ref());
-    let can_route = ready && snapshot.is_some() && !choices.is_empty()
+    let configured = policy.as_ref().zip(direction).map(|(p,i)| p.configured[i].as_deref());
+    let selected = policy_option(configured, choices.iter().map(|(t,_,_)| t.name.as_str()));
+    let physical = current.map(|r| r.label.as_str()).filter(|s| !s.is_empty()).unwrap_or(t!("Unavailable"));
+    let automatic = format!("{} ({physical})", t!("Default"));
+    let reset_unavailable = steam_system_text("Reset to Default is unavailable.", "Le retour au périphérique par défaut est indisponible.",
+        "No se puede restablecer el dispositivo predeterminado.", "Сброс на устройство по умолчанию недоступен.", "无法恢复跟随默认设备。");
+    let value = match configured {
+        Some(None) => automatic.clone(),
+        Some(Some(name)) => {
+            let pin = choices.iter().find(|(t,_,_)| t.name == name)
+                .map(|(_,s,_)| s.as_str()).unwrap_or(t!("Unavailable"));
+            if current_target.as_ref().is_some_and(|t| t.name == name) { pin.to_owned() } else {
+                let active = steam_system_text("Current", "Actuel", "Actual", "Сейчас", "当前");
+                format!("{pin} ({active}: {physical})")
+            }
+        }
+        _ => physical.to_owned(),
+    };
+    let can_route = ready && current_target.as_ref().is_some_and(|target|
+        policy.as_ref().is_some_and(|p| p.includes(target))) && !choices.is_empty()
         && (kind == SettingsAudioKind::Output || snapshot.and_then(|s| s.captures_idle) == Some(true));
-    let menu = can_route.then(|| choices.iter().map(|(id, label, _)| {
-        (id.menu_key(), if label.is_empty() { t!("Unknown").into() } else { label.clone() })
-    }).collect::<Vec<_>>()).unwrap_or_default();
-    let value = current.map(|r| r.label.clone()).filter(|name| !name.is_empty())
-        .unwrap_or_else(|| t!("Unavailable").to_string());
-    let note = if can_route { "" } else if !why.is_empty() { why } else if kind == SettingsAudioKind::Input
+    let follow_label = if matches!(configured, Some(Some(_))) {
+        format!("{automatic} · {}", t!("Unavailable"))
+    } else { automatic };
+    let menu = can_route.then(|| std::iter::once(("route:default".to_owned(), follow_label))
+        .chain(choices.iter().map(|(id, label, _)| (id.menu_key(),
+            if label.is_empty() { t!("Unknown").into() } else { label.clone() }))).collect::<Vec<_>>()).unwrap_or_default();
+    let note = if !why.is_empty() { why } else if kind == SettingsAudioKind::Input
         && snapshot.is_some_and(|s| s.captures_idle != Some(true)) { t!("Input selection is unavailable while capture is active or unverified.") }
-        else { t!("No verified audio device") };
+        else if policy.is_none() { steam_system_text("Routing policy is unavailable.", "La politique de routage est indisponible.",
+            "La política de enrutamiento no está disponible.", "Режим маршрутизации недоступен.", "无法核实音频路由策略。") }
+        else if !can_route { t!("No verified audio device") } else if matches!(configured, Some(Some(_))) { reset_unavailable } else { "" };
     choice(key, label, note, value, true, true,
         keyed_menu_step(menu, selected, move |bp, f, ctx, change| {
             // Left/right only navigates the dropdown. No direct device changes.
             let ChoiceChange::Pick(index) = change else { return; };
-            let Some((target, _, observed_mute)) = choices.get(index) else { return; };
-            if !can_route || Some(target) == current_target.as_ref() { return; }
+            if !can_route || selected == Some(index) { return; }
+            if index == 0 {
+                // There is no verified DIRECTIONAL clear transport on this host.
+                // Never map Follow Default to a physical write or a global clear.
+                f.actions.push(Action::Toast(reset_unavailable.into()));
+                return;
+            }
+            let Some((target, _, observed_mute)) = choices.get(index-1) else { return; };
+            let Some(policy) = policy.filter(|p| p.includes(target)) else { return; };
             if kind == SettingsAudioKind::Input && *observed_mute != Some(true)
                 && current_mute != Some(false) {
                 f.actions.push(Action::Toast(t!("The selected input is not muted.").into()));
                 return;
             }
             submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest {
-                target: target.clone(), edit: SettingsAudioEdit::Route { previous: current_target },
+                target: target.clone(), edit: SettingsAudioEdit::Pin { previous: current_target,
+                    policy, ceiling, input_mute: *observed_mute },
             });
         }),
     )
@@ -1767,11 +1817,11 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let mut out = vec![
         audio_gain_row(AUDIO_OUT_SLIDER, t!("Volume"), output, ceiling.min(100), output_ready, busy_or_unavailable, ctx, ticket),
         audio_device_row("audio-output-device", steam_system_text("Output device", "Périphérique de sortie",
-            "Dispositivo de salida", "Устройство вывода", "输出设备"), SettingsAudioKind::Output, live, ready, busy_or_unavailable, ticket),
+            "Dispositivo de salida", "Устройство вывода", "输出设备"), SettingsAudioKind::Output, live, output_ready, busy_or_unavailable, ticket, ceiling),
         audio_gain_row(AUDIO_IN_SLIDER, t!("Microphone volume"), input,
             audio_mixer::MAX_VOLUME_PCT, input_ready, busy_or_unavailable, ctx, ticket),
         audio_device_row("audio-input-source", steam_system_text("Input device", "Périphérique d'entrée",
-            "Dispositivo de entrada", "Устройство ввода", "输入设备"), SettingsAudioKind::Input, live, ready, busy_or_unavailable, ticket),
+            "Dispositivo de entrada", "Устройство ввода", "输入设备"), SettingsAudioKind::Input, live, input_ready, busy_or_unavailable, ticket, ceiling),
         toggle_enabled("audio-ui-sounds", steam_system_text("Enable UI sounds", "Activer les sons de l’interface",
             "Activar sonidos de interfaz", "Включить звуки интерфейса", "启用 UI 音效"), "", prefs.ui_sounds_enabled, !f.app.demo,
             act(|bp, f, ctx| {
@@ -3785,6 +3835,52 @@ fn settings_audio_bluetooth_cards(raw: &str, nodes: &[SettingsAudioNode]) -> Vec
     cards
 }
 
+// Read metadata on the current owner's canonical private runtime only. Do not
+// inherit a remote PIPEWIRE_REMOTE, host PATH, or arbitrary client config.
+#[cfg(target_os = "linux")]
+fn settings_wire_peer(pulse: SettingsAudioServer) -> Option<(std::path::PathBuf, (u64,u64))> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let uid = unsafe { libc::geteuid() };
+    let runtime = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    if std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?) != runtime { return None; }
+    let root = std::fs::symlink_metadata(&runtime).ok()?;
+    let pulse_dir = std::fs::symlink_metadata(runtime.join("pulse")).ok()?;
+    let native = std::fs::symlink_metadata(runtime.join("pipewire-0")).ok()?;
+    let pul = std::fs::symlink_metadata(runtime.join("pulse/native")).ok()?;
+    if !root.is_dir() || root.uid() != uid || root.mode() & 0o077 != 0
+        || !pulse_dir.is_dir() || pulse_dir.uid() != uid || !pul.file_type().is_socket() || pul.uid() != uid
+        || (pul.dev(), pul.ino()) != (pulse.socket_device, pulse.socket_inode)
+        || !native.file_type().is_socket() || native.uid() != uid { return None; }
+    Some((runtime,(native.dev(),native.ino())))
+}
+
+#[cfg(target_os = "linux")]
+async fn settings_wire_snapshot_tool(runtime: &std::path::Path, tool: &'static str, args: &[&str], max: usize)
+    -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut child = tokio::process::Command::new(tool).env_clear().env("LC_ALL","C")
+            .env("XDG_RUNTIME_DIR",runtime).env("PIPEWIRE_RUNTIME_DIR",runtime).env("PIPEWIRE_REMOTE","pipewire-0")
+            .args(args).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).kill_on_drop(true).spawn().ok()?;
+        let mut bytes = vec![];
+        child.stdout.take()?.take(max as u64 + 1).read_to_end(&mut bytes).await.ok()?;
+        if bytes.len() > max || !child.wait().await.ok()?.success() { return None; }
+        Some(bytes)
+    }).await.ok()?
+}
+
+#[cfg(target_os = "linux")]
+async fn settings_wire_observe(server: SettingsAudioServer) -> Option<(Vec<u8>, String, (u64,u64))> {
+    let (runtime, socket) = settings_wire_peer(server)?;
+    let (dump, status) = tokio::join!(
+        settings_wire_snapshot_tool(&runtime,"/usr/bin/pw-dump",&[],4*1024*1024),
+        settings_wire_snapshot_tool(&runtime,"/usr/bin/wpctl",&["status","-n"],1024*1024),
+    );
+    if settings_wire_peer(server) != Some((runtime,socket)) { return None; }
+    Some((dump?, String::from_utf8(status?).ok()?, socket))
+}
+
 #[cfg(target_os = "linux")]
 async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
     use AudioSampleError::{ScopeChanged, Unavailable};
@@ -3793,12 +3889,13 @@ async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
     let first = settings_audio_pactl(&peer, &["info"]).await.ok_or(Unavailable)?;
     let info = audio_mixer::settings_audio_server_info(&first).ok_or(Unavailable)?;
     let server = SettingsAudioServer { cookie: info.0, socket_device: dev, socket_inode: ino };
-    let (outputs, inputs, streams, cards, captures) = tokio::join!(
+    let (outputs, inputs, streams, cards, captures, native_policy) = tokio::join!(
         settings_audio_pactl(&peer, &["--format=json", "list", "sinks"]),
         settings_audio_pactl(&peer, &["--format=json", "list", "sources"]),
         settings_audio_pactl(&peer, &["--format=json", "list", "sink-inputs"]),
         settings_audio_pactl(&peer, &["--format=json", "list", "cards"]),
         settings_audio_pactl(&peer, &["--format=json", "list", "source-outputs"]),
+        settings_wire_observe(server),
     );
     let second = settings_audio_pactl(&peer, &["info"]).await.ok_or(Unavailable)?;
     if info != audio_mixer::settings_audio_server_info(&second).ok_or(Unavailable)?
@@ -3824,7 +3921,9 @@ async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
         if raw.len() > 4 * 1024 * 1024 { return None; }
         serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok().map(|rows| rows.is_empty())
     });
-    let verified = SettingsAudioSnapshot { server, nodes, captures_idle };
+    let mut verified = SettingsAudioSnapshot { server, nodes, captures_idle, policy: None };
+    verified.policy = native_policy.and_then(|(dump,status,socket)|
+        audio_mixer::settings_route_policy(&dump,&status,socket,&verified));
     let routes = AudioRouteIdentity {
         server, names: [info.1.map(str::to_owned), info.2.map(str::to_owned)],
         defaults: [Output, Input].map(|kind| verified.current(kind).map(|row| row.target.clone())),
@@ -3837,7 +3936,7 @@ impl AudioRouteIdentity {
     fn confirms(&self, after: &Self, request: &SettingsAudioRequest) -> bool {
         if self.server != after.server { return false; }
         match &request.edit {
-            SettingsAudioEdit::Route { .. } => {
+            SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. } => {
                 let index = match request.target.kind {
                     SettingsAudioKind::Output => 0,
                     SettingsAudioKind::Input => 1,
@@ -3876,10 +3975,16 @@ async fn settings_audio_execute(
         || !visit_live.load(Ordering::Acquire) {
         return Err(());
     }
+    if let SettingsAudioEdit::Pin { policy, ceiling, .. } = &request.edit {
+        if settings_wire_peer(expected.server).map(|(_, s)| s) != Some(policy.socket) { return Err(()); }
+        if request.target.kind == SettingsAudioKind::Output
+            && audio_mixer::AudioUiPrefs::load_from_disk().max_safe_volume_pct < *ceiling { return Err(()); }
+    }
     // One write, no fallback to another namespace, no replay on timeout. A
     // separate CLI connection cannot make the preceding check an atomic CAS;
     // the successful receipt always requires matching server/object readback.
     let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if !visit_live.load(Ordering::Acquire) { return Err(()); }
     settings_audio_pactl(&peer, &refs).await.ok_or(())?;
     for attempt in 0..5 {
         if !visit_live.load(Ordering::Acquire) { return Err(()); }
@@ -3917,7 +4022,7 @@ fn submit_settings_audio(
         // Starting a write fences an older probe without optimistic UI mutation.
         let Some(ticket) = readback.issue(now) else { return; };
         let dock = if request.target.kind == SettingsAudioKind::Output
-            && matches!(request.edit, SettingsAudioEdit::Route { .. }) {
+            && matches!(request.edit, SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. }) {
             capture_audio_dock(bp.settings.dock_revision)
         } else { None };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3928,7 +4033,7 @@ fn submit_settings_audio(
             let sample = settings_audio_execute(&request, &expected, &visit_live).await.map_err(|_| AudioSampleError::Unavailable);
             let edit = if sample.is_ok() {
                 let preferred_sink = (request.target.kind == SettingsAudioKind::Output
-                    && matches!(request.edit, SettingsAudioEdit::Route { .. })).then_some(request.target.name);
+                    && matches!(request.edit, SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. })).then_some(request.target.name);
                 AudioEditOutcome::Confirmed { preferred_sink, dock }
             } else {
                 AudioEditOutcome::Unconfirmed
@@ -4058,7 +4163,7 @@ mod w19_audio_freshness_tests {
             ticket, observed_at, edit: None, invalidates: false,
             graph: Some(AudioGraph {
                 routes: AudioRouteIdentity { server: svc, names: [None, None], defaults: [None, None] },
-                verified: SettingsAudioSnapshot { server: svc, nodes: vec![], captures_idle: None },
+                verified: SettingsAudioSnapshot { server: svc, nodes: vec![], captures_idle: None, policy: None },
                 bt_cards,
             }),
         }
