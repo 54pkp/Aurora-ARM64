@@ -1850,6 +1850,69 @@ fn current_header_recording(bp: &BigPicture, app: &super::super::SteamApp) -> He
     })
 }
 
+fn current_header_cloud_sync(state: &client::State) -> bool {
+    // Pending paired receipt, not an old completed report or a guessed upload.
+    state.launch_epoch != 0 && state.cloud_syncing.iter()
+        .any(|&app| state.cloud_pending_readout_stamp(app).is_some())
+}
+
+fn header_recording_save_for(
+    playback: super::super::Playback,
+    launch: Option<crate::app::client_lifecycle::RecordingIdentity>,
+    login_epoch: u64, ui: &crate::app::client_lifecycle::RecordingUiLifecycle,
+) -> bool {
+    let Some((owner, app_id, _)) = launch else { return false; };
+    playback == super::super::Playback::Steam(app_id)
+        && ui.matches_session(owner, login_epoch, launch)
+        && ui.recent_busy(launch)
+}
+
+#[cfg(test)]
+#[test]
+fn w44_header_cloud_sync_requires_current_paired_receipt() {
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.launch_epoch = 11;
+    state.cloud_syncing.insert(42);
+    assert!(!current_header_cloud_sync(&state), "an unpaired active-looking cache is not a status");
+    state.apply(&client::Event::CloudSyncing { app_id: 42 });
+    assert!(current_header_cloud_sync(&state));
+    state.launch_epoch = 12;
+    assert!(!current_header_cloud_sync(&state), "old login receipt must disappear");
+    state.apply(&client::Event::CloudSyncing { app_id: 42 });
+    assert!(current_header_cloud_sync(&state));
+    state.apply(&client::Event::Link(client::Link::Offline));
+    assert!(!current_header_cloud_sync(&state));
+}
+
+#[cfg(test)]
+#[test]
+fn w44_header_save_badge_is_only_the_current_admitted_job() {
+    use crate::app::client_lifecycle::RecordingUiLifecycle;
+    use super::super::{Playback, system::recording::RecordingScope};
+    let mut ui = RecordingUiLifecycle::default();
+    let launch = Some((7, 42, 3));
+    let scope = RecordingScope { account: 7, app_id: 42, session: 3, output: "fixture".into() };
+    ui.bind_session(Some(7), 11, launch);
+    assert!(!header_recording_save_for(Playback::Steam(42), launch, 11, &ui));
+    ui.record_recent_admission(scope.clone(), 5, false);
+    assert!(header_recording_save_for(Playback::Steam(42), launch, 11, &ui));
+    for (playback, candidate, epoch) in [
+        (Playback::Idle, launch, 11),
+        (Playback::Steam(43), launch, 11),
+        (Playback::Steam(42), Some((7, 42, 4)), 11),
+        (Playback::Steam(42), Some((8, 42, 3)), 11),
+        (Playback::Steam(42), launch, 12),
+    ] {
+        assert!(!header_recording_save_for(playback, candidate, epoch, &ui));
+    }
+    ui.record_recent_result(&scope, 6, Some(1000));
+    assert!(header_recording_save_for(Playback::Steam(42), launch, 11, &ui), "wrong job must not retire current save");
+    ui.record_recent_result(&scope, 5, Some(1000));
+    assert!(!header_recording_save_for(Playback::Steam(42), launch, 11, &ui));
+}
+
 /// Keep the native Expanded Search ink and its only hit in the same actual
 /// frame rect, including when a top-docked OSK occupies the normal header.
 fn adjust_launcher_search_field(bp: &mut BigPicture, ctx: &egui::Context, screen: Rect,
@@ -1875,6 +1938,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let signed_in = f.app.state.steam_id != 0 && matches!(&f.app.state.phase,client::state::Phase::LoggedIn);
     let dl_summary = (!f.app.demo).then(|| header_download(f)).flatten();
     let recording = current_header_recording(bp, f.app);
+    let cloud_sync = !f.app.demo && current_header_cloud_sync(&f.app.state);
+    let recording_save = !f.app.demo && header_recording_save_for(bp.playback,
+        super::super::recording_identity(f.app), f.app.state.launch_epoch, &f.app.recording_ui);
     if recording == HeaderRecording::Checking {
         // Retry the nonblocking read while the same legal scope is visible,
         // not an unconditional 120 Hz polling loop.
@@ -1892,6 +1958,11 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     let high_contrast = chrome_high_contrast(bp);
     let standard_chrome_s = standard_launcher_chrome_scale(bp, ui, screen, s, steam_skin, high_contrast);
     let chrome_s = standard_chrome_s.unwrap_or(s);
+    // Measure the exact same current reading before layout, then reuse that
+    // owned reading for this frame's paint even if focus changes its route.
+    let clock_text = if !bp.in_game() && !high_contrast && steam_skin {
+        bp.settings.gap2_session_clock()
+    } else { None }.unwrap_or_else(|| bp.sys_status.clock.clone());
     let interactive = ui.is_enabled() && ui.is_visible()
         && !matches!(initial_group, SteamHeaderGroup::OverlaySuppressed { .. });
     let unread = f.app.state.notification_badge();
@@ -1954,10 +2025,18 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         } else {
             re5_left(page, group, signed_in, false, None)
         };
-        let mut l = re5_header_layout_with_reason(
+        let nominal = primitives::sanitize_scale(chrome_s).min(header_height(screen, chrome_s) / 32.0);
+        let clock_ink_width = (!clock_text.is_empty() && nominal.is_finite() && nominal > 0.0).then(||
+            frame_ctx.fonts_mut(|fonts| {
+                let g = fonts.layout_no_wrap(clock_text.clone(), w::font_medium(16.0 * nominal), SpPalette::HIGH_EMPHASIS);
+                let logical = Rect::from_min_size(Pos2::ZERO, g.size());
+                let ink = if g.mesh_bounds.is_positive() { logical.union(g.mesh_bounds) } else { logical };
+                ink.width()
+            }));
+        let mut l = re5_header_layout_with_activity(
             screen, chrome_s, left,
             Re5Indicators {download:flags.download && *page!=Page::Tab(Tab::Downloads),..flags},
-            battery_text, reason_width);
+            battery_text, reason_width, Re5Activity { cloud_sync, recording_save, clock_ink_width });
         re5_enter_rail(&frame_ctx,&mut l,page,frame_time);
         l
     };
@@ -2312,17 +2391,6 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     };
 
     let presence = connected_presence(f.app.state.link, presence);
-    let session_clock = (!bp.in_game() && !high_contrast && steam_skin)
-        .then(|| bp.settings.gap2_session_clock())
-        .flatten();
-    let clock_text = if let Some(text) = session_clock.as_deref() {
-        text
-    } else if bp.sys_status.clock.is_empty() {
-        ""
-    } else {
-        bp.sys_status.clock.as_str()
-    };
-
     let download_amount = dl_summary.and_then(|summary| summary.amount)
         .and_then(|(done, total)| observed_download_fraction(done, total))
         .map(|(fraction, percent)| (fraction, format!("{percent}%")));
@@ -2356,7 +2424,7 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         wifi_strength,
         battery_percent,
         battery_charging: bp.sys_status.battery_charging,
-        clock_text,
+        clock_text: &clock_text,
         avatar_initials: &initials,
         presence,
         avatar_focused: avatar_focused && !suppressed,
@@ -2397,6 +2465,21 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
     }
 
     paint_top_bar_with_home_marks(&p, &paint_layout, &state, appearance, None);
+    let animate_activity = !reduced_motion && !high_contrast && !suppressed && ui.is_visible() && ui.is_enabled();
+    if paint_header_activity_badges(&p, &paint_layout, f.now, animate_activity) && animate_activity {
+        // Only the visible real pending badges request a bounded animation wake.
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+    }
+    if !suppressed && ui.is_enabled() && let Some(cells) = paint_layout.live {
+        for (cell, key, label) in [
+            (cells.cloud_sync, "bp-header-cloud-sync", t!("Syncing Steam Cloud…")),
+            (cells.recording_save, "bp-header-recording-save", t!("Saving recording clip…")),
+        ] {
+            if let Some(rect) = cell.and_then(|r| header_clipped_cell(r, ui.clip_rect())).filter(|r| r.is_positive()) {
+                ui.interact(rect, Id::unique(key), Sense::hover()).on_hover_text(label);
+            }
+        }
+    }
     if !f.app.demo && !suppressed {
         if let Some(label) = shell_label.as_deref() {
             paint_steam_connection_reason(&p,&paint_layout,label,online_reason);
