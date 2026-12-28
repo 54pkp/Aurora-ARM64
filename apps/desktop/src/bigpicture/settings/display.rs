@@ -624,6 +624,9 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         out.splice(0..0, display_resolution_rows(f.app.prefs.display_resolution, &saved_view, editable));
     }
     if steam_skin {
+        if !bp.in_game() {
+            restore_retired_auto_focus(bp, f, ctx);
+        }
         let overview = steam_display_rows(out, settings_brightness_row(bp, f.app.demo));
         if bp.in_game() {
             // In-game settings keep their pre-existing controls and order.
@@ -948,12 +951,12 @@ fn responsive_ui_row(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Row {
         Some(_) => t!("Use the launcher's responsive scale for the current display.").to_owned(),
         None => t!("Could not read interface scale settings.").to_owned(),
     };
-    toggle_enabled("disp-auto-ui-scale", t!("Automatically Scale User Interface"), &note,
+    toggle_enabled(ScaleFocusOwner::Auto.row_key(), t!("Automatically Scale User Interface"), &note,
         active, observed.is_some() && !f.app.demo && !f.app.exiting, act(move |bp, f, ctx| {
             let Some(expected) = observed else { return; };
             let Some(current) = visible else { return; };
             if let Some(next) = current.request_auto(!current.is_auto()) {
-                stage_view_scale(bp, f, ctx, expected, next);
+                stage_view_scale_from(bp, f, ctx, expected, next, ScaleFocusOwner::Auto);
             }
         }))
 }
@@ -1317,10 +1320,83 @@ pub(super) fn save_accessibility_to_disk(cfg: &accessibility::AccessibilityConfi
 mod w09_st04_scale_tests {
     use super::*;
 
+    fn sc_scale_01_seed_preview(
+        ctx: &egui::Context, section: usize, owner: ScaleFocusOwner, edit: ScaleEdit,
+    ) -> SettingsScalePreview {
+        let draft = SettingsScalePreview { section, frame: ctx.cumulative_frame_nr(), visit: 7, owner, edit };
+        let id = scale_preview_id(ctx);
+        ctx.data_mut(|data| data.insert_temp(id, draft));
+        draft
+    }
+
+    #[test]
+    fn sc_scale_01_save_and_cancel_consume_the_initiating_row_once() {
+        let ctx = egui::Context::default();
+        let manual = ViewScalePreference::Manual(1.25);
+        let auto = manual.request_auto(true).expect("enable Auto");
+        let restored = auto.request_auto(false).expect("restore manual");
+        assert_eq!(restored, manual);
+        for (section, owner, key, edit) in [
+            (DISPLAY, ScaleFocusOwner::Auto, "disp-auto-ui-scale", ScaleEdit::View { expected: manual, next: auto }),
+            (DISPLAY, ScaleFocusOwner::Auto, "disp-auto-ui-scale", ScaleEdit::View { expected: auto, next: restored }),
+            (DISPLAY, ScaleFocusOwner::ManualView, "gen-scale", ScaleEdit::View { expected: auto, next: restored }),
+            (INTERFACE, ScaleFocusOwner::ManualView, "gen-scale", ScaleEdit::View { expected: auto, next: restored }),
+            (DISPLAY, ScaleFocusOwner::Text, "disp-acc-text-scale", ScaleEdit::Text { expected: 125, next: 130 }),
+            (ACCESSIBILITY, ScaleFocusOwner::Text, "disp-acc-text-scale", ScaleEdit::Text { expected: 125, next: 130 }),
+        ] {
+            // Save and Cancel share the same scoped draft consumption.
+            let draft = sc_scale_01_seed_preview(&ctx, section, owner, edit);
+            assert_eq!(refresh_scale_preview(&ctx, section, true), Some(draft));
+            let closed = take_scale_preview(&ctx, section).expect("one current draft");
+            assert_eq!(closed.edit, edit);
+            assert_eq!(closed.owner.row(closed.section), Id::unique(("bp-set-row", section, key)));
+            assert!(take_scale_preview(&ctx, section).is_none());
+            assert!(take_retired_auto_focus(&ctx).is_none());
+        }
+    }
+
+    #[test]
+    fn sc_scale_01_back_or_expired_auto_can_restore_only_in_its_own_visit() {
+        let ctx = egui::Context::default();
+        let manual = ViewScalePreference::Manual(1.25);
+        let auto = manual.request_auto(true).expect("enable Auto");
+        let edit = ScaleEdit::View { expected: manual, next: auto };
+        let draft = sc_scale_01_seed_preview(&ctx, DISPLAY, ScaleFocusOwner::Auto, edit);
+        assert_eq!(scale_preview(&ctx, DISPLAY), Some(draft));
+        assert!(refresh_scale_preview(&ctx, DISPLAY, false).is_none());
+        let back = take_retired_auto_focus(&ctx).expect("same-section rail handoff");
+        let frame = ctx.cumulative_frame_nr();
+        assert!(back.eligible(7, frame, false, true));
+        assert!(!back.eligible(7, frame, true, false)); // no actual Back/rail owner
+        assert!(!back.eligible(8, frame, false, true)); // reopened Settings is a new visit
+        assert!(!back.eligible(7, frame + 1, false, true));
+        assert!(take_retired_auto_focus(&ctx).is_none());
+
+        sc_scale_01_seed_preview(&ctx, DISPLAY, ScaleFocusOwner::Auto, edit);
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        }
+        assert!(scale_preview(&ctx, DISPLAY).is_none());
+        assert!(refresh_scale_preview(&ctx, DISPLAY, true).is_none());
+        let expired = take_retired_auto_focus(&ctx).expect("expired while focus stays in body");
+        let frame = ctx.cumulative_frame_nr();
+        assert!(expired.eligible(7, frame, true, false));
+        assert!(!expired.eligible(7, frame, false, true));
+        assert!(take_retired_auto_focus(&ctx).is_none());
+
+        sc_scale_01_seed_preview(&ctx, DISPLAY, ScaleFocusOwner::Auto, edit);
+        assert!(refresh_scale_preview(&ctx, INTERFACE, false).is_none());
+        assert!(take_retired_auto_focus(&ctx).is_none());
+        sc_scale_01_seed_preview(&ctx, DISPLAY, ScaleFocusOwner::ManualView, edit);
+        assert!(refresh_scale_preview(&ctx, DISPLAY, false).is_none());
+        assert!(take_retired_auto_focus(&ctx).is_none());
+    }
+
     #[test]
     fn w14_scale_preview_expires_on_route_or_frame_loss_without_committing() {
         let preview = SettingsScalePreview {
-            section: ACCESSIBILITY, frame: 8, edit: ScaleEdit::Text { expected: 125, next: 130 },
+            section: ACCESSIBILITY, frame: 8, visit: 0, owner: ScaleFocusOwner::Text,
+            edit: ScaleEdit::Text { expected: 125, next: 130 },
         };
         assert_eq!(preview.text(), Some((125, 130)));
         assert!(preview.is_current(ACCESSIBILITY, 8));
@@ -1337,6 +1413,8 @@ mod w09_st04_scale_tests {
         let draft = SettingsScalePreview {
             section: INTERFACE,
             frame: 11,
+            visit: 0,
+            owner: ScaleFocusOwner::ManualView,
             edit: ScaleEdit::View { expected: original, next: ViewScalePreference::Manual(1.0) },
         };
         assert!(draft.matches_saved(125, Some(original)));
@@ -1346,6 +1424,8 @@ mod w09_st04_scale_tests {
         let text = SettingsScalePreview {
             section: ACCESSIBILITY,
             frame: 11,
+            visit: 0,
+            owner: ScaleFocusOwner::Text,
             edit: ScaleEdit::Text { expected: 125, next: 150 },
         };
         assert!(text.matches_saved(125, Some(original)));
@@ -2227,10 +2307,33 @@ impl ScaleEdit {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScaleFocusOwner {
+    Auto,
+    ManualView,
+    Text,
+}
+
+impl ScaleFocusOwner {
+    const fn row_key(self) -> &'static str {
+        match self {
+            Self::Auto => "disp-auto-ui-scale",
+            Self::ManualView => "gen-scale",
+            Self::Text => "disp-acc-text-scale",
+        }
+    }
+
+    fn row(self, section: usize) -> Id {
+        Id::unique(("bp-set-row", section, self.row_key()))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct SettingsScalePreview {
     section: usize,
     frame: u64,
+    visit: u64,
+    owner: ScaleFocusOwner,
     edit: ScaleEdit,
 }
 
@@ -2267,24 +2370,124 @@ fn scale_preview_id(ctx: &egui::Context) -> Id {
 
 pub(super) fn scale_preview(ctx: &egui::Context, section: usize) -> Option<SettingsScalePreview> {
     let frame = ctx.cumulative_frame_nr();
-    ctx.data(|d| d.get_temp::<SettingsScalePreview>(scale_preview_id(ctx)))
+    let id = scale_preview_id(ctx);
+    ctx.data(|d| d.get_temp::<SettingsScalePreview>(id))
         .filter(|p| p.is_current(section, frame))
+}
+
+#[derive(Clone, Copy)]
+struct RetiredAutoFocus {
+    visit: u64,
+    frame: u64,
+    // A keep request already proved focus was in the body. Its draft can only
+    // retire on age. A non-keep request must still prove a same-section Back.
+    expired_in_body: bool,
+}
+
+impl RetiredAutoFocus {
+    fn eligible(self, visit: u64, frame: u64, in_body: bool, returned_to_rail: bool) -> bool {
+        self.visit == visit && self.frame == frame
+            && if self.expired_in_body { in_body } else { returned_to_rail }
+    }
+}
+
+fn retired_auto_focus_id(ctx: &egui::Context) -> Id {
+    Id::new(("aurora-display-retired-auto-preview-focus", ctx.viewport_id()))
+}
+
+fn clear_scale_preview(ctx: &egui::Context) {
+    let preview_id = scale_preview_id(ctx);
+    let return_id = retired_auto_focus_id(ctx);
+    ctx.data_mut(|d| {
+        d.remove::<SettingsScalePreview>(preview_id);
+        d.remove::<RetiredAutoFocus>(return_id);
+    });
+}
+
+fn take_scale_preview(ctx: &egui::Context, section: usize) -> Option<SettingsScalePreview> {
+    let preview = scale_preview(ctx, section)?;
+    clear_scale_preview(ctx);
+    Some(preview)
+}
+
+fn take_retired_auto_focus(ctx: &egui::Context) -> Option<RetiredAutoFocus> {
+    let id = retired_auto_focus_id(ctx);
+    ctx.data_mut(|d| {
+        let retired = d.get_temp::<RetiredAutoFocus>(id);
+        d.remove::<RetiredAutoFocus>(id);
+        retired
+    })
 }
 
 pub(super) fn refresh_scale_preview(
     ctx: &egui::Context, section: usize, keep: bool,
 ) -> Option<SettingsScalePreview> {
     let frame = ctx.cumulative_frame_nr();
-    let preview = if keep { scale_preview(ctx, section) } else { None };
     let id = scale_preview_id(ctx);
+    let return_id = retired_auto_focus_id(ctx);
     ctx.data_mut(|d| {
-        if let Some(p) = preview {
+        let prior = d.get_temp::<SettingsScalePreview>(id);
+        if let Some(p) = prior.filter(|p| keep && p.is_current(section, frame)) {
             d.insert_temp(id, SettingsScalePreview { frame, ..p });
-        } else {
-            d.remove::<SettingsScalePreview>(id);
+            d.remove::<RetiredAutoFocus>(return_id);
+            return Some(p);
         }
+        d.remove::<SettingsScalePreview>(id);
+        if let Some(p) = prior {
+            d.remove::<RetiredAutoFocus>(return_id);
+            if p.owner == ScaleFocusOwner::Auto && p.section == DISPLAY
+                && section == DISPLAY && p.frame <= frame
+            {
+                d.insert_temp(return_id, RetiredAutoFocus {
+                    visit: p.visit,
+                    frame,
+                    expired_in_body: keep,
+                });
+            }
+        } else if section != DISPLAY {
+            d.remove::<RetiredAutoFocus>(return_id);
+        }
+        None
+    })
+}
+
+fn focus_scale_row(bp: &mut BigPicture, section: usize, owner: ScaleFocusOwner) {
+    let row = owner.row(section);
+    bp.focus.redirect_direction(row);
+    bp.settings.last_focus = Some(row);
+}
+
+fn restore_retired_auto_focus(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) {
+    let rail = nav_id(DISPLAY);
+    let current = bp.focus.current.or(bp.settings.last_focus);
+    let directional_or_pointer = bp.focus.last_dir.is_some() || bp.focus.by_pointer;
+    // A directional/pointer departure can occur after the layout's refresh.
+    // Retire it now so a quiet next frame cannot mistake it for Back.
+    if current == Some(rail) && directional_or_pointer
+        && scale_preview(ctx, DISPLAY).is_some_and(|p| p.owner == ScaleFocusOwner::Auto)
+    {
+        clear_scale_preview(ctx);
+        ctx.request_repaint();
+        return;
+    }
+    let Some(return_focus) = take_retired_auto_focus(ctx) else { return; };
+    if !scale_changes_allowed(bp, f, ctx) || bp.settings.section != DISPLAY
+        || settings_dropdown_open(bp)
+        || bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale).is_none()
+    {
+        return;
+    }
+    let in_body = current.is_some_and(|id| {
+        !crate::bigpicture::is_bar_id(id) && !(0..=VOICE_READOUT).any(|i| id == nav_id(i))
     });
-    preview
+    // Settings Back redirects both focus fields to this rail and clears the
+    // row index. Do not take over a real pointer/directional rail move.
+    let returned_to_rail = !directional_or_pointer && bp.focus.current == Some(rail)
+        && bp.settings.last_focus == Some(rail) && bp.settings.last_row_index.is_none();
+    if return_focus.eligible(bp.page_focus_epoch, ctx.cumulative_frame_nr(), in_body, returned_to_rail) {
+        focus_scale_row(bp, DISPLAY, ScaleFocusOwner::Auto);
+        ctx.request_repaint();
+    }
 }
 
 fn scale_changes_allowed(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
@@ -2292,27 +2495,33 @@ fn scale_changes_allowed(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> boo
         && crate::bigpicture::handoff::focused(ctx)
 }
 
-fn stage_scale(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, edit: ScaleEdit, key: &str) {
+fn stage_scale(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, edit: ScaleEdit, owner: ScaleFocusOwner) {
     if !scale_changes_allowed(bp, f, ctx) { return; }
     let section = bp.settings.section;
-    if edit.unchanged() {
-        refresh_scale_preview(ctx, section, false);
-    } else {
-        let preview = SettingsScalePreview { section, frame: ctx.cumulative_frame_nr(), edit };
+    clear_scale_preview(ctx);
+    if !edit.unchanged() {
+        let preview = SettingsScalePreview {
+            section, frame: ctx.cumulative_frame_nr(), visit: bp.page_focus_epoch, owner, edit,
+        };
         let id = scale_preview_id(ctx);
         ctx.data_mut(|d| d.insert_temp(id, preview));
     }
-    let row = Id::unique(("bp-set-row", section, key));
-    bp.focus.redirect_direction(row);
-    bp.settings.last_focus = Some(row);
+    focus_scale_row(bp, section, owner);
     ctx.request_repaint();
+}
+
+fn stage_view_scale_from(
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, expected: ViewScalePreference,
+    next: ViewScalePreference, owner: ScaleFocusOwner,
+) {
+    if bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale) != Some(expected) { return; }
+    stage_scale(bp, f, ctx, ScaleEdit::View { expected, next }, owner);
 }
 
 pub(super) fn stage_view_scale(
     bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, expected: ViewScalePreference, next: ViewScalePreference,
 ) {
-    if bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale) != Some(expected) { return; }
-    stage_scale(bp, f, ctx, ScaleEdit::View { expected, next }, "gen-scale");
+    stage_view_scale_from(bp, f, ctx, expected, next, ScaleFocusOwner::ManualView);
 }
 
 use super::super::steam_ui::settings_paint::SettingsPaintPass;
@@ -2368,8 +2577,7 @@ pub(super) fn scale_preview_actions(bp: &BigPicture, ctx: &egui::Context) -> Vec
         Row::Info { label: preview_label.into(), value: t!("Not saved").into() },
         action_row("disp-scale-save", icons::CHECK, t!("Save scale"), act(|bp, f, ctx| {
             if !scale_changes_allowed(bp, f, ctx) { return; }
-            let Some(preview) = scale_preview(ctx, bp.settings.section) else { return; };
-            refresh_scale_preview(ctx, bp.settings.section, false);
+            let Some(preview) = take_scale_preview(ctx, bp.settings.section) else { return; };
             match preview.edit {
                 ScaleEdit::Text { expected, next } => {
                     let cfg = &mut bp.settings.accessibility_cfg;
@@ -2403,19 +2611,12 @@ pub(super) fn scale_preview_actions(bp: &BigPicture, ctx: &egui::Context) -> Vec
                     }
                 }
             }
-            let key = if preview.text().is_some() {"disp-acc-text-scale"} else {"gen-scale"};
-            let row = Id::unique(("bp-set-row", bp.settings.section, key));
-            bp.focus.redirect_direction(row);
-            bp.settings.last_focus = Some(row);
+            focus_scale_row(bp, preview.section, preview.owner);
             ctx.request_repaint();
         })),
         action_row("disp-scale-cancel", icons::X, t!("Cancel preview"), act(|bp, _, ctx| {
-            if let Some(preview) = scale_preview(ctx, bp.settings.section) {
-                refresh_scale_preview(ctx, bp.settings.section, false);
-                let key = if preview.text().is_some() {"disp-acc-text-scale"} else {"gen-scale"};
-                let row = Id::unique(("bp-set-row", bp.settings.section, key));
-                bp.focus.redirect_direction(row);
-                bp.settings.last_focus = Some(row);
+            if let Some(preview) = take_scale_preview(ctx, bp.settings.section) {
+                focus_scale_row(bp, preview.section, preview.owner);
             }
             ctx.request_repaint();
         })),
@@ -2505,7 +2706,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
             move |bp, f, ctx, change| {
                 if scoped {
                     if let Some(next) = next_text_scale_pct(txt_pct, change) {
-                        stage_scale(bp, f, ctx, ScaleEdit::Text { expected: observed, next }, "disp-acc-text-scale");
+                        stage_scale(bp, f, ctx, ScaleEdit::Text { expected: observed, next }, ScaleFocusOwner::Text);
                     }
                     return;
                 }
