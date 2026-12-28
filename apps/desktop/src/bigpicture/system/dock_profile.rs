@@ -525,7 +525,7 @@ mod managed_mode_adapter {
         recovery_ready: bool,
         settled: Option<(u64, ConfirmedOutputMode)>,
         error: Option<(u64, u64, String)>,
-        scale_edits: Vec<(u64, String, ScalingMode)>,
+        scale_edits: Vec<(ModeSnapshot, ScalingMode)>,
     }
     pub(super) static STATE: Mutex<Adapter> = Mutex::new(Adapter {
         active: None, recovery_ready: false, settled: None, error: None, scale_edits: Vec::new(),
@@ -601,8 +601,10 @@ mod managed_mode_adapter {
         pub(super) fn take_scale_edit(&mut self, snap: &ModeSnapshot) -> Option<ScalingMode> {
             let queued = std::mem::take(&mut self.scale_edits);
             if self.blocked(snap) { return None; }
-            queued.into_iter().rev().find_map(|(generation, connector, scale)|
-                (generation == snap.generation && connector == snap.connector).then_some(scale))
+            queued
+                .into_iter()
+                .rev()
+                .find_map(|(source, scale)| same_dock_scope(&source, snap).then_some(scale))
         }
     }
 
@@ -650,16 +652,25 @@ mod managed_mode_adapter {
         Ok(ticket)
     }
 
-    pub(super) fn enqueue_scale(connector: String, scale: ScalingMode) -> Result<(), String> {
+    pub(super) fn enqueue_scale(
+        source: &ModeSnapshot,
+        connector: String,
+        scale: ScalingMode,
+    ) -> Result<(), String> {
         let mut state = STATE.try_lock().map_err(|_| "Dock settings transaction busy")?;
         let snap = backend::snapshot();
         state.refresh_unconfirmed(&snap);
-        if state.blocked(&snap) || snap.generation == 0 || snap.connector != connector
-            || !is_external_connector_name(&connector) || snap.current.is_none_or(|m| !snap.modes.contains(&m)) {
+        if state.blocked(&snap)
+            || snap.generation == 0
+            || snap.connector != connector
+            || !is_external_connector_name(&connector)
+            || snap.current.is_none_or(|m| !snap.modes.contains(&m))
+            || !same_dock_scope(source, &snap)
+        {
             return Err("No unambiguous current external output or mode preview is active".into());
         }
-        state.scale_edits.retain(|(_, name, _)| name != &connector);
-        state.scale_edits.push((snap.generation, connector, scale));
+        state.scale_edits.retain(|(prior, _)| prior.connector != connector);
+        state.scale_edits.push((snap, scale));
         Ok(())
     }
 
@@ -1132,18 +1143,66 @@ fn apply_route(plan: &ActiveOutputPlan, external: impl FnOnce() -> Result<(),Str
     }
 }
 
-#[cfg(target_os="linux")]
-#[derive(Clone,Default)]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn same_dock_scope(old: &ModeSnapshot, current: &ModeSnapshot) -> bool {
+    old.generation == current.generation
+        && old.connector == current.connector
+        && old.current == current.current
+        && old.modes == current.modes
+        && old.automatic == current.automatic
+        && old.ticket == current.ticket
+        && old.phase == current.phase
+        && (old.remaining_ms > 0) == (current.remaining_ms > 0)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Default)]
 pub(crate) struct DockReceipt {
     pub requested: Option<ActiveOutputPlan>,
     pub modes: Vec<DisplayMode>,
     pub detail: String,
+    #[cfg(any(test, target_arch = "aarch64"))]
+    source: Option<ModeSnapshot>,
 }
-#[cfg(target_os="linux")]
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl DockReceipt {
+    fn for_source(source: &ModeSnapshot) -> Self {
+        Self {
+            source: Some(source.clone()),
+            ..Self::default()
+        }
+    }
+
+    fn for_current(self, current: &ModeSnapshot) -> Self {
+        if self.source.as_ref().is_some_and(|old| !same_dock_scope(old, current)) {
+            // The legacy plan is rounded to Hz and cannot vouch for this
+            // connector, generation or exact mode, even if its label matches.
+            return Self {
+                detail: "Current external display status is not verified".into(),
+                ..Self::default()
+            };
+        }
+        self
+    }
+}
+
+#[cfg(target_os = "linux")]
 static RECEIPT: std::sync::Mutex<Option<DockReceipt>> = std::sync::Mutex::new(None);
-#[cfg(target_os="linux")]
+
+#[cfg(target_os = "linux")]
 pub(crate) fn dock_receipt() -> DockReceipt {
-    RECEIPT.lock().unwrap_or_else(|e|e.into_inner()).clone().unwrap_or_default()
+    let receipt = RECEIPT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default();
+    #[cfg(target_arch = "aarch64")]
+    if receipt.source.is_some() {
+        // Nonblocking guardian observation, not another Sway or device probe.
+        return receipt.for_current(&crate::odin_sway::output_mode::snapshot());
+    }
+    receipt
 }
 
 #[cfg(target_os="linux")]
@@ -1156,12 +1215,14 @@ static EDITS: std::sync::Mutex<Vec<DockEdit>> = std::sync::Mutex::new(Vec::new()
 pub(crate) fn enqueue_dock_edit(edit: DockEdit) {
     #[cfg(target_arch = "aarch64")]
     {
+        let source = crate::odin_sway::output_mode::snapshot();
         let result = match edit {
-            DockEdit::Scale(id, scale) => managed_mode_adapter::enqueue_scale(id, scale),
+            DockEdit::Scale(id, scale) => managed_mode_adapter::enqueue_scale(&source, id, scale),
             DockEdit::Mode(_, _) => Err("Use the exact managed output mode preview".into()),
         };
         if let Err(detail) = result {
-            let mut receipt = dock_receipt(); receipt.detail = detail;
+            let mut receipt = DockReceipt::for_source(&source);
+            receipt.detail = detail;
             *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
         }
     }
@@ -1183,20 +1244,37 @@ pub(crate) fn live_dock_session() -> bool {
 
 // Managed native mode control and legacy image scale are fenced above; the
 // old rounded-mode/enable route is never available on the managed target.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn exact_sway_mode(value: &serde_json::Value) -> Option<OutputMode> {
     Some(OutputMode {width: u32::try_from(value["width"].as_u64()?).ok()?,
         height: u32::try_from(value["height"].as_u64()?).ok()?,
         mhz: u32::try_from(value["refresh"].as_u64()?).ok()?})
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn exact_active_sway_output<'a>(outputs: &'a serde_json::Value, snap: &ModeSnapshot) -> Option<&'a serde_json::Value> {
-    if snap.generation == 0 || !is_external_connector_name(&snap.connector) || snap.current.is_none() { return None; }
-    let mut found = outputs.as_array()?.iter().filter(|o| o["name"].as_str() == Some(snap.connector.as_str()));
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn exact_active_sway_output<'a>(
+    outputs: &'a serde_json::Value,
+    snap: &ModeSnapshot,
+) -> Option<&'a serde_json::Value> {
+    let mode = snap.current?;
+    if snap.generation == 0
+        || !is_external_connector_name(&snap.connector)
+        || !snap.modes.contains(&mode)
+    {
+        return None;
+    }
+    let mut found = outputs
+        .as_array()?
+        .iter()
+        .filter(|o| o["name"].as_str() == Some(snap.connector.as_str()));
     let output = found.next()?;
-    if found.next().is_some() || output["active"].as_bool() != Some(true)
-        || exact_sway_mode(&output["current_mode"]) != snap.current { return None; }
+    if found.next().is_some()
+        || output["active"].as_bool() != Some(true)
+        || output["power"].as_bool() == Some(false)
+        || exact_sway_mode(&output["current_mode"]) != Some(mode)
+    {
+        return None;
+    }
     Some(output)
 }
 
@@ -1259,7 +1337,7 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
     let persisted = state.recover_for_refresh(&snap);
     let before = sway_outputs();
     let probes = probe_with_outputs(before.as_ref().ok());
-    let mut receipt = DockReceipt::default();
+    let mut receipt = DockReceipt::for_source(&snap);
     let mut dock = match persisted {
         Ok(dock) => dock,
         Err(err) => { receipt.detail = format!("Saved mode preference recovery pending: {err}");
@@ -1286,7 +1364,6 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
                 dock.set_active_scaling(scale);
                 let mut plan = dock.active_plan.clone();
                 plan.display_mode = mode;
-                receipt.requested = Some(plan.clone());
                 let old_scale_verified = output_scale(previous.active_plan()).is_ok_and(|(scale, _)|
                     output["scale"].as_f64().is_some_and(|actual| (actual-scale).abs() <= 1.0/120.0));
                 let result = if !old_scale_verified { Err("Current external scale is not safely restorable".into()) }
@@ -1302,6 +1379,7 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
                             receipt.detail.push_str(if restored { "; previous image scale confirmed" } else { "; previous image scale not confirmed" });
                             dock = previous;
                         } else {
+                            receipt.requested = Some(plan.clone());
                             receipt.detail = format!("{}: {}x{}@{}.{:03}Hz, {:?}", snap.connector, mode.width, mode.height,
                                 snap.current.unwrap().mhz/1000, snap.current.unwrap().mhz%1000, plan.scaling);
                         }
@@ -1435,6 +1513,64 @@ mod tests {
         ModeSnapshot { generation, connector: "DP-1".into(), current: Some(current), modes: vec![
             OutputMode{width:1920,height:1080,mhz:59940}, OutputMode{width:1920,height:1080,mhz:60000}],
             automatic, ticket, phase, remaining_ms: 3000, detail: String::new() }
+    }
+
+    #[test]
+    fn w38_dock_status_retires_old_success_and_errors_after_mode_or_connection_change() {
+        let exact = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let mut source = mode_fixture(7, Some(11), exact, ModePhase::Confirmed, false);
+        source.remaining_ms = 0;
+        let receipt = DockReceipt {
+            requested: Some(ActiveOutputPlan {
+                connector_id: "DP-1".into(),
+                mode_state: DockMode::Docked { connector_id: "DP-1".into() },
+                display_mode: DisplayMode::EXTERNAL_1080P_60,
+                ..ActiveOutputPlan::default_handheld()
+            }),
+            modes: vec![DisplayMode::EXTERNAL_1080P_60],
+            detail: "DP-1: confirmed".into(),
+            ..DockReceipt::for_source(&source)
+        };
+        assert!(receipt.clone().for_current(&source).requested.is_some());
+        let lost = unavailable_mode_snapshot("guardian disconnected");
+        let replug = ModeSnapshot { generation: 8, ..source.clone() };
+        let mode_change = ModeSnapshot {
+            current: Some(OutputMode { mhz: 60_000, ..exact }),
+            ..source.clone()
+        };
+        let new_ticket = ModeSnapshot { ticket: Some(12), ..source.clone() };
+        let withdrawn = ModeSnapshot { modes: vec![], ..source.clone() };
+        for changed in [lost, replug, mode_change, new_ticket, withdrawn] {
+            let status = receipt.clone().for_current(&changed);
+            assert!(status.requested.is_none());
+            assert!(status.modes.is_empty());
+            assert!(!status.detail.contains("DP-1:"));
+            let old_error = DockReceipt {
+                detail: "old output failure".into(),
+                ..DockReceipt::for_source(&source)
+            };
+            assert_eq!(old_error.clone().for_current(&source).detail, "old output failure");
+            assert!(!old_error.for_current(&changed).detail.contains("old output failure"));
+        }
+    }
+
+    #[test]
+    fn w38_sway_mode_readback_requires_the_same_active_supported_exact_mode() {
+        let exact = OutputMode { width: 1920, height: 1080, mhz: 59_940 };
+        let snap = mode_fixture(7, None, exact, ModePhase::Idle, false);
+        let mut outputs = serde_json::json!([{
+            "name": "DP-1", "active": true, "power": true,
+            "current_mode": { "width": 1920, "height": 1080, "refresh": 59_940 }
+        }]);
+        assert!(exact_active_sway_output(&outputs, &snap).is_some());
+        outputs[0]["current_mode"]["refresh"] = 60_000.into();
+        assert!(exact_active_sway_output(&outputs, &snap).is_none());
+        outputs[0]["current_mode"]["refresh"] = 59_940.into();
+        outputs[0]["power"] = false.into();
+        assert!(exact_active_sway_output(&outputs, &snap).is_none());
+        outputs[0]["power"] = true.into();
+        let stale = ModeSnapshot { modes: vec![], ..snap };
+        assert!(exact_active_sway_output(&outputs, &stale).is_none());
     }
 
     #[test]

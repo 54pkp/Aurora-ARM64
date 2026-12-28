@@ -2,7 +2,7 @@
 use super::*;
 use audio_mixer::{
     SettingsAudioEdit, SettingsAudioKind, SettingsAudioNode, SettingsAudioRequest,
-    SettingsAudioSnapshot, SettingsAudioTarget,
+    SettingsAudioSnapshot, SettingsAudioTarget, SettingsRoutePolicy,
 };
 use audio_mixer::SettingsAudioServer;
 
@@ -354,7 +354,8 @@ impl SettingsAudioReadback {
                 if self.expected == Some(packet.ticket) {
                     if let Some(graph) = packet.graph.as_ref() {
                         let server = graph.routes.server;
-                        if settings_audio_peer().is_none_or(|(_, dev, ino)| (dev, ino) != (server.socket_device, server.socket_inode)) {
+                        if settings_audio_peer().is_none_or(|(_, dev, ino)| (dev, ino) != (server.socket_device, server.socket_inode))
+                            || graph.verified.policy.as_ref().is_some_and(|p| settings_wire_peer(server).map(|(_,s)| s) != Some(p.socket)) {
                             self.expected = None;
                             self.attempted_at = None;
                             self.snapshot = None;
@@ -1557,40 +1558,89 @@ fn audio_gain_row(
     )
 }
 
+fn policy_option<'a>(configured: Option<Option<&str>>, names: impl Iterator<Item = &'a str>) -> Option<usize> {
+    match configured {
+        Some(None) => Some(0),
+        Some(Some(name)) => names.enumerate().find_map(|(i, n)| (n == name).then_some(i+1)),
+        None => None,
+    }
+}
+
+#[test]
+fn w40_one_endpoint_default_pin_and_unknown_have_distinct_selection() {
+    let names = || ["endpoint"].into_iter();
+    assert_eq!(policy_option(Some(None), names()), Some(0));
+    assert_eq!(policy_option(Some(Some("endpoint")), names()), Some(1));
+    assert_eq!(policy_option(Some(Some("unplugged")), names()), None);
+    assert_eq!(policy_option(None, names()), None);
+}
+
 fn audio_device_row(
     key: &'static str, label: &str, kind: SettingsAudioKind,
-    snapshot: Option<&SettingsAudioSnapshot>, ready: bool, why: &str, ticket: Option<AudioTicket>,
+    snapshot: Option<&SettingsAudioSnapshot>, ready: bool, why: &str, ticket: Option<AudioTicket>, ceiling: u8,
 ) -> Row {
+    let policy = snapshot.and_then(|s| s.policy.clone());
+    let direction = SettingsRoutePolicy::index(kind);
     let current = snapshot.and_then(|s| s.current(kind));
     let current_target = current.map(|row| row.target.clone());
     let current_mute = current.and_then(|row| row.mute);
     let choices = snapshot.into_iter().flat_map(|snap| snap.nodes.iter())
-        .filter(|r| r.target.kind == kind && r.target.serial > 0 && !r.target.name.is_empty())
+        .filter(|r| r.target.kind == kind && r.target.serial > 0 && !r.target.name.is_empty()
+            && policy.as_ref().is_some_and(|p| p.includes(&r.target)))
         .map(|r| (r.target.clone(), r.label.clone(), r.mute)).collect::<Vec<_>>();
-    let selected = choices.iter().position(|entry| Some(&entry.0) == current_target.as_ref());
-    let can_route = ready && snapshot.is_some() && !choices.is_empty()
+    let configured = policy.as_ref().zip(direction).map(|(p,i)| p.configured[i].as_deref());
+    let selected = policy_option(configured, choices.iter().map(|(t,_,_)| t.name.as_str()));
+    let physical = current.map(|r| r.label.as_str()).filter(|s| !s.is_empty()).unwrap_or(t!("Unavailable"));
+    let automatic = format!("{} ({physical})", t!("Default"));
+    let reset_unavailable = steam_system_text("Reset to Default is unavailable.", "Le retour au périphérique par défaut est indisponible.",
+        "No se puede restablecer el dispositivo predeterminado.", "Сброс на устройство по умолчанию недоступен.", "无法恢复跟随默认设备。");
+    let value = match configured {
+        Some(None) => automatic.clone(),
+        Some(Some(name)) => {
+            let pin = choices.iter().find(|(t,_,_)| t.name == name)
+                .map(|(_,s,_)| s.as_str()).unwrap_or(t!("Unavailable"));
+            if current_target.as_ref().is_some_and(|t| t.name == name) { pin.to_owned() } else {
+                let active = steam_system_text("Current", "Actuel", "Actual", "Сейчас", "当前");
+                format!("{pin} ({active}: {physical})")
+            }
+        }
+        _ => physical.to_owned(),
+    };
+    let can_route = ready && current_target.as_ref().is_some_and(|target|
+        policy.as_ref().is_some_and(|p| p.includes(target))) && !choices.is_empty()
         && (kind == SettingsAudioKind::Output || snapshot.and_then(|s| s.captures_idle) == Some(true));
-    let menu = can_route.then(|| choices.iter().map(|(id, label, _)| {
-        (id.menu_key(), if label.is_empty() { t!("Unknown").into() } else { label.clone() })
-    }).collect::<Vec<_>>()).unwrap_or_default();
-    let value = current.map(|r| r.label.clone()).filter(|name| !name.is_empty())
-        .unwrap_or_else(|| t!("Unavailable").to_string());
-    let note = if can_route { "" } else if !why.is_empty() { why } else if kind == SettingsAudioKind::Input
+    let follow_label = if matches!(configured, Some(Some(_))) {
+        format!("{automatic} · {}", t!("Unavailable"))
+    } else { automatic };
+    let menu = can_route.then(|| std::iter::once(("route:default".to_owned(), follow_label))
+        .chain(choices.iter().map(|(id, label, _)| (id.menu_key(),
+            if label.is_empty() { t!("Unknown").into() } else { label.clone() }))).collect::<Vec<_>>()).unwrap_or_default();
+    let note = if !why.is_empty() { why } else if kind == SettingsAudioKind::Input
         && snapshot.is_some_and(|s| s.captures_idle != Some(true)) { t!("Input selection is unavailable while capture is active or unverified.") }
-        else { t!("No verified audio device") };
+        else if policy.is_none() { steam_system_text("Routing policy is unavailable.", "La politique de routage est indisponible.",
+            "La política de enrutamiento no está disponible.", "Режим маршрутизации недоступен.", "无法核实音频路由策略。") }
+        else if !can_route { t!("No verified audio device") } else if matches!(configured, Some(Some(_))) { reset_unavailable } else { "" };
     choice(key, label, note, value, true, true,
         keyed_menu_step(menu, selected, move |bp, f, ctx, change| {
             // Left/right only navigates the dropdown. No direct device changes.
             let ChoiceChange::Pick(index) = change else { return; };
-            let Some((target, _, observed_mute)) = choices.get(index) else { return; };
-            if !can_route || Some(target) == current_target.as_ref() { return; }
+            if !can_route || selected == Some(index) { return; }
+            if index == 0 {
+                // There is no verified DIRECTIONAL clear transport on this host.
+                // Never map Follow Default to a physical write or a global clear.
+                f.actions.push(Action::Toast(reset_unavailable.into()));
+                return;
+            }
+            let Some((target, _, observed_mute)) = choices.get(index-1) else { return; };
+            let Some(policy) = policy.filter(|p| p.includes(target)) else { return; };
             if kind == SettingsAudioKind::Input && *observed_mute != Some(true)
                 && current_mute != Some(false) {
                 f.actions.push(Action::Toast(t!("The selected input is not muted.").into()));
                 return;
             }
             submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest {
-                target: target.clone(), edit: SettingsAudioEdit::Route { previous: current_target },
+                target: target.clone(), edit: SettingsAudioEdit::Pin { previous: current_target,
+                    policy, ceiling, input_mute: *observed_mute },
             });
         }),
     )
@@ -1765,11 +1815,11 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let mut out = vec![
         audio_gain_row(AUDIO_OUT_SLIDER, t!("Volume"), output, ceiling.min(100), output_ready, busy_or_unavailable, ctx, ticket),
         audio_device_row("audio-output-device", steam_system_text("Output device", "Périphérique de sortie",
-            "Dispositivo de salida", "Устройство вывода", "输出设备"), SettingsAudioKind::Output, live, ready, busy_or_unavailable, ticket),
+            "Dispositivo de salida", "Устройство вывода", "输出设备"), SettingsAudioKind::Output, live, output_ready, busy_or_unavailable, ticket, ceiling),
         audio_gain_row(AUDIO_IN_SLIDER, t!("Microphone volume"), input,
             audio_mixer::MAX_VOLUME_PCT, input_ready, busy_or_unavailable, ctx, ticket),
         audio_device_row("audio-input-source", steam_system_text("Input device", "Périphérique d'entrée",
-            "Dispositivo de entrada", "Устройство ввода", "输入设备"), SettingsAudioKind::Input, live, ready, busy_or_unavailable, ticket),
+            "Dispositivo de entrada", "Устройство ввода", "输入设备"), SettingsAudioKind::Input, live, input_ready, busy_or_unavailable, ticket, ceiling),
         toggle_enabled("audio-ui-sounds", steam_system_text("Enable UI sounds", "Activer les sons de l’interface",
             "Activar sonidos de interfaz", "Включить звуки интерфейса", "启用 UI 音效"), "", prefs.ui_sounds_enabled, !f.app.demo,
             act(|bp, f, ctx| {
@@ -1937,6 +1987,9 @@ fn unique_bt_active_profile<T>(profiles: &[T], active: &str, name: impl Fn(&T) -
     matches.next().is_none().then_some(first)
 }
 
+const BT_SCAN_KEY: &str = "bt-scan";
+const BT_REFRESH_KEY: &str = "bt-refresh";
+
 fn bluetooth_refresh_label() -> &'static str { t!("Refresh Bluetooth devices") }
 fn bluetooth_status_label() -> &'static str { t!("Bluetooth devices") }
 
@@ -1944,6 +1997,12 @@ fn bluetooth_status_label() -> &'static str { t!("Bluetooth devices") }
 enum BluetoothListState {
     Visible, Filtered, EmptyPaired, EmptyAll, Starting, Scanning, Stopping,
     Unknown, AdapterUnavailable, Blocked, Off,
+}
+
+impl BluetoothListState {
+    fn recovery_only(self) -> bool {
+        matches!(self, Self::Unknown | Self::AdapterUnavailable | Self::Off | Self::Blocked)
+    }
 }
 
 fn bt_device_visible(dev: &bluez_manager::BluetoothDeviceInfo, show_all: bool) -> bool {
@@ -2075,6 +2134,106 @@ mod w28_bluetooth_list_tests {
         let labels = [Filtered, EmptyPaired, EmptyAll, Starting, Scanning, Stopping, Unknown, AdapterUnavailable, Blocked, Off]
             .map(|s| bluetooth_empty_text(s).unwrap());
         assert_eq!(labels.iter().collect::<std::collections::BTreeSet<_>>().len(), labels.len());
+    }
+
+    fn probe_controls() -> Vec<Row> {
+        vec![
+            toggle_enabled("bt-power", "Bluetooth", "", false, false, act(|_, _, _| {})),
+            toggle_enabled("bt-show-all", "Show all devices", "", false, false, act(|_, _, _| {})),
+            Row::Button {
+                key: BT_SCAN_KEY.into(), icon: icons::SEARCH, label: "Synthetic Scan".into(),
+                danger: false, checked: false, act: act(|_, _, _| {}),
+            },
+            bluetooth_refresh_row(),
+        ]
+    }
+
+    #[test]
+    fn w38_bluetooth_recovery_preserves_refresh_and_only_live_scan_control() {
+        let mut unavailable = snapshot(vec![]);
+        unavailable.available = false;
+        let mut off = snapshot(vec![]);
+        off.adapter.powered = false;
+        let mut blocked = snapshot(vec![]);
+        blocked.adapter.hard_blocked = true;
+        let now = Instant::now();
+        for (publication, expected) in [
+            (None, Unknown),
+            (Some(&unavailable), AdapterUnavailable),
+            (Some(&off), Off),
+            (Some(&blocked), Blocked),
+        ] {
+            for scan in [
+                None, Some(DiscoveryStatus::Starting),
+                Some(DiscoveryStatus::Started { at: now, deadline: now + Duration::from_secs(5) }),
+                Some(DiscoveryStatus::Stopping),
+            ] {
+                let state = bluetooth_list_state(publication, true, scan);
+                assert_eq!(state, expected);
+                let mut rows = probe_controls();
+                assert!(project_bluetooth_recovery_rows(&mut rows, state, scan));
+                assert!(matches!(rows.last(), Some(Row::Info { value, .. })
+                    if Some(value.as_str()) == bluetooth_empty_text(expected)));
+                assert!(matches!(&rows[rows.len() - 2], Row::Button { key, icon, act: Act::Effect(_), .. }
+                    if key == BT_REFRESH_KEY && *icon == icons::REFRESH));
+                assert_eq!(rows.iter().filter(|row| matches!(row, Row::Button { key, .. }
+                    if key == BT_SCAN_KEY)).count(), if scan.is_some() { 1 } else { 0 });
+                assert!(matches!(&rows[0], Row::Toggle { key, enabled: false, .. } if key == "bt-power"));
+                assert!(matches!(&rows[1], Row::Toggle { key, enabled: false, .. } if key == "bt-show-all"));
+            }
+        }
+
+        let recovered = snapshot(vec![device("02:00:00:00:00:01", true, false)]);
+        let state = bluetooth_list_state(Some(&recovered), true, None);
+        assert_eq!(state, Visible);
+        let mut rows = probe_controls();
+        assert!(!project_bluetooth_recovery_rows(&mut rows, state, None));
+        assert!(matches!(&rows[2], Row::Button { key, .. } if key == BT_SCAN_KEY));
+        assert!(matches!(&rows[3], Row::Button { key, .. } if key == BT_REFRESH_KEY));
+    }
+
+    #[test]
+    fn w38_bluetooth_refresh_keeps_right_pane_focus_at_supported_scales() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(BLUETOOTH, 0.0);
+        let ids = |state, scan| {
+            let mut controls = probe_controls();
+            project_bluetooth_recovery_rows(&mut controls, state, scan);
+            settings_rows_for_skin(&bp, controls, true).iter().filter_map(|row| match row {
+                Row::Button { key, .. } | Row::Toggle { key, .. } =>
+                    Some(Id::unique(("bp-set-row", BLUETOOTH, key.as_str()))),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let active_ids = ids(Unknown, Some(DiscoveryStatus::Starting));
+        let recovery_ids = ids(AdapterUnavailable, None);
+        let healthy_ids = ids(Visible, None);
+        let scan = Id::unique(("bp-set-row", BLUETOOTH, BT_SCAN_KEY));
+        let refresh = bt_forget_refresh_origin();
+        let scan_index = active_ids.iter().position(|id| *id == scan).unwrap();
+        assert_eq!(SettingsPageLayout::resolve_row_focus(Some(scan), &active_ids, Some(scan_index)), Some(scan));
+        let restored = SettingsPageLayout::resolve_row_focus(Some(scan), &recovery_ids, Some(scan_index)).unwrap();
+        assert_eq!(restored, refresh);
+        assert_eq!(SettingsPageLayout::resolve_row_focus(Some(refresh), &healthy_ids, None), Some(refresh));
+        assert_eq!(recovery_ids.iter().filter(|id| **id == refresh).count(), 1);
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(820.0, 680.0));
+        for scale in [1.0, 1.25, 1.42, 1.50] {
+            let rect = Rect::from_min_size(pos2(220.0, 90.0), vec2(420.0, 64.0 * scale));
+            let mut activated = false;
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.current = Some(restored);
+                bp.focus.begin(ui, None, true);
+                let hit = SettingsPageLayout::steam_settings_row_item(
+                    &mut bp.focus, ui, ui.painter(), restored, rect, screen, scale, false,
+                );
+                activated |= hit.focused && hit.activated;
+            });
+            output.textures_delta.clear();
+            // Exercise the real host focus/hit registration, never its device effect.
+            assert!(activated, "refresh has a live A target at scale {scale}");
+        }
     }
 }
 
@@ -2470,7 +2629,7 @@ fn bt_forget_scope_open(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool
         && bt_forget_writer_available()
 }
 
-fn bt_forget_refresh_origin() -> Id { Id::unique(("bp-set-row", BLUETOOTH, "bt-refresh")) }
+fn bt_forget_refresh_origin() -> Id { Id::unique(("bp-set-row", BLUETOOTH, BT_REFRESH_KEY)) }
 
 fn open_bt_forget(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, mac: &str) {
     // No mutation on the first press. Bind current observation and exact address.
@@ -2622,6 +2781,44 @@ mod w25_bt_forget_tests {
     }
 }
 
+fn project_bluetooth_recovery_rows(
+    rows: &mut Vec<Row>,
+    state: BluetoothListState,
+    scan: Option<bluez_manager::DiscoveryStatus>,
+) -> bool {
+    if !state.recovery_only() {
+        return false;
+    }
+    use bluez_manager::DiscoveryStatus;
+    if !matches!(
+        scan,
+        Some(DiscoveryStatus::Starting | DiscoveryStatus::Started { .. } | DiscoveryStatus::Stopping)
+    ) {
+        rows.retain(|row| !matches!(row, Row::Button { key, .. } if key == BT_SCAN_KEY));
+    }
+    // Keep the ordinary read-only Refresh and its stable focus ID. An
+    // existing discovery handle may still be cancelled while unavailable.
+    push_bluetooth_empty(rows, state);
+    true
+}
+
+fn bluetooth_refresh_row() -> Row {
+    Row::Button {
+        key: BT_REFRESH_KEY.into(),
+        icon: icons::REFRESH,
+        label: bluetooth_refresh_label().into(),
+        danger: false,
+        checked: false,
+        act: act(|bp, f, ctx| {
+            bp.settings.bt_forget_confirm = None;
+            bp.settings.bt_cache = None;
+            if bp.settings.bt_rx.is_none() {
+                bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
+            }
+        }),
+    }
+}
+
 pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     if drain_receipts(f, &BT_RECEIPTS) {
         bp.settings.bt_forget_confirm = None;
@@ -2686,6 +2883,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let show_all = ctx.data(|d| d.get_temp::<bool>(show_devices)).unwrap_or(false);
     let actual_show_all = !steam_launcher || show_all;
     let list_state = bluetooth_list_state(known_snapshot.then_some(&snap), actual_show_all, scan);
+    let recovery_only = steam_launcher && list_state.recovery_only();
     let observed_radio = bluez_manager::find_bluetooth_rfkill(&snap.rfkill);
     let can_power = observed_radio.is_some_and(|r| !r.hard_blocked)
         && (snap.available || observed_radio.is_some_and(|r| r.soft_blocked));
@@ -2717,18 +2915,18 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             }),
         ),
         Row::Button {
-            key: "bt-scan".into(),
+            key: BT_SCAN_KEY.into(),
             icon: icons::SEARCH,
             label: scan_label,
             danger: false,
             checked: scan_remaining.is_some(),
-            act: act(|bp, f, ctx| {
+            act: act(move |bp, f, ctx| {
                 bp.settings.bt_forget_confirm = None;
                 if let Some(existing) = bp.settings.bt_scan.as_ref() {
                     // Keep the current handle until it publishes a terminal
                     // result. Repeated input may cancel once, never reissue.
                     existing.stop();
-                } else {
+                } else if !recovery_only {
                     let session = bluez_manager::BluetoothScanSession::new_default();
                     let worker = session.worker();
                     bp.settings.bt_scan = Some(session);
@@ -2737,20 +2935,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 ctx.request_repaint();
             }),
         },
-        Row::Button {
-            key: "bt-refresh".into(),
-            icon: icons::REFRESH,
-            label: bluetooth_refresh_label().into(),
-            danger: false,
-            checked: false,
-            act: act(|bp, f, ctx| {
-                bp.settings.bt_forget_confirm = None;
-                bp.settings.bt_cache = None;
-                if bp.settings.bt_rx.is_none() {
-                    bp.settings.bt_rx = Some(start_bluetooth_probe(f, ctx.clone()));
-                }
-            }),
-        },
+        bluetooth_refresh_row(),
     ];
     if steam_launcher {
         out.insert(1, toggle_enabled("bt-show-all", t!("Show all devices"), "", show_all,
@@ -2761,12 +2946,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                     ctx.request_repaint();
                 }
             })));
-        if matches!(list_state, BluetoothListState::Unknown | BluetoothListState::AdapterUnavailable
-            | BluetoothListState::Off | BluetoothListState::Blocked)
-        {
-            // The current scan remains cancellable even if a probe temporarily loses the adapter.
-            out.truncate(if scan.is_some() { 3 } else { 2 });
-            push_bluetooth_empty(&mut out, list_state);
+        if project_bluetooth_recovery_rows(&mut out, list_state, scan) {
             return out;
         }
     }
@@ -3526,6 +3706,52 @@ fn settings_audio_bluetooth_cards(raw: &str, nodes: &[SettingsAudioNode]) -> Vec
     cards
 }
 
+// Read metadata on the current owner's canonical private runtime only. Do not
+// inherit a remote PIPEWIRE_REMOTE, host PATH, or arbitrary client config.
+#[cfg(target_os = "linux")]
+fn settings_wire_peer(pulse: SettingsAudioServer) -> Option<(std::path::PathBuf, (u64,u64))> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let uid = unsafe { libc::geteuid() };
+    let runtime = std::path::PathBuf::from(format!("/run/user/{uid}"));
+    if std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?) != runtime { return None; }
+    let root = std::fs::symlink_metadata(&runtime).ok()?;
+    let pulse_dir = std::fs::symlink_metadata(runtime.join("pulse")).ok()?;
+    let native = std::fs::symlink_metadata(runtime.join("pipewire-0")).ok()?;
+    let pul = std::fs::symlink_metadata(runtime.join("pulse/native")).ok()?;
+    if !root.is_dir() || root.uid() != uid || root.mode() & 0o077 != 0
+        || !pulse_dir.is_dir() || pulse_dir.uid() != uid || !pul.file_type().is_socket() || pul.uid() != uid
+        || (pul.dev(), pul.ino()) != (pulse.socket_device, pulse.socket_inode)
+        || !native.file_type().is_socket() || native.uid() != uid { return None; }
+    Some((runtime,(native.dev(),native.ino())))
+}
+
+#[cfg(target_os = "linux")]
+async fn settings_wire_snapshot_tool(runtime: &std::path::Path, tool: &'static str, args: &[&str], max: usize)
+    -> Option<Vec<u8>> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut child = tokio::process::Command::new(tool).env_clear().env("LC_ALL","C")
+            .env("XDG_RUNTIME_DIR",runtime).env("PIPEWIRE_RUNTIME_DIR",runtime).env("PIPEWIRE_REMOTE","pipewire-0")
+            .args(args).stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).kill_on_drop(true).spawn().ok()?;
+        let mut bytes = vec![];
+        child.stdout.take()?.take(max as u64 + 1).read_to_end(&mut bytes).await.ok()?;
+        if bytes.len() > max || !child.wait().await.ok()?.success() { return None; }
+        Some(bytes)
+    }).await.ok()?
+}
+
+#[cfg(target_os = "linux")]
+async fn settings_wire_observe(server: SettingsAudioServer) -> Option<(Vec<u8>, String, (u64,u64))> {
+    let (runtime, socket) = settings_wire_peer(server)?;
+    let (dump, status) = tokio::join!(
+        settings_wire_snapshot_tool(&runtime,"/usr/bin/pw-dump",&[],4*1024*1024),
+        settings_wire_snapshot_tool(&runtime,"/usr/bin/wpctl",&["status","-n"],1024*1024),
+    );
+    if settings_wire_peer(server) != Some((runtime,socket)) { return None; }
+    Some((dump?, String::from_utf8(status?).ok()?, socket))
+}
+
 #[cfg(target_os = "linux")]
 async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
     use AudioSampleError::{ScopeChanged, Unavailable};
@@ -3534,12 +3760,13 @@ async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
     let first = settings_audio_pactl(&peer, &["info"]).await.ok_or(Unavailable)?;
     let info = audio_mixer::settings_audio_server_info(&first).ok_or(Unavailable)?;
     let server = SettingsAudioServer { cookie: info.0, socket_device: dev, socket_inode: ino };
-    let (outputs, inputs, streams, cards, captures) = tokio::join!(
+    let (outputs, inputs, streams, cards, captures, native_policy) = tokio::join!(
         settings_audio_pactl(&peer, &["--format=json", "list", "sinks"]),
         settings_audio_pactl(&peer, &["--format=json", "list", "sources"]),
         settings_audio_pactl(&peer, &["--format=json", "list", "sink-inputs"]),
         settings_audio_pactl(&peer, &["--format=json", "list", "cards"]),
         settings_audio_pactl(&peer, &["--format=json", "list", "source-outputs"]),
+        settings_wire_observe(server),
     );
     let second = settings_audio_pactl(&peer, &["info"]).await.ok_or(Unavailable)?;
     if info != audio_mixer::settings_audio_server_info(&second).ok_or(Unavailable)?
@@ -3565,7 +3792,9 @@ async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
         if raw.len() > 4 * 1024 * 1024 { return None; }
         serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok().map(|rows| rows.is_empty())
     });
-    let verified = SettingsAudioSnapshot { server, nodes, captures_idle };
+    let mut verified = SettingsAudioSnapshot { server, nodes, captures_idle, policy: None };
+    verified.policy = native_policy.and_then(|(dump,status,socket)|
+        audio_mixer::settings_route_policy(&dump,&status,socket,&verified));
     let routes = AudioRouteIdentity {
         server, names: [info.1.map(str::to_owned), info.2.map(str::to_owned)],
         defaults: [Output, Input].map(|kind| verified.current(kind).map(|row| row.target.clone())),
@@ -3578,7 +3807,7 @@ impl AudioRouteIdentity {
     fn confirms(&self, after: &Self, request: &SettingsAudioRequest) -> bool {
         if self.server != after.server { return false; }
         match &request.edit {
-            SettingsAudioEdit::Route { .. } => {
+            SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. } => {
                 let index = match request.target.kind {
                     SettingsAudioKind::Output => 0,
                     SettingsAudioKind::Input => 1,
@@ -3617,10 +3846,16 @@ async fn settings_audio_execute(
         || !visit_live.load(Ordering::Acquire) {
         return Err(());
     }
+    if let SettingsAudioEdit::Pin { policy, ceiling, .. } = &request.edit {
+        if settings_wire_peer(expected.server).map(|(_, s)| s) != Some(policy.socket) { return Err(()); }
+        if request.target.kind == SettingsAudioKind::Output
+            && audio_mixer::AudioUiPrefs::load_from_disk().max_safe_volume_pct < *ceiling { return Err(()); }
+    }
     // One write, no fallback to another namespace, no replay on timeout. A
     // separate CLI connection cannot make the preceding check an atomic CAS;
     // the successful receipt always requires matching server/object readback.
     let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if !visit_live.load(Ordering::Acquire) { return Err(()); }
     settings_audio_pactl(&peer, &refs).await.ok_or(())?;
     for attempt in 0..5 {
         if !visit_live.load(Ordering::Acquire) { return Err(()); }
@@ -3658,7 +3893,7 @@ fn submit_settings_audio(
         // Starting a write fences an older probe without optimistic UI mutation.
         let Some(ticket) = readback.issue(now) else { return; };
         let dock = if request.target.kind == SettingsAudioKind::Output
-            && matches!(request.edit, SettingsAudioEdit::Route { .. }) {
+            && matches!(request.edit, SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. }) {
             capture_audio_dock(bp.settings.dock_revision)
         } else { None };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3669,7 +3904,7 @@ fn submit_settings_audio(
             let sample = settings_audio_execute(&request, &expected, &visit_live).await.map_err(|_| AudioSampleError::Unavailable);
             let edit = if sample.is_ok() {
                 let preferred_sink = (request.target.kind == SettingsAudioKind::Output
-                    && matches!(request.edit, SettingsAudioEdit::Route { .. })).then_some(request.target.name);
+                    && matches!(request.edit, SettingsAudioEdit::Route { .. } | SettingsAudioEdit::Pin { .. })).then_some(request.target.name);
                 AudioEditOutcome::Confirmed { preferred_sink, dock }
             } else {
                 AudioEditOutcome::Unconfirmed
@@ -3799,7 +4034,7 @@ mod w19_audio_freshness_tests {
             ticket, observed_at, edit: None, invalidates: false,
             graph: Some(AudioGraph {
                 routes: AudioRouteIdentity { server: svc, names: [None, None], defaults: [None, None] },
-                verified: SettingsAudioSnapshot { server: svc, nodes: vec![], captures_idle: None },
+                verified: SettingsAudioSnapshot { server: svc, nodes: vec![], captures_idle: None, policy: None },
                 bt_cards,
             }),
         }

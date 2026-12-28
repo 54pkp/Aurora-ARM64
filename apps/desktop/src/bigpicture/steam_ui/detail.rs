@@ -264,6 +264,43 @@ pub(crate) struct StatusScope {
     pub(crate) language: &'static str,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct StatusDraftKey {
+    owner: SteamId,
+    login: u64,
+    app_id: Option<AppId>,
+    language: &'static str,
+}
+
+impl StatusScope {
+    pub(crate) fn draft_key(self) -> StatusDraftKey {
+        StatusDraftKey { owner: self.owner, login: self.login, app_id: self.app_id, language: self.language }
+    }
+}
+
+impl StatusDraftKey {
+    pub(crate) fn session(self) -> (SteamId, u64) { (self.owner, self.login) }
+}
+
+// Only text and the delivery uncertainty cross a navigation boundary. A page
+// visit, gesture, review, or live request handle must not be rehydrated.
+pub(crate) struct ParkedStatusDraft {
+    text: String,
+    uncertain: bool,
+}
+
+impl ParkedStatusDraft {
+    pub(crate) fn reopen(self, scope: StatusScope, serial: u64) -> DetailStatusDraft {
+        let mut draft = DetailStatusDraft::new(scope, serial);
+        draft.text = self.text;
+        if self.uncertain {
+            draft.editing = false;
+            draft.feedback = StatusFeedback::Unknown;
+        }
+        draft
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StatusAction { Open, Edit, Discard, Confirm }
 
@@ -321,6 +358,35 @@ impl DetailStatusDraft {
     pub(crate) fn matches(&self, intent: StatusIntent) -> bool {
         self.scope == intent.scope && self.serial == intent.serial && self.revision == intent.revision
     }
+    pub(crate) fn park(self) -> Option<ParkedStatusDraft> {
+        let uncertain = self.pending.is_some()
+            || matches!(self.feedback, StatusFeedback::Sending | StatusFeedback::Unknown);
+        // If there is a pending handle, dropping it revokes local delivery.
+        // That does not prove an in-flight request did not reach Steam.
+        (uncertain || !self.text.is_empty()).then(|| ParkedStatusDraft { text: self.text, uncertain })
+    }
+    pub(crate) fn start_edit(&mut self, intent: StatusIntent) -> bool {
+        if intent.action != StatusAction::Edit || !self.matches(intent) || self.editing
+            || self.pending.is_some()
+            || !matches!(self.feedback, StatusFeedback::None | StatusFeedback::Rejected) {
+            return false;
+        }
+        self.editing = true;
+        self.reviewed = false;
+        self.feedback = StatusFeedback::None;
+        self.reason = None;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+    pub(crate) fn take_reviewed_text(&mut self, intent: StatusIntent) -> Option<String> {
+        if intent.action != StatusAction::Confirm || !self.matches(intent) || !self.can_confirm() {
+            return None;
+        }
+        // Claim exactly once, before admission, even if the client cannot enqueue.
+        self.reviewed = false;
+        self.revision = self.revision.wrapping_add(1);
+        Some(self.text.trim().to_owned())
+    }
     pub(crate) fn receipt_matches(&self, current: StatusScope, issued: &client::StatusPostTicket,
         actual: &client::StatusPostTicket) -> bool {
         self.scope == current && issued == actual && actual.owner == current.owner
@@ -355,6 +421,14 @@ pub(crate) fn draw_status_composer(
     bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, app_id: Option<AppId>,
     scope: Option<StatusScope>, entry_label: &str, s: f32,
 ) -> (f32, bool) {
+    draw_status_composer_scoped(bp, ui, area, clip, app_id, scope, entry_label, s, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_status_composer_scoped(
+    bp: &mut BigPicture, ui: &Ui, area: Rect, clip: Rect, app_id: Option<AppId>,
+    scope: Option<StatusScope>, entry_label: &str, s: f32, interactive: bool,
+) -> (f32, bool) {
     let left = area.left();
     let width = area.width();
     let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
@@ -364,47 +438,52 @@ pub(crate) fn draw_status_composer(
     let state = draft.map(|d| (d.serial, d.revision, d.editing, d.reviewed, d.feedback, d.can_confirm(), d.submission_len()));
     let (serial, revision) = state.map_or((0,0), |d| (d.0,d.1));
     let mut next = None;
-    let mut button = |bp: &mut BigPicture, id: Id, label: &str, rect: Rect, action: StatusAction, enabled: bool| {
+    let mut button = |bp: &mut BigPicture, id: Id, label: &str, top: f32, action: StatusAction, enabled: bool| {
         let enabled = enabled && scope.is_some();
-        let full = enabled && ui.is_enabled() && ui.is_visible()
+        let ink = if enabled { Color32::WHITE } else { SpPalette::FIELD_LABEL };
+        let label = p.layout(label.to_owned(), w::font(15.0*s), ink, (width-24.0*s).max(1.0));
+        // Keep the stock 44px row for one line; a long locale grows the same
+        // paint, focus and pointer rectangle and advances every following row.
+        let rect = Rect::from_min_size(pos2(left, top), vec2(width, (44.0*s).max(label.size().y + 16.0*s)));
+        let full = interactive && enabled && ui.is_enabled() && ui.is_visible()
             && ui.opacity() >= 0.99 && super::super::handoff::focused(ui.ctx())
             && !ui.ctx().will_discard() && clip.contains_rect(rect) && ui.clip_rect().contains_rect(rect);
+        // item() consumes the A edge. Inspect its provenance before registering the row.
+        let controller = detail_secondary_controller(bp, id);
         let hit = bp.focus.item(ui, id, rect, if full { clip } else { Rect::NOTHING }, super::super::focus::Place::Page);
         if rect.intersects(clip) {
             p.rect_filled(rect, CornerRadius::ZERO, if hit.focused && enabled { SpPalette::GREYNEUTRAL_7 }
                 else { SpPalette::GREYNEUTRAL_6 });
-            paint::line(&p, rect.left_center()+vec2(12.0*s,0.0), Align2::LEFT_CENTER,
-                label, w::font(15.0*s), if enabled { Color32::WHITE } else { SpPalette::FIELD_LABEL },
-                (rect.width()-24.0*s).max(1.0));
+            let label_top = rect.center().y - label.size().y * 0.5;
+            p.galley(pos2(left + 12.0*s, label_top), label, ink);
             if hit.focused && enabled { bp.focus.ring_around(rect, 0.0); }
         }
-        let binding = scope.map(|scope| Id::new((scope, serial, revision, id,
-            rect.min.x.to_bits(), rect.min.y.to_bits(), rect.max.x.to_bits(), rect.max.y.to_bits(),
-            clip.min.x.to_bits(), clip.min.y.to_bits(), clip.max.x.to_bits(), clip.max.y.to_bits())));
+        let binding = scope.map(|scope| Id::new((scope, serial, revision, id)));
         // A newly revealed row, old pointer press, focus move, occlusion or
         // previous draft generation can never authorize this action.
         let accepted = observe_detail_gesture(ui, ("status-action", id), binding, rect, clip, &hit,
-            full, bp.recording_fresh_a && bp.focus.controller_press_on(id) && bp.focus.last_dir.is_none());
+            full && bp.focus.last_dir.is_none(), controller);
         if accepted && next.is_none() {
-            next = scope.map(|scope| StatusIntent{scope, serial, revision, action});
+            next = scope.map(|scope| StatusIntent { scope, serial, revision, action });
         }
+        rect.height() + 8.0*s
     };
-    let row = |y| Rect::from_min_size(pos2(left,y), vec2(width, 44.0*s));
     let editable = state.is_none_or(|d| !d.2 && d.4 != StatusFeedback::Sending && d.4 != StatusFeedback::Unknown);
-    let label = if state.is_some() { t!("Edit draft") } else if scope.is_none() {
+    let parked = scope.is_some_and(|scope| bp.status_parked.contains_key(&scope.draft_key()));
+    let label = if state.is_some() || parked { t!("Edit draft") } else if scope.is_none() {
         t!("Sign in or go online to post")
     } else { entry_label };
-    button(bp, opener, label, row(y), if state.is_some() {StatusAction::Edit} else {StatusAction::Open}, editable);
-    y += 52.0*s;
+    y += button(bp, opener, label, y, if state.is_some() {StatusAction::Edit} else {StatusAction::Open}, editable);
     if let Some((_,_,editing,reviewed,feedback,confirm,count)) = state {
         let text = &bp.detail_status.as_ref().expect("current draft").text;
         let body = if reviewed || count <= DetailStatusDraft::MAX_CHARS {
             text.trim().chars().take(2000).collect::<String>()
         } else { text.chars().take(2000).collect::<String>() };
         let audience = if app_id.is_some() { t!("Audience: Friends · This game") } else { t!("Audience: Friends · No game") };
-        paint::line(&p, pos2(left+8.0*s,y), Align2::LEFT_TOP, audience, w::font(15.0*s),
-            Color32::WHITE, (width-16.0*s).max(1.0));
-        y += 24.0*s;
+        let audience = p.layout(audience.to_owned(), w::font(15.0*s), Color32::WHITE, (width-16.0*s).max(1.0));
+        let height = (24.0*s).max(audience.size().y + 6.0*s);
+        p.galley(pos2(left+8.0*s,y), audience, Color32::WHITE);
+        y += height;
         let shown = if body.is_empty() { t!("Write your status…").to_owned() } else { body };
         let galley = p.layout(shown, w::font(17.0*s), Color32::WHITE, (width-24.0*s).max(1.0));
         let body_height = galley.size().y.max(30.0*s)+20.0*s;
@@ -441,13 +520,11 @@ pub(crate) fn draw_status_composer(
         }
         if !editing {
             if feedback == StatusFeedback::None {
-                button(bp, Id::unique(("status-confirm",app_id)), t!("Post to friends"), row(y), StatusAction::Confirm, confirm);
-                y += 52.0*s;
+                y += button(bp, Id::unique(("status-confirm",app_id)), t!("Post to friends"), y, StatusAction::Confirm, confirm);
             }
-            button(bp, Id::unique(("status-discard",app_id)), if feedback == StatusFeedback::Sending {
+            y += button(bp, Id::unique(("status-discard",app_id)), if feedback == StatusFeedback::Sending {
                 t!("Cancel waiting")
-            } else {t!("Discard draft")}, row(y), StatusAction::Discard, true);
-            y += 52.0*s;
+            } else {t!("Discard draft")}, y, StatusAction::Discard, true);
         }
     }
     let opened = next.is_some_and(|i| i.action == StatusAction::Open);
@@ -1650,13 +1727,20 @@ pub(in crate::bigpicture) fn take_primary_release(ui: &Ui) -> Option<Id> {
     })
 }
 
+fn detail_gesture_geometry(binding: Id, hit_rect: Rect, clip: Rect) -> Id {
+    let geometry = |r: Rect| [r.left().to_bits(), r.top().to_bits(), r.right().to_bits(), r.bottom().to_bits()];
+    private_ui_id((binding, geometry(hit_rect), geometry(clip)))
+}
+
 fn observe_detail_gesture(ui: &Ui, gesture: impl std::hash::Hash, binding: Option<Id>, rect: Rect, clip: Rect,
     hit: &super::super::focus::Hit, eligible: bool, controller_eligible: bool) -> bool {
-    let hit_rect = Rect::from_center_size(rect.center(), vec2(
-        rect.width().max(paint::MIN_HIT_TARGET_PX), rect.height().max(paint::MIN_HIT_TARGET_PX)));
-    let visible = if eligible && ui.is_enabled() && primitives::rect_is_finite(hit_rect)
-        && clip.contains_rect(hit_rect) && ui.clip_rect().contains_rect(hit_rect) {
-        binding
+    let hit_rect = detail_secondary_hit_rect(rect);
+    let clip = clip.intersect(ui.clip_rect());
+    let visible = if eligible && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+        && super::super::handoff::focused(ui.ctx())
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && primitives::rect_is_finite(hit_rect) && hit_rect.is_positive() && clip.contains_rect(hit_rect) {
+        binding.map(|binding| detail_gesture_geometry(binding, hit_rect, clip))
     } else { None };
     let key = private_ui_id((gesture, ui.ctx().viewport_id()));
     let (press, inside, down, release) = ui.input(|i| (
@@ -1668,8 +1752,10 @@ fn observe_detail_gesture(ui: &Ui, gesture: impl std::hash::Hash, binding: Optio
     let frame = ui.ctx().cumulative_frame_nr();
     ui.ctx().data_mut(|d| {
         let mut gesture = d.get_temp::<DetailPrimaryGesture>(key).unwrap_or_default();
-        let accepted = gesture.observe(frame, visible, press, inside, down,
-            release, clicked, hit.activated && (clicked || controller_eligible));
+        let stable = visible.is_some() && gesture.visible == visible
+            && gesture.frame.checked_add(1) == Some(frame);
+        let accepted = gesture.observe(frame, visible, press, inside && stable, down,
+            release, clicked, stable && hit.activated && (clicked || controller_eligible));
         d.insert_temp(key, gesture);
         accepted
     })
@@ -2099,6 +2185,7 @@ fn draw_inner_observed(
         bp.focus.take_press();
         bp.focus.current = bp.preferred;
     }
+    let controller = detail_secondary_controller(bp, play_id);
     let mut inert_focus = super::super::focus::Focus::default();
     let focus = if enabled { &mut bp.focus } else { &mut inert_focus };
     let hit = ui.add_enabled_ui(enabled, |ui| {
@@ -2128,7 +2215,7 @@ fn draw_inner_observed(
         enabled && hit.activated
     } else {
         observe_detail_gesture(ui, "detail-primary-gesture", binding, layout.play_btn_rect, clip, &hit,
-            enabled && ui.is_visible() && ui.opacity() >= 0.99, !bp.focus.moved)
+            enabled && action.is_none() && bp.focus.last_dir.is_none(), controller)
     };
     if accepted && action.is_none() && auxiliary.is_none()
         && (remedy.is_none() || !bp.focus.moved)
@@ -2336,7 +2423,11 @@ fn draw_inner_observed(
             let (body_h, event) = draw_activity_tab_observed(
                 bp, content_ui, panel_area.translate(vec2(0.0, receipt_h)), body_clip, model, s, gap2,
                 style.native_rail && !style.high_contrast, input.social, input.share, allow_generic_empty,
-                navigation, &mut auxiliary,
+                DetailNavView {
+                    interactive: navigation.interactive && !gear_owns_input && action.is_none() && auxiliary.is_none(),
+                    ..navigation
+                },
+                &mut auxiliary,
             );
             (receipt_h + body_h, event)
         },
@@ -4013,15 +4104,18 @@ fn draw_activity_tab_observed(
         y += header_h + 4.0 * s;
     }
 
-    if stock_friends_heading && let Some(share) = share {
+    // The native Steam Activity scope, not the decorative friends-heading
+    // variant, owns the composer. Compact/large-text/high-contrast still draw it.
+    if let Some(share) = share {
         let scope = navigation.scope.filter(|scope| scope.tab == DetailTab::Activity)
             .map(|scope| StatusScope { owner: scope.owner, login: scope.epoch,
                 app_id: Some(model.app_id), visit: scope.visit, language: detail_language() });
         let label = i18n::steam_loc_or(if social.is_some_and(|s|s.software) {
             "#AppActivity_StatusUpdate_Software_Post"
         } else {"#AppActivity_StatusUpdate_Post"}, "Say something about this game to your friends...");
-        let (height, opened) = draw_status_composer(bp,ui,
-            Rect::from_min_size(pos2(left,y),vec2(width,1.0)),clip,Some(model.app_id),scope,&label,s);
+        let (height, opened) = draw_status_composer_scoped(bp, ui,
+            Rect::from_min_size(pos2(left,y),vec2(width,1.0)), clip, Some(model.app_id), scope, &label, s,
+            navigation.interactive && action.is_none());
         *share = opened;
         y += height;
     }
@@ -5369,6 +5463,160 @@ mod tests {
     }
 
     #[test]
+    fn w38_status_safe_drafts_only_resume_same_login_source_and_language() {
+        let mut bp = BigPicture::default();
+        let a = status_fixture(Some(12));
+        let home = status_fixture(None);
+        assert!(bp.open_status_draft(a));
+        let first = bp.detail_status.as_mut().unwrap();
+        first.text = "first draft".into();
+        assert!(first.finish_edit());
+        let old = StatusIntent {
+            scope: a, serial: first.serial, revision: first.revision, action: StatusAction::Confirm,
+        };
+        bp.park_status_draft();
+        assert!(bp.open_status_draft(home));
+        bp.detail_status.as_mut().unwrap().text = "home draft".into();
+        bp.park_status_draft();
+
+        for foreign in [
+            StatusScope { owner: 101, ..a },
+            StatusScope { login: 5, ..a },
+            StatusScope { app_id: Some(13), ..a },
+            StatusScope { language: "english", ..a },
+        ] {
+            assert!(bp.open_status_draft(foreign));
+            assert!(bp.detail_status.as_ref().unwrap().text.is_empty());
+            bp.park_status_draft();
+        }
+        let revisit = StatusScope { visit: a.visit + 1, ..a };
+        assert!(bp.open_status_draft(revisit));
+        let resumed = bp.detail_status.as_mut().unwrap();
+        assert_eq!(resumed.text, "first draft");
+        assert_ne!(resumed.serial, old.serial);
+        assert!(resumed.editing && !resumed.reviewed && resumed.pending.is_none());
+        assert!(resumed.take_reviewed_text(old).is_none());
+        assert!(bp.cancel_status_draft());
+        assert!(bp.open_status_draft(StatusScope { visit: 7, ..a }));
+        assert!(bp.detail_status.as_ref().unwrap().text.is_empty());
+        bp.park_status_draft();
+
+        assert!(bp.open_status_draft(StatusScope { visit: 8, ..home }));
+        assert_eq!(bp.detail_status.as_ref().unwrap().text, "home draft");
+        bp.park_status_draft();
+        bp.retire_status_draft();
+        assert!(bp.open_status_draft(StatusScope { visit: 9, ..home }));
+        assert!(bp.detail_status.as_ref().unwrap().text.is_empty());
+    }
+
+    #[test]
+    fn w38_status_wait_abandonment_is_unknown_and_late_receipt_spares_new_text() {
+        let mut bp = BigPicture::default();
+        let scope = status_fixture(Some(12));
+        let old = client::StatusPostTicket {
+            owner: scope.owner, launch_epoch: scope.login, app_id: scope.app_id,
+            language: scope.language.into(), attempt: 71,
+        };
+        assert!(bp.open_status_draft(scope));
+        let sending = bp.detail_status.as_mut().unwrap();
+        sending.text = "old attempt".into();
+        sending.feedback = StatusFeedback::Sending;
+        sending.editing = false;
+        sending.submitted = Some(sending.text.clone());
+        assert!(sending.receipt_matches(scope, &old, &old));
+        bp.park_status_draft();
+        assert_eq!(bp.status_retired_notice, Some((scope.owner, scope.login)));
+
+        let live = StatusScope { visit: scope.visit + 1, ..scope };
+        assert!(bp.open_status_draft(live));
+        let uncertain = bp.detail_status.as_mut().unwrap();
+        assert_eq!(uncertain.text, "old attempt");
+        assert_eq!(uncertain.feedback, StatusFeedback::Unknown);
+        let edit = StatusIntent {
+            scope: live, serial: uncertain.serial, revision: uncertain.revision, action: StatusAction::Edit,
+        };
+        assert!(!uncertain.start_edit(edit) && !uncertain.can_confirm());
+        assert!(!uncertain.receipt_matches(live, &old, &old));
+        assert!(bp.cancel_status_draft());
+        assert!(bp.open_status_draft(live));
+        let current = bp.detail_status.as_mut().unwrap();
+        current.text = "fresh text".into();
+        assert!(!current.receipt_matches(live, &old, &old));
+        assert_eq!(current.text, "fresh text");
+        assert!(current.finish_edit());
+        let now = client::StatusPostTicket { attempt: 72, ..old.clone() };
+        current.feedback = StatusFeedback::Sending;
+        current.submitted = Some(current.text.clone());
+        assert!(!current.receipt_matches(live, &now, &old));
+        assert!(current.receipt_matches(live, &now, &now));
+    }
+
+    #[test]
+    fn w38_status_osk_submit_only_prepares_review_and_confirm_is_one_use() {
+        let scope = status_fixture(Some(12));
+        let page = Page::Game(12);
+        let mut bp = BigPicture::default();
+        bp.stack.push(page.clone());
+        bp.page_focus_epoch = scope.visit;
+        bp.steam_detail_tab = DetailTab::Activity;
+        let before_open = bp.status_osk_target(&page);
+        assert!(bp.open_status_draft(scope));
+        let opening_target = bp.status_osk_target(&page);
+        assert!(before_open.is_none() && opening_target.is_some());
+        let draft = bp.detail_status.as_mut().unwrap();
+        draft.text = "  fixture review  ".into();
+        let old_confirm = StatusIntent {
+            scope, serial: draft.serial, revision: draft.revision, action: StatusAction::Confirm,
+        };
+
+        // The real status-overlay input router, backed by an isolated channel,
+        // only enters Review on Submit. No backend service is called.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let ctx = egui::Context::default();
+        let effect = crate::bigpicture::apply_field_overlay_action(
+            &mut bp, &page, crate::bigpicture::osk::OverlayAction::Submit,
+            &ctx, scope.owner, &client, 720.0,
+        ).unwrap();
+        assert!(effect.submitted);
+        assert!(bp.status_intent.is_none() && rx.try_recv().is_err());
+        assert!(bp.status_osk_target(&page).is_none());
+        let draft = bp.detail_status.as_mut().unwrap();
+        assert!(draft.can_confirm() && draft.pending.is_none());
+        assert!(draft.take_reviewed_text(old_confirm).is_none());
+        let confirmation = StatusIntent { revision: draft.revision, ..old_confirm };
+        assert_eq!(draft.take_reviewed_text(confirmation).as_deref(), Some("fixture review"));
+        assert!(draft.take_reviewed_text(confirmation).is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn w38_status_rejected_needs_fresh_edit_review_and_explicit_retry() {
+        let scope = status_fixture(Some(12));
+        let mut draft = DetailStatusDraft::new(scope, 5);
+        draft.text = "fixture retry".into();
+        assert!(draft.finish_edit());
+        let first = StatusIntent {
+            scope, serial: draft.serial, revision: draft.revision, action: StatusAction::Confirm,
+        };
+        assert_eq!(draft.take_reviewed_text(first).as_deref(), Some("fixture retry"));
+        draft.feedback = StatusFeedback::Rejected;
+        draft.reason = Some("fixture refusal".into());
+        let rejected_confirm = StatusIntent { revision: draft.revision, ..first };
+        assert!(draft.take_reviewed_text(rejected_confirm).is_none());
+        let edit = StatusIntent { action: StatusAction::Edit, ..rejected_confirm };
+        assert!(draft.start_edit(edit));
+        assert!(!draft.start_edit(edit));
+        assert!(draft.reason.is_none() && !draft.can_confirm());
+        assert_eq!(draft.text, "fixture retry");
+        assert!(draft.finish_edit());
+        assert!(draft.take_reviewed_text(rejected_confirm).is_none());
+        let retry = StatusIntent { revision: draft.revision, ..first };
+        assert_eq!(draft.take_reviewed_text(retry).as_deref(), Some("fixture retry"));
+        assert!(draft.take_reviewed_text(retry).is_none());
+    }
+
+    #[test]
     fn ui_w31_status_preview_keeps_all_fitted_text_and_registers_separate_actions_at_scale() {
         let scope=status_fixture(None);
         for scale in [1.0_f32,1.42,1.5] {
@@ -5393,6 +5641,155 @@ mod tests {
             });
             out.textures_delta.clear();
             assert!(height>300.0 && bp.detail_status.as_ref().unwrap().submission_len()==1000);
+        }
+    }
+
+    #[test]
+    fn w37_compact_activity_composer_consumes_only_fresh_uncovered_confirm() {
+        let model = sample_game_model(DetailTab::Activity);
+        let app = model.app_id;
+        let scope = status_fixture(Some(app));
+        let nav = DetailNavScope {
+            owner: scope.owner, epoch: scope.login, app, visit: scope.visit,
+            arrived: 0, tab: DetailTab::Activity, language: scope.language,
+        };
+        let opener = status_editor_id(app);
+        for scale in [1.0_f32, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let clip = Rect::from_min_max(pos2(15.0, 25.0), pos2(710.0, 670.0));
+            let mut bp = BigPicture::default();
+            for (press, interactive, expected) in [(false, true, false), (true, true, true), (true, false, false)] {
+                bp.status_intent = None;
+                bp.recording_fresh_a = press;
+                bp.focus.current = Some(opener);
+                bp.focus.by_pointer = false;
+                let mut opened = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(clip), ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(clip);
+                    bp.focus.begin(ui, None, press);
+                    draw_activity_tab_observed(&mut bp, ui, clip, clip, &model, scale,
+                        false, false, None, Some(&mut opened), false,
+                        DetailNavView { scope: Some(nav), interactive, ..Default::default() }, &mut None);
+                    assert!(bp.focus.exists(opener));
+                    bp.focus.end(&[opener], opener);
+                });
+                out.textures_delta.clear();
+                assert_eq!(opened, expected);
+                assert_eq!(bp.status_intent.is_some_and(|intent|
+                    intent.scope == scope && intent.action == StatusAction::Open), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn w37_review_row_scrolls_below_pinned_tabs_and_retires_on_tab_switch_at_scale() {
+        use super::super::super::focus::{Place, Scroller};
+        let tab = DetailTab::Activity;
+        let mut model = sample_game_model(tab);
+        let app = model.app_id;
+        let scope = status_fixture(Some(app));
+        let nav = DetailNavScope {
+            owner: scope.owner, epoch: scope.login, app, visit: scope.visit,
+            arrived: 0, tab, language: scope.language,
+        };
+        let post = Id::unique(("status-confirm", Some(app)));
+        for scale in [1.0_f32, 1.25, 1.5] {
+            model.active_tab = tab;
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let screen = Rect::from_min_max(Pos2::ZERO, pos2(1920.0, 1080.0));
+            let view = Rect::from_min_max(pos2(0.0, 74.0), pos2(1920.0, 1008.0));
+            let mut bp = BigPicture::default();
+            let mut draft = DetailStatusDraft::new(scope, 2);
+            draft.text = "Langue étendue · 界\n".repeat(46);
+            assert!(draft.finish_edit());
+            bp.detail_status = Some(draft);
+            let page = Page::Game(app);
+            let mut scroll = 0.0;
+            for (press, switch) in [(false, false), (true, true), (false, false)] {
+                let active = model.active_tab;
+                let mut share = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.current = Some(if active == tab { post } else { active.id() });
+                    bp.focus.by_pointer = false;
+                    bp.recording_fresh_a = press;
+                    bp.focus.begin(ui, None, press);
+                    let (height, action, _) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
+                        view, top: view.top() - scroll, scale, lb: false, rb: switch, start: false,
+                        glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                        interface_high_contrast: Some(false), steam_launcher: true,
+                        standard_text_scale: false, steam_art: None, store_shots: Vec::new(), social: None,
+                        share: (active == tab).then_some(&mut share), family: None,
+                        primary_scope: None, secondary_scope: None,
+                    }, &model, None, None, None, None,
+                        DetailNavView { scope: Some(nav), interactive: true, ..Default::default() });
+                    assert!(bp.status_intent.is_none() && !share);
+                    if active == tab {
+                        let (rect, Place::Page) = bp.focus.focused().expect("real review row") else {
+                            panic!("expected page focus");
+                        };
+                        let reveal = detail_reveal(ui.ctx(), &page, bp.page_focus_epoch).expect("native body");
+                        if !switch {
+                            assert!(rect.bottom() > reveal.body.bottom());
+                            let mut sc = Scroller::default();
+                            reveal.reveal(&mut sc, post, rect);
+                            sc.clamp(height, view.height());
+                            assert!(sc.target > 0.0);
+                            let shown = rect.translate(vec2(0.0, -sc.target));
+                            assert!(reveal.target_clip(post).contains_rect(shown));
+                            scroll = sc.target;
+                        } else {
+                            assert!(reveal.pinned && reveal.body.contains_rect(rect));
+                            assert_eq!(action, Some(GameDetailAction::SelectTab(DetailTab::YourStuff)));
+                        }
+                    } else {
+                        assert!(!bp.focus.exists(post));
+                    }
+                    bp.focus.end(&[active.id()], active.id());
+                });
+                out.textures_delta.clear();
+                if switch { model.active_tab = DetailTab::YourStuff; }
+            }
+        }
+    }
+
+    #[test]
+    fn w37_runtime_routes_keep_visual_kind_while_gesture_retires_on_changed_bounds() {
+        let mut model = sample_game_model(DetailTab::Activity);
+        for label in ["View Downloads · Downloading 30%", "View Downloads · Paused 30%",
+            "View Downloads · Verifying 30%"] {
+            model.primary_cta = PrimaryCtaKind::Downloading { progress: 0.30, label: label.into() };
+            let (icon, _, _, fraction) = resolve_primary_cta(&model);
+            assert_eq!((icon, fraction), (Some(icons::DOWNLOAD), Some(0.30)));
+        }
+        model.primary_cta = PrimaryCtaKind::Status { label: "Syncing".into(), icon: icons::CLOUD_CHECK };
+        assert_eq!(resolve_primary_cta(&model).0, Some(icons::CLOUD_CHECK));
+        assert!(resolve_primary_cta(&model).3.is_none());
+
+        let scope = Id::new("fixture-download-action");
+        for scale in [1.0_f32, 1.25, 1.5] {
+            let hit = Rect::from_min_size(pos2(24.0, 80.0), vec2(218.0, 48.0) * scale);
+            let clip = Rect::from_min_max(pos2(0.0, 50.0), pos2(800.0, 510.0));
+            let original = detail_gesture_geometry(scope, hit, clip);
+            for changed in [
+                detail_gesture_geometry(scope, hit.translate(vec2(0.0, -4.0)), clip),
+                detail_gesture_geometry(scope, hit, Rect::from_min_max(pos2(0.0, 55.0), clip.max)),
+            ] {
+                let mut gesture = DetailPrimaryGesture::default();
+                assert_ne!(original, changed);
+                assert!(!gesture.observe(1, Some(original), false, false, false, false, false, false));
+                assert!(!gesture.observe(2, Some(original), true, true, true, false, false, false));
+                assert!(!gesture.observe(3, Some(changed), false, true, true, false, false, false));
+                assert!(!gesture.observe(4, Some(original), false, true, false, true, true, true));
+                assert!(!gesture.observe(5, Some(original), true, true, true, false, false, false));
+                assert!(gesture.observe(6, Some(original), false, true, false, true, true, true));
+            }
         }
     }
 
