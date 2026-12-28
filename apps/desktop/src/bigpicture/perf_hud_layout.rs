@@ -609,6 +609,7 @@ pub(crate) struct PerfHudLayout {
     pub rows: Vec<HudRow>,
     pub scale: f32,
     pub font_size: f32,
+    row_height: f32,
 }
 
 fn sanitize_non_negative(value: Option<f32>, max_allowed: f32) -> Option<f32> {
@@ -754,8 +755,8 @@ fn format_battery_full(snapshot: &PerfHudSnapshot, pack: PackReadout, locale: Hu
 }
 
 fn anchor_corner_rect(viewport: Rect, size: egui::Vec2, margin: f32, corner: HudCorner) -> Rect {
-    let avail_w = (viewport.width() - 2.0 * margin).max(1.0);
-    let avail_h = (viewport.height() - 2.0 * margin).max(1.0);
+    let avail_w = viewport.width() - 2.0 * margin;
+    let avail_h = viewport.height() - 2.0 * margin;
     let w = size.x.min(avail_w);
     let h = size.y.min(avail_h);
     let x = match corner {
@@ -767,6 +768,19 @@ fn anchor_corner_rect(viewport: Rect, size: egui::Vec2, margin: f32, corner: Hud
         HudCorner::BottomLeft | HudCorner::BottomRight => (viewport.bottom() - margin - h).max(viewport.top() + margin),
     };
     Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+
+fn inset_hud_content(panel: Rect, x: f32, y: f32) -> Rect {
+    panel.shrink2(vec2(x.min(panel.width() * 0.25), y.min(panel.height() * 0.25)))
+}
+
+fn vertical_plot(content: Rect, row_count: usize, row_height: f32, gap: f32, preferred: f32) -> Option<Rect> {
+    // A clamped corner card must never draw its graph over text. Keep the
+    // normal row spacing first; shorten or omit the graph before fitting rows.
+    let height = preferred.min(content.height() - row_count as f32 * row_height - gap);
+    (content.width() >= 24.0 && height >= 8.0).then(|| Rect::from_min_max(
+        pos2(content.left(), content.bottom() - height), content.max,
+    ))
 }
 
 /// Computes the HUD geometry and formatted rows/segments for `level`.
@@ -811,7 +825,7 @@ fn layout_with_pack(
     } else {
         1.0
     };
-    let margin = (14.0 * scale).round();
+    let margin = (14.0 * scale).round().min(viewport.width().min(viewport.height()) * 0.25);
     let pad_x = (12.0 * scale).round();
     let pad_y = (8.0 * scale).round();
     let font_size = (13.5 * scale).round();
@@ -823,7 +837,14 @@ fn layout_with_pack(
 
     let native_seg = HudSegment::new(l.native_fps, format_fps(native_fps), fps_tone(native_fps));
     let framegen_seg = framegen_fps.map(|fg| {
-        HudSegment::new(l.framegen_fps, format_fps(Some(fg)), MetricTone::Accent)
+        // Ordinary output can be counted before a producer observes any
+        // generated frames. Keep the measured value but make no FG claim.
+        let label = if snapshot.generated_frames.is_some_and(|n| n > 0) {
+            l.framegen_fps
+        } else {
+            label_for!(locale.lang(), t!("Output FPS"))
+        };
+        HudSegment::new(label, format_fps(Some(fg)), MetricTone::Accent)
     });
     let estimated = frametime_ms.is_none() && window_interval_ms.is_some();
     let ft_display = format_frametime_ms(frametime_ms.or(window_interval_ms));
@@ -865,7 +886,7 @@ fn layout_with_pack(
             let width = (match segs.len() { 1 => 142.0, 2 => 288.0, _ => 420.0 } * scale).round();
             let height = (row_h + 2.0 * pad_y).round();
             let panel = anchor_corner_rect(viewport, vec2(width, height), margin, corner);
-            let content = panel.shrink2(vec2(pad_x, pad_y));
+            let content = inset_hud_content(panel, pad_x, pad_y);
             (vec![HudRow { segments: segs }], panel, content, None)
         }
         PerfOverlayLevel::HorizontalBar => {
@@ -885,10 +906,10 @@ fn layout_with_pack(
                 battery_tone(snapshot.battery_percent),
             ));
 
-            let bar_w = (viewport.width() - 2.0 * margin).max(1.0);
-            let bar_h = (36.0 * scale).round().min((viewport.height() - 2.0 * margin).max(1.0));
+            let bar_w = viewport.width() - 2.0 * margin;
+            let bar_h = (36.0 * scale).round().min(viewport.height() - 2.0 * margin);
             let panel = Rect::from_min_size(pos2(viewport.left() + margin, viewport.top() + margin), vec2(bar_w, bar_h));
-            let content = panel.shrink2(vec2(pad_x, (pad_y * 0.65).round()));
+            let content = inset_hud_content(panel, pad_x, (pad_y * 0.65).round());
 
             let spark_w = (128.0 * scale).min((content.width() * 0.22).max(0.0));
             let spark_rect = if spark_w >= 32.0 && content.height() >= 8.0 {
@@ -922,13 +943,8 @@ fn layout_with_pack(
             let width = (296.0 * scale).round();
             let height = (2.0 * pad_y + rows.len() as f32 * row_h + spark_gap + spark_h).round();
             let panel = anchor_corner_rect(viewport, vec2(width, height), margin, corner);
-            let content = panel.shrink2(vec2(pad_x, pad_y));
-            let spark_top = (content.bottom() - spark_h).max(content.top());
-            let spark_rect = if content.width() >= 24.0 && content.bottom() - spark_top >= 8.0 {
-                Some(Rect::from_min_max(pos2(content.left(), spark_top), content.max))
-            } else {
-                None
-            };
+            let content = inset_hud_content(panel, pad_x, pad_y);
+            let spark_rect = vertical_plot(content, rows.len(), row_h, spark_gap, spark_h);
             (rows, panel, content, spark_rect)
         }
         PerfOverlayLevel::FullVertical => {
@@ -982,17 +998,13 @@ fn layout_with_pack(
             let width = (336.0 * scale).round();
             let height = (2.0 * pad_y + rows.len() as f32 * row_h + spark_gap + spark_h).round();
             let panel = anchor_corner_rect(viewport, vec2(width, height), margin, corner);
-            let content = panel.shrink2(vec2(pad_x, pad_y));
-            let spark_top = (content.bottom() - spark_h).max(content.top());
-            let spark_rect = if content.width() >= 24.0 && content.bottom() - spark_top >= 8.0 {
-                Some(Rect::from_min_max(pos2(content.left(), spark_top), content.max))
-            } else {
-                None
-            };
+            let content = inset_hud_content(panel, pad_x, pad_y);
+            let spark_rect = vertical_plot(content, rows.len(), row_h, spark_gap, spark_h);
             (rows, panel, content, spark_rect)
         }
     };
 
+    let row_height = row_h.min(content_rect.height() / rows.len() as f32);
     Some(PerfHudLayout {
         level,
         panel_rect,
@@ -1000,7 +1012,8 @@ fn layout_with_pack(
         sparkline_rect,
         rows,
         scale,
-        font_size,
+        font_size: font_size * (row_height / row_h),
+        row_height,
     })
 }
 
@@ -1015,17 +1028,21 @@ pub(super) struct HudObservation {
     pub upscale: UpscaleReadout,
 }
 
-type StampedHud = ((egui::ViewportId, u64), Option<HudObservation>);
+pub(super) type StampedHud = ((egui::ViewportId, u64, u64), Option<HudObservation>);
+
+pub(super) fn hud_paint_stamp(ctx: &egui::Context) -> (egui::ViewportId, u64, u64) {
+    (ctx.viewport_id(), ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr())
+}
 
 // Carry extra fields without conflating the standalone sampler with a QAM receipt.
 // Only the standalone paint scope can consume this viewport/frame's staged layer data.
 pub(super) fn stage_standalone_observation(ctx: &egui::Context, sample: Option<HudObservation>) {
-    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let stamp = hud_paint_stamp(ctx);
     ctx.data_mut(|d| d.insert_temp(Id::unique("w35-standalone-layer"), (stamp, sample)));
 }
 
 pub(super) fn paint_with_staged_observation<R>(ctx: &egui::Context, paint: impl FnOnce() -> R) -> R {
-    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let stamp = hud_paint_stamp(ctx);
     let active = Id::unique("w35-standalone-paint");
     ctx.data_mut(|d| {
         let staged = Id::unique("w35-standalone-layer");
@@ -1039,18 +1056,18 @@ pub(super) fn paint_with_staged_observation<R>(ctx: &egui::Context, paint: impl 
 }
 
 pub(super) fn publish_hud_observation(ctx: &egui::Context, sample: Option<HudObservation>) {
-    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let stamp = hud_paint_stamp(ctx);
     ctx.data_mut(|d| d.insert_temp(Id::unique("w22-scoped-hud"), (stamp, sample)));
 }
 
 fn visible_hud_observation(ctx: &egui::Context, active_app: model::AppId) -> Option<HudObservation> {
-    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let stamp = hud_paint_stamp(ctx);
     let (written, value) = ctx.data(|d| d.get_temp::<StampedHud>(Id::unique("w35-standalone-paint"))
         .or_else(|| d.get_temp::<StampedHud>(Id::unique("w22-scoped-hud"))))?;
     let value = value?;
     // The standalone overlay caller has no launch revision. Never reuse a
     // previous frame's QAM evidence, even when the AppId happens to match.
-    (written == stamp && value.launch.0 != 0 && value.launch.0 == active_app)
+    (written == stamp && value.launch.0 != 0 && value.launch.1 != 0 && value.launch.0 == active_app)
         .then_some(value)
 }
 
@@ -1081,7 +1098,7 @@ pub(crate) fn paint_perf_hud_for_managed_game(
 fn managed_standalone_observation(
     ctx: &egui::Context, launch: (model::AppId, u64),
 ) -> Option<HudObservation> {
-    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let stamp = hud_paint_stamp(ctx);
     let (written, observed) = ctx.data(|d| d.get_temp::<StampedHud>(Id::unique("w35-standalone-paint")))?;
     let observed = observed?;
     (written == stamp && launch.0 != 0 && launch.1 != 0 && observed.launch == launch).then_some(observed)
@@ -1219,10 +1236,13 @@ fn paint_layout_contents(ui: &mut Ui, layout: &PerfHudLayout, snapshot: &PerfHud
             }
         }
     } else {
-        let row_h = (22.0 * layout.scale).round();
-        let clipped = p.with_clip_rect(layout.content_rect);
+        let row_h = layout.row_height;
         for (row_idx, row) in layout.rows.iter().enumerate() {
-            let cy = layout.content_rect.top() + row_h * (row_idx as f32 + 0.5);
+            let top = layout.content_rect.top() + row_h * row_idx as f32;
+            let bottom = (top + row_h).min(layout.content_rect.bottom());
+            let row_clip = Rect::from_min_max(pos2(layout.content_rect.left(), top), pos2(layout.content_rect.right(), bottom));
+            let clipped = p.with_clip_rect(row_clip);
+            let cy = row_clip.center().y;
             let (font, gap) = fit_hud_row(font.clone(), (10.0 * layout.scale).round(),
                 layout.content_rect.width(), |font, gap| {
                     let measure = |s: String| clipped.layout_no_wrap(s, font.clone(), label_color).size().x;
@@ -1455,6 +1475,7 @@ mod tests {
             let mut snap = sample_snapshot();
             snap.native_fps = Some(42.0);
             snap.framegen_output_fps = Some(84.0);
+            snap.generated_frames = Some(1);
             for level in PerfOverlayLevel::ALL.into_iter().filter(|lvl| lvl.is_visible()) {
                 let layout = compute_perf_hud_layout(level, &snap, viewport_1080p(), HudCorner::TopLeft, locale).unwrap();
                 let text = flat_text(&layout);
@@ -1571,6 +1592,29 @@ mod tests {
     }
 
     #[test]
+    fn discarded_qam_or_standalone_pass_does_not_supply_retained_hud() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(2).unwrap());
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let launch = (7, 3);
+            if ctx.current_pass_index() == 0 {
+                let obs = HudObservation { launch, native_mfps: Some(60_000), output_mfps: Some(120_000),
+                    generated: Some(5), direct: None, upscale: Default::default() };
+                publish_hud_observation(ctx, Some(obs));
+                stage_standalone_observation(ctx, Some(obs));
+                assert_eq!(visible_hud_observation(ctx, launch.0).unwrap().generated, Some(5));
+                ctx.request_discard("synthetic HUD relayout");
+            } else {
+                assert!(visible_hud_observation(ctx, launch.0).is_none());
+                paint_with_staged_observation(ctx, || assert!(managed_standalone_observation(ctx, launch).is_none()));
+            }
+        });
+        assert_eq!(out.platform_output.num_completed_passes, 2);
+        out.textures_delta.clear();
+    }
+
+    #[test]
     fn w35_standalone_sgsr_receipt_is_consumed_only_inside_its_paint_scope() {
         let ctx = egui::Context::default();
         let mut frame_output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1661,11 +1705,45 @@ mod tests {
     }
 
     #[test]
+    fn output_does_not_claim_generated_frames_and_short_cards_fit_all_rows() {
+        let mut snap = sample_snapshot();
+        snap.native_fps = Some(100.0);
+        snap.framegen_output_fps = Some(200.0);
+        snap.battery_eta_mins = Some(19 * 60 + 58);
+        for screen in [vec2(300.0, 145.0), vec2(1280.0, 720.0), vec2(1353.0, 761.0)] {
+            let viewport = Rect::from_min_size(pos2(23.0, 29.0), screen);
+            for level in PerfOverlayLevel::ALL.into_iter().filter(|level| level.is_visible()) {
+                for count in [None, Some(0), Some(u64::MAX)] {
+                    snap.generated_frames = count;
+                    let hud = compute_perf_hud_layout(level, &snap, viewport, HudCorner::BottomRight, HudLocale::En).unwrap();
+                    let text = flat_text(&hud);
+                    assert!(text.contains("Native FPS 100"), "{text}");
+                    assert!(text.contains(if count == Some(u64::MAX) { "FrameGen Out 200" } else { "Output FPS 200" }), "{text}");
+                    assert_eq!(text.contains("FrameGen Out"), count == Some(u64::MAX), "{text}");
+                    assert!(viewport.contains_rect(hud.panel_rect));
+                    assert!(hud.panel_rect.contains_rect(hud.content_rect));
+                    let end = hud.content_rect.top() + hud.rows.len() as f32 * hud.row_height;
+                    assert!(end <= hud.content_rect.bottom() + 0.001);
+                    if level >= PerfOverlayLevel::DetailVertical {
+                        if let Some(plot) = hud.sparkline_rect {
+                            assert!(plot.top() > end);
+                        }
+                        if screen.y == 145.0 && level == PerfOverlayLevel::FullVertical {
+                            assert!(hud.sparkline_rect.is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_fps_and_framegen_output_fps_stay_strictly_separate() {
         let vp = viewport_1080p();
         let mut snap = sample_snapshot();
         snap.native_fps = Some(45.0);
         snap.framegen_output_fps = Some(90.0);
+        snap.generated_frames = Some(1);
 
         for level in [
             PerfOverlayLevel::FpsOnly,
