@@ -1066,6 +1066,31 @@ struct Grants {
     post_revoke_focus: Option<Id>,
 }
 
+struct DetailRefresh {
+    plugin: Option<controls::RefreshPlugin>,
+    stay_in_detail: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DetailRefreshLanding {
+    Detail(Selection),
+    Catalog(Id),
+}
+
+impl DetailRefresh {
+    fn landing(self, catalog: Option<(&[manage::Entry], &Inventory)>) -> DetailRefreshLanding {
+        let matched = catalog.and_then(|(entries, local)| {
+            let selected = self.plugin.as_ref()?.resolve(entries, local)?;
+            Some((selected, selected.row_id(entries, local)?))
+        });
+        match matched {
+            Some((selected, _)) if self.stay_in_detail => DetailRefreshLanding::Detail(selected),
+            Some((_, row)) => DetailRefreshLanding::Catalog(row),
+            None => DetailRefreshLanding::Catalog(controls::list_refresh_id()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Management {
     parent: Option<SectionState>,
@@ -1073,6 +1098,9 @@ pub(super) struct Management {
     armada_tweaks_active: bool,
     selected: Option<Selection>,
     list: Option<SectionState>,
+    detail_refresh: Option<DetailRefresh>,
+    refresh_catalog_return: Option<Id>,
+    main_blocked_frame: Option<u64>,
     review: Option<Review>,
     stage_review: Option<StageReview>,
     zip_picker: Option<ZipPicker>,
@@ -2280,11 +2308,26 @@ impl Management {
         }
     }
 
+    fn restore_catalog_list(&mut self, section: &mut SectionState, target: Id) {
+        *section = self.list.take().unwrap_or_default();
+        // Keep the previous scroll position as a starting point, but follow
+        // the rebuilt row under the sticky header, not a stale drag/rect.
+        section.focus = Default::default();
+        section.focus.current = Some(target);
+        section.steam_manual_row = None;
+        section.scroll.target = section.scroll.pos;
+        let _ = section.scroll.cancel_drawer_gesture();
+    }
+
     pub(super) fn back(&mut self, section: &mut SectionState) -> bool {
         if !self.is_open() {
             return false;
         }
         self.suppress = true;
+        if let Some(target) = self.refresh_catalog_return.take() {
+            self.restore_catalog_list(section, target);
+            return true;
+        }
         // Going Back from a ZIP's verification screen also cancels the
         // unconfirmed preview. In a selected detail, navigation below returns
         // to the catalog without calling leave()/abort(); otherwise its late
@@ -2338,14 +2381,18 @@ impl Management {
             *section = self.list.take().unwrap_or_default();
             section.focus.current = Some(qa_id(GRANTS_BTN));
             section.focus.by_pointer = false;
+        } else if let Some(refresh) = self.detail_refresh.as_mut().filter(|r| r.stay_in_detail) {
+            // B or the header Back leaves the detail once. The still-running
+            // read may restore a catalog row, but cannot reopen the detail.
+            refresh.stay_in_detail = false;
+            *section = SectionState::default();
+            section.focus.current = Some(qa_id(BACK));
         } else if let Some(selected) = self.selected.take() {
-            *section = self.list.take().unwrap_or_default();
-            section.focus.current = self
-                .catalog
-                .as_ref()
-                .and_then(|c| selected.id(c))
-                .or(Some(qa_id(BACK)));
-            section.focus.by_pointer = false;
+            let target = self.catalog.as_ref().and_then(|c| {
+                let plugin = controls::RefreshPlugin::capture(c.entries(), &c.local, selected)?;
+                plugin.resolve(c.entries(), &c.local)?.id(c)
+            }).unwrap_or_else(controls::list_refresh_id);
+            self.restore_catalog_list(section, target);
         } else {
             *section = self.parent.take().unwrap_or_default();
             if section
@@ -2414,6 +2461,9 @@ impl Management {
     }
 
     fn abort(&mut self) {
+        self.detail_refresh = None;
+        self.refresh_catalog_return = None;
+        self.main_blocked_frame = None;
         self.moved_row = None;
         self.store.abort();
         self.grants.abort();
@@ -2505,13 +2555,20 @@ impl Management {
         }
         self.review = None;
         self.stage_review = None;
-        self.selected = None;
+        self.detail_refresh = self.selected.take().map(|selected| DetailRefresh {
+            plugin: self.catalog.as_ref().and_then(|c| {
+                controls::RefreshPlugin::capture(c.entries(), &c.local, selected)
+            }),
+            stay_in_detail: true,
+        });
         self.verified_entry = None;
         self.refresh_error = None;
         self.suppress = true;
         self.catalog = None;
         self.armada_tweaks_active = false;
-        self.list = None;
+        if self.detail_refresh.is_none() {
+            self.list = None;
+        }
         let (rt, active_app, saved_order) = inputs(&ctx);
         let target = self.upgrade_refresh_target.clone();
         let (tx, rx) = mpsc::channel();
@@ -3295,8 +3352,8 @@ impl Management {
             // Retire a published worker just like blur, even on an inactive
             // frame: it may compensate its own disk transaction but may not
             // dispatch a new reload or publish a result into the new view.
-            if previous_owner.is_some() && (self.stage_review.is_some()
-                || self.zip_picker.is_some() || self.stage_pending.is_some())
+            if previous_owner.is_some() && (self.stage_review.is_some() || self.zip_picker.is_some()
+                || self.stage_pending.is_some() || self.detail_refresh.is_some())
             {
                 self.blur();
                 return FrameAction::FocusBack;
@@ -3330,6 +3387,14 @@ impl Management {
         self.stage_pending.as_ref().is_some_and(|job| !job.writing)
     }
 
+    fn main_input_blocked(&mut self, protected: bool, frame: u64, first_pass: bool) -> bool {
+        // An inactive or discarded pass must not spend the input fence.
+        if !protected && first_pass && std::mem::take(&mut self.suppress) {
+            self.main_blocked_frame = Some(frame);
+        }
+        protected || !first_pass || self.main_blocked_frame == Some(frame)
+    }
+
     fn management_header_title(&self) -> String {
         if let (Some(catalog), Some(selected)) = (&self.catalog, self.selected)
             && let Some(name) = selected_plugin_name(catalog, selected)
@@ -3337,11 +3402,16 @@ impl Management {
         {
             return name;
         }
+        if let Some(refresh) = self.detail_refresh.as_ref().filter(|r| r.stay_in_detail)
+            && let Some(plugin) = &refresh.plugin
+        {
+            return plugin.name().to_owned();
+        }
         t!("Manage plugins").to_owned()
     }
 
     fn management_aurora_back_label(&self) -> &'static str {
-        if self.selected.is_some() {
+        if self.selected.is_some() || self.detail_refresh.as_ref().is_some_and(|r| r.stay_in_detail) {
             t!("Manage plugins")
         } else {
             t!("Back to plugins")
@@ -3642,7 +3712,23 @@ impl Management {
             }
             if loader_done || grants_done || store_done {
                 self.suppress = true;
-                rows.focus.current = Some(qa_id(BACK));
+                let mut focus = qa_id(BACK);
+                if loader_done && let Some(refresh) = self.detail_refresh.take() {
+                    let fresh = self.catalog.as_ref().map(|c| (c.entries(), &c.local));
+                    match refresh.landing(fresh) {
+                        DetailRefreshLanding::Detail(selected) => {
+                            self.selected = Some(selected);
+                            focus = controls::detail_refresh_id();
+                        }
+                        DetailRefreshLanding::Catalog(row) => {
+                            self.refresh_catalog_return = Some(row);
+                            // The owner of SectionState restores the saved list
+                            // on this transition, with no newly activated row.
+                            return Some(Navigation::Back);
+                        }
+                    }
+                }
+                rows.focus.current = Some(focus);
                 rows.focus.by_pointer = false;
                 ctx.request_repaint();
             }
@@ -3959,7 +4045,7 @@ impl Management {
                 StoreOutcome::None => None,
             };
         }
-        let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
+        let blocked = self.main_input_blocked(protected, ctx.cumulative_frame_nr(), ctx.current_pass_index() == 0);
         let header_title = self.management_header_title();
         let aurora_back = self.management_aurora_back_label();
         enum MainOutcome {
@@ -3968,6 +4054,12 @@ impl Management {
             StageStoreEntry(staging::StorePluginEntry),
             Intent(controls::Intent),
             None,
+        }
+        let main_active = rows.active;
+        if blocked {
+            // Still register focus geometry, but do not capture/hover pointer
+            // input on the first paint of a refresh or Back destination.
+            rows.active = false;
         }
         let main_outcome = with_mgmt_header(
             rows,
@@ -4138,6 +4230,7 @@ impl Management {
                 }
             },
         );
+        rows.active = main_active;
         let intent = match main_outcome {
             MainOutcome::Back => return Some(Navigation::Back),
             MainOutcome::ReviewQuarantine(name) => {
@@ -4247,6 +4340,170 @@ impl Drop for Management {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod refresh_return_tests {
+    use super::*;
+    use super::super::inventory::Plugin;
+    use controls::RefreshPlugin;
+
+    fn plugin(name: &str, version: &str) -> Plugin {
+        Plugin {
+            name: name.to_owned(),
+            version: Some(version.to_owned()),
+            api_version: Some(2),
+            root: false,
+            status: Status::Unknown,
+            loaded_version: None,
+        }
+    }
+
+    fn entry(p: &Plugin) -> manage::Entry {
+        manage::Entry {
+            name: p.name.clone(),
+            version: p.version.clone(),
+            disabled: false,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn refresh_reindexes_exact_loader_plugin_without_reordering_the_new_list() {
+        let mut target = plugin("Target", "1.0");
+        target.root = true; // Identity, not a policy decision about root plugins.
+        let other = plugin("Other", "2.0");
+        let before = vec![entry(&other), entry(&target)];
+        let mut local = Inventory {
+            plugins: vec![other.clone(), target.clone()],
+            ..Default::default()
+        };
+        let identity = RefreshPlugin::capture(&before, &local, Selection::Loader(1)).unwrap();
+        let mut moved = entry(&target);
+        moved.hidden = true; // Mutable state is not plugin identity.
+        moved.disabled = true;
+        let fresh = [moved, entry(&other)];
+        local.plugins.reverse();
+        assert_eq!(
+            DetailRefresh { plugin: Some(identity), stay_in_detail: true }
+                .landing(Some((&fresh, &local))),
+            DetailRefreshLanding::Detail(Selection::Loader(0)),
+        );
+        assert_eq!(fresh[1].name, "Other");
+        assert!(fresh[0].hidden && fresh[0].disabled);
+    }
+
+    #[test]
+    fn refresh_reindexes_local_only_detail_and_returns_to_its_current_row() {
+        let target = plugin("Local", "1.0");
+        let peer = plugin("Peer", "3.0");
+        let mut local = Inventory { plugins: vec![target, peer], ..Default::default() };
+        let identity = RefreshPlugin::capture(&[], &local, Selection::Local(0)).unwrap();
+        local.plugins.reverse();
+        let current = Selection::Local(1);
+        assert_eq!(identity.resolve(&[], &local), Some(current));
+        assert_eq!(
+            DetailRefresh { plugin: Some(identity), stay_in_detail: false }
+                .landing(Some((&[], &local))),
+            DetailRefreshLanding::Catalog(current.row_id(&[], &local).unwrap()),
+        );
+    }
+
+    #[test]
+    fn refresh_never_rebinds_removed_duplicate_replaced_or_incomplete_catalog() {
+        let target = plugin("Same name", "1.0");
+        let other = plugin("Different", "1.0");
+        let mut local = Inventory { plugins: vec![target.clone(), other.clone()], ..Default::default() };
+        let before = vec![entry(&target), entry(&other)];
+        let identity = RefreshPlugin::capture(&before, &local, Selection::Loader(0)).unwrap();
+        let duplicate = plugin("Same name", "9.0");
+        assert_eq!(identity.resolve(&[entry(&duplicate), entry(&target)], &local), None);
+        assert!(RefreshPlugin::capture(&[entry(&target), entry(&target)], &local, Selection::Loader(0)).is_none());
+        assert_eq!(identity.resolve(&[entry(&other)], &local), None); // Same on disk, different source.
+        local.plugins.push(duplicate);
+        assert_eq!(identity.resolve(&before, &local), None);
+        let _ = local.plugins.pop();
+        local.plugins[0].root = true;
+        assert_eq!(identity.resolve(&before, &local), None);
+        local.plugins[0] = target.clone();
+        local.plugins[0].api_version = Some(3);
+        assert_eq!(identity.resolve(&before, &local), None);
+        local.plugins[0] = plugin("Same name", "2.0");
+        assert_eq!(identity.resolve(&[entry(&local.plugins[0])], &local), None);
+        local.plugins[0] = target;
+        local.truncated = true;
+        assert_eq!(identity.resolve(&before, &local), None);
+        local.truncated = false;
+        local.plugins.remove(0);
+        assert_eq!(
+            DetailRefresh { plugin: Some(identity), stay_in_detail: true }
+                .landing(Some((&[entry(&other)], &local))),
+            DetailRefreshLanding::Catalog(controls::list_refresh_id()),
+        );
+    }
+
+    #[test]
+    fn pending_back_never_reopens_detail_and_restores_catalog_scroll_and_focus() {
+        let local = Inventory { plugins: vec![plugin("Exact target", "1.0")], ..Default::default() };
+        let entries = [entry(&local.plugins[0])];
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        let row_id = Selection::Loader(0).row_id(&entries, &local).unwrap();
+        let mut original = SectionState::default();
+        original.scroll.pos = 144.0;
+        original.scroll.target = 220.0;
+        original.steam_manual_row = Some(qa_id("other-card"));
+        original.focus.by_pointer = true;
+        page.list = Some(original);
+        page.detail_refresh = Some(DetailRefresh {
+            plugin: RefreshPlugin::capture(&entries, &local, Selection::Loader(0)),
+            stay_in_detail: true,
+        });
+
+        // Both the handheld B and the header hit call this same Back path.
+        assert!(page.back(&mut section));
+        assert!(page.is_open());
+        assert!(page.list.is_some());
+        assert!(page.selected.is_none());
+        assert_eq!(section.focus.current, Some(qa_id(BACK)));
+        let landing = page.detail_refresh.take().unwrap().landing(Some((&entries, &local)));
+        assert_eq!(landing, DetailRefreshLanding::Catalog(row_id));
+        let DetailRefreshLanding::Catalog(id) = landing else { unreachable!() };
+        page.refresh_catalog_return = Some(id);
+        assert!(page.back(&mut section));
+        assert!(page.is_open() && page.selected.is_none() && page.list.is_none());
+        assert_eq!(section.focus.current, Some(row_id));
+        assert!(!section.focus.by_pointer && section.steam_manual_row.is_none());
+        assert_eq!(section.scroll.pos, 144.0);
+        assert_eq!(section.scroll.target, 144.0);
+        assert!(page.review.is_none() && page.stage_review.is_none() && page.zip_picker.is_none());
+        assert!(!page.has_in_flight());
+        // The protected/double paint may register geometry but cannot spend
+        // the fence before either pointer or A can be accepted.
+        assert!(page.main_input_blocked(true, 40, true));
+        assert!(page.main_input_blocked(false, 40, false));
+        assert!(page.main_input_blocked(false, 41, true));
+        assert!(page.main_input_blocked(false, 41, true));
+        assert!(page.main_input_blocked(false, 41, false));
+        assert!(!page.main_input_blocked(false, 42, true));
+    }
+
+    #[test]
+    fn refresh_failure_and_owner_change_retire_the_old_detail() {
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.grants.sync_owner(Some(10));
+        assert_eq!(
+            DetailRefresh { plugin: None, stay_in_detail: true }.landing(None),
+            DetailRefreshLanding::Catalog(controls::list_refresh_id()),
+        );
+        page.detail_refresh = Some(DetailRefresh { plugin: None, stay_in_detail: true });
+        page.list = Some(SectionState::default());
+        assert_eq!(page.prepare_frame(Some(20), true, true, true), FrameAction::FocusBack);
+        assert!(page.detail_refresh.is_none() && page.list.is_none() && page.selected.is_none());
+    }
+}
 
 #[cfg(test)]
 mod stage_receipt_tests {

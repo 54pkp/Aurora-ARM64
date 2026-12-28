@@ -22,6 +22,33 @@ struct Service(u64);
 struct Ticket { scope: Scope, request: u64, service: Service }
 
 #[derive(Default)]
+struct Presentation {
+    visible_frame: Option<u64>,
+    armed_frame: Option<u64>,
+    activated_frame: Option<u64>,
+}
+
+impl Presentation {
+    fn observe(&mut self, frame: u64, visible: bool, activated: bool, neutral: bool) {
+        // A frame in which this row was not actually painted must not
+        // carry the prior review across an obscured or skipped pass.
+        if !visible || self.visible_frame.is_some_and(|last|
+            last != frame && last.checked_add(1) != Some(frame)) {
+            *self = Self::default();
+        }
+        if !visible { return; }
+        self.visible_frame = Some(frame);
+        self.activated_frame = activated.then_some(frame);
+        if !activated && neutral { self.armed_frame = Some(frame); }
+    }
+
+    fn authorizes(&self, frame: u64) -> bool {
+        self.visible_frame == Some(frame) && self.activated_frame == Some(frame)
+            && self.armed_frame.is_some_and(|armed| frame > armed)
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Flow {
     account: Option<(u64, u64)>,
     scope: Option<Scope>,
@@ -29,7 +56,7 @@ pub(super) struct Flow {
     draft: String,
     request: Option<Ticket>,
     receipt: Option<String>,
-    presented: Option<u64>,
+    presentation: Presentation,
     editor: Option<Editor>,
     retired_editor: bool,
     pub tour: Option<u8>,
@@ -49,7 +76,7 @@ impl Flow {
     pub(super) fn leave(&mut self) {
         self.retired_editor |= self.editor.take().is_some();
         self.request = None;
-        self.presented = None;
+        self.presentation = Presentation::default();
         self.receipt = None;
         self.stage = Stage::Home;
         self.tour = None;
@@ -59,14 +86,17 @@ impl Flow {
     pub(super) fn owner(&self) -> Option<(u64, u64)> { self.account }
     pub(super) fn restore_draft(&mut self, draft: String) { self.commit_draft(draft); }
     pub(super) fn draft(&self) -> &str { &self.draft }
-    pub(super) fn receipt(&self) -> Option<&str> { self.receipt.as_deref() }
+    pub(super) fn receipt(&self) -> Option<&str> {
+        (self.stage == Stage::Accepted && self.scope.is_some()).then_some(())?;
+        self.receipt.as_deref()
+    }
     pub(super) fn open(&mut self) -> bool {
         if self.scope.is_none() || self.stage != Stage::Home { return false; }
         self.stage = Stage::Editing; true
     }
     pub(super) fn edit_from_review(&mut self) {
         if matches!(self.stage, Stage::Review | Stage::Confirm | Stage::Failed) {
-            self.stage = Stage::Editing; self.presented = None;
+            self.stage = Stage::Editing; self.presentation = Presentation::default();
         }
     }
     pub(super) fn edit(&mut self, frame: u64) {
@@ -85,24 +115,23 @@ impl Flow {
             return false;
         }
         self.stage = Stage::Review;
-        self.presented = None;
+        self.presentation = Presentation::default();
         true
     }
     pub(super) fn presented(&mut self, frame: u64, visible: bool, activated: bool, neutral: bool) {
         if !matches!(self.stage, Stage::Review | Stage::Confirm) { return; }
-        if !visible { self.presented = None; }
-        else if !activated && neutral { self.presented = Some(frame); }
+        self.presentation.observe(frame, visible, activated, neutral);
     }
     pub(super) fn confirm(&mut self, frame: u64) -> bool {
-        if self.stage != Stage::Review || self.scope.is_none() || !self.presented.is_some_and(|f| frame > f) { return false; }
+        if self.stage != Stage::Review || self.scope.is_none() || !self.presentation.authorizes(frame) { return false; }
         self.stage = Stage::Confirm;
-        self.presented = None;
+        self.presentation = Presentation::default();
         true
     }
     fn begin_send(&mut self, frame: u64, service: Option<Service>) -> Option<Ticket> {
-        if self.stage != Stage::Confirm || !self.presented.is_some_and(|f| frame > f) { return None; }
+        if self.stage != Stage::Confirm || !self.presentation.authorizes(frame) { return None; }
         let scope = self.scope?;
-        self.presented = None;
+        self.presentation = Presentation::default();
         let Some(service) = service else { self.stage = Stage::Failed; return None; };
         let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
         if request == 0 { self.stage = Stage::Failed; return None; }
@@ -132,11 +161,14 @@ impl Flow {
             Stage::Review => self.stage = Stage::Editing,
             _ => { self.stage = Stage::Home; self.request = None; self.receipt = None; }
         }
-        self.presented = None;
+        self.presentation = Presentation::default();
         true
     }
     pub(super) fn retry(&mut self) {
-        if self.stage == Stage::Failed { self.stage = Stage::Review; self.presented = None; }
+        if self.stage == Stage::Failed && self.scope.is_some() {
+            self.stage = Stage::Review;
+            self.presentation = Presentation::default();
+        }
     }
     pub(super) fn owns_input(&self) -> bool { self.editor.is_some() || self.retired_editor }
     pub(super) fn editor_open(&self) -> bool { self.editor.is_some() }
@@ -145,30 +177,22 @@ impl Flow {
     }
     pub(super) fn editor_press(&mut self, p: Press, from_keys: bool) {
         if let Some(editor) = &mut self.editor && !from_keys {
-            if matches!(p, Press::B | Press::ToggleOsk) { editor.cancel = true; editor.input = Default::default(); }
-            else if !editor.cancel && editor.painted { editor.input.handle_press(p, false); }
+            if matches!(p, Press::B | Press::ToggleOsk) {
+                editor.cancel = true;
+                editor.input = Default::default();
+            } else if !editor.cancel && editor.first_paint.is_some() {
+                editor.input.handle_press(p, false);
+            }
         }
     }
     pub(super) fn capture_text(&mut self, ctx: &Context, valid: bool) {
         if !valid { self.cancel_editor(); }
         if !self.owns_input() { return; }
-        let captured = ctx.input_mut(|i| {
-            let mut out = Vec::new();
-            i.events.retain(|event| {
-                match event {
-                    Event::Key { key: Key::F1 | Key::F2 | Key::Home, modifiers, .. } if modifiers.is_none() => return true,
-                    Event::Ime(ImeEvent::Commit(text)) => out.push(Event::Text(text.clone())),
-                    Event::Key { .. } | Event::Text(_) | Event::Paste(_) => out.push(event.clone()),
-                    Event::Ime(_) | Event::Copy | Event::Cut => {}
-                    _ => return true,
-                }
-                false
-            });
-            out
-        });
-        if let Some(e) = &mut self.editor {
-            e.cancel |= captured.iter().any(osk::draft_escape_edge);
-            e.events.extend(captured);
+        let frame = ctx.cumulative_frame_nr();
+        let allowed = self.editor.as_ref().is_some_and(|e| e.accepts_edit(frame));
+        let captured = ctx.input_mut(|i| take_report_text(&mut i.events, allowed));
+        if let Some(editor) = &mut self.editor {
+            editor.capture(frame, captured);
         }
     }
     pub(super) fn draw_editor(&mut self, ui: &Ui, screen: Rect, s: f32, theme: &ui::Theme, now: f64, valid: bool) {
@@ -186,13 +210,42 @@ impl Flow {
     }
 }
 
+// This sink still owns physical input on the opening/retiring pass. Drop it
+// there instead of banking it for a keyboard which has not painted yet.
+fn take_report_text(events: &mut Vec<Event>, allowed: bool) -> Vec<Event> {
+    let mut captured = Vec::new();
+    events.retain(|event| {
+        match event {
+            Event::Key { key: Key::F1 | Key::F2 | Key::Home, pressed, repeat, modifiers, .. }
+                if modifiers.is_none() => return !*pressed || !*repeat,
+            Event::Ime(ImeEvent::Commit(text)) => {
+                if allowed { captured.push(Event::Text(text.clone())); }
+            }
+            Event::Key { .. } | Event::Text(_) | Event::Paste(_) => {
+                if allowed { captured.push(event.clone()); }
+            }
+            Event::Ime(_) | Event::Copy | Event::Cut => {}
+            _ => return true,
+        }
+        false
+    });
+    captured
+}
+
+fn fresh_report_enter(event: &Event) -> bool {
+    matches!(event, Event::Key {
+        key: Key::Enter, pressed: true, repeat: false, modifiers, ..
+    } if modifiers.is_none())
+}
+
 struct Editor {
     text: String,
     keyboard: osk::OskState,
     input: osk::OskInput,
     events: Vec<Event>,
+    event_frame: Option<u64>,
     opened: u64,
-    painted: bool,
+    first_paint: Option<u64>,
     cancel: bool,
 }
 impl Editor {
@@ -200,31 +253,71 @@ impl Editor {
         let mut keyboard = osk::OskState::game_draft();
         keyboard.allow_pinyin(i18n::language() == i18n::Lang::SimplifiedChinese);
         keyboard.sync_target(egui::Id::unique(("qam-report-editor", scope.account, scope.login, scope.drawer, scope.visit)), &text);
-        Self { text, keyboard, input: Default::default(), events: Vec::new(), opened: frame, painted: false, cancel: false }
+        Self {
+            text, keyboard, input: Default::default(), events: Vec::new(),
+            event_frame: None, opened: frame, first_paint: None, cancel: false,
+        }
     }
+
+    fn accepts_edit(&self, frame: u64) -> bool {
+        !self.cancel && self.first_paint.is_some_and(|painted| frame > painted)
+    }
+
+    fn capture(&mut self, frame: u64, events: Vec<Event>) {
+        if !self.accepts_edit(frame) || events.is_empty() { return; }
+        if self.event_frame.replace(frame) != Some(frame) {
+            self.events.clear();
+        }
+        self.cancel |= events.iter().any(osk::draft_escape_edge);
+        self.events.extend(events);
+    }
+
+    fn take_events(&mut self, frame: u64) -> Vec<Event> {
+        let events = std::mem::take(&mut self.events);
+        if self.event_frame.take() == Some(frame) && self.accepts_edit(frame) {
+            events
+        } else {
+            Vec::new()
+        }
+    }
+
     fn frame(&mut self, ui: &Ui, screen: Rect, s: f32, theme: &ui::Theme, now: f64) -> Option<bool> {
         if self.cancel { return Some(false); }
-        if ui.ctx().cumulative_frame_nr() <= self.opened { ui.ctx().request_repaint(); return None; }
-        if !self.events.is_empty() {
-            let events = std::mem::take(&mut self.events);
+        let frame = ui.ctx().cumulative_frame_nr();
+        if frame <= self.opened { ui.ctx().request_repaint(); return None; }
+        let mut input = std::mem::take(&mut self.input);
+        if !self.accepts_edit(frame) { input = Default::default(); }
+        let events = self.take_events(frame);
+        if !events.is_empty() {
             let outside = ui.ctx().input_mut(|i| std::mem::replace(&mut i.events, events));
             let before = self.text.clone();
             let caret = self.keyboard.caret;
             let selected = self.keyboard.selected_all;
             let (changed, _) = osk::edit_physical_segment(&mut self.keyboard, &mut self.text, ui.ctx(), false, false, true, false);
-            ui.ctx().input_mut(|i| i.events = outside);
+            // Only forward the current Enter edge if the existing edit path
+            // did not claim it for composition/another text edit this pass.
+            input.rt |= ui.ctx().input_mut(|i| {
+                let enter = i.events.iter().any(fresh_report_enter);
+                i.events = outside;
+                enter
+            });
             if !Flow::valid_text(&self.text) {
                 self.text = before; self.keyboard.caret = caret; self.keyboard.selected_all = selected;
             } else if changed { ui.ctx().request_repaint(); }
         }
-        let input = std::mem::take(&mut self.input);
-        for action in osk::draw_overlay(&mut self.keyboard, ui, theme, s, screen, now, i18n::t!("Done"), input) {
+        let allow_actions = self.accepts_edit(frame);
+        let actions = osk::draw_overlay(&mut self.keyboard, ui, theme, s, screen, now, i18n::t!("Done"), input);
+        // The first draw may see an old pointer release (including on another
+        // pass of the same frame). It is not authority to edit or submit.
+        for action in actions.into_iter().filter(|_| allow_actions) {
             let result = osk::apply_overlay_action(&mut self.keyboard, &mut self.text, action, Some(LIMIT), false);
             if result.hide { return Some(false); }
             if result.submitted { return Some(true); }
             if result.changed { ui.ctx().request_repaint(); }
         }
-        self.painted = true;
+        if !ui.is_sizing_pass() && !ui.ctx().will_discard() {
+            self.first_paint.get_or_insert(frame);
+        }
         None
     }
 }
@@ -237,9 +330,58 @@ mod tests {
         assert!(flow.review());
         flow.presented(at, true, false, true);
         assert!(!flow.confirm(at));
+        flow.presented(at+1, true, true, false);
         assert!(flow.confirm(at+1));
         flow.presented(at+2, true, false, true);
+        flow.presented(at+3, true, true, false);
     }
+    fn key(key: Key, repeat: bool) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn w39_report_shields_first_and_retiring_pass_without_eating_fresh_system_edges() {
+        let mut raw = vec![
+            Event::Paste("old surface".into()),
+            Event::Ime(ImeEvent::Commit("old preedit".into())),
+            key(Key::Enter, false),
+            key(Key::F2, true),
+            key(Key::F2, false),
+            key(Key::Home, false),
+            key(Key::F1, false),
+        ];
+        assert!(take_report_text(&mut raw, false).is_empty());
+        assert_eq!(raw, [key(Key::F2, false), key(Key::Home, false), key(Key::F1, false)]);
+        let mut f = Flow::default();
+        f.observe(Some(scope()), true);
+        assert!(f.open());
+        f.edit(10);
+        assert!(f.owns_input());
+        f.cancel_editor();
+        assert!(f.owns_input() && !f.editor_open());
+    }
+
+    #[test]
+    fn w39_report_same_frame_owner_only_and_enter_has_no_repeat_authority() {
+        let mut editor = Editor::new(scope(), String::new(), 10);
+        editor.capture(10, vec![Event::Text("previous focus".into())]);
+        editor.first_paint = Some(11);
+        editor.capture(11, vec![Event::Paste("same paint".into())]);
+        assert!(editor.take_events(11).is_empty());
+        editor.capture(12, vec![Event::Text("missed pass".into())]);
+        assert!(editor.take_events(13).is_empty());
+        let mut raw = vec![key(Key::Enter, true), Event::Ime(ImeEvent::Commit("local".into()))];
+        editor.capture(14, take_report_text(&mut raw, true));
+        let pending = editor.take_events(14);
+        assert_eq!(pending, [key(Key::Enter, true), Event::Text("local".into())]);
+        assert!(!pending.iter().any(fresh_report_enter));
+        assert!(fresh_report_enter(&key(Key::Enter, false)));
+        assert!(editor.take_events(14).is_empty());
+        editor.capture(15, vec![key(Key::Escape, false), key(Key::Enter, false)]);
+        assert!(editor.cancel);
+        assert!(editor.take_events(15).is_empty(), "Back wins over a same-frame confirmation");
+    }
+
     #[test]
     fn w13_report_unconfigured_fails_without_send_and_retains_draft() {
         let mut f = Flow::default();
@@ -268,8 +410,10 @@ mod tests {
         assert_eq!(f.stage, Stage::Failed);
         f.retry();
         f.presented(5, true, false, true);
+        f.presented(6, true, true, false);
         assert!(f.confirm(6));
         f.presented(7, true, false, true);
+        f.presented(8, true, true, false);
         let new = f.begin_send(8, Some(Service(8))).unwrap();
         assert_ne!(old, new);
         assert!(!f.terminal(old, Ok("stale".into())));
@@ -283,6 +427,30 @@ mod tests {
         assert!(f.draft().is_empty());
     }
     #[test]
+    fn w37_report_cannot_confirm_from_skipped_paint_or_new_visit() {
+        let mut f = Flow::default();
+        let a = scope();
+        f.observe(Some(a), true);
+        assert!(f.open()); f.commit_draft("Fixture".into()); assert!(f.review());
+        f.presented(1, true, false, true);
+        f.presented(3, true, true, false); // skipped visible frame
+        assert!(!f.confirm(3));
+        f.presented(4, true, false, true);
+        assert!(!f.confirm(5)); // no current handler/visible row
+        f.presented(5, true, false, false); // holds are allowed across visible frames
+        f.presented(6, true, true, false);
+        assert!(f.confirm(6));
+        f.presented(7, true, false, true);
+        f.presented(8, false, true, false);
+        assert!(f.begin_send(8, Some(Service(8))).is_none());
+        f.observe(Some(Scope { visit: a.visit + 1, ..a }), true);
+        assert!(f.begin_send(8, Some(Service(8))).is_none());
+        assert_eq!(f.stage, Stage::Home);
+        assert_eq!(f.draft(), "Fixture");
+        assert!(f.receipt().is_none());
+    }
+
+    #[test]
     fn w13_report_cropped_or_same_frame_confirmation_is_not_authority() {
         let mut f = Flow::default();
         f.observe(Some(scope()), true);
@@ -291,6 +459,7 @@ mod tests {
         f.presented(2, false, false, true);
         assert!(!f.confirm(3));
         f.presented(4, true, false, true);
+        f.presented(5, true, true, false);
         assert!(f.confirm(5));
         f.presented(5, true, true, true);
         assert!(f.begin_send(5, Some(Service(1))).is_none());

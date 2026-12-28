@@ -9,9 +9,12 @@ use super::super::super::{
     input::Press,
     paint,
     steam_skin::{SpMetrics, SpPalette, SpTypography},
-    steam_skin_panels::{SteamSkinPalette, paint_qam_focused_surface},
+    steam_skin_panels::{SteamSkinPalette, paint_qam_field_surface, paint_qam_focused_surface},
 };
-use super::panel_paint::{BatterySummary, QamPalette, paint_battery_summary};
+use super::panel_paint::{
+    BatterySummary, PERFORMANCE_MODE_ROW_HEIGHT_CSS, PerformanceToggleColumns, QamPalette,
+    SECTION_GAP_CSS, paint_battery_summary, performance_toggle_columns,
+};
 use super::super::primitives;
 
 #[derive(Debug)]
@@ -183,7 +186,9 @@ pub(crate) fn draw_battery_hero(
 
 /// Keep the allocated layout row and its outer breathing space separate
 /// from the actual mode-switch face (reference: a 40-point button).
-pub(crate) const VIEW_MODE_ROW_HEIGHT: f32 = 48.0;
+pub(crate) const VIEW_MODE_ROW_HEIGHT: f32 = PERFORMANCE_MODE_ROW_HEIGHT_CSS;
+/// Layout space before the advanced section, shared with the QAM reference painter.
+pub(crate) const PERFORMANCE_SETTINGS_SECTION_GAP: f32 = SECTION_GAP_CSS;
 const VIEW_MODE_FACE_HEIGHT: f32 = 40.0;
 
 /// The same rect is used for focus, pointer/touch clipping and painting.
@@ -207,6 +212,215 @@ pub(crate) fn draw_view_mode_button(ui: &Ui, face: Rect, clip: Rect, scale: f32,
     let ink = if focused { egui::Color32::from_rgb(23, 27, 32) } else { SpPalette::HIGH_EMPHASIS };
     paint::line(&p, face.center(), Align2::CENTER_CENTER, label,
         w::font_medium(SpTypography::FIELD_LABEL * s), ink, (face.width() - 12.0 * s).max(1.0));
+}
+
+/// A disabled Performance field measured before the live drawer allocates its
+/// row. Both lines are passive; this painter creates no focus/hit target and
+/// never interprets a missing readback as Off.
+pub(crate) struct DisabledToggleRow {
+    scale: f32,
+    columns: PerformanceToggleColumns,
+    label: std::sync::Arc<egui::Galley>,
+    reason: std::sync::Arc<egui::Galley>,
+    label_y: f32,
+    reason_y: f32,
+    control_y: f32,
+    height: f32,
+}
+
+fn wrap_performance_field(
+    p: &Painter,
+    text: &str,
+    font: egui::FontId,
+    ink: Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width.max(1.0);
+    // Retain normal word wrapping; only split an oversized unbroken label.
+    job.wrap.break_anywhere = text.split_whitespace().any(|word| {
+        paint::text_width(p, word, font.clone()) > job.wrap.max_width
+    });
+    job.append(text, 0.0, egui::text::TextFormat { font_id: font, color: ink, ..Default::default() });
+    p.layout_job(job)
+}
+
+impl DisabledToggleRow {
+    pub(crate) fn measure(p: &Painter, field_width: f32, scale: f32, icon: &str, label: &str, reason: &str) -> Self {
+        let scale = primitives::sanitize_scale(scale);
+        let palette = SteamSkinPalette::steam_deck_dark();
+        let columns = performance_toggle_columns(field_width, scale, !icon.is_empty());
+        let width = columns.text.span();
+        let contrast = p.ctx().data(|d| {
+            d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+        });
+        let label_font = if contrast { w::font_semibold(16.0 * scale) } else { w::font(16.0 * scale) };
+        let label_ink = if contrast { palette.text_primary } else { SpPalette::FIELD_LABEL };
+        let line_height = p.fonts_mut(|fonts| fonts.row_height(&label_font));
+        let label = wrap_performance_field(p, label, label_font, label_ink, width);
+        let reason = wrap_performance_field(p, reason, w::font_medium(12.0 * scale), palette.text_secondary, width);
+        // The leading glyph/switch are aligned with the first line, never
+        // centered on the total height of a wrapped explanation.
+        let padding = 8.0 * scale;
+        let control_height = line_height.max(SpMetrics::TOGGLE_HEIGHT * scale);
+        let control_y = padding + control_height * 0.5;
+        let label_y = control_y - line_height * 0.5;
+        let reason_y = (label_y + label.size().y).max(padding + control_height) + 4.0 * scale;
+        let height = ((reason_y + reason.size().y + padding) / scale).ceil().max(48.0);
+        Self { scale, columns, label, reason, label_y, reason_y, control_y, height }
+    }
+
+    /// Logical/CSS height for DrawerRows allocation, not physical pixel height.
+    pub(crate) fn height(&self) -> f32 {
+        self.height
+    }
+
+    pub(crate) fn paint(&self, painter: &Painter, rect: Rect, icon: &str, selected: Option<bool>, opacity: f32) {
+        let visible = rect.intersect(painter.clip_rect());
+        if !primitives::rect_is_finite(rect) || !visible.is_positive() {
+            return;
+        }
+        let s = self.scale;
+        let p = painter.with_clip_rect(visible);
+        let mut dim = p.clone();
+        dim.set_opacity(opacity * 0.55);
+        let palette = SteamSkinPalette::steam_deck_dark();
+        paint_qam_field_surface(&p, rect, false, s);
+        if let Some(glyph) = self.columns.icon {
+            let slot = Rect::from_min_max(
+                pos2(rect.left() + glyph.min, rect.top()),
+                pos2(rect.left() + glyph.max, rect.bottom()),
+            ).intersect(visible);
+            if slot.is_positive() {
+                dim.with_clip_rect(slot).text(pos2(rect.left() + glyph.center(), rect.top() + self.control_y),
+                    Align2::CENTER_CENTER, icon, w::font(20.0 * s), palette.text_secondary);
+            }
+        }
+        let text = self.columns.text;
+        let x = rect.left() + text.min;
+        let text_clip = Rect::from_min_max(pos2(x, rect.top()), pos2(rect.left() + text.max, rect.bottom()))
+            .intersect(visible);
+        if text_clip.is_positive() {
+            dim.with_clip_rect(text_clip).galley(pos2(x, rect.top() + self.label_y), self.label.clone(), palette.text_primary);
+            p.with_clip_rect(text_clip).galley(pos2(x, rect.top() + self.reason_y), self.reason.clone(), palette.text_secondary);
+        }
+        let switch = self.columns.switch;
+        if switch.span() > 0.0 {
+            let pill_height = (SpMetrics::TOGGLE_HEIGHT * s).min(switch.span() * SpMetrics::TOGGLE_HEIGHT / SpMetrics::TOGGLE_WIDTH);
+            let cy = rect.top() + self.control_y;
+            let pill = Rect::from_min_max(
+                pos2(rect.left() + switch.min, cy - pill_height * 0.5),
+                pos2(rect.left() + switch.max, cy + pill_height * 0.5),
+            );
+            let clip = visible.intersect(pill);
+            if clip.is_positive() {
+                let pill_painter = dim.with_clip_rect(clip);
+                if let Some(on) = selected {
+                    let pill_scale = s.min(switch.span() / SpMetrics::TOGGLE_WIDTH);
+                    primitives::sp_toggle(&pill_painter, pill, on, false, if on { 1.0 } else { 0.0 }, pill_scale);
+                } else {
+                    pill_painter.rect_filled(pill, pill_height * 0.5, palette.text_secondary.gamma_multiply(0.35));
+                }
+            }
+        }
+    }
+}
+
+/// Performance overlay level uses a compact leading band inside its existing
+/// row. Return the *real* travel range so the host's existing touch/step gate
+/// tests the newly painted centers rather than the legacy lower rail.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_hud_overlay_slider(
+    p: &Painter,
+    rect: Rect,
+    label: &str,
+    value: &str,
+    fraction: f32,
+    ticks: &[&str; 5],
+    focused: bool,
+    scale: f32,
+    motion: Option<primitives::SpSliderFocus>,
+) -> Rect {
+    let visible = rect.intersect(p.clip_rect());
+    if !primitives::rect_is_finite(rect) || !visible.is_positive() {
+        return Rect::NOTHING;
+    }
+    let s = primitives::sanitize_scale(scale);
+    let p = p.with_clip_rect(visible);
+    let palette = SteamSkinPalette::steam_deck_dark();
+    let contrast = p.ctx().data(|d| {
+        d.get_temp::<bool>(egui::Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
+    });
+    let idle = !focused && !contrast;
+    let ink = if idle { SpPalette::FIELD_LABEL } else { palette.text_primary };
+    let value_ink = if focused { palette.text_primary } else { palette.text_secondary };
+    let title_font = w::font(16.0 * s);
+    let value_font = w::font_medium(15.0 * s);
+    let title_height = p.fonts_mut(|fonts| fonts.row_height(&title_font).max(fonts.row_height(&value_font)));
+    let pad = (16.0 * s).min(rect.width() * 0.16);
+    let inner = rect.width() - 2.0 * pad;
+    let aside = if value.is_empty() { 0.0 } else {
+        (paint::text_width(&p, value, value_font.clone()) + 8.0 * s).min(inner * 0.52)
+    };
+    let title_y = rect.top() + (12.0 * s).max(title_height * 0.5);
+    let label_right = rect.right() - pad - aside;
+    let title_clip = Rect::from_min_max(
+        pos2(rect.left() + pad, rect.top()), pos2(label_right, title_y + title_height * 0.5),
+    ).intersect(visible);
+    paint_qam_field_surface(&p, rect, focused, s);
+    if title_clip.is_positive() {
+        paint::line(&p.with_clip_rect(title_clip), pos2(rect.left() + pad, title_y),
+            Align2::LEFT_CENTER, label, title_font, ink, title_clip.width());
+    }
+    if aside > 0.0 {
+        let value_clip = Rect::from_min_max(
+            pos2(label_right, rect.top()), pos2(rect.right() - pad, title_y + title_height * 0.5),
+        ).intersect(visible);
+        if value_clip.is_positive() {
+            // Retain right alignment and isolate it from the localized title.
+            p.with_clip_rect(value_clip).text(pos2(rect.right() - pad, title_y),
+                Align2::RIGHT_CENTER, value, value_font, value_ink);
+        }
+    }
+
+    // Keep the existing horizontal full/compact rail, true knob size and
+    // ToggleMotion-independent focus-pop animation. Only the Y lanes change.
+    let slider_s = s.max((rect.width() / 300.0).min(s * 1.3).min(4.0));
+    let tick_visible = rect.width() >= 180.0 * s;
+    let full_rail = tick_visible && rect.width() >= (320.0 * s).max(356.0);
+    let (pad_left, pad_right) = if full_rail { (14.0 * slider_s, 10.0 * slider_s) } else { (pad, pad) };
+    let width = rect.width() - pad_left - pad_right;
+    let track_height = (SpMetrics::SLIDER_TRACK_HEIGHT * slider_s).max(4.0);
+    let knob_radius = (0.5 * SpMetrics::SLIDER_HANDLE_DIAMETER * slider_s).min(width * 0.5);
+    let track_clip_top = title_y + title_height * 0.5 + 2.0 * s;
+    let rail_y = (rect.top() + 39.0 * s).max(track_clip_top + knob_radius);
+    let font = w::font_bold(10.0 * if full_rail { slider_s } else { s });
+    let tick_height = p.fonts_mut(|fonts| fonts.row_height(&font));
+    let tick_y = rail_y + knob_radius + 2.0 * s;
+    if width <= 0.0 || rail_y + knob_radius > rect.bottom() {
+        return Rect::NOTHING;
+    }
+    let rail = Rect::from_min_size(
+        pos2(rect.left() + pad_left, rail_y - track_height * 0.5), egui::vec2(width, track_height),
+    );
+    // Clip transient focus-pop to the rail band, not into the title band.
+    let track_clip = Rect::from_min_max(pos2(rect.left(), track_clip_top), rect.right_bottom())
+        .intersect(visible);
+    let rail_painter = p.with_clip_rect(track_clip);
+    let travel = primitives::paint_sp_slider_control(
+        &rail_painter, rail, fraction, (tick_visible && !full_rail).then_some(5), focused, false,
+        slider_s, full_rail, motion,
+    );
+    if tick_visible && travel.width() > 0.0 && tick_y + tick_height < rect.bottom() {
+        let notch_ink = if idle { Color32::from_rgb(150, 150, 150) } else { palette.text_secondary };
+        let step = travel.width() / 4.0;
+        let width = (step * 0.85).min(48.0 * s).max(1.0);
+        for (i, text) in ticks.iter().enumerate() {
+            paint::line(&p, pos2(travel.left() + i as f32 * step, tick_y), Align2::CENTER_TOP,
+                text, font.clone(), notch_ink, width);
+        }
+    }
+    travel
 }
 
 /// Reserve a right-side passive information badge before laying out the
@@ -450,6 +664,78 @@ mod tests {
     use egui::{Id, Pos2, Shape, vec2};
 
     use super::*;
+
+    #[test]
+    fn w40_performance_unavailable_reason_wraps_under_label_not_glyph_or_toggle() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 700.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+                let compact = DisabledToggleRow::measure(ui.painter(), 110.0 * scale, scale, "i",
+                    "半速率着色", "请启动支持该功能的游戏后重试；当前游戏没有可用的性能控制".repeat(2).as_str());
+                let wide = DisabledToggleRow::measure(ui.painter(), 280.0 * scale, scale, "i",
+                    "半速率着色", "请启动支持该功能的游戏后重试；当前游戏没有可用的性能控制".repeat(2).as_str());
+                let columns = wide.columns;
+                let glyph = columns.icon.expect("wide lane retains glyph");
+                assert!(glyph.max < columns.text.min && columns.text.max < columns.switch.min);
+                assert!(compact.columns.icon.is_none());
+                for row in [&compact, &wide] {
+                    assert!(row.reason.rows.len() > 1);
+                    assert!(row.reason_y >= row.label_y + row.label.size().y);
+                    assert!(row.reason_y + row.reason.size().y < row.height() * scale);
+                }
+                assert!(compact.height() > wide.height());
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w40_overlay_slider_keeps_five_real_travel_centers_inside_raised_visible_rail() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 720.0));
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            for s in [1.0_f32, 1.25, 1.42, 1.5] {
+                for width in [128.0, 280.0, 380.0] {
+                    let row = Rect::from_min_size(pos2(80.0, 60.0), vec2(width * s, 76.0 * s));
+                    let ticks = ["Off", "1", "2", "3", "4"];
+                    let track = paint_hud_overlay_slider(ui.painter(), row, "Overlay level", "Off",
+                        0.0, &ticks, false, s, None);
+                    assert!(row.contains_rect(track) && track.is_positive());
+                    assert!(track.center().y < row.top() + 46.0 * s,
+                        "live HUD rail should no longer sink to the old row-bottom anchor");
+                    for i in 0..5 {
+                        let x = track.left() + track.width() * i as f32 / 4.0;
+                        assert!(row.contains(pos2(x, track.center().y)));
+                    }
+                    let hidden = ui.painter().with_clip_rect(row.translate(vec2(0.0, 100.0 * s)));
+                    assert_eq!(paint_hud_overlay_slider(&hidden, row, "Overlay level", "Off",
+                        0.0, &ticks, false, s, None), Rect::NOTHING);
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w40_performance_unavailable_columns_and_mode_allocation_stay_separate() {
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            for units in [0.0, 24.0, 80.0, 110.0, 144.0, 240.0, 300.0] {
+                let width = units * scale;
+                let c = performance_toggle_columns(width, scale, true);
+                assert!(c.text.min >= 0.0 && c.text.max <= c.switch.min);
+                assert!(c.switch.max <= width);
+                assert!(c.icon.is_none_or(|icon| icon.max < c.text.min));
+            }
+            let row = Rect::from_min_size(Pos2::ZERO, vec2(240.0 * scale, VIEW_MODE_ROW_HEIGHT * scale));
+            let face = view_mode_button_face(row, scale).unwrap();
+            assert!((face.top() - 10.0 * scale).abs() < 0.001);
+            assert!((row.bottom() - face.bottom() - 10.0 * scale).abs() < 0.001);
+            assert_eq!(PERFORMANCE_SETTINGS_SECTION_GAP, 24.0);
+        }
+    }
 
     #[test]
     fn w17_mode_switch_face_excludes_layout_margins_at_all_scales() {
