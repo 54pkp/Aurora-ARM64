@@ -35,16 +35,24 @@ fn connected_family(state: &State) -> Option<family::FamilyGuardScope> {
 struct FamilyProjection {
     status: AppFamilyStatus,
     scope: Option<family::FamilyGuardScope>,
+    display_fresh: bool,
 }
 
 impl FamilyProjection {
-    fn current_report(&self) -> bool {
+    // The reducer deliberately retains negative launch evidence beyond the
+    // display lifetime. Keep it for remedies, never for present-tense names,
+    // availability counts or claims that a member is still playing.
+    fn scoped_report(&self) -> bool {
         self.scope.is_some() && match &self.status.availability {
             Availability::Available { free_copies, total_copies } =>
                 *free_copies > 0 && *free_copies <= *total_copies,
             Availability::Conflict(_) => true,
             _ => false,
         }
+    }
+
+    fn current_report(&self) -> bool {
+        self.display_fresh && self.scoped_report()
     }
 
     fn copy_access_scope(&self) -> Option<family::FamilyGuardScope> {
@@ -56,8 +64,24 @@ impl FamilyProjection {
     }
 }
 
+fn display_remaining(state: &State, app: AppId) -> Option<std::time::Duration> {
+    connected_family(state)?;
+    family::copy_occupancy_with_lifetime(state, app).map(|(_, remaining)| remaining)
+}
+
 fn projection(state: &State, app: AppId) -> FamilyProjection {
-    FamilyProjection { status: family::inspect(state, app), scope: connected_family(state) }
+    FamilyProjection {
+        status: family::inspect(state, app),
+        scope: connected_family(state),
+        display_fresh: display_remaining(state, app).is_some(),
+    }
+}
+
+// Schedule the visible header even while the Properties panel is collapsed.
+pub(super) fn request_family_display_repaint(ctx: &egui::Context, state: &State, app: AppId) {
+    if let Some(remaining) = display_remaining(state, app) {
+        ctx.request_repaint_after(remaining);
+    }
 }
 
 pub(super) fn copy_access_scope(state: &State, app: AppId) -> Option<family::FamilyGuardScope> {
@@ -92,13 +116,22 @@ pub(super) struct ConflictNotice {
 }
 
 pub(super) fn borrowed_badge(state: &State, app: AppId) -> Option<BorrowedBadge> {
-    let view = projection(state, app);
+    project_borrowed_badge(state, &projection(state, app))
+}
+
+fn project_borrowed_badge(state: &State, view: &FamilyProjection) -> Option<BorrowedBadge> {
     let Ownership::Borrowed { lender, owners, .. } = &view.status.ownership else {
         return None;
     };
     let current_report = view.current_report();
-    let busy = current_report && view.status.is_busy();
-    let pill = if busy { t!("In use").to_string() } else { t!("Borrowed").to_string() };
+    let busy = view.scoped_report() && view.status.is_busy();
+    let pill = if view.scoped_report() && !current_report {
+        t!("Copy use not verified").to_string()
+    } else if busy {
+        t!("In use").to_string()
+    } else {
+        t!("Borrowed").to_string()
+    };
     let detail = if current_report {
         match lender {
             Some(owner) if owners.len() > 1 => t!("Borrowed from {member} · {n} copies", member = label(state, *owner), n = owners.len()),
@@ -116,9 +149,17 @@ pub(super) fn conflict_notice(state: &State, app: AppId) -> Option<ConflictNotic
 }
 
 fn project_conflict(state: &State, view: &FamilyProjection) -> Option<ConflictNotice> {
-    if !view.current_report() { return None; }
+    if !view.scoped_report() { return None; }
     let status = &view.status;
     let conflict = status.conflict()?;
+    if !view.current_report() {
+        return Some(ConflictNotice {
+            title: t!("Copy availability unknown").into(),
+            detail: t!("Copy use not verified").into(),
+            // Preserve the existing full-pool warning without naming a holder.
+            blocked: matches!(conflict, LenderConflict::AllCopiesInUse { .. }),
+        });
+    }
     Some(match conflict {
         LenderConflict::AllCopiesInUse { active_players, total_copies, .. } => {
             let title = if *total_copies > 1 {
@@ -150,8 +191,11 @@ fn project_conflict(state: &State, view: &FamilyProjection) -> Option<ConflictNo
 }
 
 pub(super) fn family_note(state: &State, app: AppId) -> String {
+    project_family_note(state, &projection(state, app))
+}
+
+fn project_family_note(state: &State, view: &FamilyProjection) -> String {
     let Some(who) = current(state) else { return String::new() };
-    let view = projection(state, app);
     let current_report = view.current_report();
     let note: String = match view.status.source {
         CopySource::Offline => t!("Family sharing cannot be checked offline.").into(),
@@ -163,8 +207,10 @@ pub(super) fn family_note(state: &State, app: AppId) -> String {
         CopySource::Preferred(id) if current_report => t!("Last reported preferred copy: {member}", member = label(state, id)),
         CopySource::Multiple | CopySource::Sole(_) | CopySource::Preferred(_) => generic_family_source(),
     };
-    if let Some(conflict) = project_conflict(state, &view) {
+    if let Some(conflict) = project_conflict(state, view) {
         format!("{who}\n{note}\n{} · {}", conflict.title, conflict.detail)
+    } else if view.scoped_report() && !current_report {
+        format!("{who}\n{note}\n{}", t!("Copy use not verified"))
     } else {
         format!("{who}\n{note}")
     }
@@ -245,7 +291,12 @@ fn keep_personal_primary_with_unknown(state: &State, app: AppId, view: &FamilyPr
 }
 
 pub(super) fn family_detail(state: &State, app: AppId, recheck: &mut FamilyRecheck) -> Option<FamilyDetail> {
-    let view = projection(state, app);
+    project_family_detail(state, app, recheck, &projection(state, app))
+}
+
+fn project_family_detail(
+    state: &State, app: AppId, recheck: &mut FamilyRecheck, view: &FamilyProjection,
+) -> Option<FamilyDetail> {
     let status = &view.status;
     let personal = viewer(state).and_then(|me| state.player_games.get(&me)).is_some_and(
         |r| r.as_ref().is_ok_and(|games| games.iter().any(|g| g.app_id == app)));
@@ -283,11 +334,20 @@ pub(super) fn family_detail(state: &State, app: AppId, recheck: &mut FamilyReche
             (format!("{} · {}: {free_copies}/{total_copies}", t!("Preferred copy in use"), free_copies_label()), Some(review)),
         Availability::Conflict(LenderConflict::AllCopiesInUse { .. }) if current_report =>
             (t!("All family copies in use").into(), Some(review)),
+        // Even an expired conflict keeps the existing negative remedy; neither
+        // a holder nor the old count may be described as current.
+        Availability::Conflict(_) if view.scoped_report() =>
+            (t!("Copy availability unknown").into(), Some(review)),
+        // This was already an available personal-copy path under the current
+        // scope. Preserve its existing primary without calling the old
+        // report fresh or extending it to a borrowed/ambiguous entitlement.
+        Availability::Available { .. } if view.scoped_report() && confirmed_owned =>
+            (t!("Copy availability unknown").into(), None),
         Availability::Excluded | Availability::NoFamily if needs_family && viewer(state).is_some() && state.online() =>
             (t!("Unavailable").into(), Some(FamilyRemedy::ViewStore)),
         Availability::Offline if needs_family || requires_running_proof =>
             (t!("Family sharing cannot be checked offline.").into(), Some(FamilyRemedy::NoAction)),
-        Availability::Unknown if keep_personal_primary_with_unknown(state, app, &view, remembered) =>
+        Availability::Unknown if keep_personal_primary_with_unknown(state, app, view, remembered) =>
             (t!("Copy availability unknown").into(), None),
         // All other unresolved cases retain the existing conservative gate.
         _ if needs_family || requires_running_proof =>
@@ -345,6 +405,91 @@ mod tests {
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: vec![
             FamilyRunningApp { app_id: 10, playing_members: players },
         ] });
+    }
+
+    #[test]
+    fn w48_stale_sole_report_redacts_member_but_retains_negative_gate() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let mut s = view(|_| {});
+        report(&mut s, vec![FamilyPlayingMember { member: 8, owner: 8 }]);
+        let mut projected = projection(&s, 10);
+        assert!(projected.current_report());
+        assert!(display_remaining(&s, 10).is_some_and(|left| left > std::time::Duration::ZERO));
+        assert!(project_family_note(&s, &projected).contains("#8"));
+        // Simulate only the presentation deadline. Keep the real reducer and
+        // negative gate unchanged, as in the client's dual-clock expiry.
+        projected.display_fresh = false;
+        assert!(projected.scoped_report() && !projected.current_report());
+        let badge = project_borrowed_badge(&s, &projected).unwrap();
+        assert!(badge.busy);
+        assert_eq!(badge.pill, t!("Copy use not verified"));
+        assert_eq!(badge.detail, generic_family_source());
+        let warning = project_conflict(&s, &projected).unwrap();
+        assert!(warning.blocked);
+        assert_eq!(warning.title, t!("Copy availability unknown"));
+        assert!(!project_family_note(&s, &projected).contains("#8"));
+        let detail = project_family_detail(&s, 10, &mut FamilyRecheck::default(), &projected).unwrap();
+        assert!(!detail.source.contains("#8"));
+        assert_eq!(detail.occupancy, t!("Copy availability unknown"));
+        assert_eq!(detail.remedy, Some(FamilyRemedy::NoAction));
+        assert_eq!(family_launch_block(&s, 10), Some(FamilyLaunchBlock::AllCopiesInUse));
+        s.apply(&Event::Link(Link::Offline));
+        assert!(display_remaining(&s, 10).is_none());
+        assert!(!family_note(&s, 10).contains("#8"));
+    }
+
+    #[test]
+    fn w48_stale_preferred_copy_never_displays_lenders_or_spare_counts() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let mut s = view(|f| {
+            f.members.push(FamilyMember { steam_id: 9, role: FamilyRole::Adult, ..Default::default() });
+            f.shared[0].owners = vec![8, 9];
+            f.preferred.push((10, 8));
+        });
+        report(&mut s, vec![FamilyPlayingMember { member: 9, owner: 8 }]);
+        let mut projected = projection(&s, 10);
+        assert!(project_conflict(&s, &projected).unwrap().detail.contains("#9"));
+        projected.display_fresh = false;
+        let note = project_family_note(&s, &projected);
+        assert!(!note.contains("#8") && !note.contains("#9"));
+        let warning = project_conflict(&s, &projected).unwrap();
+        assert_eq!(warning.detail, t!("Copy use not verified"));
+        let detail = project_family_detail(&s, 10, &mut FamilyRecheck::default(), &projected).unwrap();
+        assert_eq!(detail.occupancy, t!("Copy availability unknown"));
+        assert_eq!(detail.remedy, Some(FamilyRemedy::ReviewCopies));
+        assert_eq!(family_launch_block(&s, 10), Some(FamilyLaunchBlock::PreferredLenderBusy));
+
+        report(&mut s, vec![]);
+        let mut stale_idle = projection(&s, 10);
+        assert!(stale_idle.current_report());
+        assert!(project_family_detail(&s, 10, &mut FamilyRecheck::default(), &stale_idle).unwrap().remedy.is_none());
+        stale_idle.display_fresh = false;
+        let detail = project_family_detail(&s, 10, &mut FamilyRecheck::default(), &stale_idle).unwrap();
+        assert_eq!(detail.occupancy, t!("Copy availability unknown"));
+        assert_eq!(detail.remedy, Some(FamilyRemedy::ReviewCopies), "old idle borrowed row grants no UI action");
+        connect(&mut s);
+        assert!(display_remaining(&s, 10).is_none());
+        assert!(!family_note(&s, 10).contains("#8"));
+    }
+
+    #[test]
+    fn w48_stale_personal_available_path_stays_honestly_unknown_not_a_copy_substitution() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let mut s = current_personal_fixture(vec![7, 8]);
+        report(&mut s, vec![FamilyPlayingMember { member: 8, owner: 8 }]);
+        let mut projected = projection(&s, 10);
+        assert!(projected.current_report());
+        projected.display_fresh = false;
+        let detail = project_family_detail(&s, 10, &mut FamilyRecheck::default(), &projected).unwrap();
+        assert!(!detail.needs_family && detail.remedy.is_none());
+        assert_eq!(detail.occupancy, t!("Copy availability unknown"));
+        assert_eq!(family_launch_block(&s, 10), None);
+        report(&mut s, vec![FamilyPlayingMember { member: 8, owner: 7 }]);
+        let mut occupied = projection(&s, 10);
+        occupied.display_fresh = false;
+        let detail = project_family_detail(&s, 10, &mut FamilyRecheck::default(), &occupied).unwrap();
+        assert_eq!(detail.remedy, Some(FamilyRemedy::ReviewCopies));
+        assert_eq!(family_launch_block(&s, 10), Some(FamilyLaunchBlock::PreferredLenderBusy));
     }
 
     #[test]

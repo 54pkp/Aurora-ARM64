@@ -40,7 +40,7 @@ impl CopyInfo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OccupancyRemedy {
-    WaitThenRefresh,
+    WaitForAvailability,
     ReviewUnusedCopy,
 }
 
@@ -92,7 +92,7 @@ impl Catalog {
     fn occupancy_remedy(&self) -> Option<OccupancyRemedy> {
         let pool = self.occupancy.as_ref()?;
         if pool.in_use_by_others() == self.copies.len() {
-            return Some(OccupancyRemedy::WaitThenRefresh);
+            return Some(OccupancyRemedy::WaitForAvailability);
         }
         // Preference is not a way around a busy personal license. Only a
         // borrower with an occupied preference and a proven unused alternative
@@ -600,6 +600,33 @@ fn copy_use_detail(state: &State, book: &Catalog, owner: SteamId) -> String {
     }
 }
 
+struct VisibleCopyReport {
+    repaint_after: Duration,
+    wait_for_sole_borrowed_copy: bool,
+}
+
+// The single-copy readout is independent of the multi-copy preference editor.
+// Its deadline only retires the display; it never releases a launch fence.
+fn visible_copy_report(state: &State, key: Key) -> Option<VisibleCopyReport> {
+    if identity::viewer(state) != Some(key.0) {
+        return None;
+    }
+    family::family_guard_scope(state)
+        .filter(family::FamilyGuardScope::has_connection_identity)?;
+    let (pool, repaint_after) = family::copy_occupancy_with_lifetime(state, key.1)?;
+    let status = family::inspect(state, key.1);
+    let wait_for_sole_borrowed_copy = matches!(status.source, family::CopySource::Sole(lender)
+        if lender != key.0 && status.is_borrowed() && pool.matches_owners(&[lender])
+            && pool.copy_use(lender) == CopyUse::InUse);
+    Some(VisibleCopyReport { repaint_after, wait_for_sole_borrowed_copy })
+}
+
+fn wait_for_copy_note() -> &'static str {
+    // LoadFamily refreshes the catalogue. The live occupancy observation is
+    // supplied separately by Steam's running-app notification.
+    t!("Wait for Steam to update copy availability.")
+}
+
 pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mut f32, left: f32, width: f32) {
     let step = 66.0 * f.s;
     let height = 58.0 * f.s;
@@ -623,10 +650,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         && handoff::focused(ui.ctx());
 
     let scope = identity::copy_access_scope(&f.app.state, key.1);
-    if enabled && scope.is_some()
-        && let Some((_, until_stale)) = family::copy_occupancy_with_lifetime(&f.app.state, key.1)
-    {
-        ui.ctx().request_repaint_after(until_stale);
+    let visible_report = visible_copy_report(&f.app.state, key);
+    if let Some(report) = &visible_report {
+        ui.ctx().request_repaint_after(report.repaint_after);
     }
     let panel = &mut bp.manage.family_copy;
     let mut review_retired = panel.revisit(enabled && scope.is_some(), frame, wake);
@@ -688,7 +714,12 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     if panel.catalog.is_none() {
         panel.catalog = Catalog::read(&f.app.state, key);
     }
-    let Some(book) = panel.catalog.take() else { return };
+    let Some(book) = panel.catalog.take() else {
+        if visible_report.is_some_and(|report| report.wait_for_sole_borrowed_copy) {
+            note(ui, f, y, left, width, wait_for_copy_note());
+        }
+        return;
+    };
     if book.key != key {
         panel.clear_view();
         return;
@@ -706,7 +737,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
     }
     if let Some(remedy) = book.occupancy_remedy() {
         let hint = match remedy {
-            OccupancyRemedy::WaitThenRefresh => t!("Wait for a family copy to become available, then refresh."),
+            OccupancyRemedy::WaitForAvailability => wait_for_copy_note(),
             OccupancyRemedy::ReviewUnusedCopy => t!("Review a copy not in use by another family member."),
         };
         note(ui, f, y, left, width, hint);
@@ -1392,7 +1423,7 @@ mod tests {
 
         state.apply(&report(vec![bound, unknown, model::FamilyPlayingMember { member: 10, owner: 0 }]));
         let full = read(&state);
-        assert_eq!(full.occupancy_remedy(), Some(OccupancyRemedy::WaitThenRefresh));
+        assert_eq!(full.occupancy_remedy(), Some(OccupancyRemedy::WaitForAvailability));
         assert_eq!(full.copy_use(9), CopyUse::InUse);
         assert_eq!(full.occupancy.unwrap().reported_holder(9), None);
 
@@ -1429,6 +1460,85 @@ mod tests {
         let offline = Catalog::read(&state, key);
         assert!(panel.confirm(offline.as_ref(), 42, None).is_none());
         assert!(panel.pending.is_none(), "an offline review never grants a new copy preference");
+    }
+
+    fn w47_copy_fixture(owners: &[SteamId]) -> (State, Family) {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+        let mut family = group();
+        family.members = [7, 8, 9].map(|steam_id| model::FamilyMember {
+            steam_id, role: model::FamilyRole::Adult, ..Default::default()
+        }).to_vec();
+        family.shared[0].owners = owners.to_vec();
+        family.preferred = if owners.len() > 1 { vec![(91, 8)] } else { vec![] };
+        family.shared_dlc_complete = false;
+        family.shared_dlc.clear();
+        w47_copy_catalogue(&mut state, &family);
+        (state, family)
+    }
+
+    fn w47_copy_catalogue(state: &mut State, family: &Family) {
+        state.apply(&Event::Family { steam_id: 7, result: Ok(model::FamilyStatus {
+            family: Some(family.clone()), role: model::FamilyRole::Adult, ..Default::default()
+        }) });
+    }
+
+    fn w47_copy_running(state: &mut State, app_id: AppId, playing_members: Vec<model::FamilyPlayingMember>) {
+        state.apply(&Event::FamilyRunningApps {
+            steam_id: 7, family_id: 12, apps: vec![model::FamilyRunningApp { app_id, playing_members }],
+        });
+    }
+
+    #[test]
+    fn w47_sole_borrowed_wait_has_a_live_deadline_but_no_preference_action() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let key = (7, 91);
+        let (mut state, _) = w47_copy_fixture(&[8]);
+        w47_copy_running(&mut state, 92, vec![]);
+        assert!(visible_copy_report(&state, key).is_none(), "no exact per-app report");
+        w47_copy_running(&mut state, key.1, vec![model::FamilyPlayingMember { member: 9, owner: 8 }]);
+        let report = visible_copy_report(&state, key).expect("fresh connected sole-copy report");
+        assert!(report.wait_for_sole_borrowed_copy);
+        assert!(report.repaint_after > Duration::ZERO && report.repaint_after <= Duration::from_secs(120));
+        assert!(visible_copy_report(&state, (9, key.1)).is_none());
+        assert!(Catalog::read(&state, key).is_none(), "readout is not a preference grant");
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::AllCopiesInUse));
+
+        w47_copy_running(&mut state, key.1, vec![]);
+        assert!(!visible_copy_report(&state, key).unwrap().wait_for_sole_borrowed_copy);
+        assert_eq!(family_launch_block(&state, key.1), None, "a negative check is not a license");
+        state.apply(&Event::Link(client::Link::Offline));
+        assert!(visible_copy_report(&state, key).is_none());
+        assert!(Catalog::read(&state, key).is_none());
+    }
+
+    #[test]
+    fn w47_owned_copy_not_locked_by_another_copy_and_rejoin_requires_a_new_review() {
+        use crate::builtin::library::{family_launch_block, FamilyLaunchBlock};
+        let key = (7, 91);
+        let (mut state, mut family) = w47_copy_fixture(&[7, 8]);
+        let use_copy = |owner| vec![model::FamilyPlayingMember { member: 9, owner }];
+        w47_copy_running(&mut state, key.1, use_copy(8));
+        let personal = Catalog::read(&state, key).expect("current multi-copy catalogue");
+        assert_eq!(personal.copy_use(7), CopyUse::NotInUseByOther);
+        assert!(!visible_copy_report(&state, key).unwrap().wait_for_sole_borrowed_copy);
+        assert_eq!(family_launch_block(&state, key.1), None);
+        w47_copy_running(&mut state, key.1, use_copy(7));
+        assert_eq!(family_launch_block(&state, key.1), Some(FamilyLaunchBlock::PreferredLenderBusy),
+            "another spare is not a substitute for a busy personal copy");
+
+        let mut panel = Panel {
+            fresh_for: Some(key.0), catalog: Catalog::read(&state, key), ..Default::default()
+        };
+        panel.select(7, 10, None);
+        assert!(panel.review.is_some());
+        family.members.iter_mut().find(|m| m.steam_id == 9).unwrap().joined += 1;
+        w47_copy_catalogue(&mut state, &family);
+        assert!(visible_copy_report(&state, key).is_none(), "old occupancy must be retired");
+        let new = Catalog::read(&state, key).expect("new roster is valid but not previously reviewed");
+        assert!(panel.confirm(Some(&new), 11, None).is_none());
+        assert!(panel.pending.is_none());
     }
 
     #[test]

@@ -8220,6 +8220,7 @@ fn draw_properties_inner(
             if (!compact || scoped_family_panel_open) && !f.app.demo
                 && let Some(scope) = &family_scope
             {
+                identity::request_family_display_repaint(ui.ctx(), &f.app.state, id);
                 let fam_key = (scope.owner, id);
                 let fam_row = Id::unique(("family-source", fam_key));
                 if family_handoff {
