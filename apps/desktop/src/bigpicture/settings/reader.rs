@@ -1,0 +1,263 @@
+//! Reader preference controls and public, same-pass focus label data.
+//! This panel never speaks directly or consumes private/raw UI strings.
+use super::*;
+use crate::bigpicture::system::accessibility::{AccessibilityConfig, ReaderSettings, reader};
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Slider { Volume, Rate, Pitch }
+impl Slider {
+    const ALL:[Self;3]=[Self::Volume,Self::Rate,Self::Pitch];
+    fn key(self)->&'static str { match self {
+        Self::Volume=>"disp-reader-volume",Self::Rate=>"disp-reader-rate",Self::Pitch=>"disp-reader-pitch"
+    }}
+    fn label(self)->String {
+        let (token,fallback)=match self {
+            Self::Volume=>("#Settings_ScreenReader_Volume","Reader Volume"),
+            Self::Rate=>("#Settings_ScreenReader_Rate","Reader Rate"),
+            Self::Pitch=>("#Settings_ScreenReader_Pitch","Reader Pitch"),
+        };
+        i18n::steam_loc_or(token,fallback)
+    }
+    fn get(self,p:ReaderSettings)->u8 {
+        (match self{Self::Volume=>p.volume,Self::Rate=>p.rate,Self::Pitch=>p.pitch}).min(100)
+    }
+    fn next(self,mut p:ReaderSettings,change:ChoiceChange)->Option<ReaderSettings>{
+        if !p.enabled{return None;}
+        let next=match change {
+            ChoiceChange::Step(delta)=>i32::from(self.get(p)).saturating_add(delta).clamp(0,100) as u8,
+            ChoiceChange::Pick(index) if index<=100=>index as u8,
+            ChoiceChange::Pick(_)=>return None,
+        };
+        match self{Self::Volume=>p.volume=next,Self::Rate=>p.rate=next,Self::Pitch=>p.pitch=next}
+        Some(p)
+    }
+}
+fn enable_label()->String{i18n::steam_loc_or("#Settings_ScreenReader_Enabled","Enable Screen Reader")}
+fn heading()->String{i18n::steam_loc_or("#Settings_ScreenReader_Section","Screen Reader")}
+fn on_off(value:bool)->&'static str{if value{t!("On")}else{t!("Off")}}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Scope {viewport:egui::ViewportId,visit:u64,since:u64,in_game:bool}
+impl Scope {
+    fn capture(bp:&BigPicture,ctx:&egui::Context)->Option<Self>{
+        (bp.active&&bp.is_steam_skin()&&bp.page()==Page::Settings
+            &&bp.settings.section==ACCESSIBILITY&&listed_dropdown_root(bp)
+            &&!bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings))
+            .then_some(Self{viewport:ctx.viewport_id(),visit:bp.page_focus_epoch,
+                since:bp.page_since.to_bits(),in_game:bp.in_game()})
+    }
+    fn current(self,bp:&BigPicture,f:&Frame,ctx:&egui::Context)->bool{
+        Self::capture(bp,ctx)==Some(self)&&!ctx.will_discard()
+            &&ctx.current_pass_index()==0&&!settings_dropdown_open(bp)
+            &&!f.app.exiting&&!f.app.demo&&crate::bigpicture::handoff::focused(ctx)
+    }
+}
+#[derive(Clone,Copy)]
+struct ReadStatus{scope:Scope,known:bool,frame:u64}
+fn status_id(ctx:&egui::Context)->Id{Id::new(("w50-reader-panel-status",ctx.viewport_id()))}
+fn set_status(ctx:&egui::Context,scope:Scope,known:bool){
+    ctx.data_mut(|d|d.insert_temp(status_id(ctx),ReadStatus{scope,known,frame:ctx.cumulative_frame_nr()}));
+}
+fn read_known(ctx:&egui::Context,scope:Scope)->bool{
+    ctx.data(|d|d.get_temp::<ReadStatus>(status_id(ctx))).is_some_and(|v|v.scope==scope&&v.known)
+}
+// A failed read cannot manufacture a known default for an invalid file.
+// Refresh only for an actual new settings visit or explicit Retry.
+fn refresh(bp:&mut BigPicture,ctx:&egui::Context,scope:Scope)->bool{
+    match display_ergonomics::read_scale_preferences(){
+        Ok(confirmed)=>{
+            let current=confirmed.reader_settings();
+            bp.settings.accessibility_cfg=confirmed;
+            reader::set_current(current);
+            if !current.enabled{reader::cancel();}
+            set_status(ctx,scope,true);true
+        }
+        Err(_)=>{
+            reader::cancel();set_status(ctx,scope,false);false
+        }
+    }
+}
+pub(super) fn prepare(bp:&mut BigPicture,ctx:&egui::Context){
+    let Some(scope)=Scope::capture(bp,ctx) else {return;};
+    let prior=ctx.data(|d|d.get_temp::<ReadStatus>(status_id(ctx)));
+    let frame=ctx.cumulative_frame_nr();
+    if let Some(previous)=prior.filter(|v|v.scope==scope&&
+        frame.saturating_sub(v.frame)<=1) {
+        // A live contiguous paint does not hit storage. Re-entering after
+        // another category/cover missed a frame must read the file again.
+        set_status(ctx,scope,previous.known);
+    }else{
+        refresh(bp,ctx,scope);
+    }
+}
+
+fn save_with(
+    live:&mut AccessibilityConfig,before:ReaderSettings,next:ReaderSettings,
+    persist:impl FnOnce(&AccessibilityConfig,&AccessibilityConfig)->std::io::Result<AccessibilityConfig>,
+)->std::io::Result<ReaderSettings>{
+    use std::io::{Error,ErrorKind};
+    if live.reader_settings()!=before{
+        return Err(Error::new(ErrorKind::WouldBlock,"reader preferences changed"));
+    }
+    if next==before{return Ok(before);}
+    let expected=live.clone().sanitized();
+    let mut desired=expected.clone();
+    desired.set_reader_settings(next);
+    let actual=persist(&expected,&desired)?;
+    if actual.reader_settings()!=next{
+        return Err(Error::new(ErrorKind::InvalidData,"reader preference readback differed"));
+    }
+    *live=actual;
+    Ok(next)
+}
+fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context){
+    if !scope.current(bp,f,ctx)||!read_known(ctx,scope)||next==before{return;}
+    if before.enabled&&!next.enabled{reader::cancel();}
+    let outcome=(||{
+        let cached=&bp.settings.accessibility_cfg;
+        let mut current=display_ergonomics::read_scale_preferences()?;
+        if current.reader_settings()!=before || cached.reader_settings()!=before
+            || current.ui_view_scale!=cached.ui_view_scale || current.ui_text_scale_pct!=cached.ui_text_scale_pct{
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,"reader surface changed"));
+        }
+        let verified=save_with(&mut current,before,next,display_ergonomics::commit_accessibility_appearance)?;
+        bp.settings.accessibility_cfg=current;
+        Ok(verified)
+    })();
+    match outcome{
+        Ok(verified)=>{
+            reader::set_current(verified);
+            if !verified.enabled{reader::cancel();}
+            set_status(ctx,scope,true);
+        }
+        Err(error)=>{
+            // Reconcile real persisted values; never publish an optimistic
+            // preference or forward the raw failure as speech.
+            refresh(bp,ctx,scope);
+            reader::cancel();
+            display_save_error(f.actions,t!("Could not save accessibility settings."),error);
+        }
+    }
+    ctx.request_repaint();
+}
+fn slider_row(which:Slider,current:ReaderSettings,scope:Scope)->Row{
+    let shown=which.get(current);
+    // Existing right-hand compact geometry handles real pointer Pick and
+    // direction Step. ColorTemperature only supplies geometry and a value
+    // caption; exact Reader-specific 48 CSS card is a separate visual OPEN.
+    let step=StepAct{menu:None,run:Box::new(move|bp,f,ctx,change|{
+        if let Some(next)=which.next(current,change){apply(scope,current,next,bp,f,ctx);}
+    })};
+    use_wide_slider(choice(which.key(),&which.label(),"",format!("{shown}%"),shown==0,shown==100,step),
+        WideSlider{kind:WideSliderKind::ColorTemperature,steps:101,enabled:current.enabled},
+        f32::from(shown)/100.0)
+}
+pub(super) fn rows(bp:&BigPicture,ctx:&egui::Context)->Vec<Row>{
+    let Some(scope)=Scope::capture(bp,ctx) else {return Vec::new();};
+    if !read_known(ctx,scope){
+        // Unknown is not an off toggle or an artificial zero thumb.
+        let mut out=vec![Row::Info{label:heading(),value:t!("Screen reader settings unavailable.").into()},
+            Row::Info{label:enable_label(),value:t!("Unknown").into()}];
+        out.extend(Slider::ALL.into_iter().map(|which|Row::Info{label:which.label(),value:t!("Unknown").into()}));
+        out.push(action_row("disp-reader-retry",icons::REFRESH,t!("Retry"),act(move|bp,f,ctx|{
+            if scope.current(bp,f,ctx){refresh(bp,ctx,scope);ctx.request_repaint();}
+        })));
+        return out;
+    }
+    let current=bp.settings.accessibility_cfg.reader_settings();
+    // Same settings + locale publish is idempotent; engine owns dispatch.
+    reader::set_current(current);
+    let failed=current.enabled&&reader::failed();
+    let note=if failed{t!("Screen reader unavailable. Change a setting or disable it to retry.")}
+        else{t!("Read public focused controls aloud.")};
+    let mut out=vec![Row::Info{label:heading(),value:String::new()},
+        toggle("disp-reader-enabled",&enable_label(),note,current.enabled,act(move|bp,f,ctx|{
+            let mut next=current;next.enabled=!next.enabled;apply(scope,current,next,bp,f,ctx);
+        }))];
+    out.extend(Slider::ALL.into_iter().map(|which|slider_row(which,current,scope)));out
+}
+
+// Explicit public-only mapping. Never derive speech from arbitrary Row labels,
+// account names, chat, game titles, input or provider errors.
+fn label_for_key(key:&str,cfg:&AccessibilityConfig,reduced_motion:bool,shown_text_pct:u8)->Option<String>{
+    let prefs=cfg.reader_settings();
+    Some(match key {
+        "disp-acc-text-scale"=>format!("{} {}%",t!("UI Scale"),shown_text_pct),
+        "disp-acc-high-contrast"=>format!("{} {}",t!("High Contrast"),on_off(cfg.high_contrast)),
+        "disp-acc-reduced-motion"=>format!("{} {}",t!("Reduce Motion"),on_off(reduced_motion)),
+        "disp-acc-colorblind"=>format!("{} {}",t!("Colorblind Filter"),cfg.colorblind_mode.label(i18n::language())),
+        "disp-scale-save"=>t!("Save scale").into(),
+        "disp-scale-cancel"=>t!("Cancel preview").into(),
+        "disp-reader-enabled"=>format!("{} {}",enable_label(),on_off(prefs.enabled)),
+        "disp-reader-retry"=>t!("Retry").into(),
+        key=>{let which=Slider::ALL.into_iter().find(|which|which.key()==key)?;
+            format!("{} {}%",which.label(),which.get(prefs))}
+    })
+}
+// Construction is not actual visible focus. READER-FOCUS alone can offer a
+// same-pass public entry after a genuine fully visible final focus witness.
+pub(super) fn publish_public_labels(bp:&BigPicture,ctx:&egui::Context,rows:&[Row],reduced_motion:bool,shown_text_pct:u8){
+    let cfg=&bp.settings.accessibility_cfg;
+    let allowed=Scope::capture(bp,ctx).is_some_and(|scope|read_known(ctx,scope))
+        &&cfg.reader_settings().enabled&&!reader::failed();
+    let labels:Vec<(Id,String)>=if allowed{
+        rows.iter().filter_map(|row|{
+            let key=match row{Row::Toggle{key,..}|Row::Choice{key,..}|Row::Button{key,..}=>key.as_str(),_=>return None};
+            label_for_key(key,cfg,reduced_motion,shown_text_pct).map(|label|(Id::unique(("bp-set-row",ACCESSIBILITY,key)),label))
+        }).collect()
+    }else{Vec::new()};
+    ctx.data_mut(|d|d.insert_temp(Id::new(("w50-reader-accessibility-labels",ctx.viewport_id())),
+        (ctx.cumulative_frame_nr(),ctx.cumulative_pass_nr(),labels)));
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn w50_reader_sliders_bound_and_disable_without_modifying_other_fields(){
+        let mut p=ReaderSettings::default();
+        assert_eq!((p.enabled,p.volume,p.rate,p.pitch),(false,80,50,50));
+        assert!(Slider::Rate.next(p,ChoiceChange::Pick(70)).is_none());
+        p.enabled=true;
+        let next=Slider::Volume.next(p,ChoiceChange::Step(999)).unwrap();
+        assert_eq!((next.volume,next.rate,next.pitch),(100,50,50));
+        let next=Slider::Pitch.next(next,ChoiceChange::Pick(17)).unwrap();
+        assert_eq!((next.volume,next.rate,next.pitch),(100,50,17));
+        assert!(Slider::Rate.next(next,ChoiceChange::Pick(101)).is_none());
+        assert_eq!(Slider::Rate.next(next,ChoiceChange::Step(i32::MIN)).unwrap().rate,0);
+    }
+    #[test]
+    fn w50_reader_save_receipt_preserves_appearance_and_rolls_back_on_failure(){
+        let mut cfg=AccessibilityConfig::default();cfg.high_contrast=true;cfg.ui_text_scale_pct=125;
+        let before=cfg.reader_settings();let mut next=before;next.enabled=true;next.pitch=71;
+        let original=cfg.clone();
+        assert!(save_with(&mut cfg,before,next,|_,_|Err(std::io::Error::other("synthetic failure"))).is_err());
+        assert_eq!(cfg,original);
+        assert!(save_with(&mut cfg,before,next,|old,_|Ok(old.clone())).is_err());
+        assert_eq!(cfg,original);
+        assert_eq!(save_with(&mut cfg,before,next,|_,desired|Ok(desired.clone())).unwrap(),next);
+        assert!(cfg.high_contrast);assert_eq!(cfg.ui_text_scale_pct,125);
+        assert!(save_with(&mut cfg,before,next,|_,_|panic!("stale edit must not persist")).is_err());
+    }
+    #[test]
+    fn w50_reader_save_preserves_unknown_legacy_json(){
+        let mut cfg=AccessibilityConfig::from_json(r#"{"high_contrast":true,"ui_text_scale_pct":125,"future_reader_sibling":{"sentinel":7}}"#).unwrap();
+        let before=cfg.reader_settings();let mut next=before;next.enabled=true;next.rate=24;
+        assert_eq!(save_with(&mut cfg,before,next,|_,desired|Ok(desired.clone())).unwrap(),next);
+        let raw:serde_json::Value=serde_json::from_str(&cfg.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(raw["future_reader_sibling"]["sentinel"],serde_json::json!(7));
+        assert_eq!(raw["high_contrast"],serde_json::json!(true));
+        assert_eq!(raw["ui_text_scale_pct"],serde_json::json!(125));
+    }
+    #[test]
+    fn w50_reader_public_keys_are_explicit_and_never_accept_private_strings(){
+        let cfg=AccessibilityConfig::default();
+        for key in ["disp-acc-text-scale","disp-acc-high-contrast","disp-acc-reduced-motion","disp-acc-colorblind",
+            "disp-scale-save","disp-scale-cancel","disp-reader-enabled","disp-reader-volume","disp-reader-rate","disp-reader-pitch"]{
+            assert!(label_for_key(key,&cfg,false,125).is_some());
+        }
+        for key in ["account-name","chat-message","osk-input","pin","password","game-title","disp-reader-private",
+            "disp-reader-volume-secret","arbitrary text"]{
+            assert!(label_for_key(key,&cfg,false,125).is_none());
+        }
+    }
+}
