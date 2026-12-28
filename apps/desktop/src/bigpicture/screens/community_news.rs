@@ -90,7 +90,9 @@ struct NewsSession {
     in_flight: Option<(SteamId, AppId)>,
     stale_wait: bool,
     post_anchor: Option<(SteamId, AppId, u64, Option<u64>)>,
-    pending_return_focus: Option<(SteamId, Id)>,
+    pending_return_focus: Option<(SteamId, u64, Id)>,
+    post_return: Option<(SteamId, AppId, u64, u64, Option<u64>)>,
+    list_visit: Option<(SteamId,AppId,u64)>,
     auto_started: Option<(SteamId, AppId, u64)>,
 }
 
@@ -127,6 +129,30 @@ impl NewsSession {
                 self.stale_wait = true;
             }
         }
+    }
+
+    fn retain_post_return(&mut self, owner: SteamId, app: AppId, visit: u64,
+        current: Option<Id>, abandon: bool) {
+        let key=Some((owner,app,visit));
+        let entered=self.list_visit!=key;
+        self.list_visit=key;
+        if abandon || self.post_return.is_some_and(|(o,a,v,..)| (o,a,v)!=(owner,app,visit)) {
+            self.post_return=None;
+        }
+        if entered && !abandon && self.post_return.is_none()
+            && let Some((o,a,gid,neighbor))=self.post_anchor
+            && (o,a)==(owner,app) && current==Some(post_row_id(owner,app,gid))
+        {
+            self.post_return=Some((owner,app,visit,gid,neighbor));
+        }
+    }
+
+    fn resolve_return(&mut self, owner: SteamId, app: AppId, visit:u64, gids:&[u64]) -> Option<Id> {
+        let (o,a,v,gid,neighbor)=self.post_return?;
+        if (o,a,v)!=(owner,app,visit) {self.post_return=None;return None;}
+        let target=resolve_post_focus(owner, app, gids, Some((o,a,gid,neighbor)))?;
+        self.post_return=None;
+        Some(target)
     }
 
     fn auto_request(&mut self, owner: SteamId, app: AppId, visit: u64, read: &client::hub::NewsRead) -> bool {
@@ -424,10 +450,126 @@ fn suppress_outer_ring_if_steam(bp: &mut BigPicture, steam_skin: bool, focused: 
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ReaderRowsPaint {
+    pub(super) scope: Id,
+    pub(super) frame:u64,
+    pub(super) rows:Vec<(Id,Rect)>,
+    pub(super) contact:Option<(Id,Rect)>,
+}
+impl ReaderRowsPaint {
+    pub(super) fn new(scope:Id,frame:u64)->Self{
+        Self{scope,frame,rows:Vec::new(),contact:None}
+    }
+    pub(super) fn follows(&self,old:&Self)->bool {
+        old.scope==self.scope && old.frame.checked_add(1)==Some(self.frame)
+    }
+    pub(super) fn stable(&self,old:Option<&Self>,id:Id,rect:Rect)->bool{
+        old.is_some_and(|old|self.follows(old)&&old.rows.contains(&(id,rect)))
+    }
+    pub(super) fn record(&mut self,old:Option<&Self>,id:Id,rect:Rect,
+        pressed:Option<Pos2>,held:bool,release:bool) -> (bool,bool) {
+        let stable=self.stable(old,id,rect);
+        let began=stable && pressed.is_some_and(|p|rect.contains(p));
+        let continued=stable && old.is_some_and(|old|old.contact==Some((id,rect)));
+        let pointer=release && (began || continued);
+        if held && (began || continued) {self.contact=Some((id,rect));}
+        self.rows.push((id,rect));
+        (stable,pointer)
+    }
+}
+
+pub(super) fn reader_pointer_edges(ctx:&egui::Context)->(Option<Pos2>,bool,bool){
+    ctx.input(|i| {
+        let pressed=i.events.iter().rev().find_map(|e|match e {
+            egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed:true,..}=>Some(*pos),
+            _=>None,
+        });
+        (pressed,i.pointer.primary_down(),i.pointer.button_released(egui::PointerButton::Primary))
+    })
+}
+
+#[derive(Clone)]
+struct FlowBlock {
+    id:Id,start:f32,end:f32,galley:Option<Arc<egui::Galley>>,
+}
+#[derive(Clone)]
+pub(super) struct ArticleFlow {
+    scope:Id,frame:u64,blocks:Vec<FlowBlock>,
+}
+impl ArticleFlow {
+    pub(super) fn new(scope:Id,frame:u64)->Self{Self{scope,frame,blocks:Vec::new()}}
+    pub(super) fn text(&mut self,id:Id,start:f32,galley:Arc<egui::Galley>){
+        let end=start+galley.size().y;
+        if start.is_finite() && end>start && self.blocks.len()<1024 {
+            self.blocks.push(FlowBlock{id,start,end,galley:Some(galley)});
+        }
+    }
+    pub(super) fn extent(&mut self,id:Id,start:f32,end:f32){
+        if start.is_finite() && end.is_finite() && end>start && self.blocks.len()<1024 {
+            self.blocks.push(FlowBlock{id,start,end,galley:None});
+        }
+    }
+    pub(super) fn delta(&self,old:&Self,scroll:f32)->Option<f32> {
+        if old.scope!=self.scope || old.frame>=self.frame || !scroll.is_finite() || scroll<=0.0{return None;}
+        // Exact same block only; never remap an old article into a different
+        // item or a new text revision. Prefer the row containing the first
+        // visible character, not the old absolute pixel offset.
+        let from=old.blocks.iter().find(|b|scroll>=b.start&&scroll<b.end)?;
+        let to=self.blocks.iter().find(|b|b.id==from.id)?;
+        let offset=scroll-from.start;
+        let target=match (&from.galley,&to.galley) {
+            (Some(a),Some(b)) if a.job.text==b.job.text=>{
+                let mut index=0usize;
+                let mut anchor=None;
+                for row in &a.rows {
+                    if offset<row.max_y() {
+                        let ratio=((offset-row.min_y())/row.rect().height().max(1.0)).clamp(0.0,1.0);
+                        anchor=Some((index,ratio));break;
+                    }
+                    index=index.saturating_add(row.char_count_including_newline().0);
+                }
+                let (character,ratio)=anchor?;
+                let mut at=0usize;
+                let row=b.rows.iter().find(|row|{
+                    let end=at.saturating_add(row.char_count_including_newline().0);
+                    let contains=character<end || (end==at && character==at);
+                    at=end;contains
+                }).or_else(||b.rows.last())?;
+                to.start+row.min_y()+ratio*row.rect().height()
+            }
+            (None,None)=>to.start+offset.clamp(0.0,to.end-to.start),
+            _=>return None,
+        };
+        (target.is_finite()).then_some(target-scroll)
+    }
+    pub(super) fn apply(self,bp:&mut BigPicture,ctx:&egui::Context,key:Id,active:bool){
+        if !active || ctx.current_pass_index()!=0 || ctx.will_discard(){return;}
+        let previous=ctx.data(|d|d.get_temp::<Self>(key));
+        if let Some(old)=previous.as_ref() {
+            let scroll=bp.scroller("page");
+            if let Some(delta)=self.delta(old,scroll.pos).filter(|d|d.abs()>0.5){
+                scroll.pos=(scroll.pos+delta).max(0.0);
+                scroll.target=(scroll.target+delta).max(0.0);
+                ctx.request_repaint();
+            }
+        }
+        ctx.data_mut(|d|d.insert_temp(key,self));
+    }
+}
+
+fn reader_galley(p:&egui::Painter,text:&str,font:egui::FontId,ink:Color32,width:f32)->Arc<egui::Galley>{
+    let mut job=egui::text::LayoutJob::simple(text.to_owned(),font,ink,width.max(1.0));
+    job.wrap.break_anywhere=true;
+    job.wrap.max_rows=usize::MAX;
+    job.wrap.overflow_character=None;
+    p.layout_job(job)
+}
+
 // Layout width is tied to the actual reserved page viewport, not the
 // scrolling y origin or a transient clip. At very narrow widths give the
 // text priority over side padding, then clip paint to this same body lane.
-fn article_column(view: Rect, pad: f32, scale: f32) -> Option<Rect> {
+pub(super) fn article_column(view: Rect, pad: f32, scale: f32) -> Option<Rect> {
     if !view.is_finite() || !view.is_positive() || !scale.is_finite() || scale <= 0.0 {
         return None;
     }
@@ -482,12 +624,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
     let mut y = top + 20.0 * s;
     let active = bp.active
         && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard()
+        && !super::super::reader_frame_marked(ui.ctx(),"covered")
         && !bp.launch_dialog
-        && ui.is_enabled()
+        && ui.is_enabled() && ui.is_visible()
         && bp.menu.is_none()
         && bp.quick_access.is_none()
         && super::super::handoff::focused(ui.ctx());
-    if let View::Article { app, title, text, login: opened_login, news_scope: opened_scope, language: opened_lang, .. } = &view {
+    if let View::Article { app, gid, title, text, login: opened_login, news_scope: opened_scope, language: opened_lang, .. } = &view {
         if *opened_login != login || *opened_scope != news_scope || opened_lang.as_ref() != language {
             // Never re-label a frozen article across a same-account re-login
             // or language change. Go back to the scoped list and fetch there.
@@ -496,6 +640,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             ui.ctx().request_repaint();
             return 0.0;
         }
+        session.list_visit=None;
+        session.post_return=None;
         ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
         // No selectable links in the text reader. Keep the fallback tab
         // from looking like the target of a controller press.
@@ -513,19 +659,28 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 t!("Steam reports that this content is restricted in your region."),
                 w::font(22.0 * s), c_text, width, usize::MAX).bottom() - top + 36.0 * s;
         }
+        let scope=Id::new(("community-article-flow",owner,app,gid,login,news_scope,language,
+            bp.page_focus_epoch,ui.ctx().viewport_id()));
+        let mut flow=ArticleFlow::new(scope,ui.ctx().cumulative_frame_nr());
         let title = if title.is_empty() { t!("News") } else { title.as_ref() };
-        y = paint::wrapped(&painter, pos2(left, y), title, w::font_bold(32.0 * s), c_text, width, usize::MAX)
-            .bottom()
-            + 24.0 * s;
+        let title_g=reader_galley(&painter,title,w::font_bold(32.0*s),c_text,width);
+        flow.text(scope.with("title"),y-top,title_g.clone());
+        painter.galley(pos2(left,y),title_g.clone(),c_text);
+        y+=title_g.size().y+24.0*s;
         if !online {
-            y = paint::wrapped(&painter, pos2(left, y), t!("Offline. Showing cached news only."),
-                w::font(19.0 * s), c_dim, width, usize::MAX).bottom() + 10.0 * s;
+            let g=reader_galley(&painter,t!("Offline. Showing cached news only."),w::font(19.0*s),c_dim,width);
+            flow.text(scope.with("offline"),y-top,g.clone());
+            painter.galley(pos2(left,y),g.clone(),c_dim);
+            y+=g.size().y+10.0*s;
         }
         let text = if text.is_empty() { t!("Article unavailable") } else { text.as_ref() };
-        // The outer page scrolls by the full measured extent, not by the
-        // intersection with the visible clip or by a fixed line count.
-        y = paint::wrapped(&painter, pos2(left, y), text, w::font(22.0 * s), c_dim, width, usize::MAX)
-            .bottom();
+        // Full measured Unicode rows, including long unbroken links and
+        // CJK/Latin words, with no overflow ellipsis. Only the painter clips.
+        let g=reader_galley(&painter,text,w::font(22.0*s),c_dim,width);
+        flow.text(scope.with("body"),y-top,g.clone());
+        painter.galley(pos2(left,y),g.clone(),c_dim);
+        y+=g.size().y;
+        flow.apply(bp,ui.ctx(),Id::new("community-article-flow-paint"),active);
         return y - top + 36.0 * s;
     }
     if let View::Headlines(id) = &view {
@@ -583,14 +738,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         None
     };
     let mut reveal_return = bp.slide < 0.0 && bp.page_since == f.now;
-    if let Some((who, target)) = session.pending_return_focus {
-        if who == owner && matches!(view, View::Games(_)) {
-            session.pending_return_focus = None;
+    if let Some((who, visit, target)) = session.pending_return_focus.take() {
+        if who == owner && visit==bp.page_focus_epoch && matches!(view, View::Games(_)) {
             reveal_news_anchor(bp, target);
             reveal_return = true;
         }
     }
 
+    let visit=bp.page_focus_epoch;
+    let row_scope=Id::new(("community-news-rows",owner,login,news_scope,language,visit,ui.ctx().viewport_id()));
+    let rows_key=Id::new("community-news-rows-paint");
+    let prior=ui.ctx().data(|d|d.get_temp::<ReaderRowsPaint>(rows_key));
+    let mut painted=ReaderRowsPaint::new(row_scope,ui.ctx().cumulative_frame_nr());
+    let (pointer_down,held,release)=reader_pointer_edges(ui.ctx());
+    let abandon=active && (bp.focus.last_dir.is_some() || pointer_down.is_some());
+    if let View::Headlines(app)=&view {
+        session.retain_post_return(owner,*app,visit,bp.focus.current,abandon);
+    } else {
+        session.post_return=None;
+        session.list_visit=None;
+    }
     let mut next: Option<(View, Option<AppId>, Option<u64>)> = None;
     let mut fetch = None;
     let mut go_back_for: Option<AppId> = None;
@@ -655,8 +822,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             bp.scroller("page").reveal(y - top, y - top + rect.height(), height, 12.0 * s);
             ui.ctx().request_repaint();
         }
+        let clip=ui.clip_rect().intersect(f.view).intersect(ui.ctx().content_rect());
+        let shown=active && rect.is_positive() && clip.contains_rect(rect);
+        let (stable,pointer)=if shown {
+            painted.record(prior.as_ref(),id,rect,pointer_down,held,release)
+        } else {(false,false)};
+        let pointer_hit=hit.response.as_ref().is_some_and(|r|r.clicked());
+        let accepted=hit.activated && stable && !bp.focus.moved && bp.focus.last_dir.is_none()
+            && (!pointer_hit || pointer);
+        if active && hit.activated && !shown {
+            bp.scroller("page").reveal(y-top,y-top+rect.height(),height,12.0*s);
+            ui.ctx().request_repaint();
+        }
         y += row_h + (10.0 * s).max(6.0);
-        (hit.focused, active && visible && hit.activated && !bp.focus.moved)
+        (hit.focused, accepted && active && visible)
     };
     match (view, headline_read) {
         (View::Games(games), _) => {
@@ -714,9 +893,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             && bp.focus.current == Some(post_row_id(owner, app, gid))
                             && !gids.contains(&gid)
                     });
-                    if (reveal_return || focused_vanished)
-                        && let Some(target) = resolve_post_focus(owner, app, &gids, session.post_anchor)
-                    {
+                    let returning=session.resolve_return(owner,app,visit,&gids);
+                    if let Some(target)=returning.or_else(||{
+                        (reveal_return || focused_vanished)
+                            .then(||resolve_post_focus(owner,app,&gids,session.post_anchor)).flatten()
+                    }) {
                         reveal_news_anchor(bp, target);
                         reveal_return = true;
                     }
@@ -770,11 +951,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         session.post_anchor = Some((owner, app, gid, neighbor));
     }
     if let Some(back_app) = go_back_for {
-        if back_app != 0 {
-            session.pending_return_focus = Some((owner, game_row_id(owner, back_app)));
+        bp.back(f.now);
+        if back_app != 0 && matches!(bp.page(),Page::CommunityNews(who,View::Games(_)) if who==owner) {
+            session.pending_return_focus = Some((owner,bp.page_focus_epoch,game_row_id(owner, back_app)));
         }
         ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
-        bp.back(f.now);
         ui.ctx().request_repaint();
         return height;
     }
@@ -786,7 +967,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             session.finish_request(owner, app);
         }
     }
-    ui.ctx().data_mut(|d| d.insert_temp(session_key(), session));
+    let first_pass=ui.ctx().current_pass_index()==0;
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(session_key(), session);
+        if first_pass {d.insert_temp(rows_key, painted);}
+    });
     if let Some((view, anchor_app, anchor_gid)) = next {
         if let (Some(app), Some(gid)) = (anchor_app, anchor_gid) {
             anchor_post(bp, owner, app, gid);
@@ -910,18 +1095,19 @@ mod tests {
         let scroll = 324.0;
         let content = "W".repeat(360) + "End";
         let mut info = None;
-        let _ = ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput { screen_rect: Some(ui_bounds), ..Default::default() },
             |ui| {
                 let col = article_column(viewport, 100.0, 1.5).unwrap();
                 let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(col));
                 let origin = pos2(col.left(), col.top() - scroll);
-                let layout = p.layout(content.clone(), w::font(33.0), Color32::WHITE, col.width());
-                let text_rect = paint::wrapped(&p, origin, &content, w::font(33.0),
-                    Color32::WHITE, col.width(), usize::MAX);
+                let layout = reader_galley(&p, &content, w::font(33.0), Color32::WHITE, col.width());
+                let text_rect = Rect::from_min_size(origin, layout.size());
+                p.galley(origin, layout.clone(), Color32::WHITE);
                 info = Some((col, p.clip_rect(), text_rect, layout.rows.len(), layout.elided));
             },
         );
+        out.textures_delta.clear();
         let (col, clip, text_rect, rows, elided) = info.unwrap();
         assert!(viewport.contains_rect(col));
         assert!(viewport.contains_rect(clip));
@@ -929,6 +1115,85 @@ mod tests {
         assert!(text_rect.min.y < viewport.min.y && text_rect.max.y > viewport.max.y);
         assert!(rows > 4 && !elided);
         assert!(article_column(Rect::NOTHING, 0.0, 1.5).is_none());
+    }
+
+    #[test]
+    fn w47_news_return_waits_for_exact_row_and_rejects_old_visit() {
+        let mut session = NewsSession::default();
+        let (owner, app, gid) = (7, 570, 31);
+        let anchor = post_row_id(owner, app, gid);
+        session.post_anchor = Some((owner, app, gid, Some(32)));
+        session.retain_post_return(owner, app, 11, Some(anchor), false);
+        assert_eq!(session.resolve_return(owner, app, 11, &[]), None);
+        assert!(session.post_return.is_some());
+        // A loading placeholder has displaced focus, but not the return receipt.
+        session.retain_post_return(owner, app, 11, None, false);
+        assert_eq!(session.resolve_return(owner, app, 11, &[32, 34, 31]), Some(anchor));
+        session.retain_post_return(owner, app, 11, Some(anchor), false);
+        assert!(session.post_return.is_none());
+        session.retain_post_return(owner, app, 12, Some(anchor), false);
+        assert_eq!(session.resolve_return(owner, app, 12, &[34, 32]), Some(post_row_id(owner, app, 32)));
+        session.retain_post_return(owner, app, 13, Some(anchor), false);
+        assert_eq!(session.resolve_return(owner + 1, app, 13, &[31]), None);
+        session.retain_post_return(owner, app, 14, Some(anchor), false);
+        session.retain_post_return(owner, app, 14, Some(anchor), true);
+        assert!(session.post_return.is_none());
+    }
+
+    #[test]
+    fn w47_reader_rows_require_consecutive_same_visit_full_shape_and_contact() {
+        let scope = Id::new("news");
+        let id = Id::new("row");
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(100.0, 40.0));
+        let mut first = ReaderRowsPaint::new(scope, 1);
+        assert_eq!(first.record(None, id, rect, Some(rect.center()), false, true), (false, false));
+        let mut second = ReaderRowsPaint::new(scope, 2);
+        assert_eq!(second.record(Some(&first), id, rect, Some(rect.center()), true, false), (true, false));
+        let moved = rect.translate(vec2(0.0, 10.0));
+        let mut moved_release = ReaderRowsPaint::new(scope, 3);
+        assert_eq!(moved_release.record(Some(&second), id, moved, None, false, true), (false, false));
+        let mut release = ReaderRowsPaint::new(scope, 3);
+        assert_eq!(release.record(Some(&second), id, rect, None, false, true), (true, true));
+        let mut wrong = ReaderRowsPaint::new(scope.with("other"), 3);
+        assert_eq!(wrong.record(Some(&second), id, rect, None, false, true), (false, false));
+        let mut late = ReaderRowsPaint::new(scope, 5);
+        assert_eq!(late.record(Some(&second), id, rect, None, false, true), (false, false));
+        let mut no_contact = ReaderRowsPaint::new(scope, 2);
+        assert_eq!(no_contact.record(Some(&first), id, rect, None, false, true), (true, false));
+    }
+
+    #[test]
+    fn w47_article_reflow_retains_same_character_row_not_stale_pixel() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(pos2(0.0,0.0), vec2(440.0,420.0));
+        let text = "中文ReadingNewsWithoutWordBreaks".repeat(24) + "尾段";
+        let scope = Id::new("flow");
+        let body = scope.with("body");
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput{screen_rect:Some(viewport),..Default::default()},|ui| {
+            let p = ui.painter();
+            let wide = reader_galley(p, &text, egui::FontId::proportional(20.0), Color32::WHITE, 300.0);
+            let narrow = reader_galley(p, &text, egui::FontId::proportional(30.0), Color32::WHITE, 140.0);
+            assert_eq!(wide.job.text, text);
+            assert_eq!(narrow.job.text, text);
+            assert!(!wide.elided && !narrow.elided);
+            assert!(narrow.rows.len()>wide.rows.len());
+            let anchor = wide.rows[4].min_y()+100.0;
+            let mut old = ArticleFlow::new(scope,1);
+            old.text(body,100.0,wide);
+            let mut new = ArticleFlow::new(scope,2);
+            new.text(body,150.0,narrow);
+            let delta = new.delta(&old,anchor).expect("same article character is retained");
+            assert!(delta > 50.0);
+            let wrong = ArticleFlow::new(scope.with("other"),2);
+            assert_eq!(wrong.delta(&old,anchor),None);
+            let mut changed = ArticleFlow::new(scope,3);
+            changed.text(body,150.0,reader_galley(p,"different report",egui::FontId::proportional(30.0),Color32::WHITE,140.0));
+            assert_eq!(changed.delta(&old,anchor),None);
+            result=Some(delta);
+        });
+        out.textures_delta.clear();
+        assert!(result.is_some());
     }
 
     #[test]
@@ -1079,7 +1344,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 220.0));
-        let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, false);
             let first = post_row_id(owner, app, rows[0].0);
             for (i, &(gid, _)) in rows.iter().enumerate() {
@@ -1089,6 +1354,7 @@ mod tests {
             assert!(!bp.focus.end(&[first], first));
             assert_eq!(bp.focus.current, Some(target));
         });
+        out.textures_delta.clear();
 
         cache.apply(&Response::ScopedNews { ticket: refresh, result: Ok(vec![post(30), post(10)]) });
         let settled = cache.news_read(owner, app, language, NEWS_LIST, false);

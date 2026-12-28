@@ -4910,8 +4910,11 @@ fn news_visible_action(ids: &[Id], source: Id, dir: super::focus::Dir) -> Option
 
 fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, index: usize) -> f32 {
     let s = f.s;
-    let left = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).clamp(1.0, (1100.0 * s).max(1.0));
+    let Some(column) = community_news::article_column(f.view, f.pad, s) else {
+        return 0.0;
+    };
+    let left = column.left();
+    let width = column.width();
     let mut y = top + 20.0 * s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
     let scope = news_scope(f.app);
@@ -4974,26 +4977,6 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             ui.ctx().request_repaint();
         }
     }
-    let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
-    let game_id = Id::unique(("bp-news-open-game", id));
-    let game_width = paint::pill_width(ui, true, &game_name, s);
-    let (r, open_hit) = if game_width > width {
-        let r = Rect::from_min_size(pos2(left, y), vec2(width, (72.0 * s).max(paint::MIN_HIT_TARGET_PX)));
-        (r, compact_row(bp, ui, f, game_id, r, icons::CONTROLLER, &game_name, ""))
-    } else {
-        button(bp, ui, f, game_id, pos2(left, y), 0.0, Some(icons::CONTROLLER), &game_name, Kind::Secondary, None)
-    };
-    bp.preferred = Some(game_id);
-    if open_hit.activated && focused_reader && !bp.focus.moved && bp.focus.last_dir.is_none()
-        && super::recording_full_rect(r, clip)
-    {
-        open_game(bp, f, id);
-    }
-    y += (92.0 * s).max(r.height() + 12.0 * s);
-    if bp.page() != Page::News(id, index) {
-        return y - top;
-    }
-
     let last = ui.ctx().data(|data| data.get_temp::<NewsVideoFrame>(news_video_frame_store()));
     video.notice = last.as_ref()
         .filter(|old| old.immediately_before(&video)
@@ -5004,21 +4987,63 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         .and_then(|old| old.link_review.clone());
     let previous = last.filter(|old| old.immediately_before(&video));
 
+    let mut flow = community_news::ArticleFlow::new(video.visit, video.frame);
+    let flow_scope = video.visit;
+    let game_top = y;
+    let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
+    let game_id = Id::unique(("bp-news-open-game", id));
+    let game_width = paint::pill_width(ui, true, &game_name, s);
+    let (r, open_hit) = if game_width > width {
+        let r = Rect::from_min_size(pos2(left, y), vec2(width, (72.0 * s).max(paint::MIN_HIT_TARGET_PX)));
+        (r, compact_row(bp, ui, f, game_id, r, icons::CONTROLLER, &game_name, ""))
+    } else {
+        button(bp, ui, f, game_id, pos2(left, y), 0.0, Some(icons::CONTROLLER), &game_name, Kind::Secondary, None)
+    };
+    bp.preferred = Some(game_id);
+    let game_ready = focused_reader && !bp.focus.moved && bp.focus.last_dir.is_none()
+        && !ui.input(|input| input.key_pressed(egui::Key::Escape))
+        && !super::reader_frame_marked(ui.ctx(), "news-drag");
+    if video.approve(previous.as_ref(), game_id, r,
+        focused_reader && super::recording_full_rect(r, clip), game_ready, open_hit.activated)
+    {
+        open_game(bp, f, id);
+    }
+    y += (92.0 * s).max(r.height() + 12.0 * s);
+    flow.extent(flow_scope.with("game"), game_top - top, y - top);
+    if bp.page() != Page::News(id, index) {
+        return y - top;
+    }
+
+
     let p = ui.painter().clone();
+    // Record actual painted galley rows in article-local coordinates. The
+    // same article and text can retain its reading anchor across a reflow.
+    macro_rules! reading {
+        ($key:expr, $at:expr, $job:expr, $ink:expr) => {{
+            let at = $at;
+            let galley = p.layout_job($job);
+            let rect = Rect::from_min_size(at, galley.size());
+            flow.text(flow_scope.with($key), at.y - top, galley.clone());
+            if rect.intersect(p.clip_rect()).is_positive() { p.galley(at, galley, $ink); }
+            rect
+        }};
+    }
     let title_job = news_reading_text(&event.title, w::font_bold(38.0 * s), f.t.text, width);
-    let title_r = news_reading_galley(&p, pos2(left, y), title_job, f.t.text);
+    let title_r = reading!("title", pos2(left, y), title_job, f.t.text);
     y = title_r.bottom() + 10.0 * s;
     p.text(pos2(left, y), Align2::LEFT_TOP, ui::date(news_local_wall_time(event.time).unwrap_or(event.time)), w::font_medium(19.0 * s), f.t.text_dim);
     y += 38.0 * s;
 
     if let Some(url) = event.header.as_deref().and_then(store::html::valid_http_url)
         .or_else(|| event.capsule.as_deref().and_then(store::html::valid_http_url)) {
+        let start = y;
         y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
+        flow.extent(flow_scope.with(("header", &url)), start - top, y - top);
     }
 
     if event.body.is_empty() && !event.summary.is_empty() {
         let job = news_reading_text(&event.summary, w::font(22.0 * s), f.t.text, width);
-        let r = news_reading_galley(&p, pos2(left, y), job, f.t.text);
+        let r = reading!("summary", pos2(left, y), job, f.t.text);
         y = r.bottom() + 20.0 * s;
     } else {
         for (ordinal, block) in event.body.iter().enumerate() {
@@ -5026,31 +5051,38 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 store::html::Block::Heading(h) => {
                     y += 10.0 * s;
                     let job = news_reading_text(h, w::font_bold(27.0 * s), f.t.text, width);
-                    let r = news_reading_galley(&p, pos2(left, y), job, f.t.text);
+                    let r = reading!(("heading", ordinal), pos2(left, y), job, f.t.text);
                     y = r.bottom() + 14.0 * s;
                 }
                 block @ (store::html::Block::Paragraph(runs) | store::html::Block::Bullet(runs)) => {
                     let bullet = matches!(block, store::html::Block::Bullet(_));
                     let indent = if bullet { (20.0 * s).min(width * 0.12) } else { 0.0 };
                     if let Some(job) = news_reading_runs(runs, bullet, width - indent, s, f.t.text_dim) {
-                        let r = news_reading_galley(&p, pos2(left + indent, y), job, f.t.text_dim);
+                        let r = reading!(("paragraph", ordinal, bullet), pos2(left + indent, y), job, f.t.text_dim);
                         y = r.bottom() + (if bullet { 10.0 } else { 16.0 }) * s;
                     }
                 }
                 store::html::Block::Linked { kind, runs } => {
                     if *kind == store::html::ArticleTextKind::Heading { y += 10.0 * s; }
+                    let (job, _) = crate::builtin::store::article_link_job(
+                        *kind, runs, width, 21.0 * s, 27.0 * s, f.t.text_dim, f.t.accent);
+                    flow.text(flow_scope.with(("linked", ordinal)), y - top, p.layout_job(job));
                     y = news_linked_paragraph(bp, ui, f, pos2(left, y), width, *kind, runs, ordinal,
                         focused_reader, previous.as_ref(), &mut video);
                 }
                 store::html::Block::Image(url) => {
                     if let Some(url) = store::html::valid_http_url(url) {
+                        let start = y;
                         y = news_image(ui, &f.t, s, left, y, width, &url, steam_skin);
+                        flow.extent(flow_scope.with(("image", ordinal, &url)), start - top, y - top);
                     }
                 }
                 store::html::Block::Video(id) => {
                     let box_head = Rect::from_min_size(pos2(left, y), vec2(width, 0.0));
+                    let start = y;
                     y = news_video_card(bp, ui, f, box_head, steam_skin, ordinal, id,
                         previous.as_ref(), &mut video);
+                    flow.extent(flow_scope.with(("video", ordinal, id)), start - top, y - top);
                 }
             }
         }
@@ -5061,16 +5093,14 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         && let Some(dir) = bp.focus.last_dir
         && let Some((source, Place::Page)) = bp.focus.direction_source()
     {
-        let mut actions = Vec::with_capacity(video.visible.len() + 1);
-        if super::recording_full_rect(r, clip) {
-            actions.push(game_id);
-        }
-        actions.extend(video.visible.iter().map(|(id, _)| *id));
+        let actions: Vec<_> = video.visible.iter().map(|(id, _)| *id).collect();
         if !video.visible.is_empty() && let Some(next) = news_link_direction(&actions, &video.link_actions, source, dir) {
             bp.focus.redirect_direction(next);
             ui.ctx().request_repaint();
         }
     }
+    let same_reader = focused_reader && bp.page() == Page::News(id, index);
+    flow.apply(bp, ui.ctx(), Id::new("bp-home-news-flow"), same_reader);
     if !video.review_seen { video.link_review = None; }
     if ui.ctx().current_pass_index() == 0 {
         ui.ctx().data_mut(|data| data.insert_temp(news_video_frame_store(), video));
