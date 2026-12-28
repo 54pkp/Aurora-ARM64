@@ -707,9 +707,9 @@ pub(super) fn settings_brightness_row(bp: &BigPicture, demo: bool) -> Row {
     )
 }
 
-pub(super) const RESOLUTION_PRESETS: [crate::app::ResolutionPreset; 6] = {
+pub(super) const RESOLUTION_PRESETS: [crate::app::ResolutionPreset; 10] = {
     use crate::app::ResolutionPreset::*;
-    [Default, Hd, Wxga, FullHd, Qhd, Uhd]
+    [Default, FullHd, HdPlus, Hd, Sd576, Sd450, Sd360, Wxga, Qhd, Uhd]
 };
 
 pub(super) fn resolution_label(preset: crate::app::ResolutionPreset, game: bool) -> &'static str {
@@ -717,6 +717,10 @@ pub(super) fn resolution_label(preset: crate::app::ResolutionPreset, game: bool)
     match preset {
         Default if game => t!("Default"),
         Default => t!("Native"),
+        Sd360 => "640 × 360",
+        Sd450 => "800 × 450",
+        Sd576 => "1024 × 576",
+        HdPlus => "1600 × 900",
         Hd => t!("1280 × 720"),
         Wxga => t!("1280 × 800"),
         FullHd => t!("1920 × 1080"),
@@ -735,7 +739,11 @@ fn save_game_resolution_cap(path: &std::path::Path, preset: crate::app::Resoluti
         apply_resolution_to_internal: false };
     let json = serde_json::to_string_pretty(&cap)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    display_ergonomics::save_json_atomic_private(path, &json)
+    display_ergonomics::save_json_atomic_private(path, &json)?;
+    if crate::app::read_game_resolution_cap(path)?!=Some((preset,false)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"game cap readback mismatch"));
+    }
+    Ok(())
 }
 
 fn saved_game_resolution_cap_note(preset: crate::app::ResolutionPreset) -> &'static str {
@@ -747,20 +755,53 @@ fn saved_game_resolution_cap_note(preset: crate::app::ResolutionPreset) -> &'sta
 }
 
 pub(super) fn resolution_choice(prefs: crate::app::DisplayResolutionPrefs, game: bool) -> Row {
-    // Only the saved game-buffer cap uses curated presets. The physical
-    // resolution row has its own exact-output mode enumerator.
-    if !game { return choice("disp-resolution",t!("Resolution"),t!("Managed external output is unavailable or read-only."),
-        t!("Unavailable").to_owned(),true,true,step_act(|_,_,_,_| {})); }
+    resolution_choice_with_output(prefs,game,None)
+}
+
+/// The current advertised, verified external output is the only native
+/// geometry available here. Neither an internal-panel assumption nor a game
+/// cap is a proof of a supported physical mode.
+fn game_cap_choices(snap:Option<&dock_profile::ModeSnapshot>) -> Vec<(crate::app::ResolutionPreset,String,String)> {
+    use crate::app::ResolutionPreset::*;
+    let physical=snap.filter(|s|managed_mode_ready(s)).and_then(|s|s.current);
+    let recommended=physical.and_then(|m|RESOLUTION_PRESETS.iter().copied()
+        .find(|p|p.dimensions()==Some((m.width,m.height))));
+    let mut order=RESOLUTION_PRESETS.to_vec();
+    if let Some(p)=recommended {
+        order.retain(|x|*x!=p);
+        order.insert(1,p);
+    }
+    order.into_iter().map(|preset|{
+        let extra=matches!(preset,Wxga|Qhd|Uhd)&&Some(preset)!=recommended;
+        let key=format!("game-cap:{}{}",if extra{"extra:"}else{""},preset.wire().unwrap_or("default"));
+        let label=match (preset,physical) {
+            (Default,Some(m))=>format!("{} ({} × {})",t!("Native"),m.width,m.height),
+            _ if Some(preset)==recommended=>format!("{} ({})",resolution_label(preset,true),t!("Recommended")),
+            _=>resolution_label(preset,true).to_owned(),
+        };
+        (preset,key,label)
+    }).collect()
+}
+
+fn resolution_choice_with_output(prefs: crate::app::DisplayResolutionPrefs, game: bool,
+    snap:Option<&dock_profile::ModeSnapshot>) -> Row {
+    // Physical mode selection remains a separate exact-output enumerator.
+    if !game {return choice("disp-resolution",t!("Resolution"),t!("Managed external output is unavailable or read-only."),
+        t!("Unavailable").to_owned(),true,true,step_act(|_,_,_,_| {}));}
     let current=prefs.game_max;
-    let idx=RESOLUTION_PRESETS.iter().position(|p| *p == current).unwrap_or(0);
+    let entries=game_cap_choices(snap);
+    let options:Vec<_>=entries.iter().map(|(p,_,_)|*p).collect();
+    let idx=options.iter().position(|p|*p==current).unwrap_or(0);
     choice("disp-max-game-resolution",t!("Maximum Game Resolution"),saved_game_resolution_cap_note(current),
-        resolution_label(current,true).to_owned(),idx==0,idx+1==RESOLUTION_PRESETS.len(),
-        menu_step(RESOLUTION_PRESETS.map(|p| resolution_label(p,true)),Some(idx),move |_,f,_,change| {
-            let prefs=&mut f.app.prefs.display_resolution;
-            let next=change.item(&RESOLUTION_PRESETS,prefs.game_max);
+        resolution_label(current,true).to_owned(),idx==0,idx+1==options.len(),
+        keyed_menu_step(entries.into_iter().map(|(_,key,label)|(key,label)),Some(idx),move |bp,f,ctx,change| {
+            if f.app.demo || f.app.exiting || f.app.prefs.display_resolution.game_max!=current
+                || (bp.is_steam_skin() && (!listed_dropdown_root(bp)||!crate::bigpicture::handoff::focused(ctx))) {return;}
+            let next=change.item(&options,current);
+            if next==current {return;} // same selection, Cancel and out-of-range never write
             let path=client::store::config_dir().join("display_max_resolution.json");
             match save_game_resolution_cap(&path,next) {
-                Ok(())=>prefs.game_max=next,
+                Ok(())=>f.app.prefs.display_resolution.game_max=next,
                 Err(_)=>f.actions.push(Action::Toast(t!("Could not save the game resolution limit.").into())),
             }
         }))
@@ -852,7 +893,7 @@ pub(super) fn display_resolution_rows(prefs: crate::app::DisplayResolutionPrefs,
     let step = if available { physical_mode_step(snap) } else { step_act(|_,_,_,_| {}) };
     let mode = choice("disp-resolution", t!("Resolution"), note, physical_resolution_value(snap),
         !available, !available, step);
-    [auto, mode, resolution_choice(prefs, true)]
+    [auto, mode, resolution_choice_with_output(prefs, true, Some(snap))]
 }
 
 
@@ -1119,24 +1160,53 @@ mod resolution_contract_tests {
     fn w23_global_resolution_cap_is_saved_scope_not_live_buffer() {
         use crate::app::ResolutionPreset::*;
         assert_eq!(saved_game_resolution_cap_note(Default), t!("No global game resolution cap. Per-game settings take priority."));
-        for preset in [Hd, Wxga, FullHd, Qhd, Uhd] {
+        for preset in [Sd360,Sd450,Sd576,Hd,Wxga,HdPlus,FullHd,Qhd,Uhd] {
             assert_eq!(saved_game_resolution_cap_note(preset), t!("Saved external-display cap. Per-game overrides and internal-display permission take priority."));
         }
         assert_eq!(resolution_label(Default, true), t!("Default"));
         assert_eq!(resolution_label(Default, false), t!("Native"));
     }
     #[test]
+    fn w40_game_cap_catalog_uses_verified_output_only_and_all_curated_values() {
+        use crate::app::ResolutionPreset::*;
+        let native=dock_profile::OutputMode{width:1920,height:1080,mhz:60000};
+        let mut snap=dock_profile::ModeSnapshot{generation:1,connector:"DP-1".into(),current:Some(native),
+            modes:vec![native],automatic:true,ticket:None,phase:dock_profile::ModePhase::Idle,remaining_ms:0,detail:String::new()};
+        let choices=game_cap_choices(Some(&snap));
+        assert_eq!(choices.len(),10);
+        assert_eq!(choices[0].0,Default);
+        assert!(choices[0].2.contains("1920 × 1080"));
+        assert_eq!(choices[1].0,FullHd);
+        assert!(choices[1].2.contains(t!("Recommended")));
+        assert_eq!(choices.iter().map(|e|e.0).collect::<Vec<_>>(),RESOLUTION_PRESETS);
+        snap.connector="DSI-1".into(); // no verified managed native output proof
+        let choices=game_cap_choices(Some(&snap));
+        assert_eq!(choices[0].2,t!("Default"));
+        assert!(!choices.iter().any(|e|e.2.contains(t!("Recommended"))));
+        assert!(choices.iter().any(|e|e.0==Sd360 && e.1=="game-cap:640x360"));
+    }
+
+    #[test]
     fn launch_contract_keeps_default_absent_and_never_overrides_internal_panel() {
-        let dir = std::env::temp_dir().join(format!("aurora-slot07-cap-{}", std::process::id()));
-        let path = dir.join("display_max_resolution.json");
-        for (p, value) in RESOLUTION_PRESETS.into_iter().zip([None, Some("1280x720"), Some("1280x800"),
-            Some("1920x1080"), Some("2560x1440"), Some("3840x2160")]) {
-            save_game_resolution_cap(&path, p).unwrap();
-            let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            assert_eq!(doc, serde_json::json!({"resolution_override": value, "apply_resolution_to_internal": false}));
+        use crate::app::ResolutionPreset::*;
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("display_max_resolution.json");
+        let expected=[(Default,None),(FullHd,Some("1920x1080")),(HdPlus,Some("1600x900")),
+            (Hd,Some("1280x720")),(Sd576,Some("1024x576")),(Sd450,Some("800x450")),
+            (Sd360,Some("640x360")),(Wxga,Some("1280x800")),(Qhd,Some("2560x1440")),(Uhd,Some("3840x2160"))];
+        assert_eq!(RESOLUTION_PRESETS,expected.map(|(preset,_)|preset));
+        assert_eq!(crate::app::read_game_resolution_cap(&path).unwrap(),None);
+        for (preset,value) in expected {
+            assert_eq!(preset.wire(),value);
+            if let Some(wire)=value {assert_eq!(crate::app::ResolutionPreset::from_wire(wire),Some(preset));}
+            save_game_resolution_cap(&path,preset).unwrap();
+            let doc:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(doc,serde_json::json!({"resolution_override":value,"apply_resolution_to_internal":false}));
+            assert_eq!(crate::app::read_game_resolution_cap(&path).unwrap(),Some((preset,false)));
         }
-        let _ = std::fs::remove_file(path);
-        let _ = std::fs::remove_dir(dir);
+        // Restoring Default does not preserve a stale finite backing value.
+        save_game_resolution_cap(&path,Default).unwrap();
+        assert_eq!(crate::app::read_game_resolution_cap(&path).unwrap(),Some((Default,false)));
     }
 }
 
