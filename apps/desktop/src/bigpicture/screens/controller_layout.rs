@@ -4888,9 +4888,13 @@ fn draw_steam_configurator_editor(
                 let ctx = action_sets.as_ref().expect("iterating real action sets");
                 let name = if ctx.selected(cfg) == Some(idx) {format!("{}: {}", t!("Saved"), summary_caption(&set.title))} else {summary_caption(&set.title)};
                 let selectable = ctx.selectable(idx);
-                let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
+                let base=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
+                let row_h=cfg_paint::actionset_card_height(ui.painter(),base,cs,&name);
+                let card=Rect::from_min_size(base.min,vec2(base.width(),row_h));
                 let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
                 let hit = bp.focus.item(ui, row_key("aset", idx), controls.gear_btn, ui.clip_rect(), Place::Page);
+                let gear_visible=ui.clip_rect().contains_rect(controls.gear_btn)
+                    && f.view.contains_rect(controls.gear_btn);
                 if hit.focused {
                     bp.focus.hide_ring();
                 }
@@ -4902,8 +4906,10 @@ fn draw_steam_configurator_editor(
                     State::Unbound
                 };
                 cfg_paint::paint_actionset_row_card(ui.painter(), card, cs, hit.focused, &name, state);
-                y += card_h + card_gap;
-                if ready && hit.activated && selectable {
+                // Same measured extent drives the next row AND the gear hit.
+                // A clipped or scrolling old target cannot confirm a new row.
+                y += row_h + card_gap;
+                if ready && !bp.focus.moved && gear_visible && hit.activated && selectable {
                     picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Card(tab_idx,"aset",idx),bp,f,scope,saved);
                     ui.ctx().request_repaint();
                 }
