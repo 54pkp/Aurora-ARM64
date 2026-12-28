@@ -381,6 +381,12 @@ fn replacement_for_choice<'a>(state:&'a client::State,old:&CloudReport,origin:Op
     let latest=state.cloud.get(&old.app_id)?;
     if same_live_report(old,latest)||verified_origin(state,latest)!=Some(origin)
         ||origin.is_some_and(|scope|!state.matches_applied_launch_outcome(&scope,&client::LaunchOutcome::HeldCloudReview)){return None;}
+    // Once a retry was sent, the retained watch can only be replaced by its
+    // same-copy, same-turn, exact request receipt, never a generic report.
+    if let Some(retry) = &watch.held_retry {
+        let refreshed = retry.replacement(state, old, origin?)?;
+        if !same_live_report(refreshed, latest) { return None; }
+    }
     Some(latest)
 }
 /// State's current-account terminal inbox is consumed once, independent of
@@ -493,6 +499,43 @@ pub(crate) fn verified_origin(state: &client::State, report: &CloudReport) -> Op
     Some(*origin)
 }
 
+/// A read receipt is separate from the preceding choice/admission receipt.
+#[derive(Clone)]
+struct HeldRefresh {
+    source: client::CloudReportSource,
+    request: u64,
+    scope: client::LaunchScope,
+    began: std::time::Instant,
+    rejected: bool,
+}
+
+impl HeldRefresh {
+    fn replacement<'a>(&self, state: &'a client::State, old: &CloudReport,
+        scope: client::LaunchScope) -> Option<&'a CloudReport> {
+        if self.rejected || scope != self.scope { return None; }
+        let (_, report) = current_manual_retry_report(state, &self.source, self.request)?;
+        (!same_live_report(old, report) && report_ready(report)
+            && current_held_review(state, scope).is_some_and(|live| same_live_report(live, report)))
+            .then_some(report)
+    }
+    fn observe_rejection(&mut self, state: &client::State) -> bool {
+        if !self.rejected && state.cloud_check_rejected(&self.source, self.request) {
+            self.rejected = true;
+            return true;
+        }
+        false
+    }
+    fn note(&self) -> &'static str {
+        if self.rejected {
+            t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy.")
+        } else if self.began.elapsed() >= std::time::Duration::from_secs(15) {
+            t!("Still waiting for confirmation. Do not submit the same choice again.")
+        } else {
+            t!("Waiting for Steam Cloud to accept your choice…")
+        }
+    }
+}
+
 /// Ticket admission, cancellation admission and completion are separate.
 #[derive(Clone)]
 pub(crate) struct ChoiceWatch {
@@ -505,12 +548,13 @@ pub(crate) struct ChoiceWatch {
     admitted:bool,
     bypass:bool,
     backgrounded: bool,
+    held_retry: Option<HeldRefresh>,
 }
 impl ChoiceWatch {
     pub(crate) fn new(ticket: client::CloudChoiceTicket) -> Self {
         Self { ticket, status: None, since: std::time::Instant::now(), cancelling: None,
             cancel_not_sent: false, irrevocable: false,admitted:false,bypass:false,
-            backgrounded: false }
+            backgrounded: false, held_retry: None }
     }
     pub(crate) fn current(&self, state: &client::State) -> bool {
         self.ticket.owner() == state.steam_id && self.ticket.epoch() == state.launch_epoch
@@ -582,6 +626,7 @@ impl ChoiceWatch {
     }
     pub(crate) fn note(&self) -> &'static str {
         use client::CloudChoiceStatus::*;
+        if let Some(retry) = &self.held_retry { return retry.note(); }
         if self.cancel_not_sent { t!("Cancellation could not be sent. The previous operation has not been confirmed cancelled.") }
         else if let Some(at) = self.cancelling {
             if at.elapsed() >= std::time::Duration::from_secs(15) {
@@ -644,6 +689,7 @@ pub(crate) struct ReviewSession {
     manual_copy: Option<(client::CloudReportSource, u64, Option<u64>)>,
     manual_retry: Option<(u64, std::time::Instant)>,
     manual_retry_unsent: bool,
+    held_retry: Option<HeldRefresh>,
 }
 
 impl ReviewSession {
@@ -678,6 +724,7 @@ impl ReviewSession {
             manual_copy: None,
             manual_retry: None,
             manual_retry_unsent: false,
+            held_retry: None,
         }
     }
 
@@ -725,6 +772,9 @@ impl ReviewSession {
     }
     pub(crate) fn actions(&self) -> Vec<ConflictAction> {
         if self.hold_cancel.is_some(){return vec![ConflictAction::Cancel];}
+        if self.active_held_retry().is_some_and(|retry| !retry.rejected) {
+            return vec![ConflictAction::Cancel];
+        }
         if let Some(watch) = &self.watch {
             return if watch.failed() { vec![ConflictAction::Cancel, ConflictAction::CheckAgain] }
                 else { vec![ConflictAction::Cancel] };
@@ -773,6 +823,23 @@ impl ReviewSession {
         }
     }
 
+    fn active_held_retry(&self) -> Option<&HeldRefresh> {
+        self.watch.as_ref().and_then(|watch| watch.held_retry.as_ref()).or(self.held_retry.as_ref())
+    }
+
+    fn record_held_retry(&mut self, retry: Option<HeldRefresh>, frame: u64) {
+        self.manual_retry_unsent = retry.is_none();
+        if let Some(retry) = retry {
+            self.begin_resolving(ConflictAction::CheckAgain);
+            if let Some(watch) = self.watch.as_mut() {
+                watch.held_retry = Some(retry);
+            } else {
+                self.held_retry = Some(retry);
+            }
+        }
+        self.reset_controls(frame);
+    }
+
     fn presentation_identity(&self, page_visit: u64, live_owner: SteamId,
         live_epoch: u64, card: Rect, scale: f32, active: bool) -> Id {
         // The manual source is already exact-equated by open_manual_scoped
@@ -785,6 +852,7 @@ impl ReviewSession {
             .with((self.held_launch.is_some(), self.origin, receipt, copy,
                 self.watch.is_some(), self.resolving.is_some(), self.hold_cancel.is_some(),
                 self.manual_retry.as_ref().map(|(read, _)| *read), active))
+            .with(self.active_held_retry().map(|r| (r.request, r.rejected)))
             .with((card.left().to_bits(), card.top().to_bits(), card.width().to_bits(),
                 card.height().to_bits(), scale.to_bits()))
     }
@@ -1378,9 +1446,16 @@ pub(crate) fn sync_state(
         if let Some(watch) = session.watch.as_mut() {
             let before = (watch.cancel_label(), watch.can_cancel(), watch.failed());
             watch.observe(&app.state);
-            if before != (watch.cancel_label(), watch.can_cancel(), watch.failed()) {
+            let rejected = watch.held_retry.as_mut().is_some_and(|retry| retry.observe_rejection(&app.state));
+            if rejected || before != (watch.cancel_label(), watch.can_cancel(), watch.failed()) {
                 session.reset_controls(frame);
             }
+        }
+        if session.held_retry.as_mut().is_some_and(|retry| retry.observe_rejection(&app.state)) {
+            if let Some(res) = session.resolving.as_mut() {
+                res.error = Some(t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy.").into());
+            }
+            session.reset_controls(frame);
         }
         if session.hold_cancel.is_some() {
             finished=session.origin.is_some_and(|scope|app.state.matches_applied_launch_outcome(&scope,&client::LaunchOutcome::Cancelled));
@@ -1506,19 +1581,25 @@ pub(crate) fn sync_state(
             }
         }
         if close_manual { bp.cloud_conflict.close(); }
-        // The launch-held flow has its separate origin/continuation ticket.
-        if let Some(session) = bp.cloud_conflict.session.as_mut().filter(|s|
-            s.manual_copy.is_none() && s.watch.is_none()
-                && s.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain))
-        {
-            if let Some(rep) = app.state.cloud.get(&session.app_id).filter(|r|
-                !same_live_report(&session.report, r) && verified_origin(&app.state, r) == Some(None))
-            {
-                session.report = rep.clone();
-                session.origin = None;
-                session.held_launch = None;
+        // A held retry without a choice watch (e.g. the earlier choice was
+        // never enqueued) still requires a fresh exact scoped read receipt.
+        if let Some(session) = bp.cloud_conflict.session.as_mut().filter(|s| s.watch.is_none()) {
+            if let Some(report) = session.held_retry.as_ref().and_then(|retry|
+                retry.replacement(&app.state, &session.report, session.origin?)).cloned() {
+                session.report = report;
+                session.held_retry = None;
                 session.resolving = None;
+                session.manual_retry_unsent = false;
                 session.reset_controls(frame);
+            } else if session.origin.is_none() && session.manual_copy.is_none()
+                && session.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain) {
+                // Preserve the non-held legacy manual reader on its own route.
+                if let Some(rep) = app.state.cloud.get(&session.app_id).filter(|r|
+                    !same_live_report(&session.report, r) && verified_origin(&app.state, r) == Some(None)) {
+                    session.report = rep.clone();
+                    session.resolving = None;
+                    session.reset_controls(frame);
+                }
             }
         }
     }
@@ -1680,7 +1761,7 @@ pub(crate) fn show(
     }
     session.retire_stale_source(frame);
     let armed = session.armed(frame);
-    if session.manual_retry.is_some() {
+    if session.manual_retry.is_some() || session.active_held_retry().is_some_and(|r| !r.rejected) {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if !armed {
@@ -1817,6 +1898,9 @@ pub(crate) fn show(
             (icons::WARNING, std::borrow::Cow::Borrowed(t!(
                 "The request could not be sent. Recheck the saves before submitting again."
             )), t.away)
+        } else if let Some(retry) = session.active_held_retry() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            (icons::REFRESH, std::borrow::Cow::Borrowed(retry.note()), if retry.rejected { t.away } else { t.accent })
         } else if let Some(watch)=&session.watch{
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             (icons::REFRESH,std::borrow::Cow::Borrowed(watch.note()),if watch.failed(){t.away}else{t.accent})
@@ -2160,6 +2244,8 @@ pub(crate) fn show(
                 return false;
             }
             if action == ConflictAction::CheckAgain {
+                // The actual scoped send below may refuse an expired holder;
+                // let that path render the failure rather than silently swallowing it.
                 return current && idle && s.manual_retry.is_none() && s.can_apply(action);
             }
             let latest = if let Some((source, read, _)) = &s.manual_copy {
@@ -2251,14 +2337,26 @@ pub(crate) fn show(
             }
             ConflictAction::CheckAgain => {
                 if let Some(session) = bp.cloud_conflict.session.as_mut() {
-                    if let Some((source, _, _)) = &session.manual_copy {
+                    if let Some(scope) = session.origin {
+                        // Never route a launch-held retry through the manual or
+                        // generic AppID check: that would discard its held offer.
+                        let retry = session.held_cancel_scope(&f.app.state).and_then(|live_scope| {
+                            let (source, _) = f.app.state.cloud_source_for_manual_review(
+                                session.app_id, &session.install_dir, &session.report)?;
+                            let request = f.app.client.try_check_held_cloud_copy(
+                                source.clone(), live_scope, &session.report)?;
+                            Some(HeldRefresh { source, request, scope, began: std::time::Instant::now(), rejected: false })
+                        });
+                        session.record_held_retry(retry, frame);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                    } else if let Some((source, _, _)) = &session.manual_copy {
                         let request = f.app.client.try_check_cloud_copy(source.clone());
                         session.record_manual_retry_enqueue(request, std::time::Instant::now(), frame);
                         if request.is_some() {
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                         }
                     } else if let Some(cmd) = f.app.state.cloud_recheck_command(session.app_id, session.install_dir.clone()) {
-                        // Keep old held receipt until its own actor reports a replacement.
+                        // Legacy non-held manual reader only.
                         session.begin_resolving(ConflictAction::CheckAgain);
                         f.app.client.send(cmd);
                     }
@@ -2323,18 +2421,24 @@ fn paint_conflict_rows(ui: &mut Ui, list_clip: Rect, report: &CloudReport,
 fn paint_conflict_content(ui: &mut Ui, report: &CloudReport, s: f32, text: Color32, dim: Color32) {
     let remote_names: BTreeSet<&str> = report.files.iter().map(|f| f.name.as_str()).collect();
     for c in &report.conflicts {
-        // Keep full values; wrapping increases row height inside whichever
-        // reading viewport is active instead of hiding part of a timestamp.
+        // The file path owns the full row width. Keep the two labelled
+        // versions in the same left-cloud/right-local order as the cards,
+        // even when the cards and this row are in different scroll positions.
         let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
+        ui.add(egui::Label::new(egui::RichText::new(name)
+            .font(w::font(14.5 * s)).color(text)).wrap().selectable(false));
         let local = format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size));
         let cloud = if remote_names.contains(c.name.as_str()) {
             let size = review_size_label((c.cloud_size != 0).then_some(c.cloud_size));
             format!("{} · {size}", timestamp_label(c.cloud_time))
         } else { t!("No cloud copy").to_string() };
-        ui.columns(3, |columns| {
-            for (column, value, color) in [(0, name, text), (1, local, dim), (2, cloud, dim)] {
-                columns[column].add(egui::Label::new(egui::RichText::new(value)
-                    .font(w::font(14.5 * s)).color(color)).wrap().selectable(false));
+        ui.columns(2, |columns| {
+            let versions = [(t!("Cloud saves"), cloud), (t!("Local saves"), local)];
+            for (column, (label, value)) in columns.iter_mut().zip(versions) {
+                column.add(egui::Label::new(egui::RichText::new(label)
+                    .font(w::font_semibold(14.5 * s)).color(text)).wrap().selectable(false));
+                column.add(egui::Label::new(egui::RichText::new(value)
+                    .font(w::font(14.5 * s)).color(dim)).wrap().selectable(false));
             }
         });
         ui.separator();
@@ -2518,6 +2622,56 @@ mod tests {
         std::fs::rename(&a_dir, tmp.path().join("detached-copy")).unwrap();
         assert_eq!(state.cloud_read_for_request(&a, 101), Some(3), "actor read is still cached");
         assert!(current_manual_retry_report(&state, &a, 101).is_none(), "source was removed");
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w45_held_refresh_accepts_only_exact_new_copy_turn_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a_dir = tmp.path().join("a");
+        let b_dir = tmp.path().join("b");
+        std::fs::create_dir(&a_dir).unwrap();
+        std::fs::create_dir(&b_dir).unwrap();
+        let a = client::CloudReportSource::capture(7, 9, 440, &a_dir).unwrap();
+        let b = client::CloudReportSource::capture(7, 9, 440, &b_dir).unwrap();
+        let scope = client::LaunchScope { owner: 7, login_epoch: 9, app_id: 440,
+            turn: 5, phase: client::LaunchPhase::Cloud };
+        let old = sample_report(true);
+        let mut fresh = old.clone();
+        fresh.review = Some(Arc::new(()));
+        let mut state = client::State::default();
+        state.steam_id = 7;
+        state.account = "fixture".into();
+        state.launch_epoch = 9;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.apply(&client::Event::LaunchScoped { scope, outcome: client::LaunchOutcome::Begun });
+        state.apply(&client::Event::LaunchScoped { scope, outcome: client::LaunchOutcome::HeldCloudReview });
+        let publish = |state: &mut client::State, source: &client::CloudReportSource, read, request| {
+            use client::Event;
+            state.apply(&Event::CloudSyncing { app_id: 440 });
+            state.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch: 9, app_id: 440, read });
+            state.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 9, app_id: 440,
+                report: fresh.review.clone().unwrap(), origin: Some(scope) });
+            state.apply(&Event::CloudReport { report: fresh.clone(), held_launch: None });
+            state.apply(&Event::CloudQuotaReadFinished { owner: 7, epoch: 9, app_id: 440, read, limit: None });
+            state.apply(&Event::CloudSourceRead { source: source.clone(), read, request: Some(request), report: fresh.clone() });
+        };
+        let mut retry = HeldRefresh { source: a.clone(), request: 101, scope,
+            began: std::time::Instant::now(), rejected: false };
+        publish(&mut state, &a, 1, 100);
+        assert!(retry.replacement(&state, &old, scope).is_none(), "old request");
+        publish(&mut state, &b, 2, 101);
+        assert!(retry.replacement(&state, &old, scope).is_none(), "other copy");
+        publish(&mut state, &a, 3, 101);
+        assert!(retry.replacement(&state, &old, scope).is_some(), "fresh exact conflict");
+        let other = client::LaunchScope { turn: 6, ..scope };
+        assert!(retry.replacement(&state, &old, other).is_none(), "wrong turn");
+        state.apply(&client::Event::CloudSourceReadRejected { source: b, request: 100, busy: false });
+        assert!(!retry.observe_rejection(&state), "old request and wrong copy");
+        state.apply(&client::Event::CloudSourceReadRejected { source: a, request: 101, busy: false });
+        assert!(retry.observe_rejection(&state));
+        assert!(retry.replacement(&state, &old, scope).is_none(), "rejected read cannot renew consent");
     }
 
     #[test]
@@ -2713,6 +2867,62 @@ mod tests {
         }
         assert!(first_y.is_some() && moved, "controller must scroll the file viewport, not the buttons");
     }
+
+    #[test]
+    fn w44_conflict_rows_keep_wrapped_path_and_known_version_sides() {
+        let name = format!("fixture/{}/slot.sav", "a-very-long-synthetic-folder/".repeat(5));
+        let mut report = sample_report(true);
+        report.conflicts.truncate(1);
+        report.files.truncate(1);
+        let c = &mut report.conflicts[0];
+        c.name = name.clone();
+        c.local_time = 0;
+        c.local_size = 0;
+        c.cloud_time = 0;
+        c.cloud_size = 0;
+        report.files[0].name = name.clone();
+        report.files[0].time = 0;
+        report.files[0].size = 0;
+
+        let local_value = format!("{} · {}", timestamp_label(0), ui::bytes(0));
+        let cloud_value = format!("{} · {}", timestamp_label(0), review_size_label(None));
+        assert_ne!(cloud_value, local_value, "unknown cloud size is not a zero-byte local file");
+
+        for s in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(390.0, 460.0));
+            for have_cloud in [true, false] {
+                let mut row = report.clone();
+                if !have_cloud {
+                    row.files.clear();
+                }
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() },
+                    |ui| paint_conflict_content(ui, &row, s, Color32::WHITE, Color32::GRAY));
+                let pos_for = |wanted: &str| {
+                    out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text.as_str() == wanted => {
+                            assert!(!t.galley.elided);
+                            Some((t.pos, t.galley.rows.len(), t.galley.size()))
+                        }
+                        _ => None,
+                    }).expect("full file path, version label or value")
+                };
+                let (path, rows, path_size) = pos_for(&name);
+                let (cloud_label, ..) = pos_for(t!("Cloud saves"));
+                let (local_label, ..) = pos_for(t!("Local saves"));
+                let expected = if have_cloud { cloud_value.as_str() } else { t!("No cloud copy") };
+                let (cloud, ..) = pos_for(expected);
+                let (local, ..) = pos_for(&local_value);
+                assert!(rows > 1 && path.y + path_size.y <= cloud_label.y + 1.0);
+                assert!(cloud_label.x < local_label.x && cloud.x < local.x);
+                assert!(cloud.y > cloud_label.y && local.y > local_label.y);
+                assert!(area.contains_rect(Rect::from_min_size(path, path_size)));
+                out.textures_delta.clear();
+            }
+        }
+    }
+
 
     #[test]
     fn w36_cloud_overflow_scrolls_full_note_without_moving_source_or_footer() {
