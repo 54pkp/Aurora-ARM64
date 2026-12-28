@@ -2835,7 +2835,9 @@ pub(super) fn record_settings_page_scale(ctx: &egui::Context, scale: Option<(f32
 
 fn same_pass_settings_scale(ctx: &egui::Context) -> Option<SettingsLayoutScale> {
     let stamp = SettingsPaintPass::current(ctx);
-    ctx.data(|d| d.get_temp::<SettingsLayoutScale>(settings_layout_scale_id(ctx)))
+    // viewport_id takes Context state: acquire the id before entering data.
+    let id = settings_layout_scale_id(ctx);
+    ctx.data(|d| d.get_temp::<SettingsLayoutScale>(id))
         .filter(|(at, _, _)| *at == stamp)
 }
 
@@ -3109,6 +3111,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
     if let Some(ctx) = ctx && bp.settings.section == ACCESSIBILITY {
         rows.splice(1..1, scale_preview_actions(bp, ctx));
         if steam_ui {
+            rows.push(mono_audio::row(bp, ctx));
             rows.extend(reader_panel::rows(bp,ctx));
             reader_panel::publish_public_labels(bp,ctx,&rows,reduced_motion,txt_pct);
         }
