@@ -262,8 +262,41 @@ pub(super) enum DraftProblem {
     TooManyUnconfirmed,
 }
 
+/// The picker filters a visit-local projection. Neither its query nor its
+/// keyboard state is reachable from DraftDisk or a Send confirmation.
+#[derive(Default)]
+pub(super) struct EmoticonSearch {
+    visit: Option<(egui::Id, u64)>,
+    pub(super) query: String,
+    pub(super) editing: bool,
+    pub(super) keyboard: super::osk::OskState,
+}
+
+impl EmoticonSearch {
+    pub(super) fn observe(&mut self, scope: egui::Id, frame: u64, reopened: bool) {
+        if reopened || !self.current(scope, frame) {
+            *self = Self::default();
+        }
+        self.visit = Some((scope, frame));
+    }
+
+    pub(super) fn current(&self, scope: egui::Id, frame: u64) -> bool {
+        self.visit.is_some_and(|(previous, seen)| previous == scope
+            && frame.checked_sub(seen).is_some_and(|gap| gap <= 1))
+    }
+
+    pub(super) fn finish_edit(&mut self) {
+        self.editing = false;
+        self.keyboard = Default::default();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Drafts {
+    pub(super) emoticon_search: EmoticonSearch,
+    // Last visible picker pass; retain a one-frame tail to swallow the
+    // release or IME batch when an overlay closes before it can repaint.
+    emoticon_input: Option<(egui::Context, u64, bool)>,
     owner: SteamId,
     disk: Option<DraftDisk>,
     // If a private recovery directory is locked/unwritable during sign-out,
@@ -300,7 +333,8 @@ impl Drafts {
         if self.owner == owner {
             if owner == 0 {
                 let blocked_recovery = std::mem::take(&mut self.blocked_recovery);
-                *self = Self { blocked_recovery, ..Self::default() };
+                let emoticon_input = self.emoticon_input.take();
+                *self = Self { blocked_recovery, emoticon_input, ..Self::default() };
             }
             return false;
         }
@@ -320,8 +354,9 @@ impl Drafts {
                 Err(_) => (None, true),
             }
         };
+        let emoticon_input = self.emoticon_input.take();
         *self = Self {
-            owner, disk, blocked_recovery, recovery_unavailable,
+            owner, disk, blocked_recovery, recovery_unavailable, emoticon_input,
             ..Self::default()
         };
         switched
@@ -452,14 +487,32 @@ impl Drafts {
         self.rendered = None;
     }
 
+    /// Physical edit/IME routes are evaluated before the picker paints.
+    fn emoticon_input_recent(&self) -> Option<bool> {
+        let (ctx, seen, editing) = self.emoticon_input.as_ref()?;
+        (ctx.cumulative_frame_nr().checked_sub(*seen)? <= 1).then_some(*editing)
+    }
+
+    pub(super) fn observe_emoticon_input(&mut self, ctx: &egui::Context, editing: bool) {
+        let frame = ctx.cumulative_frame_nr();
+        let editing = editing || self.emoticon_input.as_ref()
+            .is_some_and(|(_, seen, was_editing)| *seen == frame && *was_editing);
+        self.emoticon_input = Some((ctx.clone(), frame, editing));
+        self.system_preedit = false;
+        if editing {
+            self.pending = None;
+        }
+    }
+
     pub(super) fn system_preedit(&mut self, active: bool) {
-        self.system_preedit = active;
+        self.system_preedit = active && self.emoticon_input_recent().is_none();
     }
 
     // Physical edits run before painting. The first unavailable frame must
     // not modify or copy the draft that belonged to the previous view.
     pub(super) fn accepts_editor_input(&self, state: &client::State) -> bool {
-        self.owner != 0 && self.owner == state.steam_id && self.suspended.is_none()
+        self.emoticon_input_recent().is_none()
+            && self.owner != 0 && self.owner == state.steam_id && self.suspended.is_none()
             && !self.navigation_blocked && match self.target {
             Some(ChatTarget::Group(group, room)) => state.chat_groups.get(&group)
                 .and_then(|g| g.channel(room)).is_some_and(|ch| !ch.voice_allowed),
@@ -470,6 +523,7 @@ impl Drafts {
 
     pub(super) fn suspend(&mut self, caret: usize) {
         self.cancel_confirmation();
+        self.emoticon_search = Default::default();
         self.system_preedit = false;
         if self.owner != 0 && self.target.is_some() && self.suspended.is_none() {
             sanitize_in_place(&mut self.text);
@@ -583,6 +637,7 @@ impl Drafts {
             self.saved.push((self.key(key), old, was_rejected, prior_seen, prior_problem));
         }
         self.target = next;
+        self.emoticon_search = Default::default();
         self.checkpoint_problem = problem;
         true
     }
@@ -637,7 +692,8 @@ impl Drafts {
     }
 
     pub(super) fn request(&mut self, target: ChatTarget) {
-        if !self.offline && self.owner != 0 && self.target == Some(target)
+        if self.emoticon_input_recent() != Some(true)
+            && !self.offline && self.owner != 0 && self.target == Some(target)
             && self.suspended.is_none() && self.pending.is_none() && !self.navigation_blocked {
             self.refresh_receipts(false);
             if self.tracked.iter().filter(|entry| entry.status != SendStatus::Accepted).count() >= MAX_UNRESOLVED_SENDS {
@@ -686,7 +742,8 @@ impl Drafts {
     ) -> Option<(client::Command, String)> {
         let (confirmed_target, confirmed_text) = self.pending.take()?;
         let scope = DraftKey { owner, target };
-        if self.offline || self.navigation_blocked || confirmed_target != scope
+        if self.emoticon_input_recent() == Some(true)
+            || self.offline || self.navigation_blocked || confirmed_target != scope
             || confirmed_text != self.text
             || self.system_preedit
             || self.suspended.is_some()
@@ -750,6 +807,68 @@ mod tests {
         d.rendered(Friend(2));
         d.request(Friend(2));
         d
+    }
+
+    #[test]
+    fn w40_emoticon_search_never_turns_editor_input_into_a_send() {
+        let ctx = egui::Context::default();
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        let mut d = Drafts { owner: 1, target: Some(Friend(2)), text: "  保留 draft  ".into(),
+            ..Default::default() };
+        let original = d.text.clone();
+        d.rendered(Friend(2));
+        d.request(Friend(2));
+        assert!(d.pending.is_some());
+
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            d.observe_emoticon_input(ui.ctx(), true);
+            d.emoticon_search.query = "机甲 CAT".into();
+            d.system_preedit(true);
+            d.request(Friend(2));
+            assert!(!d.system_preedit && d.pending.is_none());
+            assert!(!d.accepts_editor_input(&state));
+            assert!(d.take_send(1, Friend(2), true, false).is_none());
+            assert_eq!(d.text, original);
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert!(!d.accepts_editor_input(&state), "close edge still owns the old frame");
+            d.request(Friend(2));
+            assert!(d.take_send(1, Friend(2), true, false).is_none());
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert!(d.accepts_editor_input(&state));
+            assert_eq!(d.text, original);
+        });
+    }
+
+    #[test]
+    fn w40_emoticon_search_retires_scope_without_parking_the_query() {
+        let mut d = Drafts { owner: 4, target: Some(Friend(2)), text: "友人草稿".into(),
+            ..Default::default() };
+        let friend = egui::Id::unique((4, 10, Friend(2)));
+        let group = egui::Id::unique((4, 11, Group(3, 5)));
+        let new_login = egui::Id::unique((6, 12, Group(3, 5)));
+        d.emoticon_search.observe(friend, 7, true);
+        d.emoticon_search.query = "机甲".into();
+        d.emoticon_search.editing = true;
+        d.emoticon_search.observe(friend, 8, false);
+        assert_eq!(d.emoticon_search.query, "机甲");
+        d.emoticon_search.finish_edit();
+        assert!(!d.emoticon_search.editing);
+        assert_eq!(d.emoticon_search.query, "机甲");
+
+        assert!(d.try_select(Some(Group(3, 5))));
+        assert!(d.emoticon_search.query.is_empty() && d.text.is_empty());
+        d.emoticon_search.observe(group, 9, false);
+        d.emoticon_search.query = "room scope".into();
+        d.emoticon_search.observe(new_login, 10, false);
+        assert!(d.emoticon_search.query.is_empty());
+        d.emoticon_search.query = "same visit reopened".into();
+        d.emoticon_search.observe(new_login, 11, true);
+        assert!(d.emoticon_search.query.is_empty());
+        assert!(d.try_select(Some(Friend(2))));
+        assert_eq!(d.text, "友人草稿");
     }
 
     #[test]
