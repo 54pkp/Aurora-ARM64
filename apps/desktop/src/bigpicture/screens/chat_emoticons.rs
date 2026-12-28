@@ -617,6 +617,7 @@ fn favorite_id(scope: Id, item: &PickerItem) -> Id {
 fn tray_input_stamp(composition: Id, query: &str, editing: bool, available: &[PickerItem], search: bool) -> Id {
     composition.with((query, editing, available, search))
 }
+
 fn exact_cell(previous: Option<&TrayCursor>, frame: u64, draft: Id, id: Id, rect: Rect) -> bool {
     previous.is_some_and(|prev| prev.frame.checked_add(1) == Some(frame)
         && prev.draft == draft
@@ -679,17 +680,34 @@ fn edit_tray_query(
     let press = bp.focus.take_press() && !opening && dir.is_none()
         && bp.focus.current == Some(search_id);
     let pad = bp.device == super::super::input::Device::Pad;
-    let input = osk::OskInput {
-        dir: dir.filter(|_| pad),
-        confirm: press && pad,
-        rt: f.rt && !opening && dir.is_none(),
-        ..Default::default()
+    let back = bp.drafts.emoticon_search.take_back();
+    let input = if back {
+        osk::OskInput { back: true, ..Default::default() }
+    } else {
+        osk::OskInput {
+            dir: dir.filter(|_| pad),
+            confirm: press && pad,
+            rt: f.rt && !opening && dir.is_none(),
+            ..Default::default()
+        }
     };
     bp.focus.redirect_direction(search_id);
     bp.focus.hide_ring();
     bp.preferred = Some(search_id);
     let state = &mut bp.drafts.emoticon_search;
     let editor = search_id.with("query");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let back_fenced = BigPicture::chat_back_frame(ui.ctx());
+    let ime_cancelled = state.native_cancel_fenced(frame);
+    if !back_fenced && !ime_cancelled && ui.ctx().memory(|m| m.has_focus(editor)) {
+        ui.ctx().input(|i| {
+            for event in &i.events {
+                if let egui::Event::Ime(ime) = event {
+                    state.observe_native_ime(ime);
+                }
+            }
+        });
+    }
     let margin = (12.0 * s).min(screen.width() * 0.04);
     let row_h = search_header_height(s) + 8.0 * s;
     let bar = Rect::from_min_max(
@@ -697,7 +715,7 @@ fn edit_tray_query(
         pos2(screen.right() - margin, screen.top() + margin + row_h),
     );
     let keyboard_screen = Rect::from_min_max(pos2(screen.left(), bar.bottom() + margin), screen.max);
-    let mut close = press && !pad;
+    let mut close = press && !pad && !back_fenced;
 
     egui::Area::new(search_id.with("overlay"))
         .order(egui::Order::Foreground)
@@ -715,9 +733,10 @@ fn edit_tray_query(
             let field = Rect::from_min_max(inner.min, pos2(clear.left() - pad_x, inner.bottom()));
             let physical_edit = ui.put(field, egui::TextEdit::singleline(&mut state.query)
                 .id(editor).hint_text(t!("Search")).char_limit(MAX_QUERY_CHARS)
+                .interactive(!back_fenced && !ime_cancelled)
                 .font(w::font(18.0 * s)).desired_width(field.width()));
 
-            if opening || (!physical_edit.has_focus() && !close) {
+            if !back_fenced && !ime_cancelled && (opening || (!physical_edit.has_focus() && !close)) {
                 physical_edit.request_focus();
             }
             if physical_edit.changed() {
@@ -725,18 +744,25 @@ fn edit_tray_query(
                 state.keyboard.selected_all = false;
                 ui.ctx().request_repaint();
             }
-            if ui.put(clear, egui::Button::new(t!("Clear"))).clicked() {
+            if ui.put(clear, egui::Button::new(t!("Clear"))).clicked() && !back_fenced {
+                state.cancel_native_preedit();
                 state.query.clear();
                 state.keyboard = OskState::default();
                 ui.ctx().request_repaint();
             }
-            close |= ui.put(done, egui::Button::new(t!("Done"))).clicked();
-            if !close && keyboard_screen.is_positive() {
+            close |= ui.put(done, egui::Button::new(t!("Done"))).clicked() && !back_fenced;
+            if !close && (!back_fenced || back) && keyboard_screen.is_positive() {
                 state.keyboard.configure_private_field_pinyin(true,
                     i18n::language() == i18n::Lang::SimplifiedChinese);
                 state.keyboard.sync_target(editor, &state.query);
+                // A Back is cancellation, not a normal key awaiting the
+                // slide-in hit gate. Only this private Back pass skips motion;
+                // the only admitted operation in its batch is Back itself.
+                let instant = state.keyboard.instant_menus;
+                state.keyboard.instant_menus |= back;
                 let actions = osk::draw_overlay(&mut state.keyboard, ui, &f.t, s,
                     keyboard_screen, f.now, t!("Done"), input);
+                state.keyboard.instant_menus = instant;
                 for action in actions {
                     use osk::OverlayAction::*;
                     match action {
@@ -749,6 +775,8 @@ fn edit_tray_query(
                         _ => {}
                     }
                 }
+            } else if back && !ime_cancelled {
+                close = true;
             }
             if close {
                 ui.memory_mut(|m| m.surrender_focus(editor));
@@ -756,6 +784,11 @@ fn edit_tray_query(
         });
     if close {
         state.finish_edit();
+        if !back_fenced {
+            // Native keyboard's touch Cancel/Done also retires the old footer
+            // release; it must not synthesize a second Back on the next pass.
+            ui.ctx().data_mut(|d| d.insert_temp(Id::unique("bp-chat-back-frame"), frame));
+        }
         ui.ctx().request_repaint();
     }
 }
@@ -784,14 +817,16 @@ pub(super) fn draw_tray(
     let owner = f.app.state.steam_id;
     let account_epoch = f.app.qam_identity_epochs().0;
     let owner_key = (owner != 0).then(|| Id::unique((owner, account_epoch, f.app.state.launch_epoch)));
-    let scope = Id::unique((
-        super::chat_history::reader_scope(owner, account_epoch, f.app.state.launch_epoch, target),
-        bp.page_focus_epoch, bp.in_game(), steam_skin, ui.ctx().viewport_id(),
-    ));
+    // This scope also names the editor used by consume_chat_search_back.
+    let scope = super::super::chat_drafts::EmoticonSearch::scope(owner, account_epoch,
+        f.app.state.launch_epoch, target, bp.page_focus_epoch, steam_skin).with((bp.in_game(), ui.ctx().viewport_id()));
     let composition = Id::unique((&bp.drafts.text, bp.osk.caret, bp.osk.selected_all));
     let url_open = steam_skin && ui.ctx().data(|d|
         d.get_temp::<Option<String>>(Id::unique(("bp-chat-pending-url", target))).flatten().is_some());
-    let active = ui.is_enabled() && ui.opacity() >= 0.99 && !url_open && !f.app.exiting
+    let back_fenced = BigPicture::chat_back_frame(ui.ctx());
+    let back_paint_only = ui.ctx().data(|d| d.get_temp::<(u64, u64)>(Id::unique("bp-chat-back-paint-only")))
+        == Some((frame, bp.page_focus_epoch));
+    let active = (ui.is_enabled() || back_paint_only) && ui.opacity() >= 0.99 && !url_open && !f.app.exiting
         && !bp.chat_keys && !bp.osk.composing() && bp.chat_visible(target, ui.ctx())
         && (f.app.demo || bp.drafts.accepts_picker_owner(&f.app.state))
         && super::super::handoff::focused(ui.ctx());
@@ -833,6 +868,7 @@ pub(super) fn draw_tray(
     let search = active && layout.search && bp.drafts.emoticon_search.current(scope, frame);
     let editing = search && bp.drafts.emoticon_search.editing;
     let browse = active && !editing;
+    let can_input = browse && ui.is_enabled() && !back_fenced && !back_paint_only;
     let query = if search { bp.drafts.emoticon_search.query.clone() } else { String::new() };
     let mut history = ui.ctx().data(|d| d.get_temp::<TrayHistory>(history_key)).unwrap_or_default();
     history.bind(owner_key);
@@ -841,7 +877,7 @@ pub(super) fn draw_tray(
     let mut requested_at = prior.as_ref().and_then(|c| c.inventory_requested_at);
     // A missing cache is not an empty inventory. Use the normal read path once
     // per visible visit, not on every paint or while offline/covered.
-    if inv.is_none() && requested_at.is_none() && active && owner != 0
+    if inv.is_none() && requested_at.is_none() && can_input && owner != 0
         && !f.app.demo && matches!(f.app.state.link, client::Link::Online)
         && first_pass
     {
@@ -875,7 +911,13 @@ pub(super) fn draw_tray(
     let grid_w = right - left - pad_x * 2.0;
     let cols = layout.cols;
     let capacity = layout.max_rows * cols;
-    let neutral_pass = browse && first_pass && !f.x && !f.y;
+    let restore_id = if browse && first_pass && search {
+        let exact_ids: Vec<_> = history.items(tab, &available).iter()
+            .map(|item| cell_id(scope, tab, item)).collect();
+        bp.drafts.emoticon_search.take_restore(scope, frame, &exact_ids, search_id)
+    } else { None };
+    let restored = restore_id.is_some();
+    let neutral_pass = can_input && first_pass && !restored && !f.x && !f.y;
     let fresh = prior.as_ref().is_some_and(|p| p.frame.checked_add(1) == Some(frame) && p.draft == draft);
     let shoulder = neutral_pass && fresh && (f.lb ^ f.rb);
     if shoulder {
@@ -887,6 +929,14 @@ pub(super) fn draw_tray(
     let mut selected = prior.as_ref().and_then(|c| c.item.as_ref())
         .filter(|item| items.contains(item)).cloned().or_else(|| items.first().cloned());
     let mut index = selected.as_ref().and_then(|item| items.iter().position(|i| i == item)).unwrap_or(0);
+    if let Some(id) = restore_id {
+        if let Some(position) = items.iter().position(|item| cell_id(scope, tab, item) == id) {
+            index = position;
+            selected = items.get(position).cloned();
+        }
+        bp.focus.redirect_direction(id);
+        bp.preferred = Some(id);
+    }
     let previous_focus = prior.as_ref().and_then(|c| c.focus);
     if !shoulder && neutral_pass && fresh
         && let Some(dir) = bp.focus.last_dir
@@ -947,13 +997,13 @@ pub(super) fn draw_tray(
     }
     // The host opens with an ordinal sentinel. No ordinal is a live cell ID:
     // an asynchronous inventory insertion cannot retarget an old input.
-    if browse && first_pass && (prior.is_none() || bp.focus.current == Some(first_item_id())) {
+    if browse && first_pass && !restored && (prior.is_none() || bp.focus.current == Some(first_item_id())) {
         if let Some(item) = &selected {
             bp.focus.current = Some(cell_id(scope, tab, item));
         } else {
             bp.focus.current = Some(if search { search_id } else { tab_id(scope, tab) });
         }
-    } else if browse && first_pass && let Some(prev) = prior.as_ref()
+    } else if browse && first_pass && !restored && let Some(prev) = prior.as_ref()
         && prev.focus.is_some_and(|id| prev.item.as_ref().is_some_and(|old|
             id == cell_id(scope, prev.tab, old) || id == favorite_id(scope, old)))
         && !items.iter().any(|candidate| bp.focus.current == Some(cell_id(scope, tab, candidate))
@@ -1050,7 +1100,7 @@ pub(super) fn draw_tray(
     let register = |bp: &mut BigPicture, id: Id, rect: Rect| {
         if !controls.contains(&(id, rect)) { return false; }
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
-        current_popup_activation(&hit, id, released)
+        can_input && !restored && current_popup_activation(&hit, id, released)
     };
     let favorite = favorite.map(|(id, rect, item)| (id, rect, register(bp, id, rect), item));
     let tab_controls = tab_rects.into_iter().map(|(t, id, rect)| (t, id, rect, register(bp, id, rect)))
@@ -1059,6 +1109,10 @@ pub(super) fn draw_tray(
         (id, rect, label, enabled, register(bp, id, rect))).collect::<Vec<_>>();
     let cells = cell_rects.into_iter().map(|(id, rect, item)| (id, rect, register(bp, id, rect), item))
         .collect::<Vec<_>>();
+    // A physical pointer from this pass cannot override a just-restored token.
+    if let Some(id) = restore_id {
+        bp.focus.redirect_direction(id);
+    }
     let final_focus = browse.then_some(bp.focus.current).flatten();
     let allow = |id, rect| activation_ok && stable.is_some() && exact_cell(prior.as_ref(), frame, draft, id, rect);
     let paint_control = |rect: Rect, label: &str, focused: bool, selected: bool, enabled: bool| {
@@ -1159,7 +1213,14 @@ pub(super) fn draw_tray(
         ui.ctx().request_repaint();
     }
     let current_focus = bp.focus.current;
-    if picked.is_some() || !browse || changed_tab || favorite_changed || open_search || clear_search {
+    if first_pass && search && browse && !changed_tab && !favorite_changed
+        && let Some(id) = current_focus.filter(|id| selected.as_ref()
+            .is_some_and(|item| *id == cell_id(scope, tab, item)))
+        && controls.iter().any(|(key, _)| *key == id)
+    {
+        bp.drafts.emoticon_search.remember_token(id);
+    }
+    if picked.is_some() || !can_input || restored || changed_tab || favorite_changed || open_search || clear_search {
         controls.clear();
         tap = VisibleTap::default();
     }
@@ -1180,7 +1241,7 @@ pub(super) fn draw_tray(
         ui.ctx().request_repaint();
     }
     if first_pass && open_search {
-        bp.drafts.emoticon_search.editing = true;
+        bp.drafts.emoticon_search.begin_edit();
         bp.drafts.observe_emoticon_input(ui.ctx(), true);
         ui.ctx().request_repaint();
     }
@@ -1557,8 +1618,7 @@ mod tests {
         let draft = Id::new(("synthetic draft", 2));
         let cursor = TrayCursor {
             scope, frame: 10, tab: TrayTab::All, item: Some(a.clone()), focus: Some(id),
-            painted: vec![(id, rect)], draft, inventory_requested_at: None,
-            tap: VisibleTap::default(),
+            painted: vec![(id, rect)], draft, inventory_requested_at: None, tap: VisibleTap::default(),
         };
         assert!(exact_cell(Some(&cursor), 11, draft, id, rect));
         assert!(!exact_cell(Some(&cursor), 10, draft, id, rect));

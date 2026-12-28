@@ -758,6 +758,11 @@ impl Gate {
     /// A receipt belongs to the exact observed row and the uninterrupted
     /// lease for its particular control, not the reusable slider/stream ID.
     pub(super) fn owns_receipt(&self, intent: &Intent) -> bool {
+        self.owns_row_receipt(intent) || self.group_rows.get(&intent.binding.numeric_id)
+            .is_some_and(|row| row.owns_row_receipt(intent))
+    }
+
+    fn owns_row_receipt(&self, intent: &Intent) -> bool {
         let visible = match intent.change {
             TrackChange::Volume(_) => self.gain_visible.as_ref(),
             TrackChange::Mute { .. } => self.mute_visible.as_ref(),
@@ -772,13 +777,17 @@ impl Gate {
     /// A refused, stale, or timed-out write requires a new explicit gesture.
     /// Keep the current row's readback and error available for recovery.
     pub(super) fn cancel_receipt_gesture(&mut self, intent: &Intent) {
-        if self.owns_receipt(intent) {
+        if self.owns_row_receipt(intent) {
             self.pointer_owner = false;
             self.mute_pointer_owner = false;
+        } else if let Some(row) = self.group_rows.get_mut(&intent.binding.numeric_id)
+            && row.owns_row_receipt(intent)
+        {
+            row.pointer_owner = false;
+            row.mute_pointer_owner = false;
         }
     }
 
-    #[cfg(test)]
     pub(super) fn current_track(&self) -> Option<Id> {
         self.group_current.or_else(|| self.displayed.as_ref().map(Binding::row_id))
     }
@@ -928,7 +937,9 @@ impl Gate {
             return None;
         }
         let result = self.draw(rows, step, scope, latest, usable, pending);
-        if !grouped && latest.and_then(|p| select(scope, p))
+        if pending {
+            rows.note(super::t!("Applying the confirmed change…"));
+        } else if !grouped && latest.and_then(|p| select(scope, p))
             .is_none_or(|binding| !self.track_births.permits(&binding))
         {
             rows.note(super::t!("Unavailable"));

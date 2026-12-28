@@ -1184,12 +1184,14 @@ impl AimStream {
             self.remainder = [0.0; 2];
             return (zero, true);
         }
-        let delta = std::time::Duration::from_nanos(sample.ns - ns);
-        // A fresh receipt is not proof that adjacent source timestamps are
-        // contiguous: SDL can drain both events in the same poll.
-        if delta.is_zero() || delta >= super::GYRO_REPORT_MAX_AGE
-            || delta > std::time::Duration::from_secs_f32(MAX_DT_SECS)
-        {
+        let Some(delta_ns) = sample.ns.checked_sub(ns).filter(|&d| d != 0) else {
+            self.remainder = [0.0; 2];
+            return (zero, true);
+        };
+        let delta = std::time::Duration::from_nanos(delta_ns);
+        // A fresh delivery may drain events on both sides of a source stall.
+        if delta >= super::GYRO_REPORT_MAX_AGE
+            || delta > std::time::Duration::from_secs_f32(MAX_DT_SECS) {
             self.remainder = [0.0; 2];
             return (zero, true);
         }
