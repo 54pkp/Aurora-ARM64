@@ -6442,7 +6442,8 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
         let screen = egui::Rect::from_min_size(pos2(0., 0.), vec2(1920., 1080.));
-        let header = egui::Rect::from_min_size(pos2(100., 100.), vec2(250. * s, 26. * s));
+        let origin = pos2(100., 100.);
+        let width = 250. * s;
         let theme = ui::Theme::daylight();
         let id = qa_id("perf-launch-conditions-info");
         let mut focus = Focus::default();
@@ -6455,30 +6456,36 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
                 focus.begin(ui, None, press);
                 let mut rows = DrawerRows {
                     ui, theme: &theme, focus: &mut focus, clip,
-                    span: egui::Rangef::new(header.left(), header.right()), y: header.top(),
+                    span: egui::Rangef::new(origin.x, origin.x + width), y: origin.y,
                     s, active: true, place: Place::Page, open_style: true,
                 };
                 let before = rows.y;
                 performance_settings_info(&mut rows, &mut help, scope, true);
-                assert!((rows.y - before - 36. * s).abs() < 0.01);
+                // Native section: 24 points of spacing, 26 for the title, 10 after it.
+                assert!((rows.y - before - (24. + 26. + 10.) * s).abs() < 0.01);
                 compact_perf_note(&mut rows, t!("Using the per-game profile"));
                 if help.open { performance_launch_help_body(&mut rows, true); }
                 height = rows.y - before;
                 for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
                     for control in [LaunchHelpControl::FrameLimit, LaunchHelpControl::Tearing] {
                         let text = launch_control_help(control, lang);
-                        let galley = perf_note_galley(ui.painter(), header.width() - 8. * s, s, text);
+                        let galley = perf_note_galley(ui.painter(), width - 8. * s, s, text);
                         assert_eq!(galley.text(), text);
-                        assert!(galley.size().x <= header.width() - 8. * s + 1.0);
+                        assert!(galley.size().x <= width - 8. * s + 1.0);
                         assert!(!galley.text().is_empty());
                     }
                 }
             });
             out.textures_delta.clear();
-            (help.open, height, focus.exists(id))
+            (help.open, height, focus.focused())
         };
-        let (closed, baseline, exists) = frame(false, screen, vec![]);
-        assert!(!closed && exists);
+        let (closed, baseline, target) = frame(false, screen, vec![]);
+        assert!(!closed);
+        let (header, place) = target.expect("the live info action was registered");
+        assert_eq!(place, Place::Page);
+        assert!(screen.contains_rect(header));
+        assert!((header.top() - origin.y - 24. * s).abs() < 0.01);
+        assert!((header.height() - 26. * s).abs() < 0.01);
         let (open, expanded, _) = frame(true, screen, vec![]);
         assert!(open && expanded > baseline);
         let _ = frame(false, screen, vec![]);
@@ -6489,8 +6496,8 @@ fn w30_perf_launch_help_is_explicit_complete_and_scope_bound() {
         let (closed, collapsed, _) = frame(false, screen, click(false));
         assert!(!closed && (collapsed - baseline).abs() < 0.01);
         let clip = egui::Rect::from_min_max(screen.min, pos2(screen.right(), header.center().y));
-        let (_, _, exists) = frame(false, clip, vec![]);
-        assert!(!exists);
+        let (_, _, target) = frame(false, clip, vec![]);
+        assert!(target.is_none());
         assert!(!frame(true, clip, vec![]).0);
         assert!(!frame(false, clip, click(true)).0);
         assert!(!frame(false, clip, click(false)).0);
@@ -6510,7 +6517,8 @@ fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
         let mut focus = super::super::focus::Focus::default();
         let id = qa_id("perf-advanced-view");
         focus.current = Some(id);
-        let row = egui::Rect::from_min_size(pos2(210., 160.), vec2(160., 48. * s));
+        // Keep the native 60-point allocation separate from its 40-point input face.
+        let row = egui::Rect::from_min_size(pos2(210., 160.), vec2(160., 60. * s));
         let face = performance::view_mode_button_face(row, s).unwrap();
         let mut basic = false;
         let mut now = 0.0;
@@ -6532,7 +6540,7 @@ fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
                     s, active: true, place: Place::Page, open_style: true,
                 };
                 activations += usize::from(view_mode_button(&mut rows, if basic { "Advanced View" } else { "Basic View" }));
-                assert!((rows.y - row.bottom()).abs() < 0.001); // allocation stays 48
+                assert!((rows.y - row.bottom()).abs() < 0.001);
                 let (registered, place) = rows.focus.focused().unwrap();
                 assert!((registered.top() - face.top()).abs() < 0.001);
                 assert!((registered.bottom() - face.bottom()).abs() < 0.001);
