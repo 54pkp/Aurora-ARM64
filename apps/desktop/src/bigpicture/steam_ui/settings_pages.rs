@@ -1860,6 +1860,20 @@ impl SettingsPageLayout {
 
 
 
+    /// Official Store Field: described title/note on the left, one standard
+    /// 160x40 CSS Manage face on the right. Narrow layouts keep the original
+    /// wrapped generic row instead of overlapping or losing a control.
+    fn store_manage_geometry(row: Rect, scale: f32) -> Option<(Rect, Rect)> {
+        let u=primitives::sanitize_scale(scale);
+        if !row.is_positive() || !row.is_finite() || row.width()<240.0*u {return None;}
+        let pad=steam_skin_settings::settings_field_inset(row.width(),u);
+        let button=settings_paint::action_button(row,pad,(160.0*u).min(row.width()*0.40),
+            (40.0*u).min(row.height()));
+        let text=Rect::from_min_max(pos2(row.left()+pad,row.top()),pos2(button.left()-12.0*u,row.bottom()));
+        (text.is_positive() && row.contains_rect(text) && row.contains_rect(button)
+            && !text.intersects(button)).then_some((text,button))
+    }
+
     pub(in crate::bigpicture::settings) fn settings_action_field(row: Rect, scale: f32) -> Option<SettingsActionField> {
         let s = primitives::sanitize_scale(scale);
         // Keep the existing single-column layout on narrow screens rather than
@@ -1972,6 +1986,30 @@ fn settings_page_boundary_keeps_both_skins_geometry_and_touch_floor() {
     let wide = Rect::from_min_size(narrow.min, vec2(720.0, 70.0));
     let field = host::settings_action_field(wide, 1.0).unwrap();
     assert!(field.title.right() < field.button.left() && wide.contains_rect(field.button));
+}
+
+#[test]
+fn w50_store_manage_geometry_keeps_descriptions_separate_and_right_core_visible() {
+    for u in [1.0,1.5] {
+        let row=Rect::from_min_size(pos2(38.0,12.0),vec2(1007.0,64.0)*u);
+        let (text,button)=SettingsPageLayout::store_manage_geometry(row,u).unwrap();
+        assert!((button.width()-160.0*u).abs()<0.01);
+        assert!((button.height()-40.0*u).abs()<0.01);
+        assert!((button.center().y-row.center().y).abs()<0.01);
+        assert!(row.contains_rect(text)&&row.contains_rect(button));
+        assert!(text.right()+11.9*u<=button.left());
+        let tall=Rect::from_min_size(row.min,vec2(row.width(),160.0*u));
+        let (tall_text,tall_button)=SettingsPageLayout::store_manage_geometry(tall,u).unwrap();
+        assert!(row.width()==tall.width() && tall_text.width()==text.width());
+        assert!(tall_text.height()>text.height());
+        assert!((tall_button.height()-40.0*u).abs()<0.01);
+        let narrow=Rect::from_min_size(row.min,vec2(220.0*u,64.0*u));
+        assert!(SettingsPageLayout::store_manage_geometry(narrow,u).is_none());
+    }
+    let (title,note)=host::account::store_manage_card_content("store-management-0000000000000001-discovery").unwrap();
+    assert!(!title.is_empty()&&!note.is_empty()&&title!=note);
+    assert!(host::account::store_manage_card_content("store-management-invalid-discovery").is_none());
+    assert!(host::account::store_manage_card_content("store-preference-1-0-back").is_none());
 }
 
 #[test]
@@ -3697,6 +3735,44 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        if steam_skin && steam_launcher && section==STORE_SETTINGS
+                            && let Some((title,note))=account::store_manage_card_content(&key)
+                            && let Some((measured_text,_))=SettingsPageLayout::store_manage_geometry(
+                                Rect::from_min_size(pos2(x,y),vec2(width,64.0*control_scale)),control_scale)
+                        {
+                            let u=control_scale;
+                            let title_ink=steam_skin_settings::COLOR_SETTING_LABEL;
+                            let note_ink=steam_skin_settings::COLOR_SETTING_SECONDARY;
+                            let title_g=layout_wrapped(&q,&title,field_label_font.clone(),title_ink,measured_text.width(),usize::MAX);
+                            let note_g=layout_wrapped(&q,&note,field_note_font.clone(),note_ink,measured_text.width(),usize::MAX);
+                            let content_h=title_g.size().y+3.0*u+note_g.size().y;
+                            let h=(content_h+18.0*u).max(64.0*u).max(paint::MIN_HIT_TARGET_PX);
+                            let r=column.next(&mut y,h,row_gap);
+                            // One semantic row and one original scoped Act.
+                            // The right button is its real visible core, not
+                            // another focus item, response or RPC.
+                            let (id,hit,shown)=register_row(bp,&child,&mut rendered_rows,&mut first_row,&mut reveal,&key,r,&title);
+                            if let Some(response)=&hit.response {
+                                let accessible=format!("{} · {}",title,t!("Manage"));
+                                response.widget_info(||egui::WidgetInfo::labeled(
+                                    egui::Role::Button,child.is_enabled(),&accessible));
+                            }
+                            let primary=SettingsPageLayout::store_manage_geometry(shown,u);
+                            if let Some((text,button))=primary {
+                                let p=q.with_clip_rect(shown.intersect(row_clip));
+                                let label_p=p.with_clip_rect(text.intersect(row_clip));
+                                let top=text.center().y-content_h*0.5;
+                                label_p.galley(pos2(text.left(),top),title_g.clone(),title_ink);
+                                label_p.galley(pos2(text.left(),top+title_g.size().y+3.0*u),note_g,note_ink);
+                                let ink=settings_paint::paint_action_button_face(&p,button,hit.focused,u);
+                                paint::line(&p.with_clip_rect(button.intersect(row_clip)),button.center(),
+                                    Align2::CENTER_CENTER,t!("Manage"),field_label_font.clone(),ink,
+                                    (button.width()-12.0*u).max(1.0));
+                                dispatch_body(&child,&mut picked,f.actions,id,&hit,r,Some(button),
+                                    !skin_overlay && child.is_enabled() && !child.ctx().will_discard(),None,act);
+                            }
+                            continue;
+                        }
                         // Repaint only the C06 semantic choice row: no second
                         // hit target, no duplicate action, no separate scroll.
                         if section == APPEARANCE

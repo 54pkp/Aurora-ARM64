@@ -101,7 +101,7 @@ struct Active {
 }
 struct BackFence {
     scope: Scope, ctx: egui::Context, viewport: egui::ViewportId,
-    frame: u64, opener: Id,
+    frame: u64,
 }
 thread_local! {
     static NAV: RefCell<Option<Active>> = const { RefCell::new(None) };
@@ -126,7 +126,6 @@ fn back_consumed(bp: &BigPicture) -> bool {
             same_back_visit(v.scope, bp)
                 && v.viewport == v.ctx.viewport_id()
                 && v.frame == v.ctx.cumulative_frame_nr()
-                && bp.focus.current == Some(v.opener)
         });
         if !current { fence.take(); }
         current
@@ -257,8 +256,9 @@ pub(super) fn root_rows(bp:&BigPicture,f:&Frame<'_>)->Vec<Row>{
     let Some(scope)=Scope::capture(bp,f) else {return vec![info(t!("Store preferences"),t!("Unavailable"))];};
     Pane::ALL.into_iter().map(|pane| {
         let key=scope.root_key(pane);
-        // The existing generic button is the real Manage affordance until
-        // the separately authorized native field renderer is landed.
+        // Preserve all content in the narrow generic fallback. The native
+        // Store renderer takes title/note from Pane metadata and uses this
+        // same action and stable key, never a second registration.
         let label=format!("{} · {}\n{}",pane.title(),t!("Manage"),pane.note());
         action_row(&key,icons::CARET_RIGHT,&label,
             act(move|bp,f,ctx|open(pane,scope,bp,f,ctx)))
@@ -290,7 +290,7 @@ pub(super) fn consume_back(bp:&mut BigPicture)->bool{
     bp.settings.rows_paused=None;bp.settings.pending_step=None;
     let frame=view.ctx.cumulative_frame_nr();
     BACK_FENCE.with(|slot|*slot.borrow_mut()=Some(BackFence{
-        scope:view.scope,ctx:view.ctx.clone(),viewport:view.viewport,frame,opener:view.opener,
+        scope:view.scope,ctx:view.ctx.clone(),viewport:view.viewport,frame,
     }));
     view.ctx.request_repaint();true
 }

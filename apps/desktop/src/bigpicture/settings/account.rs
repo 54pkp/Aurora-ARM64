@@ -6,7 +6,9 @@ use super::*;
 mod store_discovery;
 
 pub(super) fn consume_store_preferences_back(bp:&mut BigPicture)->bool { store_discovery::consume_back(bp) }
-pub(super) fn store_manage_card_note(key:&str)->Option<String> { store_discovery::management_pane(key).map(|pane|pane.note()) }
+pub(super) fn store_manage_card_content(key:&str)->Option<(String,String)> {
+    store_discovery::management_pane(key).map(|pane|(pane.title(),pane.note()))
+}
 
 pub(super) const SIZES: [f32; 6] = [0.85, 1.0, 1.15, 1.25, 1.3, 1.5];
 pub(super) const SCROLL_SPEEDS: [f32; 7] = [0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
