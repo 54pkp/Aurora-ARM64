@@ -70,7 +70,7 @@ enum Intent {
     Confirmed(Confirm),
     Decline(VoiceInviteTicket),
     Scoped(VoiceCallScope, VoiceOp),
-    Settings(VoiceSettingsChange),
+    Settings(SettingsPress),
     Device { input: bool, selected: Option<String>, inventory: u64, call: Option<VoiceCallScope> },
     Devices,
 }
@@ -126,22 +126,135 @@ fn current_room_ticket(state: &State, client: &client::Client, ticket: VoiceRoom
         && client.voice_room_ticket(ticket.session, ticket.group, ticket.room) == Some(ticket)
 }
 
+// The revision the actor expects is part of the observed intent, not
+// authority that can be refreshed when an old pointer contact is released.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SettingsBaseline {
+    session: VoiceSessionScope,
+    call: Option<VoiceCallScope>,
+    revision: u64,
+}
+
+impl SettingsBaseline {
+    fn observed(state: &State) -> Option<Self> {
+        let session = session_scope(state)?;
+        let call = call_scope(state);
+        let readback = &state.voice_settings.readback;
+        if readback.session != Some(session) || (state.voice.call.is_some() && call.is_none()) {
+            return None;
+        }
+        Some(Self { session, call, revision: readback.revision })
+    }
+
+    fn press(self, edit: SettingsEdit) -> SettingsPress {
+        SettingsPress { baseline: self, edit }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GainTarget {
+    Input,
+    Output,
+    Member(SteamId, u64),
+}
+
+impl GainTarget {
+    fn original(self, state: &State) -> f32 {
+        match self {
+            Self::Input => state.voice_settings.input_volume,
+            Self::Output => state.voice_settings.output_volume,
+            Self::Member(who, _) => state.voice_settings.volume_of(who),
+        }
+    }
+
+    fn change(self, gain: f32) -> VoiceSettingsChange {
+        match self {
+            Self::Input => VoiceSettingsChange::InputGain(gain),
+            Self::Output => VoiceSettingsChange::OutputGain(gain),
+            Self::Member(who, stream_revision) => VoiceSettingsChange::PersonGain { who, stream_revision, gain },
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SettingsEdit {
+    // Bits preserve exact readback, even if painted values round to the same percentage.
+    Gain { target: GainTarget, original: u32, desired: Option<u32> },
+    PushToTalk { original: bool, key: String, desired: bool },
+    PushToTalkKey { original: String, ptt: bool, desired: String },
+    PersonMute { who: SteamId, stream_revision: u64, original: bool, desired: bool },
+}
+
+impl SettingsEdit {
+    fn gain(target: GainTarget, original: f32, desired: Option<f32>) -> Self {
+        Self::Gain { target, original: original.to_bits(), desired: desired.map(f32::to_bits) }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SettingsPress {
+    baseline: SettingsBaseline,
+    edit: SettingsEdit,
+}
+
+impl SettingsPress {
+    fn finish_rail(mut self, gain: f32) -> Option<Self> {
+        let SettingsEdit::Gain { desired, .. } = &mut self.edit else { return None; };
+        if desired.is_some() { return None; }
+        *desired = Some(gain.to_bits());
+        Some(self)
+    }
+
+    fn change(self, state: &State) -> Option<VoiceSettingsChange> {
+        let old = &state.voice_settings;
+        match self.edit {
+            SettingsEdit::Gain { target, original, desired: Some(desired) }
+                if target.original(state).to_bits() == original
+                    && f32::from_bits(desired) != sane_volume(f32::from_bits(original)) =>
+                Some(target.change(f32::from_bits(desired))),
+            SettingsEdit::PushToTalk { original, key, desired }
+                if old.push_to_talk == original && old.push_to_talk_key == key =>
+                Some(VoiceSettingsChange::PushToTalk(desired)),
+            SettingsEdit::PushToTalkKey { original, ptt, desired }
+                if old.push_to_talk_key == original && old.push_to_talk == ptt =>
+                Some(VoiceSettingsChange::PushToTalkKey(desired)),
+            SettingsEdit::PersonMute { who, stream_revision, original, desired }
+                if old.muted_for_me(who) == original =>
+                Some(VoiceSettingsChange::PersonMute { who, stream_revision, muted: desired }),
+            _ => None,
+        }
+    }
+}
+
+fn settings_request(state: &State, original: SettingsBaseline, change: VoiceSettingsChange) -> Option<Command> {
+    if SettingsBaseline::observed(state) != Some(original) || !settings_allowed(state, &change) {
+        return None;
+    }
+    let request = NEXT_SETTINGS_REQUEST.fetch_update(Ordering::AcqRel, Ordering::Acquire, |id|
+        id.checked_add(1)).ok()? + 1;
+    Some(Command::VoiceSessionScoped(original.session, VoiceOp::ChangeSettings {
+        ticket: VoiceSettingsTicket {
+            session: original.session, call: original.call, revision: original.revision, request,
+        },
+        change,
+    }))
+}
+
 fn route(state: &State, expected: VoiceSessionScope, intent: Intent,
     live_room: impl Fn(VoiceRoomTicket) -> bool) -> Option<Command> {
     let session = session_scope(state)?;
     if session != expected { return None; }
-    let intent = match intent {
+    let out = match intent {
         Intent::Device { input, selected, inventory, call } => {
             if state.voice_settings.readback.inventory_revision != Some(inventory)
                 || call_scope(state) != call {
                 return None;
             }
-            Intent::Settings(if input { VoiceSettingsChange::Input(selected) }
-                else { VoiceSettingsChange::Output(selected) })
+            // The endpoint picker keeps its own visit, scope and inventory fence.
+            let change = if input { VoiceSettingsChange::Input(selected) }
+                else { VoiceSettingsChange::Output(selected) };
+            return settings_request(state, SettingsBaseline::observed(state)?, change);
         }
-        other => other,
-    };
-    let out = match intent {
         Intent::Confirmed(Confirm::Start(CallTarget::Friend(id)))
             if can_start(state, CallTarget::Friend(id)) =>
             Command::VoiceSessionScoped(session, VoiceOp::CallFriend(id)),
@@ -173,12 +286,8 @@ fn route(state: &State, expected: VoiceSessionScope, intent: Intent,
             if !valid { return None; }
             Command::VoiceScoped(scope, op)
         }
-        Intent::Settings(change) if settings_allowed(state, &change) => {
-            let request = NEXT_SETTINGS_REQUEST.fetch_update(Ordering::AcqRel, Ordering::Acquire, |id|
-                id.checked_add(1)).ok()? + 1;
-            Command::VoiceSessionScoped(session, VoiceOp::ChangeSettings { ticket: VoiceSettingsTicket {
-                session, call: call_scope(state), revision: state.voice_settings.readback.revision, request,
-            }, change })
+        Intent::Settings(press) => {
+            return settings_request(state, press.baseline, press.change(state)?);
         }
         Intent::Devices => Command::VoiceSessionScoped(session, VoiceOp::ListDevices),
         _ => return None,
@@ -281,14 +390,14 @@ struct Contact {
 // egui also synthesizes mouse events for touch. Use one stream, so a
 // different finger or the synthesized release cannot complete a transaction.
 fn voice_contact(events: &[egui::Event], row: Id, rect: Rect, mut down: Option<Contact>,
-    horizontal_drag: bool) -> (Option<Contact>, bool) {
+    horizontal_drag: bool) -> (Option<Contact>, Option<egui::Pos2>) {
     use egui::{Event, PointerButton, TouchPhase};
     let touch = down.is_some_and(|c| matches!(c.id, ContactId::Touch(..)))
         || events.iter().any(|event| matches!(event, Event::Touch { .. }));
     let inside = |c: Contact, id, pos: egui::Pos2| c.row == row && c.id == id && rect.contains(pos)
         && if horizontal_drag { (c.origin.y - pos.y).abs() <= 12.0 }
            else { c.origin.distance(pos) <= 12.0 };
-    let mut released = false;
+    let mut released = None;
     for event in events {
         let (id, phase, pos) = match *event {
             Event::Touch { device_id, id, phase, pos, .. } =>
@@ -297,30 +406,43 @@ fn voice_contact(events: &[egui::Event], row: Id, rect: Rect, mut down: Option<C
                 (ContactId::Mouse, if pressed { TouchPhase::Start } else { TouchPhase::End }, pos),
             Event::PointerMoved(pos) if !touch && down.is_some() =>
                 (ContactId::Mouse, TouchPhase::Move, pos),
-            Event::PointerGone if !touch && down.is_some() => return (None, false),
-            Event::WindowFocused(false) => return (None, false),
+            Event::PointerGone if !touch && down.is_some() => return (None, None),
+            Event::WindowFocused(false) => return (None, None),
             _ => continue,
         };
         match phase {
-            TouchPhase::Start if down.is_none() && !released && rect.contains(pos) =>
+            TouchPhase::Start if down.is_none() && released.is_none() && rect.contains(pos) =>
                 down = Some(Contact { row, id, origin: pos }),
             TouchPhase::Move if down.is_some_and(|c| inside(c, id, pos)) => {}
             TouchPhase::End if down.is_some_and(|c| inside(c, id, pos)) => {
                 down = None;
-                released = true;
+                released = Some(pos);
             }
-            _ => return (None, false),
+            _ => return (None, None),
         }
     }
     (down, released)
 }
 
 #[derive(Clone)]
+struct VoicePaintRow {
+    paint: VoicePaint,
+    settings: Option<SettingsPress>,
+}
+
+#[derive(Clone)]
+struct VoiceHold {
+    contact: Contact,
+    settings: Option<SettingsPress>,
+    stale: bool,
+}
+
+#[derive(Clone)]
 struct VoicePaintFrame {
     surface: VoiceSurface,
     frame: u64,
-    rows: std::collections::HashMap<Id, VoicePaint>,
-    contact: Option<Contact>,
+    rows: std::collections::HashMap<Id, VoicePaintRow>,
+    contact: Option<VoiceHold>,
 }
 
 #[derive(Default)]
@@ -328,6 +450,8 @@ struct VoiceWitness {
     ready: bool,
     held: bool,
     released: bool,
+    release_pos: Option<egui::Pos2>,
+    released_settings: Option<SettingsPress>,
 }
 
 impl VoiceWitness {
@@ -355,35 +479,62 @@ impl VoiceGate {
         }
     }
 
+    #[cfg(test)]
     fn observe(&mut self, row: Id, paint: VoicePaint, events: &[egui::Event],
         horizontal_drag: bool) -> VoiceWitness {
+        self.observe_operation(row, paint, events, horizontal_drag, None)
+    }
+
+    fn observe_operation(&mut self, row: Id, paint: VoicePaint, events: &[egui::Event],
+        horizontal_drag: bool, settings: Option<&SettingsPress>) -> VoiceWitness {
         if self.moving || !paint.fully_visible() {
             return VoiceWitness::default();
         }
-        self.next.rows.insert(row, paint);
-        let Some(old) = self.old.as_ref().filter(|p| p.rows.get(&row) == Some(&paint)) else {
+        self.next.rows.insert(row, VoicePaintRow { paint, settings: settings.cloned() });
+        let Some(old) = self.old.as_ref() else { return VoiceWitness::default(); };
+        let Some(painted) = old.rows.get(&row).filter(|prior| prior.paint == paint) else {
             return VoiceWitness::default();
         };
-        let hold = old.contact.filter(|contact| contact.row == row);
+        let hold = old.contact.as_ref().filter(|hold| hold.contact.row == row);
+        let stable = painted.settings.as_ref() == settings;
+        // Keep the first rendered authority with the physical contact. Once
+        // stale, even a value that flips back cannot revive the same press.
+        let original = hold.map_or(painted.settings.as_ref(), |hold| hold.settings.as_ref());
+        let stale = !stable || hold.is_some_and(|hold| hold.stale) || original != settings;
         if !self.first_pass || old.frame == self.next.frame {
-            // A later egui layout pass can invalidate a contact's geometry,
-            // but it must never reconsume the same input edges.
-            if old.frame == self.next.frame && hold.is_some() {
-                self.next.contact = hold;
+            // A later egui layout pass may invalidate, but cannot reconsume input.
+            if old.frame == self.next.frame && let Some(hold) = hold {
+                self.next.contact = Some(VoiceHold { stale, ..hold.clone() });
             }
             return VoiceWitness::default();
         }
-        let (contact, released) = voice_contact(events, row, paint.rect, hold, horizontal_drag);
-        if contact.is_some() {
-            self.next.contact = contact;
+        let (contact, released) = voice_contact(events, row, paint.rect,
+            hold.map(|hold| hold.contact), horizontal_drag);
+        if let Some(contact) = contact {
+            self.next.contact = Some(VoiceHold { contact, settings: original.cloned(), stale });
         }
-        VoiceWitness { ready: true, held: contact.is_some(), released }
+        let release_pos = released.filter(|_| !stale);
+        VoiceWitness {
+            ready: stable, held: !stale && contact.is_some(), released: release_pos.is_some(),
+            release_pos, released_settings: release_pos.and(original).cloned(),
+        }
     }
 
-    fn permit(&mut self, witness: VoiceWitness, pointer: bool, touch_scroll: bool) -> bool {
+    fn permit(&mut self, witness: &VoiceWitness, pointer: bool, touch_scroll: bool) -> bool {
         let permit = !self.spent && witness.accepts(pointer, touch_scroll);
         self.spent |= permit;
         permit
+    }
+}
+
+enum VoiceActivation {
+    Plain,
+    Settings(SettingsPress),
+}
+
+impl VoiceActivation {
+    fn settings(self) -> Option<SettingsPress> {
+        match self { Self::Settings(press) => Some(press), Self::Plain => None }
     }
 }
 
@@ -432,8 +583,9 @@ impl Panel {
         }
     }
 
-    fn witness(&mut self, ui: &Ui, row: Id, bounds: VoicePaint, horizontal_drag: bool) -> VoiceWitness {
-        let witness = ui.input(|i| self.gate.observe(row, bounds, &i.raw.events, horizontal_drag));
+    fn witness(&mut self, ui: &Ui, row: Id, bounds: VoicePaint, horizontal_drag: bool,
+        settings: Option<&SettingsPress>) -> VoiceWitness {
+        let witness = ui.input(|i| self.gate.observe_operation(row, bounds, &i.raw.events, horizontal_drag, settings));
         if self.gate.first_pass && !self.gate.moving && bounds.fully_visible() && !witness.ready {
             ui.ctx().request_repaint();
         }
@@ -441,12 +593,16 @@ impl Panel {
     }
 
     fn guard_hit(&mut self, bp: &mut BigPicture, ui: &Ui, row: Id, bounds: VoicePaint,
-        hit: crate::bigpicture::focus::Hit) -> bool {
-        let witness = self.witness(ui, row, bounds, false);
-        if !hit.activated { return false; }
+        hit: crate::bigpicture::focus::Hit, settings: Option<&SettingsPress>) -> Option<VoiceActivation> {
+        let witness = self.witness(ui, row, bounds, false, settings);
+        if !hit.activated { return None; }
         let pointer = hit.response.as_ref().is_some_and(|r| r.clicked());
-        if self.gate.permit(witness, pointer, self.touch_scroll) {
-            return true;
+        if self.gate.permit(&witness, pointer, self.touch_scroll) {
+            return match settings {
+                Some(_) if pointer => witness.released_settings.map(VoiceActivation::Settings),
+                Some(settings) => Some(VoiceActivation::Settings(settings.clone())),
+                None => Some(VoiceActivation::Plain),
+            };
         }
         if hit.focused && self.gate.first_pass && !bounds.fully_visible() {
             // Ordinary focus following reveals the row. A review row needs
@@ -463,14 +619,16 @@ impl Panel {
             }
             ui.ctx().request_repaint();
         }
-        false
+        None
     }
 
     fn action(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, rect: Rect, title: &str,
-        detail: Option<&str>, value: Option<&str>, danger: bool, review: Option<Rect>) -> bool {
+        detail: Option<&str>, value: Option<&str>, danger: bool, review: Option<Rect>,
+        settings: Option<&SettingsPress>) -> Option<VoiceActivation> {
         let bounds = VoicePaint { rect: action_hit_rect(rect), clip: self.clip, review };
         let hit = sp_row_action(ui, &mut bp.focus, id, rect, self.clip, title, detail, value, danger, self.scale);
-        self.guard_hit(bp, ui, id.with((title, value)), bounds, hit)
+        let witness_id = if settings.is_some() { id } else { id.with((title, value)) };
+        self.guard_hit(bp, ui, witness_id, bounds, hit, settings)
     }
 
     fn store_paint(&mut self, ui: &Ui) {
@@ -500,7 +658,9 @@ impl Panel {
 
     /// Pointer uses the actual full rail; controller gets independent focusable
     /// decrement/increment targets. Paint/drag previews don't commit an edit.
-    fn gain_slider(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, value: f32, enabled: bool) -> Option<f32> {
+    fn gain_slider(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, original: f32,
+        enabled: bool, baseline: Option<SettingsBaseline>, target: GainTarget) -> Option<SettingsPress> {
+        let value = sane_volume(original);
         let s = self.scale;
         let h = (52.0 * s).max(paint::MIN_HIT_TARGET_PX);
         let r = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, h));
@@ -512,18 +672,22 @@ impl Panel {
             pos2(plus.left() - 8.0 * s, r.bottom()));
         let visible = self.clip.intersect(rail);
         let track = rail.shrink2(vec2(10.0 * s, 0.0));
-        let enabled = enabled && ui.is_enabled() && !self.input_blocked;
+        let enabled = enabled && ui.is_enabled() && !self.input_blocked && baseline.is_some();
+        let press = |desired| baseline.map(|base| base.press(SettingsEdit::gain(target, original, desired)));
+        let rail_press = press(None);
         let response = (enabled && visible.is_positive() && track.width() > 1.0)
             .then(|| ui.interact(visible, id.with("track"), egui::Sense::click_and_drag()));
         let proof = if response.is_some() {
-            self.witness(ui, id.with(("track", value.to_bits())),
-                VoicePaint { rect: rail, clip: self.clip, review: None }, true)
+            self.witness(ui, id.with("track"),
+                VoicePaint { rect: rail, clip: self.clip, review: None }, true, rail_press.as_ref())
         } else {
             VoiceWitness::default()
         };
+        let gain_at = |p: egui::Pos2| {
+            (((p.x - track.left()) / track.width()).clamp(0.0, 1.0) * 400.0).round() / 100.0
+        };
         let candidate = response.as_ref().and_then(|hit| hit.interact_pointer_pos())
-            .filter(|p| visible.contains(*p)).map(|p|
-                (((p.x - track.left()) / track.width()).clamp(0.0, 1.0) * 400.0).round() / 100.0);
+            .filter(|p| visible.contains(*p)).map(gain_at);
         let y = rail.center().y + 6.0 * s;
         let p = ui.painter_at(r);
         p.rect_filled(r, 0.0, SpPalette::GREYNEUTRAL_5);
@@ -539,13 +703,21 @@ impl Panel {
                 SpPalette::HIGH_EMPHASIS, rail.width());
         }
         if !enabled { return None; }
-        let down = self.action(bp, ui, id.with("down"), minus, "−", None, None, false, None);
-        let up = self.action(bp, ui, id.with("up"), plus, "+", None, None, false, None);
-        let chosen = if down { Some(step_volume(value, -1.0)) } else if up { Some(step_volume(value, 1.0)) }
-            else if candidate.is_some() && response.as_ref().is_some_and(|r| r.clicked() || r.drag_stopped())
-                && self.gate.permit(proof, true, self.touch_scroll) { candidate }
-            else { None };
-        chosen.filter(|gain| *gain != value)
+        let down = self.action(bp, ui, id.with("down"), minus, "−", None, None, false, None,
+            press(Some(step_volume(value, -1.0))).as_ref());
+        let up = self.action(bp, ui, id.with("up"), plus, "+", None, None, false, None,
+            press(Some(step_volume(value, 1.0))).as_ref());
+        if let Some(activated) = down.or(up) {
+            return activated.settings();
+        }
+        if response.as_ref().is_some_and(|r| r.clicked() || r.drag_stopped())
+            && self.gate.permit(&proof, true, self.touch_scroll) {
+            let gain = gain_at(proof.release_pos.filter(|p| visible.contains(*p))?);
+            if gain != value {
+                return proof.released_settings?.finish_rail(gain);
+            }
+        }
+        None
     }
 
     fn row(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, title: &str,
@@ -555,12 +727,24 @@ impl Panel {
 
     fn row_requiring(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, title: &str,
         detail: Option<&str>, value: Option<&str>, danger: bool, enabled: bool, review: Option<Rect>) -> bool {
+        self.row_action(bp, ui, id, title, detail, value, danger, enabled, review, None).is_some()
+    }
+
+    fn settings_row(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, title: &str,
+        detail: Option<&str>, value: Option<&str>, enabled: bool, press: Option<SettingsPress>) -> Option<SettingsPress> {
+        self.row_action(bp, ui, id, title, detail, value, false, enabled && press.is_some(), None,
+            press.as_ref()).and_then(VoiceActivation::settings)
+    }
+
+    fn row_action(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id, title: &str,
+        detail: Option<&str>, value: Option<&str>, danger: bool, enabled: bool, review: Option<Rect>,
+        settings: Option<&SettingsPress>) -> Option<VoiceActivation> {
         let height = ((if detail.is_some() { 74.0 } else { 56.0 }) * self.scale)
             .max(paint::MIN_HIT_TARGET_PX);
         let rect = Rect::from_min_size(pos2(self.left, self.y), vec2(self.width, height));
         self.y += height + 5.0 * self.scale;
         if enabled && ui.is_enabled() && !self.input_blocked {
-            self.action(bp, ui, id, rect, title, detail, value, danger, review)
+            self.action(bp, ui, id, rect, title, detail, value, danger, review, settings)
         } else {
             ui.painter().rect_filled(rect, 0.0, SpPalette::GREYNEUTRAL_5);
             paint::line(ui.painter(), rect.left_center() + vec2(14.0 * self.scale, 0.0),
@@ -571,7 +755,7 @@ impl Panel {
                     egui::Align2::RIGHT_CENTER, value, w::font_medium(14.0 * self.scale),
                     SpPalette::GREYNEUTRAL_10, (rect.width() * 0.40).max(1.0));
             }
-            false
+            None
         }
     }
 }
@@ -976,14 +1160,20 @@ fn render_call(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, contr
         let stream_revision = person.stream_revision;
         let ready = enabled && stream_revision != 0 && state.voice_settings.readback.session == Some(scope.session);
         let key = voice_id((scope, controls.visit, id, stream_revision));
-        let volume = sane_volume(state.voice_settings.volume_of(id));
-        if let Some(gain) = panel.gain_slider(bp, ui, key.with("volume"), volume, ready) {
-            controls.choose(Intent::Settings(VoiceSettingsChange::PersonGain { who: id, stream_revision, gain }));
+        let baseline = SettingsBaseline::observed(state);
+        let target = GainTarget::Member(id, stream_revision);
+        if let Some(press) = panel.gain_slider(bp, ui, key.with("volume"), target.original(state),
+            ready, baseline, target) {
+            controls.choose(Intent::Settings(press));
         }
         let muted = state.voice_settings.muted_for_me(id);
-        if panel.row(bp, ui, key.with("mute"), if muted { t!("Unmute for me") } else { t!("Mute for me") },
-            None, Some(if muted { t!("Muted") } else { t!("On") }), false, ready) {
-            controls.choose(Intent::Settings(VoiceSettingsChange::PersonMute { who: id, stream_revision, muted: !muted }));
+        let press = baseline.map(|baseline| baseline.press(SettingsEdit::PersonMute {
+            who: id, stream_revision, original: muted, desired: !muted,
+        }));
+        if let Some(press) = panel.settings_row(bp, ui, key.with("mute"),
+            if muted { t!("Unmute for me") } else { t!("Mute for me") },
+            None, Some(if muted { t!("Muted") } else { t!("On") }), ready, press) {
+            controls.choose(Intent::Settings(press));
         }
         if stream_revision == 0 { panel.text(ui, t!("Waiting for this participant’s audio stream."), false); }
     }
@@ -1147,7 +1337,7 @@ fn device_option(panel: &mut Panel, bp: &mut BigPicture, ui: &Ui, rect: Rect, cl
         paint::line(&p, rect.right_center() - vec2(pad, 0.0), egui::Align2::RIGHT_CENTER,
             "✓", font, color, pad.max(1.0));
     }
-    panel.guard_hit(bp, ui, id.with((text, selected)), VoicePaint { rect, clip, review: None }, hit)
+    panel.guard_hit(bp, ui, id.with((text, selected)), VoicePaint { rect, clip, review: None }, hit, None).is_some()
 }
 
 fn draw_device_picker(bp: &mut BigPicture, ui: &Ui, frame: &Frame, controls: &mut Controls, panel: &mut Panel) {
@@ -1226,6 +1416,7 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
     let state = &f.app.state;
     let s = &state.voice_settings;
     let scope_ready = s.readback.session == Some(session);
+    let baseline = SettingsBaseline::observed(state);
     panel.text(ui, t!("Voice settings"), true);
     let observed = ui.ctx().data(|d| d.get_temp::<(View, u64, VoiceSettingsTicket)>(voice_id("settings-request")));
     if let Some((_, _, ticket)) = observed.filter(|(view, visit, ticket)|
@@ -1261,35 +1452,44 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
         device_row(bp, ui, panel, controls, state, true, &[], false);
         device_row(bp, ui, panel, controls, state, false, &[], false);
     }
-    for (key, label, volume) in [
-        ("input-vol", t!("Microphone volume"), s.input_volume),
-        ("output-vol", t!("Voice volume"), s.output_volume),
+    for (key, label, target) in [
+        ("input-vol", t!("Microphone volume"), GainTarget::Input),
+        ("output-vol", t!("Voice volume"), GainTarget::Output),
     ] {
-        let volume = sane_volume(volume);
+        let original = target.original(state);
+        let volume = sane_volume(original);
         let shown = format!("{:.0}%", volume * 100.0);
         for (direction, step) in [(t!("Lower volume"), -1.0), (t!("Raise volume"), 1.0)] {
-            if panel.row(bp, ui, voice_id((session, key, step > 0.0)), label, Some(direction),
-                Some(&shown), false, enabled && scope_ready && if step > 0.0 { volume < 4.0 } else { volume > 0.0 }) {
-                let gain = step_volume(volume, step);
-                controls.choose(Intent::Settings(if key == "input-vol" { VoiceSettingsChange::InputGain(gain) }
-                    else { VoiceSettingsChange::OutputGain(gain) }));
+            let press = baseline.map(|base| base.press(SettingsEdit::gain(target, original,
+                Some(step_volume(volume, step)))));
+            if let Some(press) = panel.settings_row(bp, ui, voice_id((session, key, step > 0.0)),
+                label, Some(direction), Some(&shown),
+                enabled && scope_ready && if step > 0.0 { volume < 4.0 } else { volume > 0.0 }, press) {
+                controls.choose(Intent::Settings(press));
             }
         }
     }
     let key_ok = client::voice::native_ptt_key_assignable(&s.push_to_talk_key);
-    if panel.row(bp, ui, voice_id((session, "ptt")), t!("Push to talk"), None,
-        Some(if s.push_to_talk { t!("On") } else { t!("Off") }), false,
-        enabled && scope_ready && (s.push_to_talk || key_ok)) {
-        controls.choose(Intent::Settings(VoiceSettingsChange::PushToTalk(!s.push_to_talk)));
+    let ptt_press = baseline.map(|base| base.press(SettingsEdit::PushToTalk {
+        original: s.push_to_talk, key: s.push_to_talk_key.clone(), desired: !s.push_to_talk,
+    }));
+    if let Some(press) = panel.settings_row(bp, ui, voice_id((session, "ptt")), t!("Push to talk"), None,
+        Some(if s.push_to_talk { t!("On") } else { t!("Off") }),
+        enabled && scope_ready && (s.push_to_talk || key_ok), ptt_press) {
+        controls.choose(Intent::Settings(press));
     }
+    let key_press = |desired: &str| baseline.map(|base| base.press(SettingsEdit::PushToTalkKey {
+        original: s.push_to_talk_key.clone(), ptt: s.push_to_talk, desired: desired.to_owned(),
+    }));
     // Bounded choices only; no device enumeration, global monitor or side
     // effect on entry. Changing the preference is not microphone consent.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     for &key in client::voice::ptt::PAD_KEYS {
         let selected = s.push_to_talk_key == key;
-        if panel.row(bp, ui, voice_id((session,"pad-ptt",key)), t!("Push-to-talk key"),
-            Some(key), selected.then_some(t!("Selected")), false, enabled && scope_ready && !selected) {
-            controls.choose(Intent::Settings(VoiceSettingsChange::PushToTalkKey(key.into())));
+        if let Some(press) = panel.settings_row(bp, ui, voice_id((session,"pad-ptt",key)),
+            t!("Push-to-talk key"), Some(key), selected.then_some(t!("Selected")),
+            enabled && scope_ready && !selected, key_press(key)) {
+            controls.choose(Intent::Settings(press));
         }
     }
     let next = next_root_ptt_key(&s.push_to_talk_key);
@@ -1300,10 +1500,10 @@ fn settings(bp: &mut BigPicture, ui: &Ui, f: &Frame, panel: &mut Panel, controls
     } else {
         t!("Unavailable")
     };
-    if panel.row(bp, ui, voice_id((session, "ptt-key")), t!("Push-to-talk key"),
-        Some(t!("Select next key")), Some(selected), false, enabled && scope_ready && next.is_some())
-        && let Some(next) = next {
-        controls.choose(Intent::Settings(VoiceSettingsChange::PushToTalkKey(next.to_owned())));
+    if let Some(press) = panel.settings_row(bp, ui, voice_id((session, "ptt-key")),
+        t!("Push-to-talk key"), Some(t!("Select next key")), Some(selected), enabled && scope_ready,
+        next.and_then(key_press)) {
+        controls.choose(Intent::Settings(press));
     }
     if !key_ok {
         panel.text(ui, t!("Choose a supported push-to-talk key before unmuting"), false);
@@ -1488,9 +1688,9 @@ mod tests {
         assert!(!reveal.observe(row, full, &[], false).accepts(false, false));
         let mut settled = VoiceGate::new(Some(reveal.next), w26_surface(), 12, true, false);
         let explicit = settled.observe(row, full, &[], false);
-        assert!(settled.permit(explicit, false, false));
+        assert!(settled.permit(&explicit, false, false));
         let same_frame = settled.observe(row, full, &[], false);
-        assert!(!settled.permit(same_frame, false, false));
+        assert!(!settled.permit(&same_frame, false, false));
     }
 
     #[test]
@@ -1568,15 +1768,15 @@ mod tests {
         let origin = paint.rect.center();
         let down = w26_touch(1, Start, origin);
         let up = w26_touch(1, End, origin);
-        assert!(!voice_contact(&[up.clone()], row, paint.rect, None, true).1);
+        assert!(voice_contact(&[up.clone()], row, paint.rect, None, true).1.is_none());
         let (held, _) = voice_contact(&[down.clone()], row, paint.rect, None, true);
-        assert!(!voice_contact(&[w26_touch(2, End, origin)], row, paint.rect, held, true).1);
-        assert!(!voice_contact(&[w26_touch(1, Move, origin + vec2(0.0, 20.0)), up.clone()],
-            row, paint.rect, held, true).1);
+        assert!(voice_contact(&[w26_touch(2, End, origin)], row, paint.rect, held, true).1.is_none());
+        assert!(voice_contact(&[w26_touch(1, Move, origin + vec2(0.0, 20.0)), up.clone()],
+            row, paint.rect, held, true).1.is_none());
         let endpoint = origin + vec2(60.0, 0.0);
         let horizontal = [down, w26_touch(1, Move, endpoint), w26_touch(1, End, endpoint)];
-        assert!(voice_contact(&horizontal, row, paint.rect, None, true).1);
-        assert!(!voice_contact(&horizontal, row, paint.rect, None, false).1);
+        assert_eq!(voice_contact(&horizontal, row, paint.rect, None, true).1, Some(endpoint));
+        assert!(voice_contact(&horizontal, row, paint.rect, None, false).1.is_none());
         let mut f = VoiceGate::new(None, w26_surface(), 10, true, false);
         f.observe(row, paint, &[], true);
         let mut scroll = VoiceGate::new(Some(f.next), w26_surface(), 11, true, true);
@@ -1603,6 +1803,156 @@ mod tests {
         let up = [w26_touch(1, End, right.rect.center())];
         assert!(!next.observe(a, left, &up, false).released);
         assert!(!next.observe(b, right, &up, false).released);
+    }
+
+    fn w34_mouse(pressed: bool, pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn ui_w34_voice_applied_between_down_and_up_cannot_invert_ptt() {
+        let (mut state, session, call) = w17_state(CallTarget::Friend(9));
+        state.voice_settings.push_to_talk_key = "Mouse4".into();
+        state.voice_settings.push_to_talk = true;
+        let ptt = |state: &State| {
+            let old = &state.voice_settings;
+            SettingsBaseline::observed(state).unwrap().press(SettingsEdit::PushToTalk {
+                original: old.push_to_talk, key: old.push_to_talk_key.clone(), desired: !old.push_to_talk,
+            })
+        };
+        let surface = VoiceSurface { session: Some(session), call: Some(call), ..w26_surface() };
+        let paint = w26_paint();
+        let row = voice_id((session, "ptt"));
+        let down = [w34_mouse(true, paint.rect.center())];
+        let up = [w34_mouse(false, paint.rect.center())];
+        let original = ptt(&state);
+        let mut rendered = VoiceGate::new(None, surface, 10, true, false);
+        rendered.observe_operation(row, paint, &[], false, Some(&original));
+        let mut held = VoiceGate::new(Some(rendered.next), surface, 11, true, false);
+        assert!(held.observe_operation(row, paint, &down, false, Some(&original)).held);
+
+        state.voice_settings.readback.receipt = Some(model::voice::VoiceSettingsReceipt {
+            ticket: VoiceSettingsTicket { session, call: Some(call), revision: original.baseline.revision, request: 42 },
+            change: VoiceSettingsChange::PushToTalk(false),
+            outcome: VoiceSettingsOutcome::Applied,
+        });
+        state.voice_settings.readback.revision += 1;
+        state.voice_settings.push_to_talk = false;
+        let new = ptt(&state);
+        let mut release = VoiceGate::new(Some(held.next), surface, 12, true, false);
+        let proof = release.observe_operation(row, paint, &up, false, Some(&new));
+        assert!(!release.permit(&proof, true, false) && proof.released_settings.is_none());
+        assert!(release.next.contact.is_none());
+        assert!(route(&state, session, Intent::Settings(original), |_| false).is_none());
+
+        // A real new press in the same call works, and a replay cannot dispatch twice.
+        let mut new_down = VoiceGate::new(Some(release.next), surface, 13, true, false);
+        assert!(new_down.observe_operation(row, paint, &down, false, Some(&new)).held);
+        let mut new_up = VoiceGate::new(Some(new_down.next), surface, 14, true, false);
+        let proof = new_up.observe_operation(row, paint, &up, false, Some(&new));
+        assert!(new_up.permit(&proof, true, false));
+        assert!(!new_up.permit(&proof, true, false));
+        let accepted = proof.released_settings.unwrap();
+        assert!(accepted == new);
+        assert!(matches!(accepted.change(&state), Some(VoiceSettingsChange::PushToTalk(true))));
+        let mut repainted = VoiceGate::new(Some(new_up.next), surface, 14, false, false);
+        assert!(!repainted.observe_operation(row, paint, &up, false, Some(&new)).released);
+    }
+
+    #[test]
+    fn ui_w34_voice_actor_ticket_keeps_original_revision_and_exact_gain() {
+        let (mut state, session, call) = w17_state(CallTarget::Friend(9));
+        state.voice_settings.input_volume = 0.501;
+        let baseline = SettingsBaseline::observed(&state).unwrap();
+        let desired = 0.60;
+        let press = baseline.press(SettingsEdit::gain(GainTarget::Input, 0.501, Some(desired)));
+        assert!(matches!(route(&state, session, Intent::Settings(press.clone()), |_| false),
+            Some(Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings {
+                ticket, change: VoiceSettingsChange::InputGain(gain),
+            })) if ticket.revision == baseline.revision && ticket.call == Some(call)
+                && ticket.session == session && ticket.request != 0 && gain == desired));
+
+        // The painted percentage would not distinguish these original values.
+        state.voice_settings.input_volume = 0.504;
+        assert!(route(&state, session, Intent::Settings(press.clone()), |_| false).is_none());
+        state.voice_settings.input_volume = 0.501;
+        state.voice_settings.readback.revision += 1;
+        assert!(route(&state, session, Intent::Settings(press.clone()), |_| false).is_none());
+        state.voice_settings.readback.revision = baseline.revision;
+        state.voice_call_scope = Some(VoiceCallScope { generation: call.generation + 1, ..call });
+        assert!(route(&state, session, Intent::Settings(press), |_| false).is_none());
+    }
+
+    #[test]
+    fn ui_w34_voice_key_change_latches_stale_even_if_visible_label_recovers() {
+        let (state, session, call) = w17_state(CallTarget::Friend(9));
+        let base = SettingsBaseline::observed(&state).unwrap();
+        let key = |original: &str, desired: &str| base.press(SettingsEdit::PushToTalkKey {
+            original: original.into(), ptt: false, desired: desired.into(),
+        });
+        let before = key("fixture-old", "Mouse4");
+        let other = key("fixture-replacement", "Mouse5");
+        let surface = VoiceSurface { session: Some(session), call: Some(call), ..w26_surface() };
+        let paint = w26_paint();
+        let row = voice_id((session, "ptt-key"));
+        let down = [w34_mouse(true, paint.rect.center())];
+        let up = [w34_mouse(false, paint.rect.center())];
+        let mut rendered = VoiceGate::new(None, surface, 1, true, false);
+        rendered.observe_operation(row, paint, &[], false, Some(&before));
+        let mut held = VoiceGate::new(Some(rendered.next), surface, 2, true, false);
+        assert!(held.observe_operation(row, paint, &down, false, Some(&before)).held);
+        let mut replaced = VoiceGate::new(Some(held.next), surface, 3, true, false);
+        assert!(!replaced.observe_operation(row, paint, &[], false, Some(&other)).held);
+        let mut restored = VoiceGate::new(Some(replaced.next), surface, 4, true, false);
+        restored.observe_operation(row, paint, &[], false, Some(&before));
+        let mut release = VoiceGate::new(Some(restored.next), surface, 5, true, false);
+        let proof = release.observe_operation(row, paint, &up, false, Some(&before));
+        assert!(!release.permit(&proof, true, false));
+        assert!(proof.released_settings.is_none());
+    }
+
+    #[test]
+    fn ui_w34_voice_member_gain_does_not_transfer_and_uses_its_own_release() {
+        use egui::TouchPhase::{End, Start};
+        let (state, session, call) = w17_state(CallTarget::Friend(9));
+        let base = SettingsBaseline::observed(&state).unwrap();
+        let surface = VoiceSurface { session: Some(session), call: Some(call), ..w26_surface() };
+        let a = voice_id("member-a-rail");
+        let b = voice_id("member-b-rail");
+        let first = w26_paint();
+        let second = VoicePaint { rect: first.rect.translate(vec2(0.0, 70.0)), ..first };
+        let member_a = GainTarget::Member(10, 3);
+        let member_b = GainTarget::Member(11, 5);
+        let original_a = base.press(SettingsEdit::gain(member_a, member_a.original(&state), None));
+        let original_b = base.press(SettingsEdit::gain(member_b, member_b.original(&state), None));
+        let mut paint = VoiceGate::new(None, surface, 1, true, false);
+        paint.observe_operation(a, first, &[], true, Some(&original_a));
+        paint.observe_operation(b, second, &[], true, Some(&original_b));
+        let mut held = VoiceGate::new(Some(paint.next), surface, 2, true, false);
+        let down = [w26_touch(1, Start, first.rect.center())];
+        assert!(held.observe_operation(a, first, &down, true, Some(&original_a)).held);
+        assert!(!held.observe_operation(b, second, &down, true, Some(&original_b)).held);
+        let mut wrong = VoiceGate::new(Some(held.next), surface, 3, true, false);
+        let up = [w26_touch(1, End, second.rect.center())];
+        assert!(!wrong.observe_operation(a, first, &up, true, Some(&original_a)).released);
+        assert!(!wrong.observe_operation(b, second, &up, true, Some(&original_b)).released);
+
+        let mut held_b = VoiceGate::new(Some(wrong.next), surface, 4, true, false);
+        let down = [w26_touch(2, Start, second.rect.center())];
+        assert!(held_b.observe_operation(b, second, &down, true, Some(&original_b)).held);
+        let mut released_b = VoiceGate::new(Some(held_b.next), surface, 5, true, false);
+        let endpoint = second.rect.center() + vec2(20.0, 0.0);
+        let up = [w26_touch(2, End, endpoint)];
+        let proof = released_b.observe_operation(b, second, &up, true, Some(&original_b));
+        assert!(released_b.permit(&proof, true, false));
+        assert_eq!(proof.release_pos, Some(endpoint));
+        let press = proof.released_settings.unwrap().finish_rail(1.75).unwrap();
+        assert!(matches!(press.clone().change(&state), Some(VoiceSettingsChange::PersonGain {
+            who: 11, stream_revision: 5, gain,
+        }) if gain == 1.75));
+        // The synthetic call has no people: route still demands current unique membership.
+        assert!(route(&state, session, Intent::Settings(press), |_| false).is_none());
     }
 
     #[test]
@@ -1821,7 +2171,9 @@ mod tests {
             Intent::Scoped(original, VoiceOp::SetMuted(false)),
             Intent::Scoped(original, VoiceOp::SetMuted(true)),
             Intent::Scoped(original, VoiceOp::Leave),
-            Intent::Devices, Intent::Settings(VoiceSettingsChange::InputGain(0.5)),
+            Intent::Devices, Intent::Settings(SettingsBaseline {
+                session: original.session, call: None, revision: 0,
+            }.press(SettingsEdit::gain(GainTarget::Input, 1.0, Some(0.5)))),
         ] {
             assert!(route(&state, original.session, intent, |_| false).is_none());
         }
@@ -1840,7 +2192,9 @@ mod tests {
         assert!(!settings_allowed(&state, &VoiceSettingsChange::InputGain(f32::NAN)));
         assert!(!settings_allowed(&state, &VoiceSettingsChange::PersonGain { who: 71, stream_revision: 7, gain: 0.0 }));
         assert!(!settings_allowed(&state, &VoiceSettingsChange::Input(Some("departed-device".into()))));
-        assert!(matches!(route(&state, session, Intent::Settings(gain), |_| false),
+        let press = SettingsBaseline::observed(&state).unwrap().press(
+            SettingsEdit::gain(GainTarget::Input, GainTarget::Input.original(&state), Some(0.5)));
+        assert!(matches!(route(&state, session, Intent::Settings(press), |_| false),
             Some(Command::VoiceSessionScoped(_, VoiceOp::ChangeSettings { ticket, .. }))
                 if ticket.session == session && ticket.call.is_none() && ticket.revision == 4 && ticket.request != 0));
     }
