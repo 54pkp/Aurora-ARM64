@@ -1897,6 +1897,10 @@ struct TrimModalState {
     range: ClipTrimRange,
     return_focus: Id,
     reviewed: bool,
+    cursor_secs: u32,
+    selected_recheck: Option<u64>,
+    rail_held: bool,
+    review_frame: Option<u64>,
 }
 
 impl TrimModalState {
@@ -1925,6 +1929,10 @@ impl TrimModalState {
             },
             return_focus,
             reviewed: false,
+            cursor_secs: 0,
+            selected_recheck: None,
+            rail_held: false,
+            review_frame: None,
         })
     }
 
@@ -1972,10 +1980,61 @@ impl TrimModalState {
         if next!=self.range.end_secs {self.range.end_secs=next;self.reviewed=false;}
     }
 
+    fn place_cursor(&mut self, secs: u32) {
+        self.cursor_secs = secs.min(self.total_duration_secs);
+    }
+
+    fn set_cursor_endpoint(&mut self, start: bool) -> bool {
+        let (a, b) = if start {
+            (self.cursor_secs, self.range.end_secs)
+        } else {
+            (self.range.start_secs, self.cursor_secs)
+        };
+        let Some(next) = ClipTrimRange::checked(i64::from(a), i64::from(b), self.total_duration_secs)
+        else { return false; };
+        if next == self.range { return false; }
+        self.range = next;
+        self.reviewed = false;
+        true
+    }
+
+    fn previously_presented(&self, frame: u64) -> bool {
+        self.reviewed && self.review_frame.is_some_and(|seen| seen < frame)
+    }
+
+    fn record_presentation(&mut self, frame: u64, presented: bool) -> bool {
+        if !presented {
+            self.reviewed = false;
+            self.review_frame = None;
+            return false;
+        }
+        if !self.reviewed || self.review_frame.is_none() {
+            self.reviewed = true;
+            self.review_frame = Some(frame);
+            return true;
+        }
+        false
+    }
+
     fn can_export(&self) -> bool {
         ClipTrimRange::checked(i64::from(self.range.start_secs), i64::from(self.range.end_secs),
             self.total_duration_secs).is_some()
     }
+}
+
+/// Pixel positions use the visible full track, not the card, viewport or hit slop.
+fn trim_track_second(track: Rect, x: f32, total: u32) -> Option<u32> {
+    if total == 0 || !x.is_finite() || !track.is_finite() || !track.is_positive() {
+        return None;
+    }
+    let t = ((f64::from(x) - f64::from(track.left())) / f64::from(track.width())).clamp(0.0, 1.0);
+    Some((t * f64::from(total)).round() as u32)
+}
+
+fn trim_review_presented(
+    matching: bool, previews_visible: bool, source_current: bool, mutating: bool,
+) -> bool {
+    matching && previews_visible && source_current && !mutating
 }
 
 
@@ -2138,6 +2197,7 @@ pub(crate) struct RecordingTrimJobs {
     unconfirmed: Vec<UnconfirmedTrim>,
 }
 
+#[derive(Clone)]
 struct TrimVisit {
     owner: u64,
     login_epoch: u64,
@@ -2175,8 +2235,22 @@ struct TrimJob {
 
 #[derive(Clone)]
 struct UnconfirmedTrim {
-    owner: u64,
+    origin: TrimVisit,
     job: TrimJob,
+}
+
+impl UnconfirmedTrim {
+    fn matches_reentry(&self, visit: &TrimVisit, visible: &TrimReviewKey, root: &Path) -> bool {
+        let old = &self.origin;
+        // This is a fresh visit, not a continuation of the original modal.
+        // It must nevertheless have the same owner, login and game authority.
+        old.same_login(Some(visit.owner), visit.login_epoch, &visit.steam_root)
+            && old.uid == visit.uid && old.view_game == visit.view_game
+            && self.job.root == root && self.job.key.source == visible.source
+            && self.job.key.stamp == visible.stamp && self.job.key.total == visible.total
+            && self.job.trace.scope.get().is_some_and(|scope|
+                scope.account == visit.owner && (visit.view_game == 0 || scope.app_id == visit.view_game))
+    }
 }
 
 enum TrimTerminal {
@@ -2238,9 +2312,15 @@ impl RecordingTrimJobs {
     }
 
     fn unconfirmed_for(&self, owner: u64, key: &TrimReviewKey) -> Option<&UnconfirmedTrim> {
-        self.unconfirmed.iter().find(|entry| entry.owner == owner
+        self.unconfirmed.iter().find(|entry| entry.origin.owner == owner
             && entry.job.key.source == key.source && entry.job.key.stamp == key.stamp
             && entry.job.key.range == key.range)
+    }
+
+    fn recheckable<'a>(&'a self, visit: &'a TrimVisit, visible: &'a TrimReviewKey, root: &'a Path)
+        -> impl Iterator<Item = &'a UnconfirmedTrim> + 'a
+    {
+        self.unconfirmed.iter().filter(move |entry| entry.matches_reentry(visit, visible, root))
     }
 
     fn retain_unconfirmed(&mut self, pending: &PendingRecordingTrim) {
@@ -2249,8 +2329,12 @@ impl RecordingTrimJobs {
         if pending.job.trace.scope.get().is_some()
             && self.unconfirmed_for(pending.origin.owner, &pending.job.key).is_none()
         {
-            self.unconfirmed.push(UnconfirmedTrim { owner: pending.origin.owner, job: pending.job.clone() });
+            self.unconfirmed.push(UnconfirmedTrim { origin: pending.origin.clone(), job: pending.job.clone() });
         }
+    }
+
+    fn forget_unconfirmed(&mut self, owner: u64, job_id: u64) {
+        self.unconfirmed.retain(|entry| entry.origin.owner != owner || entry.job.job_id != job_id);
     }
 
     fn take_terminal(&mut self, owner: Option<u64>, login_epoch: u64, steam_root: &Path)
@@ -2405,6 +2489,17 @@ fn reconcile_recording_trim(app: &mut SteamApp, mut pending: PendingRecordingTri
                 return TrimTerminal::Unavailable("Recording source authorization changed");
             }
             let Some(scope) = scope.filter(|scope| scope.account == owner) else { return TrimTerminal::Unconfirmed; };
+            // A manual recheck entered from a new visit has no old export permit.
+            // This short-lived guard is used only to read source authority, never
+            // to execute a new export or replace the original publication job.
+            let recheck_read = (permit.is_none() && !worker_closed)
+                .then(recording::new_trim_publication_permit);
+            let source_authorized = || recheck_read.as_ref().is_none_or(|guard|
+                source_trim_receipt(&job, owner, view_game, &cancelled, guard)
+                    .is_some_and(|asset| &asset.scope == scope));
+            if !source_authorized() {
+                return TrimTerminal::Unavailable("Recording source authorization changed");
+            }
             // No inferred filename, latest file, or new export. If the channel
             // died before returning a path, select this exact job's owned index
             // entry, then verify its scope, path, stamp and bytes again.
@@ -2415,7 +2510,10 @@ fn reconcile_recording_trim(app: &mut SteamApp, mut pending: PendingRecordingTri
             if let Some(path) = output.filter(|_| current())
                 && let Ok(done) = verify_trim_output(&job, scope, path, view_game, &cancelled)
             {
-                return TrimTerminal::Saved(done);
+                if !source_authorized() {
+                    return TrimTerminal::Unavailable("Recording source authorization changed");
+                }
+                if current() { return TrimTerminal::Saved(done); }
             }
             TrimTerminal::Unconfirmed
         })();
@@ -2423,14 +2521,32 @@ fn reconcile_recording_trim(app: &mut SteamApp, mut pending: PendingRecordingTri
     });
 }
 
+fn take_trim_recheck_draft(mut draft: TrimModalState, job: &TrimJob) -> Option<TrimModalState> {
+    let visible = draft.review_key()?;
+    if visible.source != job.key.source || visible.stamp != job.key.stamp
+        || visible.total != job.key.total || !job.key.current() { return None; }
+    draft.range = job.key.range;
+    draft.cursor_secs = job.key.range.start_secs;
+    draft.record_presentation(0, false);
+    draft.rail_held = false;
+    draft.selected_recheck = None;
+    Some(draft)
+}
+
 fn recheck_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: AppId, page_epoch: u64,
-    draft: TrimModalState, key: &TrimReviewKey) -> bool
+    page: &Page, visible_source: Option<&Path>, draft: TrimModalState, selected_job_id: u64) -> bool
 {
     let Some(origin) = trim_visit(app, view_game, page_epoch) else { return false; };
     if app.recording_trim.is_pending() { return false; }
-    let Some(entry) = app.recording_trim.unconfirmed_for(origin.owner, key).cloned() else { return false; };
+    let Some(visible) = draft.review_key() else { return false; };
+    if !origin.shows_source(page, page_epoch, visible_source, &visible) { return false; }
+    let Some(root) = recording::default_recordings_dir() else { return false; };
+    let Some(job) = app.recording_trim.recheckable(&origin, &visible, &root)
+        .find(|entry| entry.job.job_id == selected_job_id).map(|entry| entry.job.clone())
+    else { return false; };
+    let Some(draft) = take_trim_recheck_draft(draft, &job) else { return false; };
     let (_, rx) = oneshot::channel();
-    let pending = PendingRecordingTrim { origin, draft, job: entry.job, permit: None,
+    let pending = PendingRecordingTrim { origin, draft, job, permit: None,
         cancelled: Arc::new(AtomicBool::new(false)), reconciling: true, rx, wake: ctx.clone() };
     reconcile_recording_trim(app, pending, false);
     true
@@ -2438,7 +2554,9 @@ fn recheck_recording_trim(app: &mut SteamApp, ctx: &egui::Context, view_game: Ap
 
 fn trim_draft_for_retry(mut draft: TrimModalState, key: &TrimReviewKey) -> Option<TrimModalState> {
     if draft.review_key().as_ref() != Some(key) || !key.current() { return None; }
-    draft.reviewed = false;
+    draft.record_presentation(0, false);
+    draft.rail_held = false;
+    draft.selected_recheck = None;
     Some(draft)
 }
 
@@ -2468,7 +2586,7 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
             && pending.job.trace.scope.get() == Some(&done.scope)
             && done.scope.app_id == done.tagged_app && (view.view_game == 0 || done.tagged_app == view.view_game) =>
         {
-            app.recording_trim.unconfirmed.retain(|entry| entry.job.job_id != done.job_id);
+            app.recording_trim.forget_unconfirmed(view.owner, done.job_id);
             app.recording_ui.mark_published(view.owner, done.tagged_app);
             if same_page {
                 let media = &mut app.bigpicture.media;
@@ -2480,6 +2598,9 @@ pub(crate) fn poll_recording_trim(app: &mut SteamApp, owner: Option<u64>, now: f
             app.toast(now, t!("Clip saved locally"), "");
         }
         TrimTerminal::Failed(message) => {
+            // Only a definite, authenticated failure retires the old job.
+            // Unknown or unauthorized outcomes stay reserved against a new export.
+            app.recording_trim.forget_unconfirmed(view.owner, pending.job.job_id);
             if same_page && let Some(draft) = trim_draft_for_retry(pending.draft, key) {
                 let bp = &mut app.bigpicture;
                 bp.media.begin_trim(&mut bp.focus, draft);
@@ -2852,6 +2973,8 @@ fn trim_retry_id()->Id{Id::unique("media-trim-retry")}
 fn trim_export_id() -> Id {
     Id::unique("media-trim-export")
 }
+
+fn trim_control_id(kind: &'static str) -> Id { Id::unique(("media-trim-control", kind)) }
 
 fn trim_start_dec_id() -> Id {
     Id::unique("media-trim-start-dec")
@@ -3410,6 +3533,8 @@ impl Gallery {
                     || id == trim_cancel_id()
                     || id == trim_export_id()
                     || id == trim_retry_id()
+                    || ["point-dec", "point-inc", "set-start", "set-end", "job-prev", "job-next", "job-check"]
+                        .into_iter().any(|kind| id == trim_control_id(kind))
                     || id == trim_start_dec_id()
                     || id == trim_start_inc_id()
                     || id == trim_end_dec_id()
@@ -3874,173 +3999,294 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         if !same {
             bp.media.cancel_trim(&mut bp.focus);ui.ctx().request_repaint();
         } else {
-            let unconfirmed = bp.media.trim.as_ref().and_then(TrimModalState::review_key)
-                .is_some_and(|key| f.app.recording_trim.unconfirmed_for(f.app.state.steam_id, &key).is_some());
-            if unconfirmed {
-                bp.media.trim_review = None;
+            let page = bp.page();
+            let visible_source = bp.media.album.as_ref().and_then(|album| album.entry_path(album.at));
+            let visit = (!bp.media.shared).then(|| trim_visit(f.app, id, bp.page_focus_epoch)).flatten();
+            let draft_key = bp.media.trim.as_ref().and_then(TrimModalState::review_key);
+            let source_current = visit.as_ref().zip(draft_key.as_ref()).is_some_and(|(visit, key)|
+                visit.shows_source(&page, bp.page_focus_epoch, visible_source.as_deref(), key));
+            let unconfirmed = draft_key.as_ref().is_some_and(|key|
+                f.app.recording_trim.unconfirmed_for(f.app.state.steam_id, key).is_some());
+            let jobs: Vec<_> = if source_current
+                && let (Some(visit), Some(key), Some(root)) =
+                    (visit.as_ref(), draft_key.as_ref(), recording::default_recordings_dir())
+            {
+                f.app.recording_trim.recheckable(visit, key, &root)
+                    .map(|entry| (entry.job.job_id, entry.job.key.range)).collect()
             } else {
-                bp.media.poll_trim_review(f.app,ui.ctx());
-            }
-            let (label,size,total,range,key,reviewed)={
-                let trim=bp.media.trim.as_ref().unwrap();
-                (trim.label.clone(),trim.size_bytes,trim.total_duration_secs,trim.range,trim.review_key(),trim.reviewed)
+                Vec::new()
             };
-            let matching=key.as_ref().is_some_and(|k|exact_review_ready(bp.media.trim_review.as_ref(),k));
-            let s=f.s.min(area.height()/650.0).min(area.width()/700.0).max(0.1);
-            let card_w=area.width().min(700.0*s);
-            let card_h=area.height().min(650.0*s+(44.0-48.0*s).max(0.0)*4.0);
-            let card=Rect::from_center_size(area.center(),vec2(card_w,card_h));
-            let mut dismissed=false;
+            if unconfirmed || !source_current {
+                bp.media.trim_review = None;
+                if let Some(t) = bp.media.trim.as_mut() { t.reviewed = false; }
+            } else {
+                bp.media.poll_trim_review(f.app, ui.ctx());
+            }
+            let frame = ui.ctx().cumulative_frame_nr();
+            let (label, size, total, range, reviewed, cursor, selected_job, rail_held) = {
+                let t = bp.media.trim.as_ref().unwrap();
+                (t.label.clone(), t.size_bytes, t.total_duration_secs, t.range, t.previously_presented(frame),
+                    t.cursor_secs, t.selected_recheck, t.rail_held)
+            };
+            let matching = draft_key.as_ref().is_some_and(|k|
+                exact_review_ready(bp.media.trim_review.as_ref(), k));
+            let retry = source_current && matches!(bp.media.trim_review.as_ref(), Some(TrimReview::Failed { .. }));
+            let has_jobs = !jobs.is_empty();
+            let nominal_h = (if has_jobs { 752.0 } else { 678.0 }) + if retry { 54.0 } else { 0.0 };
+            let s = f.s.min(area.height() / nominal_h).min(area.width() / 700.0).max(0.1);
+            let card_w = area.width().min(700.0 * s);
+            let card_h = area.height().min(nominal_h * s + (44.0 - 48.0 * s).max(0.0) * 7.0);
+            let card = Rect::from_center_size(area.center(), vec2(card_w, card_h));
+            let mut dismissed = false;
             if steam_skin {
-                ui.painter().rect_filled(area,egui::CornerRadius::ZERO,Color32::from_rgba_unmultiplied(0,0,0,115));
-                dismissed=super::super::steam_ui::primitives::sp_modal_dialog_shell(ui,area,card,1.0,s).dismissed_outside;
+                ui.painter().rect_filled(area, egui::CornerRadius::ZERO, Color32::from_rgba_unmultiplied(0, 0, 0, 115));
+                dismissed = super::super::steam_ui::primitives::sp_modal_dialog_shell(ui, area, card, 1.0, s).dismissed_outside;
             }
-            let clip=card.intersect(area).intersect(ui.clip_rect());
-            let p=ui.painter().with_clip_rect(clip);
+            let clip = card.intersect(area).intersect(ui.clip_rect());
+            let p = ui.painter().with_clip_rect(clip);
             if !steam_skin {
-                p.rect_filled(card,paint::radius(16.0*s),f.t.surface);
-                p.rect_stroke(card,paint::radius(16.0*s),egui::Stroke::new(1.5*s,f.t.border),egui::StrokeKind::Inside);
+                p.rect_filled(card, paint::radius(16.0 * s), f.t.surface);
+                p.rect_stroke(card, paint::radius(16.0 * s), egui::Stroke::new(1.5 * s, f.t.border), egui::StrokeKind::Inside);
             }
-            let inner=card.shrink2(vec2(24.0*s,20.0*s));
-            let title_col=if steam_skin {super::super::steam_skin::SpPalette::HIGH_EMPHASIS}else{f.t.text};
-            let dim_col=if steam_skin {super::super::steam_skin::SpPalette::GREYNEUTRAL_11}else{f.t.text_dim};
-            let mut y=inner.top();
-            paint::line(&p,pos2(inner.left(),y),Align2::LEFT_TOP,t!("Trim clip"),w::font_bold(24.0*s),title_col,inner.width());
-            y+=32.0*s;
-            let caption=format!("{label} · {} / {} · {}",recording::format_duration_secs(range.duration_secs()),
-                recording::format_duration_secs(total),recording::format_size_bytes(size));
-            paint::line(&p,pos2(inner.left(),y),Align2::LEFT_TOP,&caption,w::font(16.0*s),dim_col,inner.width());
-            y+=27.0*s;
-            let gap=8.0*s;
-            let tile_w=(inner.width()-gap).max(0.0)*0.5;
-            let tile_h=(tile_w*9.0/16.0).min(150.0*s);
-            let first=Rect::from_min_size(pos2(inner.left(),y),vec2(tile_w,tile_h));
-            let last=Rect::from_min_size(pos2(first.right()+gap,y),vec2(tile_w,tile_h));
-            let previews_visible=first.is_positive()&&last.is_positive()&&clip.contains_rect(first)&&clip.contains_rect(last);
-            for r in [first,last] {p.rect_filled(r,egui::CornerRadius::ZERO,Color32::BLACK);}
-            if let Some(TrimReview::Ready{start,end,..})=bp.media.trim_review.as_ref()
+            let inner = card.shrink2(vec2(24.0 * s, 20.0 * s));
+            let title_col = if steam_skin { super::super::steam_skin::SpPalette::HIGH_EMPHASIS } else { f.t.text };
+            let dim_col = if steam_skin { super::super::steam_skin::SpPalette::GREYNEUTRAL_11 } else { f.t.text_dim };
+            let accent = if steam_skin { super::super::steam_skin::SpPalette::BLUE_8 } else { f.t.accent };
+            let mut y = inner.top();
+            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, t!("Trim clip"),
+                w::font_bold(24.0 * s), title_col, inner.width());
+            y += 32.0 * s;
+            let caption = format!("{label} · {} / {} · {}", recording::format_duration_secs(range.duration_secs()),
+                recording::format_duration_secs(total), recording::format_size_bytes(size));
+            paint::line(&p, pos2(inner.left(), y), Align2::LEFT_TOP, &caption, w::font(16.0 * s), dim_col, inner.width());
+            y += 27.0 * s;
+            let gap = 8.0 * s;
+            let tile_w = (inner.width() - gap).max(0.0) * 0.5;
+            let btn_h = (48.0 * s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
+            let row_gap = 6.0 * s;
+            let stride = btn_h + row_gap;
+            // Reserve the rail, both endpoint controls, both existing step rows,
+            // optional original-job/retry rows, and a stable footer before sizing frames.
+            let foot_y = inner.bottom() - btn_h;
+            let rows = 4 + usize::from(has_jobs) + usize::from(retry);
+            let job_label_h = if has_jobs { 18.0 * s } else { 0.0 };
+            let tile_h = (tile_w * 9.0 / 16.0).min(150.0 * s)
+                .min((foot_y - y - 28.0 * s - job_label_h - rows as f32 * stride).max(0.0));
+            let first = Rect::from_min_size(pos2(inner.left(), y), vec2(tile_w, tile_h));
+            let last = Rect::from_min_size(pos2(first.right() + gap, y), vec2(tile_w, tile_h));
+            let previews_visible = tile_h >= 20.0 && media_d01_visible(ui, first, clip) && media_d01_visible(ui, last, clip);
+            for r in [first, last] { p.rect_filled(r, egui::CornerRadius::ZERO, Color32::BLACK); }
+            if let Some(TrimReview::Ready { start, end, .. }) = bp.media.trim_review.as_ref()
                 && matching && previews_visible
             {
-                for (r,tex) in [(first,start),(last,end)] {
-                    let [w,h]=fit(tex.size(),r.width(),r.height());
-                    p.image(tex.id(),Rect::from_center_size(r.center(),vec2(w,h)),Rect::from_min_max(pos2(0.0,0.0),pos2(1.0,1.0)),Color32::WHITE);
+                for (r, tex) in [(first, start), (last, end)] {
+                    let [w, h] = fit(tex.size(), r.width(), r.height());
+                    p.image(tex.id(), Rect::from_center_size(r.center(), vec2(w, h)),
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 }
             } else {
-                let status=match bp.media.trim_review.as_ref() {
-                    Some(TrimReview::Failed{message,..})=>*message,
+                let status = match bp.media.trim_review.as_ref() {
+                    Some(TrimReview::Failed { message, .. }) => *message,
                     _ if unconfirmed => t!("Clip save not confirmed"),
-                    _=>t!("Loading…"),
+                    _ if !source_current => t!("Clip source changed before export"),
+                    _ => t!("Loading…"),
                 };
-                for r in [first,last] {
-                    paint::line(&p,r.center(),Align2::CENTER_CENTER,status,w::font(14.0*s),dim_col,r.width());
+                for r in [first, last] {
+                    paint::line(&p, r.center(), Align2::CENTER_CENTER, status, w::font(14.0 * s), dim_col, r.width());
                 }
             }
-            y+=tile_h+4.0*s;
-            let (a,b)=(u64::from(range.start_secs)*1000,u64::from(range.end_secs)*1000-100);
-            let start_caption=format!("{} · {}s",t!("Trim start"),seek_seconds(a));
-            let end_caption=format!("{} · {}s",t!("Trim end"),seek_seconds(b));
-            paint::line(&p,pos2(first.left(),y),Align2::LEFT_TOP,&start_caption,w::font(14.0*s),dim_col,tile_w);
-            paint::line(&p,pos2(last.left(),y),Align2::LEFT_TOP,&end_caption,w::font(14.0*s),dim_col,tile_w);
-            y+=24.0*s;
+            y += tile_h + 4.0 * s;
+            let (a, b) = (u64::from(range.start_secs) * 1000, u64::from(range.end_secs) * 1000 - 100);
+            let start_caption = format!("{} · {}s", t!("Trim start"), seek_seconds(a));
+            let end_caption = format!("{} · {}s", t!("Trim end"), seek_seconds(b));
+            paint::line(&p, pos2(first.left(), y), Align2::LEFT_TOP, &start_caption, w::font(14.0 * s), dim_col, tile_w);
+            paint::line(&p, pos2(last.left(), y), Align2::LEFT_TOP, &end_caption, w::font(14.0 * s), dim_col, tile_w);
+            y += 24.0 * s;
 
-            let btn_h=(48.0*s).max(MIN_MEDIA_ACTION_PILL_HEIGHT);
-            let row_gap=6.0*s;
-            // Disabled shape is drawn separately: no Focus::item, no sp_button
-            // expanded touch hitbox, no pointer or gamepad activation.
-            let button=|bp:&mut BigPicture,id:Id,r:Rect,txt:&str,enabled:bool,primary:bool|->bool{
-                let visible=media_d01_visible(ui,r,clip);
-                if !enabled||!visible {
-                    p.rect_filled(r,paint::radius(2.0*s),
-                        super::super::steam_skin::SpPalette::GREYNEUTRAL_6);
-                    paint::line(&p,r.center(),Align2::CENTER_CENTER,txt,w::font(16.0*s),
-                        dim_col.gamma_multiply(0.65),r.width().max(1.0));
+            let controls_clip = clip.intersect(Rect::from_min_max(clip.min, pos2(clip.right(), foot_y)));
+            // A clipped or disabled control is never registered for hit testing or focus.
+            let button = |bp: &mut BigPicture, id: Id, r: Rect, txt: &str, enabled: bool, primary: bool, limit: Rect| -> bool {
+                if !enabled || dismissed || !media_d01_visible(ui, r, limit) || r.width() < 40.0 {
+                    p.rect_filled(r, paint::radius(2.0 * s), super::super::steam_skin::SpPalette::GREYNEUTRAL_6);
+                    paint::line(&p, r.center(), Align2::CENTER_CENTER, txt, w::font(16.0 * s),
+                        dim_col.gamma_multiply(0.65), r.width().max(1.0));
                     return false;
                 }
-                let h=if steam_skin {
-                    use super::super::steam_ui::primitives::{SpButtonKind,sp_button};
-                    sp_button(ui,&mut bp.focus,id,r,clip,None,txt,
-                        if primary {SpButtonKind::InstallBlue}else{SpButtonKind::Neutral},None,s)
+                let h = if steam_skin {
+                    use super::super::steam_ui::primitives::{SpButtonKind, sp_button};
+                    sp_button(ui, &mut bp.focus, id, r, limit, None, txt,
+                        if primary { SpButtonKind::InstallBlue } else { SpButtonKind::Neutral }, None, s)
                 } else {
-                    let h=bp.focus.item(ui,id,r,clip,Place::Page);
-                    let shown=paint::pill(ui,&f.t,r,None,txt,if primary{Kind::Primary}else{Kind::Secondary},&h,s,None);
-                    if h.focused{bp.focus.ring_around(shown,shown.height()/2.0);}
+                    let h = bp.focus.item(ui, id, r, limit, Place::Page);
+                    let shown = paint::pill(ui, &f.t, r, None, txt,
+                        if primary { Kind::Primary } else { Kind::Secondary }, &h, s, None);
+                    if h.focused { bp.focus.ring_around(shown, shown.height() / 2.0); }
                     h
                 };
-                h.activated&&!bp.focus.moved
+                h.activated && !bp.focus.moved
             };
-            let step_w=(inner.width()*0.19).max(44.0);
-            let value_w=(inner.width()*0.22).max(48.0);
-            let label_w=(inner.width()-2.0*step_w-value_w-3.0*gap).max(20.0);
-            let step_row=|bp:&mut BigPicture,row_y:f32,name:&str,secs:u32,dec_id:Id,inc_id:Id,dec:bool,inc:bool|->i32{
-                let left=inner.left();
-                paint::line(&p,pos2(left,row_y+btn_h*0.5),Align2::LEFT_CENTER,name,w::font(16.0*s),title_col,label_w);
-                let r1=Rect::from_min_size(pos2(left+label_w+gap,row_y),vec2(step_w,btn_h));
-                let r2=Rect::from_min_size(pos2(r1.right()+gap+value_w+gap,row_y),vec2(step_w,btn_h));
-                paint::line(&p,pos2(r1.right()+gap+value_w*0.5,row_y+btn_h*0.5),Align2::CENTER_CENTER,
-                    &recording::format_duration_secs(secs),w::font_bold(17.0*s),dim_col,value_w);
-                let less=button(bp,dec_id,r1,"-5s",dec,false);
-                let more=button(bp,inc_id,r2,"+5s",inc,false);
-                if less {-TrimModalState::STEP_SECS}else if more{TrimModalState::STEP_SECS}else{0}
+
+            // Controller +/- one-second buttons and touch drag change the same
+            // cursor on the same axis; only the explicit endpoint buttons apply it.
+            let small = (inner.width() * 0.136).clamp(44.0, 82.0);
+            let edge = |x, row_y, width| Rect::from_min_size(pos2(x, row_y), vec2(width, btn_h));
+            let prev = edge(inner.left(), y, small);
+            let next = edge(inner.right() - small, y, small);
+            let rail = Rect::from_min_max(pos2(prev.right() + gap, y), pos2(next.left() - gap, y + btn_h));
+            let rail_visible = media_d01_visible(ui, rail, controls_clip) && rail.width() >= 32.0;
+            let rail_resp = (source_current && !dismissed && rail_visible).then(||
+                ui.interact(rail, trim_control_id("rail"), egui::Sense::click_and_drag()));
+            let rail_input = rail_resp.as_ref().is_some_and(|r|
+                r.clicked() || r.dragged() || r.drag_stopped() || r.is_pointer_button_down_on());
+            // Keep blocking through the release frame even if a resize hides
+            // the rail and egui no longer returns a response for the old drag.
+            let dragging = rail_input || rail_held;
+            let held = dragging && ui.input(|input| input.pointer.primary_down());
+            if let Some(trim) = bp.media.trim.as_mut() { trim.rail_held = held; }
+            let point_prev = button(bp, trim_control_id("point-dec"), prev, "-1s",
+                source_current && !dragging && rail_visible && cursor > 0, false, controls_clip);
+            let point_next = button(bp, trim_control_id("point-inc"), next, "+1s",
+                source_current && !dragging && rail_visible && cursor < total, false, controls_clip);
+            let point = if rail_input {
+                rail_resp.and_then(|r| r.interact_pointer_pos()).and_then(|p| trim_track_second(rail, p.x, total))
+                    .unwrap_or(cursor)
+            } else if point_prev { cursor.saturating_sub(1) }
+            else if point_next { cursor.saturating_add(1).min(total) }
+            else { cursor };
+            let moving = dragging || point_prev || point_next;
+            if point != cursor {
+                if let Some(trim) = bp.media.trim.as_mut() { trim.place_cursor(point); }
+                ui.ctx().request_repaint();
+            }
+            if rail_visible {
+                let mark = |secs: u32| rail.left() + rail.width() * (secs as f32 / total as f32);
+                let axis_y = rail.top() + btn_h * 0.64;
+                let axis = |secs| pos2(mark(secs), axis_y);
+                p.line_segment([axis(0), axis(total)], egui::Stroke::new(4.0, dim_col.gamma_multiply(0.6)));
+                p.line_segment([axis(range.start_secs), axis(range.end_secs)], egui::Stroke::new(4.0, accent));
+                p.circle_filled(axis(point), 5.0 * s.max(0.8), title_col);
+                paint::line(&p, pos2(rail.center().x, rail.top() + btn_h * 0.25), Align2::CENTER_CENTER,
+                    &recording::format_duration_secs(point), w::font(14.0 * s), title_col, rail.width());
+            }
+            y += stride;
+            let from = edge(inner.left(), y, tile_w);
+            let to = edge(from.right() + gap, y, tile_w);
+            let point_text = recording::format_duration_secs(point);
+            let set_start = button(bp, trim_control_id("set-start"), from, &format!("{} · {point_text}", t!("Trim start")),
+                source_current && !moving && rail_visible && point < range.end_secs && point != range.start_secs,
+                false, controls_clip);
+            let set_end = button(bp, trim_control_id("set-end"), to, &format!("{} · {point_text}", t!("Trim end")),
+                source_current && !moving && rail_visible && point > range.start_secs && point != range.end_secs,
+                false, controls_clip);
+            y += stride;
+
+            let step_w = (inner.width() * 0.19).max(44.0);
+            let value_w = (inner.width() * 0.22).max(48.0);
+            let label_w = (inner.width() - 2.0 * step_w - value_w - 3.0 * gap).max(20.0);
+            let step_row = |bp: &mut BigPicture, row_y: f32, name: &str, secs: u32,
+                            dec_id: Id, inc_id: Id, dec: bool, inc: bool| -> i32 {
+                let left = inner.left();
+                paint::line(&p, pos2(left, row_y + btn_h * 0.5), Align2::LEFT_CENTER, name,
+                    w::font(16.0 * s), title_col, label_w);
+                let r1 = edge(left + label_w + gap, row_y, step_w);
+                let r2 = edge(r1.right() + gap + value_w + gap, row_y, step_w);
+                paint::line(&p, pos2(r1.right() + gap + value_w * 0.5, row_y + btn_h * 0.5),
+                    Align2::CENTER_CENTER, &recording::format_duration_secs(secs),
+                    w::font_bold(17.0 * s), dim_col, value_w);
+                let less = button(bp, dec_id, r1, "-5s", dec, false, controls_clip);
+                let more = button(bp, inc_id, r2, "+5s", inc, false, controls_clip);
+                if less { -TrimModalState::STEP_SECS } else if more { TrimModalState::STEP_SECS } else { 0 }
             };
-            let source_current=key.as_ref().is_some_and(TrimReviewKey::current);
-            let start_delta=step_row(bp,y,t!("Trim start"),range.start_secs,trim_start_dec_id(),trim_start_inc_id(),
-                source_current&&range.start_secs>0,source_current&&range.start_secs+1<range.end_secs);
-            y+=btn_h+row_gap;
-            let end_delta=step_row(bp,y,t!("Trim end"),range.end_secs,trim_end_dec_id(),trim_end_inc_id(),
-                source_current&&range.end_secs>range.start_secs+1,source_current&&range.end_secs<total);
-            y+=btn_h+row_gap;
-            let adjusted=start_delta!=0||end_delta!=0;
-            if adjusted && let Some(trim)=bp.media.trim.as_mut(){
-                trim.step_start(start_delta);trim.step_end(end_delta);
-                bp.media.trim_review=None;ui.ctx().request_repaint();
+            let step_enabled = source_current && !moving && !set_start && !set_end;
+            let start_delta = step_row(bp, y, t!("Trim start"), range.start_secs, trim_start_dec_id(), trim_start_inc_id(),
+                step_enabled && range.start_secs > 0, step_enabled && range.start_secs + 1 < range.end_secs);
+            y += stride;
+            let end_delta = step_row(bp, y, t!("Trim end"), range.end_secs, trim_end_dec_id(), trim_end_inc_id(),
+                step_enabled && range.end_secs > range.start_secs + 1, step_enabled && range.end_secs < total);
+            y += stride;
+            let adjusted = set_start || set_end || start_delta != 0 || end_delta != 0;
+            let mutating = moving || adjusted;
+            if adjusted && let Some(trim) = bp.media.trim.as_mut() {
+                if set_start || set_end { trim.set_cursor_endpoint(set_start); }
+                else { trim.step_start(start_delta); trim.step_end(end_delta); }
+                bp.media.trim_review = None;
+                ui.ctx().request_repaint();
             }
 
-            let retry=matches!(bp.media.trim_review.as_ref(),Some(TrimReview::Failed{..}))&&source_current&&!adjusted;
-            let check = unconfirmed && source_current && !adjusted;
-            if retry || check {
-                let rect=Rect::from_min_size(pos2(inner.left(),y),vec2(inner.width(),btn_h));
-                let label = if check { t!("Check saved clip") } else { t!("Retry") };
-                if button(bp,trim_retry_id(),rect,label,!check || !f.app.recording_trim.is_pending(),false) {
-                    if check {
-                        if let (Some(draft), Some(current)) = (bp.media.trim.clone(), key.as_ref())
-                            && recheck_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch, draft, current)
-                        {
-                            bp.media.cancel_trim(&mut bp.focus);
-                            ui.ctx().request_repaint();
-                            return f.view.height();
-                        }
-                    } else {
-                        // Clear the failed receipt before starting new previews.
-                        // Export is still disabled until the fresh review binds.
-                        bp.media.trim_review=None;
-                        if let Some(t)=bp.media.trim.as_mut(){t.reviewed=false;}
-                        ui.ctx().request_repaint();
-                    }
+            let mut recheck = None;
+            if has_jobs {
+                // Stable by original job ID, not by a recycled row or the newly
+                // opened default range. Each distinct original job is selectable.
+                let idx = selected_job.and_then(|id| jobs.iter().position(|(job, _)| *job == id)).unwrap_or(0);
+                let (job_id, old_range) = jobs[idx];
+                let original = format!("{}–{} · #{job_id} ({}/{})",
+                    recording::format_duration_secs(old_range.start_secs), recording::format_duration_secs(old_range.end_secs),
+                    idx + 1, jobs.len());
+                paint::line(&p, pos2(inner.center().x, y), Align2::CENTER_TOP, &original,
+                    w::font(14.0 * s), title_col, inner.width());
+                y += job_label_h;
+                let left = edge(inner.left(), y, 44.0);
+                let right = edge(inner.right() - 44.0, y, 44.0);
+                let middle = Rect::from_min_max(pos2(left.right() + gap, y), pos2(right.left() - gap, y + btn_h));
+                let prev_job = button(bp, trim_control_id("job-prev"), left, "‹",
+                    !mutating && idx > 0, false, controls_clip);
+                let next_job = button(bp, trim_control_id("job-next"), right, "›",
+                    !mutating && idx + 1 < jobs.len(), false, controls_clip);
+                if prev_job || next_job {
+                    let index = if prev_job { idx - 1 } else { idx + 1 };
+                    if let Some(trim) = bp.media.trim.as_mut() { trim.selected_recheck = Some(jobs[index].0); }
+                    ui.ctx().request_repaint();
                 }
-                y+=btn_h+row_gap;
+                if button(bp, trim_control_id("job-check"), middle, t!("Check saved clip"),
+                    !mutating && !prev_job && !next_job && !f.app.recording_trim.is_pending(), false, controls_clip)
+                {
+                    recheck = Some(job_id);
+                }
+                y += stride;
             }
-            let cancel_rect=Rect::from_min_size(pos2(inner.left(),y),vec2(tile_w,btn_h));
-            let export_rect=Rect::from_min_size(pos2(cancel_rect.right()+gap,y),vec2(tile_w,btn_h));
-            bp.preferred=Some(trim_cancel_id());
-            let cancel=button(bp,trim_cancel_id(),cancel_rect,t!("Cancel"),true,false);
-            let export_available=matching&&previews_visible&&reviewed&&source_current&&!adjusted
-                && !unconfirmed && !f.app.recording_trim.is_pending();
-            let export=button(bp,trim_export_id(),export_rect,t!("Export trimmed clip"),export_available,true);
-            // Only a prior complete review can enable export. Changing range
-            // or binding in this pass clears the review even on repeated input.
-            if matching&&previews_visible&&source_current&&!adjusted {
-                if let Some(t)=bp.media.trim.as_mut(){if !t.reviewed{t.reviewed=true;ui.ctx().request_repaint();}}
+            if retry {
+                let rect = edge(inner.left(), y, inner.width());
+                if button(bp, trim_retry_id(), rect, t!("Retry"), !mutating && recheck.is_none(), false, controls_clip) {
+                    bp.media.trim_review = None;
+                    if let Some(t) = bp.media.trim.as_mut() { t.reviewed = false; }
+                    ui.ctx().request_repaint();
+                }
             }
-            if cancel||dismissed {
-                bp.media.cancel_trim(&mut bp.focus);ui.ctx().request_repaint();
-            } else if export&&export_available
-                && let Some(current)=bp.media.trim.as_ref().and_then(TrimModalState::review_key)
-                && key.as_ref()==Some(&current)&&exact_review_ready(bp.media.trim_review.as_ref(),&current)
+
+            let cancel_rect = edge(inner.left(), foot_y, tile_w);
+            let export_rect = edge(cancel_rect.right() + gap, foot_y, tile_w);
+            bp.preferred = Some(trim_cancel_id());
+            let cancel = button(bp, trim_cancel_id(), cancel_rect, t!("Cancel"), true, false, clip);
+            let review_presented = trim_review_presented(matching, previews_visible, source_current, mutating);
+            let export_available = review_presented && reviewed && !unconfirmed && recheck.is_none()
+                && !f.app.recording_trim.is_pending();
+            let export = button(bp, trim_export_id(), export_rect, t!("Export trimmed clip"), export_available, true, clip);
+            // Only a previous complete frame can enable export. Drag/click,
+            // any range change, dismissal and recheck cannot leak confirm to it.
+            if cancel || dismissed {
+                bp.media.cancel_trim(&mut bp.focus);
+                ui.ctx().request_repaint();
+            } else if let Some(job_id) = recheck {
+                if let Some(draft) = bp.media.trim.clone()
+                    && recheck_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch,
+                        &page, visible_source.as_deref(), draft, job_id)
+                {
+                    bp.media.cancel_trim(&mut bp.focus);
+                    ui.ctx().request_repaint();
+                    return f.view.height();
+                }
+            } else if export && export_available
+                && let Some(current) = bp.media.trim.as_ref().and_then(TrimModalState::review_key)
+                && draft_key.as_ref() == Some(&current) && exact_review_ready(bp.media.trim_review.as_ref(), &current)
             {
                 if let Some(draft) = bp.media.trim.clone()
                     && start_recording_trim(f.app, ui.ctx(), id, bp.page_focus_epoch, draft, current)
                 {
                     bp.media.cancel_trim(&mut bp.focus);
+                    ui.ctx().request_repaint();
+                }
+            } else if let Some(t) = bp.media.trim.as_mut() {
+                if t.record_presentation(frame, review_presented) {
                     ui.ctx().request_repaint();
                 }
             }
@@ -7100,6 +7346,119 @@ mod tests {
         let output = dir.path().join("aurora_clip_42_100_trim_5_15.mp4");
         std::fs::write(&output, synthetic_movie(10)).unwrap();
         assert!(verify_trim_output(&pending.job, &scope, output, 42, &pending.cancelled).is_err());
+    }
+
+    #[test]
+    fn w22_trim_job_reentry_binds_old_range_job_and_fresh_visit() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("aurora_clip_42_100.mp4");
+        std::fs::write(&source, synthetic_movie(20)).unwrap();
+        let total = local::media_manager::clip_trim_limit_secs(&mut File::open(&source).unwrap()).unwrap();
+        assert_eq!(total, 20);
+        let stamp = recording::TrimSourceStamp::read(&source).unwrap();
+        let visible = entry_stamp(source.file_name().unwrap(), &std::fs::symlink_metadata(&source).unwrap()).unwrap();
+        let reopened = TrimModalState::open_bound(source.clone(), "Synthetic".into(), 120, total,
+            clip_trim_action_id(), visible).unwrap();
+        let key = reopened.review_key().unwrap();
+        assert_eq!(key.range, ClipTrimRange::checked(0, 20, 20).unwrap());
+        let prior = TrimVisit { owner: 7, login_epoch: 35, uid: recording_trim_uid(),
+            steam_root: dir.path().to_owned(), view_game: 42, page_epoch: 1 };
+        let fresh = TrimVisit { page_epoch: 2, ..prior.clone() };
+        assert!(fresh.shows_source(&Page::Media(42), 2, Some(&source), &key));
+        assert!(!fresh.shows_source(&Page::Media(42), 1, Some(&source), &key));
+        assert!(!fresh.shows_source(&Page::Media(42), 2, None, &key));
+        assert!(!fresh.shows_source(&Page::Shots(42, 0), 2, Some(&source), &key));
+        let mut jobs = RecordingTrimJobs::default();
+        for (job_id, a, b) in [(51, 5, 15), (52, 2, 10)] {
+            let mut job = TrimJob { key: key.clone(), root: dir.path().to_owned(),
+                job_id, trace: Arc::default() };
+            job.key.range = ClipTrimRange::checked(a, b, total).unwrap();
+            job.trace.scope.set(recording::RecordingScope { account: 7, app_id: 42, session: 1,
+                output: "synthetic".into() }).unwrap();
+            let (tx, rx) = oneshot::channel();
+            let pending = PendingRecordingTrim { origin: prior.clone(), draft: reopened.clone(),
+                job, permit: None, cancelled: Arc::new(AtomicBool::new(false)),
+                reconciling: true, rx, wake: egui::Context::default() };
+            // Unknown/repeated worker receipts reserve one original export.
+            drop(tx);
+            jobs.retain_unconfirmed(&pending);
+            jobs.retain_unconfirmed(&pending);
+        }
+        assert!(jobs.unconfirmed_for(7, &key).is_none());
+        assert_eq!(jobs.recheckable(&fresh, &key, dir.path()).map(|e| e.job.job_id).collect::<Vec<_>>(), [51, 52]);
+        let original = jobs.recheckable(&fresh, &key, dir.path()).find(|e| e.job.job_id == 51).unwrap();
+        let recovered = take_trim_recheck_draft(reopened.clone(), &original.job).unwrap();
+        assert_eq!(original.job.job_id, 51);
+        assert_eq!(recovered.range, ClipTrimRange::checked(5, 15, total).unwrap());
+        assert!(!recovered.reviewed && recovered.cursor_secs == 5);
+        for revoked in [
+            TrimVisit { owner: 8, ..fresh.clone() }, TrimVisit { login_epoch: 36, ..fresh.clone() },
+            TrimVisit { uid: fresh.uid.wrapping_add(1), ..fresh.clone() },
+            TrimVisit { steam_root: dir.path().join("different-steam-root"), ..fresh.clone() },
+            TrimVisit { view_game: 43, ..fresh.clone() },
+        ] {
+            assert!(jobs.recheckable(&revoked, &key, dir.path()).next().is_none());
+        }
+        assert!(jobs.recheckable(&fresh, &key, &dir.path().join("different-recording-root")).next().is_none());
+        let swapped = TrimReviewKey { source: dir.path().join("another.mp4"), ..key.clone() };
+        assert!(jobs.recheckable(&fresh, &swapped, dir.path()).next().is_none());
+        std::fs::write(&source, synthetic_movie(10)).unwrap();
+        assert_ne!(recording::TrimSourceStamp::read(&source).unwrap(), stamp);
+        assert!(!fresh.shows_source(&Page::Media(42), 2, Some(&source), &key));
+        assert!(take_trim_recheck_draft(reopened, &original.job).is_none());
+        // An accepted terminal retires precisely one job, even if repeated.
+        jobs.forget_unconfirmed(8, 51);
+        assert_eq!(jobs.unconfirmed.len(), 2);
+        jobs.forget_unconfirmed(7, 51);
+        jobs.forget_unconfirmed(7, 51);
+        assert_eq!(jobs.unconfirmed.iter().map(|e| e.job.job_id).collect::<Vec<_>>(), [52]);
+    }
+
+    #[test]
+    fn w22_trim_exact_second_projection_and_previous_frame_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("aurora_clip_42_100.mp4");
+        std::fs::write(&source, synthetic_movie(20)).unwrap();
+        let len = local::media_manager::clip_trim_limit_secs(&mut File::open(&source).unwrap()).unwrap();
+        let visible = entry_stamp(source.file_name().unwrap(), &std::fs::symlink_metadata(&source).unwrap()).unwrap();
+        let mut draft = TrimModalState::open_bound(source, "Synthetic".into(), 120, len, clip_trim_action_id(), visible).unwrap();
+        assert_eq!(len, 20);
+        let rail = Rect::from_min_max(pos2(120.0, 200.0), pos2(320.0, 244.0));
+        assert_eq!(trim_track_second(rail, 95.0, len), Some(0));
+        assert_eq!(trim_track_second(rail, 460.0, len), Some(20));
+        assert_eq!(trim_track_second(rail, f32::NAN, len), None);
+        assert_eq!(trim_track_second(Rect::from_min_size(rail.min, vec2(0.0, 44.0)), 150.0, len), None);
+        assert!(draft.record_presentation(12, true));
+        assert!(!draft.previously_presented(12), "same egui frame cannot export");
+        assert!(draft.previously_presented(13));
+        draft.place_cursor(trim_track_second(rail, 190.0, len).unwrap());
+        assert!(draft.set_cursor_endpoint(true));
+        assert!(!draft.previously_presented(13));
+        draft.place_cursor(trim_track_second(rail, 260.0, len).unwrap());
+        assert!(draft.set_cursor_endpoint(false));
+        assert_eq!(draft.range, ClipTrimRange::checked(7, 14, 20).unwrap());
+        assert_eq!(draft.range.duration_secs(), 7);
+        assert_eq!(draft.review_key().unwrap().points_ms(), (7000, 13900));
+        assert!(!trim_review_presented(true, true, true, true), "drag+A has no export frame");
+        assert!(!trim_review_presented(true, false, true, false), "clipped preview has no export frame");
+        assert!(!trim_review_presented(true, true, false, false), "revoked source has no export frame");
+        assert!(draft.record_presentation(13, trim_review_presented(true, true, true, false)));
+        assert!(!draft.previously_presented(13));
+        assert!(draft.previously_presented(14));
+        draft.record_presentation(14, false);
+        assert!(!draft.previously_presented(15), "short-screen reflow must review full frames anew");
+        draft.place_cursor(14);
+        assert!(!draft.set_cursor_endpoint(true), "start cannot land on exclusive end");
+        draft.place_cursor(7);
+        assert!(!draft.set_cursor_endpoint(false), "end cannot land on start");
+        draft.step_end(5);
+        assert_eq!(draft.range.end_secs, 19, "old five-second controls preserved");
+        let mut gallery = Gallery::default();
+        let mut focus = Default::default();
+        gallery.begin_trim(&mut focus, draft);
+        gallery.cancel_trim(&mut focus);
+        assert_eq!(focus.current, Some(clip_trim_action_id()));
+        assert!(gallery.trim.is_none());
     }
 
     #[test]
