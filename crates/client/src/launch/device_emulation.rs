@@ -566,7 +566,7 @@ fn validate_policy_path(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn read_policies_strict(path: &Path) -> std::io::Result<BTreeMap<AppId, DeviceEmulationPolicy>> {
+fn read_policy_document(path: &Path) -> std::io::Result<PolicyDocument> {
     use std::io::{Error, ErrorKind};
     validate_policy_path(path)?;
     #[cfg(unix)]
@@ -581,7 +581,7 @@ fn read_policies_strict(path: &Path) -> std::io::Result<BTreeMap<AppId, DeviceEm
     let open = std::fs::File::open(path);
     let file = match open {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(PolicyDocument::new()),
         Err(e) => return Err(e),
     };
     if !file.metadata()?.is_file() {
@@ -593,13 +593,122 @@ fn read_policies_strict(path: &Path) -> std::io::Result<BTreeMap<AppId, DeviceEm
         return Err(Error::new(ErrorKind::InvalidData, "device-emulation policy file too large"));
     }
     let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-    let parsed: BTreeMap<AppId, DeviceEmulationPolicy> = serde_json::from_slice(payload)
-        .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-    Ok(parsed
-        .into_iter()
-        .filter(|(id, p)| *id != 0 && !p.is_default())
-        .collect())
+    serde_json::from_slice(payload).map_err(|e| Error::new(ErrorKind::InvalidData, e))
 }
+
+/// The only fields editable by the native device picker. Custom is a saved
+/// policy, not a new option that can be re-created without its editor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DevicePreferenceChange {
+    Preset(DeviceEmulationPreset),
+    Face(Option<FaceButtonLayout>),
+}
+
+type PolicyDocument = serde_json::Map<String, serde_json::Value>;
+
+fn decode_policy_document(
+    doc: &PolicyDocument,
+) -> std::io::Result<BTreeMap<AppId, DeviceEmulationPolicy>> {
+    use std::io::{Error, ErrorKind};
+    let mut policies = BTreeMap::new();
+    for (k, v) in doc {
+        let app_id = k.parse::<AppId>().map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        let policy = serde_json::from_value(v.clone())
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        if policies.insert(app_id, policy).is_some() {
+            return Err(Error::new(ErrorKind::InvalidData, "duplicate device-emulation app id"));
+        }
+    }
+    Ok(policies)
+}
+
+fn read_policies_strict(path: &Path) -> std::io::Result<BTreeMap<AppId, DeviceEmulationPolicy>> {
+    let mut policies = decode_policy_document(&read_policy_document(path)?)?;
+    policies.retain(|id, policy| *id != 0 && !policy.is_default());
+    Ok(policies)
+}
+
+/// Strict snapshot for an explicit editor. Missing is default; damaged is not.
+pub fn read_device_preference_at(path: &Path, app_id: AppId) -> std::io::Result<DeviceEmulationPolicy> {
+    if app_id == 0 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let _lock = POLICY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(read_policies_strict(path)?.remove(&app_id).unwrap_or_default())
+}
+
+/// Call under POLICY_FILE_LOCK. Edits only the chosen field and reads back the
+/// entire atomic write before returning values that can be published.
+fn edit_device_preference_locked(
+    path: &Path,
+    app_id: AppId,
+    expected: &DeviceEmulationPolicy,
+    change: DevicePreferenceChange,
+) -> std::io::Result<(bool, BTreeMap<AppId, DeviceEmulationPolicy>)> {
+    use std::io::{Error, ErrorKind};
+    if app_id == 0 || change == DevicePreferenceChange::Preset(DeviceEmulationPreset::Custom) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut doc = read_policy_document(path)?;
+    let policies = decode_policy_document(&doc)?;
+    let actual = policies.get(&app_id).cloned().unwrap_or_default();
+    if &actual != expected {
+        return Err(Error::new(ErrorKind::WouldBlock, "device-emulation preference changed"));
+    }
+    let unchanged = match change {
+        DevicePreferenceChange::Preset(preset) => actual.preset == preset,
+        DevicePreferenceChange::Face(face) => actual.face_layout == face,
+    };
+    if unchanged {
+        return Ok((false, policies));
+    }
+    let key = doc.keys().find(|k| k.parse::<AppId>() == Ok(app_id))
+        .cloned().unwrap_or_else(|| app_id.to_string());
+    let entry = doc.entry(key.clone()).or_insert_with(|| serde_json::Value::Object(PolicyDocument::new()))
+        .as_object_mut().ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+    // Leave adjacent settings, unknown keys and every other app's entry intact.
+    let value = |v| Error::new(ErrorKind::InvalidData, v);
+    match change {
+        DevicePreferenceChange::Preset(preset) => {
+            entry.insert("preset".into(), serde_json::to_value(preset).map_err(value)?);
+        }
+        DevicePreferenceChange::Face(Some(face)) => {
+            entry.insert("face_layout".into(), serde_json::to_value(face).map_err(value)?);
+        }
+        DevicePreferenceChange::Face(None) => { entry.remove("face_layout"); }
+    }
+    if entry.is_empty() {
+        doc.remove(&key);
+    }
+    let payload = serde_json::to_vec_pretty(&doc).map_err(value)?;
+    if payload.len() as u64 > MAX_POLICY_FILE_BYTES {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    validate_policy_path(path)?;
+    crate::store::write_private(path, &payload)?;
+    let verified = read_policy_document(path)?;
+    if verified != doc {
+        return Err(Error::new(ErrorKind::InvalidData, "device-emulation readback differs"));
+    }
+    Ok((true, decode_policy_document(&verified)?))
+}
+
+/// Save an editor selection against the policy it actually opened on. Contrast
+/// with apply_for_launch: this updates saved preferences, not a live process.
+pub fn save_device_preference(
+    app_id: AppId,
+    expected: &DeviceEmulationPolicy,
+    change: DevicePreferenceChange,
+) -> std::io::Result<bool> {
+    let _lock = POLICY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (changed, verified) = edit_device_preference_locked(&store_path(), app_id, expected, change)?;
+    POLICIES.lock().unwrap_or_else(|e| e.into_inner()).load(verified);
+    if changed {
+        crate::preferences_changed();
+    }
+    Ok(changed)
+}
+
 
 /// Path to Aurora's per-game device emulation JSON store.
 pub fn store_path() -> PathBuf {
@@ -657,6 +766,85 @@ pub fn persist_policy_at(
     Ok(changed)
 }
 
+#[cfg(test)]
+mod w19_device_preference_tests {
+    use super::*;
+
+    fn edit(
+        path: &Path, app: AppId, expected: &DeviceEmulationPolicy, change: DevicePreferenceChange,
+    ) -> std::io::Result<(bool, BTreeMap<AppId, DeviceEmulationPolicy>)> {
+        let _lock = POLICY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        edit_device_preference_locked(path, app, expected, change)
+    }
+
+    #[test]
+    fn w19_device_prefs_scoped_save_cold_read_and_reset_preserve_others() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(STORE_FILE_NAME);
+        std::fs::write(&path, br#"{
+            "42":{"preset":"custom","face_layout":"nintendo","custom_env":{"SYNTHETIC":"1"},"future":"keep"},
+            "77":{"preset":"steam_deck_lcd","future":true}
+        }"#).unwrap();
+        let before = read_device_preference_at(&path, 42).unwrap();
+        let (changed, first) = edit(&path, 42, &before, DevicePreferenceChange::Preset(DeviceEmulationPreset::SteamDeckOled)).unwrap();
+        assert!(changed);
+        assert_eq!(first[&42].face_layout, Some(FaceButtonLayout::Nintendo));
+        assert_eq!(first[&42].custom_env, before.custom_env);
+        assert_eq!(first[&77].preset, DeviceEmulationPreset::SteamDeckLcd);
+        let (_, second) = edit(&path, 42, &first[&42], DevicePreferenceChange::Face(None)).unwrap();
+        assert_eq!(second[&42].face_layout, None);
+        assert_eq!(second[&42].custom_env, before.custom_env);
+        let cold = cold_policy_store(&path);
+        assert_eq!(cold.get(42), second[&42]);
+        let raw = read_policy_document(&path).unwrap();
+        assert_eq!(raw["42"]["future"], serde_json::json!("keep"));
+        assert_eq!(raw["77"]["future"], serde_json::json!(true));
+        assert!(!raw["42"].as_object().unwrap().contains_key("face_layout"));
+    }
+
+    #[test]
+    fn w19_device_prefs_damaged_file_and_changed_base_do_not_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(STORE_FILE_NAME);
+        let expected = DeviceEmulationPolicy::default();
+        let face = DevicePreferenceChange::Face(Some(FaceButtonLayout::Xbox));
+        let bad = br#"{"42":{"bad":"x"},"77":"corrupt"}"#;
+        std::fs::write(&path, bad).unwrap();
+        assert_eq!(edit(&path, 42, &expected, face).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), bad.to_vec());
+        std::fs::write(&path, b"{}").unwrap();
+        edit(&path, 42, &expected, face).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        assert_eq!(
+            edit(&path, 42, &expected, DevicePreferenceChange::Face(None)).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), good);
+        assert_eq!(read_device_preference_at(&path, 42).unwrap().face_layout, Some(FaceButtonLayout::Xbox));
+    }
+
+    #[test]
+    fn w19_device_prefs_concurrent_same_base_one_wins() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(STORE_FILE_NAME);
+        let expected = DeviceEmulationPolicy::default();
+        let preset = DevicePreferenceChange::Preset(DeviceEmulationPreset::SteamDeckLcd);
+        let face = DevicePreferenceChange::Face(Some(FaceButtonLayout::Nintendo));
+        let (one, two) = std::thread::scope(|s| {
+            let one = s.spawn(|| edit(&path, 42, &expected, preset));
+            let two = s.spawn(|| edit(&path, 42, &expected, face));
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        assert_ne!(one.is_ok(), two.is_ok());
+        let winner = if one.is_ok() { preset } else { face };
+        let saved = read_device_preference_at(&path, 42).unwrap();
+        match winner {
+            DevicePreferenceChange::Preset(preset) => assert_eq!(saved.preset, preset),
+            DevicePreferenceChange::Face(face) => assert_eq!(saved.face_layout, face),
+        }
+    }
+}
+
 fn cold_policy_store(path: &Path) -> PolicyStore {
     let mut store = PolicyStore::default();
     store.load(load_policies_from_path(path));
@@ -691,6 +879,7 @@ pub fn effective_policy(app_id: AppId) -> DeviceEmulationPolicy {
 }
 
 pub fn set_policy(app_id: AppId, value: DeviceEmulationPolicy) {
+    let _file_lock = POLICY_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (prev, snapshot) = {
         let mut guard = POLICIES.lock().unwrap_or_else(|e| e.into_inner());
         let prev = guard.get(app_id);

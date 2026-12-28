@@ -830,18 +830,17 @@ pub(super) struct TimedRate {
 /// Timed SDL observations for one reader instance. The held absolute value
 /// expires by reader time, while the per-clock high water mark survives a loss
 /// so a replayed report cannot renew that value or reopen a calibration grant.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 #[derive(Default)]
 pub(super) struct FreshSdlRates {
     high_water: [u64; 2],
-    live: Option<(std::time::Instant, [f32; 3])>,
+    live: Option<(std::time::Instant, TimedRate)>,
     discontinuity: bool,
+    clock_change: bool,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 impl FreshSdlRates {
-    const MAX_AGE: std::time::Duration = std::time::Duration::from_millis(150);
-
     pub fn accept(&mut self, sample: TimedRate, now: std::time::Instant) -> bool {
         let lane = match sample.clock {
             MotionClock::Sdl => 0,
@@ -857,14 +856,24 @@ impl FreshSdlRates {
             self.discard();
             return false;
         }
-        self.live = Some((now, sample.degrees_per_second));
+        self.clock_change |= self.live.is_some_and(|(_, previous)| previous.clock != sample.clock);
+        self.live = Some((now, sample));
         true
     }
 
-    pub fn current(&self, now: std::time::Instant) -> Option<[f32; 3]> {
-        self.live.and_then(|(received, value)| {
-            (now.saturating_duration_since(received) < Self::MAX_AGE).then_some(value)
+    pub fn current_report(&self, now: std::time::Instant) -> Option<(TimedRate, std::time::Instant)> {
+        self.live.and_then(|(received_at, report)| {
+            now.checked_duration_since(received_at).filter(|age| *age < super::GYRO_REPORT_MAX_AGE)?;
+            Some((report, received_at))
         })
+    }
+
+    pub fn current(&self, now: std::time::Instant) -> Option<[f32; 3]> {
+        self.current_report(now).map(|(report, _)| report.degrees_per_second)
+    }
+
+    pub fn take_clock_change(&mut self) -> bool {
+        std::mem::take(&mut self.clock_change)
     }
 
     pub fn discard(&mut self) {
@@ -1067,6 +1076,25 @@ mod tests {
 
     fn motion(ns: u64, clock: MotionClock, degrees_per_second: [f32; 3]) -> TimedRate {
         TimedRate { ns, clock, degrees_per_second }
+    }
+
+    #[test]
+    fn ui_w19_imu_sdl_cache_keeps_original_report_clock_ns_and_receive_age() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut lease = FreshSdlRates::default();
+        let first = motion(80, MotionClock::SdlDevice, [1.0; 3]);
+        assert!(lease.accept(first, start));
+        let repeat = start + Duration::from_millis(33);
+        assert!(!lease.accept(first, repeat));
+        let (held, received) = lease.current_report(repeat).unwrap();
+        assert_eq!((held.clock, held.ns, received), (MotionClock::SdlDevice, 80, start));
+        assert!(lease.accept(motion(200, MotionClock::Sdl, [1.0; 3]), repeat));
+        assert!(lease.take_clock_change());
+        assert!(!lease.take_clock_change());
+        let (independent, received) = lease.current_report(repeat).unwrap();
+        assert_eq!((independent.clock, independent.ns, received), (MotionClock::Sdl, 200, repeat));
+        assert!(lease.current_report(repeat + Duration::from_millis(150)).is_none());
     }
 
     #[test]

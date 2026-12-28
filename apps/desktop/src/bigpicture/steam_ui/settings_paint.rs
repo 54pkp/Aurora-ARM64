@@ -24,26 +24,150 @@ pub(crate) fn publish_native_text_scale(ctx: &egui::Context, pct: u8) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(NATIVE_TEXT_SCALE_KEY), pct));
 }
 
-fn settings_text_preview_id() -> egui::Id {
-    egui::Id::unique("aurora-settings-text-preview-frame")
+/// A Settings paint sample may not cross an egui pass or viewport. In
+/// particular, a discarded pass must not appear in ROOT's render readback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SettingsPaintPass {
+    viewport: egui::ViewportId,
+    frame: u64,
+    pass: u64,
+    index: usize,
+}
+
+impl SettingsPaintPass {
+    pub(crate) fn current(ctx: &egui::Context) -> Self {
+        Self {
+            viewport: ctx.viewport_id(),
+            frame: ctx.cumulative_frame_nr(),
+            pass: ctx.cumulative_pass_nr(),
+            index: ctx.current_pass_index(),
+        }
+    }
+}
+
+fn settings_text_preview_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new(("aurora-settings-text-preview-pass", ctx.viewport_id()))
 }
 
 pub(crate) fn publish_settings_text_preview(ctx: &egui::Context, pct: Option<u8>) {
-    let frame = ctx.cumulative_frame_nr();
+    let id = settings_text_preview_id(ctx);
+    let stamp = SettingsPaintPass::current(ctx);
     ctx.data_mut(|d| {
         if let Some(pct) = pct {
-            d.insert_temp(settings_text_preview_id(), (frame, pct));
+            let pct = clamp_ui_text_scale_pct(pct);
+            d.insert_temp(id, (stamp, pct));
         } else {
-            d.remove::<(u64, u8)>(settings_text_preview_id());
+            d.remove::<(SettingsPaintPass, u8)>(id);
         }
     });
 }
 
 pub(crate) fn settings_text_scale_pct(ctx: &egui::Context) -> u8 {
-    let frame = ctx.cumulative_frame_nr();
-    ctx.data(|d| d.get_temp::<(u64, u8)>(settings_text_preview_id()))
-        .filter(|(at, _)| *at == frame)
+    let stamp = SettingsPaintPass::current(ctx);
+    ctx.data(|d| d.get_temp::<(SettingsPaintPass, u8)>(settings_text_preview_id(ctx)))
+        .filter(|(at, _)| *at == stamp)
         .map_or_else(|| native_text_scale_pct(ctx), |(_, pct)| pct)
+}
+
+type SettingsScaleReadback = (u8, f32, f32, bool);
+
+#[cfg(test)]
+mod w19_settings_scale_tests {
+    use super::*;
+
+    #[test]
+    fn w19_settings_readback_requires_a_nondiscarded_painted_pass() {
+        let ctx = egui::Context::default();
+        let mut passes = 0;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            assert_eq!(settings_scale_readback(ctx), None);
+            if ctx.current_pass_index() == 0 {
+                publish_settings_scale_readback(ctx, Some((130, 1.2, 1.73, true)));
+                assert_eq!(settings_scale_readback(ctx), Some((130, 1.2, 1.73, true)));
+                ctx.request_discard("discard first Settings paint pass");
+                assert_eq!(settings_scale_readback(ctx), None);
+            } else {
+                publish_settings_scale_readback(ctx, Some((125, 1.0, 1.42, false)));
+                assert_eq!(settings_scale_readback(ctx), Some((125, 1.0, 1.42, false)));
+            }
+            passes += 1;
+        });
+        assert_eq!(passes, 2);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            assert_eq!(settings_scale_readback(ctx), None);
+            publish_settings_scale_readback(ctx, Some((100, f32::NAN, 1.42, false)));
+            assert_eq!(settings_scale_readback(ctx), None);
+            publish_settings_scale_readback(ctx, Some((100, 1.0, 1.0, false)));
+            publish_settings_scale_readback(ctx, None);
+            assert_eq!(settings_scale_readback(ctx), None);
+        });
+    }
+
+    #[test]
+    fn w19_settings_text_preview_is_pass_local_and_preserves_legacy_saved_size() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            publish_native_text_scale(ctx, 125);
+            assert_eq!(settings_text_scale_pct(ctx), 125);
+            for pct in [100, 110, 120, 130, 140, 150] {
+                publish_settings_text_preview(ctx, Some(pct));
+                assert_eq!(settings_text_scale_pct(ctx), pct);
+                assert_eq!(with_text_scale(FontId::proportional(20.0), text_scale_factor(pct)).size,
+                    20.0 * (f32::from(pct) / 100.0));
+                assert_eq!(native_text_scale_pct(ctx), 125);
+            }
+            // The shared paint leaf applies the same bounded native policy
+            // without mutating the saved value or carrying the preview forward.
+            for (requested, expected) in [(0, 100), (99, 100), (151, 150), (255, 150)] {
+                publish_settings_text_preview(ctx, Some(requested));
+                assert_eq!(settings_text_scale_pct(ctx), expected);
+                assert_eq!(with_text_scale(FontId::proportional(20.0), text_scale_factor(requested)).size,
+                    20.0 * (f32::from(expected) / 100.0));
+                assert_eq!(native_text_scale_pct(ctx), 125);
+            }
+        });
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(settings_text_scale_pct(ui.ctx()), 125);
+        });
+    }
+}
+
+fn scale_readback_id() -> egui::Id {
+    egui::Id::new("aurora-settings-painted-scale-pass")
+}
+
+pub(crate) fn publish_settings_scale_readback(
+    ctx: &egui::Context,
+    sample: Option<(u8, f32, f32, bool)>,
+) {
+    let stamp = SettingsPaintPass::current(ctx);
+    if stamp.viewport != egui::ViewportId::ROOT {
+        return;
+    }
+    ctx.data_mut(|data| {
+        if let Some(sample) = sample.filter(|&(_, page, css, _)| {
+            page.is_finite() && page > 0.0 && css.is_finite() && css > 0.0
+        }) {
+            data.insert_temp(scale_readback_id(), (stamp, sample));
+        } else {
+            data.remove::<(SettingsPaintPass, SettingsScaleReadback)>(scale_readback_id());
+        }
+    });
+}
+
+/// Returns this pass's actually painted Settings values, not the saved or
+/// drafted preferences. The existing ROOT readback is the only consumer.
+pub(crate) fn settings_scale_readback(ctx: &egui::Context) -> Option<(u8, f32, f32, bool)> {
+    let stamp = SettingsPaintPass::current(ctx);
+    if stamp.viewport != egui::ViewportId::ROOT || ctx.will_discard() {
+        return None;
+    }
+    ctx.data(|data| data.get_temp::<(SettingsPaintPass, SettingsScaleReadback)>(scale_readback_id()))
+        .filter(|(at, _)| *at == stamp)
+        .map(|(_, sample)| sample)
 }
 
 pub(crate) fn native_text_scale_pct(ctx: &egui::Context) -> u8 {
@@ -53,6 +177,11 @@ pub(crate) fn native_text_scale_pct(ctx: &egui::Context) -> u8 {
 
 pub(crate) fn text_scale_factor(pct: u8) -> f32 {
     f32::from(clamp_ui_text_scale_pct(pct)) / 100.0
+}
+
+pub(crate) fn with_text_scale(mut font: FontId, factor: f32) -> FontId {
+    font.size *= factor;
+    font
 }
 
 pub(crate) const CARD_GAP: f32 = 6.0;
