@@ -99,6 +99,125 @@ pub enum Tab {
 
 const TABS: [Tab; 5] = [Tab::Home, Tab::Library, Tab::Store, Tab::Downloads, Tab::Friends];
 
+#[cfg(test)]
+mod w21_download_and_settings_repaint_tests {
+    use super::*;
+    use model::{DownloadPhase, DownloadStatus};
+    use std::time::Duration;
+
+    fn row(app: AppId, phase: DownloadPhase, paused: bool) -> DownloadStatus {
+        DownloadStatus { app_id: app, phase, paused, ..Default::default() }
+    }
+
+    // Advance only this source's clock: other periodic reasons and event wake
+    // are intentionally outside its count, and no clock sleeps are involved.
+    fn fake_minute(
+        state: &client::State, worker: W21DownloadWorker, consumer: W21DownloadPaintConsumer,
+    ) -> usize {
+        let mut at = Duration::ZERO;
+        let mut renewals = 0;
+        while at < Duration::from_secs(60) {
+            let Some(delay) = w21_transfer_repaint_after(state, worker, consumer) else { break; };
+            assert_eq!(delay, Duration::from_millis(500));
+            renewals += 1;
+            at += delay;
+        }
+        renewals
+    }
+
+    #[test]
+    fn w21_transfer_timer_is_zero_for_idle_queue_pause_and_terminal_rows() {
+        let mut s = client::State::default();
+        s.link = client::Link::Online;
+        s.download_queue.push(11);
+        s.downloads.insert(11, row(11, DownloadPhase::Queued, false));
+        for tab in [Tab::Home, Tab::Library] {
+            let consumer = W21DownloadPaintConsumer::from_draw(&Page::Tab(tab), true, true);
+            assert_eq!(fake_minute(&s, W21DownloadWorker::Tracked(None), consumer), 0);
+            let owner = W21DownloadWorker::Tracked(Some((11, 21)));
+            for (phase, paused) in [
+                (DownloadPhase::Queued, false), (DownloadPhase::Downloading, true),
+                (DownloadPhase::Done, false), (DownloadPhase::Failed, false),
+            ] {
+                s.downloads.insert(11, row(11, phase, paused));
+                assert_eq!(fake_minute(&s, owner, consumer), 0);
+            }
+            s.downloads.get_mut(&11).unwrap().phase = DownloadPhase::Downloading;
+            s.downloads.get_mut(&11).unwrap().error = Some("synthetic failure".into());
+            assert_eq!(fake_minute(&s, owner, consumer), 0);
+            s.downloads.insert(11, row(11, DownloadPhase::Queued, false));
+        }
+    }
+
+    #[test]
+    fn w21_transfer_timer_tracks_visible_current_worker_even_at_zero_network_rate() {
+        let mut s = client::State::default();
+        s.link = client::Link::Online;
+        let consumer = W21DownloadPaintConsumer::from_draw(&Page::Tab(Tab::Home), true, true);
+        let first = W21DownloadWorker::Tracked(Some((11, 21)));
+        let next = W21DownloadWorker::Tracked(Some((12, 22)));
+        s.downloads.insert(11, row(11, DownloadPhase::Downloading, true));
+        assert_eq!(fake_minute(&s, first, consumer), 0);
+        let transfer = s.downloads.get_mut(&11).unwrap();
+        transfer.paused = false;
+        transfer.disk_done = 48;
+        transfer.disk_total = 96;
+        assert_eq!(transfer.speed, 0);
+        assert_eq!(fake_minute(&s, first, consumer), 120);
+        assert_eq!(fake_minute(&s, next, consumer), 0); // old AppId is not the active lease
+        assert_eq!(fake_minute(&s, first, W21DownloadPaintConsumer::default()), 0);
+        assert_eq!(fake_minute(&s, first, W21DownloadPaintConsumer { game: Some(12), ..Default::default() }), 0);
+        let mut new = row(12, DownloadPhase::Preparing, false);
+        s.downloads.insert(12, new.clone());
+        assert_eq!(fake_minute(&s, next, consumer), 120);
+        s.link = client::Link::Offline;
+        assert!(!s.online());
+        assert_eq!(fake_minute(&s, first, consumer), 0); // offline download waiting
+        assert_eq!(fake_minute(&s, next, consumer), 0); // offline preparation waiting
+        for phase in [DownloadPhase::Checking, DownloadPhase::Finishing] {
+            new.phase = phase;
+            s.downloads.insert(12, new.clone());
+            assert_eq!(fake_minute(&s, next, consumer), 120); // local work
+        }
+        s.downloads.insert(12, row(12, DownloadPhase::Done, false));
+        assert_eq!(fake_minute(&s, next, consumer), 0);
+    }
+
+    #[test]
+    fn w21_transfer_timer_preserves_independent_verify_and_file_ops() {
+        let mut s = client::State::default();
+        let worker = W21DownloadWorker::Tracked(None);
+        let consumer = W21DownloadPaintConsumer::from_draw(&Page::GameManage(7), false, true);
+        s.downloads.insert(7, row(7, DownloadPhase::Verifying, false));
+        assert_eq!(fake_minute(&s, worker, consumer), 120);
+        s.downloads.clear(); // production retires VerifyFinished independently
+        for backup in [false, true] {
+            let progress = client::state::TransferProgress { done_bytes: 4, total_bytes: 8 };
+            if backup { s.backing_up.insert(7, progress); } else { s.moving.insert(7, progress); }
+            assert_eq!(fake_minute(&s, worker, consumer), 120);
+            s.backing_up.clear();
+            s.moving.clear();
+            assert_eq!(fake_minute(&s, worker, consumer), 0);
+        }
+    }
+
+    #[test]
+    fn w21_settings_body_confirm_consumes_fresh_stamp_at_most_once() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            let key = Id::unique("w21-settings-body-confirm");
+            let stamp = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+            assert!(!w21_take_settings_body_confirm(ctx));
+            ctx.data_mut(|data| data.insert_temp(key, (stamp.0, stamp.1.wrapping_add(1))));
+            assert!(!w21_take_settings_body_confirm(ctx));
+            ctx.data_mut(|data| data.insert_temp(key, stamp));
+            assert!(w21_take_settings_body_confirm(ctx));
+            assert!(!w21_take_settings_body_confirm(ctx));
+        });
+    }
+}
+
 /// Default Steam Game Mode top header background opacity on non-hero pages (`sp.css` 90%).
 pub(crate) const DEFAULT_HEADER_BG_OPACITY: f32 = 0.90;
 
@@ -208,6 +327,109 @@ pub(crate) enum Page {
     Video(AppId, usize),
     /// Before installing: size, where, shortcut.
     Install(AppId),
+}
+
+// The install actor admits one worker with an explicit (AppId, job) on
+// Odin. Desktop builds get the live, actor-published status rows instead.
+#[derive(Clone, Copy)]
+enum W21DownloadWorker {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    Tracked(Option<(AppId, u64)>),
+    #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+    ActorRows,
+}
+
+impl W21DownloadWorker {
+    fn from_state(state: &client::State) -> Self {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { Self::Tracked(state.held.worker()) }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = state; Self::ActorRows }
+    }
+
+    fn owns(self, app: AppId) -> bool {
+        match self {
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            Self::Tracked(worker) => worker.is_some_and(|(id, job)| id == app && job != 0),
+            #[cfg(any(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+            Self::ActorRows => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct W21DownloadPaintConsumer {
+    header: bool,
+    downloads: bool,
+    game: Option<AppId>,
+}
+
+impl W21DownloadPaintConsumer {
+    fn from_draw(page: &Page, header: bool, body: bool) -> Self {
+        Self {
+            header: header && *page != Page::Tab(Tab::Downloads),
+            downloads: body && *page == Page::Tab(Tab::Downloads),
+            game: if body {
+                match page {
+                    Page::Game(app) | Page::GameManage(app) | Page::Install(app) => Some(*app),
+                    _ => None,
+                }
+            } else {
+                None
+            },
+        }
+    }
+
+    fn shows(self, app: AppId) -> bool {
+        self.header || self.downloads || self.game == Some(app)
+    }
+}
+
+fn w21_transfer_repaint_after(
+    state: &client::State, worker: W21DownloadWorker, consumer: W21DownloadPaintConsumer,
+) -> Option<std::time::Duration> {
+    use model::DownloadPhase::*;
+    // These maps are already scoped to live file ops and cleared on terminal
+    // events. Preserve their cadence independently of the download predicate.
+    let file_op = !state.moving.is_empty() || !state.backing_up.is_empty();
+    let online = state.online();
+    let download = || state.downloads.iter().any(|(&app, status)| {
+        if app == 0 || status.app_id != app || !consumer.shows(app)
+            || status.paused || status.error.is_some()
+        {
+            return false;
+        }
+        // Verify integrity is its own actor operation, not the install worker,
+        // and may run offline; VerifyFinished retires its status separately.
+        if status.phase == Verifying {
+            return true;
+        }
+        if !worker.owns(app) || state.download_held(app) {
+            return false;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if state.held.paused_for_game(app) { return false; }
+        // A zero network rate is not a pause: real checking/reuse, writing
+        // while connected, and publication can legitimately show zero.
+        match status.phase {
+            Checking | Finishing => true,
+            Preparing | Downloading => online,
+            Queued | Verifying | Done | Failed => false,
+        }
+    });
+    (file_op || download()).then_some(std::time::Duration::from_millis(500))
+}
+
+type W21SettingsConfirmStamp = (egui::ViewportId, u64);
+
+fn w21_take_settings_body_confirm(ctx: &egui::Context) -> bool {
+    let key = Id::unique("w21-settings-body-confirm");
+    let received = ctx.data_mut(|data| {
+        let accepted = data.get_temp::<W21SettingsConfirmStamp>(key);
+        data.remove::<W21SettingsConfirmStamp>(key);
+        accepted
+    });
+    received == Some((ctx.viewport_id(), ctx.cumulative_pass_nr()))
 }
 
 impl Page {
@@ -5400,6 +5622,10 @@ impl BigPicture {
         let view_layout_frame = false;
         let mut dir = None;
         let mut press = false;
+        let mut deferred_settings_body_confirm = false;
+        let mut defer_settings_confirm_destination = false;
+        let settings_direction_in_batch = page == Page::Settings
+            && presses.iter().any(|(p, _)| matches!(p, Press::Move(_)));
         let (mut x, mut y, mut lt, mut rt, mut lb, mut rb, mut start) =
             (false, false, false, false, false, false, false);
         let mut stick_scroll = 0.0f32;
@@ -5544,7 +5770,18 @@ impl BigPicture {
                     }
                     Press::A => {
                         press = true;
-                        nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                        if self.is_steam_skin() && page == Page::Settings
+                            && self.w21_settings_body_confirm_scope()
+                        {
+                            // The ordinary Settings renderer, not raw input,
+                            // owns the accepted cue for a visible body action.
+                            deferred_settings_body_confirm = true;
+                        } else if self.is_steam_skin() && settings_direction_in_batch {
+                            // Rail + Right + A can become body input within this pass.
+                            defer_settings_confirm_destination = true;
+                        } else {
+                            nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+                        }
                     }
                     Press::B if !from_keys && !app.exiting && !app.demo
                         && self.cancel_voice_review_on_physical_back(&app.state, &ctx) => {
@@ -6001,7 +6238,25 @@ impl BigPicture {
             qa_state::mark_downloads_pass(&ctx);
         }
         self.news_body_unavailable = false;
+        let settings_confirm_candidate = press && !overlay_blocks_bg && !top_block_body
+            && content.is_enabled() && painted_page == Page::Settings
+            && painted_focus_epoch == input_page_epoch;
+        let confirm_nonbody_move = defer_settings_confirm_destination
+            && !deferred_settings_body_confirm && !self.w21_settings_body_confirm_scope();
+        if painted_page == Page::Settings {
+            // Drop any stale producer state before drawing this visit.
+            let _ = w21_take_settings_body_confirm(&ctx);
+        }
         let height = screens::draw(self, &mut content, &mut f, pos);
+        if painted_page == Page::Settings {
+            let accepted = w21_take_settings_body_confirm(&ctx);
+            if settings_confirm_candidate
+                && ((deferred_settings_body_confirm || defer_settings_confirm_destination) && accepted
+                    || confirm_nonbody_move && !self.w21_settings_body_confirm_scope())
+            {
+                nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
+            }
+        }
         let general_margin = steam_ui::game_menus::general_reveal_margin(&ctx, &self.page());
         let detail_reveal = steam_ui::detail::detail_reveal(&ctx, &painted_page, painted_focus_epoch)
             .filter(|_| steam_skin && self.page_focus_frame_current(&painted_page, painted_focus_epoch));
@@ -6118,7 +6373,8 @@ impl BigPicture {
             || screens::controller_templates_preview::is_open(self);
         #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
         let view_layout_live = false;
-        if self.bar_hide < 0.99 && !view_layout_frame && !view_layout_live {
+        let draw_header = self.bar_hide < 0.99 && !view_layout_frame && !view_layout_live;
+        if draw_header {
             let mut bar_ui = paint::faded(ui, screen, (1.0 - self.bar_hide).clamp(0.0, 1.0));
             if overlay_blocks_bg {
                 bar_ui.disable();
@@ -6521,12 +6777,21 @@ impl BigPicture {
         if typing {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
-        // - Active downloads / file ops refresh at 500ms
-        let active_transfer = f.app.downloading()
-            || !f.app.state.moving.is_empty()
-            || !f.app.state.backing_up.is_empty();
-        if active_transfer {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        // - Only visible live download progress and existing file ops
+        // need this 500 ms clock. Queue/state/terminal events still wake ROOT
+        // immediately; exit/power predicates and Downloads graph own clocks.
+        let same_visit = self.page_focus_frame_current(&painted_page, painted_focus_epoch);
+        let header_clip = Rect::from_min_max(screen.min, pos2(screen.right(), screen.top() + top_h));
+        let transfer_consumer = W21DownloadPaintConsumer::from_draw(
+            &painted_page,
+            same_visit && steam_skin && draw_header && ui.is_visible() && top_h > 0.0
+                && ui.clip_rect().intersect(header_clip).is_positive(),
+            same_visit && content.is_visible() && content.clip_rect().intersect(page_view).is_positive(),
+        );
+        if let Some(delay) = w21_transfer_repaint_after(
+            &f.app.state, W21DownloadWorker::from_state(&f.app.state), transfer_consumer,
+        ) {
+            ctx.request_repaint_after(delay);
         }
         // - Top-bar clock rollover at the next minute boundary via FramePacerState
         self.frame_pacer
