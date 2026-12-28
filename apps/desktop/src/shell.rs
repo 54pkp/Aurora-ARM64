@@ -2258,7 +2258,7 @@ fn w21_root_toast_avoids_current_banner_hud_focus_and_keeps_original_expiry() {
         let ctx = egui::Context::default();
         let mut cards = vec![Toast::feedback_for_test("W21 synthetic toast", "original deadline", 5.0)];
         let mut paint = |now, rect| {
-            let out = ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), time: Some(now), ..Default::default()
             }, |ui| {
                 if steam {
@@ -2268,12 +2268,15 @@ fn w21_root_toast_avoids_current_banner_hud_focus_and_keeps_original_expiry() {
                 render_toasts(&mut cards, ui.ctx(), &theme, 48.0, 1.0, steam, true, true,
                     ToastCorner::TopLeft, now, rect);
             });
-            out.shapes.iter().find_map(|shape| match &shape.shape {
+            let clip = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(t) if t.galley.job.text == "W21 synthetic toast" => {
                     Some(shape.clip_rect)
                 }
                 _ => None,
-            })
+            });
+            // The synthetic frame has no renderer to upload its texture deltas.
+            out.textures_delta.clear();
+            clip
         };
         let _ = paint(1.0, Some(banner));
         let clip = paint(2.0, Some(banner)).expect("a clear region exists");

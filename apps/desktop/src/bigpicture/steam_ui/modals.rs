@@ -4898,7 +4898,7 @@ mod tests {
     ) -> (SpConfirmOutcome, Rect, Option<Rect>, egui::FullOutput) {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 400.0));
         let mut frame = None;
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
             focus.begin(ui, None, accept);
             let result = draw_scoped_uninstall_confirm_modal(
                 ui, focus, scroll, screen, scale, 1.0, axis_and_wheel, true, spec,
@@ -4908,6 +4908,8 @@ mod tests {
             let (_, view) = ctx.data(|d| d.get_temp::<UninstallBodyTouch>(id)).unwrap().previous.unwrap();
             frame = Some((result, view.body_clip, ctx.read_response(spec.confirm_id).map(|r| r.rect)));
         });
+        // No renderer consumes this fixture frame; callers still inspect its shapes.
+        out.textures_delta.clear();
         let (outcome, body, button) = frame.unwrap();
         (outcome, body, button, out)
     }
@@ -6028,7 +6030,7 @@ mod tests {
             let confirm = layout.confirm(layout.card);
             let identity_result = |scroll| {
                 let mut offset = None;
-                let out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), focused: true,
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), focused: true,
                     ..Default::default() }, |ui| {
                     let spec = PinModalViewSpec {
                         purpose: PinModalPurpose::ConfigureNew, confirm_second_stage: false,
@@ -6043,6 +6045,8 @@ mod tests {
                     let key = Id::new(("bp-pin-feedback-offset", ui.layer_id()));
                     offset = ui.ctx().data(|d| d.get_temp::<(Id, f32)>(key)).map(|(_, y)| (y, ready));
                 });
+                // This geometry-only fixture has no renderer.
+                out.textures_delta.clear();
                 assert!(flat_shapes(&out).iter().any(|shape| matches!(shape,
                     egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG
                         && r.rect.min.distance(confirm.min) < 0.5 && r.rect.max.distance(confirm.max) < 0.5)));

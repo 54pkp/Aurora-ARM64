@@ -7606,7 +7606,7 @@ mod tests {
         let mut focus = Focus::default();
         let mut render = |time, visit, to: usize, press, reduced| {
             let mut result = None;
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
                 ..Default::default() }, |ui| {
                 focus.current = Some(tabs[to].id);
                 focus.begin(ui, None, press);
@@ -7638,6 +7638,8 @@ mod tests {
                 matches!(&prim.primitive, egui::epaint::Primitive::Mesh(m)
                     if m.vertices.iter().any(|v| hit.contains(v.pos) && v.color == bg))
             });
+            // This fixture inspects geometry, not texture rendering.
+            out.textures_delta.clear();
             (result, hit, bg, ink, shadow, mesh)
         };
 

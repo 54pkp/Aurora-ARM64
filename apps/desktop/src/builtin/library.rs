@@ -13048,9 +13048,19 @@ fn uninstall_block_guards_all_active_operations() {
 
 #[cfg(test)]
 fn w24_family_test_state() -> client::State {
+    w24_family_test_state_at_epoch(None)
+}
+
+#[cfg(test)]
+fn w24_family_test_state_at_epoch(epoch: Option<u64>) -> client::State {
     use model::{Family, FamilyMember, FamilyRole, FamilyStatus, SharedApp};
     let mut state = client::State::default();
     state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    // Publish the login epoch before family evidence. A new epoch revokes the
+    // previous catalogue and inventory generation, even for the same owner.
+    if let Some(epoch) = epoch {
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch });
+    }
     state.apply(&client::Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
     state.apply(&client::Event::Family { steam_id: 7, result: Ok(FamilyStatus {
         role: FamilyRole::Adult,
@@ -13105,15 +13115,17 @@ fn w24_family_launch_gate_rechecks_sole_occupancy_and_generation() {
 #[test]
 fn w33_held_cloud_continuation_rechecks_preferred_and_all_busy_without_touching_manual_review() {
     use FamilyLaunchBlock::*;
-    let mut state=w24_family_test_state();
-    state.apply(&client::Event::LaunchEpoch{owner:7,epoch:9});
+    let mut state=w24_family_test_state_at_epoch(Some(9));
+    assert_eq!(state.launch_epoch,9);
     let scope=client::LaunchScope{owner:state.steam_id,login_epoch:state.launch_epoch,
         app_id:201,turn:71,phase:client::LaunchPhase::Cloud};
     state.apply(&client::Event::LaunchScoped{scope,outcome:client::LaunchOutcome::Begun});
     state.apply(&client::Event::LaunchScoped{scope,outcome:client::LaunchOutcome::HeldCloudReview});
+    assert!(state.matches_applied_launch_outcome(&scope,&client::LaunchOutcome::HeldCloudReview));
     w24_family_report(&mut state,201,&[]);
     assert_eq!(family_cloud_resume_block(&state,Some(scope)),None);
     w24_family_report(&mut state,201,&[(10,8)]);
+    assert_eq!(family_launch_block(&state,201),Some(PreferredLenderBusy));
     assert_eq!(family_cloud_resume_block(&state,Some(scope)),Some(PreferredLenderBusy));
     assert_eq!(family_cloud_resume_block(&state,None),None);
     assert_eq!(family_cloud_resume_block(&state,Some(client::LaunchScope{turn:70,..scope})),None);

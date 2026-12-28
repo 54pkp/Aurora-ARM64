@@ -1020,14 +1020,17 @@ mod tests {
         input.set_open(&ctx, true);
         input.push(wire::MOD_CTRL, vec![press.clone(), Input::Key { vk: 0x1B, down: true, repeat: false }], 1.0);
         let raw = egui::RawInput { events: input.take_events(), ..Default::default() };
-        let _ = ctx.run_ui(raw, |_| {});
+        // This input-only fixture has no renderer to consume the font upload.
+        let mut out = ctx.run_ui(raw, |_| {});
+        out.textures_delta.clear();
         assert!(ctx.input(|i| i.pointer.any_down() && i.key_down(Key::Escape)));
         input.set_open(&ctx, false);
         assert!(ctx.input(|i| !i.pointer.any_down() && i.keys_down.is_empty() && i.modifiers.is_none()));
         input.set_open(&ctx, true);
         input.push(0, vec![press], 1.0);
         assert!(input.take_events().is_empty());
-        let _ = ctx.run_ui(Default::default(), |ui| assert!(!ui.input(|i| i.pointer.any_click())));
+        let mut out = ctx.run_ui(Default::default(), |ui| assert!(!ui.input(|i| i.pointer.any_click())));
+        out.textures_delta.clear();
         assert!(matches!(input.take_events().as_slice(),
             [Event::PointerMoved(_), Event::PointerButton { pressed: true, .. }]));
         assert!(input.take_events().is_empty());

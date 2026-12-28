@@ -6463,13 +6463,14 @@ mod tests {
         state.sync_target(Id::unique("template-filter"), &text);
 
         let edit = |state: &mut OskState, text: &mut String, events| {
-            let frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 edit_template_search_physical(state, text, ui.ctx(), true);
                 assert!(ui.ctx().input(|i| i.events.is_empty()));
             });
             assert!(!frame.platform_output.commands.iter().any(|c| {
                 matches!(c, egui::OutputCommand::CopyText(_))
             }));
+            frame.textures_delta.clear();
         };
 
         edit(&mut state, &mut text, vec![]);

@@ -8888,10 +8888,11 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 200.0));
         let row = Rect::from_min_size(pos2(24.0, 32.0), vec2(360.0, 56.0));
         let reason = "Fixture readback unavailable";
-        let output = ctx.run_ui(
+        let mut output = ctx.run_ui(
             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
             |ui| paint_unknown_internal_display(ui, row, screen, reason, 1.0),
         );
+        output.textures_delta.clear();
         assert!(output.shapes.iter().any(|shape| matches!(
             &shape.shape,
             egui::Shape::Rect(rect)
@@ -13058,7 +13059,7 @@ mod tests {
         let id = Id::new("ui-w25-test-readonly-switch");
         let mut focus = Focus::default();
         focus.current = Some(id);
-        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
             focus.begin(ui, None, true);
             paint_readonly_property_preference(ui, &mut focus, id, rect, clip, false, |ui, _| {
                 paint_unknown_internal_display(ui, rect, clip, "Not verified", 1.0);
@@ -13067,6 +13068,7 @@ mod tests {
             assert_eq!(focus.current, None);
             assert!(!focus.take_press());
         });
+        out.textures_delta.clear();
         assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
             if text.galley.job.text == "Not verified")));
         assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(_))),

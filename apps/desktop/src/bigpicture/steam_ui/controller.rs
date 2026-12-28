@@ -1922,7 +1922,7 @@ mod tests {
                 d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
             });
             let mut focus = Focus::default();
-            let out = ctx.run_ui(egui::RawInput {
+            let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(view), ..Default::default()
             }, |ui| {
                 focus.current = Some(calibration_back_id(42));
@@ -1933,6 +1933,8 @@ mod tests {
                 );
                 assert!(height > 0.0 && back);
             });
+            // This fixture inspects shapes without a texture-rendering backend.
+            out.textures_delta.clear();
             let width = out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::LineSegment { points, stroke } if stroke.color == SpPalette::FIELD_SEPARATOR => {
                     Some((points[1].x - points[0].x).abs())
