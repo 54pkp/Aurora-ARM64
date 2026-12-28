@@ -12,12 +12,31 @@ const COMMUNITY_STRIP: Color32 = Color32::from_rgb(61, 68, 80);
 /// Official SteamOS 1080p Controller captures run at 1353×761 CSS px (DPR 1.42).
 pub(crate) const STEAMOS_CONTROLLER_DPR: f32 = 1.42;
 
-/// Under standard Steam Game Mode (`!high_contrast` and `ui_text_scale_pct == 100`),
-/// clamp automatic handheld enlargement to a single `1.42×` viewport CSS scale so
-/// `bigpicture_scale = 1.3` does not doubly magnify controller surfaces on 1080p
-/// displays. Never shrinks desktop `1.0×` or compact scales, remains invariant
-/// across horizontal slide transitions, and preserves full `scale` when
-/// accessibility or `AuroraDefault` opts out (`standard == false`).
+/// Apply the launcher cap only when the host explicitly observed Auto.
+/// Keep this painter independent of launcher settings and frame construction.
+pub(crate) fn launcher_controller_scale_for_mode(
+    screen: Rect,
+    view: Rect,
+    frame_scale: f32,
+    pixels_per_point: f32,
+    standard: bool,
+    observed_auto: bool,
+) -> f32 {
+    // The host's frame scale already incorporates a manual multiplier or the
+    // fallback for an unknown preference. Do not reapply or infer either.
+    launcher_controller_scale(
+        screen,
+        view,
+        frame_scale,
+        pixels_per_point,
+        standard && observed_auto,
+    )
+}
+
+/// Apply the existing single `1.42×` Steam Game Mode viewport cap when the
+/// caller selects it. It does not shrink desktop or compact scales and is
+/// invariant across horizontal slides. Compatibility fixtures and the
+/// legacy calibration wrapper can still opt in without a frame preference.
 pub(crate) fn launcher_controller_scale(
     screen: Rect,
     view: Rect,
@@ -340,6 +359,28 @@ mod tests {
         assert_eq!(launcher_controller_scale(compact, compact, 0.55, 1.0, true), 0.55);
         let uhd = Rect::from_min_size(pos2(0.0, 0.0), vec2(3840.0, 2160.0));
         assert_eq!(launcher_controller_scale(uhd, uhd, 2.0, 1.0, true), 2.0);
+    }
+
+    #[test]
+    fn w32_shared_controller_scale_treats_auto_as_explicit_host_evidence() {
+        // These are frame-scale inputs supplied by a host, not a second
+        // implementation of picture_scale or a simulated preferences store.
+        for ppp in [1.0_f32, 1.25, 1.42, 2.0] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0) / ppp);
+            for native_frame in [1.173_f32, 1.242, 1.380, 1.518, 1.656, 1.725, 1.794, 1.932, 2.070] {
+                let frame = native_frame / ppp;
+                // Manual and unknown both arrive as no Auto evidence.
+                assert_eq!(launcher_controller_scale_for_mode(screen, screen, frame, ppp, true, false), frame);
+                // A non-standard surface retains its frame scale even with Auto.
+                assert_eq!(launcher_controller_scale_for_mode(screen, screen, frame, ppp, false, true), frame);
+                let auto = launcher_controller_scale_for_mode(screen, screen, frame, ppp, true, true);
+                assert!((auto * ppp - native_frame.min(STEAMOS_CONTROLLER_DPR)).abs() < 0.001);
+            }
+            let frame = 2.07 / ppp;
+            assert_eq!(launcher_controller_scale_for_mode(screen, Rect::NOTHING, frame, ppp, true, true), frame);
+            assert_eq!(launcher_controller_scale_for_mode(screen, screen, frame, 0.0, true, true), frame);
+            assert_eq!(launcher_controller_scale_for_mode(screen, screen, frame, f32::NAN, true, true), frame);
+        }
     }
 
     #[test]

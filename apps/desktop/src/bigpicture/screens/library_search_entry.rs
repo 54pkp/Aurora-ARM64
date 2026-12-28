@@ -29,9 +29,10 @@ use crate::builtin::store::Store;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, Ui, pos2, vec2};
 use i18n::t;
 use model::SteamId;
+use std::{collections::HashSet, sync::Arc};
 use ui::{icons, widgets as w};
 
-type LibraryHits = std::sync::Arc<Vec<(AppId, String, bool)>>;
+type LibraryHits = Arc<Vec<(AppId, String, bool)>>;
 
 /// Official SteamOS Search: 5 tabs plus Hidden only for current nonblank matches.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -143,8 +144,83 @@ fn in_library_badge(lang: i18n::Lang) -> String {
     i18n::steam_loc_for_lang(lang, IN_LIBRARY_TOKEN, in_library_fallback(lang))
 }
 
+/// The verified result owns titles/order. The separate stamp also fences
+/// classification under the current account/login, edit/visit and app kinds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LibraryPartitionKey {
+    account: SteamId,
+    login_epoch: u64,
+    generation: u64,
+    apps_revision: u64,
+    catalog_complete: bool,
+}
+
+impl LibraryPartitionKey {
+    fn new(visit: &Visit, account: SteamId, login_epoch: u64, apps_revision: u64, catalog_complete: bool) -> Self {
+        Self { account, login_epoch, generation: visit.key(Source::Library, 0).generation, apps_revision, catalog_complete }
+    }
+}
+
+struct LibraryPartition {
+    key: LibraryPartitionKey,
+    hits: LibraryHits,
+    games: Vec<usize>,
+    tools: Vec<usize>,
+    tool_ids: HashSet<AppId>,
+}
+
+impl LibraryPartition {
+    fn current(
+        slot: &mut Option<Arc<Self>>,
+        key: LibraryPartitionKey,
+        rows: &Projection<LibraryHits>,
+        mut is_tool: impl FnMut(AppId, &str) -> bool,
+    ) -> Option<Arc<Self>> {
+        // Authorization/readiness is always resolved by the producer first.
+        let hits = match rows {
+            Projection::Ready(hits) | Projection::Partial(hits, _) => hits,
+            _ => {
+                *slot = None;
+                return None;
+            }
+        };
+        if let Some(old) = slot.as_ref()
+            && old.key == key
+            && Arc::ptr_eq(&old.hits, hits)
+        {
+            return Some(Arc::clone(old));
+        }
+
+        // Keep strong ownership of the exact upstream result; pointers cannot
+        // be reused for a new result while this partition is alive. No title
+        // copies: both index groups preserve the source's original order.
+        let mut games = Vec::new();
+        let mut tools = Vec::new();
+        let mut tool_ids = HashSet::new();
+        for (index, (id, title, _)) in hits.iter().enumerate() {
+            if is_tool(*id, title) {
+                tools.push(index);
+                tool_ids.insert(*id);
+            } else {
+                games.push(index);
+            }
+        }
+        let current = Arc::new(Self { key, hits: Arc::clone(hits), games, tools, tool_ids });
+        *slot = Some(Arc::clone(&current));
+        Some(current)
+    }
+
+    fn group<'a>(&'a self, indices: &'a [usize]) -> impl Iterator<Item = (AppId, &'a str)> + 'a {
+        indices.iter().map(move |&i| {
+            let (id, title, _) = &self.hits[i];
+            (*id, title.as_str())
+        })
+    }
+}
+
 #[derive(Clone, Default)]
 struct SearchTabExt {
+    library_partition: Option<Arc<LibraryPartition>>,
     tab: SearchTab,
     library_games_count: Option<usize>,
     friends_count: Option<usize>,
@@ -153,6 +229,7 @@ struct SearchTabExt {
 
 impl SearchTabExt {
     fn clear_counts(&mut self) {
+        self.library_partition = None;
         self.library_games_count = None;
         self.friends_count = None;
         self.tools_count = None;
@@ -1252,50 +1329,27 @@ impl Entry {
                 q.partition(owned_visible && matches!(&lib_rows, Projection::Ready(_) | Projection::Empty));
             }
             let lib_partial = lib_rows.partial_status();
-            let (lib_games, lib_tools): (Vec<(AppId, String)>, Vec<(AppId, String)>) = match &lib_rows {
-                Projection::Ready(local) | Projection::Partial(local, _) => {
-                    let mut games = Vec::new();
-                    let mut tools = Vec::new();
-                    for (id, title, _) in local.iter() {
-                        if is_tool_app(&f.app.state, *id, title) {
-                            tools.push((*id, title.clone()));
-                        } else {
-                            games.push((*id, title.clone()));
-                        }
-                    }
-                    counts_changed |= self.visit.set_source_count(Source::Library, Some(local.len()));
-                    if self.ext.library_games_count != Some(games.len()) {
-                        self.ext.library_games_count = Some(games.len());
-                        counts_changed = true;
-                    }
-                    if self.ext.tools_count != Some(tools.len()) {
-                        self.ext.tools_count = Some(tools.len());
-                        counts_changed = true;
-                    }
-                    (games, tools)
-                }
-                Projection::Empty => {
-                    counts_changed |= self.visit.set_source_count(Source::Library, Some(0));
-                    if self.ext.library_games_count != Some(0) {
-                        self.ext.library_games_count = Some(0);
-                        counts_changed = true;
-                    }
-                    if self.ext.tools_count != Some(0) {
-                        self.ext.tools_count = Some(0);
-                        counts_changed = true;
-                    }
-                    (Vec::new(), Vec::new())
-                }
-                _ => {
-                    counts_changed |= self.visit.set_source_count(Source::Library, None);
-                    if self.ext.library_games_count.is_some() || self.ext.tools_count.is_some() {
-                        self.ext.library_games_count = None;
-                        self.ext.tools_count = None;
-                        counts_changed = true;
-                    }
-                    (Vec::new(), Vec::new())
-                }
+            let partition_key = LibraryPartitionKey::new(
+                &self.visit, self.owner.account, f.app.state.launch_epoch,
+                f.app.apps_rev, catalog_complete,
+            );
+            let lib_partition = LibraryPartition::current(
+                &mut self.ext.library_partition, partition_key, &lib_rows,
+                |id, title| is_tool_app(&f.app.state, id, title),
+            );
+            let (lib_count, game_count, tool_count) = if let Some(p) = &lib_partition {
+                (Some(p.hits.len()), Some(p.games.len()), Some(p.tools.len()))
+            } else if matches!(&lib_rows, Projection::Empty) {
+                (Some(0), Some(0), Some(0))
+            } else {
+                (None, None, None)
             };
+            counts_changed |= self.visit.set_source_count(Source::Library, lib_count);
+            if self.ext.library_games_count != game_count || self.ext.tools_count != tool_count {
+                self.ext.library_games_count = game_count;
+                self.ext.tools_count = tool_count;
+                counts_changed = true;
+            }
 
             // 2. Evaluate real Friends matches from `f.app.state.friends` / `personas`.
             let friend_ready = !self.owner.demo && self.owner.account == f.app.state.steam_id
@@ -1363,30 +1417,34 @@ impl Entry {
 
             // 4. Build unified continuous card list for the active tab (zero stacked split sections in `All`).
             let mut cards: Vec<UnifiedCard<'_>> = Vec::new();
+            let lib_games = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.games));
+            let lib_tools = lib_partition.as_deref().into_iter().flat_map(|p| p.group(&p.tools));
             match self.ext.tab {
                 SearchTab::All => {
-                    let mut seen_apps = std::collections::HashSet::with_capacity(lib_games.len() + lib_tools.len());
-                    for (id, title) in &lib_games {
-                        seen_apps.insert(*id);
-                        cards.push(UnifiedCard::Library { id: *id, title, source: Source::Library });
+                    let mut seen_apps = HashSet::with_capacity(lib_count.unwrap_or(0));
+                    for (id, title) in lib_games {
+                        seen_apps.insert(id);
+                        cards.push(UnifiedCard::Library { id, title, source: Source::Library });
                     }
                     for fr in &friend_hits {
                         cards.push(UnifiedCard::Friend(fr));
                     }
                     for item in store_items {
-                        if !lib_tools.iter().any(|(id, _)| *id == item.app_id) && seen_apps.insert(item.app_id) {
+                        if !lib_partition.as_ref().is_some_and(|p| p.tool_ids.contains(&item.app_id))
+                            && seen_apps.insert(item.app_id)
+                        {
                             cards.push(UnifiedCard::Store(item));
                         }
                     }
-                    for (id, title) in &lib_tools {
-                        if seen_apps.insert(*id) {
-                            cards.push(UnifiedCard::Library { id: *id, title, source: Source::Library });
+                    for (id, title) in lib_tools {
+                        if seen_apps.insert(id) {
+                            cards.push(UnifiedCard::Library { id, title, source: Source::Library });
                         }
                     }
                 }
                 SearchTab::Library => {
-                    for (id, title) in &lib_games {
-                        cards.push(UnifiedCard::Library { id: *id, title, source: Source::Library });
+                    for (id, title) in lib_games {
+                        cards.push(UnifiedCard::Library { id, title, source: Source::Library });
                     }
                 }
                 SearchTab::Friends => {
@@ -1402,8 +1460,8 @@ impl Entry {
                 SearchTab::Tools => {
                     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
                     if let Some(q) = &mut qa_tool { q.tools_branch(); }
-                    for (id, title) in &lib_tools {
-                        cards.push(UnifiedCard::Library { id: *id, title, source: Source::Library });
+                    for (id, title) in lib_tools {
+                        cards.push(UnifiedCard::Library { id, title, source: Source::Library });
                     }
                 }
                 SearchTab::Hidden => {
@@ -2137,6 +2195,94 @@ fn status_notice_ref<T>(ui: &Ui, left: f32, s: f32, y: &mut f32, status: &Projec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w32_search_partition_cold_then_hot_does_not_revisit_rows_or_clone_titles() {
+        let hits: LibraryHits = Arc::new((1..=12_000)
+            .map(|id| (id, format!("Title {id}"), false)).collect());
+        let rows = Projection::Ready(Arc::clone(&hits));
+        let key = LibraryPartitionKey {
+            account: 1, login_epoch: 2, generation: 3, apps_revision: 4, catalog_complete: true,
+        };
+        let mut slot = None;
+        let mut classifications = 0;
+        let cold = LibraryPartition::current(&mut slot, key, &rows, |id, _| {
+            classifications += 1;
+            id % 3 == 0
+        }).unwrap();
+        assert_eq!(classifications, 12_000);
+        assert_eq!(cold.games.len(), 8_000);
+        assert_eq!(cold.tools.len(), 4_000);
+        let mut games = cold.group(&cold.games);
+        let (id, title) = games.next().unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(title.as_ptr(), hits[0].1.as_ptr());
+        assert_eq!(games.next().map(|(id, _)| id), Some(2));
+        assert_eq!(games.next().map(|(id, _)| id), Some(4));
+        assert!(cold.tool_ids.contains(&3));
+        assert!(!cold.tool_ids.contains(&2));
+        // Same immutable ranked result on each frame, across the UI tabs.
+        for _ in 0..120 {
+            let hot = LibraryPartition::current(&mut slot, key, &rows, |_, _| {
+                panic!("a hot frame must not classify any hit")
+            }).unwrap();
+            assert!(Arc::ptr_eq(&hot, &cold));
+        }
+    }
+
+    #[test]
+    fn w32_search_partition_rebuilds_for_same_length_source_order_or_type_revision() {
+        let key = LibraryPartitionKey {
+            account: 1, login_epoch: 2, generation: 3, apps_revision: 4, catalog_complete: true,
+        };
+        let first = Projection::Ready(Arc::new(vec![(9, "old game".into(), true), (7, "old title".into(), false)]));
+        let next = Projection::Ready(Arc::new(vec![(7, "new title".into(), false), (8, "new game".into(), true)]));
+        let mut slot = None;
+        let old = LibraryPartition::current(&mut slot, key, &first, |_, _| false).unwrap();
+        let new = LibraryPartition::current(&mut slot, key, &next, |_, _| false).unwrap();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(new.group(&new.games).collect::<Vec<_>>(), [(7, "new title"), (8, "new game")]);
+
+        let kinds_changed = LibraryPartitionKey { apps_revision: 5, ..key };
+        let typed = LibraryPartition::current(&mut slot, kinds_changed, &next,
+            |id, title| is_tool_app_parts((id == 7).then_some("tool"), title)).unwrap();
+        assert_eq!(typed.group(&typed.tools).collect::<Vec<_>>(), [(7, "new title")]);
+        assert_eq!(typed.group(&typed.games).collect::<Vec<_>>(), [(8, "new game")]);
+    }
+
+    #[test]
+    fn w32_search_partition_retires_for_input_account_login_or_unavailable_projection() {
+        let mut visit = Visit::default();
+        let owner = Owner { account: 1, language: "english", country: None,
+            online: true, demo: false, store_allowed: true };
+        visit.sync(owner.clone(), "title", 1, 1, false);
+        let first_key = LibraryPartitionKey::new(&visit, 1, 1, 7, true);
+        let hits = Arc::new(vec![(9, "same rank source".into(), true)]);
+        let ready = Projection::Ready(Arc::clone(&hits));
+        let partial = Projection::Partial(hits, PartialStatus::Offline);
+        let mut slot = None;
+        let old = LibraryPartition::current(&mut slot, first_key, &ready, |_, _| false).unwrap();
+
+        // Even if an upstream provider returns the identical Arc again, an
+        // input successor, a login successor or another owner is not a hit.
+        visit.sync(owner.clone(), "different input", 2, 1, false);
+        let edit = LibraryPartitionKey::new(&visit, 1, 1, 7, true);
+        assert_ne!(edit, first_key);
+        let edited = LibraryPartition::current(&mut slot, edit, &ready, |_, _| false).unwrap();
+        assert!(!Arc::ptr_eq(&old, &edited));
+        let relogin = LibraryPartitionKey::new(&visit, 1, 2, 7, true);
+        let relogged = LibraryPartition::current(&mut slot, relogin, &ready, |_, _| false).unwrap();
+        assert!(!Arc::ptr_eq(&edited, &relogged));
+        visit.sync(Owner { account: 2, ..owner }, "title", 2, 1, false);
+        let switched = LibraryPartitionKey::new(&visit, 2, 2, 7, true);
+        let current = LibraryPartition::current(&mut slot, switched, &partial, |_, _| false).unwrap();
+        assert!(!Arc::ptr_eq(&relogged, &current));
+        for unavailable in [Projection::Loading, Projection::Unavailable, Projection::Empty, Projection::Error("fixture".into())] {
+            assert!(LibraryPartition::current(&mut slot, switched, &unavailable,
+                |_, _| panic!("no current proof")).is_none());
+            assert!(slot.is_none());
+        }
+    }
 
     #[test]
     fn re3_search_tabs_match_official_5_tab_order_and_shoulder_wrap() {

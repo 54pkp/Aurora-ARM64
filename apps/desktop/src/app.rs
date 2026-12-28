@@ -1106,6 +1106,23 @@ impl PopupPolicy {
     }
 }
 
+// Use the state at this FIFO event's own notification boundary. In
+// particular a prior GameStopped must also have retired its overlay, while
+// a stop for the wrong game cannot disable its still-current DND.
+fn notification_policy_for_state(
+    state: &client::State, overlay_game_active: bool, quiet: bool, chat: bool, steam: bool,
+    hide_chat_previews: bool, rules: &crate::bigpicture::system::notif_rules::NotificationPolicy,
+) -> PopupPolicy {
+    PopupPolicy::from_flags_and_rules(
+        quiet, chat, steam, hide_chat_previews,
+        state.playing.is_some() || overlay_game_active, rules,
+    )
+}
+
+fn notification_owner(state: &client::State) -> Option<model::SteamId> {
+    (state.steam_id != 0 && state.phase == client::state::Phase::LoggedIn).then_some(state.steam_id)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NotificationEffect {
     Popup,
@@ -1131,6 +1148,44 @@ fn new_direct_message(
     } else {
         false
     }
+}
+
+// State.apply owns the only accepted insertion/deduplication. Keep just
+// this event's exact owner/room and length across that apply, no message text,
+// timestamp or parallel deduplication table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupMessageCount {
+    owner: model::SteamId,
+    group: model::GroupChatId,
+    room: model::ChatRoomId,
+    count: usize,
+}
+fn group_message_count(state: &client::State, event: &Event) -> Option<GroupMessageCount> {
+    let Event::GroupMessage(m) = event else { return None; };
+    let owner = notification_owner(state)?;
+    Some(GroupMessageCount {
+        owner, group: m.group_id, room: m.chat_id,
+        count: state.group_messages.get(&(m.group_id, m.chat_id)).map_or(0, |messages| messages.len()),
+    })
+}
+fn new_group_message(
+    state: &client::State, event: &Event, before: Option<GroupMessageCount>,
+    open_main: bool, open_friends: bool, policy: PopupPolicy,
+) -> bool {
+    let Event::GroupMessage(m) = event else { return false; };
+    let Some(before) = before else { return false; };
+    let Some(after) = group_message_count(state, event) else { return false; };
+    if before.owner != after.owner || before.group != after.group || before.room != after.room
+        || after.count <= before.count || m.from == 0 || m.from == after.owner || m.deleted
+        || m.server_msg.is_some() || open_main || open_friends || !policy.allows(ToastKind::Chat) {
+        return false;
+    }
+    // The authenticated current group/room must exist. An unrecognized room
+    // cannot borrow another room's mute state or a prior account's membership.
+    let Some(group) = state.chat_groups.get(&m.group_id) else { return false; };
+    let Some(room) = group.channel(m.chat_id) else { return false; };
+    !group.unread_muted && !room.unread_muted
+        && (m.mentioned_me || !group.is_saved() || group.desktop_notification_level == 4)
 }
 
 pub struct Toast {
@@ -1413,6 +1468,173 @@ mod popup_policy_tests {
         assert!(!policy.allows_sound(ToastKind::Steam(13, 8)));
         assert!(consume(&Event::History { friend: 12, messages: vec![msg(12, 23, "history")] }, false).is_empty());
         assert_eq!(consume(&Event::Message(msg(12, 24, "new")), false), [Sound]);
+    }
+
+
+    fn w32_group_fixture(owner: model::SteamId) -> client::State {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+        state.apply(&client::Event::ChatGroups(vec![model::ChatGroup {
+            id: 100, name: "Synthetic group".into(), default_chat_id: 10,
+            desktop_notification_level: 4,
+            rooms: vec![
+                model::ChatRoomChannel { id: 10, name: "first".into(), ..Default::default() },
+                model::ChatRoomChannel { id: 11, name: "second".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        }]));
+        state
+    }
+
+    fn w32_group_message(from: model::SteamId, room: model::ChatRoomId, time: u64, ordinal: u32) -> client::Event {
+        client::Event::GroupMessage(model::GroupMessage {
+            group_id: 100, chat_id: room, from, time, ordinal, text: "same synthetic payload".into(),
+            invite: None, group_invite: None, deleted: false, server_msg: None,
+            reactions: vec![], mentioned_me: false, media: vec![],
+        })
+    }
+
+    fn w32_consume_group(state: &mut client::State, event: &client::Event, policy: PopupPolicy,
+        open_main: bool, open_friends: bool) -> bool {
+        let before = super::group_message_count(state, event);
+        state.apply(event);
+        super::new_group_message(state, event, before, open_main, open_friends, policy)
+    }
+
+    #[test]
+    fn w32_group_toast_uses_only_applied_room_insertions_not_text_dedup_or_self_echo() {
+        let mut state = w32_group_fixture(7);
+        let policy = PopupPolicy::new(false, true, true);
+        let a = w32_group_message(8, 10, 30, 1);
+        let b = w32_group_message(8, 10, 30, 2);
+        let late = w32_group_message(8, 10, 29, 1);
+        // Two genuine same-second messages with identical text, separate room,
+        // and an out-of-order genuine insertion must be State's decision.
+        assert!(w32_consume_group(&mut state, &a, policy, false, false));
+        assert!(w32_consume_group(&mut state, &b, policy, false, false));
+        assert!(w32_consume_group(&mut state, &late, policy, false, false));
+        for repeated in [&b, &a, &late] {
+            assert!(!w32_consume_group(&mut state, repeated, policy, false, false));
+        }
+        let room_b = w32_group_message(8, 11, 30, 1);
+        assert!(w32_consume_group(&mut state, &room_b, policy, false, false));
+        let wrong_room_receipt = super::group_message_count(&state, &room_b);
+        let next = w32_group_message(8, 10, 30, 3);
+        state.apply(&next);
+        assert!(!super::new_group_message(&state, &next, wrong_room_receipt, false, false, policy));
+        // Echoes may have different zero/nonzero ordinals; neither self send
+        // nor its later callback is a peer popup.
+        assert!(!w32_consume_group(&mut state, &w32_group_message(7, 10, 32, 0), policy, false, false));
+        assert!(!w32_consume_group(&mut state, &w32_group_message(7, 10, 34, 1), policy, false, false));
+        let unknown = w32_group_message(8, 99, 35, 1);
+        assert!(!w32_consume_group(&mut state, &unknown, policy, false, false));
+        let mut system = w32_group_message(8, 10, 36, 1);
+        if let client::Event::GroupMessage(m) = &mut system {
+            m.server_msg = Some(model::GroupServerMessage { kind: 1, string_param: "fixture".into(), account_id_param: 8 });
+        }
+        assert!(!w32_consume_group(&mut state, &system, policy, false, false));
+        let mut deleted = w32_group_message(8, 10, 37, 1);
+        if let client::Event::GroupMessage(m) = &mut deleted { m.deleted = true; }
+        assert!(!w32_consume_group(&mut state, &deleted, policy, false, false));
+        let history = client::Event::GroupHistory { group_id: 100, chat_id: 10, prepend: false, more: false,
+            messages: vec![match w32_group_message(8, 10, 38, 1) {
+                client::Event::GroupMessage(m) => m, _ => unreachable!(),
+            }] };
+        assert!(!w32_consume_group(&mut state, &history, policy, false, false));
+    }
+
+    #[test]
+    fn w32_group_toast_preserves_muted_rooms_mentions_open_windows_privacy_and_account_scope() {
+        let mut state = w32_group_fixture(7);
+        let policy = PopupPolicy::new(false, true, true);
+        assert!(!w32_consume_group(&mut state, &w32_group_message(8, 10, 1, 1), policy, true, false));
+        assert!(!w32_consume_group(&mut state, &w32_group_message(8, 10, 2, 1), policy, false, true));
+        state.chat_groups.get_mut(&100).unwrap().unread_muted = true;
+        assert!(!w32_consume_group(&mut state, &w32_group_message(8, 10, 3, 1), policy, false, false));
+        let g = state.chat_groups.get_mut(&100).unwrap();
+        g.unread_muted = false;
+        g.channel_mut(10).unwrap().unread_muted = true;
+        assert!(!w32_consume_group(&mut state, &w32_group_message(8, 10, 4, 1), policy, false, false));
+        assert!(w32_consume_group(&mut state, &w32_group_message(8, 11, 4, 1), policy, false, false));
+        let g = state.chat_groups.get_mut(&100).unwrap();
+        g.channel_mut(10).unwrap().unread_muted = false;
+        g.desktop_notification_level = 0; // named saved group, only mentions
+        assert!(!w32_consume_group(&mut state, &w32_group_message(8, 10, 5, 1), policy, false, false));
+        let mut mention = w32_group_message(8, 10, 6, 1);
+        if let client::Event::GroupMessage(m) = &mut mention { m.mentioned_me = true; }
+        let mut private = policy;
+        private.hide_chat_previews = true;
+        assert!(w32_consume_group(&mut state, &mention, private, false, false));
+        let toast = Toast::preview(ToastKind::Chat, 0.0, private.hide_chat_previews, || {
+            panic!("private policy must not even construct details")
+        });
+        assert!(toast.body.is_empty());
+        assert!(!w32_consume_group(&mut state, &mention, policy, false, false),
+            "closing or unmuting does not replay an already inserted message");
+        // An old user's receipt never authorizes the same numeric group and
+        // room of another account, and an unauthenticated state cannot toast.
+        let next = w32_group_message(8, 10, 7, 1);
+        let retired = super::group_message_count(&state, &next);
+        let mut other = w32_group_fixture(9);
+        other.apply(&next);
+        assert!(!super::new_group_message(&other, &next, retired, false, false, policy));
+        assert!(w32_consume_group(&mut other, &w32_group_message(8, 10, 8, 1), policy, false, false));
+        other.apply(&client::Event::LoggedOut { reason: "fixture".into() });
+        assert!(super::notification_owner(&other).is_none());
+        assert!(!w32_consume_group(&mut other, &w32_group_message(8, 10, 9, 1), policy, false, false));
+    }
+
+    #[test]
+    fn w32_fifo_notification_policy_follows_actual_playing_overlay_and_pre_inbox() {
+        use crate::bigpicture::system::notif_rules::NotificationPolicy;
+        use crate::bigpicture::steam_ui::VoiceNoticeKey;
+        let mut rules = NotificationPolicy::default();
+        rules.auto_dnd_in_game = true;
+        let mut state = w32_group_fixture(7);
+        let compute = |state: &client::State, overlay| super::notification_policy_for_state(
+            state, overlay, false, true, true, false, &rules);
+        let voice = ToastKind::Voice(VoiceNoticeKey::Incoming(model::voice::VoiceSessionScope { account: 7, epoch: 1 }));
+        let old = model::Notification { id: 21, kind: 5, ..Default::default() };
+        let fresh = model::Notification { id: 22, kind: 5, ..Default::default() };
+        state.apply(&client::Event::Notifications(model::Notifications {
+            unread: 1, items: vec![old.clone()], ..Default::default()
+        }));
+        let arrive = [old, fresh];
+        let before_start = compute(&state, false);
+        assert!(before_start.allows(voice) && before_start.achievements);
+        assert!(before_start.steam);
+
+        // One FIFO, no UI repaint between events. State transitions are real
+        // reducers, and model the actual overlay ownership at each event.
+        state.apply(&client::Event::GameStarted { app_id: 7 });
+        let started = compute(&state, true);
+        assert!(!started.steam && !started.allows(voice) && !started.achievements);
+        let paused = w32_group_message(8, 10, 10, 1);
+        assert!(!w32_consume_group(&mut state, &paused, started, false, false));
+        assert!(super::unseen_notification_previews(&arrive, &state, started, &[], 0.0).next().is_none());
+        state.apply(&client::Event::GameStopped { app_id: 99 });
+        assert!(state.playing.is_some());
+        assert!(!compute(&state, true).steam);
+
+        state.apply(&client::Event::GameStopped { app_id: 7 });
+        assert!(state.playing.is_none());
+        assert!(!compute(&state, true).steam, "a still-live overlay must keep DND");
+        // The matching production overlay retirement precedes the next event.
+        let stopped = compute(&state, false);
+        assert!(stopped.steam && stopped.allows(voice) && stopped.achievements);
+        assert!(!w32_consume_group(&mut state, &paused, stopped, false, false),
+            "DND-suppressed insertion cannot be replayed on game exit");
+        assert!(w32_consume_group(&mut state, &w32_group_message(8, 10, 11, 1), stopped, false, false));
+        assert_eq!(super::unseen_notification_previews(&arrive, &state, stopped, &[], 0.0)
+            .map(|n| n.id).collect::<Vec<_>>(), [22]);
+        // Once the inbox updates, the very same arrived record isn't unseen.
+        state.apply(&client::Event::Notifications(model::Notifications {
+            unread: 2, items: arrive.to_vec(), ..Default::default()
+        }));
+        assert!(super::unseen_notification_previews(&arrive, &state, stopped, &[], 0.0).next().is_none());
+        state.apply(&client::Event::GameStarted { app_id: 8 });
+        let restarted = compute(&state, false);
+        assert!(!restarted.steam && !restarted.allows(voice) && !restarted.achievements);
     }
 
     #[test]
@@ -3424,18 +3646,14 @@ impl SteamApp {
     // Apply the same snapshot before previews, drawing and persistence.
     pub(crate) fn refresh_popups(&mut self) -> PopupPolicy {
         let flags = *self.flags.lock().unwrap();
-        let in_game = self.state.playing.is_some() || self.overlay.game.is_some();
         let rules = crate::bigpicture::system::notif_rules::live_policy();
         self.prefs.do_not_disturb = flags.do_not_disturb;
         self.prefs.toast_messages = flags.toast_messages;
         self.prefs.toast_notifications = flags.toast_notifications;
-        let policy = PopupPolicy::from_flags_and_rules(
-            flags.do_not_disturb,
-            flags.toast_messages,
-            flags.toast_notifications,
-            flags.hide_chat_previews,
-            in_game,
-            &rules,
+        let policy = notification_policy_for_state(
+            &self.state, self.overlay.game.is_some(),
+            flags.do_not_disturb, flags.toast_messages, flags.toast_notifications,
+            flags.hide_chat_previews, &rules,
         );
         // Retire old call generations (including same-account relogin) before
         // either renderer can copy a notice. No private caller/room names.
@@ -3697,7 +3915,9 @@ impl SteamApp {
             self.reload_local_async(ctx);
         }
         let now = ctx.input(|i| i.time);
-        let popups = self.refresh_popups();
+        // Keep existing displayed-toast cleanup even if no events arrive.
+        // Never reuse this pre-drain policy for later FIFO notifications.
+        self.refresh_popups();
         if client::STANDALONE_ARM && self.bigpicture.active {
             // Retire stale progress before a generic Error can claim it,
             // even when Wayland has stopped painting the hidden root.
@@ -3750,40 +3970,19 @@ impl SteamApp {
             {
                 self.toasts.retain(|toast| !matches!(toast.kind, ToastKind::Steam(..)));
             }
-            // Group and inbox previews retain their own pre-state gates.
-            // Direct-message delivery follows the authoritative insertion below.
-            if let Event::GroupMessage(m) = &e {
-                let open_main = self.prefs.page == "community"
-                    && self
-                        .current_arg
-                        .as_deref()
-                        .and_then(|s| s.strip_prefix("group:"))
-                        .is_some_and(|rest| rest.split(':').next().and_then(|g| g.parse::<u64>().ok()) == Some(m.group_id));
-                let open_fw = self.friends_window.open
-                    && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Group(m.group_id));
-                if m.from != self.state.steam_id && m.server_msg.is_none() && !open_main && !open_fw && popups.chat {
-                    if let Some(g) = self.state.chat_groups.get(&m.group_id) {
-                        let ch_muted = g.channel(m.chat_id).is_some_and(|c| c.unread_muted);
-                        let should = !g.unread_muted && !ch_muted && (m.mentioned_me || !g.is_saved() || g.desktop_notification_level == 4);
-                        if should {
-                            let toast = Toast::preview(ToastKind::Chat, now, self.prefs.hide_chat_previews, || {
-                                let group_name = self.state.group_display_name(g);
-                                let sender = self.state.persona(m.from).display_name();
-                                let preview = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
-                                (group_name, format!("{sender}: {preview}"))
-                            });
-                            self.toasts.push(toast);
-                        }
+            // Inbox's unseen check belongs to the pre-apply current
+            // account. Recompute at this event, after earlier FIFO game/overlay
+            // and account transitions, never against the pre-drain snapshot.
+            if let Event::NotificationsArrived(list) = &e {
+                let policy = self.refresh_popups();
+                if notification_owner(&self.state).is_some() && policy.steam {
+                    for n in unseen_notification_previews(list, &self.state, policy, &self.toasts, now) {
+                        let toast = Toast::preview(ToastKind::Steam(n.kind, n.id), now, policy.hide_chat_previews, || {
+                            let (_, text) = crate::shell::notification_text(&self.state, n);
+                            (i18n::tr_dyn("Notification"), text)
+                        });
+                        self.toasts.push(toast);
                     }
-                }
-            }
-            if let (Event::NotificationsArrived(list), true) = (&e, popups.steam) {
-                for n in unseen_notification_previews(list, &self.state, popups, &self.toasts, now) {
-                    let toast = Toast::preview(ToastKind::Steam(n.kind, n.id), now, self.prefs.hide_chat_previews, || {
-                        let (_, text) = crate::shell::notification_text(&self.state, n);
-                        (i18n::tr_dyn("Notification"), text)
-                    });
-                    self.toasts.push(toast);
                 }
             }
             let once = self.login.offline_once;
@@ -3831,7 +4030,29 @@ impl SteamApp {
                 _ => false,
             };
             let direct_before = direct_message_count(&self.state, &e);
+            let group_before = group_message_count(&self.state, &e);
             self.state.apply(&e);
+            // Group, voice and achievement deliveries below use this event's
+            // accepted post-state; earlier FIFO overlay updates have committed.
+            let post_popups = self.refresh_popups();
+            if let Event::GroupMessage(m) = &e {
+                let open_main = self.prefs.page == "community"
+                    && self.current_arg.as_deref().and_then(|s| s.strip_prefix("group:"))
+                        .is_some_and(|rest| rest.split(':').next().and_then(|g| g.parse::<u64>().ok()) == Some(m.group_id));
+                let open_fw = self.friends_window.open
+                    && self.friends_window.chat == Some(crate::builtin::group_chat::ChatTarget::Group(m.group_id));
+                if new_group_message(&self.state, &e, group_before, open_main, open_fw, post_popups)
+                    && let Some(g) = self.state.chat_groups.get(&m.group_id)
+                {
+                    let toast = Toast::preview(ToastKind::Chat, now, post_popups.hide_chat_previews, || {
+                        let group_name = self.state.group_display_name(g);
+                        let sender = self.state.persona(m.from).display_name();
+                        let preview = crate::builtin::chat_render::toast_preview(&m.text, &m.media);
+                        (group_name, format!("{sender}: {preview}"))
+                    });
+                    self.toasts.push(toast);
+                }
+            }
             if let Event::Message(m) = &e {
                 let open = (!self.bigpicture.active && self.prefs.page == "community"
                     && self.current_arg.as_deref() == Some(&m.friend.to_string()))
@@ -3882,7 +4103,8 @@ impl SteamApp {
             let voice_projection = crate::bigpicture::steam_ui::voice_projection(&self.state);
             self.toasts.retain(|t| !matches!(t.kind, ToastKind::Voice(key) if !voice_projection.contains(key)));
             for key in [voice_projection.incoming, voice_projection.call].into_iter().flatten() {
-                if !voice_projection_before.contains(key) && popups.allows(ToastKind::Voice(key)) && !self.demo {
+                if !voice_projection_before.contains(key) && notification_owner(&self.state).is_some()
+                    && post_popups.allows(ToastKind::Voice(key)) && !self.demo {
                     self.push_toast(ToastKind::Voice(key), now, i18n::tr_dyn(key.label()), "");
                 }
             }
@@ -4293,12 +4515,13 @@ impl SteamApp {
                     let _ = (app_id, token, pid, request_id);
                 }
                 Event::AchievementUnlocks { app_id, since, achievements } => {
-                    if popups.steam {
+                    if notification_owner(&self.state).is_some() && post_popups.steam {
                         self.overlay.achievement_unlocked(*app_id, *since, achievements);
                     }
                 }
                 Event::GameAchievementsUnlocked { app_id, achievements } => {
-                    if popups.steam && client::app_overlay_enabled(*app_id) {
+                    if notification_owner(&self.state).is_some() && post_popups.steam
+                        && client::app_overlay_enabled(*app_id) {
                         self.overlay.game_achievements_unlocked(*app_id, achievements);
                     }
                 }
@@ -6206,6 +6429,132 @@ fn instant_wheel(raw_input: &mut egui::RawInput, line_points: f32) {
     }
 }
 
+// These helpers change only the transient login form after the real actor
+// accepts an enqueue. A failed channel must not synthesize a waiting splash,
+// consume another user's newer error, or turn a cached offline choice online.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn wake_login_idle(login: &crate::login::LoginForm, account: &str) -> bool {
+    !account.is_empty() && !login.cancelling && !login.submitted
+        && !login.manual_connection_retry
+        && login.offline_once == crate::login::OfflineOnce::Normal
+        && login.signing_in.is_none()
+        && login.connection_error.as_ref().is_none_or(|err| err.account.eq_ignore_ascii_case(account))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn queue_wake_saved_login(
+    login: &mut crate::login::LoginForm, account: &str, offline: bool,
+    enqueue: impl FnOnce(Command) -> bool,
+) -> bool {
+    if !wake_login_idle(login, account) { return false; }
+    let command = if offline { Command::StartOffline { account: account.to_owned() } }
+        else { Command::LoginSaved { account: account.to_owned() } };
+    if !enqueue(command) { return false; }
+    login.connection_error = None;
+    login.loading_offline = offline;
+    login.signing_in = Some(account.to_owned());
+    true
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn settle_wake_connection_error(
+    login: &mut crate::login::LoginForm, err: crate::offline_ui::ConnectionError,
+    auto_offline: bool, enqueue: impl FnOnce(Command) -> bool,
+) -> bool {
+    // A user-owned retry, cancellation, one-time offline flow, or new
+    // connection error is not owned by the exhausted wake-grace attempt.
+    if !wake_login_idle(login, &err.account)
+        || login.connection_error.as_ref().is_some_and(|current|
+            current.message != err.message || current.offline_ready != err.offline_ready)
+    { return false; }
+    if err.offline_ready && auto_offline
+        && queue_wake_saved_login(login, &err.account, true, enqueue)
+    {
+        return true;
+    }
+    // The grace consumed this exact error. If no real command was accepted,
+    // restore its original account, message and offline availability so the
+    // existing Retry/Offline/Back dialog remains actionable, not waiting.
+    login.signing_in = None;
+    login.loading_offline = false;
+    login.connection_error = Some(err);
+    false
+}
+
+#[cfg(test)]
+mod wake_login_recovery_tests {
+    use super::{queue_wake_saved_login, settle_wake_connection_error};
+    use crate::{login::{LoginForm, OfflineOnce}, offline_ui::ConnectionError};
+    use client::Command;
+
+    fn fixture() -> ConnectionError {
+        ConnectionError { account: "synthetic".into(), message: "synthetic route error".into(), offline_ready: true }
+    }
+
+    #[test]
+    fn w32_wake_login_waits_only_for_actual_actor_queue_acceptance() {
+        let mut login = LoginForm::default();
+        login.connection_error = Some(fixture());
+        assert!(!queue_wake_saved_login(&mut login, "synthetic", false, |command| {
+            assert!(matches!(command, Command::LoginSaved { account } if account == "synthetic"));
+            false
+        }));
+        assert!(login.signing_in.is_none() && !login.loading_offline);
+        let original = login.connection_error.as_ref().unwrap();
+        assert_eq!((&original.account, &original.message, original.offline_ready),
+            (&fixture().account, &fixture().message, true));
+        assert!(queue_wake_saved_login(&mut login, "synthetic", false, |command| {
+            matches!(command, Command::LoginSaved { account } if account == "synthetic")
+        }));
+        assert_eq!(login.signing_in.as_deref(), Some("synthetic"));
+        assert!(!login.loading_offline && login.connection_error.is_none());
+        assert!(!queue_wake_saved_login(&mut login, "synthetic", true, |_| panic!("already accepted")));
+    }
+
+    #[test]
+    fn w32_wake_offline_exhaustion_rejection_restores_exact_retryable_error() {
+        let mut login = LoginForm::default();
+        let refused = fixture();
+        assert!(!settle_wake_connection_error(&mut login, refused.clone(), true, |cmd| {
+            assert!(matches!(cmd, Command::StartOffline { account } if account == "synthetic"));
+            false
+        }));
+        assert!(login.signing_in.is_none() && !login.loading_offline);
+        let restored = login.connection_error.as_ref().unwrap();
+        assert_eq!(restored.account, refused.account);
+        assert_eq!(restored.message, refused.message);
+        assert_eq!(restored.offline_ready, refused.offline_ready);
+        assert!(settle_wake_connection_error(&mut login, refused, true, |cmd|
+            matches!(cmd, Command::StartOffline { account } if account == "synthetic")));
+        assert!(login.loading_offline && login.connection_error.is_none());
+        assert_eq!(login.signing_in.as_deref(), Some("synthetic"));
+
+        let mut login = LoginForm::default();
+        let unavailable = ConnectionError { offline_ready: false, ..fixture() };
+        assert!(!settle_wake_connection_error(&mut login, unavailable, true, |_| panic!("no offline cache")));
+        assert!(login.connection_error.is_some() && login.signing_in.is_none());
+    }
+
+    #[test]
+    fn w32_wake_recovery_never_consumes_another_login_or_newer_error() {
+        let mut login = LoginForm::default();
+        login.signing_in = Some("other".into());
+        assert!(!settle_wake_connection_error(&mut login, fixture(), true, |_| panic!("other login owns splash")));
+        assert_eq!(login.signing_in.as_deref(), Some("other"));
+        login.signing_in = None;
+        login.connection_error = Some(ConnectionError { message: "newer".into(), ..fixture() });
+        assert!(!settle_wake_connection_error(&mut login, fixture(), true, |_| panic!("newer error owns dialog")));
+        assert_eq!(login.connection_error.as_ref().unwrap().message, "newer");
+        login.connection_error = None;
+        login.offline_once = OfflineOnce::Picker;
+        assert!(!queue_wake_saved_login(&mut login, "synthetic", false, |_| panic!("picker owns dialog")));
+        assert_eq!(login.offline_once, OfflineOnce::Picker);
+        login.offline_once = OfflineOnce::Normal;
+        login.cancelling = true;
+        assert!(!queue_wake_saved_login(&mut login, "synthetic", false, |_| panic!("cancelling")));
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl SteamApp {
     pub(crate) fn defer_resume_connection_error(&mut self, account: &str, message: &str, offline_ready: bool) -> bool {
@@ -6633,13 +6982,24 @@ impl SteamApp {
                 if self.state.phase == Phase::LoggedIn
                     && matches!(self.state.link, client::Link::Reconnecting { .. })
                 {
-                    tracing::info!(attempt, "Odin post-wake reconnect grace: requesting Steam GoOnline");
-                    self.client.send(Command::GoOnline);
+                    if self.client.try_login_recovery(Command::GoOnline) {
+                        tracing::info!(attempt, "Odin post-wake reconnect grace: queued Steam GoOnline");
+                    } else {
+                        // Retain the actual reconnecting link and bounded grace,
+                        // not a fabricated successful enqueue or ready session.
+                        tracing::warn!(attempt, "Odin post-wake GoOnline was not queued");
+                    }
                 } else if self.state.phase == Phase::LoggedOut && self.login.signing_in.is_none() {
                     if let Some(account) = self.resume_recovery.deferred_account().map(str::to_owned) {
-                        tracing::info!(attempt, "Odin post-wake reconnect grace: retrying saved auto-login");
-                        self.login.signing_in = Some(account.clone());
-                        self.client.auto_login_saved(account);
+                        // The outer wake grace owns the bounded retry budget.
+                        // Only the real actor's receipt arms the saved-account splash.
+                        if queue_wake_saved_login(&mut self.login, &account, false,
+                            |cmd| self.client.try_login_recovery(cmd))
+                        {
+                            tracing::info!(attempt, "Odin post-wake reconnect grace: queued saved auto-login");
+                        } else {
+                            tracing::warn!(attempt, "Odin post-wake saved login was not queued");
+                        }
                     }
                 }
                 ctx.request_repaint_after_for(next_wait, egui::ViewportId::ROOT);
@@ -6656,17 +7016,12 @@ impl SteamApp {
                     "Odin post-wake Steam reconnect grace exhausted"
                 );
                 if let Some(err) = deferred_connection_error && self.state.phase == Phase::LoggedOut {
-                    if err.offline_ready && self.prefs.auto_offline {
-                        self.login.loading_offline = true;
-                        self.login.signing_in = Some(err.account.clone());
-                        self.client.send(Command::StartOffline { account: err.account });
-                    } else {
-                        self.login.connection_error = Some(crate::offline_ui::ConnectionError {
-                            account: err.account,
-                            message: err.message,
-                            offline_ready: err.offline_ready,
-                        });
-                    }
+                    let auto_offline = self.prefs.auto_offline;
+                    settle_wake_connection_error(&mut self.login, crate::offline_ui::ConnectionError {
+                        account: err.account,
+                        message: err.message,
+                        offline_ready: err.offline_ready,
+                    }, auto_offline, |cmd| self.client.try_login_recovery(cmd));
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
             }

@@ -1367,6 +1367,7 @@ struct LibraryDrawInput<'a> {
     scale: f32,
     now: f64,
     wall_unix: Option<u64>,
+    model_source: Option<&'a std::sync::Arc<LibraryModel>>,
     theme: &'a Theme,
     // Frame-local UI intent: never leaks into another tab/identity or into the default skin.
     create_program: Option<&'a std::cell::Cell<bool>>,
@@ -1418,13 +1419,16 @@ struct Gap6PaintedCard {
     frame: u64,
     focus: Id,
     app: AppId,
+    index: usize,
     rect: Rect,
 }
 
 impl Gap6PaintedCard {
     fn current(self, frame: u64, model: &LibraryModel, focus: Option<Id>) -> Option<Self> {
         (self.frame == frame && Some(self.focus) == focus
-            && options_card(model, focus) == Some(self.app)).then_some(self)
+            && model.games.get(self.index)
+                .is_some_and(|item| item.focus_id == self.focus && item.app_id == self.app))
+            .then_some(self)
     }
 
     fn interaction_id(self) -> Id {
@@ -1667,7 +1671,7 @@ pub(crate) fn draw(
     ui: &mut Ui,
     f: &mut Frame<'_>,
     top: f32,
-    model: &LibraryModel,
+    model: &std::sync::Arc<LibraryModel>,
 ) -> (f32, Option<LibraryAction>) {
     let (paint_key, footer_key) = (gap6_library_paint_key(ui), gap6_library_footer_key(ui));
     // egui can lay out the same frame more than once. Never reuse the result of
@@ -1776,6 +1780,7 @@ pub(crate) fn draw(
             now: f.now,
             wall_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()),
+            model_source: Some(model),
             theme: &f.t,
             create_program: Some(&create_program),
             x: f.x,
@@ -2762,12 +2767,13 @@ fn trigger_page_target(
     cols: usize,
     stride: f32,
     ids: &[Id],
+    lookup: impl FnOnce(Id) -> Option<usize>,
 ) -> Option<Id> {
     if search_open || input.lt == input.rt || ids.is_empty() || cols == 0 || stride <= 0.0 {
         return None;
     }
     let rows = ((input.view.height() / stride).floor() as usize).max(1);
-    let index = ids.iter().position(|&id| Some(id) == bp.focus.current);
+    let index = bp.focus.current.and_then(lookup);
     let next = match index {
         None => input.rt.then_some(0)?,
         Some(idx) => {
@@ -2870,6 +2876,183 @@ impl SortBackdropSoftening {
     }
 }
 
+// One plan per viewport and Library body. It owns only positions and focus
+// identities, never a strong reference to an old account/catalog projection.
+#[derive(PartialEq)]
+struct LibraryGridStamp {
+    metrics: LibraryGridMetrics,
+    view: Rect,
+    scale: u32,
+    pixels: u32,
+    shelf: Option<[u32; 9]>,
+    contrast: Option<bool>,
+    language: &'static str,
+    // Only dated shelf packing depends on the local calendar.
+    calendar: Option<(RecentCalendarDay, i64)>,
+    tz: Option<std::ffi::OsString>,
+    host_zone: Option<String>,
+}
+
+fn shelf_geometry(g: gap15::Gallery) -> [u32; 9] {
+    [
+        g.u.to_bits(), u32::from(g.album), g.edge.to_bits(), g.gap.to_bits(),
+        g.width.to_bits(), g.height.to_bits(), g.row_gap.to_bits(),
+        u32::from(g.installed_recent_css.is_some()),
+        g.installed_recent_css.unwrap_or_default().to_bits(),
+    ]
+}
+
+struct LibraryGridPlan {
+    ids: Vec<Id>,
+    index: std::collections::HashMap<Id, usize>,
+    shelves: Option<gap15::ShelfRows>,
+    rows: Vec<(usize, f32)>,
+    future_at: Option<u64>,
+}
+
+impl LibraryGridPlan {
+    fn build(
+        model: &LibraryModel, cols: usize, stride: f32, shelf: Option<gap15::Gallery>,
+        shelf_recent: bool, today: Option<RecentCalendarDay>, now: Option<u64>,
+    ) -> Self {
+        let ids: Vec<_> = model.games.iter().map(|game| game.focus_id).collect();
+        let mut index = std::collections::HashMap::with_capacity(ids.len());
+        for (i, &id) in ids.iter().enumerate() {
+            // Match the first `position` if a producer ever presents duplicate IDs.
+            index.entry(id).or_insert(i);
+        }
+        let mut future_at = None;
+        let shelves = shelf.map(|grid| {
+            let day = today.map(|d| (d.year, d.month));
+            // An absent or future time is not evidence that a title was never played.
+            let all_undated_never = shelf_recent && model.games.iter()
+                .filter(|item| recent_card_timestamp(item.last_played_unix, now).is_none())
+                .all(|item| item.never_played);
+            let undated = if all_undated_never { gap15::Section::Never } else { gap15::Section::Unknown };
+            let keys = model.games.iter().map(|item| {
+                if !shelf_recent { return gap15::Section::Flat; }
+                let raw = item.last_played_unix;
+                if let Some((next, _)) = raw.zip(now).filter(|(stamp, limit)| stamp > limit) {
+                    future_at = Some(future_at.map_or(next, |old: u64| old.min(next)));
+                }
+                let date = recent_card_timestamp(raw, now).and_then(local_recent_day)
+                    .map(|d| (d.year, d.month));
+                let fallback = if raw.is_some() { gap15::Section::Unknown } else { undated };
+                gap15::dated_bucket(date, day, fallback)
+            });
+            gap15::ShelfRows::pack(grid, cols, keys)
+        });
+        let rows = if let Some(packed) = &shelves {
+            packed.cells().iter().enumerate().filter_map(|(i, cell)|
+                (cell.col == 0).then_some((i, cell.y))).collect()
+        } else {
+            (0..ids.len()).step_by(cols).enumerate().map(|(row, i)| (i, row as f32 * stride)).collect()
+        };
+        Self { ids, index, shelves, rows, future_at }
+    }
+
+    fn index_of(&self, id: Id) -> Option<usize> { self.index.get(&id).copied() }
+
+    fn row_range(&self, start: usize, end: usize) -> std::ops::Range<usize> {
+        let first = |row| self.rows.get(row).map_or(self.ids.len(), |&(i, _)| i);
+        first(start)..first(end)
+    }
+
+    // A conservative dated-cover bound locates the viewport's row interval
+    // without measuring any off-screen card; the original exact test still
+    // runs within that interval. Keep the first row, focus neighbours and
+    // the lone RT/LT destination even when they are virtual/off screen.
+    fn registration_ranges(
+        &self, top: f32, clip: Rect, height: f32, strip: f32, stride: f32,
+        focus_row: Option<usize>, jump_index: Option<usize>,
+    ) -> [std::ops::Range<usize>; 4] {
+        let start = self.rows.partition_point(|&(_, y)| ((top + y) + height) + strip + stride <= clip.top());
+        let end = self.rows.partition_point(|&(_, y)| (top + y) - stride < clip.bottom());
+        [
+            self.row_range(start.min(end), end),
+            self.row_range(0, 1),
+            focus_row.map_or(0..0, |r| self.row_range(r.saturating_sub(1), r + 2)),
+            jump_index.map_or(0..0, |i| i..i + 1),
+        ]
+    }
+}
+
+fn sparse_library_indices(mut ranges: [std::ops::Range<usize>; 4]) -> impl Iterator<Item = usize> {
+    // Keep the full-scan source order and register each hit only once.
+    ranges.sort_unstable_by_key(|r| r.start);
+    ranges.into_iter().scan(0, |end, r| {
+        let start = r.start.max(*end);
+        *end = (*end).max(r.end);
+        Some(start..r.end)
+    }).flatten()
+}
+
+struct LibraryGridCache {
+    source: std::sync::Weak<LibraryModel>,
+    stamp: LibraryGridStamp,
+    built_at: Option<u64>,
+    plan: std::sync::Arc<LibraryGridPlan>,
+}
+
+impl LibraryGridCache {
+    fn matches(
+        &self, source: &std::sync::Arc<LibraryModel>, stamp: &LibraryGridStamp, now: Option<u64>,
+    ) -> bool {
+        self.stamp == *stamp
+            && self.source.upgrade().is_some_and(|old| std::sync::Arc::ptr_eq(&old, source))
+            && match (self.built_at, now) {
+                (None, None) => true,
+                (Some(built), Some(now)) => now >= built && self.plan.future_at.is_none_or(|n| now < n),
+                _ => false,
+            }
+    }
+}
+
+fn dated_shelf_host_zone() -> Option<String> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        return super::super::system::clock_recovery::wake_readback::cached_snapshot()
+            .map(|(_, zone)| zone);
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    None
+}
+
+fn library_grid_cache_key(ui: &Ui, in_game: bool) -> Id {
+    Id::unique(("bp-library-grid-plan", ui.ctx().viewport_id(), in_game))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn library_grid_plan(
+    ui: &Ui, in_game: bool, input: &LibraryDrawInput<'_>, metrics: &LibraryGridMetrics, model: &LibraryModel,
+    grid: Option<gap15::Gallery>, shelf_recent: bool, calendar: Option<(RecentCalendarDay, i64)>,
+    now: Option<u64>, row_h: f32, s: f32,
+) -> std::sync::Arc<LibraryGridPlan> {
+    let build = || std::sync::Arc::new(LibraryGridPlan::build(
+        model, metrics.cols, row_h, grid, shelf_recent, calendar.map(|(day, _)| day), now,
+    ));
+    let Some(source) = input.model_source else { return build(); };
+    let key = library_grid_cache_key(ui, in_game);
+    let stamp = LibraryGridStamp {
+        metrics: *metrics, view: input.view, scale: s.to_bits(), pixels: ui.pixels_per_point().to_bits(),
+        shelf: grid.map(shelf_geometry), contrast: input.gallery_contrast, language: i18n::language().code(),
+        calendar: shelf_recent.then_some(calendar).flatten(),
+        tz: shelf_recent.then(|| std::env::var_os("TZ")).flatten(),
+        host_zone: shelf_recent.then(dated_shelf_host_zone).flatten(),
+    };
+    let build_clock = if shelf_recent { now } else { None };
+    if let Some(entry) = ui.data(|d| d.get_temp::<std::sync::Arc<LibraryGridCache>>(key))
+        && entry.matches(source, &stamp, build_clock)
+    {
+        return std::sync::Arc::clone(&entry.plan);
+    }
+    let plan = build();
+    ui.data_mut(|d| d.insert_temp(key, std::sync::Arc::new(LibraryGridCache {
+        source: std::sync::Arc::downgrade(source), stamp, built_at: build_clock, plan: std::sync::Arc::clone(&plan),
+    })));
+    plan
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_capsule_grid(
     bp: &mut BigPicture,
@@ -2884,6 +3067,8 @@ fn draw_capsule_grid(
     s: f32,
 ) -> (f32, Option<LibraryAction>) {
     if model.games.is_empty() {
+        let key = library_grid_cache_key(ui, bp.in_game());
+        ui.data_mut(|data| data.remove::<std::sync::Arc<LibraryGridCache>>(key));
         if ui.is_enabled() && !model.search_open {
             let key = Id::unique(("bp-steam-library-repacked-focus", bp.in_game()));
             ui.ctx().data_mut(|data| data.remove::<LibraryGridFocusObservation>(key));
@@ -2900,7 +3085,8 @@ fn draw_capsule_grid(
     let measured = reference.and_then(|scene| scene.grid.installed_recent_css)
         .filter(|_| input.gallery_contrast == Some(false));
     let recent_now = input.wall_unix.filter(|_| show_recent_gallery(model) || shelf_recent);
-    let today = recent_now.and_then(local_recent_day);
+    let calendar = recent_now.and_then(local_recent_context);
+    let today = calendar.map(|(day, _)| day);
     let date_h = recent_date_strip_height(metrics.card_w, metrics.row_gap);
     let timestamp = |idx: usize| recent_card_timestamp(model.games[idx].last_played_unix, recent_now);
 
@@ -2910,27 +3096,20 @@ fn draw_capsule_grid(
         bp.focus.hide_ring();
         ui.ctx().request_repaint();
     }
-    let ids: Vec<Id> = model.games.iter().map(|g| g.focus_id).collect();
-    let shelves = reference.map(|scene| {
-        let day = today.map(|d| (d.year, d.month));
-        // Missing data must not become a "never played" claim. Keep tied undated rows
-        // in their existing title order instead of creating a new group per item.
-        let never_only = shelf_recent && model.games.iter()
-            .filter(|item| recent_card_timestamp(item.last_played_unix, recent_now).is_none())
-            .all(|item| item.never_played);
-        let undated = if never_only { gap15::Section::Never } else { gap15::Section::Unknown };
-        let keys = model.games.iter().map(|item| {
-            if !shelf_recent { return gap15::Section::Flat; }
-            let stamp = recent_card_timestamp(item.last_played_unix, recent_now);
-            let date = stamp.and_then(local_recent_day).map(|d| (d.year, d.month));
-            let fallback = if item.last_played_unix.is_some() { gap15::Section::Unknown } else { undated };
-            gap15::dated_bucket(date, day, fallback)
-        });
-        let packed = gap15::ShelfRows::pack(scene.grid, cols, keys);
-        for (i, &(key, offset)) in packed.headings().iter().enumerate() {
+    let plan = library_grid_plan(ui, bp.in_game(), input, metrics, model,
+        reference.map(|scene| scene.grid), shelf_recent, calendar, recent_now, row_h, s);
+    let ids = &plan.ids;
+    let shelves = plan.shelves.as_ref();
+    if let (Some(scene), Some(packed)) = (reference, shelves) {
+        let bands = packed.headings();
+        let half = 21.0 * scene.grid.u;
+        let first = bands.partition_point(|&(_, y)| top + y + half <= clip.top());
+        let last = bands.partition_point(|&(_, y)| top + y - half < clip.bottom());
+        for i in first.min(last)..last {
+            let (key, offset) = bands[i];
             let cy = top + offset;
-            let band = Rect::from_min_max(pos2(input.view.left() + 54.0 * scene.grid.u, cy - 21.0 * scene.grid.u),
-                pos2(input.view.right() - 54.0 * scene.grid.u, cy + 21.0 * scene.grid.u));
+            let band = Rect::from_min_max(pos2(input.view.left() + 54.0 * scene.grid.u, cy - half),
+                pos2(input.view.right() - 54.0 * scene.grid.u, cy + half));
             if band.intersect(clip).is_positive() && let Some(label) = gap15::heading(key) {
                 let contrast = input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx()));
                 if scene.grid.album && i == 0 {
@@ -2939,7 +3118,6 @@ fn draw_capsule_grid(
                     if let Some(unit) = measured.filter(|&unit| key == gap15::Section::Recent && !contrast
                         && gallery_paint::recent_heading_fits(ui.painter(), unit, &label))
                     {
-                        // Keep this real shelf heading's y anchor when scrolling.
                         gallery_paint::paint_recent_heading(ui.painter(),
                             pos2(input.view.left(), cy - (112.0 + 9.25) * unit), unit, &label);
                     } else {
@@ -2948,10 +3126,8 @@ fn draw_capsule_grid(
                 }
             }
         }
-        packed
-    });
-    let mut focused = bp.focus.current.and_then(|id|
-        ids.iter().position(|&item| item == id).map(|index| (id, index)));
+    }
+    let mut focused = bp.focus.current.and_then(|id| plan.index_of(id).map(|index| (id, index)));
     let mut replaced = false;
     if focused.is_none() && ui.is_enabled() && !model.search_open && !bp.focus.by_pointer
         && let Some(current) = bp.focus.current
@@ -2964,20 +3140,20 @@ fn draw_capsule_grid(
         {
             bp.focus.take_press();
             bp.focus.redirect_direction(next);
-            focused = ids.iter().position(|&id| id == next).map(|i| (next, i));
+            focused = plan.index_of(next).map(|i| (next, i));
             replaced = true;
         }
     }
-    let jump = if let Some(packed) = &shelves {
+    let jump = if let Some(packed) = shelves {
         if input.lt == input.rt || model.search_open { None } else {
             let page_rows = (clip.height() / row_h).floor().max(1.0) as usize;
             packed.page(focused.map(|(_, i)| i), input.rt, page_rows).and_then(|i| ids.get(i)).copied()
         }
-    } else { trigger_page_target(bp, input, model.search_open, cols, row_h, &ids) };
-    let row_of = |index: usize| shelves.as_ref().map_or(index / cols, |p| p.cells()[index].row);
+    } else { trigger_page_target(bp, input, model.search_open, cols, row_h, ids, |id| plan.index_of(id)) };
+    let row_of = |index: usize| shelves.map_or(index / cols, |p| p.cells()[index].row);
     let focused_row = focused.map(|(_, index)| row_of(index));
     let card = |index: usize| {
-        let (col, y) = shelves.as_ref().map_or((index % cols, (index / cols) as f32 * row_h),
+        let (col, y) = shelves.map_or((index % cols, (index / cols) as f32 * row_h),
             |p| (p.cells()[index].col, p.cells()[index].y));
         let x = measured.map_or(col as f32 * (card_size.x + gap),
             |unit| gallery_paint::recent_column_offset(col, unit));
@@ -3001,7 +3177,10 @@ fn draw_capsule_grid(
     let mut visible_cells: Vec<(usize, Rect, Hit)> = Vec::new();
     let mut action = None;
 
-    for (idx, item) in model.games.iter().enumerate() {
+    let ranges = plan.registration_ranges(top, clip, card_size.y, date_h, row_h,
+        focused_row, jump.and_then(|id| plan.index_of(id)));
+    for idx in sparse_library_indices(ranges) {
+        let item = &model.games[idx];
         let row = row_of(idx);
         let rect = card(idx);
         let cell_top = rect.top();
@@ -3052,7 +3231,7 @@ fn draw_capsule_grid(
     // focus reveal for a registered shelf card: its art clears the pinned strip and footer
     // without counting a date caption as part of the poster or overriding manual scrolling.
     if let Some(scene) = reference && bp.focus.moved
-        && let Some(index) = bp.focus.current.and_then(|id| ids.iter().position(|&known| known == id))
+        && let Some(index) = bp.focus.current.and_then(|id| plan.index_of(id))
     {
         if !manual_scroll && !bp.focus.by_pointer {
             let sc = bp.scroller("page");
@@ -3069,14 +3248,15 @@ fn draw_capsule_grid(
     // final owner last. Keep the ordinary zoom fade on cards that lost focus.
     let paint_focus = bp.focus.current;
     if ordinary_game_gallery(model.active_tab) && let Some(focus) = paint_focus
-        && let Some(app) = options_card(model, paint_focus)
-        && let Some(&rect) = activation.paint.current.complete.get(&focus.with(app))
+        && let Some(index) = plan.index_of(focus)
+        && let Some(item) = model.games.get(index)
+        && let Some(&rect) = activation.paint.current.complete.get(&focus.with(item.app_id))
     {
         // Only the live body clip, not the outer Library UI clip, knows about
         // the sticky tab strip and actual scrolling card registration.
         let key = gap6_library_paint_key(ui);
         let frame = ui.ctx().cumulative_frame_nr();
-        ui.data_mut(|d| d.insert_temp(key, Gap6PaintedCard { frame, focus, app, rect }));
+        ui.data_mut(|d| d.insert_temp(key, Gap6PaintedCard { frame, focus, app: item.app_id, index, rect }));
     }
     activation.finish(ui);
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
@@ -3250,8 +3430,7 @@ fn draw_capsule_grid(
         let edge = Rect::from_min_max(clip.min, pos2(clip.right(), (clip.top() + 36.0 * scene.grid.u).min(clip.bottom())));
         w::gradient(ui.painter(), edge, Color32::from_black_alpha(108), Color32::TRANSPARENT, false);
     }
-    let last_start = shelves.as_ref().map_or_else(|| (model.games.len() - 1) / cols * cols,
-        |p| p.cells().iter().rposition(|c| c.col == 0).unwrap_or(0));
+    let last_start = plan.rows.last().map_or(0, |&(index, _)| index);
     let bottom = (last_start..model.games.len()).map(|i| tile(i).bottom())
         .fold(top, f32::max);
     (bottom, action)
@@ -3339,8 +3518,12 @@ impl RecentCalendarDay {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn local_recent_day(unix: u64) -> Option<RecentCalendarDay> {
+    local_recent_context(unix).map(|(day, _)| day)
+}
+
+#[cfg(target_os = "linux")]
+fn local_recent_context(unix: u64) -> Option<(RecentCalendarDay, i64)> {
     let unix = libc::time_t::try_from(unix).ok()?;
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
     // The OS applies the timezone and DST rule for this timestamp, not today's offset.
@@ -3355,11 +3538,12 @@ fn local_recent_day(unix: u64) -> Option<RecentCalendarDay> {
     {
         return None;
     }
-    Some(RecentCalendarDay { year, month: (local.tm_mon + 1) as u8, day: local.tm_mday as u8 })
+    let day = RecentCalendarDay { year, month: (local.tm_mon + 1) as u8, day: local.tm_mday as u8 };
+    Some((day, local.tm_gmtoff as i64))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn local_recent_day(_unix: u64) -> Option<RecentCalendarDay> {
+fn local_recent_context(_unix: u64) -> Option<(RecentCalendarDay, i64)> {
     // Other platforms use the established absolute UTC date format. A
     // relative label based on the wrong timezone is worse than an absolute date.
     None
@@ -7112,7 +7296,8 @@ mod tests {
             input.top -= offset;
             input.rt = true;
             let ids: Vec<_> = model.games.iter().map(|game| game.focus_id).collect();
-            let jump = trigger_page_target(&bp, &input, false, cols, stride, &ids).unwrap();
+            let jump = trigger_page_target(&bp, &input, false, cols, stride, &ids,
+                |id| ids.iter().position(|&known| known == id)).unwrap();
             assert_ne!(jump, picked.focus_id);
             let (_, action) = draw_inner(&mut bp, &mut child, input, &model);
             assert_eq!(action, None, "RT navigation cannot open either row");
@@ -7513,7 +7698,7 @@ mod tests {
                     let mut model = sample_model(tab);
                     model.games[0].focus_id = owner.unwrap();
                     let app = model.games[0].app_id;
-                    let card = Gap6PaintedCard { frame, focus: owner.unwrap(), app, rect: ui.clip_rect() };
+                    let card = Gap6PaintedCard { frame, focus: owner.unwrap(), app, index: 0, rect: ui.clip_rect() };
                     let footer = Gap6LibraryFooter::from_library(frame, &model, owner, Some(card), true).unwrap();
                     ui.data_mut(|d| d.insert_temp(key, footer));
                     assert_eq!(gap6_library_footer(ui, tab, owner).and_then(Gap6LibraryFooter::options),Some(app));
@@ -7589,7 +7774,7 @@ mod tests {
         let before = Some(focus);
         let other = Some(model.games[1].focus_id);
         let app = model.games[0].app_id;
-        let card = Gap6PaintedCard { frame, focus, app,
+        let card = Gap6PaintedCard { frame, focus, app, index: 0,
             rect: Rect::from_min_size(pos2(100.0, 120.0), vec2(160.0, 240.0)) };
         let project = |m: &LibraryModel, f, c, allow| Gap6LibraryFooter::from_library(frame, m, f, c, allow);
         let footer = project(&model, before, Some(card), true);
@@ -7866,6 +8051,109 @@ mod tests {
         }
     }
 
+    #[test]
+    fn w32_library_grid_plan_reuses_one_live_model_across_hot_frames() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let theme = Theme::default();
+        let metrics = compute_library_grid_metrics(view, 1.0);
+        let stride = metrics.card_h + metrics.row_gap;
+        let mut model = sample_model(LibraryTab::AllGames);
+        let sample = model.games[0].clone();
+        model.games = (1..=12_000).map(|i| LibraryCapsuleItem {
+            app_id: i, focus_id: Id::new(("w32-synthetic", i)), ..sample.clone()
+        }).collect();
+        let mut changed = model.clone();
+        changed.games.swap(0, 11_999);
+        changed.filter_scope = Some(FilterScope { owner: 8, visit: 2, epoch: 1 });
+        let model = std::sync::Arc::new(model);
+        let changed = std::sync::Arc::new(changed);
+        let ctx = egui::Context::default();
+        let mut anchor = None;
+        for turn in 0..122 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut input = base_draw_input(view, &theme);
+                let source = if turn < 120 { &model } else { &changed };
+                input.model_source = Some(source);
+                let s = if turn == 121 { 1.5 } else { 1.0 };
+                let plan = library_grid_plan(ui, false, &input, &metrics, source, None, false, None, None, stride, s);
+                if let Some(old) = anchor.as_ref() {
+                    assert_eq!(std::sync::Arc::ptr_eq(old, &plan), turn < 120);
+                }
+                assert_eq!(plan.ids[0], source.games[0].focus_id);
+                assert_eq!(plan.index_of(source.games[11_999].focus_id), Some(11_999));
+                anchor = Some(plan);
+            });
+        }
+    }
+
+    #[test]
+    fn w32_library_grid_sparse_ranges_match_dense_navigation() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let metrics = compute_library_grid_metrics(view, 1.0);
+        let cols = metrics.cols;
+        let stride = metrics.card_h + metrics.row_gap;
+        let date_h = recent_date_strip_height(metrics.card_w, metrics.row_gap);
+        let mut model = sample_model(LibraryTab::Installed);
+        let sample = model.games[0].clone();
+        for n in [0_usize, 8, 9, 12_000] {
+            model.games = (0..n).map(|i| LibraryCapsuleItem {
+                app_id: i as AppId + 1, focus_id: Id::new(("w32-range", i)), ..sample.clone()
+            }).collect();
+            for shelf in [None, Some(gap15::shelf_grid(&metrics, 1.0, false))] {
+                let plan = LibraryGridPlan::build(&model, cols, stride, shelf, false, None, None);
+                let last = n.checked_sub(1);
+                let focus_row = last.map(|i| i / cols);
+                let jump = n.checked_sub(2);
+                for top in [0.0, -2.25 * stride, -1000.0 * stride] {
+                    let rows = plan.registration_ranges(top, view, metrics.card_h, date_h, stride, focus_row, jump);
+                    let visit: Vec<_> = sparse_library_indices(rows).collect();
+                    let qualifies = |i: usize| {
+                        let row = i / cols;
+                        let y = top + plan.rows[row].1;
+                        let strip = if i % 2 == 0 { date_h } else { 0.0 };
+                        let near = (y + metrics.card_h) + strip + stride > view.top()
+                            && y - stride < view.bottom();
+                        near || row == 0 || Some(i) == jump
+                            || focus_row.is_some_and(|f| row.abs_diff(f) <= 1)
+                    };
+                    assert_eq!(visit.iter().copied().filter(|&i| qualifies(i)).collect::<Vec<_>>(),
+                        (0..n).filter(|&i| qualifies(i)).collect::<Vec<_>>());
+                    if n == 12_000 { assert!(visit.len() < 120, "visited {}", visit.len()); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w32_library_grid_shelf_clock_expiry_and_weak_identity_are_conservative() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let metrics = compute_library_grid_metrics(view, 1.0);
+        let shelf = gap15::shelf_grid(&metrics, 1.0, false);
+        let mut model = sample_model(LibraryTab::Installed);
+        for item in &mut model.games { item.last_played_unix = None; }
+        model.games[0].last_played_unix = Some(150);
+        let model = std::sync::Arc::new(model);
+        let stamp = LibraryGridStamp {
+            metrics, view, scale: 1.0_f32.to_bits(), pixels: 1.0_f32.to_bits(), shelf: Some(shelf_geometry(shelf)),
+            contrast: None, language: "en", calendar: Some((RecentCalendarDay { year: 2026, month: 12, day: 31 }, 0)),
+            tz: None, host_zone: None,
+        };
+        let plan = LibraryGridPlan::build(&model, metrics.cols, metrics.card_h + metrics.row_gap, Some(shelf), true,
+            stamp.calendar.map(|(day, _)| day), Some(100));
+        assert_eq!(plan.future_at, Some(150));
+        let cache = LibraryGridCache {
+            source: std::sync::Arc::downgrade(&model), stamp, built_at: Some(100), plan: std::sync::Arc::new(plan),
+        };
+        assert!(cache.matches(&model, &cache.stamp, Some(149)));
+        assert!(!cache.matches(&model, &cache.stamp, Some(150)));
+        assert!(!cache.matches(&model, &cache.stamp, Some(99)));
+        assert!(!cache.matches(&model, &cache.stamp, None));
+        let replacement = std::sync::Arc::new(model.as_ref().clone());
+        drop(model);
+        assert!(cache.source.upgrade().is_none());
+        assert!(!cache.matches(&replacement, &cache.stamp, Some(149)));
+    }
+
     fn base_draw_input(view: Rect, theme: &Theme) -> LibraryDrawInput<'_> {
         LibraryDrawInput {
             view,
@@ -7873,6 +8161,7 @@ mod tests {
             scale: 1.0,
             now: 2.0,
             wall_unix: None,
+            model_source: None,
             theme,
             create_program: None,
             x: false,

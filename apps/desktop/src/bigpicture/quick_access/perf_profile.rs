@@ -195,22 +195,27 @@ fn render_timing_notices(rows: &mut DrawerRows<'_>, notices: (bool, Option<(u32,
     }
 }
 
+// Use existing localized labels, keeping the possible overlap separate from
+// any current-launch readout. Even a loaded plugin is not a Vulkan frame.
+#[cfg(any(test, target_os = "linux"))]
+fn framegen_overlap_text(kind: PluginConflictKind, plugins: &str, lang: i18n::Lang) -> String {
+    let tr = |label| i18n::tr_for_language(lang, label);
+    let generation = tr("Frame generation");
+    let area = if kind == PluginConflictKind::FrameGenVsAuroraPerf {
+        format!("{generation} / {}", tr("Performance profile"))
+    } else {
+        generation.to_owned()
+    };
+    format!("{area}: {plugins}\n{}: {}", tr("Compatibility"), tr("Not confirmed"))
+}
+
 /// Format a localized, strictly read-only conflict/coexistence notice (`P10.08` / `A5`).
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn format_conflict_notice(notice: &PluginConflictNotice) -> String {
     let plugins = notice.plugins.join(" / ");
     match notice.kind {
-        PluginConflictKind::DualFrameGen => {
-            t!(
-                "Dual frame generation active: {plugins}. Avoid enabling both at once.",
-                plugins = plugins
-            )
-        }
-        PluginConflictKind::FrameGenVsAuroraPerf => {
-            t!(
-                "Frame generation active ({plugins}): Aurora scaling/tearing defers automatically on launch.",
-                plugins = plugins
-            )
+        PluginConflictKind::DualFrameGen | PluginConflictKind::FrameGenVsAuroraPerf => {
+            framegen_overlap_text(notice.kind, &plugins, i18n::language())
         }
         PluginConflictKind::PowerProfileOverlap => {
             t!(
@@ -233,6 +238,12 @@ fn npu_read_only_notice(plugins: &str, read_only: &str) -> String {
     format!("{plugins}: {read_only}\n/run/vela-npu/power/")
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn conflict_banner_text_width(width: f32, scale: f32) -> f32 {
+    // 4px stripe and two 12px insets.
+    (width - 28.0 * scale).max(40.0)
+}
+
 /// Render compact, non-focusable (D-pad safe) read-only conflict & coexistence
 /// callout cards in QAM (`QAM -> Performance`, `QAM -> Decky`, `Manage plugins`).
 #[cfg(target_os = "linux")]
@@ -245,7 +256,7 @@ pub(super) fn render_conflict_banners(rows: &mut DrawerRows<'_>, notices: &[Plug
     let pad_y = 8.0 * s;
     let bar_w = 4.0 * s;
     let text_x = rows.span.min + bar_w + pad_x;
-    let max_w = (rows.span.span() - bar_w - pad_x * 2.0).max(40.0);
+    let max_w = conflict_banner_text_width(rows.span.span(), s);
     let font = w::font_medium(15.5 * s);
     let painter = rows.ui.painter();
 
@@ -2552,12 +2563,14 @@ impl Panel {
         };
         frame.app._rt.spawn(async move {
             let (plugins, tweaks_active) = tokio::task::spawn_blocking(move || {
-                let mut plugins = super::decky::cached_active_plugin_names();
-                if plugins.is_empty() {
-                    plugins = super::decky::scan_local_plugin_names();
+                // The Decky cache may already contain a cold directory scan.
+                // Neither that nor names from the loader prove live generation.
+                let mut candidates = super::decky::cached_active_plugin_names();
+                if candidates.is_empty() {
+                    candidates = super::decky::scan_local_plugin_names();
                 }
                 let tweaks_active = read_armada_tweaks_active(tag.scope.app);
-                (plugins, tweaks_active)
+                (candidates, tweaks_active)
             })
             .await
             .unwrap_or_else(|_| (Vec::new(), false));
@@ -2572,11 +2585,11 @@ impl Panel {
         &self,
         profile: PerformanceProfile,
         launch_options: Option<&str>,
-        live_plugins: &[String],
+        decky_names: &[String],
     ) -> Vec<PluginConflictNotice> {
-        let active_plugins = if live_plugins.is_empty() { &self.cached_plugins } else { live_plugins };
+        let candidates = if decky_names.is_empty() { &self.cached_plugins } else { decky_names };
         evaluate_plugin_overlaps(&PluginOverlapInput {
-            active_plugins,
+            active_plugins: candidates,
             launch_options,
             env: None,
             profile,
@@ -3753,13 +3766,15 @@ impl Panel {
         });
         #[cfg(target_os = "linux")]
         if !isolated {
-            let live_plugins = super::decky::cached_active_plugin_names();
-            let launch_options = rows.ui.ctx().data(|d| {
+            let decky_names = super::decky::cached_active_plugin_names();
+            let saved = active_app.and_then(|app| rows.ui.ctx().data(|d| {
                 d.get_temp::<(Option<AppId>, Option<String>)>(egui::Id::unique(ACTIVE_LAUNCH_OPTIONS_CTX_KEY))
-                    .and_then(|(cached_app, opts)| (cached_app == active_app).then_some(opts))
+                    .and_then(|(cached_app, opts)| (cached_app == Some(app)).then_some(opts))
                     .flatten()
-            });
-            let notices = self.conflict_notices(final_profile, launch_options.as_deref(), &live_plugins);
+            }));
+            let options = saved.as_deref().or_else(|| active_app
+                .and_then(|app| f.app.local.steam_launch_options.get(&app).map(String::as_str)));
+            let notices = self.conflict_notices(final_profile, options, &decky_names);
             render_conflict_banners(rows, &notices);
         }
         if !isolated && let Some(app) = f.app.state.playing.filter(|id| Some(*id) == active_app) {
@@ -3772,7 +3787,9 @@ impl Panel {
             let raw = saved.as_deref().or_else(|| f.app.local.steam_launch_options.get(&app).map(String::as_str)).unwrap_or("");
             let effect = super::framegen_status::configured_pipeline(raw);
             if effect != super::framegen_status::ConfiguredPipeline::None {
-                rows.note(t!("Game launch options request frame generation or upscaling; output FPS is not measured."));
+                if !show_advanced {
+                    rows.note(&pipeline_request_note(raw));
+                }
                 if let Some(sample) = rows.ui.ctx().data(|d| {
                     d.get_temp::<super::framegen_status::TimingSample>(egui::Id::unique(
                         super::framegen_status::TIMING_SAMPLE_KEY,
@@ -3835,6 +3852,11 @@ impl Panel {
     }
 }
 
+fn pipeline_request_note(raw: &str) -> String {
+    let intent = super::framegen_status::game_pipeline_intent(raw);
+    format!("{}: {}", t!("Per-game pipeline request"), intent.label())
+}
+
 fn scaling_launch_notes(filter: ScalingFilter, options: Option<&str>) -> Vec<String> {
     use client::perf_profile::{ScalingLaunchRoute as Route, scaling_launch_route_for_options};
     let route = scaling_launch_route_for_options(filter, options);
@@ -3842,7 +3864,11 @@ fn scaling_launch_notes(filter: ScalingFilter, options: Option<&str>) -> Vec<Str
     match route {
         Route::NearestUnavailable => notes.push(format!("{} · {}: {}",
             t!("Scaling filter"), primary_filter_label(filter), t!("Unavailable"))),
-        Route::FrameGeneration => notes.push(t!("Game launch options request frame generation or upscaling; output FPS is not measured.").into()),
+        Route::FrameGeneration => {
+            if let Some(raw) = options {
+                notes.push(pipeline_request_note(raw));
+            }
+        }
         Route::ExternalScaler => notes.push(format!("{} · {}: {}",
             t!("Launch options"), t!("Scaling filter"), t!("Unavailable"))),
         Route::IntegerRequest => notes.push(format!("{} · {}", t!("Integer scaling filter"), t!("Launch options"))),
@@ -7248,6 +7274,48 @@ mod tests {
             }
         });
         out.textures_delta.clear(); // No renderer consumes this test frame.
+    }
+
+    #[test]
+    fn w32_framegen_bilingual_possible_overlap_wraps_in_short_qam() {
+        use i18n::{Lang, tr_for_language};
+
+        let plugins = "LSFG-VK + SGSR with a long plugin compatibility name / Vela";
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for lang in [Lang::English, Lang::SimplifiedChinese] {
+                let message = framegen_overlap_text(PluginConflictKind::FrameGenVsAuroraPerf, plugins, lang);
+                let unknown = tr_for_language(lang, "Not confirmed");
+                assert!(message.ends_with(unknown));
+                assert!(message.contains(plugins));
+                assert!(!message.contains("active"));
+                assert!(!message.contains("defers automatically"));
+                for s in [1.0, 1.25, 1.42, 1.5] {
+                    let width = conflict_banner_text_width(252.0, s);
+                    let galley = ui.painter().layout(message.clone(), egui::FontId::proportional(15.5 * s),
+                        egui::Color32::WHITE, width);
+                    assert!(galley.rows.len() >= 2);
+                    assert!(galley.size().x <= width + 1.0);
+                    assert!(galley.size().y + 16.0 * s < 240.0);
+                }
+            }
+        });
+        out.textures_delta.clear();
+        let request = scaling_launch_notes(ScalingFilter::Fsr, Some("ENABLE_LSFG_VK=1 %command%"));
+        assert!(request.iter().any(|note| note.starts_with(t!("Per-game pipeline request"))));
+        assert!(request.iter().all(|note| !note.contains(t!("Not measured"))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w32_framegen_empty_loader_cache_never_promotes_old_names_to_live() {
+        use client::perf_profile::PluginConflictSeverity::Info;
+        let panel = Panel { cached_plugins: vec!["LSFG-VK".to_owned()], ..Default::default() };
+        let profile = PerformanceProfile { fps_limit: FpsLimit::Fps60, ..Default::default() };
+        let notices = panel.conflict_notices(profile, None, &[]);
+        assert_eq!(notices.len(), 1);
+        assert_eq!((notices[0].kind, notices[0].severity), (PluginConflictKind::FrameGenVsAuroraPerf, Info));
+        assert!(panel.conflict_notices(profile, None, &["Other plugin".to_owned()]).is_empty());
     }
 
     #[test]
