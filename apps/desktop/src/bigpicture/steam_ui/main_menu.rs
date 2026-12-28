@@ -26,7 +26,7 @@ use super::{chrome, primitives};
 pub(crate) use super::main_menu_row_paint::compute_main_menu_width;
 use super::main_menu_row_paint::{
     LAUNCHER_BACKDROP_BLUR_CSS_PX, MenuPane, launcher_exposed_backdrop_rect,
-    paint_launcher_dark_tint, paint_main_menu_bottom_shadow, paint_main_menu_row_face,
+    paint_launcher_dark_tint, paint_main_menu_bottom_shadow, paint_main_menu_row_face, running_control_row_height,
 };
 #[cfg(test)]
 use super::main_menu_row_paint::{menu_label_top, menu_trailing_inset};
@@ -817,22 +817,25 @@ pub(crate) fn draw_with_shortcut(
         + divider_h
         + if has_running { row_h + divider_h } else { 0.0 };
     let center_h = idle_grid.map_or(viewport.height(), |g| g.center_height);
-    let top_offset = ((center_h - content_h) * 0.5 + idle_grid.map_or(0.0, |g| 2.2 * g.unit)).max(0.0);
+    let top_offset = ((center_h - content_h) * 0.5 + idle_grid.map_or(0.0, |g| 2.2 * g.unit))
+        .max(0.0).min((viewport.height()-content_h).max(0.0));
+    let left_content_h=content_h+top_offset;
     // Clamp before painting as well as after input. On a pane/scale change,
     // the previous extent can otherwise paint an empty last row for one frame.
-    let controls = model.running_game.as_ref().filter(|_| running_panel).map(|running| {
-        let rows = build_running_game_rows(running);
-        let height = 2.0 * pad_y + rows.len() as f32 * row_h
-            + rows.len().saturating_sub(1) as f32 * row_gap;
-        (rows, height)
-    }).or_else(|| {
-        (running_panel && !local_rows.is_empty()).then(|| {
-            let height = 2.0 * pad_y + local_rows.len() as f32 * row_h
-                + local_rows.len().saturating_sub(1) as f32 * row_gap;
-            (local_rows.clone(), height)
-        })
-    });
-    let height = controls.as_ref().map_or(content_h, |(_, h)| *h);
+    let controls = model.running_game.as_ref().filter(|_| running_panel).map(build_running_game_rows)
+        .or_else(||(running_panel&&!local_rows.is_empty()).then(||local_rows.clone()))
+        .map(|rows|{
+            // Measure once at maximum focus scale; every later row uses the
+            // same stable rectangle for paint, focus, scrolling and admission.
+            let rows:Vec<_>=rows.into_iter().map(|row|{
+                let h=running_control_row_height(ui.painter(),right_width,s,&row.label,row_h,viewport.height());
+                (row,h)
+            }).collect();
+            let height=2.0*pad_y+rows.iter().map(|(_,h)|*h).sum::<f32>()
+                +rows.len().saturating_sub(1) as f32*row_gap;
+            (rows,height)
+        });
+    let height = controls.as_ref().map_or(left_content_h, |(_, h)| *h);
     let drag_pane = if running_panel {
         Rect::from_min_max(viewport.right_top(), panel.max)
     } else {
@@ -863,6 +866,13 @@ pub(crate) fn draw_with_shortcut(
         right_pane: running_panel,
         in_game_drawer: is_ingame_drawer,
     };
+    // Scope continuity is sufficient for non-activating semantic focus return,
+    // even when a changed content height just clamped the old scroll. Action
+    // admission still requires the stronger quiet+identical full rectangle.
+    let restore_recording_parent=selection.stamp.is_some_and(|before|{
+        now.frame.checked_sub(before.frame)==Some(1)&&(MenuPresentation{frame:now.frame,..before})==now
+    })&&focus.current.is_some_and(|old|selection.previous.iter().any(|r|r.id==old&&matches!(r.target,
+        MainMenuTarget::SaveRecentRecording(..)|MainMenuTarget::RecordingMedia(_))));
     let mut admission = selection.observe(now, quiet);
     let mut y = viewport.top() + top_offset + pad_y
         - if running_panel { 0.0 } else { scroll_pos };
@@ -927,15 +937,29 @@ pub(crate) fn draw_with_shortcut(
         right_ui.painter().vline(right.left(), right.y_range(), egui::Stroke::new(1.0, SpPalette::GREYNEUTRAL_8));
         let anchor = header_y.min(right.bottom() - height + pad_y).max(right.top() + pad_y);
         let mut y = anchor - scroll_pos;
-        for row in &rows {
-            let rect = Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), row_h));
+        for (row,h) in &rows {
+            let rect = Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), *h));
             if paint_menu_row(&right_ui, Some(&mut *focus), row, MenuPane::RunningControls, rect, clip, s, active, None,
                 model.running_game.as_ref().map(|game| game.app_id), Some(&mut admission)) {
                 record_menu_target(&mut activated,&mut ambiguous,row.target);
             }
-            y += row_h + row_gap;
+            y += *h + row_gap;
         }
-        let first = rows[0].id;
+        let first = rows[0].0.id;
+        // If a mutable replay ticket or media receipt vanished, retain the
+        // parent Recording control rather than nearest unrelated/destructive
+        // action. Only a previous fully presented row from this exact menu
+        // identity can authorize this non-activating focus restoration.
+        let recording=main_menu_item_id("running-recording");
+        if restore_recording_parent && focus.current.is_some_and(|id|!focus.exists(id))
+            && focus.exists(recording)
+        {
+            focus.take_press();
+            focus.current=Some(recording);
+            focus.by_pointer=false;
+            focus.moved=true;
+            activated=None;
+        }
         focus.end(&[first], first);
         primitives::sp_scroll_fades(
             right_ui.painter(), right, scroll_pos, height, SpPalette::GREYNEUTRAL_2, s,
@@ -956,12 +980,12 @@ pub(crate) fn draw_with_shortcut(
             focus.end(&[running_shortcut_item_id(running.identity), home], home);
         } else { focus.end(&[home], home); }
         primitives::sp_scroll_fades(
-            body_ui.painter(), viewport, scroll_pos, content_h, SpPalette::GREYNEUTRAL_2, s,
+            body_ui.painter(), viewport, scroll_pos, left_content_h, SpPalette::GREYNEUTRAL_2, s,
         );
         if idle_grid.is_some() && body_clip.is_positive() {
             paint_main_menu_bottom_shadow(body_ui.painter(), body_clip, s);
         }
-        menu::scroll_body(&body_ui, focus, scroll, viewport, content_h, stick_delta, active);
+        menu::scroll_body(&body_ui, focus, scroll, viewport, left_content_h, stick_delta, active);
     }
 
     let dismissed = dismissed_outside && !drag_blocked;
@@ -1005,6 +1029,72 @@ mod tests {
         running.in_game = true;
         assert_eq!(build_running_shortcut_rows(&running).len(), 1);
         assert_eq!(build_running_shortcut_rows(&running)[0].target, MainMenuTarget::ResumeShortcut(a));
+    }
+
+    #[test]
+    fn w45_running_control_long_text_uses_bounded_measured_focus_height_and_scroll() {
+        let ctx=egui::Context::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(560.0,260.0));
+        let s=1.5;
+        let base=paint::row_height(SpMetrics::MAIN_MENU_ITEM_HEIGHT,s);
+        let long="Game Recording: recording output could not be verified because the permitted sample interval ended. ".repeat(4);
+        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            let width=190.0;
+            let h=running_control_row_height(ui.painter(),width,s,&long,base,160.0);
+            assert!(h>base&&h<=160.0);
+            assert_eq!(running_control_row_height(ui.painter(),420.0,s,"Exit game",base,160.0),base);
+            let tiny=running_control_row_height(ui.painter(),width,s,&long,base,base+2.0);
+            assert!(tiny>=base&&tiny<=base+2.0);
+            let r=Rect::from_min_size(pos2(245.0,10.0),vec2(width,h));
+            let row=MainMenuRow{id:main_menu_item_id("running-recording"),icon:icons::CAMERA,label:long.clone(),
+                end_mark:"",active_route:false,danger:false,target:MainMenuTarget::GameRecording(42)};
+            let mut focus=Focus::default();
+            focus.current=Some(row.id);
+            focus.begin_drawer(ui,None,false,|_|false,true);
+            paint_menu_row(ui,Some(&mut focus),&row,MenuPane::RunningControls,r,screen,s,true,None,Some(42),None);
+            assert_eq!(focus.focused().unwrap().0,r);
+            let mut scroll=Scroller::default();
+            let total=base+h+base+24.0*s;
+            let clip=Rect::from_min_size(screen.min,vec2(screen.width(),h));
+            scroll.reveal(base,base+h,clip.height(),10.0);
+            scroll.clamp(total,clip.height());
+            assert!(scroll.target>=base-0.01);
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w45_expired_replay_row_returns_to_recording_parent_without_dispatch() {
+        let ctx=egui::Context::default();
+        let mut model=sample_idle_model(MainMenuRoute::Home);
+        let launch=(101,42,12);
+        let ticket=std::time::Instant::now();
+        model.running_game=Some(MainMenuRunningGame{app_id:42,name:"Synthetic".into(),icon_uri:None,in_game:true,
+            notes_available:false,recording_available:true,recording:Some(RunningRecording{launch,
+                sealed_ticket:Some(ticket),savable_ms:Some(3000),recent:None}),can_switch_windows:false});
+        let replay=main_menu_item_id("running-save-replay").with((launch,ticket));
+        let recording=main_menu_item_id("running-recording");
+        let scope=MainMenuScope{owner:101,login:7,playing_revision:12,page:8};
+        let mut focus=Focus::default();focus.current=Some(replay);
+        let mut scroll=Scroller::default();let mut selection=MainMenuSelection::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
+        let frame=|model:&MainMenuModel,focus:&mut Focus,scroll:&mut Scroller,selection:&mut MainMenuSelection,
+            screen:Rect,s:f32,press:bool|{
+            let mut act=None;
+            ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                focus.begin_drawer(ui,None,press,|_|false,true);
+                act=draw(focus,scroll,selection,scope,ui,screen,s,1.0,0.0,false,true,true,true,model,None).0;
+            }).textures_delta.clear();
+            act
+        };
+        assert_eq!(frame(&model,&mut focus,&mut scroll,&mut selection,screen,1.0,false),None);
+        assert_eq!(focus.current,Some(replay));
+        let running=model.running_game.as_mut().unwrap();
+        running.recording.as_mut().unwrap().sealed_ticket=None;
+        running.recording.as_mut().unwrap().savable_ms=None;
+        let compact=Rect::from_min_size(Pos2::ZERO,vec2(580.0,300.0));
+        assert_eq!(frame(&model,&mut focus,&mut scroll,&mut selection,compact,1.5,true),None);
+        assert_eq!(focus.current,Some(recording));
+        assert!(!focus.exists(replay));
     }
 
     #[test]

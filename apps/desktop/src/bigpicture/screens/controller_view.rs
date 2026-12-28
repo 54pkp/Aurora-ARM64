@@ -94,6 +94,7 @@ pub(in crate::bigpicture) struct ViewState {
     active: Option<ActiveView>,
     assets: Option<Assets>,
     closed_in_frame: Option<u64>,
+    closed_context: Option<Context>,
     return_to: Option<AppId>,
 }
 
@@ -226,6 +227,7 @@ fn close(bp: &mut BigPicture) -> bool {
     let Some(view) = state.active.take() else { return false };
     state.generation = state.generation.wrapping_add(1);
     state.closed_in_frame = Some(view.context.cumulative_frame_nr());
+    state.closed_context = Some(view.context.clone());
     if bp.page() == Page::Controller(view.origin.visit.game) {
         let game = view.origin.visit.game;
         bp.settings.layout_view.return_to = Some(game);
@@ -248,6 +250,14 @@ pub(in crate::bigpicture) fn invalidate(bp: &mut BigPicture) {
 pub(in crate::bigpicture) fn handle_direct_back(bp: &mut BigPicture) -> bool {
     if !matches!(bp.page(), Page::Controller(_)) || !owner_is_foreground(bp) {
         return false;
+    }
+    let state = &bp.settings.layout_view;
+    // A captured B and the direct host Back may both reach this route.
+    // Consume that duplicate just as on the adjacent template preview.
+    if state.active.as_ref().is_some_and(|view| view.phase_frame == view.context.cumulative_frame_nr())
+        || state.closed_context.as_ref().is_some_and(|ctx| state.closed_in_frame == Some(ctx.cumulative_frame_nr()))
+    {
+        return true;
     }
     close(bp)
 }
@@ -289,16 +299,16 @@ pub(in crate::bigpicture) fn capture(
     if !is_open(bp) {
         return false;
     }
-    if ctx.input(|input| input.key_pressed(egui::Key::Escape))
+    if bp.settings.layout_view.active.as_ref()
+        .is_some_and(|view| view.phase_frame == ctx.cumulative_frame_nr())
+    {
+        // No settled registration exists yet. Even a late B in a second
+        // normalized batch belongs to the retired surface/group.
+        presses.clear();
+    } else if ctx.input(|input| input.key_pressed(egui::Key::Escape))
         || presses.iter().any(|&(press, _)| press == Press::B)
     {
         close(bp);
-        presses.clear();
-    } else if bp.settings.layout_view.active.as_ref()
-        .is_some_and(|view| view.phase_frame == ctx.cumulative_frame_nr())
-    {
-        // There is no settled registration for this surface/group yet.
-        // A late second normalized batch cannot reach either page.
         presses.clear();
     } else {
         let lb = presses.iter().any(|(press, _)| *press == Press::Lb);
@@ -614,8 +624,9 @@ mod tests {
             let view = bp.settings.layout_view.active.as_ref().unwrap();
             assert_eq!(view.selection.group, 1);
             assert_eq!(bp.focus.current, Some(view.scope.group_button(true)));
-            let mut stale = vec![(Press::Lb, false), (Press::A, false)];
+            let mut stale = vec![(Press::Lb, false), (Press::A, false), (Press::B, false)];
             assert!(capture(&mut bp, ui.ctx(), &mut stale, true) && stale.is_empty());
+            assert!(handle_direct_back(&mut bp));
             assert_eq!(bp.settings.layout_view.active.as_ref().unwrap().selection.group, 1);
         });
         selected.textures_delta.clear();
@@ -675,6 +686,7 @@ mod tests {
                     assert!(batch.is_empty());
                     assert!(!is_open(&bp));
                     assert!(transition_frame(&bp, &ctx));
+                    assert!(handle_direct_back(&mut bp));
                     assert_eq!(bp.page(), Page::Controller(42));
                     assert_eq!(draw_active(&mut bp, ui, Some(&origin), &BindingChoice::Auto, 20.0, 14.0, 860.0, 1.0), Some(0.0));
                 },
@@ -690,7 +702,11 @@ mod tests {
 
         let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
         virtual_open(&ctx, &mut bp, &origin, &BindingChoice::Auto);
-        bp.back(3.0); // Existing launcher Back route, independent of the batch.
+        let mut back = ctx.run_ui(RawInput { screen_rect: Some(screen()), ..Default::default() }, |_| {
+            bp.back(3.0); // Existing launcher Back route, independent new frame.
+            bp.back(3.0); // Duplicate direct edge cannot escape the returned page.
+        });
+        back.textures_delta.clear();
         assert!(!is_open(&bp));
         assert_eq!(bp.page(), Page::Controller(42));
     }

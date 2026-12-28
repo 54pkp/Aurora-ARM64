@@ -3,6 +3,100 @@ use client::FamilyToggles;
 use i18n::t;
 use std::collections::BTreeMap;
 
+use crate::bigpicture::{GameRecordingPolicy, system::recording::RecordingMode};
+
+/// One persisted policy observation drives the chooser and the effective mode.
+/// Neither the choice nor the effective mode grants capture permission.
+pub(in crate::bigpicture) struct RecordingPreferenceReadout {
+    pub effective: RecordingMode,
+    pub selected: Option<usize>,
+    pub editable: bool,
+}
+
+pub(in crate::bigpicture) fn recording_preference_readout(
+    master: RecordingMode,
+    policy: Result<GameRecordingPolicy, &'static str>,
+) -> RecordingPreferenceReadout {
+    let selected = policy.ok().and_then(|value| {
+        GameRecordingPolicy::OPTIONS.iter().position(|&choice| choice == value)
+    });
+    RecordingPreferenceReadout {
+        effective: policy.map_or(RecordingMode::Off, |choice| choice.resolve(master)),
+        selected,
+        editable: master != RecordingMode::Off && selected.is_some(),
+    }
+}
+
+/// Lay out both status and action captions before sizing their shared card.
+/// No one-line ellipsis: a long description receives more vertical space.
+pub(in crate::bigpicture) fn recording_wrapped_galley(
+    painter: &egui::Painter, text: &str, font: egui::FontId, width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(), font, egui::Color32::PLACEHOLDER, width.max(1.0),
+    );
+    job.wrap.break_anywhere = true;
+    painter.layout_job(job)
+}
+
+#[cfg(test)]
+mod w45_recording_preferences {
+    use super::*;
+    use GameRecordingPolicy as P;
+    use RecordingMode as M;
+
+    #[test]
+    fn w45_recording_preference_reloads_and_never_overrides_master_off() {
+        let mut stored = BTreeMap::from([(42u32, P::Disabled), (43, P::RequestBackground), (44, P::RequestManual)]);
+        let decode = |values: &BTreeMap<u32, P>| serde_json::from_str::<BTreeMap<u32, P>>(
+            &serde_json::to_string(values).unwrap(),
+        ).unwrap();
+
+        let reloaded = decode(&stored);
+        let read = |id| Ok(reloaded.get(&id).copied().unwrap_or_default());
+        for (id, selected, resolved) in [(41, 0, M::Manual), (42, 1, M::Off),
+            (43, 3, M::Background), (44, 2, M::Manual)]
+        {
+            let active = recording_preference_readout(M::Manual, read(id));
+            assert_eq!(active.selected, Some(selected));
+            assert_eq!(active.effective, resolved);
+            assert!(active.editable);
+            let hard_off = recording_preference_readout(M::Off, read(id));
+            assert_eq!(hard_off.selected, Some(selected));
+            assert_eq!(hard_off.effective, M::Off);
+            assert!(!hard_off.editable);
+        }
+
+        // This is the persisted shape used when returning to Use Global.
+        stored.remove(&43);
+        let reloaded = decode(&stored);
+        let inherited = recording_preference_readout(M::Manual, Ok(reloaded.get(&43).copied().unwrap_or_default()));
+        assert_eq!(inherited.selected, Some(0));
+        assert_eq!(inherited.effective, M::Manual);
+        let corrupt = recording_preference_readout(M::Background, Err("fixture"));
+        assert_eq!(corrupt.effective, M::Off);
+        assert_eq!(corrupt.selected, None);
+        assert!(!corrupt.editable);
+    }
+
+    #[test]
+    fn w45_recording_long_failure_wraps_at_150_percent() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let font = egui::FontId::proportional(12.0 * 1.5);
+            let width = 216.0;
+            let layout = recording_wrapped_galley(&painter,
+                "The previous capture was not saved. Free space on the recording drive before trying again.",
+                font.clone(), width);
+            let line = recording_wrapped_galley(&painter, "Off", font, width);
+            assert!(layout.size().y > line.size().y);
+            assert!(layout.size().x <= width + 1.0);
+            assert!(!layout.elided);
+        });
+    }
+}
+
 pub(in crate::bigpicture) const PROPERTY_INPUT_FAMILIES: [client::ControllerFamily; 4] = [
     client::ControllerFamily::Xbox,
     client::ControllerFamily::PlayStation,

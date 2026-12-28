@@ -101,7 +101,10 @@ pub(crate) fn overview_layout(view: Rect, top: f32, s: f32) -> OverviewLayout {
         .clamp(580.0 * s, 800.0 * s)
         .min((view.width() - 32.0 * s).max(1.0));
     let left = view.center().x - width * 0.5;
-    let current = Rect::from_min_size(pos2(left, top + 50.0 * s), vec2(width, 56.0 * s));
+    // A 100% overview help target needs 44 points even when the reference
+    // 30 CSS face is smaller. Reserve its space before the chooser.
+    let current_top=(50.0*s).max(14.0*s+(30.0*s).max(paint::MIN_HIT_TARGET_PX));
+    let current = Rect::from_min_size(pos2(left, top + current_top), vec2(width, 56.0 * s));
     // sp_button expands the painted rectangle to the input floor on both axes.
     // Leave one point between hits if that expansion is larger than the normal gap.
     let hit_growth = |length: f32| (paint::MIN_HIT_TARGET_PX - length).max(0.0) * 0.5;
@@ -261,6 +264,69 @@ pub(crate) fn paint_overview_notes(
     }
 }
 
+// One measured wrapped label serves both the layout extent and its painted
+// cell. No truncation or invented suffix may distinguish two real sets.
+pub(super) fn controller_label_galley(
+    p:&Painter, label:&str, font:egui::FontId, ink:Color32, width:f32, align:Align2,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job=egui::text::LayoutJob::simple(label.to_owned(),font,ink,width.max(1.0));
+    job.halign=align.x();
+    job.wrap.break_anywhere=true;
+    p.layout_job(job)
+}
+
+pub(super) fn paint_controller_label(
+    p:&Painter, rect:Rect, label:&str, font:egui::FontId, ink:Color32, align:Align2,
+) {
+    if !rect.is_finite() || !rect.is_positive(){return;}
+    let p=p.with_clip_rect(p.clip_rect().intersect(rect));
+    let galley=controller_label_galley(&p,label,font.clone(),ink,rect.width(),align);
+    let anchor=match align.x(){
+        egui::Align::Min=>rect.left_center(),
+        egui::Align::Max=>rect.right_center(),
+        egui::Align::Center=>rect.center(),
+    };
+    if galley.size().y<=rect.height()+0.05 {
+        paint::line_galley(&p,anchor,align,label,galley,ink);
+    } else {
+        // Fixed-size controls not participating in a measured row still keep
+        // their ink inside the owned rectangle rather than painting a neighbor.
+        paint::line(&p,anchor,align,label,font,ink,rect.width());
+    }
+}
+
+fn current_text_span(rect:Rect,s:f32,caret:bool)->(f32,f32) {
+    let pad=(24.0*s).min(rect.width()*0.1);
+    let mut left=rect.left()+pad;
+    let mut right=rect.right()-pad;
+    if rect.width()>=160.0*s{
+        left+=44.0*s;
+        if caret{right-=24.0*s;}
+    }
+    (left,right.max(left+1.0))
+}
+
+/// Use the actual measured layout name before publishing its chooser hit
+/// and toolbar/quick-settings offsets. Ordinary reference rows stay fixed.
+pub(super) fn overview_layout_named(
+    p:&Painter,view:Rect,top:f32,s:f32,caption:&str,name:&str,caret:bool,
+)->OverviewLayout {
+    let mut layout=overview_layout(view,top,s);
+    let (left,right)=current_text_span(layout.current,s,caret);
+    let caption_g=controller_label_galley(p,caption,w::font(12.0*s),Color32::WHITE,right-left,Align2::LEFT_CENTER);
+    let name_g=controller_label_galley(p,name,w::font(16.0*s),Color32::WHITE,right-left,Align2::LEFT_CENTER);
+    if caption_g.rows.len()>1 || name_g.rows.len()>1{
+        let height=(caption_g.size().y+name_g.size().y+14.0*s).max(layout.current.height());
+        let delta=height-layout.current.height();
+        layout.current.max.y+=delta;
+        for rect in [&mut layout.edit,&mut layout.inspect,&mut layout.settings]{
+            *rect=rect.translate(vec2(0.0,delta));
+        }
+        layout.top_h+=delta;
+    }
+    layout
+}
+
 /// A measured, centered row of action-set pills. Extra rows, if required
 /// by long labels or a narrow viewport, advance the same content extent.
 pub(super) struct ActionSetLayout {
@@ -278,6 +344,11 @@ pub(super) fn action_set_layout(
         let text = p.layout_no_wrap((*label).to_owned(), w::font_bold(12.0 * s), Color32::WHITE);
         (text.size().x + 32.0 * s).clamp(floor, cap)
     }).collect();
+    let heights:Vec<_>=labels.iter().zip(&widths).map(|(label,&w)|{
+        let measured=controller_label_galley(p,label,w::font_bold(12.0*s),Color32::WHITE,
+            (w-12.0*s).max(1.0),Align2::CENTER_CENTER);
+        height.max(measured.size().y+8.0*s)
+    }).collect();
     let mut cells = Vec::with_capacity(widths.len());
     let mut first = 0;
     let mut y = 0.0;
@@ -289,13 +360,14 @@ pub(super) fn action_set_layout(
             row_w += gap + next;
             end += 1;
         }
+        let row_h=heights[first..end].iter().copied().fold(height,f32::max);
         let mut x = left + ((width - row_w) / 2.0).max(0.0);
         for &w in &widths[first..end] {
-            cells.push(Rect::from_min_size(pos2(x, y), vec2(w, height)));
+            cells.push(Rect::from_min_size(pos2(x, y), vec2(w, row_h)));
             x += w + gap;
         }
         first = end;
-        y += height + gap;
+        y += row_h + gap;
     }
     ActionSetLayout { cells, height: (y - gap).max(0.0) }
 }
@@ -343,6 +415,17 @@ pub(crate) fn paint_current_layout_labels(
         }
     }
     let width = (right - left).max(1.0);
+    let caption_g=controller_label_galley(p,caption,w::font(12.0*s),secondary,width,Align2::LEFT_CENTER);
+    let name_g=controller_label_galley(p,layout_name,w::font(16.0*s),primary,width,Align2::LEFT_CENTER);
+    if caption_g.rows.len()>1 || name_g.rows.len()>1 {
+        let total=caption_g.size().y+name_g.size().y+3.0*s;
+        let y=rect.center().y-total*0.5;
+        let caption_rect=Rect::from_min_size(pos2(left,y),vec2(width,caption_g.size().y));
+        let name_rect=Rect::from_min_size(pos2(left,caption_rect.bottom()+3.0*s),vec2(width,name_g.size().y));
+        paint_controller_label(p,caption_rect.intersect(rect),caption,w::font(12.0*s),secondary,Align2::LEFT_CENTER);
+        paint_controller_label(p,name_rect.intersect(rect),layout_name,w::font(16.0*s),primary,Align2::LEFT_CENTER);
+        return;
+    }
     paint::line(
         p,
         pos2(left, rect.center().y - 10.0 * s),

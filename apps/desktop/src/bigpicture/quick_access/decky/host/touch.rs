@@ -85,6 +85,26 @@ pub(super) struct WheelWitness {
     position: Pos2,
 }
 
+fn pointer_sample(event: &Event) -> Option<Option<Pos2>> {
+    match *event {
+        Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => Some(Some(pos)),
+        Event::PointerGone | Event::Touch { phase: TouchPhase::Cancel, .. } => Some(None),
+        _ => None,
+    }
+}
+
+/// A smooth delta may include multiple raw samples. Its final pointer is not
+/// an origin witness if the pointer was subsequently moved into this target.
+fn wheel_samples_stay_at(events: &[Event], first: usize, final_pos: Pos2, prior_pos: Option<Pos2>) -> bool {
+    let mut after = events[first + 1..].iter().filter_map(pointer_sample);
+    let Some(next) = after.next() else {
+        // No later positional event can have changed the final point.
+        return true;
+    };
+    let before = events[..first].iter().rev().find_map(pointer_sample).unwrap_or(prior_pos);
+    before == Some(final_pos) && next == Some(final_pos) && after.all(|pos| pos == Some(final_pos))
+}
+
 pub(super) fn collect(
     contact: &mut Option<Contact>,
     wheel: &mut Option<WheelWitness>,
@@ -110,9 +130,12 @@ pub(super) fn collect(
     let pixel = |pos| hit.page_pixel(pos);
     let scroll = input.smooth_scroll_delta.y;
     let live_delta = scroll.is_finite() && scroll.abs() > 0.1;
-    let raw_sample = input.events.iter().rposition(|event| matches!(event,
+    // egui 0.37 WheelState may fold raw X into the vertical smooth delta
+    // (vertical_scroll_modifier, ALT by default). The first potential
+    // contributor, not the first Y sample, owns the complete aggregate.
+    let raw_sample = input.events.iter().position(|event| matches!(event,
         Event::MouseWheel { phase: TouchPhase::Move, delta, .. }
-            if delta.y.is_finite() && delta.y != 0.0
+            if delta.x.is_finite() && delta.y.is_finite() && (delta.x != 0.0 || delta.y != 0.0)
     ));
     let point = input.pointer.latest_pos().and_then(|pos| pixel(pos).map(|p| (pos, p)));
     let near_contact = contact.is_some() || input.events.iter().any(|event| matches!(event,
@@ -121,27 +144,23 @@ pub(super) fn collect(
     if (live_delta || raw_sample.is_some()) && (point.is_some() || near_contact) {
         // A wheel sample and a release cannot authorize different DOM
         // positions in one pass, including UP then PointerGone.
+        let prior_wheel = previous_wheel.filter(|w| {
+            w.frame.checked_add(1) == Some(frame) && w.surface == surface
+        });
+        let prior_pos = contact.map(|c| c.last_pos).or(prior_wheel.map(|w| w.position));
         out.cancel(contact);
         out.tap = Some(false);
         if let Some((position, p)) = point
             && live_delta && scale.is_finite() && scale > 0.0
         {
             let witnessed = if let Some(at) = raw_sample {
-                !input.events[at + 1..].iter().any(|event| match event {
-                    Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => *pos != position,
-                    Event::PointerGone => true,
-                    _ => false,
-                })
+                wheel_samples_stay_at(&input.events, at, position, prior_pos)
             } else {
                 // egui's smoothing tail has no routing identity. Never
                 // transfer it after a hidden pass, clip change or pointer move.
-                previous_wheel.is_some_and(|w| {
-                    w.frame.checked_add(1) == Some(frame) && w.surface == surface && w.position == position
-                        && !input.events.iter().any(|event| match event {
-                            Event::PointerMoved(pos) | Event::PointerButton { pos, .. } => *pos != position,
-                            Event::PointerGone => true,
-                            _ => false,
-                        })
+                prior_wheel.is_some_and(|w| {
+                    w.position == position
+                        && input.events.iter().filter_map(pointer_sample).all(|p| p == Some(position))
                 })
             };
             if witnessed {
@@ -350,6 +369,80 @@ mod tests {
         assert!(step(10, covered_here, vec![wheel_event(10.)], 10.).wheel.is_none());
         let tap = step(11, surface, vec![button(pos.x, pos.y, true), button(pos.x, pos.y, false)], 0.);
         assert_eq!(tap.tap, Some(true));
+    }
+
+    #[test]
+    fn wheel_batch_does_not_follow_a_later_pointer_into_another_column() {
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = Context::default();
+            let rect = Rect::from_min_size(pos2(28., 44.), vec2(320., 380.) * scale);
+            let to_panel = |x, y| rect.min + vec2(x, y) * scale;
+            let surface = Surface {
+                rect,
+                clip: rect.shrink(8. * scale),
+                cover: None,
+                size: [320, 380],
+                scale,
+            };
+            let a = to_panel(60.25, 240.25);
+            let b = to_panel(241.25, 240.25);
+            let outside = to_panel(4.25, 240.25);
+            let mut contact = None;
+            let mut wheel = None;
+            let mut step = |frame, events, delta| {
+                let mut out = Batch::default();
+                let raw = RawInput { events, screen_rect: Some(rect.expand(30.)), ..Default::default() };
+                ctx.run_ui(raw, |ui| {
+                    ui.ctx().input_mut(|i| i.smooth_scroll_delta = vec2(0., delta * scale));
+                    out = ui.input(|i| collect(&mut contact, &mut wheel, frame, i, surface));
+                }).textures_delta.clear();
+                out
+            };
+
+            // This point was under the clipped native margin when the raw
+            // sample arrived; a later move over the texture cannot adopt it.
+            let entry = step(1, vec![Event::PointerMoved(outside), wheel_event(12.),
+                Event::PointerMoved(b)], 12.);
+            assert!(entry.wheel.is_none(), "scale={scale}");
+            assert_eq!(entry.tap, Some(false));
+
+            // Moving from a valid left column after sampling does not scroll
+            // the right column; mixed samples also cannot be routed as one.
+            assert!(step(2, vec![Event::PointerMoved(a), wheel_event(12.),
+                Event::PointerMoved(b)], 12.).wheel.is_none());
+            assert!(step(3, vec![Event::PointerMoved(a), wheel_event(12.),
+                Event::PointerMoved(b), wheel_event(12.)], 24.).wheel.is_none());
+            assert!(step(4, vec![], 6.).wheel.is_none());
+
+            // A fresh sample with the same point before and after, followed
+            // by the normal same-view smoothing tail, remains usable.
+            let good = step(5, vec![Event::PointerMoved(b), wheel_event(12.),
+                Event::PointerMoved(b)], 12.);
+            let (p,delta)=good.wheel.unwrap();
+            assert_eq!(p,[241,240]);
+            assert!((delta+12.).abs()<0.001);
+            let (p,delta)=step(6,vec![],6.).wheel.unwrap();
+            assert_eq!(p,[241,240]);
+            assert!((delta+6.).abs()<0.001);
+
+            // A raw horizontal sample can become vertical through egui's
+            // ALT modifier. If it arrived in the left column, none of the
+            // coalesced smooth Y amount may adopt the later right column.
+            let mut alt_x=wheel_event(0.);
+            if let Event::MouseWheel { delta,modifiers,.. }=&mut alt_x {
+                *delta=vec2(12.,0.);
+                modifiers.alt=true;
+            }
+            let mixed=step(7,vec![Event::PointerMoved(a),alt_x.clone(),
+                Event::PointerMoved(b),wheel_event(12.)],24.);
+            assert!(mixed.wheel.is_none(),"scale={scale}");
+            assert_eq!(mixed.tap,Some(false));
+            // The same horizontal origin transformed to vertical is legal
+            // when it stayed at the current actual painted target.
+            let (p,delta)=step(8,vec![Event::PointerMoved(b),alt_x],12.).wheel.unwrap();
+            assert_eq!(p,[241,240]);
+            assert!((delta+12.).abs()<0.001);
+        }
     }
 
     #[test]
