@@ -2359,20 +2359,33 @@ mod tests {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     fn w122_set_compat_tool_rpc_actual_private_scope_rejects_other_app_and_stale_seed() {
-        use std::{ffi::OsStr, fs, os::unix::fs::PermissionsExt as _, path::Path};
+        use std::{
+            ffi::OsStr, fs, io::Write as _,
+            os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
+            path::{Path, PathBuf},
+        };
         const CHILD: &str = "AURORA_TEST_W122_COMPAT_RPC";
         const FILTER: &str = "w122_set_compat_tool_rpc_actual_private_scope_rejects_other_app_and_stale_seed";
         const APP: u32 = 4_000_000_123;
         let Some(path) = std::env::var_os(CHILD) else {
             // Isolate the OnceLock and ALL config paths in a fresh test process.
             let root = tempfile::Builder::new().prefix("agy-qa-w122-").tempdir_in("/tmp").unwrap();
-            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            // Keep discovery/config and the strict private Cloud seed root
+            // disjoint, matching the admitted W124 fixture contract.
+            let home = tempfile::Builder::new().prefix("aurora-w122-compat-home-").tempdir_in("/tmp").unwrap();
+            for path in [root.path(), home.path()] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
             let out = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([FILTER, "--test-threads=1", "--nocapture"])
                 .env_clear()
                 .env(CHILD, root.path())
-                .env("HOME", root.path())
-                .env("XDG_CONFIG_HOME", root.path())
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path())
+                .env("XDG_DATA_HOME", home.path().join("fixture-data"))
+                // The Cloud scope rejects even an empty STEAM_ROOT override.
+                // Use the real default HOME resolver and no inherited env.
+                .env("TMPDIR", home.path())
                 .env("AURORA_ODIN_SESSION", "1")
                 .env("AURORA_QA_STATE_FILE", root.path().join("state.json"))
                 .env("AURORA_PERSISTENCE_PATH", root.path().join("qa-app.ron"))
@@ -2385,12 +2398,62 @@ mod tests {
         assert_eq!(root.parent(), Some(Path::new("/tmp")));
         assert!(root.file_name().unwrap().to_str().unwrap().starts_with("agy-qa-w122-"));
         assert_eq!(root.canonicalize().unwrap(), root);
+        assert_eq!(root.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        let home = PathBuf::from(std::env::var_os("HOME").expect("isolated fixture HOME"));
+        assert_ne!(home.as_path(), root);
+        assert_eq!(home.parent(), Some(Path::new("/tmp")));
+        assert!(home.file_name().unwrap().to_str().unwrap().starts_with("aurora-w122-compat-home-"));
+        assert_eq!(home.canonicalize().unwrap(), home);
+        assert_eq!(home.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::env::var_os("XDG_CONFIG_HOME").as_deref(), Some(home.as_os_str()));
+        assert_eq!(std::env::var_os("XDG_DATA_HOME").as_deref(), Some(home.join("fixture-data").as_os_str()));
+        assert_eq!(std::env::temp_dir(), home);
+        assert!(std::env::var_os("STEAM_ROOT").is_none());
         assert!(fs::read_dir(root).unwrap().next().is_none(), "fixture must be fresh");
+        assert!(fs::read_dir(&home).unwrap().next().is_none(), "fixture HOME must be fresh");
         // The old ordinary path is an in-memory pin, not a durable file edit.
-        // Verify the actual ProjectDirs candidate is inside our fresh fixture.
+        // Verify the actual ProjectDirs candidate is inside the isolated HOME.
         let dirs = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").unwrap();
         let config = dirs.config_dir();
-        assert!(config.starts_with(root) && !config.exists());
+        assert!(config.starts_with(&home) && !config.exists() && !config.starts_with(root));
+
+        // The mock RPC catalog alone cannot grant a named private ARM64
+        // preference. Register an inert, non-executable ELF header specimen
+        // through the same real discovery/attestation path as W121/W124.
+        let steam = home.join(".local/share/Steam");
+        let compat = steam.join("compatibilitytools.d");
+        let tool = compat.join("Fixture-Proton");
+        let mut dirs = fs::DirBuilder::new();
+        dirs.mode(0o700).recursive(true);
+        dirs.create(steam.join("steamapps/common")).unwrap();
+        dirs.create(&tool).unwrap();
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(tool.join("compatibilitytool.vdf")).unwrap().write_all(
+                br#""compatibilitytools" { "compat_tools" { "Fixture-Proton" { "install_path" "." } } }"#,
+            ).unwrap();
+        let mut elf = [0u8; 120]; // ELF64 header and one bounded program-header slot, no instructions.
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let payload = tool.join("proton");
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(&payload).unwrap().write_all(&elf).unwrap();
+        assert_eq!(payload.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(local::find_steam_root().as_deref(), Some(steam.as_path()));
+        let entries = local::compat::compat_tools_in(&steam, [compat]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Fixture-Proton");
+        assert_eq!(entries[0].dir.canonicalize().unwrap(), tool);
+        assert_eq!(entries[0].commandline().unwrap().0.canonicalize().unwrap(), payload);
+        let discovered = client::runtime_config::discovered_tools();
+        let eligible = client::runtime_config::named_compat_tool_eligibility(&discovered, "Fixture-Proton", true).unwrap();
+        assert_eq!(eligible.name, "Fixture-Proton");
+        assert!(eligible.arm64 && std::env::var_os("STEAM_ROOT").is_none());
         let rpc = |app, name| w122_compat_rpc(app, name, false, false, client::try_set_app_proton);
         assert_eq!(rpc(APP, "fixture-proton").unwrap()["tool_name"], "Fixture-Proton");
         assert_eq!(client::app_protons().get(&APP).map(String::as_str), Some("Fixture-Proton"));
@@ -2401,8 +2464,6 @@ mod tests {
         let cloud = root.join("cloud");
         fs::create_dir(&cloud).unwrap();
         fs::set_permissions(&cloud, fs::Permissions::from_mode(0o700)).unwrap();
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
         let mut seed = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&ron).unwrap();
         seed.write_all(b"()").unwrap();
         drop(seed);
