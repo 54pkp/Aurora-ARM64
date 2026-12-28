@@ -1685,6 +1685,85 @@ struct QamPresetFrameScope {
     viewport: egui::ViewportId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QamInputScope {
+    preset: QamPresetFrameScope,
+    login: u64,
+    game_instance: u64,
+    logged_in: bool,
+    drawer: u64,
+    visit: u64,
+    native_drawer: bool,
+    steam_skin: bool,
+}
+
+// A queued input must not authorize a replacement game, account, or cover.
+// The new owner must paint a separate neutral frame before accepting input.
+struct QamPresentedGate<K> {
+    scope: Option<K>,
+    last_frame: u64,
+    ready_frame: Option<u64>,
+    spent_frame: Option<u64>,
+}
+
+impl<K> Default for QamPresentedGate<K> {
+    fn default() -> Self {
+        Self { scope: None, last_frame: 0, ready_frame: None, spent_frame: None }
+    }
+}
+
+impl<K: PartialEq> QamPresentedGate<K> {
+    fn observe(&mut self, scope: Option<K>, frame: u64) -> bool {
+        if scope.is_none() || self.scope != scope || frame < self.last_frame
+            || frame > self.last_frame.saturating_add(1)
+        {
+            *self = Self { scope, last_frame: frame, ..Self::default() };
+            return false;
+        }
+        self.last_frame = frame;
+        self.ready_frame.is_some_and(|ready| frame > ready)
+            && self.spent_frame != Some(frame)
+    }
+
+    fn presented(&mut self, frame: u64, visible: bool, neutral: bool) -> bool {
+        if visible && neutral && self.scope.is_some()
+            && self.last_frame == frame && self.ready_frame.is_none()
+            && self.spent_frame != Some(frame)
+        {
+            self.ready_frame = Some(frame);
+            return true;
+        }
+        false
+    }
+
+    fn spend(&mut self, frame: u64) {
+        self.spent_frame = Some(frame);
+        self.ready_frame = None;
+    }
+}
+
+#[test]
+fn w36_qam_presented_gate_rejects_old_owner_cover_and_same_frame_repeat() {
+    let mut gate = QamPresentedGate::default();
+    assert!(!gate.observe(Some(1_u64), 10));
+    assert!(!gate.presented(10, true, false)); // held/released pointer
+    assert!(!gate.observe(Some(1), 11));
+    assert!(gate.presented(11, true, true));
+    assert!(!gate.observe(Some(1), 11)); // extra pass is not a later frame
+    assert!(gate.observe(Some(1), 12));
+    gate.spend(12);
+    assert!(!gate.observe(Some(1), 12));
+    assert!(!gate.observe(Some(2), 13)); // replacement game/login/action
+    assert!(gate.presented(13, true, true));
+    assert!(gate.observe(Some(2), 14));
+    assert!(!gate.observe(None, 15)); // cover or otherwise inert
+    assert!(!gate.observe(Some(2), 16));
+    assert!(!gate.presented(16, false, true));
+    assert!(!gate.observe(Some(2), 17));
+    assert!(gate.presented(17, true, true));
+    assert!(!gate.observe(Some(2), 20)); // missed frames cannot arm it
+}
+
 /// Identity of the actual accepting QAM layer, not the launcher root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct QamFooterScope {
@@ -1727,6 +1806,7 @@ pub struct QuickAccess {
     tab_motion: QamTabMotion,
     rail_icon_tweens: [Option<QamRailIconTween>; STEAM_RAIL_TABS.len()],
     body_input_gate: QamBodyInputGate,
+    scoped_input: QamPresentedGate<QamInputScope>,
     pending_sound: Option<Cue>,
     friend_cache: FriendRowsCache,
     voice_gesture: QamVoiceGesture,
@@ -1845,6 +1925,7 @@ impl QuickAccess {
             tab_motion: QamTabMotion::default(),
             rail_icon_tweens: [None; STEAM_RAIL_TABS.len()],
             body_input_gate: QamBodyInputGate::default(),
+            scoped_input: QamPresentedGate::default(),
             pending_sound: None,
             friend_cache: FriendRowsCache::default(),
             voice_gesture: QamVoiceGesture::default(),
@@ -1942,6 +2023,7 @@ impl QuickAccess {
         self.tab_motion = QamTabMotion::default();
         self.rail_icon_tweens.fill(None);
         self.body_input_gate = QamBodyInputGate::default();
+        self.scoped_input = QamPresentedGate::default();
         self.closing.get_or_insert(now);
         self.pending = PendingInput::default();
         self.stop.0 = None;
@@ -3859,6 +3941,7 @@ pub(super) fn show_with_native_paint(
         let labels = super::system::armada_power::ArmadaPowerProfile::ALL
             .map(|preset| preset.label(i18n::language()));
         if drawer.paint_preset_frame(ui, screen, s, labels) {
+            drawer.scoped_input = QamPresentedGate::default();
             bp.quick_access = Some(drawer);
             return None;
         }
@@ -3894,6 +3977,25 @@ pub(super) fn show_with_native_paint(
         if !bp.in_game() { drawer.system_focus(focused); }
         active && !drawer.pending.cancelled_output && drawer.controls.ready(ui.ctx())
     } else { active };
+    let (scope_login, scope_game_instance) = f.app.qam_identity_epochs();
+    let source_active = active && bp.active && native_qam_uncovered(bp, ui.ctx())
+        && !f.app.exiting && !ui.ctx().will_discard();
+    let input_scope = source_active.then_some(QamInputScope {
+        preset: preset_scope,
+        login: scope_login,
+        game_instance: scope_game_instance,
+        logged_in: f.app.state.phase == client::state::Phase::LoggedIn
+            && !f.app.login.cancelling && f.app.login.signing_in.is_none(),
+        drawer: drawer.instance,
+        visit: drawer.visit,
+        native_drawer: drawer_surface,
+        steam_skin,
+    });
+    let input_frame = ui.ctx().cumulative_frame_nr();
+    // Keep the existing non-Odin renderer and compatibility input paths.
+    let native_odin = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+    let scoped_input_active = !native_odin || drawer.scoped_input.observe(input_scope, input_frame);
+    let active = active && scoped_input_active;
     let span = if steam_skin {
         qam::panel_paint::qam_content_span(content_pane, s)
     } else {
@@ -3920,9 +4022,25 @@ pub(super) fn show_with_native_paint(
     let active = active && !input.recording_back;
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     if input.recording_back { ui.ctx().request_repaint(); }
-    if body_input_blocked {
+    if body_input_blocked || !scoped_input_active {
         input.suppress_body_actions();
     }
+    // The Press tuple's bool identifies the keyboard source, not repeat.
+    // Suppress repeated raw confirm keys without suppressing navigation.
+    let (repeat_confirm, fresh_confirm) = ui.input(|i| {
+        let mut repeated = false;
+        let mut fresh = false;
+        for event in &i.raw.events {
+            if let egui::Event::Key { key: egui::Key::Enter | egui::Key::Space,
+                pressed: true, repeat, .. } = event
+            {
+                repeated |= *repeat;
+                fresh |= !*repeat;
+            }
+        }
+        (repeated, fresh)
+    });
+    if native_odin && repeat_confirm && !fresh_confirm { input.press = false; }
     if input.preset_back {
         ui.ctx().request_repaint();
     }
@@ -4122,7 +4240,7 @@ pub(super) fn show_with_native_paint(
     let manual_scroll = input.stick != 0.0 || wheel_in_body;
     let mut pending_row_reveal = None;
     let mut revealed_row_focused = false;
-    let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked);
+    let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked || !scoped_input_active);
     let mut close = header_close;
     let mut voice_origin = None;
     if pinned {
@@ -4590,7 +4708,11 @@ pub(super) fn show_with_native_paint(
     };
     #[cfg(not(target_os = "linux"))]
     let fallback_focus: Option<Id> = None;
-    let initial_assigned = if did_reveal {
+    let initial_assigned = if !scoped_input_active && prev_focus.is_some() {
+        // The inert owner-transition paint cannot discard the former logical
+        // focus. Revalidate it on the next accepting paint against real rows.
+        false
+    } else if did_reveal {
         // The old row can scroll out before the next usable row is fully
         // visible. Preserve its logical identity, not a fallback rail/mixer.
         false
@@ -4675,6 +4797,23 @@ pub(super) fn show_with_native_paint(
     }
     if !bp.active {
         return None;
+    }
+    if !scoped_input_active {
+        let (neutral, released) = ui.input(|i| (
+            !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released(),
+            i.pointer.any_released(),
+        ));
+        let visible = source_active && !close && !animating && ui.is_visible() && ui.opacity() >= 0.99
+            && body_clip.is_positive() && body_clip.is_finite() && body_ui.is_rect_visible(body_clip)
+            && bp.page_focus_epoch == preset_scope.page_epoch && native_qam_uncovered(bp, ui.ctx())
+            && f.app.qam_identity_epochs() == (scope_login, scope_game_instance)
+            && f.app.state.steam_id == preset_scope.owner && f.app.state.launch_epoch == preset_scope.launch_epoch
+            && f.app.state.playing == preset_scope.playing && f.app.state.playing_revision == preset_scope.revision
+            && current_wake_epoch() == preset_scope.wake_epoch
+            && !drawer.preset_owns_input() && !ui.ctx().will_discard();
+        if drawer.scoped_input.presented(input_frame, visible, neutral) || visible && released {
+            ui.ctx().request_repaint();
+        }
     }
     if body_input_blocked {
         // This paint itself was inert. Release only for a subsequent input
@@ -8845,8 +8984,51 @@ fn draw_qam_replay_help(rows: &mut DrawerRows<'_>, steam_skin: bool) {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QamRecordingButtonKey {
+    session: QamRecordingSession,
+    target: Option<RecordingScope>,
+    action: super::RecordingUiAction,
+    review_flags: (bool, bool, bool),
+    drawer: u64,
+    visit: u64,
+    page: u64,
+    viewport: egui::ViewportId,
+    rect: [u32; 4],
+}
+
+#[test]
+fn w36_qam_recording_action_cannot_rebind_same_toggle_row() {
+    use super::RecordingUiAction::{Review, Revoke};
+    let mut key = QamRecordingButtonKey {
+        session: ((1, 2, 3), 4),
+        target: Some(RecordingScope { account: 1, app_id: 2, session: 3, output: "test".into() }),
+        action: Review, review_flags: (false, false, false), drawer: 1, visit: 1,
+        page: 1, viewport: egui::ViewportId::ROOT, rect: [1, 2, 3, 4],
+    };
+    let mut gate = QamPresentedGate::default();
+    assert!(!gate.observe(Some(key.clone()), 1));
+    assert!(gate.presented(1, true, true));
+    assert!(gate.observe(Some(key.clone()), 2));
+    key.action = Revoke;
+    assert!(!gate.observe(Some(key.clone()), 2)); // same row and frame, new meaning
+    assert!(!gate.presented(2, true, false)); // old touch/confirm still active
+    assert!(!gate.observe(Some(key.clone()), 3));
+    assert!(gate.presented(3, true, true));
+    assert!(gate.observe(Some(key.clone()), 4));
+    gate.spend(4);
+    assert!(!gate.presented(4, true, true));
+    assert!(!gate.observe(Some(key.clone()), 4));
+    key.target.as_mut().unwrap().session = 99;
+    assert!(!gate.observe(Some(key), 5)); // new capture scope is not the old one
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct SteamQamRecording {
+    toggle: QamPresentedGate<QamRecordingButtonKey>,
+    cancel: QamPresentedGate<QamRecordingButtonKey>,
+    confirm: QamPresentedGate<QamRecordingButtonKey>,
     review: Option<SteamQamRecordingReview>,
     notice: Option<(RecordingScope, u64, Option<crate::app::client_lifecycle::RecentRecordingState>, &'static str)>,
     manual: QamManualUi,
@@ -8857,6 +9039,9 @@ impl SteamQamRecording {
     fn cancel_review(&mut self, app: &mut crate::app::SteamApp) {
         self.review = None;
         self.manual.clear_input();
+        self.toggle = QamPresentedGate::default();
+        self.cancel = QamPresentedGate::default();
+        self.confirm = QamPresentedGate::default();
         if app.recording_ui.is_reviewing(crate::app::client_lifecycle::RecordingSurface::QuickAccess) {
             app.recording_ui.cancel_unconfirmed();
         }
@@ -8923,11 +9108,42 @@ impl SteamQamRecording {
         let ready_to_confirm = self.review.as_ref().is_some_and(|review| {
             target.as_ref().is_some_and(|scope| review.current(scope, page_epoch, frame, now))
         });
-        fn draw(rows: &mut DrawerRows<'_>, key: &'static str, icon: &str, title: &str, detail: &str, eligible: bool) -> bool {
+        let button_key = |action| session.map(|session| QamRecordingButtonKey {
+            session, target: target.clone(), action,
+            review_flags: (control.reviewing, control.awaiting_return, control.review_elsewhere),
+            drawer, visit, page: page_epoch, viewport: ctx.viewport_id(), rect: [0; 4],
+        });
+        fn draw(rows: &mut DrawerRows<'_>, key: &'static str, icon: &str, title: &str, detail: &str,
+            eligible: bool, gate: &mut QamPresentedGate<QamRecordingButtonKey>,
+            mut intent: Option<QamRecordingButtonKey>) -> bool
+        {
             let rect = steam_qam_field_rect(rows, 48.0);
             let full = rail::visible_whole_row(rect, rows.clip, rows.ui.clip_rect(), false).is_some();
-            quick_settings::draw_recording_button(rows.ui, rows.focus, rect, rows.clip, rows.s, rows.place,
-                key, icon, title, detail, eligible && full)
+            let ctx = rows.ui.ctx().clone();
+            let frame = ctx.cumulative_frame_nr();
+            let visible = eligible && full && rows.ui.is_enabled() && rows.ui.is_visible()
+                && !ctx.will_discard();
+            if let Some(intent) = &mut intent {
+                intent.rect = [rect.left(), rect.top(), rect.right(), rect.bottom()].map(f32::to_bits);
+            }
+            let armed = gate.observe(if visible { intent } else { None }, frame);
+            // Retain row ID/focus and consume clicks without transferring them.
+            let pressed = quick_settings::draw_recording_button(rows.ui, rows.focus, rect, rows.clip,
+                rows.s, rows.place, key, icon, title, detail, eligible && full);
+            if pressed && armed {
+                gate.spend(frame);
+                return true;
+            }
+            let (neutral, released) = rows.ui.input(|i| (
+                !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released(),
+                i.pointer.any_released(),
+            ));
+            if gate.presented(frame, visible, neutral && !pressed)
+                || visible && !armed && (released || pressed)
+            {
+                ctx.request_repaint();
+            }
+            false
         }
 
         rows.separator();
@@ -8944,14 +9160,21 @@ impl SteamQamRecording {
                 rows.note(t!("Record only this game, without audio"));
                 if let Some(name) = control.app_id.and_then(|id| f.app.state.app_name(id)) { rows.note(name); }
             }
-            let cancelled = draw(rows, "recording-cancel", icons::X, t!("Cancel"), "", eligible);
+            self.toggle = QamPresentedGate::default();
+            let cancelled = draw(rows, "recording-cancel", icons::X, t!("Cancel"), "", eligible,
+                &mut self.cancel, button_key(RecordingUiAction::Cancel));
             let confirmed = control.reviewing && draw(rows, "recording-confirm", icons::CHECK,
                 t!("Allow video recording for this game"), "", eligible && ready_to_confirm
                     && readback.is_some_and(|ready| ready.is_ok())
-                    && matches!(&control.state, Some(RecordingState::Idle)) && !cancelled);
+                    && matches!(&control.state, Some(RecordingState::Idle)) && !cancelled,
+                &mut self.confirm, button_key(RecordingUiAction::Confirm));
+            if !control.reviewing { self.confirm = QamPresentedGate::default(); }
             if cancelled { intent = Some(RecordingUiAction::Cancel); }
             else if confirmed { intent = Some(RecordingUiAction::Confirm); }
         } else if let Some(manual) = manual_current.as_ref() {
+            self.toggle = QamPresentedGate::default();
+            self.cancel = QamPresentedGate::default();
+            self.confirm = QamPresentedGate::default();
             rows.note(manual_text(ManualText::Stopped));
             if let Some(name) = f.app.state.app_name(manual.scope.app_id) { rows.note(name); }
             if let Some(reason) = self.manual.error { rows.note(i18n::tr(reason)); }
@@ -8987,10 +9210,14 @@ impl SteamQamRecording {
             let badge = if recording {
                 format!("{} · {}:{:02}", t!("Recording active"), control.elapsed / 60, control.elapsed % 60)
             } else { String::new() };
+            self.cancel = QamPresentedGate::default();
+            self.confirm = QamPresentedGate::default();
+            let action = if control.can_revoke { RecordingUiAction::Revoke } else { RecordingUiAction::Review };
             let pressed = draw(rows, "recording-toggle", icon, label, &badge, eligible &&
-                (control.can_revoke || control.can_review && unavailable.is_none()));
+                (control.can_revoke || control.can_review && unavailable.is_none()),
+                &mut self.toggle, button_key(action));
             if pressed {
-                intent = Some(if control.can_revoke { RecordingUiAction::Revoke } else { RecordingUiAction::Review });
+                intent = Some(action);
             }
         }
         if manual_current.is_none() {
