@@ -677,8 +677,10 @@ mod receipts {
                 panic!("expected cancellation followed only by a diagnostic");
             };
             assert!(msg.contains(hint) && msg.contains(other_hint), "{msg}");
-            if let Some(code) = code {
+            if let ExitEvidence::Code(code) = evidence {
                 assert!(msg.contains(&format!("exit code {code}")));
+            } else if evidence == ExitEvidence::NoVerifiedWindow {
+                assert!(msg.contains("code 0"));
             }
         }
     }

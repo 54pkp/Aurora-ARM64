@@ -7,7 +7,7 @@
 //! under `$XDG_DATA_HOME/aurora/recordings/`. Never reads or mutates any Steam
 //! directory or VDF file.
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[path = "recording_screencopy.rs"]
 mod screencopy;
 
@@ -456,6 +456,7 @@ enum Capture {
     External(std::process::Child),
     #[cfg(test)]
     FrozenFixture, // synthetic closed file, no capture/device/process
+    #[cfg(target_arch = "aarch64")]
     Native(screencopy::Capture),
 }
 
@@ -464,19 +465,33 @@ impl Capture {
     fn running(&mut self) -> bool {
         match self {
             Self::External(child) => matches!(wait_through_interrupt(|| child.try_wait()), Ok(None)),
+            #[cfg(target_arch = "aarch64")]
             Self::Native(worker) => worker.running(),
             #[cfg(test)] Self::FrozenFixture=>true,
         }
     }
     fn ready(&self) -> bool {
-        match self { Self::External(_) => true, Self::Native(capture) => capture.ready(), #[cfg(test)] Self::FrozenFixture=>true }
+        match self {
+            Self::External(_) => true,
+            #[cfg(target_arch = "aarch64")]
+            Self::Native(capture) => capture.ready(),
+            #[cfg(test)]
+            Self::FrozenFixture => true,
+        }
     }
     fn audio_expected(&self) -> bool {
-        match self { Self::External(_) => false, Self::Native(capture) => capture.audio_expected(), #[cfg(test)] Self::FrozenFixture=>false }
+        match self {
+            Self::External(_) => false,
+            #[cfg(target_arch = "aarch64")]
+            Self::Native(capture) => capture.audio_expected(),
+            #[cfg(test)]
+            Self::FrozenFixture => false,
+        }
     }
     fn finish(&mut self) -> bool {
         match self {
             Self::External(child) => stop_child_gracefully(child),
+            #[cfg(target_arch = "aarch64")]
             Self::Native(worker) => worker.finish(),
             #[cfg(test)] Self::FrozenFixture=>true,
         }
@@ -816,8 +831,10 @@ fn detect_backends_sync() -> BackendCaps {
     #[cfg(target_os = "linux")]
     {
         let ffmpeg=find_executable_in_path("ffmpeg");
+        #[cfg(target_arch = "aarch64")]
         let sway=std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v|!v.is_empty())
             && std::env::var_os("SWAYSOCK").is_some_and(|v|!v.is_empty());
+        #[cfg(target_arch = "aarch64")]
         if sway && let Some(bin)=ffmpeg.as_ref()
             && let Some(encoder)=screencopy::probe_encoder(bin){
             return BackendCaps{recorder:Some(RecorderBackend::NativeGameCaptureFfmpeg{
@@ -3310,7 +3327,15 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         let stage=work.path().join("tail.mp4");
         let offset=format!("{:.3}",offset as f64/1000.0);let duration=format!("{:.3}",length as f64/1000.0);
         let export_encoder=if encoder==VideoEncoder::V4l2{
-            screencopy::probe_software_encoder(ffmpeg).ok_or("No independent software encoder for replay")?
+            #[cfg(target_arch = "aarch64")]
+            {
+                screencopy::probe_software_encoder(ffmpeg)
+                    .ok_or("No independent software encoder for replay")?
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                return Err("No independent software encoder for replay");
+            }
         }else{encoder};
         // Avoid competing for the sole native hardware encoder; explicit failure
         // is preferable to interrupting capture or restarting to save a clip.
@@ -3600,7 +3625,7 @@ pub(crate) fn media_command(bin: &Path) -> std::process::Command {
     cmd
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn spawn_linux_ring_recorder(recorder:&RecorderBackend,quality:RecordingQuality,ledger:Arc<ReplayLedger>,grant:CaptureGrant)
 ->Result<Vec<Capture>,&'static str>{
     if !grant.valid(){return Err("Current recording authorization expired");}
@@ -3610,7 +3635,7 @@ fn spawn_linux_ring_recorder(recorder:&RecorderBackend,quality:RecordingQuality,
         .map(|h|vec![Capture::Native(h)]).map_err(|_|unavailable_reason())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn spawn_linux_recorder(
     recorder:&RecorderBackend,output:&Path,quality:RecordingQuality,grant:CaptureGrant,
 )->Result<Capture,&'static str>{
@@ -3621,6 +3646,27 @@ fn spawn_linux_recorder(
     screencopy::Capture::start_pending(ffmpeg,*encoder,quality,
         screencopy::Target::Manual(output.to_owned()),grant)
         .map(Capture::Native).map_err(|_|unavailable_reason())
+}
+
+// Non-ARM Linux still supports local trim, but has no managed game source.
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+fn spawn_linux_ring_recorder(
+    _recorder: &RecorderBackend,
+    _quality: RecordingQuality,
+    _ledger: Arc<ReplayLedger>,
+    _grant: CaptureGrant,
+) -> Result<Vec<Capture>, &'static str> {
+    Err(unavailable_reason())
+}
+
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+fn spawn_linux_recorder(
+    _recorder: &RecorderBackend,
+    _output: &Path,
+    _quality: RecordingQuality,
+    _grant: CaptureGrant,
+) -> Result<Capture, &'static str> {
+    Err(unavailable_reason())
 }
 
 #[cfg(any(test, target_os = "linux"))]

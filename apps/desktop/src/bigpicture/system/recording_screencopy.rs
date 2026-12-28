@@ -202,7 +202,15 @@ fn input_current(game:&GameStream,grant:&CaptureGrant,stop:&AtomicBool,pts:u64)-
 
 #[derive(Clone, Copy)]
 struct VerifiedCodec { encode:VideoEncoder, hardware_decode:bool }
-fn target_roundtrip(path:&Path,spec:Spec,dir:&Path,grant:&CaptureGrant,stop:&AtomicBool,until:Instant)->Result<VerifiedCodec>{
+fn target_roundtrip(
+    path: &Path,
+    spec: Spec,
+    dir: &Path,
+    grant: &CaptureGrant,
+    stop: &AtomicBool,
+    until: Instant,
+    quality: RecordingQuality,
+) -> Result<VerifiedCodec> {
     let available=encoders(path).ok_or_else(||io::Error::other("FFmpeg video encoders unavailable"))?;
     let attempt=|encoder:VideoEncoder, hard:bool|->Result<bool>{
         check(stop,until)?;
@@ -213,13 +221,7 @@ fn target_roundtrip(path:&Path,spec:Spec,dir:&Path,grant:&CaptureGrant,stop:&Ato
         let temp=tempfile::Builder::new().prefix(".codec-").tempdir_in(dir)?;
         let output=temp.path().join("roundtrip.mkv");
         let mut cmd=media_command(path);
-        cmd.args(["-hide_banner","-v","error","-xerror","-nostdin","-n","-copyts","-f","matroska",
-            "-i","pipe:0","-frames:v","3","-an","-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2",
-            "-c:v",encoder.name(),"-pix_fmt","yuv420p","-fps_mode","vfr","-enc_time_base","1:1000","-bf","0"]);
-        match encoder {
-            VideoEncoder::X264=>{cmd.args(["-preset","ultrafast"]);},
-            _=>{cmd.args(["-b:v","8000k"]);},
-        }
+        cmd.args(probe_encode_args(encoder, quality));
         let mut child=cmd.arg(&output).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         let mut input=child.stdin.take().ok_or_else(||io::Error::other("codec probe input unavailable"))?;
         let fd=input.as_raw_fd();
@@ -320,26 +322,52 @@ fn relative_pts(origin:u64,pts:u64,previous:Option<u64>)->Result<u64>{
     if origin==0||previous.is_some_and(|p|ms<=p){return Err(io::Error::other("packet timestamp did not advance"));}
     Ok(ms)
 }
+// Probe with the exact video settings we will use for authorized live recording.
+fn video_encoding_args(encoder: VideoEncoder, quality: RecordingQuality) -> Vec<std::ffi::OsString> {
+    // Snapshot rows already describe game presentation, not wl_output transform.
+    let mut args: Vec<_> = [
+        "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", encoder.name(), "-pix_fmt", "yuv420p",
+        "-fps_mode", "vfr", "-enc_time_base", "1:1000", "-bf", "0",
+    ].into_iter().map(std::ffi::OsString::from).collect();
+    match encoder {
+        VideoEncoder::X264 => args.extend(
+            ["-preset", "ultrafast", "-tune", "zerolatency", "-crf", quality.crf()]
+                .into_iter().map(std::ffi::OsString::from),
+        ),
+        _ => {
+            args.push("-b:v".into());
+            args.push(format!("{}k", quality.bitrate_kbps()).into());
+        }
+    }
+    args
+}
+
+fn probe_encode_args(encoder: VideoEncoder, quality: RecordingQuality) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<_> = [
+        "-hide_banner", "-v", "error", "-xerror", "-nostdin", "-n", "-copyts", "-f", "matroska",
+        "-i", "pipe:0", "-frames:v", "3", "-an",
+    ].into_iter().map(std::ffi::OsString::from).collect();
+    args.extend(video_encoding_args(encoder, quality));
+    args
+}
+
 fn ffmpeg_args(spec:Spec,encoder:VideoEncoder,quality:RecordingQuality,target:&Target,audio:bool)
     ->Result<Vec<std::ffi::OsString>>{
-    let mut args=Vec::new();
-    let mut add=|v:&[&str]|args.extend(v.iter().map(std::ffi::OsString::from));
     spec.size()?;
-    add(&["-hide_banner","-loglevel","error","-xerror","-nostdin","-n","-copyts",
-        "-protocol_whitelist","pipe","-thread_queue_size","4","-analyzeduration","0",
-        "-probesize","32","-f","matroska","-i","pipe:0"]);
-    if audio {
-        add(&["-protocol_whitelist","pipe","-thread_queue_size","8","-analyzeduration","0",
-            "-probesize","32","-f","matroska","-i","pipe:3","-map","0:v:0","-map","1:a:0",
-            "-c:a","aac","-b:a","160k"]);
-    }else{add(&["-map","0:v:0","-an"]);}
-    // Snapshot rows already describe game presentation, not wl_output transform.
-    add(&["-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2","-c:v",encoder.name(),"-pix_fmt","yuv420p",
-        "-fps_mode","vfr","-enc_time_base","1:1000","-bf","0"]);
-    match encoder{
-        VideoEncoder::X264=>add(&["-preset","ultrafast","-tune","zerolatency","-crf",quality.crf()]),
-        _=>add(&["-b:v",&format!("{}k",quality.bitrate_kbps())]),
+    let mut args=Vec::new();
+    {
+        let mut add=|v:&[&str]|args.extend(v.iter().map(std::ffi::OsString::from));
+        add(&["-hide_banner","-loglevel","error","-xerror","-nostdin","-n","-copyts",
+            "-protocol_whitelist","pipe","-thread_queue_size","4","-analyzeduration","0",
+            "-probesize","32","-f","matroska","-i","pipe:0"]);
+        if audio {
+            add(&["-protocol_whitelist","pipe","-thread_queue_size","8","-analyzeduration","0",
+                "-probesize","32","-f","matroska","-i","pipe:3","-map","0:v:0","-map","1:a:0",
+                "-c:a","aac","-b:a","160k"]);
+        }else{add(&["-map","0:v:0","-an"]);}
     }
+    args.extend(video_encoding_args(encoder, quality));
+    let mut add=|v:&[&str]|args.extend(v.iter().map(std::ffi::OsString::from));
     let out=match target{
         Target::Manual(out)=>{add(&["-f","matroska"]);out},
         Target::Ring(out,_)=>{
@@ -557,7 +585,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,quality:RecordingQuality,target:Target
                 drop(frame);
                 admitted=Some(spec);
                 let dir=target.directory().ok_or_else(||io::Error::other("invalid recording directory"))?;
-                codec=Some(target_roundtrip(path,spec,dir,grant,&stop,startup)?);
+                codec=Some(target_roundtrip(path,spec,dir,grant,&stop,startup,quality)?);
                 continue;
             }
             if encoder.is_none(){
@@ -684,6 +712,27 @@ mod tests{
         assert!(Spec{stride:12,..spec(XR24)}.size().is_err());
         assert!(Spec{stride:u32::MAX,..spec(XR24)}.size().is_err());
     }
+    #[test]
+    fn ui_int14_codec_probe_uses_actual_capture_quality_options() {
+        let target = Target::Manual("fixture.mkv".into());
+        for encoder in [VideoEncoder::X264, VideoEncoder::V4l2, VideoEncoder::OpenH264, VideoEncoder::Mpeg4] {
+            for (quality, rate, crf) in [
+                (RecordingQuality::Low, "4000k", "28"),
+                (RecordingQuality::Medium, "8000k", "23"),
+                (RecordingQuality::High, "16000k", "18"),
+            ] {
+                let probe = probe_encode_args(encoder, quality);
+                let live = ffmpeg_args(spec(XR24), encoder, quality, &target, false).unwrap();
+                let start = probe.iter().position(|arg| arg.to_str() == Some("-vf")).unwrap();
+                let video = &probe[start..];
+                assert!(live.windows(video.len()).any(|options| options == video));
+                let (key, value) = if encoder == VideoEncoder::X264 { ("-crf", crf) } else { ("-b:v", rate) };
+                assert_eq!(video[video.len()-2].to_str(), Some(key));
+                assert_eq!(video.last().unwrap().to_str(), Some(value));
+            }
+        }
+    }
+
     #[test]
     fn ui_w13_source_pts_packets_have_common_origin_and_reject_replay(){
         let start=9_000_000_000;
