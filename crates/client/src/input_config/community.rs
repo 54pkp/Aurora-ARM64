@@ -64,6 +64,7 @@ impl QueryMode {
 
 #[derive(Debug, Clone)]
 pub struct CommunityCursor {
+    app_id: AppId,
     page: u32,
     mode: QueryMode,
 }
@@ -191,7 +192,28 @@ fn layout_from_detail(d: PublishedFileDetails) -> CommunityLayout {
     }
 }
 
+// Identity, not a translated title or author, keys each catalog row.
+fn page_items(details: Vec<PublishedFileDetails>, app_id: AppId) -> Vec<CommunityLayout> {
+    let mut seen = std::collections::BTreeSet::new();
+    details.into_iter()
+        .filter(|d| controller_file(d) && !d.file_url().is_empty() && belongs_to(d, app_id, true))
+        .filter(|d| seen.insert(d.publishedfileid()))
+        .take(PAGE_SIZE as usize)
+        .map(layout_from_detail)
+        .collect()
+}
+
+fn next_cursor(app_id: AppId, page: u32, mode: QueryMode, raw_count: usize, total: u64) -> Option<CommunityCursor> {
+    if app_id == 0 || raw_count == 0 || u64::from(page) * u64::from(PAGE_SIZE) >= total {
+        return None;
+    }
+    Some(CommunityCursor { app_id, page: page.checked_add(1)?, mode })
+}
+
 pub(crate) async fn query(conn: &Connection, app_id: AppId, cursor: Option<CommunityCursor>) -> Result<CommunityPage, String> {
+    if app_id == 0 || cursor.as_ref().is_some_and(|c| c.app_id != app_id) {
+        return Err("Community layout page belongs to a different game".into());
+    }
     let (single_mode, page) = match cursor {
         Some(c) => (Some(c.mode), c.page.max(1)),
         None => (None, 1),
@@ -220,15 +242,8 @@ pub(crate) async fn query(conn: &Connection, app_id: AppId, cursor: Option<Commu
                 d.banned(),
             )
         });
-        let items: Vec<CommunityLayout> = response
-            .publishedfiledetails
-            .into_iter()
-            .filter(|d| controller_file(d) && !d.file_url().is_empty() && belongs_to(d, app_id, true))
-            .take(PAGE_SIZE as usize)
-            .map(layout_from_detail)
-            .collect();
-        let next = (raw_count > 0 && (page as u64) * (PAGE_SIZE as u64) < total as u64)
-            .then_some(CommunityCursor { page: page + 1, mode });
+        let items = page_items(response.publishedfiledetails, app_id);
+        let next = next_cursor(app_id, page, mode, raw_count, total as u64);
         tracing::info!(
             app_id,
             ?mode,
@@ -320,6 +335,23 @@ pub(crate) async fn download(conn: &Connection, key: LayoutRequest, id: u64) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w40_community_page_identity_keeps_same_named_distinct_workshop_items() {
+        let detail = |id| PublishedFileDetails {
+            publishedfileid: Some(id), creator: Some(7), title: Some("Same".into()),
+            consumer_appid: Some(CONTROLLER_CONFIGS_APP), file_type: Some(DETAIL_CONTROLLER_BINDING),
+            file_url: Some("https://images.steamusercontent.com/ugc/1/file".into()),
+            ..Default::default()
+        };
+        let rows = page_items(vec![detail(8), detail(8), detail(9), detail(0)], 42);
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![8, 9]);
+        assert!(rows.iter().all(|r| r.author == 7 && r.title == "Same"));
+        let next = next_cursor(42, 1, QueryMode::KvApp, 30, 80).unwrap();
+        assert_eq!((next.app_id, next.page, next.mode), (42, 2, QueryMode::KvApp));
+        assert!(next_cursor(42, u32::MAX, QueryMode::KvApp, 1, u64::MAX).is_none());
+        assert!(next_cursor(42, 2, QueryMode::KvApp, 0, 80).is_none());
+    }
 
     #[test]
     fn workshop_urls_are_https_on_steam_content_hosts() {
