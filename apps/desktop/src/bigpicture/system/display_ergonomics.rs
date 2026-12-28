@@ -272,6 +272,106 @@ mod night_clock {
     }
 }
 
+// An explicit override is stored with the schedule's private representation so
+// existing NightModeConfig struct literals and old display-color.json still
+// work. None means legacy semantics, not "consent to enable a schedule".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ManualNight {
+    Automatic,
+    // A tuple is a single compare-and-replace value in merge_preference_fields.
+    Until([i64; 2]),
+}
+
+const MANUAL_MORNING_HOUR: i32 = 6;
+const MAX_MANUAL_WINDOW: i64 = 27 * 60 * 60; // permits a civil day with a DST fallback
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NightWallTime {
+    unix_seconds: i64,
+    minute: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NightClockUnavailable;
+
+impl NightWallTime {
+    pub(crate) fn from_parts(unix_seconds: i64, local_minute: u16) -> Option<Self> {
+        let sample = Self { unix_seconds, minute: local_minute };
+        sample.valid().then_some(sample)
+    }
+
+    fn valid(self) -> bool {
+        self.unix_seconds >= 0 && self.minute < MINUTES_PER_DAY
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_native() -> Option<(Self, libc::tm)> {
+        let seconds = i64::try_from(SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).ok()?.as_secs()).ok()?;
+        let t: libc::time_t = seconds.try_into().ok()?;
+        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: both pointers refer to aligned, live storage; only consume
+        // the tm after localtime_r reports successful initialization.
+        if unsafe { libc::localtime_r(&t, local.as_mut_ptr()) }.is_null() {
+            return None;
+        }
+        let local = unsafe { local.assume_init() };
+        if !(0..24).contains(&local.tm_hour) || !(0..60).contains(&local.tm_min) {
+            return None;
+        }
+        Some((Self::from_parts(seconds, (local.tm_hour * 60 + local.tm_min) as u16)?, local))
+    }
+
+    pub(crate) fn now() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        { Self::read_native().map(|(sample, _)| sample) }
+        #[cfg(not(target_os = "linux"))]
+        { None } // native color controls are Linux-only; no guessed UTC or midnight
+    }
+
+    fn activation() -> Option<(Self, i64)> {
+        #[cfg(target_os = "linux")]
+        {
+            let (sample, mut morning) = Self::read_native()?;
+            // Local 06:00, independently of the configured schedule bounds.
+            // mktime normalizes tomorrow across month/year and resolves the
+            // *target* date's offset; adding 24h would be wrong across DST.
+            if i32::from(sample.minute) >= MANUAL_MORNING_HOUR * 60 {
+                morning.tm_mday = morning.tm_mday.checked_add(1)?;
+            }
+            morning.tm_hour = MANUAL_MORNING_HOUR;
+            morning.tm_min = 0;
+            morning.tm_sec = 0;
+            morning.tm_isdst = -1;
+            // SAFETY: mktime may normalize fields in this initialized local tm.
+            let end = unsafe { libc::mktime(&mut morning) };
+            if end < 0 || morning.tm_hour != MANUAL_MORNING_HOUR || morning.tm_min != 0 {
+                return None;
+            }
+            Some((sample, i64::try_from(end).ok()?))
+        }
+        #[cfg(not(target_os = "linux"))]
+        { None }
+    }
+}
+
+impl ManualNight {
+    fn from_activation(activation: Option<(NightWallTime, i64)>) -> Option<Self> {
+        let (opened, expires) = activation?;
+        let duration = expires.checked_sub(opened.unix_seconds)?;
+        (opened.valid() && (1..=MAX_MANUAL_WINDOW).contains(&duration))
+            .then_some(Self::Until([opened.unix_seconds, expires]))
+    }
+
+    fn active_at(self, sample: Option<NightWallTime>) -> bool {
+        let Self::Until([opened, expires]) = self else { return false; };
+        let Some(now) = sample.filter(|s| s.valid()) else { return false; };
+        opened >= 0 && expires.checked_sub(opened).is_some_and(|d| (1..=MAX_MANUAL_WINDOW).contains(&d))
+            && (opened..expires).contains(&now.unix_seconds)
+    }
+}
+
 /// Daily Night Mode active window represented as half-open minutes since
 /// midnight (`start_minute..end_minute`, normalized to `0..1440`).
 ///
@@ -282,6 +382,8 @@ mod night_clock {
 pub(crate) struct NightModeSchedule {
     start_minute: u16,
     end_minute: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual: Option<ManualNight>,
 }
 
 impl Default for NightModeSchedule {
@@ -296,6 +398,7 @@ impl NightModeSchedule {
         Self {
             start_minute: start_minute % MINUTES_PER_DAY,
             end_minute: end_minute % MINUTES_PER_DAY,
+            manual: None,
         }
     }
 
@@ -324,17 +427,11 @@ impl NightModeSchedule {
     /// Change just the chosen hour; keep both the selected time's minute
     /// and the opposite endpoint unchanged.
     pub(crate) const fn with_start_hour(self, hour: u8) -> Self {
-        Self::new(
-            (hour as u16 % 24) * 60 + self.start_minute() % 60,
-            self.end_minute(),
-        )
+        Self { start_minute: (hour as u16 % 24) * 60 + self.start_minute() % 60, ..self }
     }
 
     pub(crate) const fn with_end_hour(self, hour: u8) -> Self {
-        Self::new(
-            self.start_minute(),
-            (hour as u16 % 24) * 60 + self.end_minute() % 60,
-        )
+        Self { end_minute: (hour as u16 % 24) * 60 + self.end_minute() % 60, ..self }
     }
 
     /// Returns `true` if `minute_of_day` (normalized modulo `1440`) falls inside
@@ -424,11 +521,87 @@ impl NightModeEvaluation {
 }
 
 impl NightModeConfig {
-    /// A missing or out-of-range wall-clock sample is never midnight.
-    pub(crate) fn configured_active(&self, local_minute: Option<u16>) -> bool {
+    /// Effective checkbox for the *manual* control, not the scheduled tint.
+    /// Old always-on, unscheduled preferences retain their state until edited.
+    pub(crate) fn manual_active_at(&self, now: Option<NightWallTime>) -> Option<bool> {
+        match self.schedule.manual {
+            None => Some(self.enabled && !self.use_schedule),
+            Some(ManualNight::Automatic) => Some(false),
+            Some(m) => now.filter(|s| s.valid()).map(|s| m.active_at(Some(s))),
+        }
+    }
+
+    /// A failed clock read must not mutate any preference or report success.
+    /// Feed this into the host's existing guarded, atomic write/readback, never
+    /// publish a mutated draft directly to a renderer.
+    pub(crate) fn set_manual_until_morning(&mut self, on: bool) -> Result<bool, NightClockUnavailable> {
+        self.set_manual_until_morning_at(on, on.then(NightWallTime::activation).flatten())
+    }
+
+    pub(crate) fn set_manual_until_morning_at(&mut self, on: bool, activation: Option<(NightWallTime, i64)>) -> Result<bool, NightClockUnavailable> {
+        let next = if on {
+            let next = ManualNight::from_activation(activation).ok_or(NightClockUnavailable)?;
+            // A repeated intent must not extend the previously observed lease.
+            if self.schedule.manual.is_some_and(|m| m.active_at(activation.map(|a| a.0))) {
+                return Ok(false);
+            }
+            next
+        } else {
+            ManualNight::Automatic
+        };
+        if self.schedule.manual == Some(next) { return Ok(false); }
+        self.schedule.manual = Some(next);
+        Ok(true)
+    }
+
+    pub(crate) fn schedule_enabled(&self) -> bool {
+        self.enabled && self.use_schedule
+    }
+
+    /// Change only schedule ownership; a previously indefinite legacy manual
+    /// setting is converted to one real morning on the first explicit edit.
+    pub(crate) fn set_schedule_enabled(&mut self, on: bool) -> Result<bool, NightClockUnavailable> {
+        let migrating_legacy_manual = self.schedule.manual.is_none() && self.enabled && !self.use_schedule;
+        self.set_schedule_enabled_at(on, migrating_legacy_manual.then(NightWallTime::activation).flatten())
+    }
+
+    pub(crate) fn set_schedule_enabled_at(&mut self, on: bool, activation: Option<(NightWallTime, i64)>) -> Result<bool, NightClockUnavailable> {
+        if self.schedule_enabled() == on { return Ok(false); }
+        if self.schedule.manual.is_none() {
+            let next = if self.enabled && !self.use_schedule {
+                ManualNight::from_activation(activation).ok_or(NightClockUnavailable)?
+            } else {
+                ManualNight::Automatic
+            };
+            self.schedule.manual = Some(next);
+        }
+        self.enabled = on;
+        self.use_schedule = on;
+        Ok(true)
+    }
+
+    /// Evaluating the persisted interval (rather than replaying toggle events)
+    /// means that a wake or restart after the deadline falls straight back to
+    /// the independently stored daily window.
+    pub(crate) fn configured_active_at(&self, sample: Option<NightWallTime>) -> bool {
+        let local = sample.filter(|s| s.valid());
+        let Some(manual) = self.schedule.manual else {
+            return self.legacy_active(local.map(|s| s.minute));
+        };
+        manual.active_at(local) || self.schedule_enabled()
+            && local.is_some_and(|s| self.schedule.is_active_at(s.minute))
+    }
+
+    fn legacy_active(&self, local_minute: Option<u16>) -> bool {
         self.enabled && (!self.use_schedule || local_minute.is_some_and(|minute| {
             minute < MINUTES_PER_DAY && self.schedule.is_active_at(minute)
         }))
+    }
+
+    /// With an absolute override, HH:MM alone cannot establish its day.
+    pub(crate) fn configured_active(&self, local_minute: Option<u16>) -> bool {
+        if self.schedule.manual.is_some() { self.configured_active_at(NightWallTime::now()) }
+        else { self.legacy_active(local_minute) }
     }
 
     /// Returns the color temperature clamped to `2700..=6500 K`.
@@ -441,7 +614,7 @@ impl NightModeConfig {
         // Settings samples the wall clock on wake. QAM may still carry its
         // pre-suspend HH:MM: don't replay that value on the next frame.
         #[cfg(all(target_os="linux",target_arch="aarch64",not(test)))]
-        let minute_of_day=if self.enabled && self.use_schedule {
+        let minute_of_day=if self.schedule.manual.is_none() && self.enabled && self.use_schedule {
             thread_local! {static CLOCK: std::cell::RefCell<night_clock::Resume> = Default::default();}
             let epoch=crate::odin_resume::recovery::global_wake_epoch();
             let fresh=CLOCK.with(|c|c.borrow_mut().minute(epoch,minute_of_day,||{
@@ -461,19 +634,20 @@ impl NightModeConfig {
     fn evaluate_with_output(
         &self, minute_of_day: u16, requested_hdr: bool, live_hdr: bool,
     ) -> NightModeEvaluation {
-        if !self.enabled {
-            return NightModeEvaluation {
-                status: NightModeStatus::Disabled,
-                notice: None,
-            };
+        if self.schedule.manual.is_some() {
+            return self.evaluate_at(NightWallTime::now(), requested_hdr, live_hdr);
         }
+        self.evaluation(self.legacy_active(Some(minute_of_day)), requested_hdr, live_hdr)
+    }
 
-        let in_active_window = self.configured_active(Some(minute_of_day));
-        if !in_active_window {
-            return NightModeEvaluation {
-                status: NightModeStatus::ScheduledInactive,
-                notice: None,
-            };
+    pub(crate) fn evaluate_at(&self, sample: Option<NightWallTime>, requested_hdr: bool, live_hdr: bool) -> NightModeEvaluation {
+        self.evaluation(self.configured_active_at(sample), requested_hdr, live_hdr)
+    }
+
+    fn evaluation(&self, active: bool, requested_hdr: bool, live_hdr: bool) -> NightModeEvaluation {
+        if !active {
+            let status = if self.schedule_enabled() { NightModeStatus::ScheduledInactive } else { NightModeStatus::Disabled };
+            return NightModeEvaluation { status, notice: None };
         }
 
         if requested_hdr || live_hdr {
@@ -486,6 +660,117 @@ impl NightModeConfig {
         NightModeEvaluation {
             status: NightModeStatus::Active,
             notice: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod w40_until_morning {
+    use super::*;
+    const H: i64 = 3600;
+    fn at(t: i64, minute: u16) -> NightWallTime { NightWallTime { unix_seconds: t, minute } }
+    fn config(scheduled: bool) -> NightModeConfig {
+        NightModeConfig { enabled: scheduled, use_schedule: scheduled,
+            schedule: NightModeSchedule::from_hm(21, 0, 5, 0), color_temp_kelvin: 3700 }
+    }
+
+    #[test]
+    fn w40_until_morning_expires_over_midnight_and_skipped_wake() {
+        let mut c = config(false);
+        assert_eq!(c.set_manual_until_morning_at(true, Some((at(22*H, 1320), 30*H))), Ok(true));
+        let bytes = serde_json::to_vec(&c).unwrap();
+        let reopened: NightModeConfig = serde_json::from_slice(&bytes).unwrap();
+        for (t, m, on) in [(22*H,1320,true),(24*H,0,true),(30*H-1,359,true),
+                           (30*H,360,false),(48*H+H,60,false),(21*H,1260,false)] {
+            assert_eq!(reopened.configured_active_at(Some(at(t, m))), on);
+            assert_eq!(reopened.manual_active_at(Some(at(t, m))), Some(on));
+        }
+        assert_eq!(reopened.manual_active_at(None), None);
+        assert!(!reopened.configured_active_at(None));
+        assert_eq!(reopened.evaluate_at(Some(at(24*H,0)), false, true).status, NightModeStatus::BypassedForHdr);
+        assert_eq!(reopened.evaluate_at(Some(at(24*H,0)), true, false).status, NightModeStatus::BypassedForHdr);
+        assert_eq!(reopened.evaluate_at(Some(at(24*H,0)), false, false).status, NightModeStatus::Active);
+        assert_eq!(reopened.evaluate_at(Some(at(30*H,360)), true, true).status, NightModeStatus::Disabled);
+        assert!(!reopened.schedule_enabled());
+    }
+
+    #[test]
+    fn w40_until_morning_never_replaces_user_schedule_or_rearms_on_wake() {
+        let mut c = config(true);
+        let before = c.schedule.format_window();
+        let set = at(12*H, 720);
+        assert_eq!(c.set_manual_until_morning_at(true, Some((set, 30*H))), Ok(true));
+        assert_eq!(c.set_manual_until_morning_at(true, Some((at(13*H,780), 31*H))), Ok(false));
+        assert!(c.configured_active_at(Some(set)));
+        assert!(!c.configured_active_at(Some(at(30*H,360))));
+        assert!(c.configured_active_at(Some(at(45*H,1260))));
+        assert_eq!(c.manual_active_at(Some(at(45*H,1260))), Some(false));
+        assert_eq!(c.set_manual_until_morning_at(false, None), Ok(true));
+        assert!(c.configured_active_at(Some(at(45*H,1260))));
+        assert_eq!(c.schedule.format_window(), before);
+        assert!(c.schedule_enabled());
+    }
+
+    #[test]
+    fn w40_until_morning_preserves_manual_when_schedule_is_edited() {
+        let mut c = config(false);
+        assert_eq!(c.set_manual_until_morning_at(true, Some((at(H,60), 6*H))), Ok(true));
+        assert_eq!(c.set_schedule_enabled_at(true, None), Ok(true));
+        c.schedule = c.schedule.with_start_hour(20).with_end_hour(5);
+        assert_eq!(c.manual_active_at(Some(at(2*H,120))), Some(true));
+        assert_eq!(c.set_schedule_enabled_at(false, None), Ok(true));
+        assert_eq!(c.manual_active_at(Some(at(3*H,180))), Some(true));
+        assert!(!c.configured_active_at(Some(at(20*H,1200))));
+    }
+
+    #[test]
+    fn w40_until_morning_legacy_json_no_eager_write_and_bad_clock_no_edit() {
+        let bytes = br#"{"enabled":true,"use_schedule":false,"schedule":{"start_minute":1260,"end_minute":360},"color_temp_kelvin":3400}"#;
+        let mut c: NightModeConfig = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(serde_json::to_value(c).unwrap(), serde_json::from_slice::<serde_json::Value>(bytes).unwrap());
+        let old = c;
+        for bad in [None, Some((at(100,1440),200)), Some((at(100,0),99)),
+                    Some((at(100,0),100+MAX_MANUAL_WINDOW+1))] {
+            assert_eq!(c.set_manual_until_morning_at(true, bad), Err(NightClockUnavailable));
+            assert_eq!(c, old);
+        }
+        assert!(c.configured_active_at(None));
+        assert_eq!(c.set_schedule_enabled_at(true, None), Err(NightClockUnavailable));
+        assert_eq!(c, old);
+        assert_eq!(c.set_schedule_enabled_at(true, Some((at(H,60),6*H))), Ok(true));
+        assert_eq!(c.manual_active_at(Some(at(H,60))), Some(true));
+        assert_eq!(c.manual_active_at(Some(at(6*H,360))), Some(false));
+    }
+
+    #[test]
+    fn w40_until_morning_atomic_readback_merges_schedule_not_another_manual_activation() {
+        let base = config(true);
+        let mut requested = base;
+        assert_eq!(requested.set_manual_until_morning_at(true, Some((at(H,60),6*H))), Ok(true));
+        let mut other = base;
+        other.schedule = other.schedule.with_start_hour(5).with_end_hour(9);
+        let mut raw = serde_json::to_value(other).unwrap();
+        raw["future_setting"] = serde_json::json!(42);
+        let merged = merge_preference_fields(&base, &requested, &other, &mut raw).unwrap();
+        assert_eq!(raw["future_setting"], 42);
+        assert_eq!(merged.manual_active_at(Some(at(6*H,360))), Some(false));
+        assert!(merged.configured_active_at(Some(at(6*H,360)))); // schedule owns the tint now
+        assert!(!merged.configured_active_at(Some(at(9*H,540))));
+        assert_eq!(other.set_manual_until_morning_at(true, Some((at(2*H,120),6*H))), Ok(true));
+        let mut race = serde_json::to_value(other).unwrap();
+        let err = merge_preference_fields(&base, &requested, &other, &mut race).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn w40_until_morning_real_elapsed_deadline_not_24h_or_local_minute_arithmetic() {
+        // Synthetic local clocks on opposite sides of a DST change; the UTC
+        // delay to the same civil 06:00 is respectively 23 or 25 hours.
+        for span in [23*H,25*H] {
+            let mut c = config(false);
+            assert_eq!(c.set_manual_until_morning_at(true,Some((at(10*H,360),10*H+span))), Ok(true));
+            assert_eq!(c.manual_active_at(Some(at(10*H+span-1,359))), Some(true));
+            assert_eq!(c.manual_active_at(Some(at(10*H+span,360))), Some(false));
         }
     }
 }
