@@ -194,12 +194,27 @@ struct MembershipHit {
     primary_click: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupReturn {
+    Group(u64),
+    Create,
+}
+
+impl GroupReturn {
+    fn resolve(self, keys: impl IntoIterator<Item = u64>) -> Option<u64> {
+        match self {
+            Self::Group(key) if keys.into_iter().any(|id| id == key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Local {
     mode: Mode,
     owner: SteamId,
     revision: u64,
-    reveal_group: Option<u64>,
+    reveal_group: Option<GroupReturn>,
     edit_visit: Option<MembershipVisit>,
     recovered_group_frame: Option<(u64, Id)>,
     shelf: Option<Shelf>,
@@ -254,8 +269,7 @@ impl Local {
         if !ready {
             return None;
         }
-        let key = self.reveal_group.take()?;
-        Some(keys.into_iter().any(|id| id == key).then_some(key))
+        Some(self.reveal_group.take()?.resolve(keys))
     }
 
     fn retry(&mut self) {
@@ -269,7 +283,7 @@ impl Local {
         let mode = self.mode;
         self.discard_editor();
         if let Mode::Options(id) | Mode::Rename(id) | Mode::Rules(id) | Mode::Delete(id) = mode {
-            self.reveal_group = Some(id);
+            self.reveal_group = Some(GroupReturn::Group(id));
         }
         true
     }
@@ -1041,7 +1055,7 @@ fn apply_rename(bp: &mut BigPicture, f: &mut Frame, owner: SteamId, key: u64, dr
     match bp.local_groups.submit_rename(owner, bp.page_focus_epoch, key, draft) {
         RenameStep::Confirmed => {
             bp.local_groups.discard_editor();
-            bp.local_groups.reveal_group = Some(key);
+            bp.local_groups.reveal_group = Some(GroupReturn::Group(key));
             bp.library_search_open = false;
             bp.focus.current = Some(field);
             bp.focus.by_pointer = false;
@@ -1088,9 +1102,42 @@ fn membership_surface(bp: &BigPicture, ui: &Ui, f: &Frame, visit: MembershipVisi
 }
 
 fn reveal_returned_tile(scroll: &mut super::focus::Scroller, tile: Rect, clip: Rect) {
-    if tile.is_positive() && clip.is_positive() && !tile.intersect(clip).is_positive() {
+    if tile.is_positive() && clip.is_positive()
+        && tile.height() <= clip.height()
+        && (tile.top() < clip.top() || tile.bottom() > clip.bottom())
+    {
         let y = tile.top() - clip.top() + scroll.pos;
         scroll.reveal(y, y + tile.height(), clip.height(), 0.0);
+    }
+}
+
+fn collection_options_entry(facet: bool, title_rule: bool) -> u8 {
+    if facet { 5 } else if title_rule { 12 } else { 11 }
+}
+
+fn collection_modal_inner(card: Rect, scale: f32) -> (f32, f32) {
+    let pad = (28.0 * scale).min(card.width() * 0.15);
+    (card.left() + pad, (card.width() - 2.0 * pad).max(0.0))
+}
+
+// Use the animated card's actual extent for both paint and hit bounds. The
+// minimum hit size selects a stacked layout, never a row wider than its card.
+fn collection_modal_actions(card: Rect, scale: f32, bottom_pad: f32) -> [Rect; 2] {
+    let (left, width) = collection_modal_inner(card, scale);
+    let min_hit = super::paint::MIN_HIT_TARGET_PX;
+    let gap = (zoo::MODAL_BUTTON_ROW_GAP_CSS * scale).min(width * 0.10);
+    let bottom = card.bottom() - (bottom_pad * scale).min(card.height() * 0.12);
+    let available = (bottom - card.top()).max(0.0);
+    let nominal = (zoo::BUTTON_HEIGHT_CSS * scale).max(min_hit);
+    if width < 2.0 * min_hit + gap && available >= 2.0 * min_hit + gap {
+        let height = nominal.min((available - gap) * 0.5);
+        let row = |y| Rect::from_min_size(pos2(left, y), vec2(width, height));
+        [row(bottom - 2.0 * height - gap), row(bottom - height)]
+    } else {
+        let height = nominal.min(available);
+        let button_width = (width - gap).max(0.0) * 0.5;
+        let row = |x| Rect::from_min_size(pos2(x, bottom - height), vec2(button_width, height));
+        [row(left), row(left + button_width + gap)]
     }
 }
 
@@ -1132,12 +1179,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         return 0.0;
     }
     let item = |code: u8, key: u64| Id::unique(("local-membership", owner, app, code, key));
-    if !steam_skin && preview_ui_active(ui) && let Some(key) = bp.local_groups.reveal_group.take() {
+    if !steam_skin && preview_ui_active(ui) && let Some(target) = bp.local_groups.reveal_group.take() {
         // Legacy layout keeps the standard page focus recovery.
         bp.focus.pause_frame();
         bp.focus.current = None;
         bp.focus.by_pointer = false;
-        bp.preferred = Some(item(4, key));
+        bp.preferred = Some(match target {
+            GroupReturn::Group(key) => item(4, key),
+            GroupReturn::Create => item(1, 0),
+        });
     }
 
     let game = collection_titles(f.app)(app).to_string();
@@ -1196,23 +1246,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
 
         if error {
             let card_w = super::steam_ui::modals::confirm_card_width(f.view, vs);
-            let card_h = 220.0 * vs;
+            let card_h = (220.0 * vs).min(f.view.height());
             let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
             let identity = collection_d01_identity(Id::new((owner,app,bp.page_focus_epoch,"collection-error")), card, f.view, ui.clip_rect(), vs);
             let active = ui.is_enabled() && !bp.library_search_open;
             let (card,_,entrance) = zoo::paint_d01_entrance_gated(ui,f.view,card,vs,active,identity,true,1.0);
             let ready = entrance.confirmation_allowed();
-            let pad_in = 28.0 * vs;
-            let inner_w = (card_w - pad_in * 2.0).max(160.0 * vs);
+            let (left_in, inner_w) = collection_modal_inner(card, vs);
             let mut cy = card.top() + 24.0 * vs;
-            zoo::paint_zoo_section_heading(ui.painter(), card.left() + pad_in, &mut cy, inner_w, t!("Local collections"), true, vs);
-            super::paint::wrapped(ui.painter(), pos2(card.left() + pad_in, cy), message(Error::Storage), ui::widgets::font(16.0 * vs), SpPalette::FIELD_LABEL, inner_w, 3);
-            let btn_h = (zoo::BUTTON_HEIGHT_CSS * vs).max(super::paint::MIN_HIT_TARGET_PX);
-            let btn_gap = zoo::MODAL_BUTTON_ROW_GAP_CSS * vs;
-            let btn_w = ((inner_w - btn_gap) * 0.5).max(80.0 * vs);
-            let by = card.bottom() - 24.0 * vs - btn_h;
-            let back_r = Rect::from_min_size(pos2(card.left() + pad_in, by), vec2(btn_w, btn_h));
-            let retry_r = Rect::from_min_size(pos2(back_r.right() + btn_gap, by), vec2(btn_w, btn_h));
+            zoo::paint_zoo_section_heading(ui.painter(), left_in, &mut cy, inner_w, t!("Local collections"), true, vs);
+            super::paint::wrapped(ui.painter(), pos2(left_in, cy), message(Error::Storage), ui::widgets::font(16.0 * vs), SpPalette::FIELD_LABEL, inner_w, 3);
+            let [back_r, retry_r] = collection_modal_actions(card, vs, 24.0);
             let clip = card.intersect(ui.clip_rect());
             if zoo::zoo_focus_button(ui, &mut bp.focus, item(0, 0), back_r, clip, Some(icons::CARET_LEFT), t!("Back"), zoo::ZooButtonState::Idle, false, true, vs).activated && !bp.library_search_open {
                 bp.back(f.now);
@@ -1259,7 +1303,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         let gap = (28.0 * vs).min(width * 0.03);
         let tile_side = ((width - gap * (cols.saturating_sub(1)) as f32) / cols as f32)
             .clamp(1.0, 185.0 * vs);
-        let open_opts_key = browse && !restoring && options_key && !f.y && !bp.focus.moved;
+        let open_opts_key = browse && !restoring && options_key && !f.y
+            && !bp.focus.moved && bp.focus.last_dir.is_none() && !f.lb && !f.rb;
         let mut grid_open = browse && !restoring;
         if grid_open && f.y && !bp.focus.moved {
             bp.osk.caret = draft.chars().count();
@@ -1361,16 +1406,34 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 grid_open || recovered.is_some(),
                 vs,
             );
-            let right_clicked = tile_hit.response.as_ref().is_some_and(egui::Response::secondary_clicked);
-            if grid_open && (right_clicked || (tile_hit.focused && open_opts_key) || (dynamic && tile_hit.activated)) {
+            // egui's secondary click also represents an actual touch hold.
+            // Bind the opening edge to this fully visible, settled card.
+            let secondary_or_hold = tile_hit.response.as_ref().is_some_and(|r| {
+                r.enabled() && r.secondary_clicked()
+            });
+            let controller_options = tile_hit.focused && open_opts_key;
+            let options_requested = secondary_or_hold || controller_options
+                || (dynamic && tile_hit.activated && !bp.focus.moved);
+            if grid_open && first_draw && settled && options_requested
+                && membership_surface(bp, ui, f, visit)
+                && super::recording_full_rect(tile_r, card_clip)
+            {
                 bp.local_groups.mode = Mode::Options(*key);
-                bp.focus.current = Some(item(if dynamic { 12 } else { 11 }, *key));
+                bp.focus.current = Some(item(collection_options_entry(facet, dynamic), *key));
                 bp.focus.by_pointer = false;
-                bp.focus.take_press();
+                bp.focus.pause_frame();
+                bp.focus.suppress_drawer_pointer();
                 grid_open = false;
                 membership = None;
                 ui.ctx().request_repaint();
-            } else if grid_open && !dynamic && first_draw {
+            } else if grid_open && first_draw && options_requested
+                && (controller_options || (dynamic && controller))
+                && !super::recording_full_rect(tile_r, card_clip)
+            {
+                // Reveal but do not replay the edge after the scroll settles.
+                bp.focus.redirect_direction(id);
+                ui.ctx().request_repaint();
+            } else if grid_open && !dynamic && first_draw && !secondary_or_hold {
                 let target = MembershipTarget { visit, key: *key, member: *member, generation };
                 let card = MembershipCard { target, rect: tile_r, clip: card_clip };
                 let response = tile_hit.response.as_ref();
@@ -1416,18 +1479,19 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
         if let Mode::Options(key) = mode {
             // Rule-backed groups are not directly mutable by Add/Remove.
             if let Some((_, name, count, member, _)) = groups.iter().find(|g| g.0 == key) {
-                let screen = ui.max_rect();
-                let row_h = (super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT * vs)
-                    .max(super::paint::MIN_HIT_TARGET_PX);
-                let div_h = (2.0 * vs).max(1.0);
-                let header_h = 40.0 * vs;
-                let menu_w = (300.0 * vs).min((screen.width() - 32.0 * vs).max(200.0));
+                let screen = f.view.intersect(ui.max_rect());
+                let row_css = super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT;
+                let u = vs.min(screen.height().max(0.0) / (62.0 + row_css * 5.0));
+                let row_h = row_css * u;
+                let div_h = 2.0 * u;
+                let header_h = 40.0 * u;
+                let menu_w = (300.0 * vs).min((screen.width() - 32.0 * vs).max(screen.width() * 0.75));
                 let card_h = header_h + row_h * 5.0 + div_h * 3.0;
                 let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
                 let identity = collection_d01_identity(Id::new((owner,visit.login,app,visit.visit,key,*member,generation,bp.local_groups.revision,"collection-options")), card, screen, ui.clip_rect(), vs);
                 let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,ui.is_enabled() && !bp.library_search_open,identity,true,1.0);
                 let ready = entrance.confirmation_allowed();
-                let clip = card.intersect(screen);
+                let clip = card.intersect(screen).intersect(ui.clip_rect());
                 let mp = ui.painter().with_clip_rect(clip);
                 let head_r = Rect::from_min_size(card.min, vec2(card.width(), header_h));
                 mp.rect_filled(head_r, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_4);
@@ -1467,7 +1531,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 let mut intent = None;
                 for (code, label, div_after, enabled) in rows_spec {
                     let rid = item(code, key);
-                    if code == if facet { 5 } else if dynamic { 12 } else { 11 } {
+                    if code == collection_options_entry(facet, dynamic) {
                         bp.preferred = Some(rid);
                     }
                     let r = Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), row_h));
@@ -1547,7 +1611,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             // Centered D01 delete confirmation modal (Cancel strictly first & default-focused).
             let target_label = groups.iter().find(|g| g.0 == key).map(|(_, n, c, _, _)| collection_label(n, *c));
             let card_w = super::steam_ui::modals::confirm_card_width(f.view, vs);
-            let card_h = 240.0 * vs;
+            let card_h = (240.0 * vs).min(f.view.height());
             let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
             let screen = ui.max_rect();
             let target_exists = groups.iter().any(|g| g.0 == key);
@@ -1555,12 +1619,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let active = ui.is_enabled() && !bp.library_search_open;
             let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,true,1.0);
             let ready = entrance.confirmation_allowed();
-            let pad_in = 28.0 * vs;
-            let inner_w = (card_w - pad_in * 2.0).max(160.0 * vs);
+            let (left_in, inner_w) = collection_modal_inner(card, vs);
             let mut cy = card.top() + 26.0 * vs;
             zoo::paint_zoo_section_heading(
                 ui.painter(),
-                card.left() + pad_in,
+                left_in,
                 &mut cy,
                 inner_w,
                 target_label.as_deref().unwrap_or(t!("Delete local collection")),
@@ -1569,19 +1632,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             );
             super::paint::wrapped(
                 ui.painter(),
-                pos2(card.left() + pad_in, cy),
+                pos2(left_in, cy),
                 t!("Delete collection only? Games will be kept."),
                 ui::widgets::font(16.0 * vs),
                 SpPalette::FIELD_LABEL,
                 inner_w,
                 3,
             );
-            let btn_h = (zoo::BUTTON_HEIGHT_CSS * vs).max(super::paint::MIN_HIT_TARGET_PX);
-            let btn_gap = zoo::MODAL_BUTTON_ROW_GAP_CSS * vs;
-            let btn_w = ((inner_w - btn_gap) * 0.5).max(80.0 * vs);
-            let by = card.bottom() - 26.0 * vs - btn_h;
-            let cancel_r = Rect::from_min_size(pos2(card.left() + pad_in, by), vec2(btn_w, btn_h));
-            let confirm_r = Rect::from_min_size(pos2(cancel_r.right() + btn_gap, by), vec2(btn_w, btn_h));
+            let [cancel_r, confirm_r] = collection_modal_actions(card, vs, 26.0);
             let clip = card.intersect(ui.clip_rect());
             bp.preferred = Some(item(0, 0));
             let cancel_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(0, 0), cancel_r, clip, Some(icons::CARET_LEFT), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs);
@@ -1612,7 +1670,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                 _ => t!("New collection").to_owned(),
             };
             let osk_h = if bp.library_search_open { super::osk::overlay_height(f.view, vs, &bp.osk) } else { 0.0 };
-            let avail = Rect::from_min_max(f.view.min, pos2(f.view.right(), (f.view.bottom() - osk_h).max(f.view.top() + 220.0 * vs)));
+            let avail = Rect::from_min_max(f.view.min, pos2(f.view.right(),
+                (f.view.bottom() - osk_h).max(f.view.top() + 220.0 * vs).min(f.view.bottom())));
             let card_w = super::steam_ui::modals::confirm_card_width(avail, vs);
             let btn_h = (zoo::BUTTON_HEIGHT_CSS * vs).max(super::paint::MIN_HIT_TARGET_PX);
             let field_h = (52.0 * vs).max(super::paint::MIN_HIT_TARGET_PX);
@@ -1621,7 +1680,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let rename_read_only = bp.local_groups.rename_editor.as_ref().is_some_and(RenameEditor::read_only_step);
             let feedback_h = if (rule_mode || rename_feedback.is_some()) && !bp.library_search_open { 31.0 * vs } else { 0.0 };
             let card_h = (26.0 * vs * 2.0 + 42.0 * vs + field_h + 18.0 * vs + btn_h + feedback_h)
-                .min((avail.height() - 16.0 * vs).max(190.0 * vs));
+                .min((avail.height() - 16.0 * vs).max(190.0 * vs).min(avail.height()));
             let card = Rect::from_center_size(avail.center(), vec2(card_w, card_h));
             let screen = ui.max_rect();
             let edit_target = match mode { Mode::Rename(key) | Mode::Rules(key) => Some(key), _ => None };
@@ -1635,13 +1694,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let active = ui.is_enabled() && !bp.library_search_open && (!rule_mode || preview_ui_active(ui));
             let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,!bp.library_search_open,1.0);
             let ready = entrance.confirmation_allowed();
-            let pad_in = 28.0 * vs;
-            let inner_w = (card_w - pad_in * 2.0).max(160.0 * vs);
+            let (left_in, inner_w) = collection_modal_inner(card, vs);
             let mut cy = card.top() + 24.0 * vs;
             let clip = card.intersect(ui.clip_rect());
-            zoo::paint_zoo_section_heading(ui.painter(), card.left() + pad_in, &mut cy, inner_w, &title_text, true, vs);
+            zoo::paint_zoo_section_heading(ui.painter(), left_in, &mut cy, inner_w, &title_text, true, vs);
 
-            let field_rect = Rect::from_min_size(pos2(card.left() + pad_in, cy), vec2(inner_w, field_h));
+            let field_rect = Rect::from_min_size(pos2(left_in, cy), vec2(inner_w, field_h));
             if bp.library_search_open {
                 bp.osk.field_rect = Some(field_rect);
             }
@@ -1674,11 +1732,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
             let field_requested = !rename_pending && !bp.library_search_open && (!rule_mode || active)
                 && collection_d01_positive(ui, ready, field_hit.activated, card, field_rect, clip.intersect(screen));
 
-            let by = card.bottom() - 24.0 * vs - btn_h;
-            let btn_gap = zoo::MODAL_BUTTON_ROW_GAP_CSS * vs;
-            let btn_w = ((inner_w - btn_gap) * 0.5).max(80.0 * vs);
-            let cancel_r = Rect::from_min_size(pos2(card.left() + pad_in, by), vec2(btn_w, btn_h));
-            let save_r = Rect::from_min_size(pos2(cancel_r.right() + btn_gap, by), vec2(btn_w, btn_h));
+            let [cancel_r, save_r] = collection_modal_actions(card, vs, 24.0);
+            let by = cancel_r.top();
             let canceled;
             let mut rule_action = None;
             if let Mode::Rules(key) = mode {
@@ -1801,8 +1856,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                             };
                             bp.local_groups.discard_editor();
                             bp.library_search_open = false;
-                            bp.local_groups.reveal_group = target;
-                            bp.focus.current = Some(item(1, 0));
+                            bp.local_groups.reveal_group = Some(target.map_or(GroupReturn::Create, GroupReturn::Group));
+                            bp.focus.pause_frame();
+                            bp.focus.suppress_drawer_pointer();
+                            bp.focus.current = None;
                             bp.focus.by_pointer = false;
                             if let Some(key) = &deleted_key {
                                 clear_deleted_filter(&mut bp.library_filter, key);
@@ -1971,7 +2028,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, ow
                         };
                         bp.local_groups.discard_editor();
                         bp.library_search_open = false;
-                        bp.local_groups.reveal_group = target;
+                        bp.local_groups.reveal_group = Some(target.map_or(GroupReturn::Create, GroupReturn::Group));
                         bp.focus.current = Some(if deleted_key.is_some() { item(0, 0) } else { item(1, 0) });
                         bp.focus.by_pointer = false;
                         if let Some(key) = &deleted_key {
@@ -3697,7 +3754,7 @@ mod tests {
         for mode in [Mode::Rename(73), Mode::Delete(73)] {
             let mut local = Local { owner: 41, mode, ..Default::default() };
             assert!(local.cancel());
-            assert_eq!(local.reveal_group, Some(73));
+            assert_eq!(local.reveal_group, Some(GroupReturn::Group(73)));
             local.discard_editor();
             assert!(local.reveal_group.is_none());
             local.mode = mode;
@@ -3714,20 +3771,59 @@ mod tests {
         assert!(!local.bind_edit_visit(visit));
         assert!(local.cancel());
         assert_eq!(local.take_group_return(false, [73, 14]), None);
-        assert_eq!(local.reveal_group, Some(73));
+        assert_eq!(local.reveal_group, Some(GroupReturn::Group(73)));
         // The exact group survives even if its member count reached zero
         // or its ordered slot moved while the editor was open.
         assert_eq!(local.take_group_return(true, [14, 73]), Some(Some(73)));
         assert_eq!(local.take_group_return(true, [14, 73]), None);
-        local.reveal_group = Some(73);
+        local.reveal_group = Some(GroupReturn::Group(73));
         assert_eq!(local.take_group_return(true, [14]), Some(None));
 
         local.mode = Mode::Delete(73);
-        local.reveal_group = Some(73);
+        local.reveal_group = Some(GroupReturn::Group(73));
         local.draft = "old".to_owned();
         assert!(local.bind_edit_visit(MembershipVisit { login: 4, ..visit }));
         assert_eq!(local.mode, Mode::Browse);
         assert!(local.draft.is_empty() && local.reveal_group.is_none());
+    }
+
+    #[test]
+    fn w42_collection_options_uses_an_enabled_row_and_geometry_fits() {
+        assert_eq!(collection_options_entry(false, false), 11);
+        assert_eq!(collection_options_entry(false, true), 12);
+        assert_eq!(collection_options_entry(true, true), 5);
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            for width in [104.0, 265.0, 500.0 * scale] {
+                let card = Rect::from_min_size(pos2(37.0, 16.0), vec2(width, 240.0 * scale));
+                for bottom_pad in [24.0, 26.0] {
+                    let [cancel, action] = collection_modal_actions(card, scale, bottom_pad);
+                    assert!(card.contains_rect(cancel) && card.contains_rect(action));
+                    assert!(!cancel.intersect(action).is_positive());
+                    assert!(cancel.width() >= super::super::paint::MIN_HIT_TARGET_PX);
+                    assert!(action.width() >= super::super::paint::MIN_HIT_TARGET_PX);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w42_collection_empty_delete_and_partially_clipped_successor_restore_once() {
+        assert_eq!(neighbor_after_delete(0, 0), None);
+        let mut local = Local { reveal_group: Some(GroupReturn::Create), ..Default::default() };
+        assert_eq!(local.take_group_return(false, []), None);
+        assert_eq!(local.take_group_return(true, []), Some(None));
+        assert_eq!(local.take_group_return(true, []), None);
+
+        let clip = Rect::from_min_max(pos2(0.0, 100.0), pos2(700.0, 500.0));
+        let mut scroll = super::super::focus::Scroller::default();
+        scroll.pos = 412.0;
+        scroll.target = 412.0;
+        let within = Rect::from_min_size(pos2(20.0, 250.0), vec2(180.0, 200.0));
+        reveal_returned_tile(&mut scroll, within, clip);
+        assert_eq!(scroll.target, 412.0);
+        let partial = within.translate(vec2(0.0, 80.0));
+        reveal_returned_tile(&mut scroll, partial, clip);
+        assert_eq!((scroll.pos, scroll.target), (412.0, 442.0));
     }
 
     #[test]
@@ -3823,7 +3919,7 @@ mod tests {
         let mut local = Local { mode: Mode::Rules(70), rule_editor: Some(editor), ..Local::default() };
         assert!(local.cancel());
         assert!(local.rule_editor.is_none());
-        assert_eq!(local.reveal_group, Some(70));
+        assert_eq!(local.reveal_group, Some(GroupReturn::Group(70)));
     }
 
     #[test]
@@ -4582,7 +4678,7 @@ mod tests {
         assert_eq!(local.owner, 41);
         assert!(local.draft.is_empty());
         assert_eq!(local.revision, 0);
-        assert_eq!(local.reveal_group, Some(12));
+        assert_eq!(local.reveal_group, Some(GroupReturn::Group(12)));
     }
 
     #[test]
@@ -4891,7 +4987,7 @@ mod tests {
         assert!(!local.deleting());
         assert!(local.cancel());
         assert_eq!(local.mode, Mode::Browse);
-        assert_eq!(local.reveal_group, Some(77));
+        assert_eq!(local.reveal_group, Some(GroupReturn::Group(77)));
         assert!(!local.editing());
     }
 }

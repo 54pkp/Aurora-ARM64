@@ -613,6 +613,125 @@ fn follow_root_collection_order(bp: &mut BigPicture, ui: &Ui, model: &LibraryMod
     }
 }
 
+// The normal host snapshot lasts for one page visit. A game detail hop
+// from a drilled collection advances the epoch twice, but that collection
+// is still open. Track only a dispatched direct member hop and its exact B
+// return; never transfer an anchor across accounts, tabs or new visits.
+#[derive(Clone, Copy)]
+struct CollectionReturnWindow {
+    origin: u64,
+    drilled: u64,
+    expected_back: Option<u64>,
+}
+
+impl CollectionReturnWindow {
+    fn new(visit: u64) -> Self {
+        Self { origin: visit, drilled: visit, expected_back: None }
+    }
+
+    fn departure(&mut self) {
+        self.expected_back = Some(self.drilled.wrapping_add(2));
+    }
+
+    fn observe_drill(&mut self, visit: u64, back: bool) -> bool {
+        if visit == self.drilled {
+            return true;
+        }
+        if !back || self.expected_back != Some(visit) {
+            return false;
+        }
+        self.drilled = visit;
+        self.expected_back = None;
+        true
+    }
+
+    fn restore(self, visit: u64, back: bool) -> bool {
+        visit != self.origin && (self.drilled == visit || (back && self.expected_back == Some(visit)))
+    }
+}
+
+#[derive(Clone)]
+struct NestedCollectionReturn {
+    owner: model::SteamId,
+    login: u64,
+    key: CollectionKey,
+    window: CollectionReturnWindow,
+    scroll: Scroller,
+}
+
+fn collection_return_slots() -> (Id, Id) {
+    (Id::unique("w42-nested-collection-return"), Id::unique("w42-nested-collection-recovered"))
+}
+
+fn take_nested_collection_return(
+    bp: &mut BigPicture, ui: &Ui, model: &LibraryModel, owner: model::SteamId, login: u64,
+) -> Option<Id> {
+    let (ticket_slot, frame_slot) = collection_return_slots();
+    let visit = bp.page_focus_epoch;
+    let frame = ui.ctx().cumulative_frame_nr();
+    if model.active_tab != LibraryTab::Collections {
+        ui.data_mut(|data| { data.remove::<NestedCollectionReturn>(ticket_slot); });
+        return None;
+    }
+    if model.drilled_collection.is_none()
+        && let Some((seen, seen_owner, seen_login, seen_visit, id)) =
+            ui.data(|data| data.get_temp::<(u64, model::SteamId, u64, u64, Id)>(frame_slot))
+        && (seen, seen_owner, seen_login, seen_visit) == (frame, owner, login, visit)
+    {
+        return Some(id);
+    }
+    let ticket = ui.data_mut(|data| {
+        let mut ticket = data.get_temp::<NestedCollectionReturn>(ticket_slot)?;
+        data.remove::<NestedCollectionReturn>(ticket_slot);
+        if ticket.owner != owner || ticket.login != login { return None; }
+        if let Some((key, _)) = model.drilled_collection.as_ref() {
+            if key == &ticket.key && ticket.window.observe_drill(visit, bp.slide < 0.0) {
+                data.insert_temp(ticket_slot, ticket);
+            }
+            return None;
+        }
+        (ticket.window.restore(visit, bp.slide < 0.0)
+            && model.collections.iter().any(|card| card.key == ticket.key)).then_some(ticket)
+    })?;
+    let id = collection_card_id(&ticket.key);
+    *bp.scroller("page") = ticket.scroll;
+    ui.data_mut(|data| data.insert_temp(frame_slot, (frame, owner, login, visit, id)));
+    Some(id)
+}
+
+fn record_nested_collection_action(
+    bp: &mut BigPicture, ui: &Ui, model: &LibraryModel,
+    owner: model::SteamId, login: u64, action: Option<&LibraryAction>,
+) {
+    let (slot, _) = collection_return_slots();
+    if let Some(LibraryAction::OpenCollection(key, _)) = action
+        && model.drilled_collection.is_none() && key.owner() == owner
+    {
+        let ticket = NestedCollectionReturn {
+            owner, login, key: key.clone(), window: CollectionReturnWindow::new(bp.page_focus_epoch),
+            scroll: *bp.scroller("page"),
+        };
+        ui.data_mut(|data| data.insert_temp(slot, ticket));
+    } else if matches!(action, Some(LibraryAction::SelectTab(_))) {
+        ui.data_mut(|data| { data.remove::<NestedCollectionReturn>(slot); });
+    } else if let Some((key, _)) = model.drilled_collection.as_ref() {
+        let member_hop = matches!(action, Some(LibraryAction::OpenGame(_) | LibraryAction::OpenShortcut { .. }));
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        let member_hop = member_hop || matches!(action, Some(LibraryAction::OpenCollectionMember { .. }));
+        if member_hop {
+            ui.data_mut(|data| {
+                if let Some(mut ticket) = data.get_temp::<NestedCollectionReturn>(slot)
+                    && ticket.owner == owner && ticket.login == login && &ticket.key == key
+                    && ticket.window.drilled == bp.page_focus_epoch
+                {
+                    ticket.window.departure();
+                    data.insert_temp(slot, ticket);
+                }
+            });
+        }
+    }
+}
+
 /// Small, account-visit-scoped filter draft, deliberately excluding game
 /// vectors, artwork, search, sort and all unrelated host view preferences.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1823,6 +1942,24 @@ pub(crate) fn draw(
     let covered = other_overlay || bp.library_filter_drawer.is_some()
         || !ui.is_enabled() || ui.opacity() < 0.99;
     let steam_layout = bp.is_steam_skin();
+    let live_collection_scope = if steam_layout && !covered && bp.active && !f.app.demo
+        && ui.is_visible() && ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && bp.page() == super::super::Page::Tab(super::super::Tab::Library)
+    {
+        super::super::identity::viewer(&f.app.state)
+            .filter(|_| f.app.state.launch_epoch != 0)
+            .map(|owner| (owner, f.app.state.launch_epoch))
+    } else { None };
+    let returned_collection = live_collection_scope.and_then(|(owner, login)| {
+        take_nested_collection_return(bp, ui, model, owner, login)
+    });
+    let top = if let Some(id) = returned_collection {
+        bp.focus.pause_frame();
+        bp.focus.suppress_drawer_pointer();
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = false;
+        f.view.top() - bp.scroller("page").pos
+    } else { top };
     let sort_open = bp.library_filter_drawer.as_ref().is_some_and(LibraryFilterDrawerState::is_sort_menu);
     let gallery_contrast = library_interface_contrast(
         steam_layout, covered, model, || bp.settings.ensure_accessibility_loaded().high_contrast,
@@ -1978,6 +2115,25 @@ pub(crate) fn draw(
                 && model.shortcuts.iter().any(|shortcut| shortcut.focus_id == *id && shortcut.owner == view.owner)
         });
         w08_store_view(ui, view);
+    }
+    if let Some(id) = returned_collection {
+        if bp.focus.exists(id) && let Some((rect, Place::Page)) = bp.focus.focused() {
+            let clip = f.view.intersect(ui.clip_rect());
+            if clip.is_positive() && rect.is_positive()
+                && (rect.top() < clip.top() || rect.bottom() > clip.bottom())
+            {
+                let scroll = bp.scroller("page");
+                let start = scroll.pos + rect.top() - clip.top();
+                scroll.reveal(start, start + rect.height(), clip.height(), 0.0);
+            }
+        } else {
+            bp.focus.current = None;
+        }
+        ui.ctx().request_repaint();
+        return (height, None); // Retired member input cannot reopen the collection.
+    }
+    if let Some((owner, login)) = live_collection_scope {
+        record_nested_collection_action(bp, ui, model, owner, login, action.as_ref());
     }
     (height, action)
 }
@@ -4176,7 +4332,7 @@ fn draw_collection_breadcrumb(
     let row_h = paint::row_height(44.0, s);
     let back_label = t!("Back");
     let back_w = (paint::text_width(ui.painter(), back_label, w::font_semibold(14.0 * s)) + 52.0 * s)
-        .max(96.0 * s);
+        .max(96.0 * s).min(width);
     let back_rect = Rect::from_min_size(pos2(left, top), vec2(back_w, row_h));
     let hit = primitives::sp_button(
         ui,
@@ -4191,21 +4347,29 @@ fn draw_collection_breadcrumb(
         s,
     );
 
-    let title_x = back_rect.right() + 16.0 * s;
-    let title_max_w = (left + width - title_x).max(1.0);
-    let heading = format!("{}  ({count})", name.to_uppercase());
-    paint::line(
-        ui.painter(),
-        pos2(title_x, back_rect.center().y),
-        Align2::LEFT_CENTER,
-        &heading,
-        w::font_bold(SpTypography::PAGE_TITLE * s),
-        SpPalette::HIGH_EMPHASIS,
-        title_max_w,
-    );
+    // Keep the live count visible even when the title ellipsizes. At narrow
+    // widths use a second row rather than competing with the Back hit target.
+    let font = w::font_bold(SpTypography::PAGE_TITLE * s);
+    let counter = format!("({count})");
+    let gap = (16.0 * s).min(width * 0.075);
+    let count_w = paint::text_width(ui.painter(), &counter, font.clone()).min(width);
+    let on_same_row = width - back_w - count_w - 2.0 * gap >= 80.0 * s;
+    let title_x = if on_same_row { back_rect.right() + gap } else { left };
+    let title_y = if on_same_row { back_rect.center().y } else { back_rect.bottom() + gap + row_h * 0.5 };
+    let count_x = left + width - count_w;
+    let title_max_w = count_x - gap - title_x;
+    let painter = ui.painter().with_clip_rect(clip);
+    if title_max_w > 0.0 {
+        paint::line(&painter, pos2(title_x, title_y), Align2::LEFT_CENTER,
+            &name.to_uppercase(), font.clone(), SpPalette::HIGH_EMPHASIS, title_max_w);
+    }
+    paint::line(&painter, pos2(count_x, title_y), Align2::LEFT_CENTER,
+        &counter, font, SpPalette::HIGH_EMPHASIS, count_w);
 
-    let action = hit.activated.then_some(LibraryAction::ExitCollection);
-    (back_rect.bottom() + 16.0 * s, action)
+    let action = (hit.activated && !bp.focus.moved && super::super::recording_full_rect(back_rect, clip))
+        .then_some(LibraryAction::ExitCollection);
+    let bottom = if on_same_row { back_rect.bottom() } else { title_y + row_h * 0.5 };
+    (bottom + 16.0 * s, action)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12079,6 +12243,25 @@ mod tests {
         assert_eq!(frame(&mut drawer).0, (Some(LibraryAction::ApplyFilters(expected)), true));
         assert_eq!(frame(&mut drawer).0, (None, true), "no replay after Apply");
         assert_eq!(model.deck_filter, DeckFilter::Any);
+    }
+
+    #[test]
+    fn w42_nested_collection_return_accepts_only_causal_direct_back() {
+        let mut ticket = CollectionReturnWindow::new(15);
+        assert!(!ticket.restore(15, true)); // the host handles the ordinary exit
+        assert!(!ticket.observe_drill(17, true)); // no member departure
+        ticket.departure();
+        assert!(!ticket.observe_drill(17, false));
+        assert!(!ticket.observe_drill(18, true));
+        assert!(ticket.observe_drill(17, true));
+        assert!(ticket.restore(17, false)); // a subsequent collection-level B
+        assert!(!ticket.restore(19, true));
+        ticket.departure();
+        assert!(ticket.observe_drill(19, true));
+        assert!(ticket.restore(19, false));
+        let first = CollectionKey::LocalGroup { owner: 41, id: 7 };
+        let same_title_elsewhere = CollectionKey::LocalGroup { owner: 41, id: 9 };
+        assert_ne!(collection_card_id(&first), collection_card_id(&same_title_elsewhere));
     }
 
     #[test]
