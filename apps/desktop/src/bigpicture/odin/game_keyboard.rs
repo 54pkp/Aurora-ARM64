@@ -2426,7 +2426,8 @@ mod tests {
         use crate::bigpicture::osk_prefs::OskPositionMode;
 
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
-        for lose_text_owner in [false, true] {
+        enum Retreat { FreshTouch, Controller, Lost }
+        for retreat in [Retreat::FreshTouch, Retreat::Controller, Retreat::Lost] {
             let ctx = w36_floating_steam_context(100, OskPositionMode::DockBottom);
             let req = SteamworksTextInputRequest {
                 app_id: 42, token: "w36-floating-fixture".into(), pid: 123, request_id: 70,
@@ -2455,21 +2456,58 @@ mod tests {
             assert!(ed.cancel_touch.is_some_and(|touch| touch.valid));
             assert!(ed.set_floating_placement(&key, Some(placement)));
             assert!(ed.cancel_touch.is_some_and(|touch| !touch.valid));
+            assert!(ed.used_floating_placement().is_none(), "not yet painted");
 
-            g11_frame_with_events(&ctx, &mut ed, screen, 2.0, vec![Press::Rt], g11_touch(old_cancel, false));
-            assert!(ctx.read_response(cancel_id).unwrap().rect.center().y < screen.center().y);
+            let shown = g11_frame_with_events(&ctx, &mut ed, screen, 2.0, vec![Press::Rt], g11_touch(old_cancel, false));
+            assert_eq!(shown.pixels_per_point, 1.5);
+            let field = Rect::from_min_max(pos2(350.0 / 1.5, 900.0 / 1.5), pos2(880.0 / 1.5, 940.0 / 1.5));
+            assert_eq!(ed.osk.avoid_rect, Some(field));
             assert_eq!(ed.used_floating_placement(), Some(placement));
+
+            // Prove first-frame placement from the real clipped paint, not a
+            // response by the old Cancel ID (egui hit-tests the previous pass).
+            // A divider at half the screen is not the field or keyboard edge.
+            let fill = OskSkinColors::for_preset(OskThemePreset::SteamDeckDefault).shell_bg;
+            let shell_fills = || shown.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == fill => Some(r.rect.intersect(shape.clip_rect)),
+                _ => None,
+            });
+            let close = |a: f32, b: f32| (a - b).abs() < 0.05;
+            let panel = shell_fills().find(|r| close(r.top(), screen.top()) && r.height() >= 5.0 * paint::MIN_HIT_TARGET_PX)
+                .expect("the first verified placement paints the keyboard at the top");
+            let bar = shell_fills().find(|r| close(r.top(), panel.bottom()) && close(r.width(), screen.width()) && r.height() >= 20.0)
+                .expect("the actual draft band remains usable and adjacent");
+            assert!(!panel.intersect(field).is_positive() && !bar.intersect(field).is_positive());
+            assert!(!bar.intersect(panel).is_positive() && !panel.contains(old_cancel));
+
             assert_eq!(ed.draft, "稿");
             assert_eq!(ed.osk.demo_composition().unwrap().0, preedit);
-            assert!(ed.cancel_touch.is_none() && ed.take_submission().is_none());
+            assert!(!ed.closed && ed.cancel_touch.is_none() && ed.take_submission().is_none());
 
-            if lose_text_owner {
-                // The worker's actual Deactivate -> Lost transition retires
-                // the old spelling and drops any stale local confirmation.
-                assert!(ed.change(Status::Lost));
-                w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![Press::A, Press::Rt]);
-            } else {
-                w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![Press::B, Press::Rt]);
+            match retreat {
+                Retreat::FreshTouch => {
+                    // Let egui's hit pass see the relocated paint before
+                    // pressing. No synthetic cancel action may bypass it.
+                    w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![]);
+                    assert_eq!(ed.osk.demo_composition().unwrap().0, preedit);
+                    let cap = ctx.read_response(cancel_id).expect("new Cancel cap").rect;
+                    assert!(panel.expand(0.05).contains_rect(cap) && !cap.contains(old_cancel));
+                    assert!(cap.height() >= paint::MIN_HIT_TARGET_PX - 0.05);
+                    let at = cap.center();
+                    g11_frame_with_events(&ctx, &mut ed, screen, 2.4, vec![], g11_touch(at, true));
+                    assert!(ed.cancel_touch.is_some_and(|touch| touch.valid && touch.cap.rect == cap));
+                    assert!(!ed.closed && ed.take_submission().is_none());
+                    g11_frame_with_events(&ctx, &mut ed, screen, 2.6, vec![Press::Rt], g11_touch(at, false));
+                }
+                Retreat::Controller => {
+                    w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![Press::B, Press::Rt]);
+                }
+                Retreat::Lost => {
+                    // The worker's actual Deactivate -> Lost transition
+                    // retires the old spelling and stale local confirmation.
+                    assert!(ed.change(Status::Lost));
+                    w07_g11_draw(&ctx, &mut ed, screen, 2.2, vec![Press::A, Press::Rt]);
+                }
             }
             assert!(!ed.osk.composing() && ed.draft.is_empty());
             let result = ed.take_submission().expect("one cancellation for the original request");
