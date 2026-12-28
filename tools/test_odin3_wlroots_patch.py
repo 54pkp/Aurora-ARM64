@@ -222,5 +222,194 @@ class WlrootsPatchTests(unittest.TestCase):
                         a.index("drm->odin_takeover_clean_done = true;"))
 
 
+
+class NativeTearLeaseTests(unittest.TestCase):
+    """Test the packaged postimage, never connect to an IPC socket or a device."""
+    @classmethod
+    def setUpClass(cls):
+        cls.parts = {}
+        for name in ("presentation", "odin-native-color"):
+            raw = (PATCH.parent / ("sway-1.12-" + name + ".patch")).read_bytes()
+            cls.parts[name] = parse_patch(b"".join(s for s in raw.splitlines(True)
+                                                   if not s.startswith(b"diff --git ")))
+        cls.native = cls.parts["odin-native-color"]
+        cls.ipc = cls.native["sway/ipc-server.c"]
+        cls.output = cls.native["sway/desktop/output.c"]
+        cls.presentation = cls.parts["presentation"]["sway/ipc-json.c"]
+
+    def func(self, name):
+        signature = re.search(r"(?m)^(?:static )?(?:bool |void |uint64_t |struct wlr_surface \*)" + name + r"\([^;{}]*\) \{", self.ipc)
+        self.assertIsNotNone(signature, name)
+        return compact_c(self.ipc[signature.end():].split("\n}", 1)[0])
+
+    def test_original_peer_and_bind_authority_precede_tear(self):
+        req = self.func("odin_request")
+        order = ['!odin_color.enabled', 'SO_PEERCRED', 'peer.uid != geteuid()', '"OWNER "',
+                 'peer.pid != odin_color.owner', '!odin_alive(&odin_color.app_watch)',
+                 '"TEAR1 "', '!odin_fields(buf + 6, 7, v)', 'odin_tear_grant(client, v)',
+                 '"CLEAR"', '"BIND "', 'odin_watch_pid(&odin_color.game_watch',
+                 'odin_color.birth = v[2]', 'odin_color.binding = client']
+        self.assertEqual(sorted(map(req.index, order)), list(map(req.index, order)))
+        for token in ("*p < '1'", "*p > '9'", "strtoull(p, &end, 10)", "errno || *end !="):
+            self.assertIn(token, self.func("odin_fields"))
+        for token in ("size > 160", "strlen(buf) != size", "getppid() != odin_color.supervisor"):
+            self.assertIn(token, req)
+
+    def test_all_seven_wire_values_bound_and_fresh(self):
+        grant = self.func("odin_tear_grant")
+        contract = re.findall(r"v\[(\d)\] != (?:\(uint64_t\))?odin_color\.(\w+)", grant)
+        self.assertEqual(contract, list(zip("012345", ("app_id", "game", "birth", "dev",
+                                                       "ino", "view_id"))))
+        for guard in ("odin_tear.client ||", "client == odin_color.control",
+                      "client == odin_color.binding", "!odin_color.binding", "!v[6]",
+                      "v[6] <= odin_tear.last_ticket", "!odin_open(client)"):
+            self.assertIn(guard, grant[:grant.index("return false;")])
+        self.assertIn("odin_tear.last_ticket = odin_tear.ticket = v[6]", grant)
+        self.assertNotIn("last_ticket =", self.func("odin_tear_revoke"))
+
+    def test_one_request_one_positive_json_preserves_incumbent(self):
+        ipc = compact_c(self.ipc)
+        self.assertIn("const bool first = !client->odin_seen; client->odin_seen = true;", ipc)
+        self.assertIn("if (client->odin_tear_only) { ipc_client_disconnect(client);", ipc)
+        self.assertIn("if (tear && first) { client->odin_tear_only = true; }", ipc)
+        self.assertIn("if (!ok && !tear)", ipc)
+        self.assertIn(r'"[{\"success\":true,\"ticket\":%" PRIu64 "}]"', ipc)
+        self.assertIn("n <= 0 || (size_t)n >= sizeof(reply)", ipc)
+        self.assertIn("char reply[128]", ipc)
+        self.assertLess(len('[{"success":true,"ticket":18446744073709551615}]'), 128)
+
+    def test_native_single_view_and_no_hint_or_global_writes(self):
+        target = self.func("odin_tear_target")
+        for guard in ("!out->allow_tearing", "!server.session->active", "!wlr_output_is_drm",
+                      "ipc_odin_game_surface(out", "v->type != SWAY_VIEW_XDG_SHELL",
+                      "TEARING_WINDOW_HINT", "TEARING_OVERRIDE_TRUE",
+                      "root_for_each_container(odin_tear_count_views", "matches == 1"):
+            self.assertIn(guard, target)
+        existing = self.func("ipc_odin_game_surface")
+        for guard in ("odin_open(odin_color.control)", "odin_open(odin_color.binding)",
+                      "odin_alive(&odin_color.app_watch)", "odin_alive(&odin_color.game_watch)",
+                      "seat_get_focus", "focused_surface != con->view->surface",
+                      "odin_matches_view", "odin_scope()", "odin_menu_active()"):
+            self.assertIn(guard, existing)
+        self.assertNotRegex(compact_c(self.ipc + self.output),
+                            r"->(?:tearing_hint|tearing_mode|allow_tearing)\s*=(?!=)")
+
+    def test_root_buffer_selected_and_output_policy_preserved(self):
+        candidate = self.func("ipc_odin_tear_candidate")
+        for required in ("surface != odin_tear.surface", "WLR_OUTPUT_STATE_BUFFER",
+                         "WLR_PRIVATE.prev_scanout", "!vis.seen || vis.other || !vis.root_buffer",
+                         "cb->source->n_locks > 0", "buffer == state->buffer ? odin_tear.ticket : 0"):
+            self.assertIn(required, candidate)
+        self.assertIn("if (ss->surface == visible->surface) { visible->root_buffer = buffer->buffer;",
+                      self.func("odin_buffer"))
+        paint = compact_c(self.output)
+        order = ["wlr_scene_output_build_state", "ipc_odin_tear_candidate",
+                 "if (output_can_tear(output) || tear_ticket)", "wlr_output_test_state",
+                 "if (tear_ticket &&", "if (!output_can_tear(output))",
+                 "if (!wlr_output_commit_state", "else if (pending.committed & WLR_OUTPUT_STATE_BUFFER)",
+                 "ipc_odin_tear_committed"]
+        self.assertEqual(list(map(paint.index, order)), sorted(map(paint.index, order)))
+
+    def test_revoke_cannot_modify_color_binding_and_never_rearms(self):
+        revoke = self.func("odin_tear_revoke")
+        for token in ("ipc_json_set_odin_tear_probe(NULL)", "output_commit.link",
+                      "session_active.link", "session_destroy.link", "odin_tear.client = NULL",
+                      "odin_tear.surface = NULL", "odin_tear.queued = false",
+                      "shutdown(client->fd, SHUT_RDWR)"):
+            self.assertIn(token, revoke)
+        self.assertNotIn("odin_native_color_clear_binding", revoke)
+        self.assertNotIn("odin_color.", revoke)
+        for entry in ("ipc_odin_focus_changed", "odin_native_color_clear_binding",
+                      "odin_disconnect", "odin_tear_session_changed", "odin_tear_output_commit",
+                      "ipc_odin_headroom_topology_changed", "ipc_odin_headroom_fault"):
+            self.assertIn("odin_tear_revoke()", self.func(entry))
+        self.assertIn("odin_tear_live(out)", self.func("odin_tear_proof"))
+
+    def test_source_present_predicate_rejects_every_missing_witness(self):
+        present = self.func("ipc_odin_tear_present")
+        same = re.search(r"bool same = (.*?);", present).group(1).split(" && ")
+        verify = re.search(r"odin_tear.proven_ns = (.*?) \? ns : 0;", present).group(1).split(" && ")
+        expected = {"odin_tear.queued", "e->output == out->wlr_output",
+                    "e->commit_seq == odin_tear.queued_seq", "e->commit_seq == out->wlr_output->commit_seq",
+                    "physical", "e->presented", "(e->flags & needed) == needed",
+                    "ns > odin_tear.granted_ns", "ns >= odin_tear.queued_after_ns"}
+        guards = same + [atom for atom in verify if atom != "same"]
+        self.assertIn("same", verify)
+        self.assertEqual(set(guards), expected)
+        self.assertEqual(len(guards), len(expected))
+        for rejected in (None, *expected):
+            values = {atom: atom != rejected for atom in expected}
+            values["same"] = all(values[atom] for atom in same)
+            self.assertEqual(all(values[atom] for atom in verify), rejected is None)
+        self.assertIn("odin_tear.queued = false;", present)
+        self.assertIn("WLR_OUTPUT_PRESENT_ZERO_COPY", present)
+        proof = self.func("odin_tear_proof")
+        self.assertIn("ns == odin_tear.proven_ns", proof)
+        self.assertIn("seq == odin_tear.proven_seq", proof)
+        emitted = compact_c(self.presentation)
+        self.assertIn('json_object_new_boolean(!(flip.flags & WLR_OUTPUT_PRESENT_VSYNC))', emitted)
+        self.assertIn('if (ticket) { json_object_object_add(sample, "ticket"', emitted)
+        self.assertIn('flip.seq != output->wlr_output->commit_seq', emitted)
+
+    def test_pinned_sway_both_patch_chains_without_writing(self):
+        import hashlib
+        import os
+        import tarfile
+
+        archive = os.environ.get("AURORA_QA_SWAY_ARCHIVE")
+        if not archive:
+            self.skipTest("set AURORA_QA_SWAY_ARCHIVE to the already-local pinned Sway source")
+        archive = Path(archive)
+        self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),
+                         "ce99acaba09282e565313699636f767a62c4d6aa772c036b3dd26762be8e0676")
+        initial = ("text-input", "presentation", "titleless-stack", "odin-menu")
+        tails = (("odin-native-color",), ("game-capture", "game-input", "game-scaling", "live-output"))
+        with tarfile.open(archive, "r:gz") as tar:
+            for tail in tails:
+                files = {}
+                for name in initial + tail:
+                    lines = (PATCH.parent / ("sway-1.12-" + name + ".patch")).read_bytes()
+                    lines = lines.replace(b"\r\n", b"\n").splitlines(keepends=True)
+                    i = 0
+                    while i < len(lines):
+                        if not lines[i].startswith(b"--- "):
+                            i += 1
+                            continue
+                        old, new = lines[i][4:].strip(), lines[i + 1][4:].strip()
+                        path = new.removeprefix(b"b/").decode()
+                        if path not in files:
+                            src = "sway-88869399f421d9180dd8b6ed0b5a1f4a3585d252/" + path
+                            files[path] = ([] if old == b"/dev/null"
+                                           else tar.extractfile(src).read().splitlines(True))
+                        orig, post, pos = files[path], [], 0
+                        i += 2
+                        while i < len(lines) and lines[i].startswith(b"@@ "):
+                            m = HUNK.fullmatch(lines[i].decode().rstrip("\n"))
+                            self.assertIsNotNone(m, (name, path))
+                            a, n = int(m[1]), int(m[2] or 1)
+                            b, k = int(m[3]), int(m[4] or 1)
+                            start, dest = a - bool(n), b - bool(k)
+                            i += 1
+                            before, after = [], []
+                            while len(before) < n or len(after) < k:
+                                line = lines[i]
+                                i += 1
+                                self.assertIn(line[:1], (b" ", b"+", b"-"))
+                                if line[:1] != b"+":
+                                    before.append(line[1:])
+                                if line[:1] != b"-":
+                                    after.append(line[1:])
+                            self.assertEqual((len(before), len(after)), (n, k))
+                            self.assertGreaterEqual(start, pos)
+                            self.assertTrue(orig[start:start + n] == before, (name, path, a))
+                            post.extend(orig[pos:start])
+                            self.assertEqual(len(post), dest, (name, path, b))
+                            post.extend(after)
+                            pos = start + n
+                        files[path] = post + orig[pos:]
+                paint = b"".join(files["sway/desktop/output.c"])
+                self.assertEqual(b"ipc_odin_tear_committed(output" in paint, tail[0] == "odin-native-color")
+
+
 if __name__ == "__main__":
     unittest.main()
