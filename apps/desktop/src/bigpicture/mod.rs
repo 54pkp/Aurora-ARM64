@@ -5450,6 +5450,9 @@ impl BigPicture {
         let raw_a_count = self.queued.iter().filter(|p| **p == Press::A).count()
             + ctx.input(|i| i.events.iter().filter(|e| matches!(e, egui::Event::Key {
                 key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: false, .. })).count());
+        // drain_presses gives footer pointer hints the same flag as pad edges.
+        // Require a B already in the real pad queue, not a synthesized hint.
+        let physical_note_back = self.queued.iter().any(|p| *p == Press::B);
         let raw_recording_a = raw_a_count == 1 && self.pointer_hint.is_none()
             && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input;
         let mut presses = if family_owns_input || embedded_typing || self.launch_dialog {
@@ -5629,6 +5632,7 @@ impl BigPicture {
         let mut stick_scroll = 0.0f32;
         let mut osk_input = osk::OskInput::default();
         let steam_launcher = !self.in_game() && self.is_steam_skin();
+        let mut restored_note_focus = None;
         if let Some(m) = &mut self.menu {
             if presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
                 self.open_quick_access(&ctx, quick_access::Section::System, now);
@@ -5823,6 +5827,37 @@ impl BigPicture {
                             ctx.request_repaint();
                             // The exact old drawer becomes interactive only in a later pass.
                             return;
+                        }
+                        // Give a visibly expanded note first refusal only
+                        // after the existing higher-priority Back handlers.
+                        if physical_note_back && !from_keys && steam_launcher && self.active
+                            && !reader_cover_at_start && !private_beta_owned && !private_beta_fenced
+                            && !typing && !top_input.pointer && !top_input.unsettled
+                            && !settings_dropdown_frame.blocks_background && !view_layout_frame
+                            && !self.chat_input_blocked && handoff::focused(&ctx)
+                            && self.focus_arbitrator.active_layer() == focus_arbitrator::ForegroundLayer::LauncherBase
+                            && self.page_focus_frame_current(&page, input_page_epoch)
+                            && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released())
+                            && self.steam_detail_tab == steam_ui::detail::DetailTab::YourStuff
+                            && let Page::Game(id) = page
+                            && let Some(scope) = screens::game_notes_scope(self, app, id, true)
+                            && let Some(back) = screens::consume_game_note_back(&ctx, scope, self.focus.current)
+                        {
+                            press = false;
+                            dir = None;
+                            submit = false;
+                            (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
+                            stick_scroll = 0.0;
+                            if let screens::GameNoteBack::Collapsed(row) = back {
+                                self.focus.current = Some(row);
+                                self.focus.by_pointer = false;
+                                restored_note_focus = Some(row);
+                                nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
+                                ctx.request_repaint();
+                            }
+                            // The entire old batch (including any repeated B)
+                            // belongs to the closed note, not the underlying page.
+                            break;
                         }
                         let leaving_search = self.is_steam_skin() && self.page() == Page::Search;
                         self.back(now);
@@ -6246,6 +6281,18 @@ impl BigPicture {
             let _ = w21_take_settings_body_confirm(&ctx);
         }
         let height = screens::draw(self, &mut content, &mut f, pos);
+        if let Some(row) = restored_note_focus
+            && !overlay_blocks_bg && !top_block_body && content.is_enabled()
+            && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
+            && self.steam_detail_tab == steam_ui::detail::DetailTab::YourStuff
+            && self.focus.exists(row)
+        {
+            // The original row registers even outside the clip. The existing
+            // Focus/DetailReveal path below scrolls it into the live body.
+            self.focus.current = Some(row);
+            self.focus.by_pointer = false;
+            self.focus.moved = true;
+        }
         if painted_page == Page::Settings {
             let accepted = w21_take_settings_body_confirm(&ctx);
             if settings_confirm_candidate
