@@ -3048,7 +3048,7 @@ mod tests {
                 "这是很长的合成用户路径-SyntheticUserWithLongDirectory/".repeat(3));
             let time = 1_716_400_000 + i;
             report.files.push(CloudFile { raw: format!("%WinMyDocuments%{name}"),
-                name: name.clone(), time, size: 8192 });
+                name: name.clone(), time, size: 8192, size_reported: true });
             report.conflicts.push(CloudConflict { name, local_time: time + 60,
                 local_size: 17, cloud_time: time, cloud_size: 8192 });
         }

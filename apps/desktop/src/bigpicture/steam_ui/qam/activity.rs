@@ -1963,7 +1963,7 @@ mod tests {
                 focus.current = Some(target);
                 let full = Rect::from_min_max(pos2(40.0, 80.0), pos2(240.0, 80.0 + pitch + 2.0));
                 let slice = Rect::from_min_max(full.min, pos2(full.right() - 1.0, full.bottom()));
-                let mut frame = |clip: Rect, start, press, expected_pitch, action| {
+                let mut frame = |clip: Rect, start: f32, press: bool, expected_pitch: f32, action: Option<ActivityAction>| {
                     let mut avatars = Vec::new();
                     let mut out = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), ..Default::default()

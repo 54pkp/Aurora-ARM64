@@ -7317,7 +7317,22 @@ mod ui_w09_k3_scope_tests{
         record_scoped_save_receipt(&shared,101,Some(42),Some(p.clone()),Some(a.clone()),Ok(Some(p.clone())),Some(1234),None);
         record_scoped_save_receipt(&shared,101,Some(42),Some(p),Some(a.clone()),Err("duplicate"),None,None);
         assert_eq!(mgr.completed_save_receipts(&a).len(),1);
-        assert_eq!(mgr.completed_save_receipts_for_account(10).len(),1);
+        // The gallery's account-wide reader now uses the global manager.
+        // Keep this fixture isolated: verify the actual complete local index,
+        // including the account, job and terminal result, without installing
+        // a synthetic global recorder or duplicating its gallery projection.
+        {
+            let status = shared.lock().unwrap();
+            let indexed: Vec<_> = status.completed.values().map(|receipt|
+                (receipt.job_id, receipt.scope.as_ref().map(|scope| scope.account), receipt.result.is_ok())
+            ).collect();
+            assert_eq!(indexed, [(101, Some(10), true), (102, Some(11), false)]);
+        }
+        #[cfg(target_os = "linux")]
+        assert!(RecordingManager::try_completed_save_receipts_for_account(0).is_none());
+        assert_eq!(mgr.completed_save_receipts(&b).len(),1);
+        assert!(mgr.completed_save_receipts(&scope(11,42,3,"DSI-1")).is_empty());
+        assert!(mgr.save_receipt(&a,101).unwrap().result.is_ok());
         assert!(mgr.save_receipt(&a,102).is_none());
         assert_eq!(mgr.save_receipt(&b,102).unwrap().result,Err("fixture capacity failure"));
         assert_eq!(mgr.take_completed_save_receipt().unwrap().job_id,102);
