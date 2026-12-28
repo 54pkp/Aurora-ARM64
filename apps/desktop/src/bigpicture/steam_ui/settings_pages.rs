@@ -3245,7 +3245,8 @@ mod row_renderer {
                             (Some(i), false, true) => (i + 1 < tabs.len()).then_some(i + 1),
                             _ => None,
                         };
-                        let enabled = !skin_overlay && child.is_enabled() && !settings_dropdown_open(bp);
+                        let enabled = !skin_overlay && child.is_enabled() && !settings_dropdown_open(bp)
+                            && body_input.active;
                         let step = if enabled { horizontal.or(shoulder) } else { None };
                         let mixed_confirm = if let Some(i) = step {
                             bp.focus.redirect_direction(ids[i]);
@@ -5587,11 +5588,85 @@ mod columns {
             } else {
                 0
             };
+            let storage_returning = bp.settings.storage_return_expected.is_some()
+                || bp.settings.storage_copy_return.is_some();
             check_storage_return_row(bp, &list_rows);
             downloads::restore_storage_copy_anchor(bp, f.app.state.steam_id, f.app.state.launch_epoch, ctx, &list_rows);
+            let mut storage_focus = None;
+            let mut storage_block_input = false;
+            let mut storage_retargeted = false;
+            if steam_skin && steam_launcher && bp.settings.section == STORAGE
+                && bp.settings.storage_detail_parent.is_none() && matches!(bp.page(), Page::Settings)
+            {
+                let projected = storage_details::StorageRootFocusRows::from_rows(&list_rows);
+                if root_owns_input && !mixed_section && !skin_overlay && ui.is_enabled()
+                    && crate::bigpicture::handoff::focused(ctx)
+                {
+                    let scope = storage_details::StorageRootFocusScope {
+                        visit: bp.page_focus_epoch, opened: bp.page_since.to_bits(),
+                        owner: crate::offline_ui::session_owner(&f.app.state),
+                        login: f.app.state.launch_epoch,
+                        connection: f.app.state.connection_attempt, viewport: ctx.viewport_id(),
+                    };
+                    let key = Id::unique(("w50-storage-root-focus-visit", ctx.viewport_id()));
+                    let prior = ctx.data(|d| d.get_temp::<storage_details::StorageRootFocusVisit>(key));
+                    let frame = ctx.cumulative_frame_nr();
+                    let (down, edge) = ui.input(|i| (i.pointer.primary_down(),
+                        i.pointer.primary_pressed() || i.pointer.primary_released()));
+                    let (next, blocked, changed) = storage_details::StorageRootFocusVisit::advance(
+                        prior.as_ref(), frame, scope, projected.clone(), down, edge);
+                    storage_block_input = blocked;
+                    if blocked {
+                        // The previous geometry may already have taken a tentative direction
+                        // step; never let its confirm, held pointer, release or wheel reach
+                        // a newly bound copy. Keep a genuine Back/return marker intact.
+                        bp.focus.take_press();
+                        bp.focus.suppress_drawer_pointer();
+                        bp.settings.pending_step = None;
+                        if changed {
+                            bp.settings.last_row_index = None;
+                            bp.settings.rows_paused = None;
+                            let mount_changed = prior.as_ref().is_some_and(|old|
+                                old.scope != scope || (old.rows.selected.is_some()
+                                    && !projected.same_selected_mount(&old.rows)));
+                            if mount_changed && !storage_returning {
+                                let scroll = bp.scroller("rows");
+                                scroll.pos = 0.0;
+                                scroll.target = 0.0;
+                            }
+                            let current = bp.focus.current;
+                            let old = prior.as_ref().and_then(|p| p.prior_rows(scope, frame));
+                            let previous_body = source.or(bp.settings.last_focus)
+                                .filter(|id| old.is_some_and(|p| p.contains(*id)));
+                            let in_body = current.is_some_and(|id| !is_nav(Some(id))
+                                && !is_tab(Some(id)) && !crate::bigpicture::is_bar_id(id));
+                            if !storage_returning && (in_body || (previous_body.is_some()
+                                && column_move == SettingsColumnMove::Stay))
+                            {
+                                let requested = if projected.selected_tab() == current {
+                                    current
+                                } else { previous_body.or(current) };
+                                storage_retargeted = true;
+                                if let Some(id) = projected.focus_after_change(old, requested) {
+                                    bp.focus.redirect_direction(id);
+                                    bp.settings.last_focus = Some(id);
+                                } else {
+                                    focus_current_section_rail(bp);
+                                }
+                            }
+                        }
+                        if !down { ctx.request_repaint(); }
+                    }
+                    if let Some(selected) = projected.selected.as_ref() {
+                        bp.settings.storage_volume_view = Some(selected.clone());
+                    }
+                    ctx.data_mut(|d| d.insert_temp(key, next));
+                }
+                storage_focus = Some(projected);
+            }
             let painted_contents = !list_rows.is_empty() && area.intersect(ui.clip_rect()).is_positive();
             let painted_text = super::settings_paint::settings_text_scale_pct(ctx);
-            let wheel = if ui.rect_contains_pointer(area) {
+            let wheel = if !storage_block_input && ui.rect_contains_pointer(area) {
                 ui.input(|i| i.smooth_scroll_delta.y)
             } else { 0.0 };
             let scroll = bp.scroller("rows");
@@ -5600,10 +5675,10 @@ mod columns {
             let body_input = dropdowns::W21BodyInput {
                 native: steam_skin,
                 active: !mixed_section && !skin_overlay && ui.is_enabled()
-                    && !controller_block_input
+                    && !controller_block_input && !storage_block_input
                     && matches!(bp.page(), Page::Settings) && crate::bigpicture::handoff::focused(ctx),
                 scrolling,
-                direction: dir,
+                direction: if storage_block_input { None } else { dir },
                 clip: area.intersect(ui.clip_rect()),
                 reveal: std::cell::Cell::new(None),
             };
@@ -5614,7 +5689,7 @@ mod columns {
                     reference: body_reference, gap_style, gap_group, gap2, gap2_system, gap7_screen, gap8_downloads, gap1b_cards,
                     gap19_security, download_unit, controller_inventory, visible_controller_cards, gap18_inventory,
                     gap18_advanced, security_grouped, security_more_open, security_more_id, skin_overlay,
-                    dir,
+                    dir: if storage_block_input { None } else { dir },
                 }.render(bp, ui, f, list_rows, &body_input);
             if steam_skin {
                 bp.settings.pending_step = None;
@@ -5658,10 +5733,12 @@ mod columns {
                 && !(root_owns_input && bp.focus.current.is_some_and(crate::bigpicture::is_bar_id))
                 && reveal.is_none()
                 && !(steam_skin && bp.settings.section==CONTROLLER && controller_focus.is_none())
-                && (!rendered_rows.is_empty() || controller_focus.is_some())
+                && (!rendered_rows.is_empty() || controller_focus.is_some() || storage_focus.is_some())
             {
                 let ids: Vec<Id> = rendered_rows.iter().map(|(id, _, _)| *id).collect();
-                let fallback=if let Some((safe,retired))=controller_focus.as_ref() {
+                let fallback=if let Some(projected)=storage_focus.as_ref() {
+                    projected.rendered_focus(bp.focus.current, &ids)
+                } else if let Some((safe,retired))=controller_focus.as_ref() {
                     super::controller_semantic_focus(bp.focus.current,&ids,safe,retired)
                 } else {
                     Self::resolve_row_focus(bp.focus.current,&ids,bp.settings.last_row_index)
@@ -5669,7 +5746,8 @@ mod columns {
                 if let Some(fallback_id)=fallback
                     && let Some(idx) = rendered_rows.iter().position(|(id, _, _)| *id == fallback_id)
                 {
-                    if controller_focus.is_some() && bp.focus.current!=Some(fallback_id) {
+                    if (controller_focus.is_some() || storage_focus.is_some())
+                        && bp.focus.current!=Some(fallback_id) {
                         bp.focus.take_press();
                         bp.focus.redirect_direction(fallback_id);
                         bp.settings.rows_paused=None;
@@ -5678,14 +5756,15 @@ mod columns {
                     bp.settings.last_focus = Some(fallback_id);
                     bp.settings.last_row_index = Some(idx);
                     reveal = Some(rendered_rows[idx]);
-                } else if controller_focus.is_some() {
+                } else if controller_focus.is_some() || storage_focus.is_some() {
                     bp.focus.take_press();
                     focus_current_section_rail(bp);
                 }
             }
             // Leading info rows can fill the entire viewport. Reveal the first
             // actionable row before stepping the scroller, including on A / Right.
-            let mut entry = first_row.filter(|_| (enter_rows || into_rows) && !controller_retargeted);
+            let mut entry = first_row.filter(|_| (enter_rows || into_rows)
+                && !controller_retargeted && !storage_retargeted && !storage_block_input);
             // User explicitly entered Notifications' body. A previously
             // focused real account cell is restored only for this login and
             // when current rows actually contain it; never submit on return.
@@ -5729,26 +5808,31 @@ mod columns {
                 bp.settings.last_row_index = rendered_rows.iter().position(|(row,_,_)|*row==id);
             }
             let activated_row = picked.is_some() || picked_step.is_some();
-            let manual = wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer;
+            let manual = !storage_block_input
+                && (wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt || bp.focus.by_pointer);
             let reveal = Self::follow_row(
                 &mut bp.settings.rows_paused,
                 entry.or(reveal),
                 entry.is_none() && !activated_row && reveal_only.is_none() && manual,
-                entry.is_some() || (dir.is_some() && !controller_block_input) || activated_row || reveal_only.is_some(),
+                entry.is_some() || storage_retargeted
+                    || (dir.is_some() && !controller_block_input && !storage_block_input)
+                    || activated_row || reveal_only.is_some(),
             );
             let reveal = if reveal_only.is_some() { reveal }
                 else { Self::adjust_first_row_reveal(reveal, bp.focus.current, first_row, view) };
             let sc = bp.scroller("rows");
             let painted_scroll_pos = sc.pos;
-            sc.target -= wheel;
-            if f.stick_scroll != 0.0 {
-                sc.target += f.stick_scroll;
-            }
-            if f.lt {
-                sc.target -= view * 0.75;
-            }
-            if f.rt {
-                sc.target += view * 0.75;
+            if !storage_block_input {
+                sc.target -= wheel;
+                if f.stick_scroll != 0.0 {
+                    sc.target += f.stick_scroll;
+                }
+                if f.lt {
+                    sc.target -= view * 0.75;
+                }
+                if f.rt {
+                    sc.target += view * 0.75;
+                }
             }
             if entry.is_some() {
                 sc.target = 0.0;

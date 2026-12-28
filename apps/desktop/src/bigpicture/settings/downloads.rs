@@ -1983,6 +1983,35 @@ fn w15_storage_copy_readout_returns_same_card_but_never_auto_manages_a_duplicate
     assert!(!old.same_card(&copy));
 }
 
+#[test]
+fn w50_storage_tab_transition_clears_deep_scroll_and_old_focus_together() {
+    let at = Instant::now();
+    let previous = test_volume_key("/old/Games", 12, at);
+    let next = test_volume_key("/new/Games", 13, at);
+    let mut bp = BigPicture::default();
+    bp.settings.storage_volume_view = Some(previous.clone());
+    bp.settings.storage_volume_tab_ids = vec![previous.tab_id(), next.tab_id()];
+    bp.settings.last_focus = Some(previous.tab_id());
+    bp.settings.last_row_index = Some(90);
+    bp.settings.rows_paused = Some(previous.tab_id());
+    bp.settings.pending_step = Some((previous.tab_id(), 1));
+    bp.focus.current = Some(previous.tab_id());
+    let scroll = bp.scroller("rows");
+    scroll.pos = 2360.0;
+    scroll.target = 2480.0;
+    apply_storage_tab_transition(&mut bp, next.clone());
+    assert_eq!(bp.settings.storage_volume_view, Some(next.clone()));
+    assert_eq!(bp.focus.current, Some(next.tab_id()));
+    assert_eq!(bp.settings.last_focus, Some(next.tab_id()));
+    assert!(bp.settings.last_row_index.is_none());
+    assert!(bp.settings.rows_paused.is_none());
+    assert!(bp.settings.pending_step.is_none());
+    assert!(bp.settings.storage_volume_tab_ids.is_empty());
+    assert!(bp.settings.storage_copy_return.is_none());
+    let scroll = bp.scroller("rows");
+    assert_eq!((scroll.pos, scroll.target), (0.0, 0.0));
+}
+
 fn volume_key_observed(ctx: &egui::Context, key: &storage_details::VolumeKey) -> bool {
     let Some(state) = storage_probe_state(ctx) else { return false };
     let scan = state.lock().unwrap_or_else(|err| err.into_inner());
@@ -2033,14 +2062,28 @@ pub(super) fn choose_storage_tab(
         return;
     }
     // Do not touch default_library_path, prefs, actions, or the probe worker.
-    let id = after.tab_id();
-    bp.settings.storage_volume_view = Some(after);
-    bp.focus.current = Some(id);
-    bp.focus.by_pointer = false;
-    bp.settings.last_focus = Some(id);
-    let scroll = bp.scroller("rows");
-    scroll.target = 0.0;
+    apply_storage_tab_transition(bp, after);
     ctx.request_repaint();
+}
+
+// Only called after the two exact-volume receipt checks above. Change the
+// view, scroll endpoints and focus together, before the new volume paints.
+fn apply_storage_tab_transition(bp: &mut BigPicture, after: storage_details::VolumeKey) {
+    let id=after.tab_id();
+    bp.focus.take_press();
+    bp.focus.clear_page_geometry();
+    bp.focus.suppress_drawer_pointer();
+    bp.settings.storage_volume_view=Some(after);
+    bp.settings.storage_copy_return=None;
+    bp.settings.pending_step=None;
+    bp.settings.last_row_index=None;
+    bp.settings.rows_paused=None;
+    bp.settings.storage_volume_tab_ids.clear();
+    bp.focus.redirect_direction(id);
+    bp.settings.last_focus=Some(id);
+    let scroll=bp.scroller("rows");
+    scroll.pos=0.0;
+    scroll.target=0.0;
 }
 
 pub(super) fn with_downloads<R>(f: &mut Frame, g: impl FnOnce(&mut Downloads, &mut extensions::Ctx) -> R) -> Option<R> {

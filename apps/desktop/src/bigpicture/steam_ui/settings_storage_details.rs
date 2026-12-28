@@ -174,6 +174,119 @@ impl StorageCopyRow {
     }
 }
 
+// Focus-only projection of the actual root rows. A same-card relation is
+// only a navigation hint; action IDs remain receipt-qualified and the
+// original Act must still verify its exact current scan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct StorageRootFocusRows {
+    pub(super) selected: Option<VolumeKey>,
+    tabs: Vec<VolumeKey>,
+    copies: Vec<StorageCopyRow>,
+    ids: Vec<Id>,
+}
+impl StorageRootFocusRows {
+    pub(super) fn from_rows(rows: &[super::Row]) -> Self {
+        use super::{Act,Row};
+        let mut out=Self::default();
+        for row in rows {
+            if let Row::StorageTabs{tabs,selected}=row {
+                if out.selected.is_some() || !out.tabs.is_empty() {
+                    // Multiple tab projections are ambiguous, not an ordinal choice.
+                    return Self::default();
+                }
+                out.tabs=tabs.iter().map(|tab|tab.key.clone()).collect();
+                if out.tabs.iter().filter(|k|*k==selected).count()==1 {
+                    out.selected=Some(selected.clone());
+                }
+            }
+        }
+        for row in rows {
+            match row {
+                Row::StorageTabs{tabs,..} => out.ids.extend(tabs.iter().map(|tab|tab.key.tab_id())),
+                Row::Button{key,act:Act::InspectStorageCopy(copy),..} => {
+                    let id=Id::unique(("bp-set-row",STORAGE,key.as_str()));
+                    if copy.row_id()==id && out.selected.is_some() && copy.volume.volume()==out.selected.as_ref() {
+                        out.copies.push(copy.clone());
+                        out.ids.push(id);
+                    }
+                }
+                Row::Button{key,..}|Row::Choice{key,..}|Row::Toggle{key,..} =>
+                    out.ids.push(Id::unique(("bp-set-row",STORAGE,key.as_str()))),
+                _=>(),
+            }
+        }
+        out
+    }
+    pub(super) fn contains(&self,id:Id)->bool {
+        self.ids.iter().filter(|&&seen|seen==id).count()==1
+    }
+    pub(super) fn selected_tab(&self)->Option<Id> {
+        self.selected.as_ref().map(VolumeKey::tab_id).filter(|id|self.contains(*id))
+    }
+    pub(super) fn same_selected_mount(&self, old:&Self)->bool {
+        self.selected.as_ref().zip(old.selected.as_ref()).is_some_and(|(a,b)|a.same_instance(b))
+    }
+    pub(super) fn focus_after_change(&self, old:Option<&Self>, requested:Option<Id>)->Option<Id> {
+        // A volume explicitly selected on the preceding frame is already the
+        // exact current tab. Preserve it, not the previous volume's copy.
+        if requested.is_some() && requested==self.selected_tab() {return requested;}
+        if let Some(old)=old {
+            if let Some(id)=requested {
+                let mut old_tabs=old.tabs.iter().filter(|v|v.tab_id()==id);
+                if let Some(volume)=old_tabs.next().filter(|_|old_tabs.next().is_none()) {
+                    let mut tabs=self.tabs.iter().filter(|v|v.same_instance(volume));
+                    if let Some(tab)=tabs.next().filter(|_|tabs.next().is_none()) {
+                        return Some(tab.tab_id()).filter(|id|self.contains(*id)).or_else(||self.selected_tab());
+                    }
+                }
+                if self.same_selected_mount(old) {
+                    let mut copies=old.copies.iter().filter(|copy|copy.row_id()==id);
+                    if let Some(copy)=copies.next().filter(|_|copies.next().is_none()) {
+                        let mut current=self.copies.iter().filter(|next|copy.same_card(next));
+                        if let Some(next)=current.next().filter(|_|current.next().is_none()) {
+                            return Some(next.row_id()).filter(|id|self.contains(*id)).or_else(||self.selected_tab());
+                        }
+                        return self.selected_tab();
+                    }
+                    if old.contains(id)&&self.contains(id) {return Some(id);}
+                }
+            }
+        }
+        self.selected_tab()
+    }
+    pub(super) fn rendered_focus(&self,current:Option<Id>,rendered:&[Id])->Option<Id> {
+        current.filter(|id|self.contains(*id)&&rendered.contains(id))
+            .or_else(||self.selected_tab().filter(|id|rendered.contains(id)))
+    }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct StorageRootFocusScope {
+    pub(super) visit:u64, pub(super) opened:u64, pub(super) owner:Option<model::SteamId>,
+    pub(super) login:u64, pub(super) connection:Option<u64>, pub(super) viewport:egui::ViewportId,
+}
+#[derive(Clone,Debug)]
+pub(super) struct StorageRootFocusVisit {
+    pub(super) frame:u64, pub(super) scope:StorageRootFocusScope, pub(super) rows:StorageRootFocusRows,
+    blocked_frame:Option<u64>, held_pointer:bool,
+}
+impl StorageRootFocusVisit {
+    pub(super) fn advance(prior:Option<&Self>, frame:u64,scope:StorageRootFocusScope,
+        rows:StorageRootFocusRows, primary_down:bool, primary_edge:bool)->(Self,bool,bool) {
+        let adjacent=prior.filter(|p|p.scope==scope && frame>=p.frame && frame<=p.frame.saturating_add(1));
+        let changed=adjacent.is_none_or(|p|p.rows!=rows);
+        let mut held=prior.is_some_and(|p|p.held_pointer)||(changed&&(primary_down||primary_edge));
+        let blocked=changed||prior.is_some_and(|p|p.blocked_frame==Some(frame))
+            ||(held&&(primary_down||primary_edge));
+        if !primary_down&&!primary_edge{held=false;}
+        (Self{frame,scope,rows,blocked_frame:blocked.then_some(frame),held_pointer:held},blocked,changed)
+    }
+    pub(super) fn prior_rows(&self,scope:StorageRootFocusScope,frame:u64)->Option<&StorageRootFocusRows>{
+        (self.scope==scope && scope.owner.is_some() && scope.login!=0
+            && frame>=self.frame && frame<=self.frame.saturating_add(1)).then_some(&self.rows)
+    }
+}
+
 pub(super) fn back_id() -> Id {
     Id::unique(("bp-storage-details", "back"))
 }
@@ -1411,6 +1524,86 @@ fn draw_detail(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn root_focus_volume(path: &str, inode: u64, receipt: Instant) -> VolumeKey {
+        let root=PathBuf::from(path);
+        VolumeKey { mount: MountInstance { canonical: root.clone(), dev: 1, inode,
+            mount: format!("fixture-{inode}") }, root, receipt }
+    }
+
+    fn root_focus_copy(volume: &VolumeKey, app_id: u32, name: &str) -> StorageCopyRow {
+        StorageCopyRow { volume: ReadOnlyLibrarySelection::from_volume(volume),
+            app_id, install_dir: volume.root.join(name) }
+    }
+
+    fn root_focus_rows(selected: &VolumeKey, tabs: &[VolumeKey], copies: &[StorageCopyRow])
+        -> StorageRootFocusRows {
+        let mut rows=vec![super::super::Row::StorageTabs {
+            tabs: tabs.iter().map(|key|VolumeTab { key:key.clone(), title:"Fixture".into(),
+                capacity:"Known".into(), preferred:false }).collect(), selected:selected.clone() }];
+        rows.extend(copies.iter().map(|copy|super::super::Row::Button {
+            key:copy.row_key(), icon:icons::DRIVES, label:"Fixture".into(), danger:false,
+            checked:false, act:super::super::Act::InspectStorageCopy(copy.clone()) }));
+        StorageRootFocusRows::from_rows(&rows)
+    }
+
+    #[test]
+    fn w50_storage_root_focus_rebinds_only_exact_same_card_not_ordinal_or_remount() {
+        let at=Instant::now();
+        let a=root_focus_volume("/synth/a",12,at);
+        let b=root_focus_volume("/synth/b",13,at);
+        let old_copy=root_focus_copy(&a,42,"same");
+        let other=root_focus_copy(&a,43,"other");
+        let old=root_focus_rows(&a,&[a.clone(),b.clone()],&[old_copy.clone(),other.clone()]);
+        let refreshed=VolumeKey { receipt:at+Duration::from_millis(1),..a.clone() };
+        let rebound=root_focus_copy(&refreshed,42,"same");
+        let different=root_focus_copy(&refreshed,43,"other");
+        let next=root_focus_rows(&refreshed,&[b.clone(),refreshed.clone()],&[different.clone(),rebound.clone()]);
+        assert_ne!(old_copy.row_id(),rebound.row_id());
+        assert_eq!(next.focus_after_change(Some(&old),Some(old_copy.row_id())),Some(rebound.row_id()));
+        assert_eq!(next.rendered_focus(Some(old_copy.row_id()),&[different.row_id(),refreshed.tab_id()]),
+            Some(refreshed.tab_id()));
+        let missing=root_focus_rows(&refreshed,&[refreshed.clone(),b.clone()],&[different]);
+        assert_eq!(missing.focus_after_change(Some(&old),Some(old_copy.row_id())),Some(refreshed.tab_id()));
+        let replacement=root_focus_volume("/synth/a",99,refreshed.receipt);
+        let same_name=root_focus_copy(&replacement,42,"same");
+        let remounted=root_focus_rows(&replacement,&[replacement.clone(),b.clone()],&[same_name]);
+        assert_eq!(remounted.focus_after_change(Some(&old),Some(old_copy.row_id())),Some(replacement.tab_id()));
+        let removed=root_focus_rows(&b,&[b.clone()],&[root_focus_copy(&b,42,"same")]);
+        assert_eq!(removed.focus_after_change(Some(&old),Some(old_copy.row_id())),Some(b.tab_id()));
+        assert_eq!(StorageRootFocusRows::default().focus_after_change(Some(&old),Some(old_copy.row_id())),None);
+        assert_eq!(next.focus_after_change(None,Some(old_copy.row_id())),Some(refreshed.tab_id()));
+    }
+
+    #[test]
+    fn w50_storage_root_focus_retires_old_held_touch_and_confirm_through_release() {
+        let at=Instant::now();
+        let a=root_focus_volume("/synth/a",12,at);
+        let rows=root_focus_rows(&a,&[a.clone()],&[root_focus_copy(&a,42,"same")]);
+        let scope=StorageRootFocusScope { visit:1, opened:2, owner:Some(76561198000000042),
+            login:3, connection:Some(4), viewport:egui::ViewportId::ROOT };
+        let (v,blocked,changed)=StorageRootFocusVisit::advance(None,10,scope,rows.clone(),false,false);
+        assert!(blocked&&changed);
+        let (v,blocked,changed)=StorageRootFocusVisit::advance(Some(&v),11,scope,rows,true,true);
+        assert!(!blocked&&!changed);
+        let refreshed=VolumeKey{receipt:at+Duration::from_millis(1),..a};
+        let fresh=root_focus_rows(&refreshed,&[refreshed.clone()],&[root_focus_copy(&refreshed,42,"same")]);
+        let (v,blocked,changed)=StorageRootFocusVisit::advance(Some(&v),12,scope,fresh.clone(),true,false);
+        assert!(blocked&&changed);
+        let (v,blocked,changed)=StorageRootFocusVisit::advance(Some(&v),12,scope,fresh.clone(),true,false);
+        assert!(blocked&&!changed);
+        let (v,blocked,_)=StorageRootFocusVisit::advance(Some(&v),13,scope,fresh.clone(),false,true);
+        assert!(blocked);
+        let (v,blocked,_)=StorageRootFocusVisit::advance(Some(&v),14,scope,fresh.clone(),false,false);
+        assert!(!blocked);
+        let (v,blocked,_)=StorageRootFocusVisit::advance(Some(&v),15,scope,fresh.clone(),true,true);
+        assert!(!blocked);
+        assert!(v.prior_rows(scope,16).is_some());
+        let replaced=StorageRootFocusScope{login:scope.login+1,..scope};
+        assert!(v.prior_rows(replaced,16).is_none());
+        let (_,blocked,changed)=StorageRootFocusVisit::advance(Some(&v),16,replaced,fresh,false,true);
+        assert!(blocked&&changed);
+    }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
     struct GameCopy {
