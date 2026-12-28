@@ -200,6 +200,76 @@ pub(super) struct BodyResult {
     pub next_y: f32,
     pub back: bool,
     pub manage: bool,
+    pub media: Option<StorageMediaAction>,
+}
+
+/// Media quantities are independently received, not subtracted from "Other"
+/// or added to physical capacity. Unknown and a measured empty directory differ.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StorageMediaAction {
+    Screenshots, Recordings, Background, RecordingSettings,
+}
+
+impl StorageMediaAction {
+    pub(super) const BROWSE: [Self; 3] = [Self::Screenshots, Self::Recordings, Self::Background];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Screenshots => t!("Screenshots"),
+            Self::Recordings => t!("Recordings"),
+            Self::Background => t!("Background recording"),
+            Self::RecordingSettings => t!("Game Recording"),
+        }
+    }
+
+    pub(super) fn row_key(self, selected: &ReadOnlyLibrarySelection) -> String {
+        let suffix = match self {
+            Self::Screenshots => "screenshots",
+            Self::Recordings => "recordings",
+            Self::Background => "background",
+            Self::RecordingSettings => "recording-settings",
+        };
+        format!("{}-storage-media-{suffix}", selected.row_key())
+    }
+
+    pub(super) fn root_id(self, selected: &ReadOnlyLibrarySelection) -> Id {
+        Id::unique(("bp-set-row", STORAGE, self.row_key(selected).as_str()))
+    }
+
+    pub(super) fn detail_id(self, selected: &ReadOnlyLibrarySelection) -> Id {
+        Id::unique(("bp-storage-media-detail", self.row_key(selected)))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct StorageMediaRow {
+    pub(super) action: StorageMediaAction,
+    pub(super) measured: Option<(u64, u64)>,
+    pub(super) reason: &'static str,
+    pub(super) enabled: bool,
+}
+
+impl StorageMediaRow {
+    pub(super) fn value(&self) -> String {
+        self.measured.map_or_else(|| self.reason.to_owned(), |(count, bytes)| {
+            format!("{count} · {}", ui::bytes(bytes))
+        })
+    }
+}
+
+pub(super) fn storage_media_row(
+    action: StorageMediaAction, quantities: &[(StorageMediaAction, u64, u64)],
+    available: bool, reason: &'static str,
+) -> StorageMediaRow {
+    let mut matches = quantities.iter().filter(|(kind, _, _)| *kind == action);
+    let measured = available.then(|| matches.next().filter(|_| matches.next().is_none())
+        .map(|&(_, count, bytes)| (count, bytes))).flatten();
+    StorageMediaRow {
+        action,
+        measured,
+        reason,
+        enabled: available && (measured.is_some() || action == StorageMediaAction::RecordingSettings),
+    }
 }
 
 /// A root-page receipt, not an index into a sorted list or stale cache.
@@ -406,7 +476,7 @@ pub(super) fn observed_view_for_test(
 pub(super) fn draw_observed(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, active: bool,
     selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>,
-    copy: Option<&StorageCopyRow>, can_manage: bool, summarize: impl FnOnce(&StorageEntry) -> String,
+    copy: Option<&StorageCopyRow>, can_manage: bool, media: &[StorageMediaRow], summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> BodyResult {
     let copy_valid = copy.is_none_or(|copy| match &snapshot {
         VolumeSnapshot::Ready { receipt, entries } => selected.resolve(Some(*receipt), entries, |row| row.path.as_path()).ok()
@@ -418,10 +488,11 @@ pub(super) fn draw_observed(
         Ok((mut view, use_)) if copy_valid => {
             if let Some(copy) = copy { view.games.retain(|game| game.app_id == copy.app_id); }
             draw_detail(ui, focus, clip, origin, s, active, selected.root(), Some(&view),
-                Some(use_), None, copy.filter(|_| can_manage))
+                Some(use_), None, copy.filter(|_| can_manage),
+                if copy.is_none() { Some((selected, media)) } else { None })
         }
-        Err(issue) => draw_detail(ui, focus, clip, origin, s, active, selected.root(), None, None, Some(issue), None),
-        _ => draw_detail(ui, focus, clip, origin, s, active, selected.root(), None, None, Some(VolumeIssue::Unavailable), None),
+        Err(issue) => draw_detail(ui, focus, clip, origin, s, active, selected.root(), None, None, Some(issue), None, None),
+        _ => draw_detail(ui, focus, clip, origin, s, active, selected.root(), None, None, Some(VolumeIssue::Unavailable), None, None),
     }
 }
 
@@ -490,7 +561,7 @@ fn draw(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32,
     active: bool, requested_root: &Path, view: Option<&DetailView>,
 ) -> BodyResult {
-    draw_detail(ui, focus, clip, origin, s, active, requested_root, view, None, None, None)
+    draw_detail(ui, focus, clip, origin, s, active, requested_root, view, None, None, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,6 +569,7 @@ fn draw_detail(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32,
     active: bool, requested_root: &Path, view: Option<&DetailView>,
     usage: Option<VolumeUsage>, issue: Option<VolumeIssue>, management: Option<&StorageCopyRow>,
+    media: Option<(&ReadOnlyLibrarySelection, &[StorageMediaRow])>,
 ) -> BodyResult {
     let span = clip.x_range();
     let clip = clip.intersect(ui.clip_rect());
@@ -508,6 +580,7 @@ fn draw_detail(
     let hit_clip = if active { clip } else { Rect::NOTHING };
     let mut y = origin;
     let mut manage = false;
+    let mut media_action = None;
     let row = |top, height| super::settings_detail_row(span, top, height, s);
     let crumb = row(y, 52.0);
     let hit = primitives::sp_row_action(
@@ -542,6 +615,25 @@ fn draw_detail(
                 let rect = row(y, 43.0);
                 let value = usage.omitted_copies.to_string();
                 primitives::sp_row_info(&painter, rect, t!("Duplicate or unknown entries"), &value, s);
+                y = rect.bottom();
+            }
+        }
+        if let Some((selected, rows)) = media {
+            for item in rows {
+                let rect = row(y, 48.0);
+                let value = item.value();
+                if item.enabled {
+                    let complete = active && clip.contains_rect(rect);
+                    let action = primitives::sp_row_action(ui, focus, item.action.detail_id(selected),
+                        rect, if complete { clip } else { Rect::NOTHING }, item.action.label(),
+                        if value.is_empty() { None } else { Some(value.as_str()) },
+                        Some(icons::CARET_RIGHT), false, s);
+                    if complete && action.activated && !hit.activated && media_action.is_none() {
+                        media_action = Some(item.action);
+                    }
+                } else {
+                    primitives::sp_row_info(&painter, rect, item.action.label(), &value, s);
+                }
                 y = rect.bottom();
             }
         }
@@ -612,7 +704,7 @@ fn draw_detail(
         primitives::sp_row_info(&painter, rect, t!("Library details"), reason, s);
         y = rect.bottom();
     }
-    BodyResult { next_y: y, back: active && hit.activated, manage }
+    BodyResult { next_y: y, back: active && hit.activated, manage, media: media_action }
 }
 
 #[cfg(test)]
@@ -636,6 +728,27 @@ mod tests {
 
     fn root(lib: &Library) -> &Path {
         lib.path.as_path()
+    }
+
+    #[test]
+    fn w34_storage_media_unknown_duplicate_and_empty_are_distinct() {
+        use StorageMediaAction::*;
+        let quantities = [(Screenshots, 0, 0), (Recordings, 2, 42),
+            (Background, 1, 3), (Background, 1, 3)];
+        let empty = storage_media_row(Screenshots, &quantities, true, "Unknown");
+        assert!(empty.enabled);
+        assert_eq!(empty.measured, Some((0, 0)));
+        assert_eq!(storage_media_row(Recordings, &quantities, true, "Unknown").measured, Some((2, 42)));
+        let duplicate = storage_media_row(Background, &quantities, true, "Unknown");
+        assert!(!duplicate.enabled);
+        assert_eq!(duplicate.measured, None);
+        assert_eq!(duplicate.value(), "Unknown");
+        let stale = storage_media_row(Screenshots, &quantities, false, "Unknown");
+        assert!(!stale.enabled);
+        assert_eq!(stale.measured, None);
+        assert!(storage_media_row(RecordingSettings, &[], true, "").enabled);
+        assert_ne!(Screenshots.root_id(&ReadOnlyLibrarySelection::from_visible_row(Instant::now(), Path::new("/a"))),
+            Recordings.root_id(&ReadOnlyLibrarySelection::from_visible_row(Instant::now(), Path::new("/a"))));
     }
 
     #[test]

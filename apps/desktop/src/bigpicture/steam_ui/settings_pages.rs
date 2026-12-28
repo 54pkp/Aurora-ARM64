@@ -2988,7 +2988,8 @@ mod row_renderer {
                             let key = super::storage_footer_keys(child.ctx()).0;
                             child.ctx().data_mut(|data| data.insert_temp(key, stamp));
                         }
-                        let storage_reveal = matches!(&act, Act::InspectStorageCopy(_) | Act::EnterStorageDetails(_));
+                        let storage_reveal = matches!(&act, Act::InspectStorageCopy(_) | Act::EnterStorageDetails(_))
+                            || (section == STORAGE && key.contains("-storage-media-"));
                         dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(primary),
                             !storage_reveal || (!skin_overlay && child.is_enabled() && row_clip.contains_rect(r)),
                             None, act);
@@ -4616,6 +4617,9 @@ mod page_session {
                     scroll.pos = 0.0;
                     scroll.target = 0.0;
                 }
+            }
+            if steam_skin {
+                downloads::restore_storage_media_visit(bp, f, ui.ctx());
             }
             super::readout::sync_display_color_scope(bp);
             if system::show_bt_pair_modal(bp, ui, f) {

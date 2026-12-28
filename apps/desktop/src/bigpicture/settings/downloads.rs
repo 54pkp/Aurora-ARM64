@@ -641,6 +641,7 @@ const SCAN_TIMEOUT: Duration = Duration::from_secs(45);
 struct ScanScope {
     visit: u64,
     owner: u64,
+    login: u64,
     inventory_rev: u64,
     libraries: Vec<(PathBuf, local::ContentSummary)>,
     mounts: Option<Arc<str>>,
@@ -731,6 +732,7 @@ fn update_storage_probe(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, now
     let scope = ScanScope {
         visit: bp.page_since.to_bits(),
         owner: f.app.state.steam_id,
+        login: f.app.state.launch_epoch,
         inventory_rev: f.app.local_rev,
         libraries,
         mounts: storage_mounts(ctx, now, false),
@@ -829,7 +831,8 @@ fn storage_receipt_current(
     let mut libraries = storage_summaries(f);
     libraries.sort_by(|(a, _), (b, _)| a.cmp(b));
     let current = ScanScope {
-        visit: bp.page_since.to_bits(), owner: f.app.state.steam_id, inventory_rev: f.app.local_rev, libraries,
+        visit: bp.page_since.to_bits(), owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
+        inventory_rev: f.app.local_rev, libraries,
         mounts: storage_mounts(ctx, now, true),
     };
     matches!(&scan.phase, ProbePhase::Ready { .. })
@@ -858,7 +861,7 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     let selected = match state {
         RootStorageState::Ready => {
             usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
-                .and_then(|(receipt, entries)| append_storage_volume(&mut out, bp, ctx, receipt, entries))
+                .and_then(|(receipt, entries)| append_storage_volume(&mut out, bp, f, ctx, receipt, entries))
         }
         other => {
             out.push(Row::Info {
@@ -898,7 +901,7 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
 }
 
 fn append_storage_volume(
-    out: &mut Vec<Row>, bp: &BigPicture, ctx: &egui::Context, receipt: Instant,
+    out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context, receipt: Instant,
     entries: &[StorageEntry],
 ) -> Option<(Instant, PathBuf)> {
     let locale = hardware_info::DisplayLocale::current();
@@ -977,6 +980,9 @@ fn append_storage_volume(
         return None;
     }
     let drive_label = entry.mount_summary.kind.label(locale);
+    if bp.is_steam_skin() {
+        append_storage_media_rows(out, bp, f, ctx, &selected);
+    }
     out.push(storage_details_entry_row_for(selected, entry, drive_label));
     if entries.len() > 1 {
         let path_labels = options.iter().map(|(_, label)| label.clone()).collect::<Vec<_>>();
@@ -1007,6 +1013,303 @@ fn append_storage_volume(
             value: format!("{} ({})", ui::bytes(entry.orphaned.total_bytes()), entry.orphaned.total_dirs()) });
     }
     Some((receipt, entry.path.clone()))
+}
+
+use storage_details::{StorageMediaAction, StorageMediaRow};
+
+fn storage_media_owner(f: &Frame) -> Option<(u64, u64)> {
+    let owner = crate::offline_ui::session_owner(&f.app.state)?;
+    let login = f.app.state.launch_epoch;
+    (!f.app.demo && login != 0).then_some((owner, login))
+}
+
+fn media_selection_observed(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    selected: &storage_details::ReadOnlyLibrarySelection, now: Instant) -> bool
+{
+    let Some((owner, login)) = storage_media_owner(f) else { return false; };
+    let Some(key) = selected.volume() else { return false; };
+    if !storage_details_scope(bp) || !f.app.local.libraries.contains(&key.root)
+        || f.app.local.steam_root.as_os_str().is_empty()
+        || now.checked_duration_since(key.receipt).is_none_or(|age| age > STORAGE_DETAILS_MAX_AGE)
+    { return false; }
+    let Some(state) = storage_probe_state(ctx) else { return false; };
+    let mounts = storage_mounts(ctx, now, false);
+    let scan = state.lock().unwrap_or_else(|e| e.into_inner());
+    scan.scope.owner == owner && scan.scope.login == login
+        && scan.scope.visit == bp.page_since.to_bits() && scan.scope.inventory_rev == f.app.local_rev
+        && scan.scope.mounts == mounts && scan.ticket == key.receipt
+        && matches!(&scan.phase, ProbePhase::Ready { identities, .. }
+            if identities.get(&key.root) == Some(&key.mount))
+        && bp.settings.storage_cache.as_ref().is_some_and(|(at, entries, _)|
+            selected.resolve(Some(*at), entries, storage_entry_root).is_ok_and(storage_details::entry_is_observed))
+}
+
+#[cfg(target_os = "linux")]
+fn storage_media_scope(f: &Frame, selected: &storage_details::ReadOnlyLibrarySelection)
+    -> Option<crate::bigpicture::screens::media::StorageMediaScope>
+{
+    let (owner, login) = storage_media_owner(f)?;
+    let key = selected.volume()?;
+    Some(crate::bigpicture::screens::media::StorageMediaScope {
+        owner, login, root: key.root.clone(), steam_root: f.app.local.steam_root.clone(),
+        dev: key.mount.dev, inode: key.mount.inode, mount: key.mount.mount.clone(), receipt: key.receipt,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn storage_media_kind(action: StorageMediaAction) -> Option<crate::bigpicture::screens::media::StorageMediaKind> {
+    use crate::bigpicture::screens::media::StorageMediaKind as K;
+    Some(match action {
+        StorageMediaAction::Screenshots => K::Screenshots,
+        StorageMediaAction::Recordings => K::Recordings,
+        StorageMediaAction::Background => K::Background,
+        StorageMediaAction::RecordingSettings => return None,
+    })
+}
+
+fn storage_media_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    selected: &storage_details::ReadOnlyLibrarySelection) -> Vec<StorageMediaRow>
+{
+    let available = media_selection_observed(bp, f, ctx, selected, Instant::now());
+    let unavailable = if available { t!("Unavailable") } else { t!("Storage changed") };
+    let mut rows = StorageMediaAction::BROWSE.into_iter().map(|action|
+        storage_details::storage_media_row(action, &[], false, unavailable)).collect::<Vec<_>>();
+    #[cfg(target_os = "linux")]
+    if available && let Some(scope) = storage_media_scope(f, selected) {
+        use crate::bigpicture::screens::media::{StorageMediaKind as K, StorageMediaState,
+            storage_media_snapshot, storage_media_state};
+        let quantities = storage_media_snapshot(ctx, &scope).unwrap_or_default().into_iter()
+            .map(|(kind, count, bytes)| {
+                let action = match kind {
+                    K::Screenshots => StorageMediaAction::Screenshots,
+                    K::Recordings => StorageMediaAction::Recordings,
+                    K::Background => StorageMediaAction::Background,
+                };
+                (action, count, bytes)
+            }).collect::<Vec<_>>();
+        for row in &mut rows {
+            let Some(kind) = storage_media_kind(row.action) else { continue; };
+            let state = storage_media_state(ctx, &scope, kind);
+            let reason = match state {
+                StorageMediaState::Scanning => t!("Scanning…"),
+                StorageMediaState::Busy => t!("Recording or saving…"),
+                StorageMediaState::NoAuthorizedContent => t!("No authorized review content"),
+                StorageMediaState::Unavailable | StorageMediaState::Ready => t!("Unavailable"),
+            };
+            let observed = if state == StorageMediaState::Ready { quantities.as_slice() } else { &[] };
+            *row = storage_details::storage_media_row(row.action, observed, state == StorageMediaState::Ready, reason);
+        }
+    }
+    rows.push(storage_details::storage_media_row(StorageMediaAction::RecordingSettings, &[],
+        available, if available { "" } else { unavailable }));
+    rows
+}
+
+fn append_storage_media_rows(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    selected: &storage_details::ReadOnlyLibrarySelection)
+{
+    for row in storage_media_rows(bp, f, ctx, selected) {
+        if row.enabled {
+            let action = row.action;
+            let selection = selected.clone();
+            let origin = storage_media_owner(f);
+            let value = row.value();
+            let label = if value.is_empty() { action.label().to_owned() }
+                else { format!("{} · {value}", action.label()) };
+            out.push(Row::Button {
+                key: action.row_key(selected), icon: icons::CAMERA, label, danger: false, checked: false,
+                act: act(move |bp, f, ctx| {
+                    if origin.is_some() && storage_media_owner(f) == origin {
+                        activate_storage_media(bp, f, ctx, &selection, action, false);
+                    }
+                }),
+            });
+        } else {
+            out.push(Row::Info { label: row.action.label().into(), value: row.value() });
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StorageMediaReturn {
+    owner: u64,
+    login: u64,
+    steam_root: PathBuf,
+    volume: storage_details::VolumeKey,
+    action: StorageMediaAction,
+    detail: bool,
+    parent: Option<StorageDetailParent>,
+    stack: Vec<Page>,
+    tab: Tab,
+    opened_visit: u64,
+    returned: Option<(u64, Instant)>,
+    pos: f32,
+    target: f32,
+}
+
+fn direct_storage_media_return(
+    origin: &[Page], current: &[Page], opened_visit: u64, current_visit: u64, slide: f32,
+) -> bool {
+    origin == current && current.last() == Some(&Page::Settings)
+        && current_visit == opened_visit.wrapping_add(1) && slide < 0.0
+}
+
+fn storage_media_return_id(ctx: &egui::Context) -> Id {
+    Id::unique(("w34-storage-media-return", ctx.viewport_id()))
+}
+
+fn activate_storage_media(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
+    selected: &storage_details::ReadOnlyLibrarySelection, action: StorageMediaAction, detail: bool) -> bool
+{
+    if ctx.will_discard() || ctx.current_pass_index() != 0 || !crate::bigpicture::handoff::focused(ctx)
+        || bp.pin_modal_open() || settings_dropdown_visible(bp)
+        || !storage_details_scope(bp) || !storage_selection_is_live(bp, f, ctx, selected)
+        || !media_selection_observed(bp, f, ctx, selected, Instant::now())
+        || !storage_media_rows(bp, f, ctx, selected).iter().any(|row| row.action == action && row.enabled)
+    { return false; }
+    let Some((owner, login)) = storage_media_owner(f) else { return false; };
+    let Some(volume) = selected.volume().cloned() else { return false; };
+    let parent = bp.settings.storage_detail_parent.clone();
+    if detail {
+        if !parent.as_ref().is_some_and(|p| p.copy.is_none() && p.selected == *selected) { return false; }
+    } else {
+        let Some((receipt, entries)) = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
+            else { return false; };
+        let keys = volume_keys(ctx, receipt, entries);
+        let default = bp.settings.storage_prefs.default_library_path.as_deref()
+            .and_then(|pref| entries.iter().position(|entry| entry.path.display().to_string() == pref));
+        if parent.is_some() || choose_volume(&keys, bp.settings.storage_volume_view.as_ref(), default)
+            .is_none_or(|(_, key)| *key != volume) { return false; }
+    }
+    // Recheck the real inode/device and covering mount immediately before navigation.
+    if !storage_exact_volume_current(ctx, &volume) { return false; }
+    let (pos, target) = { let scroll = bp.scroller(if detail { "storage-details" } else { "rows" });
+        (scroll.pos, scroll.target) };
+    let stack = bp.stack.clone();
+    let tab = bp.tab;
+    let depth = stack.len();
+    bp.focus.take_press();
+    let opened = if action == StorageMediaAction::RecordingSettings {
+        bp.open(Page::Settings, f.now);
+        let opened = bp.stack.len() == depth + 1 && bp.page() == Page::Settings;
+        if opened { bp.settings.open_at(GAME_RECORDING); }
+        opened
+    } else {
+        #[cfg(target_os = "linux")]
+        { storage_media_scope(f, selected).zip(storage_media_kind(action)).is_some_and(|(scope, kind)|
+            crate::bigpicture::screens::media::open_storage_media(bp, f, ctx, &scope, kind)) }
+        #[cfg(not(target_os = "linux"))]
+        { false }
+    };
+    if !opened { return false; }
+    bp.settings.storage_detail_parent = None;
+    let saved = StorageMediaReturn { owner, login, steam_root: f.app.local.steam_root.clone(), volume,
+        action, detail, parent, stack, tab, opened_visit: bp.page_focus_epoch, returned: None, pos, target };
+    ctx.data_mut(|data| data.insert_temp(storage_media_return_id(ctx), saved));
+    ctx.request_repaint();
+    true
+}
+
+/// Only a real Back to the original Settings parent can arm a restoration.
+/// Re-scan the selected instance and obtain a fresh receipt; never re-use the
+/// old media action/ticket or fall through to a replacement disk/account.
+pub(super) fn restore_storage_media_visit(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) {
+    let id = storage_media_return_id(ctx);
+    let Some(mut saved) = ctx.data(|data| data.get_temp::<StorageMediaReturn>(id)) else { return; };
+    let discard = || ctx.data_mut(|data| data.remove::<StorageMediaReturn>(id));
+    if storage_media_owner(f) != Some((saved.owner, saved.login))
+        || f.app.local.steam_root != saved.steam_root || bp.tab != saved.tab
+    { discard(); return; }
+    if saved.returned.is_none() {
+        if bp.stack.len() > saved.stack.len() && bp.stack.starts_with(&saved.stack) { return; }
+        if !direct_storage_media_return(&saved.stack, &bp.stack, saved.opened_visit, bp.page_focus_epoch, bp.slide)
+        { discard(); return; }
+        bp.settings.open_at(STORAGE);
+        bp.settings.storage_volume_view = Some(saved.volume.clone());
+        bp.focus.current = Some(nav_id(STORAGE));
+        saved.returned = Some((bp.page_focus_epoch, Instant::now()));
+        ctx.data_mut(|data| data.insert_temp(id, saved.clone()));
+        ctx.request_repaint();
+        return;
+    }
+    let (visit, started) = saved.returned.unwrap();
+    if bp.stack != saved.stack || bp.page_focus_epoch != visit || bp.settings.section != STORAGE
+        || !storage_details_scope(bp)
+    { discard(); return; }
+    let timeout = Instant::now().saturating_duration_since(started) > SCAN_TIMEOUT + STORAGE_DETAILS_MAX_AGE;
+    let Some((receipt, entries)) = usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
+        else { if timeout { discard(); } return; };
+    let Some((_, key)) = volume_keys(ctx, receipt, entries).into_iter().find(|(_, key)| key.same_instance(&saved.volume))
+        else { discard(); return; };
+    if bp.settings.storage_volume_view.as_ref().is_none_or(|view| !view.same_instance(&saved.volume)) {
+        discard(); return;
+    }
+    let selected = storage_details::ReadOnlyLibrarySelection::from_volume(&key);
+    let enabled = storage_media_rows(bp, f, ctx, &selected).iter().any(|row| row.action == saved.action && row.enabled);
+    if !enabled && !timeout {
+        ctx.request_repaint_after(Duration::from_millis(250));
+        return;
+    }
+    discard();
+    bp.focus.take_press();
+    bp.settings.storage_volume_view = Some(key);
+    let row = if saved.detail && enabled
+        && enter_storage_details(bp, &f.app.local.libraries, Instant::now(), selected.clone())
+    {
+        // The child is a new receipt; retain the original root's parent scroll.
+        if let (Some(previous), Some(current)) = (saved.parent.as_ref(), bp.settings.storage_detail_parent.as_mut()) {
+            current.row_index = previous.row_index;
+            current.pos = previous.pos;
+            current.target = previous.target;
+        }
+        let row = saved.action.detail_id(&selected);
+        bp.settings.storage_transition_focus = Some((row, None));
+        row
+    } else if enabled {
+        saved.action.root_id(&selected)
+    } else {
+        selected.row_id()
+    };
+    let reopened_detail = bp.settings.storage_detail_parent.is_some();
+    let (pos, target) = if saved.detail && !reopened_detail {
+        saved.parent.as_ref().map_or((0.0, 0.0), |parent| (parent.pos, parent.target))
+    } else { (saved.pos, saved.target) };
+    let scroll = bp.scroller(if reopened_detail { "storage-details" } else { "rows" });
+    if pos.is_finite() && target.is_finite() {
+        scroll.pos = pos.max(0.0);
+        scroll.target = target.max(0.0);
+    }
+    bp.focus.redirect_direction(row);
+    bp.settings.last_focus = Some(row);
+    bp.settings.rows_paused = None;
+    ctx.request_repaint();
+}
+
+#[test]
+fn w34_storage_media_back_requires_actual_parent_and_fresh_visit() {
+    let origin = [Page::Game(42), Page::Settings];
+    assert!(direct_storage_media_return(&origin, &origin, 11, 12, -1.0));
+    assert!(!direct_storage_media_return(&origin, &[Page::Game(43), Page::Settings], 11, 12, -1.0));
+    assert!(!direct_storage_media_return(&origin, &origin, 11, 12, 1.0));
+    assert!(!direct_storage_media_return(&origin, &origin, 11, 13, -1.0));
+    assert!(!direct_storage_media_return(&origin, &[Page::Game(42), Page::Settings, Page::Settings], 11, 12, -1.0));
+}
+
+#[test]
+fn w34_storage_media_mount_receipt_and_same_login_scope_are_not_an_ordinal() {
+    let now = Instant::now();
+    let original = test_volume_key("/fixture/card", 7, now);
+    let fresh = test_volume_key("/fixture/card", 7, now + Duration::from_millis(1));
+    let replaced = test_volume_key("/fixture/card", 8, now + Duration::from_millis(1));
+    assert!(original.same_instance(&fresh));
+    assert_ne!(original, fresh);
+    assert!(!original.same_instance(&replaced));
+    let old = storage_details::ReadOnlyLibrarySelection::from_volume(&original);
+    let next = storage_details::ReadOnlyLibrarySelection::from_volume(&fresh);
+    assert_ne!(StorageMediaAction::Screenshots.root_id(&old), StorageMediaAction::Screenshots.root_id(&next));
+    let scope = ScanScope { visit: 1, owner: 7, login: 9, inventory_rev: 1, libraries: vec![], mounts: None };
+    assert!(!same_receipt_scope(&scope, &ScanScope { login: 10, ..scope.clone() }, now, now));
+    assert!(!same_receipt_scope(&scope, &ScanScope { owner: 8, ..scope.clone() }, now, now));
 }
 
 fn volume_keys(ctx: &egui::Context, receipt: Instant, entries: &[StorageEntry])
@@ -2572,6 +2875,10 @@ fn storage_mount_matches(key: &storage_details::VolumeKey,
 
 fn storage_exact_mount_current(ctx: &egui::Context, copy: &storage_details::StorageCopyRow) -> bool {
     let Some(key) = copy.volume.volume() else { return false; };
+    storage_exact_volume_current(ctx, key)
+}
+
+fn storage_exact_volume_current(ctx: &egui::Context, key: &storage_details::VolumeKey) -> bool {
     let Some(mounts) = storage_mounts(ctx, Instant::now(), true) else { return false; };
     let identity = storage_root_identity(&key.root, &mounts);
     let covering = identity.as_ref().and_then(|(root, _, _)| covering_mount(Some(&mounts), root).unique());
@@ -2867,7 +3174,7 @@ mod volume_snapshot_tests {
         assert_eq!(covering_mount(Some(&removable), &wrong_prefix), MountCoverage::Missing);
         let layered = removable.clone() + "\n" + remounted.lines().last().unwrap();
         assert_eq!(covering_mount(Some(&layered), &card), MountCoverage::Ambiguous, "ambiguous overmount is not absence");
-        let scope = ScanScope { visit: 11, owner: 7, inventory_rev: 1, libraries: vec![
+        let scope = ScanScope { visit: 11, owner: 7, login: 4, inventory_rev: 1, libraries: vec![
             (internal, Default::default()), (card.clone(), Default::default()),
         ], mounts: Some(Arc::from(removable)) };
         let mut detached = scope.clone();
@@ -2883,6 +3190,9 @@ mod volume_snapshot_tests {
         let mut inventory_replaced = scope.clone();
         inventory_replaced.inventory_rev += 1;
         assert!(!same_receipt_scope(&scope, &inventory_replaced, old, old));
+        let mut relogged = scope.clone();
+        relogged.login += 1;
+        assert!(!same_receipt_scope(&scope, &relogged, old, old));
         assert!(!same_receipt_scope(&returned, &returned, old, next));
         let (stale_tx, stale_rx) = mpsc::channel::<ScanOutput>();
         let (fresh_tx, fresh_rx) = mpsc::channel::<ScanOutput>();
@@ -3012,7 +3322,7 @@ pub(super) fn draw_cached_storage_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     current_roots: &[PathBuf], now: Instant,
 ) {
-    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true);
+    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true, &[]);
 }
 
 pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
@@ -3021,10 +3331,19 @@ pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Fr
     let can_manage = requested.as_ref().is_some_and(|copy| storage_manage_copy_is_current(bp, f, copy));
     let valid_scope = storage_probe_state(ui.ctx()).is_some_and(|scan| {
         let scan = scan.lock().unwrap_or_else(|e| e.into_inner());
-        scan.scope.owner == f.app.state.steam_id && scan.scope.inventory_rev == f.app.local_rev
+        scan.scope.owner == f.app.state.steam_id && scan.scope.login == f.app.state.launch_epoch
+            && scan.scope.inventory_rev == f.app.local_rev
     });
-    if draw_storage_details_body(bp, ui, f.view, f.pad, f.s, &f.app.local.libraries, now, can_manage, valid_scope)
-        && let Some(copy) = requested
+    let selected = bp.settings.storage_detail_parent.as_ref().map(|parent| parent.selected.clone());
+    let media = selected.as_ref().filter(|_| requested.is_none() && valid_scope)
+        .map(|selection| storage_media_rows(bp, f, ui.ctx(), selection)).unwrap_or_default();
+    let (manage, media_action) = draw_storage_details_body(bp, ui, f.view, f.pad, f.s,
+        &f.app.local.libraries, now, can_manage, valid_scope, &media);
+    if let Some(action) = media_action && let Some(selected) = selected {
+        activate_storage_media(bp, f, ui.ctx(), &selected, action, true);
+        return;
+    }
+    if manage && let Some(copy) = requested
         && storage_selection_is_live(bp, f, ui.ctx(), &copy.volume)
         && usable_storage_cache(&bp.settings, &f.app.local.libraries, Instant::now())
             .is_some_and(|(at, entries)| observed_storage_copy(&copy, at, entries))
@@ -3042,15 +3361,15 @@ pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Fr
 #[allow(clippy::too_many_arguments)]
 fn draw_storage_details_body(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
-    current_roots: &[PathBuf], now: Instant, can_manage: bool, valid_scope: bool,
-) -> bool {
-    let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return false };
+    current_roots: &[PathBuf], now: Instant, can_manage: bool, valid_scope: bool, media: &[StorageMediaRow],
+) -> (bool, Option<StorageMediaAction>) {
+    let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return (false, None) };
     let selection = parent.selected.clone();
     let copy = parent.copy.clone();
 
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
-    if !clip.is_positive() { return false; }
+    if !clip.is_positive() { return (false, None); }
     let left = clip.left() + pad;
     let top = clip.top() + 8.0 * s;
     ui.painter().text(pos2(left, top), Align2::LEFT_TOP, t!("Library details"),
@@ -3059,7 +3378,7 @@ fn draw_storage_details_body(
         pos2(left, (top + 68.0 * s).min(clip.bottom())),
         pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
     ).intersect(clip);
-    if !body.is_positive() { return false; }
+    if !body.is_positive() { return (false, None); }
     bp.preferred = Some(storage_details::back_id());
     let pos = bp.scroller("storage-details").pos;
     let origin = body.top() - pos;
@@ -3089,17 +3408,17 @@ fn draw_storage_details_body(
     }
     if !valid_scope { snapshot = storage_details::VolumeSnapshot::Expired; }
     let result = storage_details::draw_observed(
-        ui, &mut bp.focus, body, origin, s, ui.is_enabled(), &selection, snapshot, copy.as_ref(), can_manage,
+        ui, &mut bp.focus, body, origin, s, ui.is_enabled(), &selection, snapshot, copy.as_ref(), can_manage, media,
         observed_storage_summary,
     );
     if result.back {
         if close_storage_details(bp) {
             ui.ctx().request_repaint();
         }
-        return false;
+        return (false, None);
     }
     if !ui.is_enabled() {
-        return false;
+        return (false, None);
     }
     let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
         .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
@@ -3112,7 +3431,7 @@ fn draw_storage_details_body(
     }
     scroll.clamp(result.next_y - origin, body.height());
     scroll.step(ui);
-    result.manage
+    (result.manage, result.media)
 }
 
 #[derive(Clone, Eq, PartialEq)]
