@@ -7188,16 +7188,27 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_clip_rect(screen);
             bp.focus.begin(ui, None, false);
-            let _ = draw_inner(&mut bp, ui, DetailDrawInput {
-                view, top: view.top() - 490.0, scale: 1.8, lb: false, rb: false, start: false,
+            // Derive the halfway-clipped action from the same native
+            // geometry, not an old fixed scroll distance.
+            let scale = detail_reference_scale(ctx.content_rect(), view, 1.8,
+                ctx.pixels_per_point(), true);
+            let header = detail_action_header_height(ui.max_rect(), view, 1.8, true);
+            let nominal = detail_hero_layout_golden(view, view.top(), header, false, false, scale);
+            let top = view.top() - (nominal.play_btn_rect.center().y - view.top());
+            let visible = detail_hero_layout_golden(view, top, header, false, false, scale);
+            assert!(visible.play_btn_rect.top() < view.top() && visible.play_btn_rect.bottom() > view.top());
+            let (_, action) = draw_inner(&mut bp, ui, DetailDrawInput {
+                view, top, scale: 1.8, lb: false, rb: false, start: false,
                 glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                 interface_high_contrast: Some(false), steam_launcher: true,
                 standard_text_scale: true, steam_art: None, store_shots: Vec::new(), social: None, share: None, family: None, primary_scope: None, secondary_scope: None,
             }, &model);
             assert_eq!(ui.clip_rect(), screen, "the foreground clip must not leak to the caller");
-            let hit = ui.ctx().read_response(detail_play_id(model.app_id)).unwrap();
-            assert!(hit.rect.bottom() > view.top() && hit.rect.top() >= view.top() - 0.01);
-            assert!(hit.interact_rect.top() >= view.top() - 0.01);
+            // New exact-slot admission deliberately has NO pointer
+            // target for a partially clipped CTA. Still paint the card and
+            // facts below the header; no action can reach through it.
+            assert!(ui.ctx().read_response(detail_play_id(model.app_id)).is_none());
+            assert!(action.is_none());
         });
         out.textures_delta.clear();
         let mut play_clipped = false;
@@ -7219,6 +7230,22 @@ mod tests {
             }
         }
         assert!(play_clipped && facts_clipped, "actual painted CTA and facts required");
+        let mut visible = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_clip_rect(screen);
+            bp.focus.begin(ui, None, false);
+            let (_, action) = draw_inner(&mut bp, ui, DetailDrawInput {
+                view, top: view.top(), scale: 1.8, lb: false, rb: false, start: false,
+                glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                interface_high_contrast: Some(false), steam_launcher: true,
+                standard_text_scale: true, steam_art: None, store_shots: Vec::new(),
+                social: None, share: None, family: None, primary_scope: None, secondary_scope: None,
+            }, &model);
+            let hit = ui.ctx().read_response(detail_play_id(model.app_id)).expect("fully visible CTA has a real pointer target");
+            assert!(hit.interact_rect.is_positive() && view.contains_rect(hit.interact_rect));
+            assert!(action.is_none());
+            assert_eq!(ui.clip_rect(), screen);
+        });
+        visible.textures_delta.clear();
         // Preserve the non-launcher/AuroraDefault caller's clip contract.
         assert_eq!(detail_body_paint_clip(screen, view, false), screen);
         assert_eq!(detail_body_paint_clip(screen, view, true).top(), view.top());
@@ -9655,7 +9682,12 @@ mod tests {
                     model.primary_cta = PrimaryCtaKind::Play;
                 }
                 let mut bp = BigPicture::default();
-                let (shapes, _) = run_detail_frame(&mut bp, &model, false, false, false, false);
+                let (shapes, action) = run_detail_frame(&mut bp, &model, false, false, false, false);
+                assert!(action.is_none(), "passive soundtrack notice is not an action");
+                let (icon, actual_cta, kind, progress) = resolve_primary_cta(&model);
+                assert_eq!(icon, Some(if downloaded { icons::FOLDER } else { icons::STORE }));
+                assert!(matches!(kind, SpButtonKind::Neutral) && progress.is_none());
+                assert_eq!(actual_cta, if downloaded { t!("Browse files") } else { t!("Store Page") }.to_uppercase());
 
                 assert!(bp.focus.exists(detail_play_id(model.app_id)));
                 assert!(bp.focus.exists(detail_favorite_id(model.app_id)));
@@ -9665,6 +9697,9 @@ mod tests {
                 assert!(!bp.focus.exists(detail_stop_id(model.app_id)));
 
                 let mut saw_expected_cta = false;
+                let mut saw_notice = false;
+                let inert_caption = SoundtrackDetailNotice::for_model(&model, false, false)
+                    .expect("soundtrack has a read-only explanation").caption();
                 let expected_cta = if downloaded {
                     t!("Browse files").to_lowercase()
                 } else {
@@ -9675,8 +9710,16 @@ mod tests {
                         continue;
                     };
                     let lower = ts.galley.job.text.to_lowercase();
-                    if lower.contains(&expected_cta) {
+                    if lower == expected_cta {
                         saw_expected_cta = true;
+                    }
+                    // The actual resolved, non-interactive sentence
+                    // says "playback unavailable", not a Play control.
+                    // Exempt only this exact known notice; retain every
+                    // forbidden action check for all other painted text.
+                    if ts.galley.job.text == inert_caption {
+                        saw_notice = true;
+                        continue;
                     }
                     for forbidden in [
                         "play",
@@ -9698,6 +9741,9 @@ mod tests {
                     saw_expected_cta,
                     "soundtrack tab {tab:?} (downloaded={downloaded}) must render {expected_cta:?}"
                 );
+                if matches!(tab, DetailTab::Activity | DetailTab::YourStuff) {
+                    assert!(saw_notice, "soundtrack still paints the real read-only availability notice");
+                }
             }
         }
     }
