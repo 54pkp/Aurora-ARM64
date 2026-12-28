@@ -248,6 +248,11 @@ pub(super) fn apply(
     };
     picker.r5_save_failed = !ok;
     if ok && page != R5Page::Timing {
+        // A direct Buttons binding never visits the gear menu. Nested picks
+        // retain its own menu; a successful root action restores its opener.
+        if (page == R5Page::Main || restore) && picker.finish_r5_editor_root(page) {
+            return;
+        }
         picker.switch(if restore {
             super::View::Browse
         } else {
