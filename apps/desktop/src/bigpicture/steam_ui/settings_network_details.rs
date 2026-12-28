@@ -104,11 +104,11 @@ pub(super) struct CachedNetwork<'a> {
     pub link: Link,
     /// A renderer-ready label from the existing platform status snapshot.
     pub status_label: Option<&'a str>,
-    /// The sanitized active SSID from SystemStatus.health, not the
-    /// GENERAL.CONNECTION profile name field in WifiConnectionDetail.
+    /// A name allowed by the projection. None for an anonymous scoped route;
+    /// never substitute a GENERAL.CONNECTION profile label.
     pub observed_ssid: Option<&'a str>,
-    /// Unique in_use SSID in the same cached WifiSnapshot as addresses.
-    /// None on a missing/ambiguous cache; never substitute a saved profile.
+    /// If labelled, the name of the same independently scoped receipt.
+    /// None for an anonymous scoped route or a missing/ambiguous cache.
     pub cache_active_ssid: Option<&'a str>,
     /// Host sets true while Wi-Fi/radio is busy, loading or unavailable.
     pub cache_unsettled: bool,
@@ -166,17 +166,32 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
         Link::Unavailable => t!("Adapter unavailable"),
         Link::Unknown => t!("Unknown"),
     };
+    let settled = input.link == Link::Connected && !input.cache_unsettled;
     let ssid = input
         .observed_ssid
-        .filter(|_| input.link == Link::Connected)
+        .filter(|_| settled)
         .filter(|value| !value.trim().is_empty() && !value.chars().any(char::is_control));
-    // The cache lacks a lease timestamp. Do not present it as freshly probed,
-    // and do not attach old addresses to a different or uncertain link.
-    let routes = input
-        .addresses
-        .as_ref()
-        .filter(|_| input.address_receipt_current && !input.cache_unsettled
-            && ssid.is_some() && ssid == input.cache_active_ssid);
+    // The host passes an anonymous, already-scoped readback without names
+    // when the AP could not be bound to health telemetry. Keep those route
+    // fields, not an independently sampled SSID or signal embedded in the label.
+    let anonymous = input.observed_ssid.is_none() && input.cache_active_ssid.is_none();
+    let routes = input.addresses.as_ref().filter(|_| {
+        settled && input.address_receipt_current
+            && (anonymous || (ssid.is_some() && ssid == input.cache_active_ssid))
+    });
+    let label = input.status_label.and_then(known_text);
+    let label = if input.cache_unsettled {
+        // The upstream formatted string can include an old network name and
+        // strength. Only exact non-identifying, current transition labels survive.
+        label.filter(|value| [
+            t!("Wi-Fi operation pending"), t!("Connecting…"),
+            t!("Off"), t!("Adapter unavailable"),
+        ].contains(value)).unwrap_or_else(|| t!("Unknown"))
+    } else if anonymous && routes.is_some() {
+        status
+    } else {
+        label.unwrap_or(status)
+    };
     let dns_values: Vec<_> = routes
         .iter()
         .flat_map(|routes| routes.dns.iter())
@@ -189,7 +204,7 @@ fn project(input: &CachedNetwork<'_>) -> [Readout; 6] {
         .collect();
     let dns = (!dns_values.is_empty()).then(|| dns_values.join(", "));
     [
-        readout("status", t!("Wi-Fi status"), Some(input.status_label.and_then(known_text).unwrap_or(status))),
+        readout("status", t!("Wi-Fi status"), Some(label)),
         readout("ssid", "SSID", ssid),
         readout("ipv4", "IPv4", routes.and_then(|r| ipv4(r.ipv4, true))),
         readout("gw", "GW", routes.and_then(|r| ipv4(r.gateway, false))),
@@ -544,6 +559,34 @@ mod tests {
                 .iter()
                 .all(|f| f.value == t!("Unknown"))
         );
+    }
+
+    #[test]
+    fn w40_anonymous_scoped_route_does_not_inherit_hotspot_label_or_signal() {
+        let long = "2001:db8:ffff:abcf:1234:5678:9abc:def0";
+        let dns = vec![long.to_owned()];
+        let mut cached = fixture(&dns);
+        cached.observed_ssid = None;
+        cached.cache_active_ssid = None;
+        cached.status_label = Some("Connected · Previous Hotspot (84%)");
+        cached.addresses = Some(CachedAddresses { ipv4: "", gateway: "", dns: &dns });
+        let readout = project(&cached);
+        assert_eq!(readout[0].value, t!("Connected"));
+        assert_eq!(readout[1].value, t!("Unknown"));
+        assert_eq!(readout[2].value, t!("Unknown"));
+        assert_eq!(readout[3].value, t!("Unknown"));
+        assert_eq!(readout[4].value, long);
+
+        cached.observed_ssid = Some("Same name");
+        cached.cache_active_ssid = Some("Same name");
+        cached.address_receipt_current = false;
+        assert_eq!(project(&cached)[4].value, t!("Unknown"));
+        cached.address_receipt_current = true;
+        cached.cache_unsettled = true;
+        let during_transition = project(&cached);
+        assert!(during_transition[..5].iter().all(|field| field.value == t!("Unknown")));
+        cached.status_label = Some(t!("Wi-Fi operation pending"));
+        assert_eq!(project(&cached)[0].value, t!("Wi-Fi operation pending"));
     }
 
     #[test]
