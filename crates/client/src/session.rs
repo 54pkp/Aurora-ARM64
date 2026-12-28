@@ -3738,6 +3738,11 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             Login::Saved { account, .. } => Some(account.clone()),
             _ => None,
         };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let login_attempt = next_launch_epoch();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        sink(Event::ConnectingScoped { attempt: login_attempt });
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         sink(Event::Connecting);
         let outcome = session(login, &mut cmds, &sink, &mut next, &storage).await;
         cmds.deferred.clear();
@@ -3761,6 +3766,14 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
                 let Some(a) = saved else { continue };
                 tracing::warn!("saved sign-in could not reach Steam");
                 let offline_ready = offline::load_account_for(a.steam_id, &a.account_name).is_some();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                sink(Event::ConnectionErrorScoped {
+                    attempt: login_attempt,
+                    account: a.account_name,
+                    message: format_connection_error(&e),
+                    offline_ready,
+                });
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 sink(Event::ConnectionError {
                     account: a.account_name,
                     message: format_connection_error(&e),

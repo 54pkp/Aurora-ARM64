@@ -522,6 +522,7 @@ fn client_wake_tier(e: &Event, passive_root: bool) -> ClientWakeTier {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         Event::HeldDownloads { .. } => C::Download,
         Event::Link(_) | Event::ConnectionError { .. } | Event::Connecting | Event::LoggedIn { .. }
+        | Event::ConnectionErrorScoped { .. } | Event::ConnectingScoped { .. }
         | Event::LoggedOut { .. } | Event::LoginFailed(_) | Event::LoginCancelled | Event::Error(_)
         | Event::GuardRequired { .. } | Event::GuardCodeRejected(_) | Event::QrChallenge { .. }
         | Event::Typing { .. } | Event::Message(_) | Event::History { .. } => C::Interactive,
@@ -4041,7 +4042,21 @@ impl SteamApp {
             && std::env::var_os("AURORA_SWAY_PID").is_some()
             && std::env::var_os("AURORA_ISOLATED_PROBE").is_none()
             && std::env::var_os("AURORA_WAYLAND_PROBE").is_none();
-        while let Ok((e, family_received)) = self.events.try_recv() {
+        while let Ok((incoming, family_received)) = self.events.try_recv() {
+            // A retired login failure must not touch any of the following
+            // pre-apply observers, modal/form state, notifications or focus.
+            // Only the genuine, current actor attempt projects to the old
+            // UI events; State still consumes the original typed receipt.
+            let (e, login_source) = if matches!(&incoming,
+                Event::ConnectingScoped { .. } | Event::ConnectionErrorScoped { .. })
+            {
+                let Some(projected) = self.state.project_login_event(&incoming).map(std::borrow::Cow::into_owned)
+                    else { continue; };
+                (projected, Some(incoming))
+            } else {
+                if self.state.project_login_event(&incoming).is_none() { continue; }
+                (incoming, None)
+            };
             if !content_reply_matches(&e, language) {
                 self.native_launcher_exit.clear();
                 continue;
@@ -4139,7 +4154,15 @@ impl SteamApp {
             };
             let direct_before = direct_message_count(&self.state, &e);
             let group_before = group_message_count(&self.state, &e);
-            self.state.apply(&e);
+            self.state.apply(login_source.as_ref().unwrap_or(&e));
+            if matches!(&e, Event::Connecting | Event::ConnectionError { .. } | Event::LoggedIn { .. }
+                | Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_)
+                | Event::LaunchEpoch { .. } | Event::Link(_))
+            {
+                // Legacy mode commands keep their UI-observed identity, not
+                // whatever newer owner or connection the actor has started.
+                self.client.observe_recovery_state(&self.state);
+            }
             // Group, voice and achievement deliveries below use this event's
             // accepted post-state; earlier FIFO overlay updates have committed.
             let post_popups = self.refresh_popups();
