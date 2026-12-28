@@ -377,6 +377,44 @@ impl ClipTrimRange {
     }
 }
 
+/// Inclusive start and exclusive end on the same container-relative clock as
+/// decoded video PTS. Values are integer milliseconds, never rounded display seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClipTrimRangeMs {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+impl ClipTrimRangeMs {
+    const MAX_MS: u64 = u32::MAX as u64 * 1000;
+
+    pub(crate) fn checked(start_ms: i64, end_ms: i64, total_ms: u64) -> Option<Self> {
+        let range = Self { start_ms: start_ms.try_into().ok()?, end_ms: end_ms.try_into().ok()? };
+        (range.valid() && range.end_ms <= total_ms).then_some(range)
+    }
+
+    fn valid(self) -> bool {
+        self.start_ms < self.end_ms && self.end_ms <= Self::MAX_MS
+    }
+
+    pub(crate) fn duration_ms(self) -> u64 {
+        self.end_ms.saturating_sub(self.start_ms)
+    }
+}
+
+impl From<ClipTrimRange> for ClipTrimRangeMs {
+    fn from(range: ClipTrimRange) -> Self {
+        Self { start_ms: u64::from(range.start_secs) * 1000, end_ms: u64::from(range.end_secs) * 1000 }
+    }
+}
+
+// Decimal seconds for FFmpeg and filenames; no binary float and no unit suffix.
+// Whole-second cuts retain their historic filename.
+fn trim_seconds_text(ms: u64) -> String {
+    if ms % 1000 == 0 { (ms / 1000).to_string() }
+    else { format!("{}.{:03}", ms / 1000, ms % 1000) }
+}
+
 /// Detected capture backend binary on Linux.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RecorderBackend {
@@ -1055,18 +1093,20 @@ impl ReplayLedger{
         if s.error.is_some()||s.ended||s.source_stopped||s.origin.is_none()||s.latest_ms==0||s.last_frame.is_none_or(|last|now.saturating_duration_since(last).as_millis()>MAX_CAPTURE_GAP_MS as u128){return Err("Replay has no live frame timeline yet");}
         if s.readers>=4{return Err("Replay save is busy");}
         if seconds==0{return Err("Empty replay interval");}
+        let end = s.latest_ms;
         let requested = u64::from(seconds.min(DEFAULT_CLIP_DURATION_SECS)) * 1000;
-        let oldest = s.closed.front().map_or(0, |seg| seg.start_ms);
-        // While warming up (or after pruning the available prefix), save only
-        // the length already proved closed. Keep the exact input-time cut when
-        // a full requested interval is present on the live source.
-        let end = if s.latest_ms.saturating_sub(oldest) < requested {
-            proved_closed_replay_end(&s).ok_or("Replay has not closed a segment")?
-        } else {
-            s.latest_ms
+        let wanted = end.saturating_sub(requested);
+        // Keep the exact compositor cut and pin the retained prefix at admission.
+        // Only a genuinely cold ring can still await its first closing receipt;
+        // a fully pruned or overdue empty ring does not have a provable source.
+        let begin = match s.closed.front() {
+            Some(first) => wanted.max(first.start_ms),
+            None if s.next_seq == 0 && end < u64::from(LIVE_SEGMENT_SECS) * 1000 => wanted,
+            None => return Err("Replay has not closed a segment"),
         };
-        let begin = oldest.max(end.saturating_sub(requested));
-        if end <= begin { return Err("Replay has not closed a segment"); }
+        if begin >= end { return Err("Empty replay interval"); }
+        // Keep the previously sealed/deduplicated tail ownership. If the exact
+        // cut still awaits a close, the worker claims its proved segment later.
         if let Some((index, segment)) = s.closed.iter().enumerate().rev()
             .find(|(_, segment)| segment.start_ms < end)
             && proved_replay_segment_end(&s, index) >= end
@@ -1311,6 +1351,7 @@ struct RingCapture {
     limits: Arc<Mutex<(usize, u64)>>,
     stop_flag: Arc<AtomicBool>,
     quality: RecordingQuality,
+    expected_audio: bool,
     started_unix_secs: u64,
     worker: Option<std::thread::JoinHandle<()>>,
     directory: Arc<tempfile::TempDir>,
@@ -2024,7 +2065,7 @@ pub(crate) fn format_size_bytes(bytes: u64) -> String {
 
 /// Build the sibling output path for a locally trimmed clip without overwriting
 /// the source file.
-fn trimmed_output_path(parent: &Path, source: &Path, range: ClipTrimRange) -> Result<PathBuf, &'static str> {
+fn trimmed_output_path(parent: &Path, source: &Path, range: ClipTrimRangeMs) -> Result<PathBuf, &'static str> {
     let stem = source
         .file_stem()
         .and_then(OsStr::to_str)
@@ -2032,7 +2073,7 @@ fn trimmed_output_path(parent: &Path, source: &Path, range: ClipTrimRange) -> Re
         .ok_or_else(|| i18n::t!("Invalid clip filename"))?;
     // Exports are always MP4, even when the selected source is Matroska.
     let ext = "mp4";
-    let prefix = format!("{stem}_trim_{}_{}", range.start_secs, range.end_secs);
+    let prefix = format!("{stem}_trim_{}_{}", trim_seconds_text(range.start_ms), trim_seconds_text(range.end_ms));
     for i in 0..128 {
         let path = if i == 0 { parent.join(format!("{prefix}.{ext}")) } else {
             let seq = CLIP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2107,7 +2148,7 @@ impl TrimSourceStamp {
     }
 }
 
-fn trim_duration(source: &Path) -> Option<u32> {
+fn trim_duration_ms(source: &Path) -> Option<u64> {
     let mut open = fs::OpenOptions::new();
     open.read(true);
     #[cfg(unix)]
@@ -2115,9 +2156,9 @@ fn trim_duration(source: &Path) -> Option<u32> {
         use std::os::unix::fs::OpenOptionsExt;
         open.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    if let Some(secs) = open.open(source).ok()
-        .and_then(|mut f| local::media_manager::clip_trim_limit_secs(&mut f)) {
-        return Some(secs);
+    if let Some(ms) = open.open(source).ok()
+        .and_then(|mut f| local::media_manager::clip_trim_limit_ms(&mut f)) {
+        return Some(ms);
     }
     // Ring transport-stream segments need a container probe. Never assume a
     // nominal segment length: the final segment may be shorter.
@@ -2129,8 +2170,8 @@ fn trim_duration(source: &Path) -> Option<u32> {
             "-of", "default=noprint_wrappers=1:nokey=1", "-i"]).arg(source)
             .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
         if !out.status.success() || out.stdout.len() > 64 { return None; }
-        let secs = std::str::from_utf8(&out.stdout).ok()?.trim().parse::<f64>().ok()?;
-        (secs.is_finite() && secs > 0.0 && secs <= f64::from(u32::MAX)).then(|| secs.floor() as u32)
+        let us = u64::try_from(replay_timestamp_us(std::str::from_utf8(&out.stdout).ok()?.trim())?).ok()?;
+        (us > 0 && us <= ClipTrimRangeMs::MAX_MS * 1000).then_some(us / 1000)
     }
     #[cfg(not(target_os = "linux"))]
     { None }
@@ -3097,12 +3138,16 @@ impl RecordingManager {
                     let prefix=format!("ring_{}_",now_unix_secs());
                     let ledger=Arc::new(ReplayLedger::new(directory.path().to_owned(),prefix));
                     grant.bind_replay_source(&ledger)?;
-                    let children = Arc::new(Mutex::new(spawn_linux_ring_recorder(recorder, cfg.quality, ledger.clone(),grant.clone())?));
+                    let captures = spawn_linux_ring_recorder(recorder, cfg.quality, ledger.clone(),grant.clone())?;
+                    let [capture] = captures.as_slice() else { return Err("Approved game recording backend is unavailable"); };
+                    let expected_audio = capture.audio_expected();
+                    let children = Arc::new(Mutex::new(captures));
                     let stop_flag = Arc::new(AtomicBool::new(false));
                     grant.limit_segments(max_segments);
                     let limits=grant.ring_limits.clone();
                     let mut ring = RingCapture { directory: directory.clone(), started_unix_secs: now_unix_secs(),
-                        worker: None, stop_flag: stop_flag.clone(), quality: cfg.quality, limits: limits.clone(), children: children.clone(),ledger:ledger.clone() };
+                        worker: None, stop_flag: stop_flag.clone(), quality: cfg.quality, expected_audio,
+                        limits: limits.clone(), children: children.clone(),ledger:ledger.clone() };
                     if worker_cancel.load(Ordering::Acquire) || !grant.valid() { return Err("Replay start cancelled"); }
                     ring.worker = Some(spawn_ring_pruner(stop_flag,directory,limits,children,report,ledger)
                         .map_err(|_| "Unable to start replay buffer quota cleanup")?);
@@ -3772,7 +3817,8 @@ impl RecordingManager {
             if duration_secs==0{return Err("Empty replay interval");}
             let read=ring.ledger.admit(duration_secs.min(DEFAULT_CLIP_DURATION_SECS))?;
             let directory=ring.directory.clone();
-            self.enqueue_replay(scope,read,directory)
+            let expected_audio=ring.expected_audio;
+            self.enqueue_replay(scope,read,directory,expected_audio)
         }
     }
     /// Only the trusted, synchronous ordinary-cover edge may reach this
@@ -3920,8 +3966,8 @@ impl RecordingManager {
         { self.sealed_manual=None;self.covered=None;self.revoke_save_permits(); }
     }
     #[cfg(target_os="linux")]
-    fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>)
-        ->Result<RecordingSaveAdmission,&'static str>{
+    fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>,
+        expected_audio:bool)->Result<RecordingSaveAdmission,&'static str>{
         let ticket = read.ticket.clone().ok_or("No live replay read ticket")?;
         let (caps, probe) = match &self.backend_override {
             Some(caps) => (caps.clone(), find_executable_in_path("ffprobe")
@@ -3962,7 +4008,7 @@ impl RecordingManager {
             let ready = probe_media_tool(&ffmpeg).map_err(|e| e.reason(false))
                 .and_then(|_| probe_media_tool(&probe).map_err(|e| e.reason(true)));
             let (result,recovery) = match ready {
-                Ok(()) => export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id,&quota),
+                Ok(()) => export_live_tail(&ffmpeg,&probe,encoder,read,directory,&dir,&worker_path,&permit,&worker_scope,job_id,&quota,expected_audio),
                 Err(reason) => (Err(reason), None),
             };
             let (path,ms,recovery)=match result{
@@ -4095,24 +4141,27 @@ impl RecordingManager {
     }
     #[cfg(test)]
     pub(crate) fn trim_clip_local_checked(source:&Path, expected:TrimSourceStamp, range:ClipTrimRange)->Result<PathBuf,&'static str>{
-        Self::trim_clip_inner(source,expected,range,None,||true)
+        Self::trim_clip_inner(source,expected,range.into(),None,||true)
     }
     #[cfg(target_os="linux")]
-    pub(crate) fn trim_clip_owned(source:&Path,expected:TrimSourceStamp,range:ClipTrimRange,asset:&RecordingAssetReceipt,
+    pub(crate) fn trim_clip_owned(source:&Path,expected:TrimSourceStamp,range:impl Into<ClipTrimRangeMs>,asset:&RecordingAssetReceipt,
         job_id:u64,permit:&PublicationPermit,cancelled:&AtomicBool,quota:&PublicationQuota,
         published:&OnceLock<PathBuf>)->Result<PathBuf,&'static str>{
         if cancelled.load(Ordering::Acquire)||!permit.valid()||asset.path!=source||asset.stamp!=expected
             || !asset.scope.valid() || job_id==0 || job_id==asset.job_id{
             return Err("Recording source authorization changed");
         }
-        Self::trim_clip_inner(source,expected,range,Some((asset,job_id,permit,quota,published)),||
+        Self::trim_clip_inner(source,expected,range.into(),Some((asset,job_id,permit,quota,published)),||
             !cancelled.load(Ordering::Acquire)&&permit.not_expired())
     }
-    fn trim_clip_inner(source:&Path,expected:TrimSourceStamp,range:ClipTrimRange,
+    fn trim_clip_inner(source:&Path,expected:TrimSourceStamp,range:ClipTrimRangeMs,
         owner:Option<(&RecordingAssetReceipt,u64,&PublicationPermit,&PublicationQuota,&OnceLock<PathBuf>)>,
         current:impl Fn()->bool)->Result<PathBuf,&'static str>{
-        if !range.is_valid() {
+        if range.end_ms <= range.start_ms {
             return Err(i18n::t!("Trim start must be earlier than trim end"));
+        }
+        if range.end_ms > ClipTrimRangeMs::MAX_MS {
+            return Err(i18n::t!("Trim end exceeds source duration"));
         }
         let root = default_recordings_dir().ok_or_else(|| i18n::t!("Local recording directory is unavailable"))?;
         let validated = validate_trim_source(&root, source)?;
@@ -4135,19 +4184,22 @@ impl RecordingManager {
             Some(file)
         } else { None };
         #[cfg(target_os="linux")]
-        let actual_duration = original.as_mut().map_or_else(||trim_duration(&validated),
-            |file|local::media_manager::clip_trim_limit_secs(file));
+        let actual_duration = original.as_mut().map_or_else(||trim_duration_ms(&validated),
+            |file|local::media_manager::clip_trim_limit_ms(file));
         #[cfg(not(target_os="linux"))]
-        let actual_duration = trim_duration(&validated);
+        let actual_duration = trim_duration_ms(&validated);
         let total = actual_duration.ok_or_else(|| {
-            tracing::warn!(codec = "stream-copy", start = range.start_secs, end = range.end_secs,
+            tracing::warn!(codec = "stream-copy", start_ms = range.start_ms, end_ms = range.end_ms,
                 "trim source duration unavailable");
             i18n::t!("Duration unknown")
         })?;
-        let range = ClipTrimRange::checked(i64::from(range.start_secs), i64::from(range.end_secs), total)
+        // A container header is only an admission ceiling. A shorter signed asset
+        // narrows it; the pinned decoder must still prove every selected video frame.
+        let total = owner.map_or(total, |(asset,_,_,_,_)| total.min(asset.duration_ms));
+        let range = ClipTrimRangeMs::checked(range.start_ms as i64, range.end_ms as i64, total)
             .ok_or_else(|| {
-                tracing::warn!(codec = "stream-copy", start = range.start_secs, end = range.end_secs,
-                    source_duration_secs = total, "trim interval exceeds source");
+                tracing::warn!(codec = "stream-copy", start_ms = range.start_ms, end_ms = range.end_ms,
+                    source_duration_ms = total, "trim interval exceeds source");
                 i18n::t!("Trim end exceeds source duration")
             })?;
         // This is the export worker's admission check, not capability
@@ -4182,7 +4234,7 @@ impl RecordingManager {
             };
             return export_trim_with_publication(&root,&validated,before,&out_path,render,|stage|{
                 if !current() || !permit.valid(){return Err(CHANGED);}
-                let stamp=proof.get().ok_or("Trim frame evidence unavailable")?;
+                let (stamp,measured)=proof.get().ok_or("Trim frame evidence unavailable")?;
                 let path=stage.path().to_owned();
                 if !trim_asset_metadata_matches(stage.as_file(),stamp)||TrimSourceStamp::read(&path).ok()!=Some(stamp){
                     return Err("Verified trim candidate changed");
@@ -4190,7 +4242,6 @@ impl RecordingManager {
                 // Additional full-stream decode (including optional audio); the duration
                 // recorded below comes from the already proved presentation interval.
                 verified_video(ffmpeg,probe,&path).ok_or("Trim output could not be decoded")?;
-                let measured=u64::from(range.duration_secs())*1000;
                 if digest_open_asset(&mut pinned,&validated,before,&current).ok().as_deref()!=Some(asset.sha256.as_str()) {
                     return Err(CHANGED);
                 }
@@ -4701,10 +4752,10 @@ fn trim_frame_table(text: &str) -> Option<Vec<TrimFrame>> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn trim_frame_plan(frames: &[TrimFrame], range: ClipTrimRange) -> Option<TrimFramesPlan> {
-    let start = i64::from(range.start_secs) * 1_000_000;
-    let end = i64::from(range.end_secs) * 1_000_000;
-    if !range.is_valid() { return None; }
+fn trim_frame_plan(frames: &[TrimFrame], range: ClipTrimRangeMs) -> Option<TrimFramesPlan> {
+    if !range.valid() { return None; }
+    let start = i64::try_from(range.start_ms).ok()?.checked_mul(1000)?;
+    let end = i64::try_from(range.end_ms).ok()?.checked_mul(1000)?;
     let first = frames.partition_point(|f| f.pts <= start).checked_sub(1)?;
     let last = frames.partition_point(|f| f.pts < end).checked_sub(1)?;
     let mut spans = Vec::new();
@@ -4718,7 +4769,11 @@ fn trim_frame_plan(frames: &[TrimFrame], range: ClipTrimRange) -> Option<TrimFra
             (Some(d), Some(n)) => {
                 let declared = f.pts.checked_add(d)?;
                 // Individual tick-to-microsecond conversions can differ by 1us.
-                if declared < n && declared < end && declared.abs_diff(n) > 2 { return None; }
+                if declared < n && declared < end {
+                    // Tolerate conversion noise only at an interior sample boundary.
+                    // A selection endpoint in a known gap is never a displayed picture.
+                    if end <= n || start >= declared || declared.abs_diff(n) > 2 { return None; }
+                }
                 n.min(end)
             }
             (Some(d), None) => f.pts.checked_add(d)?.min(end),
@@ -4730,24 +4785,26 @@ fn trim_frame_plan(frames: &[TrimFrame], range: ClipTrimRange) -> Option<TrimFra
         spans.push((left - start, stop - start));
         covered = stop;
     }
-    if end.abs_diff(covered) > 2 { return None; }
+    // Never extend a final frame to fill even a submillisecond hole in the source.
+    if covered != end { return None; }
     let copy_aligned = frames[first].key && frames[first].pts == start &&
         frames[last].duration.and_then(|d| frames[last].pts.checked_add(d)).is_some_and(|p| p.abs_diff(end)<=2);
     Some(TrimFramesPlan { first, last, copy_aligned, first_pts: frames[first].pts, last_pts: frames[last].pts, spans })
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn trim_output_matches(expected: &TrimFramesPlan, frames: &[TrimFrame], range: ClipTrimRange) -> bool {
-    let candidate = ClipTrimRange { start_secs: 0, end_secs: range.duration_secs() };
-    let Some(check) = trim_frame_plan(frames, candidate) else { return false; };
-    // Do not normalize a delayed start away, crop extra pictures, or clip the
-    // declared duration while checking the actual final presented sample.
-    frames.first().is_some_and(|f| f.pts.abs_diff(0) <= 2)
-        && frames.last().and_then(|f| f.pts.checked_add(f.duration?))
-            .is_some_and(|e| e.abs_diff(i64::from(candidate.end_secs) * 1_000_000) <= 2)
+fn trim_output_duration_ms(expected: &TrimFramesPlan, frames: &[TrimFrame], range: ClipTrimRangeMs) -> Option<u64> {
+    let candidate = ClipTrimRangeMs { start_ms: 0, end_ms: range.duration_ms() };
+    let check = trim_frame_plan(frames, candidate)?;
+    // The muxer uses a microsecond time base. Require exact exterior bounds and
+    // record the duration of the OUTPUT pictures, not the request or an audio tail.
+    let last = frames.last()?;
+    let played_us = u64::try_from(last.pts.checked_add(last.duration?)?).ok()?;
+    (frames.first()?.pts == 0 && played_us == candidate.end_ms.checked_mul(1000)?
         && check.first == 0 && check.last + 1 == frames.len() && expected.spans.len() == frames.len()
         && check.spans.iter().zip(&expected.spans)
-            .all(|(&(a,b), &(x,y))| a.abs_diff(x) <= 2 && b.abs_diff(y) <= 2)
+            .all(|(&(a,b), &(x,y))| a.abs_diff(x) <= 2 && b.abs_diff(y) <= 2))
+        .then_some(played_us / 1000)
 }
 
 #[cfg(target_os = "linux")]
@@ -4761,9 +4818,11 @@ fn trim_probe_frames(probe: &Path, input: &fs::File, current: &impl Fn() -> bool
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn trim_preview_endpoints(input: &fs::File, range: ClipTrimRange, current: &impl Fn()->bool)
+pub(crate) fn trim_preview_endpoints(input: &fs::File, range: impl Into<ClipTrimRangeMs>, current: &impl Fn()->bool)
     -> Option<[(usize, i64); 2]>
 {
+    let range = range.into();
+    if !range.valid() || !current() { return None; }
     let frames = trim_probe_frames(&find_executable_in_path("ffprobe")?, input, current)?;
     let plan = trim_frame_plan(&frames, range)?;
     Some([(plan.first,plan.first_pts), (plan.last,plan.last_pts)])
@@ -4809,7 +4868,7 @@ fn trim_frames_equal(a:&str,b:&str,count:usize)->bool {
 }
 
 #[cfg(target_os = "linux")]
-fn trim_mux_attempt(ffmpeg: &Path, input: &fs::File, output: &mut fs::File, range: ClipTrimRange,
+fn trim_mux_attempt(ffmpeg: &Path, input: &fs::File, output: &mut fs::File, range: ClipTrimRangeMs,
     plan: &TrimFramesPlan, copy: bool, current: &impl Fn()->bool, size_ok:&impl Fn(u64)->bool) -> Option<()> {
     use std::io::{Seek, SeekFrom};
     use std::process::Stdio;
@@ -4819,7 +4878,8 @@ fn trim_mux_attempt(ffmpeg: &Path, input: &fs::File, output: &mut fs::File, rang
     output.seek(SeekFrom::Start(0)).ok()?;
     let mut cmd = media_command(ffmpeg);
     cmd.args(["-nostdin","-y","-v","error","-xerror","-protocol_whitelist","file","-format_whitelist",TRIM_FORMATS]);
-    if copy { cmd.args(["-ss",&range.start_secs.to_string()]); }
+    let seek = trim_seconds_text(range.start_ms);
+    if copy { cmd.args(["-ss",&seek]); }
     else { cmd.args(["-copyts","-start_at_zero"]); }
     cmd.args(["-i","/proc/self/fd/0","-map","0:v:0","-map","0:a:0?","-sn","-dn"]);
     if copy {
@@ -4827,11 +4887,11 @@ fn trim_mux_attempt(ffmpeg: &Path, input: &fs::File, output: &mut fs::File, rang
     } else {
         // Decode through the GOP and select displayed frame ordinals from the same v:0
         // decoder used by review. Clip a straddling first/last frame to the actual interval.
-        let start = i64::from(range.start_secs)*1_000_000;
+        let start = i64::try_from(range.start_ms).ok()?.checked_mul(1000)?;
         let last_duration = plan.spans.last()?.1 - plan.spans.last()?.0;
         let video = format!("trim=start_frame={}:end_frame={},settb=1/1000000,setpts=max(0\\,PTS-{})",
             plan.first, plan.last.checked_add(1)?, start);
-        let audio = format!("atrim=start={}:end={},asetpts=PTS-{}/TB",range.start_secs,range.end_secs,range.start_secs);
+        let audio = format!("atrim=start={seek}:end={},asetpts=PTS-{seek}/TB", trim_seconds_text(range.end_ms));
         let last_packet = plan.spans.len().checked_sub(1)?;
         let bsf = format!("setts=duration=if(eq(N\\,{last_packet})\\,{last_duration}\\,DURATION)");
         // Never silently convert a lossy substitute into an exact match: raw decoded
@@ -4840,8 +4900,8 @@ fn trim_mux_attempt(ffmpeg: &Path, input: &fs::File, output: &mut fs::File, rang
             "-threads:v","2","-fps_mode","passthrough","-enc_time_base:v","1:1000000",
             "-bsf:v",&bsf,"-c:a","aac"]);
     }
-    let seconds = range.duration_secs();
-    cmd.args(["-t",&seconds.to_string(),"-video_track_timescale","1000000","-avoid_negative_ts","disabled",
+    let duration = trim_seconds_text(range.duration_ms());
+    cmd.args(["-t",&duration,"-video_track_timescale","1000000","-avoid_negative_ts","disabled",
         "-f","mp4","/proc/self/fd/1"]);
     let mut child=cmd.stdin(Stdio::from(input.try_clone().ok()?)).stdout(Stdio::from(output.try_clone().ok()?))
         .stderr(Stdio::null()).spawn().ok()?;
@@ -4859,8 +4919,8 @@ fn trim_mux_attempt(ffmpeg: &Path, input: &fs::File, output: &mut fs::File, rang
     }
 }
 #[cfg(target_os = "linux")]
-fn render_proved_trim(ffmpeg:&Path,probe:&Path,input:&fs::File,output:&mut fs::File,range:ClipTrimRange,
-    current:&impl Fn()->bool,size_ok:&impl Fn(u64)->bool)->Result<TrimSourceStamp,&'static str>{
+fn render_proved_trim(ffmpeg:&Path,probe:&Path,input:&fs::File,output:&mut fs::File,range:ClipTrimRangeMs,
+    current:&impl Fn()->bool,size_ok:&impl Fn(u64)->bool)->Result<(TrimSourceStamp,u64),&'static str>{
     use std::os::unix::fs::MetadataExt;
     const UNPROVED:&str="Could not verify the selected video frames; original recording kept";
     let source=trim_probe_frames(probe,input,current).ok_or(UNPROVED)?;
@@ -4875,12 +4935,13 @@ fn render_proved_trim(ffmpeg:&Path,probe:&Path,input:&fs::File,output:&mut fs::F
         let stamp=TrimSourceStamp{len:m.len(),modified:m.modified().map_err(|_|UNPROVED)?,
             unix:(m.dev(),m.ino(),m.ctime(),m.ctime_nsec())};
         if !trim_asset_metadata_matches(output,stamp){return Err(UNPROVED);}
-        if !trim_probe_frames(probe,output,current).is_some_and(|f|trim_output_matches(&plan,&f,range)){continue;}
+        let Some(measured_ms) = trim_probe_frames(probe,output,current)
+            .and_then(|f|trim_output_duration_ms(&plan,&f,range)) else {continue;};
         if !trim_picture_witness(ffmpeg,output,None,current)
             .is_some_and(|hashes|trim_frames_equal(&reference,&hashes,plan.spans.len())) {continue;}
         if !current(){return Err("Recording source authorization changed");}
         if !trim_asset_metadata_matches(output,stamp){return Err(UNPROVED);}
-        return Ok(stamp);
+        return Ok((stamp,measured_ms));
     }
     Err(UNPROVED)
 }
@@ -4888,7 +4949,7 @@ fn render_proved_trim(ffmpeg:&Path,probe:&Path,input:&fs::File,output:&mut fs::F
 #[cfg(test)]
 mod w35_frame_trim {
     use super::*;
-    fn range(s:u32,e:u32)->ClipTrimRange{ClipTrimRange{start_secs:s,end_secs:e}}
+    fn range(s:u32,e:u32)->ClipTrimRangeMs{ClipTrimRange{start_secs:s,end_secs:e}.into()}
     fn f(pts:i64,duration:i64,key:bool)->TrimFrame{TrimFrame{pts,duration:Some(duration),key}}
     fn hashes(values:&[u8])->String{
         let mut s=String::from("#hash: SHA256\n#dimensions 0: 16x16\n");
@@ -4906,18 +4967,54 @@ mod w35_frame_trim {
         assert!(!p.copy_aligned);
         assert_eq!(p.spans,vec![(0,200_000),(200_000,300_000),(300_000,700_000),(700_000,1_000_000)]);
         let good=[f(0,200_000,true),f(200_000,100_000,false),f(300_000,400_000,false),f(700_000,300_000,false)];
-        assert!(trim_output_matches(&p,&good,range(1,2)));
-        assert!(!trim_output_matches(&p,&good[..3],range(1,2)));
+        assert_eq!(trim_output_duration_ms(&p,&good,range(1,2)),Some(1000));
+        assert!(trim_output_duration_ms(&p,&good[..3],range(1,2)).is_none());
         let mut stretched=good;stretched[3].duration=Some(350_000);
-        assert!(!trim_output_matches(&p,&stretched,range(1,2)));
+        assert!(trim_output_duration_ms(&p,&stretched,range(1,2)).is_none());
     }
+    #[test]
+    fn w41_millisecond_cuts_cover_real_presentations_through_the_final_frame() {
+        for (total, begin, end, frame_us, expected_first, expected_last) in [
+            (500,100,400,100_000,1,3), (9400,9000,9400,100_000,90,93), (1280,0,1280,40_000,0,31),
+        ] {
+            let cut = ClipTrimRangeMs::checked(begin,end,total).unwrap();
+            let n = (total * 1000 / frame_us as u64) as usize;
+            let src:Vec<_> = (0..n).map(|i|f(i as i64*frame_us,frame_us,i==0)).collect();
+            let plan = trim_frame_plan(&src,cut).unwrap();
+            assert_eq!((plan.first,plan.last),(expected_first,expected_last));
+            let out:Vec<_> = plan.spans.iter().map(|&(a,b)|f(a,b-a,a==0)).collect();
+            assert_eq!(trim_output_duration_ms(&plan,&out,cut),Some((end-begin) as u64));
+            let mut cropped=out.clone();
+            *cropped.last_mut().unwrap().duration.as_mut().unwrap()-=1;
+            assert!(trim_output_duration_ms(&plan,&cropped,cut).is_none());
+            assert!(ClipTrimRangeMs::checked(begin,total as i64+1,total).is_none());
+            // Even if a container/receipt advertises one extra millisecond,
+            // the selected video (not its audio) must cover that endpoint.
+            let oversized=ClipTrimRangeMs::checked(begin,total as i64+1,total+1).unwrap();
+            assert!(trim_frame_plan(&src,oversized).is_none());
+        }
+        let short = ClipTrimRangeMs::checked(100,400,500).unwrap();
+        // Unequal exposures, both edges inside pictures; do not create a fifth frame.
+        let vfr = [f(0,170_000,true), f(170_000,50_000,false), f(220_000,160_000,false), f(380_000,120_000,false)];
+        let plan = trim_frame_plan(&vfr,short).unwrap();
+        assert_eq!(plan.spans,[(0,70_000),(70_000,120_000),(120_000,280_000),(280_000,300_000)]);
+        let gap_edge = [f(0,399_999,true), f(400_001,99_999,false)];
+        assert!(trim_frame_plan(&gap_edge,short).is_none());
+        assert_eq!(trim_seconds_text(100),"0.100");
+        assert_eq!(trim_seconds_text(400),"0.400");
+        assert_eq!(trim_seconds_text(9400),"9.400");
+        assert!(ClipTrimRangeMs::checked(-1,400,500).is_none());
+        assert!(ClipTrimRangeMs::checked(400,400,500).is_none());
+        assert!(ClipTrimRangeMs::checked(0,i64::MAX,u64::MAX).is_none());
+    }
+
     #[test]
     fn same_length_wrong_gop_or_alternate_source_never_publishes(){
         let frames=(0..10).map(|i|f(i*1_000_000,1_000_000,i%4==0)).collect::<Vec<_>>();
         let selected=trim_frame_plan(&frames,range(5,9)).unwrap();
         assert_eq!((selected.first,selected.last),(5,8));assert!(!selected.copy_aligned);
         assert!(trim_frame_plan(&frames,range(4,8)).unwrap().copy_aligned);
-        assert!(trim_output_matches(&selected,&frames[..4],range(5,9))); // same clock alone is insufficient
+        assert_eq!(trim_output_duration_ms(&selected,&frames[..4],range(5,9)),Some(4000)); // same clock alone is insufficient
         let want=hashes(&[5,6,7,8]);
         assert!(trim_frames_equal(&want,&hashes(&[5,6,7,8]),4));
         assert!(!trim_frames_equal(&want,&hashes(&[4,5,6,7]),4)); // previous GOP
@@ -4953,7 +5050,7 @@ mod w35_frame_trim {
         let denied=render_proved_trim(&ffmpeg,&probe,&src,&mut stage,range(5,9),&||false,&|_|true);
         assert!(denied.is_err());
         let proof=render_proved_trim(&ffmpeg,&probe,&src,&mut stage,range(5,9),&||true,&|_|true).unwrap();
-        assert_eq!(proof.len,stage.metadata().unwrap().len());
+        assert_eq!((proof.0.len,proof.1),(stage.metadata().unwrap().len(),4000));
         assert_eq!(fs::read(&path).unwrap(),before);
     }
 }
@@ -4985,7 +5082,7 @@ fn replay_output_video_duration_ms(text:&str,requested_ms:u64)->Option<u64>{
             }
             "packet" => {
                 let flags=get("flags")?;
-                if flags.contains('C')||flags.contains('D'){return None;}
+                if flags.contains('C')||flags.contains('D')||(packets.is_empty()&&!flags.starts_with('K')){return None;}
                 let pts=replay_timestamp_us(get("pts_time")?)?;
                 let duration=match get("duration_time"){
                     None|Some("N/A")=>None,
@@ -5063,8 +5160,14 @@ fn replay_first_video_preroll_us(text:&str)->Option<i64>{
     let delta=pts.checked_sub(start)?;
     (0..=MAX_REPLAY_AAC_PREROLL_US).contains(&delta).then_some(delta)
 }
+#[cfg(any(target_os="linux",test))]
+fn replay_segment_alignment_us(text:&str,expected_audio:bool)->Option<i64>{
+    let delta=replay_first_video_preroll_us(text)?;
+    // Only a verified audio stream can explain an earlier container origin.
+    (expected_audio||delta==0).then_some(delta)
+}
 #[cfg(target_os="linux")]
-fn probe_replay_video_preroll(probe:&Path,snapshot:&Path,current:&impl Fn()->bool)->Option<i64>{
+fn probe_replay_video_preroll(probe:&Path,snapshot:&Path,expected_audio:bool,current:&impl Fn()->bool)->Option<i64>{
     if !current()||!is_ring_segment_extension(snapshot){return None;}
     let stamp=TrimSourceStamp::read(snapshot).ok()?;
     // The packet limit is counted after v:0 selection, even when AAC has
@@ -5074,7 +5177,7 @@ fn probe_replay_video_preroll(probe:&Path,snapshot:&Path,current:&impl Fn()->boo
         "-format_whitelist",TRIM_FORMATS,"-select_streams","v:0","-read_intervals","%+#1",
         "-show_entries","packet=stream_index,pts,pts_time,dts_time,flags:stream=index,time_base:format=start_time",
         "-of","json","-i"]).arg(snapshot),Duration::from_secs(8),current)?;
-    let delta=replay_first_video_preroll_us(&text)?;
+    let delta=replay_segment_alignment_us(&text,expected_audio)?;
     (current()&&TrimSourceStamp::read(snapshot).ok()==Some(stamp)).then_some(delta)
 }
 #[cfg(any(target_os="linux",test))]
@@ -5094,7 +5197,7 @@ fn replay_microseconds_text(us:u64)->String{format!("{}.{:06}",us/1_000_000,us%1
 #[cfg(target_os="linux")]
 fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayReadLease,
     directory:Arc<tempfile::TempDir>,root:&Path,target:&Path,permit:&PublicationPermit,scope:&RecordingScope,job_id:u64,
-    quota:&PublicationQuota)
+    quota:&PublicationQuota,expected_audio:bool)
 ->(Result<PublishedClip,&'static str>,Option<PathBuf>){
     use std::io::Write;
     if target.parent()!=Some(root)||!is_supported_clip_extension(target){return (Err("Invalid replay destination"),None);}
@@ -5134,20 +5237,20 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         // and encode on the private copies. No ring access after this point.
         drop(read);drop(directory);
         let list=work.path().join("segments.txt");let mut file=fs::File::create_new(&list).map_err(|_|"Failed to prepare replay")?;
-        let mut audio=None;
         let mut prerolls=Vec::with_capacity(selected.len());
         for (seg,snap) in selected.iter().zip(&snapshots){
             if !current(){return Err("Recording publication authorization revoked");}
             let has_audio=encoded_game_audio(probe,snap).ok_or("Replay audio layout could not be verified")?;
-            if audio.replace(has_audio).is_some_and(|prior|prior!=has_audio){return Err("Replay changed audio layout");}
+            if has_audio!=expected_audio{return Err("Replay changed audio layout");}
             if !current(){return Err("Recording publication authorization revoked");}
             let duration=measured_container_duration(probe,snap).ok_or("Replay segment duration unavailable")?;
             let interval=seg.end_ms.checked_sub(seg.start_ms).ok_or("Invalid segment timestamp")?;
             if duration.abs_diff(interval)>250{return Err("Replay segment duration disagrees with encoder close receipt");}
             if !is_ring_segment_extension(snap.as_path()){return Err("Invalid replay segment");}
-            let delta=if has_audio{
-                probe_replay_video_preroll(probe,snap,&current).ok_or("Replay video start or AAC preroll unavailable")?
-            }else{0}; // Silent segments retain the original close-ledger timebase.
+            // The first selected video packet must attest a clean keyframe
+            // in every fragment, including fragments with no audio track.
+            let delta=probe_replay_video_preroll(probe,snap,expected_audio,&current)
+                .ok_or("Replay video start or AAC preroll unavailable")?;
             prerolls.push(delta);
         }
         for (index,(seg,snap)) in selected.iter().zip(&snapshots).enumerate(){
@@ -5199,7 +5302,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,read:ReplayRea
         let measured=probe_replay_video_duration(probe,&stage,length,&current)
             .ok_or("Replay video does not cover the requested captured interval")?;
         if !current(){return Err("Recording publication authorization revoked");}
-        if encoded_game_audio(probe,&stage)!=audio{return Err("Replay audio did not survive export");}
+        if encoded_game_audio(probe,&stage)!=Some(expected_audio){return Err("Replay audio did not survive export");}
         fs::File::open(&stage).and_then(|f|f.sync_all()).map_err(|_|"Replay writeback failed")?;
         if TrimSourceStamp::read(&stage)?!=stamp{return Err("Replay staging file changed during verification");}
         quota.publish(root,&stage,stamp,target,permit,|| {
@@ -6071,8 +6174,9 @@ mod tests {
         movie.extend_from_slice(&28_u32.to_be_bytes()); movie.extend_from_slice(b"mvhd");
         for field in [0_u32, 0, 0, 1000, 3000] { movie.extend_from_slice(&field.to_be_bytes()); }
         fs::write(&source, &movie).unwrap();
-        let total = trim_duration(&source).unwrap();
-        assert_eq!(total, 3);
+        let total_ms = trim_duration_ms(&source).unwrap();
+        assert_eq!(total_ms, 3000);
+        let total = u32::try_from(total_ms / 1000).unwrap();
         for (a, b) in [(-1, 1), (0, -1), (1, 1), (2, 1), (2, 4), (3, 4), (0, i64::MAX)] {
             assert!(ClipTrimRange::checked(a, b, total).is_none(), "{a}..{b}");
         }
@@ -6149,7 +6253,7 @@ mod tests {
                        session.join("ring_1700000000_000011.ts")] {
             fs::write(&source, b"untouched").unwrap();
             let checked = validate_trim_source(root, &source).unwrap();
-            let result = trimmed_output_path(root, &checked, ClipTrimRange { start_secs: 0, end_secs: 1 }).unwrap();
+            let result = trimmed_output_path(root, &checked, ClipTrimRange { start_secs: 0, end_secs: 1 }.into()).unwrap();
             assert_eq!(result.parent(), Some(root));
             assert_ne!(result, source);
             assert_eq!(result.extension().unwrap(), "mp4");
@@ -7017,6 +7121,76 @@ mod ui_w10_rolling_replay_tests{
     }
 
     #[test]
+    fn w39_replay_silent_fragments_require_a_clean_zero_origin_keyframe() {
+        let mut first=serde_json::json!({
+            "packets":[{"stream_index":0,"pts":90,"pts_time":"0.001000","flags":"K__"}],
+            "streams":[{"index":0,"time_base":"1/90000"}],
+            "format":{"start_time":"0.001000"}
+        });
+        assert_eq!(replay_segment_alignment_us(&first.to_string(),false),Some(0));
+        first["format"]["start_time"]=serde_json::json!("-0.020000");
+        assert_eq!(replay_segment_alignment_us(&first.to_string(),true),Some(21_000));
+        assert_eq!(replay_segment_alignment_us(&first.to_string(),false),None);
+        first["format"]["start_time"]=serde_json::json!("0.001000");
+        for flags in ["___","KD_","K_C"] {
+            first["packets"][0]["flags"]=serde_json::json!(flags);
+            assert_eq!(replay_segment_alignment_us(&first.to_string(),false),None);
+            assert_eq!(replay_segment_alignment_us(&first.to_string(),true),None);
+        }
+
+        let non_key="packet|pts_time=0.000000|duration_time=0.033000|flags=___";
+        let key="packet|pts_time=0.033000|duration_time=0.033000|flags=K__";
+        let origin="format|start_time=0.000000";
+        assert_eq!(replay_output_video_duration_ms(&format!("{non_key}\n{key}\n{origin}"),66),None);
+        let first_key=non_key.replace("flags=___","flags=K__");
+        let next_delta=key.replace("flags=K__","flags=___");
+        assert_eq!(replay_output_video_duration_ms(&format!("{first_key}\n{next_delta}\n{origin}"),66),Some(66));
+    }
+
+    #[test]
+    fn w39_replay_admission_pins_only_the_retained_tail_without_moving_the_cutoff() {
+        let l=ledger(Path::new("memory-only"));
+        let now=Instant::now();
+        for i in 0..=400 {
+            l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();
+        }
+        {
+            let mut s=l.state.lock().unwrap();
+            s.next_seq=20;
+            s.last_end=Some(40_000);
+            for seq in 16..20 {
+                s.closed.push_back(ClosedReplaySegment {
+                    seq,start_ms:seq*2000,end_ms:(seq+1)*2000,path:PathBuf::from("fixture.ts"),
+                    stamp:TrimSourceStamp { len:1,modified:SystemTime::UNIX_EPOCH,#[cfg(unix)] unix:(0,0,0,0) },
+                    closed_at:now,
+                });
+            }
+            assert_eq!(current_closed_replay_ms(&s),8_000);
+        }
+        let tail=l.admit_at(30,now).unwrap();
+        assert_eq!((tail.begin,tail.end),(32_000,40_000));
+        let shorter=l.admit_at(3,now).unwrap();
+        assert_eq!((shorter.begin,shorter.end),(37_000,40_000));
+        for i in 401..=410 {
+            l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();
+        }
+        assert_eq!(l.state.lock().unwrap().latest_ms,41_000);
+        assert_eq!(tail.wait_closed().unwrap().iter().map(|s|s.seq).collect::<Vec<_>>(),[16,17,18,19]);
+        assert_eq!(tail.end,40_000); // later input never moves this admitted cutoff
+        drop(tail);
+        drop(shorter);
+        l.state.lock().unwrap().closed.clear(); // simulate complete quota eviction, no filesystem
+        assert_eq!(l.admit_at(30,now).err(),Some("Replay has not closed a segment"));
+
+        let next=ledger(Path::new("different-memory-only"));
+        next.note_source_frame(now,1_000_000).unwrap();
+        next.note_source_frame(now,101_000_000).unwrap();
+        let cold=next.admit_at(30,now).unwrap();
+        assert_eq!((cold.begin,cold.end),(0,100)); // wait for this generation's first close only
+        assert!(next.state.lock().unwrap().closed.is_empty());
+    }
+
+    #[test]
     fn ui_w22_replay_aac_concat_differences_preserve_half_open_video_interval() {
         // The checked #2 zero-offset AAC fixture has 15 true 2s intervals.
         // First format origin is -21ms; later first video start is zero.
@@ -7321,13 +7495,24 @@ mod ui_w10_rolling_replay_tests{
             state.last_end = Some(2999);
         }
         let a = l.admit_at(30, now).unwrap();
-        assert_eq!((a.begin, a.end), (1000, 3000));
-        let frozen = a.wait_closed().unwrap();
-        assert_eq!(frozen.iter().map(|s| s.seq).collect::<Vec<_>>(), [5]);
-        assert_eq!(l.state.lock().unwrap().closed[0].end_ms, 2999);
+        assert_eq!((a.begin, a.end), (1000, 3100));
+        {
+            let state = l.state.lock().unwrap();
+            let spans = proved_replay_spans(&state);
+            assert!(select_replay_span(&spans, a.begin, a.end).unwrap().is_none());
+            assert_eq!(state.closed[0].end_ms, 2999);
+        }
         source_range(&l, at, 32, 40);
-        assert_eq!((a.begin, a.end), (1000, 3000));
-        assert_eq!(a.wait_closed().unwrap()[0].end_ms, 3000);
+        {
+            let mut state = l.state.lock().unwrap();
+            state.closed.push_back(memory_segment(6, 3000, 4000, at));
+            state.next_seq = 7;
+            state.last_end = Some(4000);
+        }
+        let frozen = a.wait_closed().unwrap();
+        assert_eq!(frozen.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(frozen[0].end_ms, 3000);
+        assert_eq!((a.begin, a.end), (1000, 3100));
     }
 
     fn memory_segment(seq: u64, start_ms: u64, end_ms: u64, closed_at: Instant) -> ClosedReplaySegment {

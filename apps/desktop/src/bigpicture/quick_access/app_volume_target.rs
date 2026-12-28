@@ -438,6 +438,16 @@ pub(in crate::bigpicture) struct Intent {
 }
 
 impl Intent {
+    #[cfg(test)]
+    pub(super) fn receipt_fixture() -> Self {
+        let stream = tests::stream("41", "Fixture", Some(42), 26);
+        let binding = select(Some(42), tests::pulse(std::slice::from_ref(&stream))).unwrap();
+        Self {
+            binding, visit: Arc::new(AtomicBool::new(true)), owner_lease: None,
+            visible_lease: Some(Arc::new(AtomicBool::new(true))), change: TrackChange::Volume(31),
+        }
+    }
+
     pub(in crate::bigpicture) fn authorize<'a>(
         &self,
         latest: Publication<'a>,
@@ -454,8 +464,6 @@ impl Intent {
             _ => Some((stream.stream_id.as_str(), self.change)),
         }
     }
-
-    pub(super) fn track_id(&self) -> Id { self.binding.row_id() }
 
     pub(in crate::bigpicture) fn owner(&self) -> Option<AudioScope> {
         self.binding.owner
@@ -706,6 +714,8 @@ pub(super) struct Gate {
     mute_pointer_owner: bool,
     gain_visible: Option<Arc<AtomicBool>>,
     mute_visible: Option<Arc<AtomicBool>>,
+    gain_rect: Option<egui::Rect>,
+    mute_rect: Option<egui::Rect>,
     last_frame: Option<u64>,
     visit: Option<Arc<AtomicBool>>,
     // A proved same-process group has one independently revocable gate per
@@ -741,8 +751,34 @@ impl Gate {
         self.mute_pointer_owner = false;
         revoke(&mut self.gain_visible);
         revoke(&mut self.mute_visible);
+        self.gain_rect = None;
+        self.mute_rect = None;
     }
 
+    /// A receipt belongs to the exact observed row and the uninterrupted
+    /// lease for its particular control, not the reusable slider/stream ID.
+    pub(super) fn owns_receipt(&self, intent: &Intent) -> bool {
+        let visible = match intent.change {
+            TrackChange::Volume(_) => self.gain_visible.as_ref(),
+            TrackChange::Mute { .. } => self.mute_visible.as_ref(),
+        };
+        intent.active()
+            && self.displayed.as_ref() == Some(&intent.binding)
+            && self.visit.as_ref().is_some_and(|lease| Arc::ptr_eq(lease, &intent.visit))
+            && visible.zip(intent.visible_lease.as_ref())
+                .is_some_and(|(live, sent)| Arc::ptr_eq(live, sent))
+    }
+
+    /// A refused, stale, or timed-out write requires a new explicit gesture.
+    /// Keep the current row's readback and error available for recovery.
+    pub(super) fn cancel_receipt_gesture(&mut self, intent: &Intent) {
+        if self.owns_receipt(intent) {
+            self.pointer_owner = false;
+            self.mute_pointer_owner = false;
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn current_track(&self) -> Option<Id> {
         self.group_current.or_else(|| self.displayed.as_ref().map(Binding::row_id))
     }
@@ -892,9 +928,7 @@ impl Gate {
             return None;
         }
         let result = self.draw(rows, step, scope, latest, usable, pending);
-        if pending {
-            rows.note(super::t!("Applying the confirmed change…"));
-        } else if !grouped && latest.and_then(|p| select(scope, p))
+        if !grouped && latest.and_then(|p| select(scope, p))
             .is_none_or(|binding| !self.track_births.permits(&binding))
         {
             rows.note(super::t!("Unavailable"));
@@ -1017,11 +1051,12 @@ impl Gate {
             Binding::row_key,
         );
         let current = backend.is_pulse().then(|| stream.observed_pulse_volume()).flatten();
-        let (pressed, down, released) = ctx.input(|i| {
+        let (pressed, down, released, pointer) = ctx.input(|i| {
             (
                 i.pointer.button_pressed(egui::PointerButton::Primary),
                 i.pointer.primary_down(),
                 i.pointer.button_released(egui::PointerButton::Primary),
+                i.pointer.interact_pos(),
             )
         });
         // Pointer ownership and controller direction must not be combined.
@@ -1036,18 +1071,10 @@ impl Gate {
         } else {
             step
         };
-        let dedicated_shortcut = binding.as_ref().is_some_and(|b|
-            matches!(&b.kind, BindingKind::Shortcut(_)) || self.group_member);
-        // Focus::item returns the already clipped Response.rect. Check the
-        // original inner row (without decorative horizontal bleed) instead
-        // for the dedicated shortcut and independent group rows.
-        let shortcut_rect = egui::Rect::from_min_size(
-            egui::pos2(rows.span.min, rows.y),
-            egui::vec2(rows.span.span(), (if super::is_steam_skin(&ctx) { 64.0 } else { 80.0 }) * rows.s),
-        );
-        let shortcut_visible = !dedicated_shortcut || (shortcut_rect.is_positive()
-            && shortcut_rect.is_finite()
-            && rows.clip.intersect(rows.ui.clip_rect()).contains_rect(shortcut_rect));
+        let steam_skin = super::is_steam_skin(&ctx);
+        let gain_geometry = control_geometry(rows, if steam_skin { 64.0 } else { 80.0 });
+        let dedicated_shortcut = binding.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Shortcut(_)) || self.group_member);
+        let shortcut_visible = !dedicated_shortcut || gain_geometry.is_some();
         // Both independent facts are necessary: an observed current gain
         // and the complete dedicated shortcut control in this frame.
         let gain_enabled = current.is_some() && binding.is_some() && shortcut_visible;
@@ -1064,8 +1091,9 @@ impl Gate {
         // A retained egui response from a previously actionable slider
         // is not a current gain observation. Retire the gain lease even
         // if an independently observed mute keeps this track selected.
-        let gain_visible = gain_enabled && ctx.read_response(qa_id(&key))
-            .is_some_and(|response| fully_visible(rows, response.rect));
+        let gain_response = gain_enabled.then(|| ctx.read_response(qa_id(&key))).flatten();
+        let gain_rect = gain_geometry.filter(|_| gain_response.is_some());
+        let gain_visible = gain_rect.is_some();
         let mute = stream.observed_pulse_mute().filter(|_| backend.is_pulse());
         let mute_id = qa_id(&format!("{key}:mute"));
         let mute_label = super::t!("Muted");
@@ -1075,6 +1103,7 @@ impl Gate {
             None => super::t!("Unavailable"),
         };
         let mute_enabled = mute.is_some() && binding.as_ref().is_some_and(|b| matches!(&b.kind, BindingKind::Mixer));
+        let mute_geometry = control_geometry(rows, if steam_skin { 48.0 } else if rows.open_style { 56.0 } else { 50.0 });
         let mute_activated = if show_mute && mute_enabled {
             super::qa_button(rows, mute_id, super::icons::SPEAKER_HIGH, mute_label, mute_value, false)
         } else {
@@ -1084,16 +1113,28 @@ impl Gate {
             false
         };
         let mute_response = (show_mute && mute_enabled).then(|| ctx.read_response(mute_id)).flatten();
-        let mute_visible = mute_response.as_ref().is_some_and(|response| fully_visible(rows, response.rect));
+        let mute_rect = mute_geometry.filter(|_| mute_response.is_some());
+        let mute_visible = mute_rect.is_some();
         let consecutive = self.last_frame.and_then(|old| old.checked_add(1)) == Some(frame)
             && self.displayed.as_ref() == binding.as_ref()
             && self.displayed.as_ref().is_some_and(|b| b.kind.is_live());
+        // Egui interaction can be awarded using the preceding pass. A row
+        // reflow (including a different same-name stream retiring above it)
+        // must end capture rather than apply an old press to the moved track.
+        let gain_same = gain_visible && self.gain_rect == gain_rect;
+        let mute_same = mute_visible && self.mute_rect == mute_rect;
+        if !gain_same {
+            self.pointer_owner = false;
+        }
+        if !mute_same {
+            self.mute_pointer_owner = false;
+        }
+        let in_gain = pointer.zip(gain_rect).is_some_and(|(pos, rect)| rect.contains(pos));
+        let in_mute = pointer.zip(mute_rect).is_some_and(|(pos, rect)| rect.contains(pos));
         let had_mute_pointer = self.mute_pointer_owner;
         let gesture = if pressed || down || released {
-            let captured = binding
-                .as_ref()
-                .and_then(|b| ctx.read_response(b.row_id()))
-                .is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
+            let captured = gain_same && in_gain
+                && gain_response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
             Gesture::Pointer {
                 pressed,
                 down,
@@ -1107,7 +1148,11 @@ impl Gate {
             }
         };
         let leased = binding.as_ref().filter(|_| gain_visible || mute_visible);
-        let mut volume = self.reduce(frame, leased, gesture, pending, proposed.filter(|_| gain_visible));
+        let pointer_frame = pressed || down || released;
+        let mut volume = self.reduce(frame, leased, gesture, pending,
+            proposed.filter(|_| gain_visible && (!pointer_frame || (gain_same && in_gain))));
+        self.gain_rect = gain_rect;
+        self.mute_rect = mute_rect;
         if !gain_visible {
             self.pointer_owner = false;
             revoke(&mut self.gain_visible);
@@ -1119,10 +1164,10 @@ impl Gate {
             revoke(&mut self.mute_visible);
         }
         if pressed {
-            self.mute_pointer_owner = consecutive && mute_visible
+            self.mute_pointer_owner = consecutive && mute_same && in_mute
                 && mute_response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
         }
-        let pointer_mute = mute_visible && released
+        let pointer_mute = mute_same && in_mute && released
             && (had_mute_pointer || self.mute_pointer_owner)
             && mute_response.is_some_and(|r| r.clicked());
         let pad_mute = !pressed && !down && !released
@@ -1152,10 +1197,15 @@ fn revoke(lease: &mut Option<Arc<AtomicBool>>) {
     }
 }
 
-fn fully_visible(rows: &DrawerRows<'_>, rect: egui::Rect) -> bool {
-    rows.active && !rows.ui.ctx().will_discard() && rect.is_positive()
-        && rect.top() >= rows.clip.top() && rect.bottom() <= rows.clip.bottom()
-        && rect.intersect(rows.clip).is_positive()
+fn control_geometry(rows: &DrawerRows<'_>, height: f32) -> Option<egui::Rect> {
+    // Match the live widget's inner row, without the Steam paint bleed.
+    // Focus::item clips its Response.rect first; it cannot prove that the
+    // original row is fully visible in both the drawer and the UI clip.
+    let rect = egui::Rect::from_min_size(egui::pos2(rows.span.min, rows.y),
+        egui::vec2(rows.span.span(), height * rows.s));
+    (rows.active && rows.ui.is_enabled() && !rows.ui.ctx().will_discard()
+        && rect.is_positive() && rect.is_finite()
+        && rows.clip.intersect(rows.ui.clip_rect()).contains_rect(rect)).then_some(rect)
 }
 
 /// Rows belong to the actual sink-input, not its position or a guessed app
@@ -1179,6 +1229,16 @@ impl Mixer {
         self.rows.clear();
     }
 
+    pub(super) fn owns_receipt(&self, intent: &Intent) -> bool {
+        self.rows.get(&intent.binding.numeric_id).is_some_and(|gate| gate.owns_receipt(intent))
+    }
+
+    pub(super) fn cancel_receipt_gesture(&mut self, intent: &Intent) {
+        if let Some(gate) = self.rows.get_mut(&intent.binding.numeric_id) {
+            gate.cancel_receipt_gesture(intent);
+        }
+    }
+
     pub(super) fn draw(
         &mut self,
         rows: &mut DrawerRows<'_>,
@@ -1199,9 +1259,13 @@ impl Mixer {
             rows.note(super::t!("Unavailable"));
             return None;
         }
-        let active_ids: std::collections::BTreeSet<_> = tracks.iter()
-            .filter_map(|s| numeric_id(&s.stream_id))
-            .collect();
+        let mut counts = BTreeMap::new();
+        for id in latest.streams.iter().filter_map(|stream| numeric_id(&stream.stream_id)) {
+            *counts.entry(id).or_insert(0_usize) += 1;
+        }
+        let unique_id = |stream: &AppAudioStream| numeric_id(&stream.stream_id)
+            .filter(|id| counts.get(id) == Some(&1) && stream.stream_id == id.to_string());
+        let active_ids: BTreeSet<_> = tracks.iter().filter_map(|stream| unique_id(stream)).collect();
         self.rows.retain(|id, _| active_ids.contains(id));
         let mut duplicates = BTreeMap::new();
         for stream in &tracks {
@@ -1228,7 +1292,7 @@ impl Mixer {
             // An invalid or duplicate ID must never inherit any persistent
             // row state. Still show the observed inventory without its input.
             let mut temporary = Gate::default();
-            let gate = numeric_id(&stream.stream_id)
+            let gate = unique_id(stream)
                 .map(|id| self.rows.entry(id).or_default())
                 .unwrap_or(&mut temporary);
             let next = gate.draw_stream(
@@ -1238,9 +1302,6 @@ impl Mixer {
             if intent.is_none() {
                 intent = next;
             }
-        }
-        if pending {
-            rows.note(super::t!("Applying the confirmed change…"));
         }
         intent
     }
@@ -1255,7 +1316,7 @@ mod tests {
     use super::super::{DrawerRows, Step, level};
     use super::*;
 
-    fn stream(id: &str, name: &str, app_id: Option<AppId>, volume: u8) -> AppAudioStream {
+    pub(super) fn stream(id: &str, name: &str, app_id: Option<AppId>, volume: u8) -> AppAudioStream {
         AppAudioStream {
             stream_id: id.to_owned(),
             app_name: name.to_owned(),
@@ -1273,7 +1334,7 @@ mod tests {
         }
     }
 
-    fn pulse(streams: &[AppAudioStream]) -> Publication<'_> {
+    pub(super) fn pulse(streams: &[AppAudioStream]) -> Publication<'_> {
         Publication {
             owner: None,
             backend: StreamBackend::PulseSinkInput,
@@ -1603,6 +1664,119 @@ mod tests {
         assert!(press.authorize(pulse(&playing)).is_none());
         // An idle desktop never offers an actionable game-volume binding.
         assert!(select(None, pulse(&chat)).is_none());
+    }
+
+    #[test]
+    fn w39_mixer_receipt_cannot_follow_same_label_recycled_input_or_returned_visit() {
+        fn view(binding: Binding) -> (Gate, Intent) {
+            let visit = Arc::new(AtomicBool::new(true));
+            let gain = Arc::new(AtomicBool::new(true));
+            let mut gate = Gate::default();
+            gate.displayed = Some(binding.clone());
+            gate.visit = Some(Arc::clone(&visit));
+            gate.gain_visible = Some(Arc::clone(&gain));
+            (gate, Intent { binding, visit, owner_lease: None, visible_lease: Some(gain),
+                change: TrackChange::Volume(51) })
+        }
+
+        let tracks = [stream("41", "Same app", Some(42), 26), stream("44", "Same app", Some(42), 47)];
+        let latest = pulse(&tracks);
+        let media = select_stream(None, latest, &tracks[0]).unwrap();
+        let voice = select_stream(None, latest, &tracks[1]).unwrap();
+        let (media_gate, old) = view(media.clone());
+        let (voice_gate, voice_intent) = view(voice);
+        let mut mixer = Mixer::default();
+        mixer.rows.insert(41, media_gate);
+        mixer.rows.insert(44, voice_gate);
+        assert!(mixer.owns_receipt(&old));
+        assert!(mixer.owns_receipt(&voice_intent));
+        assert_eq!(old.authorize(latest), Some(("41", TrackChange::Volume(51))));
+        assert_eq!(voice_intent.authorize(latest), Some(("44", TrackChange::Volume(51))));
+
+        // Node number, display name and AppId are all reused, but not serial.
+        let mut recycled = tracks.clone();
+        recycled[0].pulse_receipt.as_mut().unwrap().serial += 1;
+        let fresh = pulse(&recycled);
+        let replacement = select_stream(None, fresh, &recycled[0]).unwrap();
+        let (new_gate, new) = view(replacement);
+        mixer.rows.insert(41, new_gate);
+        assert!(!mixer.owns_receipt(&old));
+        assert!(old.authorize(fresh).is_none());
+        assert!(mixer.owns_receipt(&new) && mixer.owns_receipt(&voice_intent));
+
+        // Even the exactly matching track returning after a visit cannot
+        // recover the old receipt or the old sightline's queued command.
+        let (returned_gate, returned) = view(media);
+        mixer.rows.insert(41, returned_gate);
+        assert!(!mixer.owns_receipt(&old) && !mixer.owns_receipt(&new));
+        assert!(mixer.owns_receipt(&returned) && mixer.owns_receipt(&voice_intent));
+        mixer.reset();
+        assert!(!mixer.owns_receipt(&returned) && !mixer.owns_receipt(&voice_intent));
+    }
+
+    #[test]
+    fn w39_failed_receipt_abandons_held_drag_but_allows_a_fresh_gesture() {
+        let tracks = [stream("41", "Fixture", Some(42), 26)];
+        let latest = pulse(&tracks);
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut gate = Gate::default();
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
+        let sent = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, pointer(true))
+            .expect("starting gesture reaches the exact visible stream");
+        assert!(gate.owns_receipt(&sent));
+        gate.cancel_receipt_gesture(&sent);
+        assert!(gate.owns_receipt(&sent), "failure remains attributable to current row");
+        // Still going through the live draw path and a held pointer, not a
+        // fabricated provider completion or a real volume command.
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0,
+            vec![Event::PointerMoved(Pos2::new(570.0, 135.0))]).is_none());
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, pointer(false)).is_none());
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, pointer(true))
+            .is_some_and(|new| new.authorize(latest).is_some_and(|(id, _)| id == "41")));
+    }
+
+    #[test]
+    fn w39_reflow_or_clipped_controls_cannot_consume_a_held_old_audio_gesture() {
+        let tracks = [stream("41", "Fixture", Some(42), 26)];
+        let latest = pulse(&tracks);
+        let binding = select(Some(42), latest).unwrap();
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut gate = Gate::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let theme = Theme::default();
+        let mut frame = |y: f32, height: f32, delta: i32, events: Vec<Event>| {
+            let mut result = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                focus.current = Some(binding.row_id());
+                focus.begin(ui, None, false);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus,
+                    clip: Rect::from_min_max(screen.min, Pos2::new(800.0, height)),
+                    span: Rangef::new(160.0, 620.0), y, s: 1.25,
+                    active: true, place: Place::Page, open_style: true };
+                result = gate.draw(&mut rows, Step { item: Some(binding.row_id()), delta },
+                    Some(42), Some(latest), true, false);
+                rows.focus.end(&[binding.row_id()], binding.row_id());
+            });
+            output.textures_delta.clear();
+            result
+        };
+        assert!(frame(90.0, 600.0, 0, vec![]).is_none());
+        let sent = frame(90.0, 600.0, 0, pointer(true)).expect("visible gesture");
+        // Pointer remains physically inside both positions, but the change
+        // in row placement invalidates the previously captured gesture.
+        assert!(frame(100.0, 600.0, 0, vec![Event::PointerMoved(Pos2::new(557.0, 135.0))]).is_none());
+        assert!(frame(100.0, 600.0, 0, pointer(false)).is_none());
+        // A partially visible rect still reaches Focus::item but cannot
+        // produce either a controller write or an attributed receipt.
+        assert!(frame(100.0, 146.0, 1, vec![]).is_none());
+        assert!(sent.authorize(latest).is_none());
+        assert!(frame(100.0, 600.0, 0, vec![]).is_none());
+        assert_eq!(frame(100.0, 600.0, 1, vec![]).unwrap().authorize(latest),
+            Some(("41", TrackChange::Volume(31))));
     }
 
     #[test]
