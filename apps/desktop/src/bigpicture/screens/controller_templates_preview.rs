@@ -415,10 +415,25 @@ mod tests {
 
     fn view() -> Rect { Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.)) }
 
-    fn frame(ctx: &Context, run: impl FnMut(&mut Ui)) -> Vec<egui::epaint::ClippedShape> {
-        let mut out = ctx.run_ui(RawInput { screen_rect: Some(view()), ..Default::default() }, run);
+    fn frame_input(ctx: &Context, events: Vec<egui::Event>, run: impl FnMut(&mut Ui)) -> Vec<egui::epaint::ClippedShape> {
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(view()), events, ..Default::default() }, run);
         out.textures_delta.clear();
         out.shapes
+    }
+
+    fn frame(ctx: &Context, run: impl FnMut(&mut Ui)) -> Vec<egui::epaint::ClippedShape> {
+        frame_input(ctx, Vec::new(), run)
+    }
+
+    fn enter_edge(pressed: bool) -> egui::Event {
+        egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false,
+            modifiers: egui::Modifiers::NONE }
+    }
+
+    fn frame_confirm(ui: &Ui, expected: bool) -> bool {
+        let press = crate::bigpicture::input::keyboard(ui.ctx(), false).contains(&Press::A);
+        assert_eq!(press, expected, "physical Enter edge must normalize as expected");
+        press
     }
 
     fn has_text(shapes: &[egui::epaint::ClippedShape], wanted: &str) -> bool {
@@ -465,26 +480,51 @@ mod tests {
         let ctx = Context::default();
         let mut bp = virtual_controller(&ctx, 54321);
         let current = origin(54321);
-        frame(&ctx, |ui| {
-            let rect = Rect::from_min_size(pos2(200., 100.), vec2(450., 54.));
-            bp.focus.current = Some(opener_id(current.game));
-            bp.focus.begin(ui, None, true);
-            let hit = bp.focus.item(ui, opener_id(current.game), rect, view(), Place::Page);
+        let rect = Rect::from_min_size(pos2(200., 100.), vec2(450., 54.));
+        let opener = opener_id(current.game);
+        bp.focus.current = Some(opener);
+        bp.focus.by_pointer = false;
+        // Opening the page pauses Focus and clears its previous geometry.
+        // A real A on the restoration frame must not open the panel.
+        frame_input(&ctx, vec![enter_edge(true)], |ui| {
+            bp.focus.begin(ui, None, frame_confirm(ui, true));
+            let clip = view().intersect(ui.clip_rect());
+            assert!(rect.intersect(clip).is_positive());
+            let hit = bp.focus.item(ui, opener, rect, clip, Place::Page);
+            assert!(!hit.activated);
+            assert!(!open_from_hit(&mut bp, ui, current.clone(), rect, hit.activated));
+        });
+        assert!(!is_open(&bp));
+        frame_input(&ctx, vec![enter_edge(false)], |ui| {
+            bp.focus.begin(ui, None, frame_confirm(ui, false));
+            assert!(!bp.focus.item(ui, opener, rect, view().intersect(ui.clip_rect()), Place::Page).activated);
+        });
+        frame_input(&ctx, vec![enter_edge(true)], |ui| {
+            bp.focus.begin(ui, None, frame_confirm(ui, true));
+            let hit = bp.focus.item(ui, opener, rect, view().intersect(ui.clip_rect()), Place::Page);
+            assert!(hit.activated, "the visible opener must accept a new controller press");
             assert!(open_from_hit(&mut bp, ui, current.clone(), rect, hit.activated));
         });
         assert_eq!(bp.focus.current, Some(back_id(current.game, Screen::List)));
         let option = ControllerTemplateId::NintendoFaceLayout;
         set_scroll(&mut bp, (13., 37.));
-        let shapes = frame(&ctx, |ui| {
-            bp.focus.current = Some(template_id(current.game, option));
-            bp.focus.begin(ui, None, true);
+        // The newly opened list needs its own visible frame; only then is
+        // the real template option eligible to consume a subsequent A.
+        bp.focus.current = Some(template_id(current.game, option));
+        frame_input(&ctx, vec![enter_edge(false)], |ui| {
+            bp.focus.begin(ui, None, frame_confirm(ui, false));
+            assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
+        });
+        assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::List);
+        let shapes = frame_input(&ctx, vec![enter_edge(true)], |ui| {
+            bp.focus.begin(ui, None, frame_confirm(ui, true));
             assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
         });
         assert!(ControllerTemplateId::ALL.iter().all(|template| has_text(&shapes, template.name("en"))));
         assert_eq!(bp.settings.controller_templates.active.as_ref().unwrap().screen, Screen::Preview(option));
         assert_eq!(get_scroll(&mut bp), (0.0, 0.0));
-        let shapes = frame(&ctx, |ui| {
-            bp.focus.begin(ui, None, false);
+        let shapes = frame_input(&ctx, vec![enter_edge(false)], |ui| {
+            bp.focus.begin(ui, None, frame_confirm(ui, false));
             assert!(draw(&mut bp, ui, Some(&current), view(), 40., 0., 900., 1., egui::Color32::WHITE).is_some());
         });
         assert!(has_text(&shapes, option.name("en")) && has_text(&shapes, "#54321"));

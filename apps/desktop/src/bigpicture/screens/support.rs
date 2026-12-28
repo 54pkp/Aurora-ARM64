@@ -587,26 +587,77 @@ mod tests {
             let mut bp = BigPicture::default();
             bp.open(Page::Game(42), 1.0);
             bp.open(Page::Support(scope.0, scope.1), 2.0);
-            let review = SupportReview {
-                scope, visit: bp.page_focus_epoch, armed: 10, topic, shown: Some(11), last_seen: 12,
-            };
-            bp.support_pending = Some((scope, 10));
             let ctx = egui::Context::default();
-            let _ = ctx.run_ui(Default::default(), |ui| {
-                bp.focus.current = Some(support_key(scope, row));
-                bp.focus.begin(ui, None, true);
-                assert!(bp.focus.controller_press_on(support_key(scope, row)));
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 640.0));
+            let bounds = Rect::from_min_size(pos2(40.0, 180.0), vec2(500.0, 62.0));
+            let opener = support_key(scope, topic.row());
+            let consent = support_key(scope, row);
+            let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut armed = None;
+            let mut source = ctx.run_ui(input.clone(), |ui| {
+                bp.focus.current = Some(opener);
+                bp.focus.by_pointer = false;
+                bp.focus.begin(ui, None, false);
+                let clip = screen.intersect(ui.clip_rect());
+                assert!(bounds.intersect(clip).is_positive());
+                assert!(!bp.focus.item(ui, opener, bounds, clip, Place::Page).activated);
+                armed = Some(ui.ctx().cumulative_frame_nr());
+            });
+            source.textures_delta.clear();
+            let armed = armed.unwrap();
+            bp.support_pending = Some((scope, armed));
+            let mut review = None;
+            let mut visible = ctx.run_ui(input.clone(), |ui| {
+                let shown = ui.ctx().cumulative_frame_nr();
+                assert!(shown > armed);
+                review = Some(SupportReview {
+                    scope, visit: bp.page_focus_epoch, armed, topic, shown: Some(shown), last_seen: shown,
+                });
+                bp.focus.current = Some(consent);
+                bp.focus.by_pointer = false;
+                bp.focus.begin(ui, None, false);
+                let clip = screen.intersect(ui.clip_rect());
+                assert!(bounds.intersect(clip).is_positive());
+                assert!(!bp.focus.item(ui, consent, bounds, clip, Place::Page).activated);
+            });
+            visible.textures_delta.clear();
+            let review = review.unwrap();
+            let mut close_input = input.clone();
+            close_input.events.push(egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+                pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            let mut closed = ctx.run_ui(close_input, |ui| {
+                let frame = ui.ctx().cumulative_frame_nr();
+                assert_eq!(frame.checked_sub(review.last_seen), Some(1));
+                let press = crate::bigpicture::input::keyboard(ui.ctx(), false).contains(&Press::A);
+                assert!(press);
+                bp.focus.begin(ui, None, press);
+                // The prior visible review owns a real controller press.
+                // Global Back must revoke it before the opener is revealed.
+                assert!(bp.focus.controller_press_on(consent));
                 bp.back(3.0);
                 assert_eq!(bp.page(), Page::Support(scope.0, scope.1));
                 assert!(bp.support_pending.is_none());
-                assert!(restore_unlatched_review(&mut bp, review, scope, 13, true));
-                assert_eq!(bp.focus.current, Some(support_key(scope, topic.row())));
+                assert!(restore_unlatched_review(&mut bp, review, scope, frame, true));
+                assert_eq!(bp.focus.current, Some(opener));
                 assert!(bp.focus.moved);
-                assert!(!bp.focus.controller_press_on(support_key(scope, topic.row())));
-                assert!(!restore_unlatched_review(&mut bp, review, scope, 13, true));
+                assert!(!bp.focus.controller_press_on(opener));
+                assert!(!restore_unlatched_review(&mut bp, review, scope, frame, true));
+                assert!(!bp.focus.item(ui, opener, bounds, screen.intersect(ui.clip_rect()), Place::Page).activated);
             });
-            bp.back(4.0);
-            assert_eq!(bp.page(), Page::Game(42));
+            closed.textures_delta.clear();
+            let mut back_input = input;
+            back_input.events.extend([
+                egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: false, repeat: false,
+                    modifiers: egui::Modifiers::NONE },
+                egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+                    modifiers: egui::Modifiers::NONE },
+            ]);
+            let mut back = ctx.run_ui(back_input, |ui| {
+                assert_eq!(crate::bigpicture::input::keyboard(ui.ctx(), false), vec![Press::B]);
+                bp.back(4.0);
+                assert_eq!(bp.page(), Page::Game(42));
+            });
+            back.textures_delta.clear();
         }
     }
 
