@@ -2091,6 +2091,7 @@ enum ReviewOrigin {
     Stage(&'static str),
     OverviewAxis(AxisField),
     OverviewActionSet(Id),
+    EditorActionSetGear(Id),
 }
 impl ReviewOrigin {
     fn id(self,scope:Visit,epoch:u64)->Id {
@@ -2100,6 +2101,8 @@ impl ReviewOrigin {
             Self::OverviewAxis(field)=>crate::bigpicture::steam_ui::controller::overview_axis_id(scope.game,field),
             Self::OverviewActionSet(proof) =>
                 crate::bigpicture::steam_ui::controller::overview_action_set_id(scope.game, Some(proof)),
+            Self::EditorActionSetGear(proof) =>
+                Id::unique(("bp-editor-action-set-gear", scope.owner, scope.game, scope.opened, epoch, proof)),
             Self::Row(sec,idx,gear)=>{
                 let id=Id::unique(("bp-steam-ctrl-row",scope.owner,scope.game,scope.opened,epoch,sec,idx));
                 if gear {id.with("gap4-gear")}else{id}
@@ -2621,6 +2624,16 @@ fn r5_editor_devices(snapshot: &client::DetectionSnapshot) -> Option<R5EditorDev
     }).collect()
 }
 
+type EditorDeviceRoster = Vec<(CalDevice, Option<u32>)>;
+
+fn editor_input_roster(snapshot: &client::DetectionSnapshot) -> Option<EditorDeviceRoster> {
+    snapshot.controllers.iter().map(|pad| {
+        let device = CalDevice::from_pad(pad)?;
+        let generation = client::ActionSetSummary::input_action_device_generation(&device.id);
+        Some((device, generation))
+    }).collect()
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct R5EditorScope {
     choice: BindingChoice,
@@ -2652,6 +2665,19 @@ struct R5EditorAnchor {
     scope: R5EditorScope,
     control: R5EditorControl,
     scroll: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorCatalogButton {
+    ActionSets,
+    SavedLayouts,
+}
+
+struct EditorCatalogOrigin {
+    visit: Visit,
+    login: (u64, u64),
+    tab: usize,
+    button: EditorCatalogButton,
 }
 
 /// A focus/scroll return only; never authorizes a layout save.
@@ -2754,6 +2780,9 @@ pub(in crate::bigpicture) struct Picker {
     pending: Option<Receiver<Reply>>,
     verifying: bool,
     pads: Option<usize>,
+    // Outer None means no observation yet; Some(None) is an unproven roster.
+    input_roster: Option<Option<EditorDeviceRoster>>,
+    device_transition_frame: Option<u64>,
     document: Option<Preview>,
     notice: Option<Notice>,
     return_choice: Option<BindingChoice>,
@@ -2782,6 +2811,8 @@ pub(in crate::bigpicture) struct Picker {
     personal_edit: Option<PersonalEdit>,
     steam_section: ControllerBindingSection,
     steam_nav_tab: Option<cfg_paint::ConfiguratorNavTab>,
+    editor_tab_frame: Option<u64>,
+    editor_catalog_origin: Option<EditorCatalogOrigin>,
     choose_tab: usize,
     catalog_search: CatalogSearch,
     community_state: game_input::CommunityCache,
@@ -2804,7 +2835,7 @@ pub(in crate::bigpicture) struct Picker {
     r5_editor_transition: bool,
     r5_editor_blocked_frame: Option<u64>,
     gap9_menu_row: usize,
-    gap10_last_frame: Option<u64>,
+    gap10_input: gap10_press::SheetInput,
     gap11: gap11::Demo,
     gyro_from_overview: bool,
     overview_r5: bool,
@@ -3042,6 +3073,39 @@ impl Picker {
         self.switch(View::ConfigChoice);
         self.config_review=Some(review);
     }
+    fn open_painted_action_set_review(
+        &mut self, origin: ReviewOrigin, shown: &ActionSetContext,
+        bp: &BigPicture, f: &Frame, scope: Visit, saved: &BindingChoice,
+    ) -> bool {
+        if self.view != View::Browse { return false; }
+        let Some(review) = ConfigReview::capture(
+            ReviewKind::ActionSet, origin, scope, saved, bp, f, self.native_endpoint.as_ref(),
+        ) else { return false; };
+        if !review.sets.as_ref().is_some_and(|actual| private_set_same_source(shown, actual))
+            || review.action_indices().is_empty()
+        {
+            return false;
+        }
+        self.switch(View::ConfigChoice);
+        self.config_review = Some(review);
+        true
+    }
+
+    fn open_editor_catalog(
+        &mut self, visit: Visit, login: (u64, u64), tab: usize, button: EditorCatalogButton,
+    ) {
+        self.editor_catalog_origin = Some(EditorCatalogOrigin { visit, login, tab, button });
+        self.switch(View::Templates);
+    }
+
+    fn take_editor_catalog_return(
+        &mut self, visit: Visit, login: (u64, u64), tab: usize,
+    ) -> Option<EditorCatalogButton> {
+        let origin = self.editor_catalog_origin.take()?;
+        self.return_choice = None; // A catalog index is not an editor focus target.
+        (origin.visit == visit && origin.login == login && origin.tab == tab).then_some(origin.button)
+    }
+
     fn open_axis_review(&mut self,field:AxisField,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,paint_proof:Id){
         if self.view!=View::Browse || !client::STANDALONE_ARM || !axis_review_surface_ready(bp,ui){return;}
         let Some(ticket)=scoped_axis_tuning_read(bp,ui,f,scope.game,self.native_endpoint.as_ref())else{self.record_controller_save(false);return;};
@@ -3270,6 +3334,7 @@ impl Picker {
         }
         if view != View::PrivateActionSetEdit { self.private_set_edit = None; }
         if view == View::Closed {
+            self.editor_catalog_origin = None;
             self.private_set_return = None;
             self.private_set_status = None;
         }
@@ -3310,16 +3375,42 @@ impl Picker {
         if previous == pads {
             return false;
         }
+        self.retire_device_inputs();
+        true
+    }
+
+    fn sync_device_roster(&mut self, pads: usize, roster: Option<EditorDeviceRoster>) -> bool {
+        let changed = self.input_roster.replace(roster)
+            .is_some_and(|previous| Some(previous) != self.input_roster);
+        if self.sync_devices(pads) { return true; }
+        if changed { self.retire_device_inputs(); }
+        changed
+    }
+
+    fn apply_roster_current(&self, now: Option<&EditorDeviceRoster>) -> bool {
+        self.input_roster.as_ref().and_then(Option::as_ref).zip(now)
+            .is_some_and(|(expected, actual)| expected == actual)
+    }
+
+    fn retire_device_inputs(&mut self) {
         self.displayed = None;
         self.displayed_request = None;
         self.catalog_search.finish(false);
+        self.editor_catalog_origin = None;
         if let Some(c) = self.calibration_visit.as_mut() { c.invalidate(); }
-        if matches!(self.view, View::Confirm | View::Keep(_) | View::Verified | View::ConfigChoice | View::PrivateActionSetEdit)
+        let epoch = self.epoch;
+        if matches!(self.view, View::Confirm | View::Keep(_) | View::Verified | View::ConfigChoice
+            | View::PrivateActionSetEdit | View::KeyBinding(..))
             || (self.view == View::Loading && self.verifying)
         {
             self.back();
         }
-        true
+        if self.epoch == epoch {
+            // Rekey the actual touch targets even where the screen remains open.
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+        self.config_return = None;
+        self.key_return = None;
     }
 
     fn review_keep(&mut self, pending: Option<client::LayoutRequest>) {
@@ -4588,6 +4679,9 @@ fn draw_steam_configurator_editor(
         .steam_nav_tab
         .unwrap_or_else(|| nav_tab_for_section(picker.steam_section));
     let epoch = picker.epoch;
+    let frame = ui.ctx().cumulative_frame_nr();
+    let ready = ready && ui.is_enabled() && ui.ctx().current_pass_index() == 0
+        && !ui.ctx().will_discard() && picker.editor_tab_frame != Some(frame);
     let tab_labels: [&str; 8] = [
         t!("Buttons"),
         t!("D-Pad"),
@@ -4601,6 +4695,7 @@ fn draw_steam_configurator_editor(
 
     // Register all 8 rail tabs first so D-pad focus & pointer clicks work on the rail.
     let mut focused_rail_tab = None;
+    let mut tab_change = gap9::FrameChoice::Empty;
     for (idx, tab) in Tab::ALL.into_iter().enumerate() {
         let tab_rect = layout.rail_tab_rect(tab);
         let tab_id = Id::unique(("bp-steam-cfg-rail", scope.owner, id, scope.opened, epoch, idx));
@@ -4609,12 +4704,23 @@ fn draw_steam_configurator_editor(
             focused_rail_tab = Some(tab);
             bp.focus.hide_ring();
         }
-        if ready && hit.activated {
-            picker.steam_nav_tab = Some(tab);
-            picker.steam_section = section_for_nav_tab(tab);
-            ui.ctx().request_repaint();
+        if ready && !bp.focus.moved && hit.activated && tab != active_tab
+            && f.view.intersect(ui.clip_rect()).contains_rect(tab_rect)
+        {
+            tab_change.offer(tab);
         }
     }
+    if let Some(tab) = tab_change.unique() {
+        picker.steam_nav_tab = Some(tab);
+        picker.steam_section = section_for_nav_tab(tab);
+        picker.editor_tab_frame = Some(frame);
+        bp.focus.take_press();
+        bp.focus.moved = true;
+        *bp.scroller("page") = Default::default();
+        ui.ctx().request_repaint();
+    }
+    // The rail gets the first gesture, never the newly exposed content.
+    let ready = ready && picker.editor_tab_frame != Some(frame);
 
     let header_title = format!("{} · {}", spec.game_title, spec.active_template_name);
     let active_tab = picker.steam_nav_tab.unwrap_or(active_tab);
@@ -4652,6 +4758,15 @@ fn draw_steam_configurator_editor(
     let card_gap = cfg_paint::EDITOR_CARD_GAP_CSS * cs;
     let section_gap = cfg_paint::EDITOR_SECTION_TOP_GAP_CSS * cs;
     let row_key = |tag: &'static str, idx: usize| editor_card_id(scope, epoch, tab_idx, tag, idx);
+    if let Some(button) = picker.take_editor_catalog_return(scope, catalog_login(f), tab_idx) {
+        let target = match button {
+            EditorCatalogButton::ActionSets if active_tab == Tab::ActionSets => row_key("dual", 1),
+            EditorCatalogButton::SavedLayouts if !picker.selection.items.is_empty() => row_key("act", 90),
+            _ => Id::unique(("bp-steam-cfg-rail", scope.owner, id, scope.opened, epoch, tab_idx)),
+        };
+        bp.focus.take_press();
+        restore_template_focus(bp, target);
+    }
     if let Some(anchor) = returned.filter(|_| active_tab == Tab::Buttons) {
         restore_template_focus(bp, row_key(anchor.control.tag(), anchor.key.card()));
     }
@@ -5191,31 +5306,28 @@ fn draw_steam_configurator_editor(
             for (idx, set) in action_sets.as_ref().into_iter().flat_map(|ctx|ctx.sets.iter().enumerate()) {
                 let ctx = action_sets.as_ref().expect("iterating real action sets");
                 let name = if ctx.selected(cfg) == Some(idx) {format!("{}: {}", t!("Saved"), summary_caption(&set.title))} else {summary_caption(&set.title)};
-                let selectable = ctx.selectable(idx);
+                let gear = ctx.overview_set_proof(scope, idx).map(ReviewOrigin::EditorActionSetGear);
                 let base=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
                 let row_h=cfg_paint::actionset_card_height(ui.painter(),base,cs,&name);
                 let card=Rect::from_min_size(base.min,vec2(base.width(),row_h));
                 let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
-                let hit = bp.focus.item(ui, row_key("aset", idx), controls.gear_btn, ui.clip_rect(), Place::Page);
-                let gear_visible=ui.clip_rect().contains_rect(controls.gear_btn)
-                    && f.view.contains_rect(controls.gear_btn);
-                if hit.focused {
-                    bp.focus.hide_ring();
-                }
-                let state = if hit.focused {
-                    State::Focused
-                } else if selectable {
+                let hit = gear.map(|origin| bp.focus.item(
+                    ui, origin.id(scope, epoch), controls.gear_btn, ui.clip_rect(), Place::Page,
+                ));
+                let focused = hit.as_ref().is_some_and(|hit| hit.focused);
+                if focused { bp.focus.hide_ring(); }
+                let state = if focused { State::Focused } else if gear.is_some() {
                     State::Normal
-                } else {
-                    State::Unbound
-                };
-                cfg_paint::paint_actionset_row_card(ui.painter(), card, cs, hit.focused, &name, state);
-                // Same measured extent drives the next row AND the gear hit.
-                // A clipped or scrolling old target cannot confirm a new row.
+                } else { State::Disabled };
+                cfg_paint::paint_actionset_row_card(ui.painter(), card, cs, focused, &name, state);
+                // Target and captured review both name the exact visible source.
                 y += row_h + card_gap;
-                if ready && !bp.focus.moved && gear_visible && hit.activated && selectable {
-                    picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Card(tab_idx,"aset",idx),bp,f,scope,saved);
+                if let Some((origin, hit)) = gear.zip(hit)
+                    && !bp.focus.moved && personal_action_ready(ui, f, ready, &hit, controls.gear_btn)
+                    && picker.open_painted_action_set_review(origin, ctx, bp, f, scope, saved)
+                {
                     ui.ctx().request_repaint();
+                    return (y - top).max(view.height());
                 }
             }
             if let Some(ctx) = action_sets.as_ref()
@@ -5284,12 +5396,20 @@ fn draw_steam_configurator_editor(
                 if r_hit.focused { State::Focused } else { State::Normal },
             );
             y += cfg_paint::CONTROL_H_CSS * cs + card_gap * 2.0;
-            if ready && l_hit.is_some_and(|h|h.activated) {
-                picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Card(tab_idx,"dual",0),bp,f,scope,saved);
+            if let Some(shown) = display.ready()
+                && let Some(hit) = l_hit
+                && !bp.focus.moved && personal_action_ready(ui, f, ready, &hit, left_btn)
+                && picker.open_painted_action_set_review(
+                    ReviewOrigin::Card(tab_idx, "dual", 0), shown, bp, f, scope, saved,
+                )
+            {
                 ui.ctx().request_repaint();
-            } else if ready && r_hit.activated {
-                picker.switch(View::Templates);
+                return (y - top).max(view.height());
+            }
+            if !bp.focus.moved && personal_action_ready(ui, f, ready, &r_hit, right_btn) {
+                picker.open_editor_catalog(scope, catalog_login(f), tab_idx, EditorCatalogButton::ActionSets);
                 ui.ctx().request_repaint();
+                return (y - top).max(view.height());
             }
         }
     }
@@ -5299,8 +5419,12 @@ fn draw_steam_configurator_editor(
         y += section_gap;
         y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Saved Layouts"));
         let current_lbl = describe_saved(&picker.selection, saved);
-        if paint_inline_btn(bp, &mut y, 90, &current_lbl, t!("Browse Layouts")) {
-            picker.switch(View::Templates);
+        let card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
+        let button = cfg_paint::BindingRowControlLayout::compute(card, cs).inline_action_btn;
+        if paint_inline_btn(bp, &mut y, 90, &current_lbl, t!("Browse Layouts")) && !bp.focus.moved
+            && f.view.intersect(ui.clip_rect()).contains_rect(button)
+        {
+            picker.open_editor_catalog(scope, catalog_login(f), tab_idx, EditorCatalogButton::SavedLayouts);
             ui.ctx().request_repaint();
         }
     }
@@ -5921,7 +6045,8 @@ fn draw_steam_summary_preview(
     }
 
     let selection_changed = picker.selection.preview.as_ref().is_some_and(|item| item.choice != *saved);
-    let action_current = picker.community_action_current(scope, f);
+    let action_current = picker.community_action_current(scope, f)
+        && picker.input_roster.as_ref().is_some_and(Option::is_some);
     let can_apply = selection_changed && action_current;
     if selection_changed && !action_current {
         let center = pos2(view.center().x, view.bottom() - (cfg_paint::FOOTER_HEIGHT_CSS + 34.0) * cs);
@@ -6414,6 +6539,7 @@ pub(super) fn overview_control(
         let picker=&mut bp.settings.layout;
         if picker.root!=root||picker.wake!=wake{*picker=Picker::default();}
         picker.root=root;picker.seen=ui.ctx().cumulative_frame_nr();picker.wake=wake;picker.pads=Some(bp.pads);
+        picker.input_roster = Some(editor_input_roster(&client::poll_controllers()));
         picker.native_endpoint=selected;
         picker.selection.bind(scope,&saved);
         picker.overview_opener=Some(opener);picker.rear_anchor=None;picker.overview_r5=false;
@@ -6442,6 +6568,7 @@ pub(super) fn overview_control(
             picker.seen = ui.ctx().cumulative_frame_nr();
             picker.wake = wake;
             picker.pads = Some(bp.pads);
+            picker.input_roster = Some(editor_input_roster(&client::poll_controllers()));
             picker.native_endpoint = selected;
             picker.selection.bind(scope, &saved);
             picker.overview_opener = Some(opener);
@@ -6511,6 +6638,7 @@ pub(super) fn overview_control(
     picker.seen = ui.ctx().cumulative_frame_nr();
     picker.wake = wake;
     picker.pads = Some(bp.pads);
+    picker.input_roster = Some(editor_input_roster(&client::poll_controllers()));
     picker.selection.bind(scope, &client::app_binding(id));
     picker.overview_opener = Some(opener);
     picker.rear_anchor = rear_anchor;
@@ -6601,6 +6729,7 @@ pub(super) fn open_from_overview(
     picker.seen = ui.ctx().cumulative_frame_nr();
     picker.wake = wake;
     picker.pads = Some(bp.pads);
+    picker.input_roster = Some(editor_input_roster(&client::poll_controllers()));
     picker.selection.bind(scope, &client::app_binding(id));
     picker.selection.items.clear();
     if open_gyro {
@@ -6669,7 +6798,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     }
     let before = picker.epoch;
     let read_only_scope = super::controller_view::live_origin(bp, ui, f, id);
-    let devices_changed = picker.sync_devices(bp.pads);
+    let sampled_roster = editor_input_roster(&client::poll_controllers());
+    let devices_changed = picker.sync_device_roster(bp.pads, sampled_roster);
+    let input_frame = ui.ctx().cumulative_frame_nr();
+    if devices_changed {
+        picker.device_transition_frame = Some(input_frame);
+        bp.focus.take_press();
+        bp.focus.current = None;
+        bp.focus.moved = true;
+        bp.preferred = None;
+        ui.ctx().request_repaint();
+    }
     if let Some(anchor) = picker.r5_editor_opener.as_ref().or(picker.r5_editor_return.as_ref()) {
         let current = R5EditorScope::capture(
             scope, login, wake, &client::poll_controllers(), picker.native_endpoint.as_ref(),
@@ -6723,14 +6862,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     let rect = |y| Rect::from_min_size(pos2(left, y), vec2(width, step - 6.0 * s));
     let epoch = picker.epoch;
     let first_view_frame = picker.displayed.replace(epoch) != Some(epoch);
-    let input_frame = ui.ctx().cumulative_frame_nr();
     let r5_ready = picker.r5_editor_navigation_ready(input_frame);
     if !r5_ready {
         bp.focus.take_press();
         bp.focus.moved = true;
         ui.ctx().request_repaint();
     }
-    let ready = r5_ready && !first_view_frame && !bp.focus.moved;
+    let ready = r5_ready && !first_view_frame && !bp.focus.moved
+        && picker.device_transition_frame != Some(input_frame);
     if first_view_frame && matches!(picker.view, View::KeyBinding(..) | View::CachedCommunity |
         View::TemplatePreview(_) | View::PersonalTemplates) && picker.personal_proof.is_none() {
         picker.personal_proof = PersonalProof::read(bp, f, scope, &saved, picker.native_endpoint.as_ref());
@@ -6744,7 +6883,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         }
     }
     let key = |slot: usize| Id::unique(("bp-local-layout", scope.owner, id, scope.opened, epoch, slot));
-    if let Some(origin)=picker.config_return.take(){restore_template_focus(bp,origin.id(scope,epoch));}
+    let config_return = picker.config_return.take().map(|origin| origin.id(scope, epoch));
+    if let Some(target) = config_return { restore_template_focus(bp, target); }
     if picker.view == View::PrivateActionSetEdit {
         use crate::bigpicture::osk;
         let Some(mut edit) = picker.private_set_edit.take() else {
@@ -6961,10 +7101,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             let owner=Id::unique(("bp-scoped-controller-choice",scope.owner,id,scope.opened,epoch));
             match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,f.view,title,&refs,selected,s,owner,review.origin.id(scope,epoch),false) {
                 SpDropdownOutcome::Cancelled=>{picker.back();}
-                SpDropdownOutcome::Selected(i) if ready && (!is_axis || axis_review_surface_ready(bp,ui))=>{
+                SpDropdownOutcome::Selected(i) if ready && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
+                    && (!is_axis || axis_review_surface_ready(bp,ui))=>{
                     if i!=cancel {
                         let selected=if review.kind==ReviewKind::Gyro{picker.gyro_native_endpoint.as_ref()}else{picker.native_endpoint.as_ref()};
-                        let apply=||review.apply(bp,ui,f,scope,&saved,selected,proposed.unwrap_or(i));
+                        let current = editor_input_roster(&client::poll_controllers());
+                        let apply = || picker.apply_roster_current(current.as_ref())
+                            && review.apply(bp,ui,f,scope,&saved,selected,proposed.unwrap_or(i));
                         let ok=match (input.as_ref(),wake){(Some(src),Some(stamp))=>src.if_current(stamp,apply).unwrap_or(false),(None,None)=>apply(),_=>false};
                         if !ok {f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));}
                         picker.record_controller_save(ok);
@@ -7075,10 +7218,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             // Resizing or an accessibility/skin change may replace the sheet without
             // changing the editor epoch. Never accept an input inherited from that frame.
             let frame = ui.ctx().cumulative_frame_nr();
-            let continuous = picker.gap10_last_frame.replace(frame)
-                .is_some_and(|last| last.checked_add(1) == Some(frame));
-            let entering = first_view_frame || !continuous;
-            let intent = gap10_press::draw(ui, &mut bp.focus, sheet, f.view, key(1),
+            let (generation, stable) = picker.gap10_input.observe(frame, sheet);
+            let entering = first_view_frame || !stable;
+            let intent = gap10_press::draw(ui, &mut bp.focus, sheet, f.view, key(1).with(generation),
                 r5_effective(&rear_cfg), entering, ready && !entering, picker.r5_save_failed);
             match intent {
                 Some(gap10_press::Intent::Back) => { picker.back(); }
@@ -7393,7 +7535,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     }
     heading(ui, f, &mut y, t!("Local layouts"));
     bp.bg_want = Some(id);
-    bp.preferred = Some(key(0));
+    // Default Back must not overwrite the verified return from a gear or command.
+    bp.preferred = config_return.or_else(|| Some(key(0)));
     let mode_note = InputModeState::resolve(
         client::app_controller(id),
         &client::controller_settings().families,
@@ -7857,6 +8000,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         bp.settings.layout = picker;
                         return Some(height);
                     }
+                    picker.editor_catalog_origin = None; // A full editor target cannot focus a compact row.
                     // Accessible fallback uses an independent explicit IMU endpoint
                     // on Gyro; other tabs retain the original native vpad roster.
                     let snapshot=client::poll_controllers();
@@ -8988,7 +9132,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         super::controller_view::remember_parsed_document(bp, origin, &saved, &doc.document);
     }
     if picker.view == View::Verified {
+        let current_roster = editor_input_roster(&client::poll_controllers());
         let mut commit = || {
+            if !picker.apply_roster_current(current_roster.as_ref()) { return false; }
             if picker.preview_origin.as_ref().is_none_or(|origin|
                 !origin.current(scope, catalog_login(f), picker.selection.preview.as_ref()))
                 || !picker.preview_version_current(scope, f) { return false; }
@@ -10024,6 +10170,68 @@ mod tests {
         tx2.send(Reply::Checked(true)).unwrap();
         picker.poll();
         assert!(picker.view == View::Failed);
+    }
+
+    #[test]
+    fn w48_same_count_connection_rekeys_before_verified_reply_can_apply() {
+        let device = CalDevice {
+            id: "fixture".into(), name: "Fixture".into(), backend: "SDL3",
+            vendor: 1, product: 2, slot: Some(0), transport: client::ConnectionKind::Unknown,
+            key: "fixture".into(),
+        };
+        let old = vec![(device.clone(), Some(5))];
+        let replacement = vec![(device, Some(6))];
+        let (tx, rx) = mpsc::channel();
+        let mut picker = Picker {
+            view: View::Loading, verifying: true, pending: Some(rx),
+            pads: Some(1), input_roster: Some(Some(old.clone())),
+            ..Default::default()
+        };
+        picker.selection.items = game_input::catalog(Vec::new());
+        assert!(picker.selection.select(0));
+        let epoch = picker.epoch;
+        assert!(picker.apply_roster_current(Some(&old)));
+        assert!(!picker.apply_roster_current(Some(&replacement)));
+        assert!(!picker.apply_roster_current(None));
+        tx.send(Reply::Checked(true)).unwrap();
+        assert!(picker.sync_device_roster(1, Some(replacement.clone())));
+        picker.poll();
+        assert!(picker.view == View::Browse && picker.pending.is_none());
+        assert_ne!(picker.epoch, epoch);
+        assert!(!picker.sync_device_roster(1, Some(replacement)));
+        assert!(picker.sync_device_roster(1, None));
+        let mut touch = Picker::default();
+        let empty = Vec::new();
+        assert!(!touch.sync_device_roster(0, Some(empty.clone())));
+        assert!(touch.apply_roster_current(Some(&empty)));
+    }
+
+    #[test]
+    fn w48_editor_catalog_restores_only_the_still_scoped_navigation_opener() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let login = (5, 6);
+        let mut picker = Picker { view: View::Browse, ..Default::default() };
+        picker.open_editor_catalog(visit, login, 7, EditorCatalogButton::ActionSets);
+        assert!(picker.back() && picker.view == View::Browse);
+        assert_eq!(picker.take_editor_catalog_return(visit, login, 7), Some(EditorCatalogButton::ActionSets));
+        assert_eq!(picker.take_editor_catalog_return(visit, login, 7), None);
+        picker.open_editor_catalog(visit, login, 0, EditorCatalogButton::SavedLayouts);
+        picker.finish_layout_commit(Some(BindingChoice::Auto));
+        assert!(picker.view == View::Browse);
+        assert_eq!(picker.take_editor_catalog_return(visit, (5, 9), 0), None);
+        assert!(picker.return_choice.is_none());
+        picker.open_editor_catalog(visit, login, 0, EditorCatalogButton::SavedLayouts);
+        picker.finish_layout_commit(Some(BindingChoice::Auto));
+        assert_eq!(picker.take_editor_catalog_return(visit, login, 0), Some(EditorCatalogButton::SavedLayouts));
+    }
+
+    #[test]
+    fn w48_changed_action_set_source_never_reuses_old_gear_id() {
+        let visit = Visit { owner: 7, game: 42, opened: 3 };
+        let before = ReviewOrigin::EditorActionSetGear(Id::unique("old source"));
+        let replacement = ReviewOrigin::EditorActionSetGear(Id::unique("new source"));
+        assert_ne!(before.id(visit, 1), replacement.id(visit, 1));
+        assert_ne!(before.id(visit, 1), before.id(visit, 2));
     }
 
     #[test]
