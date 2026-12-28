@@ -1298,6 +1298,8 @@ struct PendingInput {
     preset_back: bool,
     // Consume the whole input drain while a Help detail goes back.
     help_back: bool,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    recording_back: bool,
     // Focus-only handoff after changing tabs; never carry the A press.
     enter_decky_body: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1448,7 +1450,7 @@ pub struct QuickAccess {
     preset_retired_frame: Option<(egui::ViewportId, u64)>,
     perf_status: perf_status::Panel,
     recording_notice: Option<String>,
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     steam_recording: SteamQamRecording,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     mic_gain_scope: Option<(u64, u64, u64)>,
@@ -1560,7 +1562,7 @@ impl QuickAccess {
             preset_retired_frame: None,
             perf_status: perf_status::Panel::default(),
             recording_notice: None,
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             steam_recording: SteamQamRecording::default(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             mic_gain_scope: None,
@@ -1589,6 +1591,7 @@ impl QuickAccess {
         self.controls.focus(focused);
         if !focused {
             self.mic_gain_request = None;
+            self.steam_recording.manual.clear_input();
             self.perf_status.leave();
             self.pending = PendingInput { block_activate: true, ..Default::default() };
             self.stop.0 = None;
@@ -1599,6 +1602,8 @@ impl QuickAccess {
     }
 
     pub fn close(&mut self, now: f64) {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        self.steam_recording.manual.clear_input();
         steam_offline_switch::cancel_surface(steam_offline_switch::Surface::QuickAccess);
         #[cfg(target_os = "linux")]
         {
@@ -2115,6 +2120,30 @@ impl QuickAccess {
                 self.block_navigation_activation();
             }
             return;
+        }
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            if self.pending.recording_back {
+                if presses.iter().any(|&(p, _)| p == Press::QuickAccess) { self.close(now); }
+                return;
+            }
+            if self.steam_mode && !self.help_active && self.section == Section::System
+                && self.steam_recording.manual.review.is_some()
+            {
+                if presses.iter().any(|&(p, _)| p == Press::QuickAccess) {
+                    self.close(now);
+                    return;
+                }
+                if presses.iter().any(|&(p, _)| p == Press::B) {
+                    if let Some(id) = self.steam_recording.manual.cancel_review() {
+                        self.sections[Section::System.index()].focus.current = Some(id);
+                    }
+                    // Odin delivers one edge per call. Shield the complete
+                    // Back-to-paint drain (including a buffered A or B).
+                    self.pending = PendingInput { recording_back: true, block_activate: true, ..Default::default() };
+                    return;
+                }
+            }
         }
         if self.pending.help_back {
             if presses.iter().any(|&(p, _)| p == Press::QuickAccess) {
@@ -3468,6 +3497,10 @@ pub(super) fn show_with_native_paint(
         &mut drawer.sections[active_section.index()]
     };
     let mut input = std::mem::take(&mut drawer.pending);
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    let active = active && !input.recording_back;
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    if input.recording_back { ui.ctx().request_repaint(); }
     if body_input_blocked {
         input.suppress_body_actions();
     }
@@ -6938,7 +6971,7 @@ fn steam_quick_settings_rows(
         free &= !controls.show_mic_mute(rows, bp, f, step, free && audio_ready);
         free &= !controls.show_mixer(rows, bp, f, step, free && audio_ready);
         rows.active = rows_were_active && !revealing;
-        free &= !recording.show(rows, bp, f, free);
+        free &= !recording.show(rows, bp, f, free, drawer_instance, drawer_visit);
         if action.is_none() && accepts_quick_writes && !free && !revealing { *action_admitted = true; }
         draw_offline_switch(rows, bp, f, free);
         rows.active = rows_were_active;
@@ -7238,24 +7271,240 @@ impl SteamQamRecordingReview {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct QamManualKey {
+    scope: RecordingScope,
+    ticket: u64,
+    login: u64,
+    drawer: u64,
+    visit: u64,
+    page: u64,
+    viewport: egui::ViewportId,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QamManualRow { Save, AskDiscard, Cancel, ConfirmDiscard }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl QamManualKey {
+    fn id(&self, row: QamManualRow, review: Option<u64>) -> Id {
+        qa_id(match row {
+            QamManualRow::Save => "recording-save-manual",
+            QamManualRow::AskDiscard => "recording-discard-manual",
+            QamManualRow::Cancel => "recording-manual-cancel",
+            QamManualRow::ConfirmDiscard => "recording-manual-confirm",
+        }).with((self.scope.account, self.scope.app_id, self.scope.session, self.scope.output.as_str(),
+            self.ticket, self.login, self.drawer, self.visit, self.page, self.viewport, review))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug)]
+struct ManualRowWitness { id: Id, rect: Rect, frame: u64, focused: bool }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug)]
+struct ManualDiscardReview { opened: u64, deadline: f64, presented: Option<u64> }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Default)]
+struct QamManualUi {
+    key: Option<QamManualKey>,
+    review: Option<ManualDiscardReview>,
+    previous: [Option<ManualRowWitness>;4],
+    pointer: Option<ManualRowWitness>,
+    spent: bool,
+    error: Option<&'static str>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl QamManualUi {
+    fn clear_input(&mut self) {
+        self.review = None;
+        self.previous = [None;4];
+        self.pointer = None;
+    }
+
+    fn observe(&mut self, key: Option<QamManualKey>, eligible: bool, now: f64) {
+        if self.key != key {
+            *self = Self { key, ..Default::default() };
+        }
+        if !eligible || !now.is_finite() || self.review.is_some_and(|r| now >= r.deadline) {
+            self.clear_input();
+        }
+    }
+
+    fn cancel_review(&mut self) -> Option<Id> {
+        self.review.take()?;
+        self.previous = [None;4];
+        self.pointer = None;
+        self.key.as_ref().map(|k| k.id(QamManualRow::AskDiscard, None))
+    }
+
+    fn open_review(&mut self, frame: u64, now: f64) {
+        self.clear_input();
+        if self.key.is_some() && !self.spent && now.is_finite() {
+            self.review = Some(ManualDiscardReview { opened: frame, deadline: now + 10.0, presented: None });
+        }
+    }
+
+    fn review_ready(&self, frame: u64, now: f64) -> bool {
+        self.review.is_some_and(|r| now.is_finite() && now < r.deadline
+            && r.presented.is_some_and(|seen| frame > seen))
+    }
+
+    fn observe_confirmation(&mut self, frame: u64, full: bool, neutral: bool) {
+        if let Some(r) = &mut self.review {
+            if !full { r.presented = None; }
+            else if neutral && frame > r.opened && r.presented.is_none() { r.presented = Some(frame); }
+        }
+    }
+
+    fn exact_previous(&self, row: QamManualRow, id: Id, rect: Rect, frame: u64) -> Option<ManualRowWitness> {
+        self.previous[row as usize].filter(|w| w.id == id && w.rect == rect
+            && w.frame.checked_add(1) == Some(frame))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy)]
+enum ManualText { Stopped, Save, Discard, Confirm, Discarded }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn manual_text(text: ManualText) -> &'static str {
+    // The new manual distinctions have no catalog entries in this parent.
+    // Keep the required EN/zh-CN wording in our owned UI; other languages use
+    // the existing i18n fallback, without editing the shared catalogs.
+    if i18n::language() == i18n::Lang::SimplifiedChinese {
+        return match text {
+            ManualText::Stopped => "手动录制已停止。保存或丢弃本次录制。",
+            ManualText::Save => "保存录制",
+            ManualText::Discard => "丢弃录制",
+            ManualText::Confirm => "确定丢弃本次录制吗？此操作无法撤销。",
+            ManualText::Discarded => "录制已丢弃",
+        };
+    }
+    match text {
+        ManualText::Stopped => t!("Manual recording stopped. Save or discard this recording."),
+        ManualText::Save => t!("Save recording"),
+        ManualText::Discard => t!("Discard recording"),
+        ManualText::Confirm => t!("Discard this recording? This cannot be undone."),
+        ManualText::Discarded => t!("Recording discarded"),
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn manual_whole_row(rect: Rect, clip: Rect, ui_clip: Rect) -> Option<Rect> {
+    let visible = rail::visible_whole_row(rect, clip, ui_clip, false)?;
+    (rect.is_finite() && visible.is_positive() && visible.width() + 0.5 >= rect.width()
+        && visible.height() + 0.5 >= rect.height()).then_some(visible)
+}
+
+// Identical capsule and glyph budgets to the host QAM action row, but measure
+// long English/CJK captions as a real wrapped galley instead of ellipsizing.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn manual_caption_size(p: &egui::Painter, width: f32, s: f32, label: &str) -> (f32, f32, std::sync::Arc<egui::Galley>) {
+    let pad = (16.0*s).min(width*0.1);
+    let inner = (width - 2.0*pad).max(1.0);
+    let icon = (28.0*s).min(inner*0.23);
+    let room = (inner - icon).max(1.0);
+    let galley = p.layout(label.to_owned(), w::font_medium(15.0*s), Color32::WHITE, room);
+    (pad, icon, galley)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn draw_manual_recording_row(rows: &mut DrawerRows<'_>, manual: &mut QamManualUi,
+    row: QamManualRow, icon: &str, label: &str, eligible: bool, danger: bool, now: f64) -> bool
+{
+    let Some(key) = manual.key.as_ref() else { return false; };
+    let review = manual.review.map(|r| r.opened);
+    let id = key.id(row, review);
+    let ctx = rows.ui.ctx().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let s = rows.s;
+    let width = rows.span.span() + 2.0*steam_skin_panels::QAM_CONTENT_PAD_X*s;
+    let (pad, icon_w, galley) = manual_caption_size(rows.ui.painter(), width, s, label);
+    let h = (galley.size().y + 18.0*s).max(48.0*s);
+    let rect = steam_qam_field_rect(rows, h/s);
+    let full = manual_whole_row(rect, rows.clip, rows.ui.clip_rect());
+    let enabled = eligible && !manual.spent && rows.active && rows.ui.is_enabled() && !ctx.will_discard();
+    let prior = manual.exact_previous(row, id, rect, frame);
+    let interactive = enabled && full.is_some();
+    // Register clipped rows for D-pad scrolling only. A that reveals the
+    // row is consumed by Focus but can never become a save/discard.
+    let hit = enabled.then(|| rows.focus.item(rows.ui, id, rect, full.unwrap_or(Rect::NOTHING), rows.place));
+    let focused = hit.as_ref().is_some_and(|h| h.focused);
+    if focused { rows.focus.hide_ring(); }
+    let pointer = rows.ui.input(|i| {
+        let p = &i.pointer;
+        (p.primary_pressed(), p.primary_down(), p.primary_released(), p.press_origin(), p.interact_pos())
+    });
+    let (pressed, down, released, origin, release) = pointer;
+    let pointer_busy = pressed || down || released;
+    let activated = hit.as_ref().is_some_and(|h| h.activated);
+    let clicked = hit.as_ref().and_then(|h| h.response.as_ref()).is_some_and(|r| r.clicked());
+    if manual.pointer.is_some_and(|p| p.id == id && (!interactive || p.rect != rect)) {
+        manual.pointer = None;
+    }
+    if pressed && interactive && prior.is_some() && origin.is_some_and(|p| rect.contains(p)) {
+        manual.pointer = Some(ManualRowWitness { id, rect, frame, focused });
+    }
+    let pointer_ok = released && clicked && interactive && prior.is_some()
+        && release.is_some_and(|p| rect.contains(p))
+        && manual.pointer.is_some_and(|w| w.id == id && w.rect == rect && w.frame <= frame);
+    if released && manual.pointer.is_some_and(|w| w.id == id) { manual.pointer = None; }
+    let pad_ok = !pointer_busy && activated && interactive && focused
+        && prior.is_some_and(|w| w.focused);
+    let allowed = row != QamManualRow::ConfirmDiscard || manual.review_ready(frame, now);
+    if row == QamManualRow::ConfirmDiscard {
+        manual.observe_confirmation(frame, interactive, !pointer_busy && !activated);
+    }
+    manual.previous[row as usize] = interactive.then_some(ManualRowWitness { id, rect, frame, focused });
+    if let Some(visible) = full {
+        let mut painter = rows.ui.painter().with_clip_rect(visible);
+        if !enabled { painter.set_opacity(rows.ui.opacity()*0.55); }
+        let palette = SteamSkinPalette::steam_deck_dark();
+        if focused {
+            steam_skin_panels::paint_qam_focused_surface(&painter, rect,
+                paint::radius(rect.width().min(rect.height())*0.5), s);
+        } else {
+            steam_skin_panels::paint_qam_field_surface(&painter, rect, false, s);
+        }
+        let color = if danger { Color32::from_rgb(255, 115, 97) } else { palette.text_primary };
+        paint::qa_record_control(&painter, rect, label);
+        paint::line(&painter, pos2(rect.left()+pad, rect.center().y), Align2::LEFT_CENTER,
+            icon, w::font(19.0*s), color, icon_w);
+        // Use the full measured caption with the host's normal/danger ink.
+        let galley = painter.layout(label.to_owned(), w::font_medium(15.0*s), color,
+            (rect.width()-2.0*pad-icon_w).max(1.0));
+        painter.galley(pos2(rect.left()+pad+icon_w, rect.center().y-galley.size().y*0.5), galley, color);
+    }
+    allowed && (pointer_ok || pad_ok)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct SteamQamRecording {
     review: Option<SteamQamRecordingReview>,
     notice: Option<(RecordingScope, &'static str)>,
+    manual: QamManualUi,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl SteamQamRecording {
     fn cancel_review(&mut self, app: &mut crate::app::SteamApp) {
         self.review = None;
+        self.manual.clear_input();
         if app.recording_ui.is_reviewing(crate::app::client_lifecycle::RecordingSurface::QuickAccess) {
             app.recording_ui.cancel_unconfirmed();
         }
     }
 
-    fn show(&mut self, rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>, action_free: bool) -> bool {
-        use crate::app::client_lifecycle::RecordingSurface;
+    fn show(&mut self, rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>,
+        action_free: bool, drawer: u64, visit: u64) -> bool {
+        use crate::app::client_lifecycle::{RecordingSurface, RecentRecordingState};
         use super::{RecordingUiAction, recording_controls, request_recording_control};
 
         let surface = RecordingSurface::QuickAccess;
@@ -7288,13 +7537,23 @@ impl SteamQamRecording {
             Some(t!("Enable recording in Settings first"))
         } else if target.is_none() {
             Some(t!("Checking recording support"))
+        } else if control.manual_ticket.is_some() {
+            None // a sealed tail does not need a new capture provider
         } else if !recording {
             RecordingManager::global().lock().unwrap_or_else(|e| e.into_inner())
                 .recording_backend_ready().err()
         } else {
             None
         };
-        let eligible = owns_input && action_free;
+        let eligible = owns_input && action_free && !bp.recording_drawer_blocked() && !ctx.will_discard()
+            && !f.app.demo && !f.app.exiting;
+        let manual_key = control.manual_ticket.filter(|_| control.mode == RecordingMode::Manual
+            && !control.reviewing && !control.awaiting_return && !control.review_elsewhere)
+            .and_then(|ticket| f.app.recording_ui.sealed_manual(launch, std::time::Instant::now())
+                .filter(|(_, observed)| *observed == ticket)
+                .map(|(scope, _)| QamManualKey { scope: scope.clone(), ticket, login: f.app.state.launch_epoch,
+                    drawer, visit, page: page_epoch, viewport: ctx.viewport_id() }));
+        self.manual.observe(manual_key, eligible, now);
         let ready_to_confirm = self.review.as_ref().is_some_and(|review| {
             target.as_ref().is_some_and(|scope| review.current(scope, page_epoch, frame, now))
         });
@@ -7308,6 +7567,19 @@ impl SteamQamRecording {
         rows.separator();
         section_caption(rows, true, &SteamSkinPalette::steam_deck_dark(), t!("Game Recording"));
         let mut intent = None;
+        let mut manual_ui_consumed = false;
+        let manual_current = self.manual.key.clone();
+        // A real result is separate from the request admission. Never label
+        // the accepted SaveManual call as a saved clip.
+        match control.recent {
+            Some(RecentRecordingState::Saving) => rows.note(t!("Saving recording clip…")),
+            Some(RecentRecordingState::Saved { duration_ms }) => {
+                let seconds = format!("{:.1}", duration_ms as f64 / 1000.0);
+                rows.note(&t!("Clip saved locally ({seconds}s)", seconds = seconds));
+            }
+            Some(RecentRecordingState::Failed) => rows.note(t!("Unable to save clip")),
+            None => {}
+        }
         if control.reviewing || control.awaiting_return || control.review_elsewhere {
             if control.awaiting_return { rows.note(t!("Return to the game to start recording")); }
             if control.reviewing {
@@ -7319,6 +7591,36 @@ impl SteamQamRecording {
                 t!("Allow video recording for this game"), "", eligible && ready_to_confirm && !cancelled);
             if cancelled { intent = Some(RecordingUiAction::Cancel); }
             else if confirmed { intent = Some(RecordingUiAction::Confirm); }
+        } else if let Some(manual) = manual_current.as_ref() {
+            rows.note(manual_text(ManualText::Stopped));
+            if let Some(name) = f.app.state.app_name(manual.scope.app_id) { rows.note(name); }
+            if let Some(reason) = self.manual.error { rows.note(i18n::tr(reason)); }
+            if self.manual.review.is_some() {
+                rows.note(manual_text(ManualText::Confirm));
+                let cancel = draw_manual_recording_row(rows, &mut self.manual, QamManualRow::Cancel,
+                    icons::X, t!("Cancel"), eligible, false, now);
+                let confirm = draw_manual_recording_row(rows, &mut self.manual, QamManualRow::ConfirmDiscard,
+                    icons::X, manual_text(ManualText::Discard), eligible && !cancel, true, now);
+                if cancel {
+                    if let Some(id) = self.manual.cancel_review() { rows.focus.redirect_direction(id); }
+                    manual_ui_consumed = true;
+                } else if confirm {
+                    self.manual.clear_input();
+                    intent = Some(RecordingUiAction::DiscardManual(manual.ticket));
+                }
+            } else {
+                let save = draw_manual_recording_row(rows, &mut self.manual, QamManualRow::Save,
+                    icons::DOWNLOAD, manual_text(ManualText::Save), eligible, false, now);
+                let discard = draw_manual_recording_row(rows, &mut self.manual, QamManualRow::AskDiscard,
+                    icons::X, manual_text(ManualText::Discard), eligible && !save, true, now);
+                if save {
+                    intent = Some(RecordingUiAction::SaveManual(manual.ticket));
+                } else if discard {
+                    self.manual.open_review(frame, now);
+                    rows.focus.redirect_direction(manual.id(QamManualRow::Cancel, Some(frame)));
+                    manual_ui_consumed = true;
+                }
+            }
         } else {
             let (icon, label) = if control.can_revoke { (icons::STOP, t!("Stop recording")) }
                 else { (icons::PLAY, t!("Start recording")) };
@@ -7331,29 +7633,224 @@ impl SteamQamRecording {
                 intent = Some(if control.can_revoke { RecordingUiAction::Revoke } else { RecordingUiAction::Review });
             }
         }
-        if let Some(reason) = unavailable { rows.note(i18n::tr(reason)); }
-        if draw(rows, "recording-save-30s", icons::DOWNLOAD, t!("Save 30s clip"), "",
-            eligible && intent.is_none() && control.can_save)
-        {
-            intent = Some(RecordingUiAction::SaveRecent);
+        if manual_current.is_none() {
+            if let Some(reason) = unavailable { rows.note(i18n::tr(reason)); }
+            // Manual mode exposes only its exact sealed tail, never SaveRecent.
+            if control.mode == RecordingMode::Background
+                && draw(rows, "recording-save-30s", icons::DOWNLOAD, t!("Save 30s clip"), "",
+                    eligible && intent.is_none() && control.can_save)
+            {
+                intent = Some(RecordingUiAction::SaveRecent);
+            }
         }
         if let Some((_, why)) = self.notice.as_ref() { rows.note(i18n::tr(*why)); }
+        if manual_ui_consumed {
+            rows.focus.take_press();
+            ctx.request_repaint();
+            return true;
+        }
         if let Some(intent) = intent {
+            if matches!(intent, RecordingUiAction::SaveManual(_) | RecordingUiAction::DiscardManual(_)) {
+                // Revalidate the sealed original output/game/ticket immediately
+                // at dispatch; the root also checks mode, manager and session.
+                let current = super::recording_identity(f.app);
+                let same = manual_current.as_ref().is_some_and(|k|
+                    k.login == f.app.state.launch_epoch && k.page == bp.page_focus_epoch
+                    && f.app.recording_ui.sealed_manual(current, std::time::Instant::now())
+                        .is_some_and(|(scope, ticket)| *scope == k.scope && ticket == k.ticket));
+                if !same {
+                    self.manual.clear_input();
+                    self.manual.error = Some("Manual recording ticket expired or changed");
+                    ctx.request_repaint();
+                    return true;
+                }
+            }
             match request_recording_control(f.app, surface, intent) {
                 Ok(()) => {
                     self.review = if intent == RecordingUiAction::Review {
                         target.map(|scope| SteamQamRecordingReview { scope, page_epoch, frame, deadline: now + 10.0 })
                     } else { None };
                     self.notice = None;
+                    if matches!(intent, RecordingUiAction::SaveManual(_) | RecordingUiAction::DiscardManual(_)) {
+                        self.manual.spent = true;
+                        self.manual.error = None;
+                        self.manual.clear_input();
+                        if matches!(intent, RecordingUiAction::DiscardManual(_)) {
+                            // Root performs and verifies discard synchronously.
+                            f.actions.push(Action::Toast(manual_text(ManualText::Discarded).into()));
+                        }
+                    }
                     play_sound(&ctx, bp, f, Cue::Confirm);
                 }
-                Err(reason) => self.notice = target.map(|scope| (scope, reason)),
+                Err(reason) => {
+                    if matches!(intent, RecordingUiAction::SaveManual(_) | RecordingUiAction::DiscardManual(_)) {
+                        self.manual.error = Some(reason);
+                    } else {
+                        self.notice = target.map(|scope| (scope, reason));
+                    }
+                }
             }
             ctx.request_repaint();
             return true;
         }
         false
     }
+}
+
+#[cfg(test)]
+fn w24_manual_fixture(ticket: u64) -> QamManualKey {
+    QamManualKey {
+        scope: RecordingScope { account:17, app_id:42, session:5, output:"DSI-1".into() },
+        ticket, login:8, drawer:9, visit:10, page:11, viewport:egui::ViewportId::ROOT,
+    }
+}
+
+#[test]
+fn w24_qam_manual_discard_uses_later_visible_neutral_review_and_back_shields_edges() {
+    let key = w24_manual_fixture(123);
+    let confirm = key.id(QamManualRow::ConfirmDiscard, Some(100));
+    assert_ne!(confirm, key.id(QamManualRow::ConfirmDiscard, Some(102)));
+    assert_ne!(key.id(QamManualRow::Save,None), w24_manual_fixture(124).id(QamManualRow::Save,None));
+    let mut ui = QamManualUi::default();
+    ui.observe(Some(key.clone()), true, 1.0);
+    ui.open_review(100, 1.0);
+    assert!(!ui.review_ready(100, 1.0) && !ui.review_ready(101,1.1));
+    ui.observe_confirmation(101, true, false);
+    assert!(!ui.review_ready(102,1.2));
+    ui.observe_confirmation(102, false, true);
+    assert!(!ui.review_ready(103,1.3));
+    ui.observe_confirmation(103, true, true);
+    assert!(!ui.review_ready(103,1.3));
+    assert!(ui.review_ready(104,1.4));
+    assert!(!ui.review_ready(104,11.0));
+    let mut changed = key.clone();
+    changed.scope.session += 1;
+    ui.observe(Some(changed), true, 1.4);
+    assert!(ui.review.is_none() && ui.pointer.is_none());
+    ui.observe(Some(key.clone()), true, 1.5);
+    ui.open_review(105, 1.5);
+    ui.observe(Some(key.clone()), false, 1.6);
+    assert!(!ui.review_ready(106,1.6));
+    for split in [false,true] {
+        let mut qam = QuickAccess::new(1.0, Section::System);
+        qam.steam_mode = true;
+        qam.steam_recording.manual.observe(Some(key.clone()), true, 1.0);
+        qam.steam_recording.manual.open_review(1, 1.0);
+        let edges = [(Press::B,false),(Press::A,false),(Press::B,false),(Press::Rb,false)];
+        if split { for edge in edges { qam.input(&[edge],1.1); } }
+        else { qam.input(&edges,1.1); }
+        assert!(qam.steam_recording.manual.review.is_none());
+        assert!(qam.pending.recording_back && !qam.pending.press && qam.closing.is_none());
+        assert_eq!(qam.section, Section::System);
+        assert_eq!(qam.active_focus().current, Some(key.id(QamManualRow::AskDiscard,None)));
+        let _ = std::mem::take(&mut qam.pending);
+        qam.input(&[(Press::B,false)],1.2);
+        assert!(qam.closing.is_some());
+    }
+}
+
+#[test]
+fn m9_qam_preset_retirement_precedes_recording_review_and_fresh_back_is_owned() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 720.0));
+    let key = w24_manual_fixture(123);
+    let mut qam = QuickAccess::new(0.0, Section::System);
+    qam.steam_mode = true;
+    qam.steam_recording.manual.observe(Some(key.clone()), true, 1.0);
+    qam.steam_recording.manual.open_review(1, 1.0);
+
+    // A previously retired preset frame still owns its buffered edges, even
+    // if the recording review is the next visible owner. Neither underlying
+    // review nor parent is allowed to consume that suffix.
+    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.1), ..Default::default() }, |ui| {
+        qam.preset_retired_frame = Some((ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr()));
+        assert!(qam.paint_preset_frame(ui, screen, 1.0, ["Eco", "Balanced", "Performance"]));
+        for edge in [(Press::B, false), (Press::A, false), (Press::Rb, false)] {
+            qam.input(&[edge], 1.1);
+        }
+        assert!(qam.steam_recording.manual.review.is_some());
+        assert!(qam.preset_owns_input() && !qam.pending.press && !qam.pending.recording_back);
+        assert_eq!(qam.section, Section::System);
+        assert!(qam.closing.is_none());
+    });
+    output.textures_delta.clear();
+
+    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(1.2), ..Default::default() }, |ui| {
+        assert!(!qam.paint_preset_frame(ui, screen, 1.0, ["Eco", "Balanced", "Performance"]));
+    });
+    output.textures_delta.clear();
+    assert!(!qam.preset_owns_input());
+
+    // A new Back now legitimately cancels the recording review. Both its
+    // buffered confirm and duplicate Back remain inert until the next paint.
+    for edge in [(Press::B, false), (Press::A, false), (Press::B, false), (Press::Rb, false)] {
+        qam.input(&[edge], 1.3);
+    }
+    assert!(qam.steam_recording.manual.review.is_none());
+    assert!(qam.pending.recording_back && !qam.pending.press && qam.closing.is_none());
+    assert_eq!(qam.active_focus().current, Some(key.id(QamManualRow::AskDiscard, None)));
+    assert_eq!(qam.section, Section::System);
+    assert!(std::mem::take(&mut qam.pending).recording_back);
+    qam.input(&[(Press::B, false)], 1.4);
+    assert!(qam.closing.is_some(), "fresh Back after legitimate recording dismissal closes QAM");
+}
+#[test]
+fn w24_qam_manual_row_synthetic_pad_touch_and_long_caption() {
+    crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+        assert_eq!(manual_text(ManualText::Save), "保存录制");
+        assert_eq!(manual_text(ManualText::Discard), "丢弃录制");
+        assert!(manual_text(ManualText::Confirm).contains("无法撤销"));
+    });
+    crate::builtin::with_language(i18n::Lang::English, || {
+        assert_eq!(manual_text(ManualText::Save), "Save recording");
+        assert_eq!(manual_text(ManualText::Discard), "Discard recording");
+    });
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let bounds = Rect::from_min_size(pos2(0.0,0.0), vec2(800.0,600.0));
+    let theme = Theme::daylight();
+    let key = w24_manual_fixture(123);
+    let mut state = QamManualUi::default();
+    state.observe(Some(key.clone()),true,1.0);
+    let mut focus = Focus::default();
+    focus.current = Some(key.id(QamManualRow::Save,None));
+    let frame = |state: &mut QamManualUi, focus: &mut Focus, clip: Rect, press: bool, events: Vec<egui::Event>| {
+        let mut result = false;
+        let mut out = ctx.run_ui(egui::RawInput { events, focused:true, screen_rect:Some(bounds), ..Default::default() }, |root| {
+            let child = clipped_child(root, bounds, bounds);
+            focus.begin(&child,None,press);
+            let mut rows = DrawerRows {
+                ui:&child, theme:&theme, focus, clip, span:Rangef::new(40.0,460.0),
+                y:30.0, s:1.0, active:true, place:Place::Page, open_style:true,
+            };
+            result = draw_manual_recording_row(&mut rows,state,QamManualRow::Save,icons::DOWNLOAD,
+                "Save recording",true,false,1.0);
+            let _ = rows.focus.end(&[],qa_id("test-fallback"));
+            for label in ["Save this stopped recording after returning to the original game",
+                "保存已停止的手动录制，只保存当前游戏原有录制，不删除其他录像"] {
+                let (_,_,galley) = manual_caption_size(rows.ui.painter(),200.0,1.0,label);
+                assert!(galley.size().y > 17.0, "long caption must wrap rather than clip");
+            }
+        });
+        out.textures_delta.clear();
+        result
+    };
+    let clipped = Rect::from_min_max(pos2(0.0,0.0), pos2(800.0,53.0));
+    assert!(!frame(&mut state,&mut focus,clipped,true,vec![]));
+    assert!(!frame(&mut state,&mut focus,bounds,true,vec![]), "revealed row needs fresh focus/edge");
+    assert!(!frame(&mut state,&mut focus,bounds,false,vec![]));
+    assert!(frame(&mut state,&mut focus,bounds,true,vec![]));
+    let pos = pos2(100.0,54.0);
+    let pointer = |pressed| egui::Event::PointerButton { pos, button:egui::PointerButton::Primary,
+        pressed, modifiers:egui::Modifiers::NONE };
+    assert!(!frame(&mut state,&mut focus,bounds,false,vec![egui::Event::PointerMoved(pos),pointer(true)]));
+    state.observe(Some(w24_manual_fixture(124)),true,1.1);
+    assert!(!frame(&mut state,&mut focus,bounds,false,vec![pointer(false)]), "old ticket release cannot spend new ticket");
+    assert!(!frame(&mut state,&mut focus,bounds,false,vec![]));
+    assert!(!frame(&mut state,&mut focus,bounds,false,vec![egui::Event::PointerMoved(pos),pointer(true)]));
+    assert!(frame(&mut state,&mut focus,bounds,false,vec![pointer(false)]), "fresh same-ticket touch");
+    state.spent = true;
+    assert!(!frame(&mut state,&mut focus,bounds,true,vec![]));
 }
 
 #[cfg(test)]
