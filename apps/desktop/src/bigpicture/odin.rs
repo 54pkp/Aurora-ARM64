@@ -1847,10 +1847,7 @@ impl Drawer {
                 }
             }
             let s = bp.compute_scale(ui.ctx(), screen, view_multiplier);
-            // The native layout uses this actual scale. Consumption occurs
-            // only after its real QAM/Guide painter is done in this same pass.
             let view = root.settings.cached_view_scale_preference(app.prefs.bigpicture_scale);
-            qa_state::record_render_readback(ui.ctx(), merged_scale_pct, view, s, s);
             let t = app.prefs.theme.clone();
             let mut frame = Frame {
                 app,
@@ -1876,16 +1873,25 @@ impl Drawer {
                     self.switched_window_revision = Some(revision);
                 }
                 if qa_labels.is_some() && bp.menu.is_some() {
+                    qa_state::record_render_readback(ui.ctx(), merged_scale_pct, view, s, s);
                     qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Guide, bp, &frame.app.state, ui.ctx());
                 }
             }
+            let mut qam_footer = None;
             if bp.quick_access.is_some() {
                 let qa_labels = (bp.playback != Playback::Idle && qa_qam_frontmost(bp, self.keyboard_focus))
                     .then(|| qa_state::LayerLabels::begin(ui.ctx(), bp)).flatten();
-                quick_access::show(bp, ui, &mut frame, screen);
-                // Navigation may have closed the QAM or opened a Pages surface.
+                let paint = quick_access::show_with_native_paint(bp, ui, &mut frame, screen);
+                qam_footer = paint.and_then(|paint| paint.footer_for(ui.ctx()));
+                // A retired, covered or replaced drawer cannot publish the
+                // previous tab's witness or infer its page scale from picture s.
                 if qa_labels.is_some() && qa_qam_frontmost(bp, self.keyboard_focus) {
-                    qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Qam, bp, &app.state, ui.ctx());
+                    if let Some(paint) = paint.filter(|paint| paint.can_publish(ui.ctx(), bp)) {
+                        qa_state::record_render_readback(
+                            ui.ctx(), paint.text_scale_pct, view, paint.picture_scale, paint.control_scale,
+                        );
+                    }
+                    qa_candidate = qa_state::drawer_frame(qa_state::DrawerView::Qam, bp, &frame.app.state, ui.ctx());
                 }
                 drop(qa_labels);
             }
@@ -1926,6 +1932,7 @@ impl Drawer {
                     paint_ingame_footer_hint_strip(
                         ui, screen, s, bp.device == Device::Keyboard,
                         bp.menu.is_none() && bp.quick_access.is_some(), overlay_status.as_deref(),
+                        qam_footer,
                     )
                 };
                 let same_slider = root.level_hud.same_target_slider_visible(ui.ctx(),
@@ -1936,7 +1943,9 @@ impl Drawer {
                     hud_now, merged_rm, hidden, bp.is_steam_skin());
                 if app.overlay.ingame.is_none() && !app.toasts.is_empty() {
                     let notices: Vec<_> = visible_notices(&app.toasts, notice_now, direct_scanout_toast_suppressed()).collect();
-                    let footer = footer.max(56.0);
+                    // The current QAM paint witness reserves exactly its own
+                    // footer strip; no legacy 56px minimum on this path.
+                    let footer = if bp.menu.is_none() && qam_footer.is_some() { footer } else { footer.max(56.0) };
                     paint_ingame_toasts_scoped(ui, screen, &notices, &app.prefs.theme,
                         app.prefs.hide_chat_previews, footer, corner, occupied, critical_rect, steam, merged_rm);
                 }
@@ -3734,16 +3743,28 @@ fn paint_ingame_footer_hint_strip(
     keyboard_mode: bool,
     qam: bool,
     overlay_status: Option<&str>,
+    native_qam: Option<(Rect, f32)>,
 ) -> f32 {
-    let strip_h = (34.0 * s).clamp(28.0, 42.0);
-    if screen.height() < strip_h * 4.0 || screen.width() < 240.0 {
-        return 0.0;
-    }
-    let strip = Rect::from_min_max(
-        egui::pos2(screen.left(), screen.bottom() - strip_h),
-        screen.max,
-    );
-    let p = ui.painter();
+    let native = qam.then_some(native_qam).flatten();
+    let (strip, s) = if let Some((strip, scale)) = native {
+        // The matching QAM painter already clipped its panel to strip.top().
+        // Paint the whole reserved strip even where compact hints cannot fit.
+        (strip, scale)
+    } else {
+        let strip_h = (34.0 * s).clamp(28.0, 42.0);
+        if screen.height() < strip_h * 4.0 || screen.width() < 240.0 {
+            return 0.0;
+        }
+        (Rect::from_min_max(egui::pos2(screen.left(), screen.bottom() - strip_h), screen.max), s)
+    };
+    let strip_h = strip.height();
+    let painter;
+    let p = if native.is_some() {
+        painter = ui.painter().with_clip_rect(strip);
+        &painter
+    } else {
+        ui.painter()
+    };
     p.rect_filled(
         strip,
         egui::CornerRadius::ZERO,
@@ -3761,8 +3782,12 @@ fn paint_ingame_footer_hint_strip(
     ];
     let keyboard = keyboard_mode.then(|| ingame_keyboard_footer_hints(qam));
     let hints = keyboard.as_deref().unwrap_or(&pad);
-    let font = ui::widgets::font_medium((12.5 * s).clamp(11.0, 15.0));
-    let badge_font = ui::widgets::font_bold((11.5 * s).clamp(10.0, 14.0));
+    let font_size = |base: f32, low: f32, high: f32| {
+        if native.is_some() { (base * s).min(strip_h * 0.60).max(1.0) }
+        else { (base * s).clamp(low, high) }
+    };
+    let font = ui::widgets::font_medium(font_size(12.5, 11.0, 15.0));
+    let badge_font = ui::widgets::font_bold(font_size(11.5, 10.0, 14.0));
     let mut x = strip.right() - 18.0 * s;
     let cy = strip.center().y;
     for &(glyph, label) in hints.iter().rev() {
@@ -3778,7 +3803,11 @@ fn paint_ingame_footer_hint_strip(
             egui::Color32::from_rgb(0x0e, 0x14, 0x1b),
         );
         let badge_w = (glyph_galley.size().x + 12.0 * s).max(20.0 * s);
-        let badge_h = (20.0 * s).clamp(16.0, 24.0);
+        let badge_h = if native.is_some() {
+            (20.0 * s).min(strip_h * 0.70)
+        } else {
+            (20.0 * s).clamp(16.0, 24.0)
+        };
         let total_w = badge_w + 6.0 * s + label_w;
         if x - total_w < strip.left() + 12.0 * s {
             break;

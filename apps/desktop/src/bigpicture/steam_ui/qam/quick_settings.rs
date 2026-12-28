@@ -8,7 +8,7 @@ use crate::bigpicture::paint;
 
 use super::panel_paint::{self, QamRowIcon};
 use super::rail;
-use super::super::super::focus::{Focus, Place};
+use super::super::super::focus::{Dir, Focus, Place};
 use super::super::super::steam_skin_panels::{self, SteamSkinPalette};
 use super::super::primitives;
 
@@ -442,6 +442,239 @@ fn drag_contact(
     if pressed { mouse_start.filter(|pos| target.contains(*pos)).map(|_| QamContact::Mouse) } else { prior }
 }
 
+
+const QUICK_ROWS: [&str; 8] = [
+    "brightness", "volume", "microphone", "system-airplane", "system-wifi",
+    "system-bluetooth", "night-mode", "auto-scale-ui",
+];
+
+#[derive(Clone, Copy)]
+struct QuickRow {
+    id: Id,
+    rect: Rect,
+    enabled: bool,
+}
+
+struct QuickRowsLayout {
+    headers: [Rect; 4],
+    rows: [Option<QuickRow>; 8],
+    end: f32,
+}
+
+impl QuickRowsLayout {
+    fn new(
+        pane: Rect, span: egui::Rangef, mut y: f32, s: f32,
+        model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability,
+    ) -> Self {
+        let enabled = [
+            model.brightness_pct.is_some(), model.volume_pct.is_some(), model.microphone_pct.is_some(),
+            model.airplane_mode.is_some() && availability.airplane_disabled.is_none(),
+            model.wifi_enabled.is_some() && availability.wifi_disabled.is_none(),
+            model.bluetooth_enabled.is_some() && availability.bluetooth_disabled.is_none(),
+            true, model.auto_scale_ui.is_some() && availability.auto_scale_disabled.is_none(),
+        ];
+        let mut headers = [Rect::NOTHING; 4];
+        let mut rows = [None; 8];
+        for (section, range) in [0..1, 1..3, 3..7, 7..8].into_iter().enumerate() {
+            let header = Rect::from_min_max(
+                egui::pos2(span.min, y),
+                egui::pos2(span.max, y + panel_paint::SECTION_HEADER_HEIGHT_CSS * s),
+            );
+            headers[section] = header;
+            y = header.bottom() + panel_paint::SECTION_HEADER_GAP_CSS * s;
+            for index in range {
+                if index == 2 && model.microphone_pct.is_none() { continue; }
+                let height = if index < 3 { panel_paint::SLIDER_ROW_HEIGHT_CSS }
+                    else { panel_paint::TOGGLE_ROW_HEIGHT_CSS };
+                let rect = Rect::from_min_max(
+                    egui::pos2(pane.left(), y),
+                    egui::pos2(pane.right(), y + height * s),
+                );
+                rows[index] = Some(QuickRow { id: row_id(QUICK_ROWS[index]), rect, enabled: enabled[index] });
+                y = rect.bottom();
+            }
+            if section != 3 { y += panel_paint::SECTION_GAP_CSS * s; }
+        }
+        Self { headers, rows, end: y }
+    }
+
+    fn neighbor(&self, from: Id, dir: Dir, clip: Rect) -> Option<QuickRow> {
+        let index = self.rows.iter().position(|r| r.is_some_and(|r| r.id == from && r.enabled))?;
+        let can_reveal = |row: QuickRow| row.enabled && row.rect.is_positive() && row.rect.is_finite()
+            && row.rect.height() <= clip.height()
+            && row.rect.left() >= clip.left() && row.rect.right() <= clip.right();
+        match dir {
+            Dir::Up => self.rows[..index].iter().rev().flatten().copied().find(|r| can_reveal(*r)),
+            Dir::Down => self.rows[index + 1..].iter().flatten().copied().find(|r| can_reveal(*r)),
+            _ => None,
+        }
+    }
+
+    fn enabled_mask(&self) -> u8 {
+        self.rows.iter().enumerate().fold(0, |mask, (i, row)|
+            mask | if row.is_some_and(|r| r.enabled) { 1 << i } else { 0 })
+    }
+}
+
+/// A one-shot, viewport-local geometry offer, never a focus or write grant.
+/// The outer Quick Settings scroller owns movement and converts no coordinates
+/// on consume: the returned rect is already relative to the scroll origin.
+#[derive(Clone, Copy)]
+struct RowRevealPass {
+    pass: u64,
+    scroll_pos: f32,
+    manual: bool,
+    offer: Option<(Id, Rect)>,
+    settled: bool,
+}
+
+fn row_reveal_key(ctx: &egui::Context, kind: &'static str) -> Id {
+    Id::new(("w21-quick-settings-row-reveal", ctx.viewport_id(), kind))
+}
+
+pub(crate) fn begin_row_reveal_pass(ctx: &egui::Context, scroll_pos: f32, manual: bool) {
+    let key = row_reveal_key(ctx, "pass");
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(key, RowRevealPass {
+        pass, scroll_pos, manual, offer: None, settled: false,
+    }));
+}
+
+pub(crate) fn take_row_reveal(ctx: &egui::Context) -> Option<(Id, Rect)> {
+    let key = row_reveal_key(ctx, "pass");
+    let pass = ctx.cumulative_pass_nr();
+    if ctx.will_discard() { return None; }
+    ctx.data_mut(|d| {
+        let mut current = d.get_temp::<RowRevealPass>(key).filter(|p| p.pass == pass)?;
+        let offer = current.offer.take();
+        d.insert_temp(key, current);
+        offer
+    })
+}
+
+pub(crate) fn row_reveal_focus_committed(ctx: &egui::Context) -> bool {
+    let key = row_reveal_key(ctx, "pass");
+    let pass = ctx.cumulative_pass_nr();
+    !ctx.will_discard() && ctx.data(|d| d.get_temp::<RowRevealPass>(key))
+        .is_some_and(|p| p.pass == pass && p.settled)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RevealScope {
+    owner: QuickSettingsDragScope,
+    tab: Id,
+    body: Id,
+    pane: Rect,
+    clip: Rect,
+    scale_bits: u32,
+    available: u8,
+}
+
+#[derive(Clone, Copy)]
+struct PendingRowReveal {
+    scope: RevealScope,
+    from: Id,
+    target: Id,
+    dir: Dir,
+    frame: u64,
+    expires: f64,
+}
+
+impl PendingRowReveal {
+    fn live(self, frame: u64, now: f64) -> bool {
+        (self.frame == frame || self.frame.checked_add(1) == Some(frame)) && now < self.expires
+    }
+}
+
+/// The rail begins before the body: suppress same-batch A and horizontal
+/// stepping while the one neighbor is moving into view. The body alone can
+/// grant focus after checking today's scope, real order, and full paint rect.
+pub(super) fn observe_reveal_rail(ui: &Ui, tab: Id, active: bool) -> bool {
+    let ctx = ui.ctx();
+    let pass = ctx.cumulative_pass_nr();
+    let frame = ctx.cumulative_frame_nr();
+    let now = ui.input(|i| i.time);
+    let pass_key = row_reveal_key(ctx, "rail");
+    let pending_key = row_reveal_key(ctx, "pending");
+    ctx.data_mut(|d| {
+        d.insert_temp(pass_key, (pass, tab, active));
+        let current = d.get_temp::<PendingRowReveal>(pending_key)
+            .is_some_and(|r| active && r.scope.tab == tab && r.live(frame, now));
+        if !current { d.remove::<PendingRowReveal>(pending_key); }
+        current
+    })
+}
+
+struct FocusReveal {
+    from: Id,
+    target: Id,
+    ready: bool,
+    delayed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_row_reveal(
+    ui: &Ui, focus: &mut Focus, layout: &QuickRowsLayout, owner: Option<QuickSettingsDragScope>,
+    place: Place, pane: Rect, viewport: Rect, clip: Rect, scale: f32,
+) -> Option<FocusReveal> {
+    let ctx = ui.ctx();
+    let viewport_pass = ctx.cumulative_pass_nr();
+    let frame = ctx.cumulative_frame_nr();
+    let pass_key = row_reveal_key(ctx, "pass");
+    let rail_key = row_reveal_key(ctx, "rail");
+    let pending_key = row_reveal_key(ctx, "pending");
+    let (paint, rail, pending) = ctx.data_mut(|d| {
+        let pending = d.get_temp::<PendingRowReveal>(pending_key);
+        d.remove::<PendingRowReveal>(pending_key);
+        (d.get_temp::<RowRevealPass>(pass_key), d.get_temp::<(u64, Id, bool)>(rail_key), pending)
+    });
+    let mut paint = paint.filter(|p| p.pass == viewport_pass && p.scroll_pos.is_finite())?;
+    let (_, tab, _) = rail.filter(|(pass, _, active)| *pass == viewport_pass && *active)?;
+    let scope = RevealScope {
+        owner: owner?, tab, body: ui.id(), pane, clip, scale_bits: scale.to_bits(),
+        available: layout.enabled_mask(),
+    };
+    let (now, pointer_took_over) = ui.input(|i| {
+        let p = &i.pointer;
+        let moved = p.delta().length_sq() > 1.0 && p.interact_pos().is_some_and(|pos| clip.contains(pos));
+        let contact = (p.any_down() || p.any_pressed() || p.any_released())
+            && [p.press_origin(), p.interact_pos()].into_iter().flatten().any(|pos| clip.contains(pos));
+        (i.time, moved || contact)
+    });
+    if place != Place::Page || !clip.is_positive() || !clip.is_finite()
+        || paint.manual || pointer_took_over || ctx.will_discard()
+    {
+        return None;
+    }
+    let dir = focus.last_dir;
+    if matches!(dir, Some(Dir::Left | Dir::Right)) { return None; }
+    let previous = pending.filter(|p| p.scope == scope && p.live(frame, now));
+    if pending.is_some() && previous.is_none() { return None; }
+    let (from, direction) = if let Some(previous) = previous {
+        (previous.from, dir.unwrap_or(previous.dir))
+    } else {
+        let (from, Place::Page) = focus.direction_source()? else { return None; };
+        (from, dir?)
+    };
+    let target = layout.neighbor(from, direction, clip)?;
+    let same_move = previous.filter(|p| p.dir == direction && p.target == target.id);
+    let ready = clip.contains_rect(target.rect);
+    if !ready {
+        // Translate only vertical terms: the scroller reads content-space y.
+        let rect = target.rect.translate(egui::vec2(0.0, paint.scroll_pos - viewport.top()));
+        if !rect.is_finite() || rect.top() < 0.0 { return None; }
+        paint.offer = Some((target.id, rect));
+        ctx.data_mut(|d| {
+            d.insert_temp(pass_key, paint);
+            d.insert_temp(pending_key, PendingRowReveal {
+                scope, from, target: target.id, dir: direction, frame,
+                expires: same_move.map_or(now + 1.5, |p| p.expires),
+            });
+        });
+    }
+    Some(FocusReveal { from, target: target.id, ready, delayed: same_move.is_some() })
+}
+
 /// Render the canonical 4-section SteamOS Quick Settings controls using the single
 /// shared [`panel_paint`] geometry (`1.42×` calibrated scale, `42.5 CSS px` toggles,
 /// `44 CSS px` sliders, whole-row bottom-clip guard). Returns `(next_y, intent)`.
@@ -523,21 +756,26 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         Rect::NOTHING
     };
     let ui_clip = ui.clip_rect();
-    // The row clip policy can deliberately paint a fragment on very short
-    // viewports or during a transition. That is never an input owner.
-    let row_can_interact = |row: Rect| clip.is_positive() && clip.expand(0.5).contains_rect(row);
-    let mut y = start_y;
+    let layout = QuickRowsLayout::new(content_pane, span, start_y, s, model, availability);
+    let drag_scope = drag.scope.filter(|_| active && !ui.ctx().will_discard());
+    let nav = prepare_row_reveal(ui, focus, &layout, drag_scope, place, content_pane, viewport, clip, s);
+    if let Some(nav) = &nav {
+        // Discard the rail's tentative jump to the next already-visible item.
+        // An offscreen target does not enter the hit list or receive focus.
+        focus.current = (!nav.ready).then_some(nav.from);
+        focus.by_pointer = false;
+        focus.moved = false;
+        let _ = focus.take_press();
+    }
+    let landing = nav.as_ref().filter(|nav| nav.ready).map(|nav| nav.target);
+    let step_delta = if nav.is_some() { 0 } else { step_delta };
     let mut intent = None;
 
-    let section = |y: &mut f32, title: &str| {
-        let r = Rect::from_min_max(
-            egui::pos2(span.min, *y),
-            egui::pos2(span.max, *y + panel_paint::SECTION_HEADER_HEIGHT_CSS * s),
-        );
+    let section = |index: usize, title: &str| {
+        let r = layout.headers[index];
         if let Some(vis) = rail::visible_whole_row(r, viewport, ui_clip, allow_partial_bottom) {
             panel_paint::paint_qam_section_header(&ui.painter().with_clip_rect(vis), r, title, s);
         }
-        *y = r.bottom() + panel_paint::SECTION_HEADER_GAP_CSS * s;
     };
 
     // Keep a primary gesture bound to the one real rail where it began.
@@ -553,7 +791,6 @@ pub(crate) fn draw_scoped_quick_settings_sections(
             i.pointer.interact_pos(),
         )
     });
-    let drag_scope = drag.scope.filter(|_| active && !ui.ctx().will_discard());
     let mut may_continue = ui.ctx().data_mut(|data| {
         let previous = data.get_temp::<QamLevelDrag>(drag_key);
         data.remove::<QamLevelDrag>(drag_key);
@@ -564,25 +801,22 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     });
     let mut drag_owner = None;
 
-    let mut draw_slider = |y: &mut f32,
+    let mut draw_slider = |index: usize,
                        focus: &mut Focus,
-                       key: &'static str,
                        icon: QamRowIcon,
                        pct: Option<u8>,
                        min_pct: u8,
                        writable: bool,
                        endpoint: Option<u64>|
      -> Option<u8> {
-        let rect = Rect::from_min_max(
-            egui::pos2(content_pane.left(), *y),
-            egui::pos2(content_pane.right(), *y + panel_paint::SLIDER_ROW_HEIGHT_CSS * s),
-        );
-        *y = rect.bottom();
-        // Geometry/visibility admits registration, not just painting. A clipped
-        // row must not steal A, create navigation geometry, or play a focus cue.
+        let QuickRow { id, rect, enabled } = layout.rows[index]?;
+        let key = QUICK_ROWS[index];
+        // Partial paint is still permitted during scrolling; it is never an
+        // input surface. This is the same real rect used to choose a neighbor.
         let visible = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom)?;
-        let interactive = pct.is_some() && row_can_interact(rect) && visible.intersect(clip).is_positive();
-        let id = row_id(key);
+        let interactive = active && enabled && pct.is_some()
+            && visible.contains_rect(rect) && clip.contains_rect(rect);
+        if interactive && landing == Some(id) { focus.redirect_direction(id); }
         // Known read-only levels retain their reading location, not step/write.
         // Unknown levels register neither focus nor a fabricated value.
         if interactive && writable {
@@ -633,7 +867,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         }
         let inside = whole && ui.rect_contains_pointer(target);
         let prior = may_continue.take_if(|p| p.row == id).filter(|ticket| {
-            Some(ticket.endpoint) == endpoint && ticket.target == target && whole
+            Some(ticket.endpoint) == endpoint && ticket.target == target && whole && writable
         });
         let contact = ui.input(|i| drag_contact(&i.events, prior.map(|p| p.contact), pointer_pressed, target));
         let response = hit.as_ref().and_then(|h| h.response.as_ref());
@@ -667,30 +901,29 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         (next != pct).then_some(next)
     };
 
-    let draw_toggle = |y: &mut f32,
+    let draw_toggle = |index: usize,
                        focus: &mut Focus,
-                       key: &'static str,
                        icon: QamRowIcon,
                        label: &str,
                        on: Option<bool>,
                        disabled_reason: Option<&str>|
      -> Option<bool> {
-        let rect = Rect::from_min_max(
-            egui::pos2(content_pane.left(), *y),
-            egui::pos2(content_pane.right(), *y + panel_paint::TOGGLE_ROW_HEIGHT_CSS * s),
-        );
-        *y = rect.bottom();
         // Stable logical row/surface identity, independent of scroll Y and label.
-        let motion_id = ui.id().with(row_id(key));
+        let motion_id = ui.id().with(row_id(QUICK_ROWS[index]));
         let motion_lease = motion_id.with("qam-toggle-observed-owner");
+        let Some(QuickRow { id, rect, enabled }) = layout.rows[index] else {
+            ui.ctx().data_mut(|data| data.remove::<u64>(motion_lease));
+            return None;
+        };
         let Some(visible) = rail::visible_whole_row(rect, viewport, ui_clip, allow_partial_bottom) else {
             ui.ctx().data_mut(|data| data.remove::<u64>(motion_lease));
             return None;
         };
         let reason = disabled_reason.or_else(|| on.is_none().then(|| t!("Unknown")));
-        let interactive = active && reason.is_none() && on.is_some() && row_can_interact(rect)
-            && visible.intersect(clip).is_positive();
-        let hit = interactive.then(|| focus.item(ui, row_id(key), rect, visible.intersect(clip), place));
+        let interactive = active && enabled && reason.is_none() && on.is_some()
+            && visible.contains_rect(rect) && clip.contains_rect(rect);
+        if interactive && landing == Some(id) { focus.redirect_direction(id); }
+        let hit = interactive.then(|| focus.item(ui, id, rect, visible.intersect(clip), place));
         let focused = hit.as_ref().is_some_and(|h| h.focused);
         if focused {
             focus.hide_ring();
@@ -738,11 +971,10 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         else if !model.can_set_brightness { Some(t!("Read-only")) } else { None }
     });
     let heading = reason.map(|why| format!("{} \u{00b7} {why}", t!("Brightness")));
-    section(&mut y, heading.as_deref().unwrap_or(t!("Brightness")));
+    section(0, heading.as_deref().unwrap_or(t!("Brightness")));
     if let Some(next) = draw_slider(
-        &mut y,
+        0,
         focus,
-        "brightness",
         QamRowIcon::BrightnessSun,
         model.brightness_pct,
         5,
@@ -751,22 +983,20 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     ) {
         intent = Some(Intent::SetBrightness(next));
     }
-    y += panel_paint::SECTION_GAP_CSS * s;
 
     // 2. 音频 (音量 + 可选麦克风)
     let audio_heading = model.volume_pct.is_none().then(|| format!(
         "{} · {}: {}", t!("Audio"), t!("Volume"), t!("Unknown"),
     ));
-    section(&mut y, audio_heading.as_deref().unwrap_or(t!("Audio")));
+    section(1, audio_heading.as_deref().unwrap_or(t!("Audio")));
     let vol_icon = if model.volume_muted {
         QamRowIcon::VolumeMuted
     } else {
         QamRowIcon::VolumeSpeaker
     };
     if let Some(next) = draw_slider(
-        &mut y,
+        1,
         focus,
-        "volume",
         vol_icon,
         model.volume_pct,
         0,
@@ -778,9 +1008,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     }
     if let Some(mic_pct) = model.microphone_pct
         && let Some(next) = draw_slider(
-            &mut y,
+            2,
             focus,
-            "microphone",
             QamRowIcon::Microphone,
             Some(mic_pct),
             0,
@@ -794,14 +1023,12 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     if let Some(ticket) = drag_owner {
         ui.ctx().data_mut(|data| data.insert_temp(drag_key, ticket));
     }
-    y += panel_paint::SECTION_GAP_CSS * s;
 
     // 3. 其他 (飞行模式 / Wi-Fi / 蓝牙 / 夜间模式)
-    section(&mut y, t!("Other"));
+    section(2, t!("Other"));
     if let Some(next) = draw_toggle(
-        &mut y,
+        3,
         focus,
-        "system-airplane",
         QamRowIcon::Airplane,
         t!("Airplane mode"),
         model.airplane_mode,
@@ -811,9 +1038,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         intent = Some(Intent::ToggleAirplaneMode(next));
     }
     if let Some(next) = draw_toggle(
-        &mut y,
+        4,
         focus,
-        "system-wifi",
         QamRowIcon::Wifi,
         t!("Wi-Fi"),
         model.wifi_enabled,
@@ -823,9 +1049,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         intent = Some(Intent::ToggleWifi(next));
     }
     if let Some(next) = draw_toggle(
-        &mut y,
+        5,
         focus,
-        "system-bluetooth",
         QamRowIcon::Bluetooth,
         t!("Bluetooth"),
         model.bluetooth_enabled,
@@ -835,9 +1060,8 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         intent = Some(Intent::ToggleBluetooth(next));
     }
     if draw_toggle(
-        &mut y,
+        6,
         focus,
-        "night-mode",
         QamRowIcon::NightMode,
         t!("Night mode"),
         Some(model.night_mode),
@@ -848,14 +1072,12 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     {
         intent = Some(Intent::ToggleNightMode);
     }
-    y += panel_paint::SECTION_GAP_CSS * s;
 
     // 4. 内置屏幕 显示缩放 (自动缩放 UI)
-    section(&mut y, display_scaling_heading());
+    section(3, display_scaling_heading());
     if draw_toggle(
-        &mut y,
+        7,
         focus,
-        "auto-scale-ui",
         QamRowIcon::None,
         t!("Automatically scale UI"),
         model.auto_scale_ui,
@@ -867,7 +1089,21 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         intent = Some(Intent::ToggleAutoScaleUi);
     }
 
-    (y, intent)
+    if let Some(nav) = nav.filter(|nav| nav.ready && nav.delayed)
+        && focus.current == Some(nav.target) && focus.exists(nav.target)
+    {
+        let ctx = ui.ctx();
+        let key = row_reveal_key(ctx, "pass");
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| {
+            if let Some(mut current) = d.get_temp::<RowRevealPass>(key).filter(|p| p.pass == pass) {
+                current.settled = true;
+                d.insert_temp(key, current);
+            }
+        });
+    }
+
+    (layout.end, intent)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -919,6 +1155,162 @@ mod tests {
     use egui::{Pos2, vec2};
 
     use super::*;
+
+
+    struct RevealHarness {
+        ctx: egui::Context,
+        focus: Focus,
+        viewport: Rect,
+        model: QuickSettingsSectionsModel,
+        availability: QuickSettingsAvailability,
+        scale: f32,
+        visit: u64,
+        now: f64,
+        tab: Id,
+    }
+
+    impl RevealHarness {
+        fn new(mic: bool, view_css: f32, width: f32) -> Self {
+            let scale = 1.42 * 1.30;
+            Self {
+                ctx: egui::Context::default(),
+                focus: Focus::default(),
+                viewport: Rect::from_min_size(egui::pos2(300.0, 100.0), vec2(width, view_css * scale)),
+                model: QuickSettingsSectionsModel {
+                    brightness_pct: Some(48), can_set_brightness: true,
+                    volume_pct: Some(52), volume_muted: false, can_set_volume: true,
+                    microphone_pct: mic.then_some(41), airplane_mode: Some(false),
+                    wifi_enabled: Some(false), bluetooth_enabled: Some(false), night_mode: false, auto_scale_ui: Some(false),
+                },
+                availability: QuickSettingsAvailability {
+                    airplane_disabled: Some("Unavailable"), wifi_disabled: Some("Unavailable"),
+                    bluetooth_disabled: Some("Unavailable"), auto_scale_disabled: Some("Read-only"),
+                    ..Default::default()
+                },
+                scale, visit: 1, now: 2.0, tab: Id::new("w21-quick-settings-test-tab"),
+            }
+        }
+
+        fn frame(
+            &mut self, scroll_css: f32, dir: Option<Dir>, pressed: bool, manual: bool,
+        ) -> (Option<(Id, Rect)>, bool, Option<QuickSettingsSectionIntent>) {
+            let ctx = self.ctx.clone();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            let view = self.viewport;
+            let pos = scroll_css * self.scale;
+            self.now += 0.025;
+            let mut result = (None, false, None);
+            ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(self.now),
+                ..Default::default() }, |ui| {
+                let frame = rail::begin_focus(ui, &mut self.focus, rail::RailInput {
+                    preferred_entry: &[], visible_tabs: &[self.tab], active_tab: self.tab,
+                    decky_subpage: false, dir, pressed, active: true,
+                });
+                begin_row_reveal_pass(&ctx, pos, manual);
+                let scope = QuickSettingsDragScope {
+                    account: 1, login: 2, launch_epoch: 3, game: Some(4), launch_revision: 5,
+                    drawer: 6, visit: self.visit, page_visit: 7, configure: Some(8),
+                    viewport: ctx.viewport_id(), pixels_per_point: ctx.pixels_per_point().to_bits(), bounds: view,
+                };
+                let (_, intent) = draw_scoped_quick_settings_sections(
+                    ui, &mut self.focus, frame.step.0, frame.step.1, view, view, view.top() - pos,
+                    self.scale, true, pos > 0.5, Place::Page, &self.model, self.availability,
+                    QuickSettingsDragTargets { scope: Some(scope), ..Default::default() },
+                );
+                // A later native Mixer row appears in the old registration
+                // list. The logical Quick Settings neighbor must win instead.
+                let mixer = Id::new("w21-test-mixer");
+                self.focus.item(ui, mixer, Rect::from_min_size(view.min, vec2(1.0, 1.0)), view, Place::Page);
+                let offer = take_row_reveal(&ctx);
+                assert!(take_row_reveal(&ctx).is_none(), "one offer per paint pass");
+                if offer.is_none() { self.focus.end(&[], self.tab); }
+                result = (offer, row_reveal_focus_committed(&ctx), intent);
+            }).textures_delta.clear();
+            result
+        }
+    }
+
+    #[test]
+    fn w21_qam_neighbor_130pct_reveals_night_before_mixer_and_returns_to_mic() {
+        let mut h = RevealHarness::new(true, 261.05, 300.0);
+        let mic = row_id("microphone");
+        let night = row_id("night-mode");
+        h.focus.current = Some(mic);
+        assert_eq!(h.frame(0.0, None, false, false), (None, false, None));
+        assert!(h.focus.exists(mic));
+        assert!(!h.focus.exists(night));
+
+        let (offer, settled, intent) = h.frame(0.0, Some(Dir::Down), true, false);
+        let (id, rect) = offer.expect("logical hidden neighbor");
+        assert_eq!((id, settled, intent), (night, false, None));
+        assert_eq!(h.focus.current, Some(mic));
+        assert!(!h.focus.exists(night));
+        assert!((rect.top() / h.scale - 397.5).abs() < 0.01);
+        // A repeated Down and A during physical clipping do not hop an item,
+        // and the absolute row is not incorrectly offered as content-space y.
+        let offer = h.frame(175.0, Some(Dir::Down), true, false);
+        assert_eq!(offer.0.map(|(id, _)| id), Some(night));
+        assert_eq!((offer.1, offer.2), (false, None));
+        assert!((offer.0.unwrap().1.top() - rect.top()).abs() < 0.01);
+        assert!(!h.focus.exists(night));
+
+        assert_eq!(h.frame(185.0, None, true, false), (None, true, None));
+        assert_eq!(h.focus.current, Some(night));
+        assert_eq!(h.frame(185.0, None, true, false).2, Some(QuickSettingsSectionIntent::ToggleNightMode));
+        assert_eq!(h.frame(185.0, Some(Dir::Up), false, false).0.map(|(id, _)| id), Some(mic));
+        assert_eq!(h.frame(0.0, None, false, false), (None, true, None));
+        assert_eq!(h.focus.current, Some(mic));
+    }
+
+    #[test]
+    fn w21_qam_neighbor_no_mic_and_disabled_rows_choose_first_available() {
+        let mut h = RevealHarness::new(false, 261.05, 150.0);
+        h.availability.wifi_disabled = None;
+        let volume = row_id("volume");
+        let wifi = row_id("system-wifi");
+        h.focus.current = Some(volume);
+        h.frame(0.0, None, false, false);
+        assert!(!h.focus.exists(row_id("microphone")));
+        let queued = h.frame(0.0, Some(Dir::Down), true, false);
+        assert_eq!((queued.0.map(|(id, _)| id), queued.1, queued.2), (Some(wifi), false, None));
+        assert_eq!(h.frame(60.0, None, false, false), (None, true, None));
+        assert_eq!(h.focus.current, Some(wifi));
+        assert!(!h.focus.exists(row_id("system-airplane")));
+
+        // An unknown live value cannot be offered as a neighbor just because
+        // the hardware row exists. A known read-only level retains its focus.
+        h.model.volume_pct = None;
+        h.model.wifi_enabled = None;
+        h.model.can_set_brightness = false;
+        let span = egui::Rangef::new(h.viewport.left(), h.viewport.right());
+        let layout = QuickRowsLayout::new(h.viewport, span, h.viewport.top(), h.scale,
+            &h.model, h.availability);
+        assert!(layout.rows[0].is_some_and(|row| row.enabled));
+        assert!(!layout.rows[1].unwrap().enabled && !layout.rows[4].unwrap().enabled);
+        assert_eq!(layout.neighbor(row_id("brightness"), Dir::Down, h.viewport).map(|row| row.id),
+            Some(row_id("night-mode")));
+
+        let narrow = RevealHarness::new(true, 38.0, 150.0);
+        let span = egui::Rangef::new(narrow.viewport.left(), narrow.viewport.right());
+        let layout = QuickRowsLayout::new(narrow.viewport, span, narrow.viewport.top(), narrow.scale,
+            &narrow.model, narrow.availability);
+        assert!(layout.neighbor(row_id("microphone"), Dir::Down, narrow.viewport).is_none());
+    }
+
+    #[test]
+    fn w21_qam_neighbor_manual_scroll_visit_and_tab_retire_unpainted_offer() {
+        for reason in ["manual", "visit", "tab"] {
+            let mut h = RevealHarness::new(true, 261.05, 300.0);
+            let mic = row_id("microphone");
+            h.focus.current = Some(mic);
+            h.frame(0.0, None, false, false);
+            assert!(h.frame(0.0, Some(Dir::Down), true, false).0.is_some());
+            if reason == "visit" { h.visit += 1; }
+            if reason == "tab" { h.tab = Id::new("w21-different-tab"); }
+            assert_eq!(h.frame(185.0, None, false, reason == "manual"), (None, false, None));
+            assert!(!row_reveal_focus_committed(&h.ctx));
+        }
+    }
 
     #[test]
     fn w120_mt39_live_quick_settings_knobs_keep_independent_focus_and_step_geometry() {
