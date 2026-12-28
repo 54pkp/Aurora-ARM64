@@ -19,6 +19,10 @@ impl Owner {
         let id = crate::offline_ui::session_owner(state)?;
         (state.launch_epoch != 0).then_some(Self { id, epoch: state.launch_epoch })
     }
+
+    fn is_current(self, state: &State) -> bool {
+        Self::current(state) == Some(self)
+    }
 }
 
 #[derive(Clone)]
@@ -284,7 +288,8 @@ fn cloud_page_current(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::
 fn local_cloud_control(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context,
     view: Option<&Visit>) -> bool {
     cloud_page_current(bp, f, ctx) && match view {
-        Some(view) => current_policy_view(view, f),
+        Some(visit) => visit.owner.is_current(&f.app.state)
+            && current_policy_view(&visit.view, f),
         // The two device preferences remain real even without a Steam
         // cloud view. An unbound old row must not enter a new account.
         None => crate::offline_ui::cloud_view().is_none()
@@ -306,7 +311,7 @@ fn current_policy_view(view: &CloudRuntimeView, f: &Frame<'_>) -> bool {
 
 fn current(visit: &Visit, f: &Frame<'_>) -> bool {
     let s = &f.app.state;
-    !f.app.demo && Owner::current(s) == Some(visit.owner) && s.online() == visit.online
+    !f.app.demo && visit.owner.is_current(s) && s.online() == visit.online
         && f.app.client.cloud_runtime_view(s.steam_id).is_some_and(|v| v.same_login(&visit.view))
         && OVERVIEW.with_borrow(|slot| slot.as_ref().is_some_and(|(now, _)|
             Arc::ptr_eq(&now.connection, &visit.connection)))
@@ -579,6 +584,23 @@ mod tests {
             Row::Info { value, .. } if value == t!("Reconnect to review")));
         assert!(matches!(game_row(true, true, 41, GameAction::Browse, || act(|_, _, _| {})),
             Row::Button { .. }), "read-only browse remains its own action");
+    }
+
+    #[test]
+    fn w44_cloud_local_policy_rejects_stale_owner_or_epoch_offline() {
+        let mut state = online_state(7, 8);
+        let captured = Owner::current(&state).unwrap();
+        state.apply(&Event::Link(client::Link::Offline));
+        assert!(!state.online());
+        assert!(captured.is_current(&state));
+
+        for (owner, epoch) in [(7, 9), (9, 8)] {
+            let mut replaced = online_state(owner, epoch);
+            replaced.apply(&Event::Link(client::Link::Offline));
+            assert!(!replaced.online());
+            assert!(!captured.is_current(&replaced));
+            assert!(Owner::current(&replaced).unwrap().is_current(&replaced));
+        }
     }
 
     #[test]
