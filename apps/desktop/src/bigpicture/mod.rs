@@ -4543,16 +4543,19 @@ pub(crate) enum GameRecordingPolicy {
     Inherit,
     Disabled,
     RequestBackground,
+    // Appended to preserve the existing serialized preference spellings.
+    RequestManual,
 }
 
 impl GameRecordingPolicy {
-    pub(crate) const OPTIONS: [Self; 3] = [Self::Inherit, Self::Disabled, Self::RequestBackground];
+    pub(crate) const OPTIONS: [Self; 4] = [Self::Inherit, Self::Disabled, Self::RequestManual, Self::RequestBackground];
 
     fn resolve(self, global: RecordingMode) -> RecordingMode {
         match (self, global) {
             (_, RecordingMode::Off) | (Self::Disabled, _) => RecordingMode::Off,
             (Self::Inherit, mode) => mode,
             (Self::RequestBackground, _) => RecordingMode::Background,
+            (Self::RequestManual, _) => RecordingMode::Manual,
         }
     }
 }
@@ -5679,6 +5682,33 @@ fn trigger_save_clip_after_cover_check(app: &mut SteamApp, now: f64, live: bool)
 mod w20_recording_wake_tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn w39_game_recording_policy_old_serialization_and_explicit_manual_keep_master_ceiling() {
+        use GameRecordingPolicy::{Disabled, Inherit, RequestBackground, RequestManual};
+        assert_eq!(GameRecordingPolicy::OPTIONS,[Inherit,Disabled,RequestManual,RequestBackground]);
+        for (policy, wire) in [(Inherit,"Inherit"),(Disabled,"Disabled"),
+            (RequestBackground,"RequestBackground"),(RequestManual,"RequestManual")]
+        {
+            let json=format!("\"{wire}\"");
+            assert_eq!(serde_json::from_str::<GameRecordingPolicy>(&json).unwrap(),policy);
+            assert_eq!(serde_json::to_string(&policy).unwrap(),json);
+            assert_eq!(policy.resolve(RecordingMode::Off),RecordingMode::Off);
+        }
+        let old: GameRecordingPolicies=serde_json::from_str(r#"{"11":"RequestBackground","22":"Disabled"}"#).unwrap();
+        assert_eq!(old.get(&11),Some(&RequestBackground));
+        assert_eq!(old.get(&22),Some(&Disabled));
+        assert_eq!(old.get(&33).copied().unwrap_or_default(),Inherit);
+        for global in [RecordingMode::Manual,RecordingMode::Background] {
+            assert_eq!(Inherit.resolve(global),global);
+            assert_eq!(Disabled.resolve(global),RecordingMode::Off);
+            assert_eq!(RequestManual.resolve(global),RecordingMode::Manual);
+            assert_eq!(RequestBackground.resolve(global),RecordingMode::Background);
+        }
+        assert_eq!(recording_mode_for_policy(RecordingMode::Background,Err("fixture")),RecordingMode::Off);
+        // Preference by itself is not a launch, a sealed receipt or a grant.
+        assert!(!recording_poll_needs_wake(RequestManual.resolve(RecordingMode::Background),false,false,false,false));
+    }
 
     #[test]
     fn w20_recording_wake_off_disabled_and_config_error_do_not_request_idle_ticks() {

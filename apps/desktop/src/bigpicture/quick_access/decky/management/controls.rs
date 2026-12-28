@@ -1,5 +1,5 @@
 use super::super::{
-    error_text,
+    PickerPluginIdentity, error_text,
     inventory::{Inventory, Plugin, displayable, reorder_saved_order},
     paint,
 };
@@ -128,11 +128,77 @@ impl Selection {
     }
 
     pub(super) fn id(self, catalog: &Catalog) -> Option<Id> {
+        self.row_id(catalog.entries(), &catalog.local)
+    }
+
+    pub(super) fn row_id(self, entries: &[Entry], local: &Inventory) -> Option<Id> {
         match self {
-            Self::Loader(i) => catalog.entries().get(i).map(selected_id),
-            Self::Local(i) => catalog.local.plugins.get(i).map(local_id),
+            Self::Loader(i) => entries.get(i).map(selected_id),
+            Self::Local(i) => local.plugins.get(i).map(local_id),
         }
     }
+}
+
+// The installed manifest, not the row position or an egui hash, survives a
+// refresh. Keep the original native source (Loader or local-only) as well.
+pub(super) struct RefreshPlugin {
+    manifest: PickerPluginIdentity,
+    loader: bool,
+}
+
+impl RefreshPlugin {
+    pub(super) fn capture(entries: &[Entry], local: &Inventory, selected: Selection) -> Option<Self> {
+        let name = match selected {
+            Selection::Loader(i) => &entries.get(i)?.name,
+            Selection::Local(i) => &local.plugins.get(i)?.name,
+        };
+        let (current, plugin) = Self::unique_row(entries, local, name)?;
+        (selected == current).then(|| Self {
+            manifest: PickerPluginIdentity::from(plugin),
+            loader: selected.runtime().is_some(),
+        })
+    }
+
+    pub(super) fn resolve(&self, entries: &[Entry], local: &Inventory) -> Option<Selection> {
+        let (current, _) = Self::unique_row(entries, local, &self.manifest.name)?;
+        self.manifest.resolve(local)?;
+        (self.loader == current.runtime().is_some()).then_some(current)
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.manifest.name
+    }
+
+    fn unique_row<'a>(
+        entries: &[Entry], local: &'a Inventory, name: &str,
+    ) -> Option<(Selection, &'a Plugin)> {
+        if !inventory_complete(local) || !displayable(name) {
+            return None;
+        }
+        let mut installed = local.plugins.iter().enumerate().filter(|(_, p)| p.name == name);
+        let (index, plugin) = installed.next()?;
+        let version = plugin.version.as_deref().filter(|v| displayable(v))?;
+        if installed.next().is_some() {
+            return None;
+        }
+        let mut loader = entries.iter().enumerate().filter(|(_, e)| e.name == name);
+        let selection = match loader.next() {
+            None => Selection::Local(index),
+            Some((i, entry)) if loader.next().is_none() && entry.version.as_deref() == Some(version) => {
+                Selection::Loader(i)
+            }
+            Some(_) => return None,
+        };
+        Some((selection, plugin))
+    }
+}
+
+pub(super) fn list_refresh_id() -> Id {
+    qa_id("decky-manage-refresh")
+}
+
+pub(super) fn detail_refresh_id() -> Id {
+    qa_id("decky-manage-detail-refresh")
 }
 
 fn local_id(p: &Plugin) -> Id {
@@ -272,7 +338,7 @@ pub(super) fn list(
             t!("Decky Loader {version}", version = version)
         })
         .unwrap_or_default();
-    let id = qa_id("decky-manage-refresh");
+    let id = list_refresh_id();
     let label = t!("Refresh");
     let refresh = if crate::bigpicture::quick_access::is_steam_skin(rows.ui.ctx()) {
         let y0 = rows.y;
@@ -291,7 +357,7 @@ pub(super) fn list(
         );
         hit.activated
     };
-    if refresh {
+    if rows.active && refresh {
         return Some(Intent::Refresh);
     }
     if show_grants && action_button(rows, qa_id(GRANTS_BTN), icons::GEAR, t!("Saved permissions"), "", false) {
@@ -576,7 +642,8 @@ fn action_button(
         (rows.theme.text, rows.theme.text_dim)
     };
     paint_button_text_with_colors(rows, rect, icon, label, value, ink, val_ink);
-    hit.activated
+    // The input fence must still lay out every row, even if Focus consumed A.
+    rows.active && hit.activated
 }
 
 fn summary(
@@ -630,7 +697,7 @@ fn summary(
         dim_ink,
         (rect.width() - 70. * rows.s).max(0.),
     );
-    hit.activated
+    rows.active && hit.activated
 }
 
 // The tile may elide long strings. Preserve all bounded manifest text in details.
@@ -1017,7 +1084,7 @@ impl Catalog {
         rows.note(t!("Details reflect the last refresh. Refresh to check for changes."));
         if action_button(
             rows,
-            qa_id("decky-manage-detail-refresh"),
+            detail_refresh_id(),
             icons::REFRESH,
             t!("Refresh plugin list"),
             "",
@@ -1230,6 +1297,53 @@ impl Choice {
 
 fn review_focus_live(now: Instant, until: Instant, focus: Option<Id>, cancel: Id, confirm: Id) -> bool {
     now < until && (focus == Some(cancel) || focus == Some(confirm))
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_landing_registers_focus_geometry_without_pointer_or_pad_activation() {
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+    let ctx = egui::Context::default();
+    let mut fonts = egui::FontDefinitions::default();
+    let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+    for font in [w::font(16.0), w::font_medium(16.0), w::font_semibold(16.0)] {
+        fonts.families.insert(font.family, fallback.clone());
+    }
+    ctx.set_fonts(fonts);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+    let viewport = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(420.0, 720.0));
+    let theme = ui::Theme::default();
+    let target = detail_refresh_id();
+    let mut focus = Focus::default();
+    focus.current = Some(target);
+    let mut paint = |active: bool| {
+        let mut activated = false;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+            focus.begin_drawer(ui, None, true, |_| false, false);
+            let mut rows = DrawerRows {
+                ui,
+                theme: &theme,
+                focus: &mut focus,
+                clip: viewport,
+                span: viewport.x_range().shrink(16.0),
+                y: 20.0,
+                s: 1.0,
+                active,
+                place: Place::Page,
+                open_style: true,
+            };
+            activated = action_button(&mut rows, target, icons::REFRESH, "Refresh", "", false);
+            assert!(rows.focus.focused().is_some());
+        });
+        out.textures_delta.clear();
+        (activated, ctx.read_response(target).is_some())
+    };
+    // No clickable/touch rect is registered on the transition despite focus;
+    // A is discarded. A deliberate new A works on the active destination.
+    assert_eq!(paint(false), (false, false));
+    assert_eq!(paint(true), (true, true));
 }
 
 #[cfg(test)]
