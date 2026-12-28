@@ -7668,13 +7668,37 @@ mod ui_w10_rolling_replay_tests{
         assert!(l.admit(30).is_err());
     }
     #[test]
-    fn ui_w13_source_timeline_uses_pts_and_caps_window(){
-        let dir=tempfile::tempdir().unwrap();let l=ledger(dir.path());let now=Instant::now();
-        for i in 0..=320{l.note_source_frame(now,1_000_000+i*100_000_000).unwrap();}
-        assert!(l.admit_at(0,now).is_err());
-        let seven=l.admit_at(7,now).unwrap();assert_eq!((seven.begin,seven.end),(25000,32000));
-        let thirty=l.admit_at(60,now).unwrap();assert_eq!((thirty.begin,thirty.end),(2000,32000));
-        assert!(l.note_source_frame(now,40_000_000_000).is_err());assert!(!l.healthy());
+    fn ui_w13_source_timeline_uses_pts_and_caps_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = ledger(dir.path());
+        // Keep receipt time fixed: only the native PTS advances. Feed close
+        // rows through the real ledger once the source covers each boundary.
+        let now = Instant::now();
+        for i in 0..=320 {
+            l.note_source_frame(now, 1_000_000 + i * 100_000_000).unwrap();
+            if i == 21 {
+                assert_eq!(l.admit_at(7, now).err(), Some("Replay has not closed a segment"));
+                closed(&l, 0, 0, 2_000);
+            } else if i >= 40 && i % 20 == 0 {
+                let end = i * 100;
+                closed(&l, i / 20 - 1, end - 2_000, end);
+            }
+        }
+        assert_eq!(l.admit_at(0, now).err(), Some("Empty replay interval"));
+        let seven = l.admit_at(7, now).unwrap();
+        assert_eq!((seven.begin, seven.end), (25_000, 32_000));
+        assert_eq!(
+            seven.wait_closed().unwrap().iter().map(|s| s.seq).collect::<Vec<_>>(),
+            [12, 13, 14, 15]
+        );
+        let thirty = l.admit_at(60, now).unwrap();
+        assert_eq!((thirty.begin, thirty.end), (2_000, 32_000));
+        assert_eq!(
+            thirty.wait_closed().unwrap().iter().map(|s| s.seq).collect::<Vec<_>>(),
+            (1..16).collect::<Vec<_>>()
+        );
+        assert!(l.note_source_frame(now, 40_000_000_000).is_err());
+        assert!(!l.healthy());
     }
     #[test]
     fn ui_w15_grant_can_only_tighten_even_for_a_late_worker(){
