@@ -1,6 +1,7 @@
 //! Single immutable frame from the authenticated managed game producer.
 //! No output capture, temporary files or secondary consumer.
 use super::PNG_MAGIC;
+use i18n::t;
 use image::ImageEncoder;
 use std::io::{self, Write};
 
@@ -14,17 +15,55 @@ const MAX_HEIGHT: u32 = 2160;
 const MAX_RAW: usize = MAX_WIDTH as usize * MAX_HEIGHT as usize * 4;
 const MAX_PNG: usize = MAX_RAW + 1024 * 1024;
 
-fn frame_len(width: u32, height: u32, stride: u32, format: u32) -> Result<usize, String> {
+// Only these fixed, localized reasons cross the worker/UI boundary. Keep
+// internal IO/image errors private; the underlying producer often returns the
+// same error for revoked, occupied and unavailable state, so do not guess.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GameShotFailure {
+    PermissionExpired,
+    FrameExpired,
+    TimedOut,
+    BusyOrUnavailable,
+    FrameUnavailable,
+    InvalidFormat,
+    EncodingFailed,
+    ReadFailed,
+    AllocationFailed,
+}
+
+impl GameShotFailure {
+    fn message(self) -> String {
+        match self {
+            Self::PermissionExpired => t!("Game screenshot permission missing or expired."),
+            Self::FrameExpired => t!("Game frame is no longer current."),
+            Self::TimedOut => t!("Game screenshot timed out."),
+            Self::BusyOrUnavailable => t!("Game frame unavailable or recording busy."),
+            Self::FrameUnavailable => t!("Game frame unavailable."),
+            Self::InvalidFormat => t!("Unsupported or invalid game frame."),
+            Self::EncodingFailed => t!("Could not encode the game screenshot."),
+            Self::ReadFailed => t!("Could not read the game frame."),
+            Self::AllocationFailed => t!("Not enough memory for the game screenshot."),
+        }.to_owned()
+    }
+
+    fn io_notice(self, _detail: io::Error) -> String {
+        // An IO error may contain a path, descriptor or other private data.
+        // Only the operation's known class is allowed into the toast.
+        self.message()
+    }
+}
+
+fn frame_len(width: u32, height: u32, stride: u32, format: u32) -> Result<usize, GameShotFailure> {
     if !cfg!(target_endian = "little")
         || width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT
         || !matches!(format, XR24 | AR24)
         || width.checked_mul(4) != Some(stride)
     {
-        return Err("Unsupported game frame geometry or format".into());
+        return Err(GameShotFailure::InvalidFormat);
     }
     (stride as usize).checked_mul(height as usize)
         .filter(|&len| len <= MAX_RAW)
-        .ok_or_else(|| "Game frame size exceeds limit".into())
+        .ok_or(GameShotFailure::InvalidFormat)
 }
 
 struct BoundedPng {
@@ -51,16 +90,16 @@ impl Write for BoundedPng {
 
 fn encode_game_png(
     mut raw: Vec<u8>, width: u32, height: u32, stride: u32, format: u32,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, GameShotFailure> {
     if raw.len() != frame_len(width, height, stride, format)? {
-        return Err("Invalid game frame byte count".into());
+        return Err(GameShotFailure::InvalidFormat);
     }
     // XR24's unused byte is not alpha. AR24's nonopaque samples cannot be
     // proven straight-alpha by this producer; fail closed instead of
     // inventing a backdrop or silently misrepresenting translucent pixels.
     for pixel in raw.chunks_exact_mut(4) {
         if format == AR24 && pixel[3] != 255 {
-            return Err("Game frame alpha is not opaque".into());
+            return Err(GameShotFailure::InvalidFormat);
         }
         pixel.swap(0, 2);
         pixel[3] = 255;
@@ -68,9 +107,9 @@ fn encode_game_png(
     let mut out = BoundedPng { bytes: Vec::new(), limit: MAX_PNG };
     image::codecs::png::PngEncoder::new(&mut out)
         .write_image(&raw, width, height, image::ExtendedColorType::Rgba8)
-        .map_err(|_| "Game PNG encoding failed".to_owned())?;
+        .map_err(|_| GameShotFailure::EncodingFailed)?;
     if !out.bytes.starts_with(PNG_MAGIC) {
-        return Err("Invalid game PNG".into());
+        return Err(GameShotFailure::EncodingFailed);
     }
     Ok(out.bytes)
 }
@@ -91,64 +130,66 @@ pub(super) fn capture(
         if client::ingame::parent_screenshot_allowed() && allowed() {
             Ok(())
         } else {
-            Err("Game screenshot authorization expired".to_owned())
+            Err(GameShotFailure::PermissionExpired.message())
         }
     };
     current()?;
     let mut snapshot = open_game_snapshot_frames(scope)
-        .map_err(|_| "Current exclusive game frame unavailable or recording busy".to_owned())?;
+        .map_err(|err| GameShotFailure::BusyOrUnavailable.io_notice(err))?;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         current()?;
         if !snapshot.is_live() {
-            return Err("Current game frame authorization expired".into());
+            return Err(GameShotFailure::FrameExpired.message());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() { return Err("Current game frame timed out".into()); }
+        if remaining.is_zero() { return Err(GameShotFailure::TimedOut.message()); }
         let ready = snapshot.wait_frame(remaining.min(Duration::from_millis(20)))
-            .map_err(|_| "Current exclusive game frame unavailable".to_owned())?;
+            .map_err(|err| GameShotFailure::FrameUnavailable.io_notice(err))?;
         current()?;
-        if !snapshot.is_live() { return Err("Current game frame authorization expired".into()); }
-        if Instant::now() >= deadline { return Err("Current game frame timed out".into()); }
+        if !snapshot.is_live() { return Err(GameShotFailure::FrameExpired.message()); }
+        if Instant::now() >= deadline { return Err(GameShotFailure::TimedOut.message()); }
         if ready { break; }
     }
 
     current()?;
-    if !snapshot.is_live() { return Err("Current game frame authorization expired".into()); }
-    let frame = snapshot.frame().ok_or_else(|| "Current game frame unavailable".to_owned())?;
+    if !snapshot.is_live() { return Err(GameShotFailure::FrameExpired.message()); }
+    let frame = snapshot.frame().ok_or_else(|| GameShotFailure::FrameUnavailable.message())?;
     // Same monotonic timestamp domain as the verified recording input.
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: writable timespec, supported CLOCK_MONOTONIC.
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0
         || now.tv_sec < 0 || !(0..1_000_000_000).contains(&now.tv_nsec)
     {
-        return Err("Game frame clock unavailable".into());
+        return Err(GameShotFailure::FrameUnavailable.message());
     }
     let ns = (now.tv_sec as u64).checked_mul(1_000_000_000)
         .and_then(|s| s.checked_add(now.tv_nsec as u64))
-        .ok_or_else(|| "Game frame clock unavailable".to_owned())?;
+        .ok_or_else(|| GameShotFailure::FrameUnavailable.message())?;
     if !fresh_frame(ns, frame.pts_ns) {
-        return Err("Game frame timestamp is not current".into());
+        return Err(GameShotFailure::FrameExpired.message());
     }
 
-    let bytes = frame_len(frame.width, frame.height, frame.stride, frame.format)?;
+    let bytes = frame_len(frame.width, frame.height, frame.stride, frame.format)
+        .map_err(GameShotFailure::message)?;
     // Existing sealed descriptor validation is retained; verify exact length
     // again before allocating/reading. Borrow the descriptor, never reopen it.
-    if frame.file().metadata().map_err(|_| "Invalid game frame descriptor".to_owned())?.len() != bytes as u64 {
-        return Err("Invalid game frame byte count".into());
+    if frame.file().metadata().map_err(|err| GameShotFailure::InvalidFormat.io_notice(err))?.len() != bytes as u64 {
+        return Err(GameShotFailure::InvalidFormat.message());
     }
     let mut raw = Vec::new();
-    raw.try_reserve_exact(bytes).map_err(|_| "Game frame allocation failed".to_owned())?;
+    raw.try_reserve_exact(bytes).map_err(|_| GameShotFailure::AllocationFailed.message())?;
     raw.resize(bytes, 0);
     current()?;
-    if !snapshot.is_live() { return Err("Current game frame authorization expired".into()); }
+    if !snapshot.is_live() { return Err(GameShotFailure::FrameExpired.message()); }
     frame.file().read_exact_at(&mut raw, 0)
-        .map_err(|_| "Game frame read failed".to_owned())?;
+        .map_err(|err| GameShotFailure::ReadFailed.io_notice(err))?;
     current()?;
-    if !snapshot.is_live() { return Err("Current game frame authorization expired".into()); }
-    let png = encode_game_png(raw, frame.width, frame.height, frame.stride, frame.format)?;
+    if !snapshot.is_live() { return Err(GameShotFailure::FrameExpired.message()); }
+    let png = encode_game_png(raw, frame.width, frame.height, frame.stride, frame.format)
+        .map_err(GameShotFailure::message)?;
     current()?;
-    if !snapshot.is_live() { return Err("Current game frame authorization expired".into()); }
+    if !snapshot.is_live() { return Err(GameShotFailure::FrameExpired.message()); }
     // Dropping cancels before the held frame can send a release. The route
     // revalidates the original request before any eventual publication.
     Ok(png)
@@ -157,6 +198,33 @@ pub(super) fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w50_game_only_failure_notices_use_fixed_localized_classes_and_discard_details() {
+        let cases = [
+            (GameShotFailure::PermissionExpired, t!("Game screenshot permission missing or expired.")),
+            (GameShotFailure::FrameExpired, t!("Game frame is no longer current.")),
+            (GameShotFailure::TimedOut, t!("Game screenshot timed out.")),
+            (GameShotFailure::BusyOrUnavailable, t!("Game frame unavailable or recording busy.")),
+            (GameShotFailure::FrameUnavailable, t!("Game frame unavailable.")),
+            (GameShotFailure::InvalidFormat, t!("Unsupported or invalid game frame.")),
+            (GameShotFailure::EncodingFailed, t!("Could not encode the game screenshot.")),
+            (GameShotFailure::ReadFailed, t!("Could not read the game frame.")),
+            (GameShotFailure::AllocationFailed, t!("Not enough memory for the game screenshot.")),
+        ];
+        let mut messages = std::collections::BTreeSet::new();
+        for (failure, expected) in cases {
+            let detail = io::Error::other("synthetic-private-descriptor /fixture/private/debug");
+            let actual = failure.io_notice(detail);
+            assert_eq!(actual, expected);
+            assert!(!actual.contains("synthetic-private-descriptor"));
+            assert!(!actual.contains("/fixture/private/debug"));
+            assert!(messages.insert(actual), "distinct failure classes must stay distinguishable");
+        }
+        assert_eq!(frame_len(1, 1, 8, XR24), Err(GameShotFailure::InvalidFormat));
+        assert_eq!(encode_game_png(vec![0; 3], 1, 1, 4, XR24), Err(GameShotFailure::InvalidFormat));
+        assert_eq!(encode_game_png(vec![0; 4], 1, 1, 4, AR24), Err(GameShotFailure::InvalidFormat));
+    }
+
     #[test]
     fn w50_game_only_png_preserves_buffer_rows_channels_and_unused_x() {
         let bgra = vec![3,2,1,0, 6,5,4,42, 9,8,7,255, 12,11,10,7];
