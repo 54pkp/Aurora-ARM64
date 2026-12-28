@@ -777,6 +777,51 @@ fn row_key(row: &Row) -> Option<&str> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LauncherDisplayGroup {
+    External,
+    GameLimit,
+    Interface,
+    Night,
+}
+
+impl LauncherDisplayGroup {
+    fn title(self) -> &'static str {
+        match self {
+            Self::External => t!("External display mode"),
+            Self::GameLimit => t!("Games"),
+            Self::Interface => t!("Interface scale"),
+            Self::Night => t!("Night mode"),
+        }
+    }
+}
+
+fn launcher_display_group(row: &Row) -> Option<LauncherDisplayGroup> {
+    use LauncherDisplayGroup::*;
+    match row_key(row)? {
+        "disp-auto-resolution" | "disp-resolution" | "disp-auto-image-scale" => Some(External),
+        "disp-max-game-resolution" => Some(GameLimit),
+        // These store launcher-wide view or text preferences, not a panel mode.
+        "disp-auto-ui-scale" | "disp-acc-text-scale" | "gen-scale" => Some(Interface),
+        "disp-night-use-schedule" | "disp-night-mode" => Some(Night),
+        _ => None,
+    }
+}
+
+fn group_launcher_display_image_scale(rows: &mut [Row]) {
+    // The existing image switch edits the docked output; keep it with the
+    // output-mode pair instead of between the launcher auto and manual scales.
+    // Move the actual Row with its original key, closure and disabled state.
+    let Some(image) = rows.iter().position(|row| row_key(row) == Some("disp-auto-image-scale")) else {
+        return;
+    };
+    if let Some(next_group) = rows[..image].iter().position(|row| {
+        matches!(launcher_display_group(row), Some(LauncherDisplayGroup::GameLimit | LauncherDisplayGroup::Interface))
+    }) {
+        rows[next_group..=image].rotate_right(1);
+    }
+}
+
 fn is_theme(row: &Row) -> bool {
     row_key(row).is_some_and(|key| key.starts_with("theme-"))
 }
@@ -839,6 +884,69 @@ mod tests {
 
     fn keys(rows: &[Row]) -> Vec<&str> {
         rows.iter().filter_map(row_key).collect()
+    }
+
+    #[test]
+    fn w42_display_scopes_preserve_live_row_keys_and_disabled_states() {
+        use LauncherDisplayGroup::*;
+        for editable in [false, true] {
+            let toggle = |key: &str| host::toggle_enabled(key, key, "", false, editable, host::act(|_, _, _| {}));
+            let choice = |key: &str| host::choice(key, key, "", String::new(), !editable, !editable, host::step_act(|_, _, _, _| {}));
+            let mut rows = vec![
+                choice("disp-brightness"),
+                toggle("disp-auto-resolution"),
+                choice("disp-resolution"),
+                choice("disp-max-game-resolution"),
+                toggle("disp-auto-ui-scale"),
+                toggle("disp-auto-image-scale"),
+                choice("disp-acc-text-scale"),
+                choice("gen-scale"),
+                toggle("disp-night-use-schedule"),
+            ];
+            group_launcher_display_image_scale(&mut rows);
+            assert_eq!(keys(&rows), [
+                "disp-brightness", "disp-auto-resolution", "disp-resolution",
+                "disp-auto-image-scale", "disp-max-game-resolution", "disp-auto-ui-scale",
+                "disp-acc-text-scale", "gen-scale", "disp-night-use-schedule",
+            ]);
+            assert_eq!(rows.iter().map(launcher_display_group).collect::<Vec<_>>(), [
+                None, Some(External), Some(External), Some(External), Some(GameLimit),
+                Some(Interface), Some(Interface), Some(Interface), Some(Night),
+            ]);
+            for i in [1, 3] {
+                assert!(matches!(&rows[i], Row::Toggle { enabled, .. } if *enabled == editable));
+            }
+            assert!(matches!(&rows[2], Row::Choice { at_start, at_end, .. }
+                if *at_start == !editable && *at_end == !editable));
+        }
+    }
+
+    #[test]
+    fn w42_display_group_bands_follow_the_active_scale_without_focus_rows() {
+        use LauncherDisplayGroup::*;
+        let mut rows = vec![
+            button("disp-max-game-resolution"), button("disp-auto-ui-scale"),
+            button("disp-acc-text-scale"), button("gen-scale"), button("disp-night-use-schedule"),
+        ];
+        group_launcher_display_image_scale(&mut rows);
+        assert_eq!(keys(&rows).len(), 5);
+        // Without a mode group, the cap still starts its own group.
+        assert_eq!(launcher_display_group(&rows[0]), Some(GameLimit));
+        assert_eq!(launcher_display_group(&rows[1]), Some(Interface));
+        assert!(!rows.iter().any(|row| launcher_display_group(row) == Some(External)));
+        for s in [1.0, 1.42, 1.5] {
+            let x = 438.0;
+            let width = 1100.0;
+            let top = 150.0;
+            let first = settings_paint::section_subheader_rect(egui::pos2(x, top), width, s, true);
+            let next_y = first.bottom() + (64.0 + settings_paint::CARD_GAP) * s;
+            let next = settings_paint::section_subheader_rect(egui::pos2(x, next_y), width, s, false);
+            assert_eq!(first.left(), next.left());
+            assert_eq!(first.right(), next.right());
+            assert!((first.height() - 36.0 * s).abs() < 0.001);
+            assert!((next.top() - next_y - 18.0 * s).abs() < 0.001);
+            assert!(first.bottom() < next.top());
+        }
     }
 
     #[test]
@@ -1937,6 +2045,7 @@ mod row_renderer {
 
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             let mut update_card_remaining: u8 = 0;
+            let mut display_subheader = None;
             let mut audio_voice_header_painted = false;
             let mut audio_general_header_painted = false;
             let mut audio_advanced_header_painted = false;
@@ -2015,15 +2124,20 @@ mod row_renderer {
                         y += height;
                     }
                 }
-                // Calibrated SteamOS Display & Audio section subheaders matching official
-                // `settings.display.default` (`Night mode`) and `settings.audio.default`
-                // (`Audio output` / `Voice` / `General`), without adding focus stops.
-                if calibrated && section == DISPLAY && let Row::Toggle { key, .. } = &row {
-                    match key.as_str() {
-                        "disp-auto-resolution" => paint_calibrated_subheader(&mut y, t!("Built-in display scaling"), index == 0),
-                        "disp-night-use-schedule" => paint_calibrated_subheader(&mut y, t!("Night mode"), index == 0),
-                        _ => {}
-                    }
+                // Scope headings are paint-only. Within the launcher Display list the
+                // existing row clip and scroll extent also contain their full height.
+                if steam_skin && steam_launcher && section == DISPLAY
+                    && let Some(group) = super::launcher_display_group(&row)
+                    && display_subheader != Some(group)
+                {
+                    display_subheader = Some(group);
+                    let r = settings_paint::section_subheader_rect(pos2(x, y), width, row_scale, index == 0);
+                    settings_paint::paint_section_subheader(
+                        &q, r, group.title(),
+                        settings_paint::with_text_scale(w::font_medium(16.0 * row_scale), text),
+                        row_scale,
+                    );
+                    y = r.bottom();
                 }
                 if calibrated && section == AUDIO {
                     if index == 0 {
@@ -4257,6 +4371,7 @@ mod columns {
                 let mut root = rows(bp, f, ui.ctx(), steam_skin, gap2_system);
                 if display_pane {
                     gap4_display_order(&mut root);
+                    super::group_launcher_display_image_scale(&mut root);
                 }
                 root
             };
