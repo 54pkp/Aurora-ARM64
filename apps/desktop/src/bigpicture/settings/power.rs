@@ -121,6 +121,7 @@ fn claim_power_edit_frame(ctx: &egui::Context) -> bool {
 }
 #[derive(Clone)]
 struct ChargeProbeMemo {
+    visit: u64,
     request:Instant, running:bool, observed:Option<(Instant,armada_power::ChargeProbe)>,
 }
 #[derive(Clone)]
@@ -152,29 +153,45 @@ impl ChargeView {
         }
     }
 }
-fn current_charge_view(ctx:&egui::Context)->ChargeView{
-    #[cfg(not(target_os="linux"))]
-    {let _=ctx;ChargeView::Probe(armada_power::ChargeProbe::Unsupported)}
-    #[cfg(target_os="linux")]
-    {
-        let Some(m)=ctx.data(|d|d.get_temp::<ChargeProbeMemo>(cap_key()))else{return ChargeView::Waiting;};
-        match m.observed{
-            None=>ChargeView::Waiting,
-            Some((at,value)) if !m.running && at.elapsed()<CHARGE_CAP_TTL=>ChargeView::Probe(value),
-            Some(_)=>ChargeView::Stale,
+impl ChargeProbeMemo {
+    #[cfg(any(test, target_os = "linux"))]
+    fn view_for(self, visit: u64, now: Instant) -> ChargeView {
+        if self.visit != visit {
+            return ChargeView::Waiting;
+        }
+        match self.observed {
+            None => ChargeView::Waiting,
+            Some((at, value)) if !self.running && now.saturating_duration_since(at) < CHARGE_CAP_TTL => {
+                ChargeView::Probe(value)
+            }
+            Some(_) => ChargeView::Stale,
         }
     }
 }
-fn refresh_charge_probe(f:&Frame,ctx:&egui::Context)->ChargeView{
+
+fn current_charge_view(ctx: &egui::Context, visit: u64) -> ChargeView {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctx, visit);
+        ChargeView::Probe(armada_power::ChargeProbe::Unsupported)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ctx.data(|d| d.get_temp::<ChargeProbeMemo>(cap_key()))
+            .map_or(ChargeView::Waiting, |memo| memo.view_for(visit, Instant::now()))
+    }
+}
+fn refresh_charge_probe(f:&Frame,ctx:&egui::Context,visit:u64)->ChargeView{
     #[cfg(target_os="linux")]
     if !f.app.demo&&!charge_pending(ctx){
         let now=Instant::now();
         let launch=ctx.data_mut(|d|{
-            let old=d.get_temp::<ChargeProbeMemo>(cap_key());
+            // A new Power visit cannot inherit the previous visit's cached capability.
+            let old=d.get_temp::<ChargeProbeMemo>(cap_key()).filter(|m| m.visit == visit);
             let due=old.as_ref().is_none_or(|m|if m.running{
                 now.saturating_duration_since(m.request)>=Duration::from_secs(30)
             }else{m.observed.as_ref().is_none_or(|(at,_)|now.saturating_duration_since(*at)>=CHARGE_CAP_TTL)});
-            if due{d.insert_temp(cap_key(),ChargeProbeMemo{request:now,running:true,observed:old.and_then(|m|m.observed)});}
+            if due{d.insert_temp(cap_key(),ChargeProbeMemo{visit,request:now,running:true,observed:old.and_then(|m|m.observed)});}
             due
         });
         if launch{
@@ -182,8 +199,8 @@ fn refresh_charge_probe(f:&Frame,ctx:&egui::Context)->ChargeView{
             f.app._rt.spawn_blocking(move||{
                 let value=armada_power::probe_charge_capability();
                 ctx.data_mut(|d|{
-                    if d.get_temp::<ChargeProbeMemo>(cap_key()).is_some_and(|m|m.request==now&&m.running){
-                        d.insert_temp(cap_key(),ChargeProbeMemo{request:now,running:false,observed:Some((Instant::now(),value))});
+                    if d.get_temp::<ChargeProbeMemo>(cap_key()).is_some_and(|m|m.visit==visit&&m.request==now&&m.running){
+                        d.insert_temp(cap_key(),ChargeProbeMemo{visit,request:now,running:false,observed:Some((Instant::now(),value))});
                     }
                 });
                 ctx.request_repaint();
@@ -192,7 +209,34 @@ fn refresh_charge_probe(f:&Frame,ctx:&egui::Context)->ChargeView{
         ctx.request_repaint_after(Duration::from_secs(1));
     }
     let _=f;
-    current_charge_view(ctx)
+    current_charge_view(ctx, visit)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ChargeReceiptView {
+    Pending,
+    Expired,
+    Outcome(armada_power::ChargeResult),
+}
+
+// Project only against the currently visible, fresh capability. A previously
+// sampled failure percentage is not the current readback after a refresh.
+fn charge_receipt_view(
+    result: Option<armada_power::ChargeResult>,
+    same_policy: bool,
+    current: Option<(bool, u8)>,
+) -> ChargeReceiptView {
+    use armada_power::ChargeResult::*;
+    let Some(result) = result else { return ChargeReceiptView::Pending };
+    if !same_policy || current.is_some_and(|(same_generation, _)| !same_generation) {
+        return ChargeReceiptView::Expired;
+    }
+    match result {
+        Applied(v) | AlreadyObserved(v) if current != Some((true, v)) => ChargeReceiptView::Expired,
+        Unconfirmed(Some(v)) if current != Some((true, v)) =>
+            ChargeReceiptView::Outcome(Unconfirmed(None)),
+        result => ChargeReceiptView::Outcome(result),
+    }
 }
 
 pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
@@ -348,7 +392,7 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     // Keep the actual Toggle/Slider even while probing, unavailable or stale.
     // The value is the saved preference; only a matching request readback
     // below it may say that this attempt was applied.
-    let charge=refresh_charge_probe(f,ctx);
+    let charge=refresh_charge_probe(f,ctx,visit);
     let pending=charge_pending(ctx);
     let cap=charge.writable().cloned();
     let known = prefs.charge.is_some();
@@ -389,23 +433,22 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     }
     if let Some(j)=charge_journal(ctx){
         use armada_power::ChargeResult::*;
-        let same=known&&j.request.policy==pol&&cap.as_ref().is_some_and(|c|c.generation==j.request.before.generation);
-        let message=match j.result{
-            None=>t!("Charge limit request pending").into(),
-            Some(Applied(v)|AlreadyObserved(v)) if same&&cap.as_ref().is_some_and(|c|c.threshold_pct==v)=>
-                format!("{}: {v}%",if matches!(j.result,Some(Applied(_))){t!("Charge limit applied")}else{t!("Charge limit already observed")}),
-            Some(_) if !known || j.request.policy != pol => t!("Charge limit confirmation expired").into(),
-            Some(Applied(_)|AlreadyObserved(_))=>t!("Charge limit confirmation expired").into(),
-            Some(Stale)=>t!("Charge limit review expired; effect not confirmed").into(),
-            Some(Unconfirmed(Some(v))) if same => format!("{}: {v}%",t!("Charge limit not confirmed; observed")),
-            Some(Unconfirmed(_))=>t!("Charge limit not confirmed").into(),
+        use ChargeReceiptView::*;
+        let current = cap.as_ref().map(|c| (c.generation == j.request.before.generation, c.threshold_pct));
+        let message = match charge_receipt_view(j.result, prefs.charge == Some(j.request.policy), current) {
+            Pending => t!("Charge limit request pending").into(),
+            Expired => t!("Charge limit confirmation expired").into(),
+            Outcome(Applied(v)) => format!("{}: {v}%", t!("Charge limit applied")),
+            Outcome(AlreadyObserved(v)) => format!("{}: {v}%", t!("Charge limit already observed")),
+            Outcome(Stale) => t!("Charge limit review expired; effect not confirmed").into(),
+            Outcome(Unconfirmed(Some(v))) => format!("{}: {v}%", t!("Charge limit not confirmed; observed")),
+            Outcome(Unconfirmed(None)) => t!("Charge limit not confirmed").into(),
         };
         out.push(Row::Info{label:t!("Charge limit request").into(),value:message});
-        if enabled&&retryable_charge(&j, prefs.charge, j.request.ticket){
-            let retry_cap=cap.clone();
+        if let Some(retry_cap) = cap.filter(|c| enabled && retryable_charge(&j, prefs.charge, j.request.ticket, c)) {
             let retry_ticket=j.request.ticket;
             out.push(Row::Button{key:"power-charge-limit-retry".into(),icon:icons::POWER,label:t!("Retry").into(),danger:false,checked:false,
-                act:act(move|bp,f,ctx|charge_edit(bp,f,ctx,visit,retry_cap,pol,pol,true,Some(retry_ticket)))});
+                act:act(move|bp,f,ctx|charge_edit(bp,f,ctx,visit,Some(retry_cap),pol,pol,true,Some(retry_ticket)))});
         }
     }
     if !CHARGE_PREFERENCE_SAVED.load(std::sync::atomic::Ordering::Acquire){
@@ -789,13 +832,20 @@ pub(super) fn save_charge_limit_policy_to_disk(previous:armada_power::ChargeLimi
     CHARGE_PREFERENCE_SAVED.store(result.is_ok(),std::sync::atomic::Ordering::Release);
     result
 }
-fn retryable_charge(j: &ChargeJournal, saved: Option<armada_power::ChargeLimitPolicy>, ticket: u64) -> bool {
-    retryable_charge_receipt(j.request.ticket, j.request.policy, j.result, saved, ticket)
+fn retryable_charge(
+    j: &ChargeJournal,
+    saved: Option<armada_power::ChargeLimitPolicy>,
+    ticket: u64,
+    current: &armada_power::ChargeCapability,
+) -> bool {
+    retryable_charge_receipt(j.request.ticket, j.request.policy, j.result, saved, ticket,
+        current.generation == j.request.before.generation)
 }
 
 fn retryable_charge_receipt(request_ticket: u64, policy: armada_power::ChargeLimitPolicy,
-    result: Option<armada_power::ChargeResult>, saved: Option<armada_power::ChargeLimitPolicy>, ticket: u64) -> bool {
-    ticket == request_ticket && saved == Some(policy)
+    result: Option<armada_power::ChargeResult>, saved: Option<armada_power::ChargeLimitPolicy>,
+    ticket: u64, same_generation: bool) -> bool {
+    same_generation && ticket == request_ticket && saved == Some(policy)
         && result.is_some_and(|r| matches!(r, armada_power::ChargeResult::Stale | armada_power::ChargeResult::Unconfirmed(_)))
 }
 
@@ -806,10 +856,10 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,visit:u64,captured
     // hardware-affecting preference. Background result/visit cannot retarget it.
     let Some(observed) = preference_view_current(bp, ctx, visit) else { return; };
     if observed.charge != Some(before)||charge_pending(ctx)||bp.settings.charge_limit_policy.sanitized()!=before
-        ||current_charge_view(ctx).writable()!=Some(&cap)||f.app.demo{return;}
+        ||current_charge_view(ctx,visit).writable()!=Some(&cap)||f.app.demo{return;}
     let next=next.sanitized();
     if let Some(ticket) = retry_ticket {
-        if !charge_journal(ctx).is_some_and(|j| retryable_charge(&j, observed.charge, ticket)) { return; }
+        if !charge_journal(ctx).is_some_and(|j| retryable_charge(&j, observed.charge, ticket, &cap)) { return; }
     } else if before == next { return; }
     if !claim_power_edit_frame(ctx) { return; }
     if save_charge_limit_policy_to_disk(before,next).is_err(){
@@ -830,9 +880,9 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,visit:u64,captured
         ctx.data_mut(|d|d.remove::<ChargeJournal>(journal_key()));
         ctx.request_repaint();return;
     }
-    spawn_hardware_charge_limit(f,ctx,armada_power::ChargeRequest{ticket,before:cap,policy:next});
+    spawn_hardware_charge_limit(f,ctx,visit,armada_power::ChargeRequest{ticket,before:cap,policy:next});
 }
-pub(super) fn spawn_hardware_charge_limit(f:&Frame,ctx:&egui::Context,request:armada_power::ChargeRequest){
+fn spawn_hardware_charge_limit(f:&Frame,ctx:&egui::Context,visit:u64,request:armada_power::ChargeRequest){
     #[cfg(target_os="linux")]
     {
         use armada_power::{ChargeCapability,ChargeProbe,ChargeResult};
@@ -850,7 +900,7 @@ pub(super) fn spawn_hardware_charge_limit(f:&Frame,ctx:&egui::Context,request:ar
                 let now=Instant::now();
                 match result{
                     ChargeResult::Applied(v)|ChargeResult::AlreadyObserved(v)=>{
-                        d.insert_temp(cap_key(),ChargeProbeMemo{request:now,running:false,observed:Some((now,ChargeProbe::Writable(ChargeCapability{generation:request.before.generation.clone(),threshold_pct:v})))});
+                        d.insert_temp(cap_key(),ChargeProbeMemo{visit,request:now,running:false,observed:Some((now,ChargeProbe::Writable(ChargeCapability{generation:request.before.generation.clone(),threshold_pct:v})))});
                     }
                     _=>d.remove::<ChargeProbeMemo>(cap_key()),
                 }
@@ -859,7 +909,7 @@ pub(super) fn spawn_hardware_charge_limit(f:&Frame,ctx:&egui::Context,request:ar
         });
     }
     #[cfg(not(target_os="linux"))]
-    {let _=(f,ctx,request);}
+    {let _=(f,ctx,visit,request);}
 }
 
 #[cfg(test)]
@@ -886,19 +936,49 @@ mod w16_charge_pref_tests{
         assert_eq!(observed_preference::<ChargeLimitPolicy>(Ok(None)), Some(old));
         assert_eq!(observed_preference::<ChargeLimitPolicy>(Err(ErrorKind::PermissionDenied.into())), None);
         assert_eq!(observed_preference::<ChargeLimitPolicy>(Ok(Some(next))), Some(next));
-        assert!(retryable_charge_receipt(4, next, Some(ChargeResult::Unconfirmed(None)), Some(next), 4));
-        assert!(retryable_charge_receipt(4, next, Some(ChargeResult::Stale), Some(next), 4));
-        assert!(!retryable_charge_receipt(4, next, Some(ChargeResult::Stale), Some(old), 4));
-        assert!(!retryable_charge_receipt(4, next, Some(ChargeResult::Stale), None, 4));
-        assert!(!retryable_charge_receipt(4, next, Some(ChargeResult::Stale), Some(next), 5));
-        assert!(!retryable_charge_receipt(4, next, None, Some(next), 4));
-        assert!(!retryable_charge_receipt(4, next, Some(ChargeResult::Applied(80)), Some(next), 4));
+        assert!(retryable_charge_receipt(4, next, Some(ChargeResult::Unconfirmed(None)), Some(next), 4, true));
+        assert!(retryable_charge_receipt(4, next, Some(ChargeResult::Stale), Some(next), 4, true));
+        assert!(!retryable_charge_receipt(4, next, Some(ChargeResult::Stale), Some(old), 4, true));
+        assert!(!retryable_charge_receipt(4, next, Some(ChargeResult::Stale), None, 4, true));
+        assert!(!retryable_charge_receipt(4, next, Some(ChargeResult::Stale), Some(next), 5, true));
+        assert!(!retryable_charge_receipt(4, next, None, Some(next), 4, true));
+        assert!(!retryable_charge_receipt(4, next, Some(ChargeResult::Applied(80)), Some(next), 4, true));
+        assert!(!retryable_charge_receipt(4, next, Some(ChargeResult::Stale), Some(next), 4, false));
         let ctx = egui::Context::default();
         assert!(claim_power_edit_frame(&ctx));
         assert!(!claim_power_edit_frame(&ctx));
         let sample = Instant::now();
         assert!(battery_health_readback_current(sample, sample + Duration::from_secs(29)));
         assert!(!battery_health_readback_current(sample, sample + Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn w42_charge_receipt_strips_stale_values_and_expires_replaced_device() {
+        use armada_power::ChargeResult::*;
+        use ChargeReceiptView::*;
+
+        assert_eq!(charge_receipt_view(None, true, None), Pending);
+        assert_eq!(charge_receipt_view(Some(Applied(80)), true, Some((true, 80))), Outcome(Applied(80)));
+        assert_eq!(charge_receipt_view(Some(Applied(80)), true, None), Expired);
+        assert_eq!(charge_receipt_view(Some(AlreadyObserved(100)), false, Some((true, 100))), Expired);
+        assert_eq!(charge_receipt_view(Some(Unconfirmed(Some(70))), true, Some((true, 70))),
+            Outcome(Unconfirmed(Some(70))));
+        assert_eq!(charge_receipt_view(Some(Unconfirmed(Some(70))), true, Some((true, 85))),
+            Outcome(Unconfirmed(None)));
+        assert_eq!(charge_receipt_view(Some(Unconfirmed(Some(70))), true, None),
+            Outcome(Unconfirmed(None)));
+        assert_eq!(charge_receipt_view(Some(Unconfirmed(Some(70))), true, Some((false, 70))), Expired);
+    }
+
+    #[test]
+    fn w42_charge_capability_does_not_cross_power_visits_or_expiry() {
+        use armada_power::ChargeProbe::ReadOnly;
+        let at = Instant::now();
+        let memo = ChargeProbeMemo { visit: 7, request: at, running: false, observed: Some((at, ReadOnly(80))) };
+        assert!(matches!(memo.clone().view_for(7, at), ChargeView::Probe(ReadOnly(80))));
+        assert!(matches!(memo.clone().view_for(8, at), ChargeView::Waiting));
+        assert!(matches!(memo.clone().view_for(7, at + CHARGE_CAP_TTL), ChargeView::Stale));
+        assert!(matches!(ChargeProbeMemo { running: true, ..memo }.view_for(7, at), ChargeView::Stale));
     }
 
     #[test]

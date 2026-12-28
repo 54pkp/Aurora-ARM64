@@ -7530,6 +7530,7 @@ mod ui_w10_rolling_replay_tests{
         assert_eq!(short_sealed.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
         assert_eq!(short_sealed[0].end_ms, 3000);
         assert_eq!((short.begin, short.end), (1000, 3100));
+        drop(short);
         let frozen = a.wait_closed().unwrap();
         assert_eq!(frozen.iter().map(|s| s.seq).collect::<Vec<_>>(), [5, 6]);
         assert_eq!(frozen[0].end_ms, 3000);
