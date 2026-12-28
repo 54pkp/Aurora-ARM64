@@ -15,76 +15,42 @@ const FORMAT: &str = "Requires a WebM VP8/VP9 picture and optional Opus/Vorbis s
 const SOURCE: &str = "Requires an official HTTPS Steam CDN startup movie URL";
 type R<T> = Result<T, &'static str>;
 
-pub(super) fn source_url(raw: &str) -> R<reqwest::Url> {
-    if raw.len() > 2048
-        || raw
-            .bytes()
-            .any(|b| b.is_ascii_control() || matches!(b, b'\\' | b' '))
-    {
+const CDN_PREFIXES: [&str; 3] = [
+    "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/",
+    "https://shared.akamai.steamstatic.com/community_assets/images/items/",
+    "https://shared.fastly.steamstatic.com/community_assets/images/items/",
+];
+// Same canonical public identity as model::art::startup_movie_url. CDN
+// migration can only change the recognized prefix, never the item or AppID.
+fn item_key(raw: &str) -> R<&str> {
+    if raw.len() > 2048 {
         return Err(SOURCE);
     }
-    let u = reqwest::Url::parse(raw).map_err(|_| SOURCE)?;
-    let raw_path = raw
-        .split_once("://")
-        .and_then(|(_, a)| a.split_once('/'))
-        .map(|(_, p)| p.split(['?', '#']).next().unwrap_or(""));
-    if raw
-        .split_once("://")
-        .and_then(|(_, a)| a.split('/').next())
-        .is_none_or(|a| a.contains('@'))
-    {
-        return Err(SOURCE);
-    }
-    if raw_path.is_none_or(|p| {
-        p.split('/')
-            .any(|part| part.is_empty() || matches!(part, "." | "..") || part.contains('%'))
-    }) {
-        return Err(SOURCE);
-    }
-    if u.scheme() != "https"
-        || u.port_or_known_default() != Some(443)
-        || u.fragment().is_some()
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || !matches!(
-            u.host_str(),
-            Some(
-                "shared.fastly.steamstatic.com"
-                    | "shared.akamai.steamstatic.com"
-                    | "shared.cloudflare.steamstatic.com"
-                    | "cdn.cloudflare.steamstatic.com"
-                    | "cdn.akamai.steamstatic.com"
-                    | "cdn.fastly.steamstatic.com"
-                    | "cdn.steamstatic.com"
-                    | "steamcdn-a.akamaihd.net"
-            )
-        )
-    {
-        return Err(SOURCE);
-    }
-    let rel = u
-        .path()
-        .strip_prefix("/community_assets/images/items/")
-        .or_else(|| {
-            u.path()
-                .strip_prefix("/steamcommunity/public/images/items/")
-        })
+    let key = CDN_PREFIXES
+        .iter()
+        .find_map(|p| raw.strip_prefix(*p))
         .ok_or(SOURCE)?;
-    let (app, file) = rel.split_once('/').ok_or(SOURCE)?;
-    if !app.bytes().all(|b| b.is_ascii_digit())
-        || app.parse::<u32>().ok().is_none_or(|n| n == 0)
-        || file.len() > 192
-        || !file.to_ascii_lowercase().ends_with(".webm")
-        || file.len() <= 5
-        || file.contains("..")
-        || file.starts_with('.')
-        || !file
+    let (app, file) = key.split_once('/').ok_or(SOURCE)?;
+    let n = app.parse::<u32>().map_err(|_| SOURCE)?;
+    let stem = file.strip_suffix(".webm").ok_or(SOURCE)?;
+    if n == 0
+        || n.to_string() != app
+        || stem.is_empty()
+        || file.len() > 255
+        || !stem
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
         return Err(SOURCE);
     }
-    Ok(u)
+    Ok(key)
+}
+pub(super) fn source_url(raw: &str) -> R<reqwest::Url> {
+    item_key(raw)?;
+    reqwest::Url::parse(raw).map_err(|_| SOURCE)
+}
+fn same_item(raw: &str, expected: &str) -> bool {
+    item_key(raw).is_ok_and(|key| key == expected)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -382,6 +348,8 @@ pub(super) async fn start(sh: Arc<Shared>, raw: String) {
 }
 async fn load(sh: Arc<Shared>, raw: String) -> R<()> {
     let url = source_url(&raw)?;
+    let key = item_key(&raw)?.to_owned();
+    let redirect_key = key.clone();
     if !cfg!(target_os = "linux") {
         return Err("WebM playback requires the native Linux FFmpeg backend");
     }
@@ -389,8 +357,8 @@ async fn load(sh: Arc<Shared>, raw: String) -> R<()> {
         .https_only(true)
         .no_proxy()
         .dns_resolver(Arc::new(super::TrustedSteamCdnDnsResolver))
-        .redirect(reqwest::redirect::Policy::custom(|a| {
-            if a.previous().len() < 3 && source_url(a.url().as_str()).is_ok() {
+        .redirect(reqwest::redirect::Policy::custom(move |a| {
+            if a.previous().len() < 3 && same_item(a.url().as_str(), &redirect_key) {
                 a.follow()
             } else {
                 a.error("Blocked WebM redirect")
@@ -406,7 +374,7 @@ async fn load(sh: Arc<Shared>, raw: String) -> R<()> {
         .await
         .map_err(|_| "WebM HTTPS request failed")?;
     if res.status() != reqwest::StatusCode::OK
-        || source_url(res.url().as_str()).is_err()
+        || !same_item(res.url().as_str(), &key)
         || res
             .remote_addr()
             .is_none_or(|a| !super::is_allowed_trusted_cdn_ip(a.ip()))
@@ -888,6 +856,16 @@ mod tests {
     fn w49_webm_trusted_asset_and_redirect_policy() {
         let u = "https://shared.fastly.steamstatic.com/community_assets/images/items/7/black.webm";
         assert!(crate::Source::steam_webm(u).is_ok());
+        assert!(same_item(
+            &u.replace("shared.fastly", "shared.akamai"),
+            "7/black.webm"
+        ));
+        assert!(!same_item(&u.replace("/7/", "/8/"), "7/black.webm"));
+        assert!(!same_item(
+            &u.replace("black.webm", "other.webm"),
+            "7/black.webm"
+        ));
+        assert!(source_url(&format!("{u}?key=1")).is_err());
         for bad in [
             u.replace("https:", "http:"),
             u.replace(".com/", ".com:8443/"),
