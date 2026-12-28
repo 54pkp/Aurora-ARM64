@@ -1475,7 +1475,7 @@ fn framegen_steam_launch(
     revision: u64,
 ) -> Option<(model::AppId, u64)> {
     match playback {
-        Playback::Steam(app) if app != 0 && playing == Some(app) => Some((app, revision)),
+        Playback::Steam(app) if app != 0 && revision != 0 && playing == Some(app) => Some((app, revision)),
         _ => None,
     }
 }
@@ -1512,8 +1512,8 @@ fn playback_framegen_readout(
     }
 }
 
-/// The same accepted read feeds the QAM rows and in-game HUD. A missing,
-/// replaced, or expired launch cannot borrow either an FPS or a count.
+/// Exact-revision raw snapshot fixture shared by the offline reader tests.
+#[cfg(test)]
 fn current_layer_report(
     snapshot: Option<&mut TelemetrySnapshot>,
     live_launch: Option<(model::AppId, u64)>,
@@ -1914,7 +1914,9 @@ fn collect_linux_drm_topology() -> DisplayTopology {
 }
 
 fn collect_snapshot_blocking(
-    isolated: bool, scope: Option<((model::AppId, u64), std::time::SystemTime)>,
+    isolated: bool,
+    playing: Option<model::AppId>,
+    scope: Option<((model::AppId, u64), std::time::SystemTime)>,
 ) -> TelemetrySnapshot {
     let compositor = detect_compositor_from_env();
     if isolated {
@@ -1946,7 +1948,7 @@ fn collect_snapshot_blocking(
             DirectScanoutStatus::Unavailable
         };
         TelemetrySnapshot {
-            turnip_config: scope.and_then(|((app, _), _)| client::odin_turnip::load(app).ok())
+            turnip_config: playing.and_then(|app| client::odin_turnip::load(app).ok())
                 .map(|settings| settings.config_readout()),
             #[cfg(target_arch = "aarch64")]
             plane_observed_at: None,
@@ -1965,6 +1967,7 @@ fn collect_snapshot_blocking(
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = playing;
         let topology = if virtual_env {
             DisplayTopology::Virtual
         } else {
@@ -2010,6 +2013,23 @@ fn should_probe_planes(
 
 // ---- Lifecycle-managed Panel ----
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct QamFrameGenKey {
+    owner: u64,
+    login_epoch: u64,
+    launch: (model::AppId, u64),
+    viewport: egui::ViewportId,
+    configure: u64,
+    page: u64,
+}
+
+struct QamFrameGenVisit {
+    key: QamFrameGenKey,
+    frame: u64,
+    since: std::time::SystemTime,
+    counter: super::framegen_status::QamCounterWindow,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     lifecycle: Lifecycle,
@@ -2017,6 +2037,8 @@ pub(super) struct Panel {
     profile_readout: Option<(ProfileSource, ReadbackTier)>,
     playing_scope: Option<(Option<model::AppId>, u64)>,
     scope_started: Option<std::time::SystemTime>,
+    framegen_visit: Option<QamFrameGenVisit>,
+    framegen_published: Option<(egui::Context, egui::ViewportId, u64)>,
     wake_epoch: u64,
     snapshot: Option<TelemetrySnapshot>,
     pending: Option<(oneshot::Receiver<TelemetrySnapshot>, JoinHandle<()>)>,
@@ -2027,7 +2049,7 @@ pub(super) struct Panel {
 
 impl Drop for Panel {
     fn drop(&mut self) {
-        self.abort_pending();
+        self.leave();
     }
 }
 
@@ -2038,10 +2060,24 @@ impl Panel {
         }
     }
 
+    fn revoke_framegen_publication(&mut self) {
+        let Some((ctx, viewport, frame)) = self.framegen_published.take() else { return };
+        // The existing HUD reader rejects any other viewport/frame itself.
+        // Clear this pass too when the drawer closes after painting its body.
+        if ctx.viewport_id() == viewport && ctx.cumulative_frame_nr() == frame {
+            super::super::perf_hud_layout::publish_hud_observation(&ctx, None);
+        }
+    }
+
     /// Called when leaving the Performance tab, closing QAM, or losing focus.
-    /// Immediately cancels in-flight work so zero overhead remains when closed.
+    /// Drop the receiver and revoke the readout before any later paint.
     pub(super) fn leave(&mut self) {
         self.abort_pending();
+        self.snapshot = None;
+        self.profile_readout = None;
+        self.last_updated = None;
+        self.framegen_visit = None;
+        self.revoke_framegen_publication();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             self.last_planes_topology = None;
@@ -2051,18 +2087,46 @@ impl Panel {
 
     /// Called on session/account/game change to clear cached telemetry.
     pub(super) fn invalidate(&mut self) {
-        self.abort_pending();
-        self.snapshot = None;
+        self.leave();
         self.profile_history = ProfileReadback::default();
-        self.profile_readout = None;
         self.playing_scope = None;
         self.scope_started = None;
-        self.last_updated = None;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            self.last_planes_topology = None;
+    }
+
+    fn observe_framegen_visit(
+        &mut self, key: Option<QamFrameGenKey>, frame: u64, now: std::time::SystemTime,
+    ) {
+        match (&mut self.framegen_visit, key) {
+            (Some(visit), Some(key)) if visit.key == key
+                && (frame == visit.frame || visit.frame.checked_add(1) == Some(frame)) =>
+            {
+                visit.frame = frame;
+                return;
+            }
+            (None, None) => return,
+            _ => {}
         }
-        self.lifecycle = Lifecycle::Dormant;
+        self.leave();
+        self.framegen_visit = key.map(|key| QamFrameGenVisit {
+            key, frame, since: now, counter: Default::default(),
+        });
+    }
+
+    fn qam_framegen_report(
+        &mut self, now: std::time::SystemTime,
+    ) -> Option<super::framegen_status::LayerReport> {
+        let visit = self.framegen_visit.as_mut()?;
+        let sample = self.snapshot.as_mut().and_then(|snap|
+            snap.framegen.take_qam_readout(visit.key.launch, visit.since, now));
+        let advancing = visit.counter.observe(sample);
+        sample.map(|(_, mut report)| {
+            // Proving an increment is separate from reporting producer FPS
+            // or displaying configuration. Hide an unproved positive total.
+            if !advancing && report.generated_count != Some(0) {
+                report.generated_count = None;
+            }
+            report
+        })
     }
 
     #[cfg(test)]
@@ -2139,6 +2203,8 @@ impl Panel {
             }
             Err(oneshot::error::TryRecvError::Empty) => {}
             Err(oneshot::error::TryRecvError::Closed) => {
+                if let Some(snap) = &mut self.snapshot { snap.framegen.report = None; }
+                if let Some(visit) = &mut self.framegen_visit { visit.counter.observe(None); }
                 self.last_updated = Some(now);
                 self.pending = None;
                 self.lifecycle = Lifecycle::Ready;
@@ -2155,10 +2221,13 @@ impl Panel {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = force_planes;
         let (tx, rx) = oneshot::channel();
-        let scope = self.playing_scope.and_then(|(id, rev)| id.map(|app| (app, rev))).zip(self.scope_started);
+        let playing = self.playing_scope.and_then(|(id, _)| id);
+        let scope = self.framegen_visit.as_ref().map(|visit| (visit.key.launch, visit.since));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut evidence = self.framegen_visit.as_ref().map(|visit| visit.counter).unwrap_or_default();
         let task = frame.app._rt.spawn(async move {
             #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(unused_mut))]
-            let mut snap = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, scope))
+            let mut snap = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, playing, scope))
                 .await
                 .unwrap_or_default();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2166,8 +2235,8 @@ impl Panel {
                 // A new live FG sample can coincide with a presentation-path
                 // change without changing connectors. Do not pair it with
                 // old DRM evidence just because the topology stayed put.
-                let key = scope.map(|(launch, _)| launch);
-                let live_fg = observed_framegen(snap.framegen.measured_for(key, std::time::SystemTime::now()));
+                let live_fg = evidence.observe(scope.and_then(|(launch, since)|
+                    snap.framegen.take_qam_readout(launch, since, std::time::SystemTime::now())));
                 if should_probe_planes(force_planes || live_fg, last_planes_topology.as_ref(), &snap.display.topology) {
                     let virtual_hint = matches!(snap.display.topology, DisplayTopology::Virtual);
                     let probe = crate::odin_sway::drm_probe::probe_live_planes_snapshot(virtual_hint).await;
@@ -2206,8 +2275,35 @@ impl Panel {
             self.invalidate();
             self.wake_epoch = wake;
         }
-        self.observe_playing(f.app.state.playing, f.app.state.playing_revision);
-        self.poll_pending(now);
+        let state = &f.app.state;
+        self.observe_playing(state.playing, state.playing_revision);
+        let ctx = rows.ui.ctx().clone();
+        let active = rows.active && rows.ui.is_visible() && rows.clip.intersect(rows.ui.clip_rect()).is_positive()
+            && bp.active && !bp.chat_input_blocked && super::super::handoff::focused(&ctx)
+            && !f.app.exiting && !ctx.will_discard();
+        let playback = bp.playback;
+        let diagnostic_allowed = !demo && !isolated;
+        let live_launch = framegen_steam_launch(playback, state.playing, state.playing_revision)
+            .filter(|_| diagnostic_allowed);
+        let wall = std::time::SystemTime::now();
+        let native = bp.in_game_normal_play();
+        // A playing mirror is only a candidate, never a foreground receipt.
+        // Require the focused native QAM's Configure and a matching producer
+        // revision stamped after this visit before displaying runtime values.
+        let visit = (active && native && super::native_qam_uncovered(bp, &ctx)
+            && state.phase == client::state::Phase::LoggedIn
+            && state.steam_id != 0 && state.launch_epoch != 0 && state.launching.is_none())
+            .then(|| live_launch.zip(super::super::qam_visible_configure_generation(&ctx, true))).flatten()
+            .map(|(launch, configure)| QamFrameGenKey {
+                owner: state.steam_id, login_epoch: state.launch_epoch, launch,
+                viewport: ctx.viewport_id(), configure, page: bp.page_focus_epoch,
+            });
+        if active {
+            self.observe_framegen_visit(visit, ctx.cumulative_frame_nr(), wall);
+            self.poll_pending(now);
+        } else {
+            self.leave();
+        }
         if demo {
             if self.snapshot.is_none() {
                 self.snapshot = Some(TelemetrySnapshot {
@@ -2216,15 +2312,11 @@ impl Panel {
                 });
             }
             self.lifecycle = Lifecycle::Ready;
-        } else if rows.active && self.should_start_refresh(now, demo, isolated) {
-            self.start_refresh(f, rows.ui.ctx().clone(), isolated, false);
+        } else if active && self.should_start_refresh(now, demo, isolated) {
+            self.start_refresh(f, ctx.clone(), isolated, false);
         }
 
-        let playback = bp.playback;
-        let diagnostic_allowed = !demo && !isolated;
-        let live_launch = framegen_steam_launch(playback, f.app.state.playing, f.app.state.playing_revision)
-            .filter(|_| diagnostic_allowed);
-        let report = current_layer_report(self.snapshot.as_mut(), live_launch, std::time::SystemTime::now());
+        let report = self.qam_framegen_report(std::time::SystemTime::now());
         let mut view = self.snapshot.clone().unwrap_or_else(|| TelemetrySnapshot {
             compositor: detect_compositor_from_env(),
             ..Default::default()
@@ -2299,15 +2391,19 @@ impl Panel {
                 sampled_at: self.last_updated,
             },
         ));
-        if rows.active {
+        {
             use super::super::perf_hud_layout::{publish_hud_observation, HudObservation};
             let direct = view.scanout.observed_panel_direct();
-            let sample = live_launch.filter(|_| self.snapshot.is_some())
-                .map(|launch| HudObservation { launch, native_mfps: report.and_then(|r| r.native_mfps),
-                    output_mfps: report.and_then(|r| r.output_mfps),
-                    generated: report.and_then(|r| r.generated_count), direct,
-                    upscale: report.map(|r| r.upscale()).unwrap_or_default() });
-            publish_hud_observation(rows.ui.ctx(), sample);
+            let sample = self.framegen_visit.as_ref().zip(report)
+                .map(|(visit, report)| HudObservation { launch: visit.key.launch,
+                    native_mfps: report.native_mfps, output_mfps: report.output_mfps,
+                    generated: report.generated_count, direct, upscale: report.upscale() });
+            if let Some(sample) = sample {
+                publish_hud_observation(&ctx, Some(sample));
+                self.framegen_published = Some((ctx.clone(), ctx.viewport_id(), ctx.cumulative_frame_nr()));
+            } else {
+                self.revoke_framegen_publication();
+            }
         }
         let decky_text = format_decky_summary(view.decky);
         let show_diagnostics = render_performance_heading(
@@ -2331,7 +2427,7 @@ impl Panel {
             status_row(rows, "perf-wayland-tearing-hint", icons::MONITOR, t!("Wayland tearing hint"), hint, false);
         }
         if !show_diagnostics {
-            if let Some(delay) = self.next_repaint_delay(now, demo, isolated, rows.active) {
+            if let Some(delay) = self.next_repaint_delay(now, demo, isolated, active) {
                 rows.ui.ctx().request_repaint_after(delay);
             }
             return;
@@ -2433,17 +2529,17 @@ impl Panel {
             t!("Refresh telemetry"),
             refresh_badge,
             false,
-        ) && rows.active
-            && !demo
+        ) && active
+            && !demo && !isolated
             && self.pending.is_none()
         {
-            self.start_refresh(f, rows.ui.ctx().clone(), isolated, true);
+            self.start_refresh(f, ctx.clone(), isolated, true);
             rows.ui.ctx().request_repaint();
         }
         rows.note(t!("Read-only hardware status. Power and NPU settings are not modified."));
         rows.separator();
 
-        if let Some(delay) = self.next_repaint_delay(now, demo, isolated, rows.active) {
+        if let Some(delay) = self.next_repaint_delay(now, demo, isolated, active) {
             rows.ui.ctx().request_repaint_after(delay);
         }
     }
@@ -3073,7 +3169,7 @@ POWER_SUPPLY_TIME_TO_FULL_AVG=2880";
         panel.leave();
         assert_eq!(panel.lifecycle(), Lifecycle::Dormant);
         assert_eq!(panel.next_repaint_delay(now + Duration::from_secs(1), false, false, true), None);
-        assert!(panel.snapshot.is_some());
+        assert!(panel.snapshot.is_none());
 
         // Invalidation clears cached telemetry completely.
         panel.invalidate();
@@ -4052,10 +4148,136 @@ POWER_SUPPLY_POWER_NOW=72433729";
         }
     }
 
+    fn w38_fg_key() -> QamFrameGenKey {
+        QamFrameGenKey {
+            owner: 11, login_epoch: 7, launch: (42, 8), viewport: egui::ViewportId::ROOT,
+            configure: 5, page: 3,
+        }
+    }
+
+    fn w38_fg_sample(
+        key: QamFrameGenKey, stamp: std::time::SystemTime, count: u64, legacy: bool, bypass: bool,
+    ) -> TelemetrySnapshot {
+        use super::super::framegen_status::{FrameGenState, parse_layer_report};
+        let revision = if legacy { String::new() } else { format!(r#","launch_revision":{}"#, key.launch.1) };
+        let raw = format!(r#"{{"app_id":"{}"{revision},"fg_active":true,"passthrough_active":{bypass},"native_fps":41.3,"output_fps":81.7,"actual_gen_frames":{count}}}"#, key.launch.0);
+        let mut snap = TelemetrySnapshot::default();
+        snap.framegen.launch = Some(key.launch);
+        snap.framegen.state = FrameGenState::Requested { multiplier: 2, present_mode: None };
+        snap.framegen.report = parse_layer_report(raw.as_bytes(), key.launch).map(|report| (stamp, report));
+        assert!(snap.framegen.report.is_some());
+        snap
+    }
+
+    #[test]
+    fn w38_qam_reopen_and_same_app_relaunch_revoke_old_samples() {
+        let mut panel = Panel::default();
+        let key = w38_fg_key();
+        let reopened = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        let sec = Duration::from_secs(1);
+        let new_sample = reopened + sec;
+
+        panel.observe_framegen_visit(Some(key), 1, reopened);
+        for (stamp, legacy) in [(reopened - sec, false), (reopened, false), (new_sample, true)] {
+            panel.snapshot = Some(w38_fg_sample(key, stamp, 82, legacy, false));
+            assert!(panel.qam_framegen_report(new_sample).is_none());
+            assert!(panel.snapshot.as_ref().unwrap().framegen.report.is_none());
+        }
+
+        panel.snapshot = Some(w38_fg_sample(key, new_sample, 83, false, false));
+        let accepted = panel.qam_framegen_report(new_sample).unwrap();
+        assert_eq!((accepted.native_mfps, accepted.output_mfps, accepted.generated_count), (Some(41300), Some(81700), None));
+        panel.observe_framegen_visit(Some(key), 2, new_sample);
+        panel.snapshot = Some(w38_fg_sample(key, new_sample + sec, 87, false, false));
+        assert_eq!(panel.qam_framegen_report(new_sample + sec).unwrap().generated_count, Some(87));
+
+        panel.leave();
+        assert!(panel.snapshot.is_none());
+        assert!(panel.last_updated.is_none());
+        assert!(panel.qam_framegen_report(new_sample + sec).is_none());
+
+        let next = new_sample + sec;
+        panel.observe_framegen_visit(Some(key), 3, next);
+        panel.snapshot = Some(w38_fg_sample(key, next, 87, false, false));
+        assert!(panel.qam_framegen_report(next).is_none());
+
+        let replacement = QamFrameGenKey { launch: (key.launch.0, key.launch.1 + 1), ..key };
+        panel.observe_framegen_visit(Some(replacement), 4, next);
+        panel.snapshot = Some(w38_fg_sample(key, next + sec, 99, false, false));
+        assert!(panel.qam_framegen_report(next + sec).is_none());
+        panel.snapshot = Some(w38_fg_sample(replacement, next + sec, 5, false, false));
+        let first = panel.qam_framegen_report(next + sec).unwrap();
+        assert!(!observed_framegen(Some(first)));
+        assert_eq!(first.output_mfps, Some(81700));
+        assert!(session_framegen_readout(panel.snapshot.as_ref().map(|s| &s.framegen),
+            DirectScanoutStatus::Unavailable).contains("2x"));
+    }
+
+    #[test]
+    fn w38_qam_counter_requires_recent_distinct_growth_not_a_requested_multiplier() {
+        let mut panel = Panel::default();
+        let key = w38_fg_key();
+        let start = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        panel.observe_framegen_visit(Some(key), 1, start);
+        for (offset, count, bypass, expected) in [
+            (1, 900, false, None),      // A positive first total is just a baseline.
+            (1, 901, false, None),      // Equal-stamp overwrite is not a receipt.
+            (2, 904, false, Some(904)),
+            (2, 904, false, Some(904)), // Redraw emits no new receipt.
+            (3, 904, false, None),      // Same total in a new sample stops the claim.
+            (4, 906, false, Some(906)),
+            (3, 950, false, None),      // Out-of-order data cannot extend the claim.
+            (5, 905, false, None),      // Counter reset starts a new baseline.
+            (6, 907, false, Some(907)),
+            (7, 999, true, None),       // Bypass retires the baseline.
+            (8, 999, false, None),
+            (9, 1000, false, Some(1000)),
+            (15, 1001, false, None),    // An old baseline cannot prove current activity.
+        ] {
+            let stamp = start + Duration::from_secs(offset);
+            panel.snapshot = Some(w38_fg_sample(key, stamp, count, false, bypass));
+            let report = panel.qam_framegen_report(stamp).unwrap();
+            assert_eq!(report.native_mfps, Some(41300));
+            assert_eq!(report.generated_count, expected, "sample {offset}/{count}");
+            assert_eq!(observed_framegen(Some(report)), expected.is_some());
+        }
+        assert!(panel.qam_framegen_report(start + Duration::from_secs(21)).is_none());
+        assert!(panel.snapshot.as_ref().unwrap().framegen.report.is_none());
+    }
+
+    #[test]
+    fn w38_qam_revokes_ready_receivers_on_scope_loss_and_frame_gap() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut panel = Panel::default();
+        let key = w38_fg_key();
+        let wall = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        for (frame, next) in [
+            (2, None),
+            (2, Some(QamFrameGenKey { owner: 12, ..key })),
+            (2, Some(QamFrameGenKey { login_epoch: 8, ..key })),
+            (2, Some(QamFrameGenKey { configure: 6, ..key })),
+            (2, Some(QamFrameGenKey { page: 4, ..key })),
+            (3, Some(key)),
+        ] {
+            panel.leave();
+            panel.observe_framegen_visit(Some(key), 1, wall);
+            let (tx, rx) = oneshot::channel();
+            panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+            assert!(tx.send(TelemetrySnapshot::default()).is_ok());
+            panel.snapshot = Some(TelemetrySnapshot::default());
+            panel.last_updated = Some(Instant::now());
+            panel.observe_framegen_visit(next, frame, wall + Duration::from_secs(1));
+            panel.poll_pending(Instant::now());
+            assert!(panel.pending.is_none());
+            assert!(panel.snapshot.is_none());
+            assert!(panel.last_updated.is_none());
+        }
+    }
+
     #[test]
     fn telemetry_snapshot_integrates_readonly_framegen_status_and_direct_scanout_guard() {
         use super::super::framegen_status::{FrameGenEnv, FrameGenState, detect_framegen_from};
-        let isolated = collect_snapshot_blocking(true, None);
+        let isolated = collect_snapshot_blocking(true, None, None);
         assert_eq!(isolated.framegen, FrameGenSnapshot::default());
         assert_eq!(isolated.framegen.report, None);
         let cfg = FrameGenEnv { enable_lsfg_vk: Some("1".into()), ..Default::default() };

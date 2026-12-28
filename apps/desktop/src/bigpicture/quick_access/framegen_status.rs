@@ -349,6 +349,52 @@ impl FrameGenSnapshot {
         if current.is_none() { self.report = None; }
         current
     }
+
+    // Unlike the standalone HUD fallback, the QAM must not attribute an
+    // unversioned producer to a new visit or relaunch of the same AppID.
+    pub(super) fn take_qam_readout(
+        &mut self, launch: Launch, since: std::time::SystemTime, now: std::time::SystemTime,
+    ) -> Option<(std::time::SystemTime, LayerReport)> {
+        let report = self.take_current_readout(Some(launch), now)?;
+        let (stamp, _) = self.report?;
+        if report.legacy || stamp <= since {
+            self.report = None;
+            return None;
+        }
+        Some((stamp, report))
+    }
+}
+
+/// Observation of the producer counter within one live QAM visit, not a
+/// configuration toggle and not proof of a particular frame-gen pipeline.
+#[derive(Clone, Copy, Default)]
+pub(super) struct QamCounterWindow {
+    last: Option<(std::time::SystemTime, u64)>,
+    advancing: bool,
+}
+
+impl QamCounterWindow {
+    pub(super) fn observe(
+        &mut self, sample: Option<(std::time::SystemTime, LayerReport)>,
+    ) -> bool {
+        let Some((stamp, count)) = sample.and_then(|(t, r)| r.generated_count.map(|n| (t, n))) else {
+            *self = Self::default();
+            return false;
+        };
+        if let Some((previous, total)) = self.last {
+            if stamp < previous || (stamp == previous && count != total) {
+                self.advancing = false;
+                return false;
+            }
+            if stamp == previous {
+                return self.advancing;
+            }
+            self.advancing = count > total
+                && stamp.duration_since(previous).is_ok_and(|gap| gap <= HUD_MAX_AGE);
+        }
+        self.last = Some((stamp, count));
+        self.advancing
+    }
 }
 
 /// An egid match alone does not prove a private group: shared primary groups
