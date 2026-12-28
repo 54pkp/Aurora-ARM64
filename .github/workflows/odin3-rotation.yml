@@ -18,6 +18,9 @@ on:
       - packaging/odin3/experiments/sway-1.12-game-input.patch
       - packaging/odin3/experiments/aurora-game-input-v1.xml
       - tools/test_odin3_game_input.py
+      - packaging/odin3/experiments/sway-1.12-game-scaling.patch
+      - packaging/odin3/experiments/aurora-game-scaling-v1.xml
+      - tools/test_odin3_game_scaling.py
       - packaging/odin3/experiments/odin-present.h
       - tools/test-odin3-present-history.c
       - tools/test-odin3-touch-edges.c
@@ -108,6 +111,14 @@ jobs:
           test ! -e "sway-$SWAY_REV/protocols/aurora-game-input-v1.xml"
           cp "$input_xml" "sway-$SWAY_REV/protocols/"
           cmp "$input_xml" "sway-$SWAY_REV/protocols/aurora-game-input-v1.xml"
+          scaling_patch="packaging/odin3/experiments/sway-1.12-game-scaling.patch"
+          scaling_xml="packaging/odin3/experiments/aurora-game-scaling-v1.xml"
+          python3 -B tools/test_odin3_game_scaling.py
+          patch --batch --forward --fuzz=0 -p1 -d "sway-$SWAY_REV" < "$scaling_patch" | tee scaling-apply.log
+          if grep -Eiq 'offset|fuzz|reversed|failed|skipping|saving rejects' scaling-apply.log; then exit 1; fi
+          test ! -e "sway-$SWAY_REV/protocols/aurora-game-scaling-v1.xml"
+          cp "$scaling_xml" "sway-$SWAY_REV/protocols/"
+          cmp "$scaling_xml" "sway-$SWAY_REV/protocols/aurora-game-scaling-v1.xml"
           meson setup sway-build "sway-$SWAY_REV" --buildtype=release --wrap-mode=nofallback \
             --prefix="$prefix" --libdir=lib64 -Dman-pages=disabled -Ddefault-wallpaper=false
           meson compile -C sway-build
@@ -156,6 +167,14 @@ jobs:
             echo "runtime_input_test=NOT_RUN_BY_BUILD"
             sha256sum "$input_patch" "$input_xml" "$name/sway" "$name/swaymsg" "$name/libwlroots-0.20.so"
           } > "$name.game-input.txt"
+          grep -aFq 'aurora_game_scaling_v1' "$name/sway"
+          {
+            echo "sway_rev=$SWAY_REV"
+            echo "protocol=aurora_game_scaling_v1"
+            echo "scope=authenticated-current-native-root-output"
+            echo "runtime_scaling_test=NOT_RUN_BY_BUILD"
+            sha256sum "$scaling_patch" "$scaling_xml" "$name/sway" "$name/swaymsg" "$name/libwlroots-0.20.so"
+          } > "$name.game-scaling.txt"
           tar -czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - uses: actions/upload-artifact@v7
@@ -167,6 +186,7 @@ jobs:
             Odin3-Sway-Rotation-Lab.titleless-stack.txt
             Odin3-Sway-Rotation-Lab.game-capture.txt
             Odin3-Sway-Rotation-Lab.game-input.txt
+            Odin3-Sway-Rotation-Lab.game-scaling.txt
           if-no-files-found: error
       - name: Compare independent touch and composition changes against the rotation build
         shell: bash

@@ -31,7 +31,8 @@ use super::super::focus::{Dir, Focus};
 use super::super::input::Press;
 use super::super::steam_ui::primitives::{SpDropdownOutcome, sp_dropdown_overlay};
 use client::perf_profile::{
-    FpsLimit, LoadStatus, MAX_SHARPNESS, OverlayLevel, PerformanceProfile, PowerProfilePreset,
+    FpsLimit, LoadStatus, MAX_SHARPNESS, NativePerfContext, NativePerfFeedback, NativePerfPhase,
+    NativePerfTicket, OverlayLevel, PerformanceProfile, PowerProfilePreset,
     ProfileScope, ProfileStore, ProfilePersistenceStatus, ProfilePersistenceTracker,
     RefreshTarget, ScalingFilter, ScalingMode, clamp_sharpness,
     default_profiles_path, open_for_edit, save_to_path_verified,
@@ -896,6 +897,240 @@ fn probe_armada_telemetry_blocking() -> Option<ArmadaPowerTelemetry> {
     armada_power::read_tuning(&mut telemetry);
     telemetry.charge_threshold_pct = armada_power::probe_system_charge_limit().current_threshold_pct;
     (telemetry != ArmadaPowerTelemetry::default()).then_some(telemetry)
+}
+
+// ---- Independent managed Wayland/Vulkan admission and receipt presentation ----
+
+const NATIVE_PERF_UI_KEY: &str = "aurora_native_perf_ui_v1";
+
+#[derive(Clone, Copy, Debug)]
+struct NativePerfLane<T> {
+    feedback: Option<NativePerfFeedback<T>>,
+    retired: Option<NativePerfTicket>,
+    ready_after_edit: bool,
+}
+
+impl<T> Default for NativePerfLane<T> {
+    fn default() -> Self {
+        Self { feedback: None, retired: None, ready_after_edit: false }
+    }
+}
+
+fn ticket_order(t: NativePerfTicket) -> (u64, u64, u64, u64) {
+    (t.connection_generation, t.output_generation, t.resource_generation, t.request_id)
+}
+
+fn evidence_sequence(phase: NativePerfPhase) -> Option<u64> {
+    match phase {
+        NativePerfPhase::Applied { sequence } | NativePerfPhase::Partial { sequence } => Some(sequence),
+        _ => None,
+    }
+}
+
+fn ticket_can_report(phase: NativePerfPhase, request_id: u64) -> bool {
+    phase != NativePerfPhase::Selected && evidence_sequence(phase) != Some(0)
+        && (request_id != 0 || matches!(phase, NativePerfPhase::Ready | NativePerfPhase::NextLaunch
+            | NativePerfPhase::Unavailable | NativePerfPhase::Delegated))
+}
+
+fn transition_allowed(old: NativePerfPhase, next: NativePerfPhase) -> bool {
+    use NativePerfPhase::*;
+    let ordered_evidence = evidence_sequence(old).zip(evidence_sequence(next))
+        .is_none_or(|(old, new)| new >= old);
+    ordered_evidence && (old == next || matches!((old, next),
+        (Ready | NextLaunch, Pending | Applied { .. } | Partial { .. } | Rejected | TimedOut)
+        | (Pending, Applied { .. } | Partial { .. } | Rejected | TimedOut | Restored)
+        | (Partial { .. }, Applied { .. } | Partial { .. } | Rejected | TimedOut | Restored)
+        | (Applied { .. }, Applied { .. } | Partial { .. } | Restored)
+        | (_, Unavailable | Delegated)))
+}
+
+fn phase_can_edit(phase: NativePerfPhase) -> bool {
+    use NativePerfPhase::*;
+    matches!(phase, Ready | NextLaunch | Applied { .. } | Partial { .. } | Rejected | TimedOut | Restored)
+}
+
+impl<T: Copy + Eq> NativePerfLane<T> {
+    fn retire(&mut self, retain_readiness: bool) {
+        if let Some(old) = self.feedback.take() {
+            self.retired = Some(old.ticket);
+            self.ready_after_edit = retain_readiness && phase_can_edit(old.phase);
+        } else if !retain_readiness {
+            self.ready_after_edit = false;
+        }
+    }
+
+    fn publish(
+        &mut self,
+        context: NativePerfContext,
+        selected: T,
+        incoming: Option<NativePerfFeedback<T>>,
+    ) -> bool {
+        let Some(incoming) = incoming else { self.retire(false); return true };
+        let ticket = incoming.ticket;
+        if ticket.context != context || ticket.connection_generation == 0
+            || ticket.output_generation == 0 || ticket.resource_generation == 0
+            || !ticket_can_report(incoming.phase, ticket.request_id)
+            || (incoming.desired != selected && !matches!(incoming.phase,
+                NativePerfPhase::Unavailable | NativePerfPhase::Delegated))
+            || self.retired.is_some_and(|old| ticket_order(ticket) <= ticket_order(old))
+        {
+            return false;
+        }
+        if let Some(old) = self.feedback {
+            if ticket_order(ticket) < ticket_order(old.ticket)
+                || (ticket == old.ticket
+                    && (incoming.desired != old.desired || !transition_allowed(old.phase, incoming.phase)))
+            {
+                return false;
+            }
+        }
+        self.feedback = Some(incoming);
+        self.ready_after_edit = false;
+        true
+    }
+
+    fn view(self, desired: T) -> (bool, NativePerfPhase) {
+        match self.feedback {
+            Some(f) if f.desired == desired || matches!(f.phase,
+                NativePerfPhase::Unavailable | NativePerfPhase::Delegated) =>
+                (phase_can_edit(f.phase), f.phase),
+            Some(f) if phase_can_edit(f.phase) => (true, NativePerfPhase::Selected),
+            None if self.ready_after_edit => (true, NativePerfPhase::Selected),
+            _ => (false, NativePerfPhase::Unavailable),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct NativePerfUi {
+    context: Option<NativePerfContext>,
+    selected: Option<PerformanceProfile>,
+    half_rate: NativePerfLane<bool>,
+    scaling: NativePerfLane<ScalingMode>,
+    frame_pacing: NativePerfLane<FpsLimit>,
+}
+
+impl NativePerfUi {
+    fn select(&mut self, context: Option<NativePerfContext>, selected: Option<PerformanceProfile>) {
+        if self.context != context || selected.is_none() {
+            *self = Self { context, selected, ..Default::default() };
+        } else if let (Some(old), Some(new)) = (self.selected, selected) {
+            if old.half_rate_shading != new.half_rate_shading {
+                self.half_rate.retire(true);
+            }
+            if old.scaling_mode != new.scaling_mode {
+                self.scaling.retire(true);
+            }
+            if old.fps_limit != new.fps_limit {
+                self.frame_pacing.retire(true);
+            }
+        }
+        self.selected = selected;
+    }
+}
+
+fn native_perf_state(ctx: &egui::Context) -> NativePerfUi {
+    ctx.data(|d| d.get_temp(egui::Id::unique(NATIVE_PERF_UI_KEY))).unwrap_or_default()
+}
+
+fn select_native_perf(
+    ctx: &egui::Context,
+    context: Option<NativePerfContext>,
+    selected: Option<PerformanceProfile>,
+) {
+    ctx.data_mut(|d| {
+        let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
+        let mut state = d.get_temp::<NativePerfUi>(id).unwrap_or_default();
+        state.select(context, selected);
+        d.insert_temp(id, state);
+    });
+}
+
+/// Current QAM intent only, not an admission or receipt. During launch, or if
+/// no panel snapshot exists yet, suppliers use the canonical launch profile.
+pub(crate) fn native_perf_selection(
+    ctx: &egui::Context,
+    context: NativePerfContext,
+) -> Option<PerformanceProfile> {
+    let state = native_perf_state(ctx);
+    (state.context == Some(context)).then_some(state.selected).flatten()
+}
+
+fn publish_native_perf<T: Copy + Eq>(
+    ctx: &egui::Context,
+    context: NativePerfContext,
+    incoming: Option<NativePerfFeedback<T>>,
+    field: fn(&PerformanceProfile) -> T,
+    lane: fn(&mut NativePerfUi) -> &mut NativePerfLane<T>,
+) -> bool {
+    let accepted = ctx.data_mut(|d| {
+        let id = egui::Id::unique(NATIVE_PERF_UI_KEY);
+        let Some(mut state) = d.get_temp::<NativePerfUi>(id) else { return false };
+        if state.context != Some(context) { return false; }
+        let Some(selection) = state.selected else { return false };
+        if !lane(&mut state).publish(context, field(&selection), incoming) { return false; }
+        d.insert_temp(id, state);
+        true
+    });
+    if accepted { ctx.request_repaint(); }
+    accepted
+}
+
+/// Called only after the authenticated renderer has matched and verified its
+/// Vulkan chain, request and independent shading evidence. FPS cannot feed it.
+pub(crate) fn publish_native_half_rate(
+    ctx: &egui::Context,
+    context: NativePerfContext,
+    incoming: Option<NativePerfFeedback<bool>>,
+) -> bool {
+    publish_native_perf(ctx, context, incoming, |p| p.half_rate_shading, |s| &mut s.half_rate)
+}
+
+/// Called only by the authenticated Wayland geometry owner after matching the
+/// actual surface/configure/output receipt, never from a scaling env variable.
+pub(crate) fn publish_native_scaling(
+    ctx: &egui::Context,
+    context: NativePerfContext,
+    incoming: Option<NativePerfFeedback<ScalingMode>>,
+) -> bool {
+    publish_native_perf(ctx, context, incoming, |p| p.scaling_mode, |s| &mut s.scaling)
+}
+
+/// Directed to the pacing executor only. A frame interval, HUD FPS or VRS
+/// receipt cannot acknowledge the independent limiter request.
+pub(crate) fn publish_native_frame_pacing(
+    ctx: &egui::Context,
+    context: NativePerfContext,
+    incoming: Option<NativePerfFeedback<FpsLimit>>,
+) -> bool {
+    publish_native_perf(ctx, context, incoming, |p| p.fps_limit, |s| &mut s.frame_pacing)
+}
+
+fn native_phase_caption(phase: NativePerfPhase) -> &'static str {
+    match phase {
+        NativePerfPhase::Selected => t!("Selected; awaiting a matching request"),
+        NativePerfPhase::Ready => t!("Available for this game"),
+        NativePerfPhase::NextLaunch => t!("Can apply on the next game start"),
+        NativePerfPhase::Pending => t!("Waiting for a runtime receipt"),
+        NativePerfPhase::Applied { .. } => t!("Applied to this game"),
+        NativePerfPhase::Partial { .. } => t!("Only partly applied to this game"),
+        NativePerfPhase::Rejected => t!("The current request was rejected"),
+        NativePerfPhase::TimedOut => t!("The runtime response timed out"),
+        NativePerfPhase::Unavailable => t!("No verified provider for this game"),
+        NativePerfPhase::Delegated => t!("Managed by another renderer or launch option"),
+        NativePerfPhase::Restored => t!("Original game settings restored"),
+    }
+}
+
+fn disabled_native_toggle(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str,
+    selected: bool, reason: &str) {
+    let rect = super::steam_qam_field_rect(rows, 48.0);
+    super::paint_steam_sp_toggle_row_with_reason(
+        &rows.ui.painter().with_clip_rect(rows.ui.painter().clip_rect().intersect(rows.clip)),
+        rect, qa_id(key), icon, label, selected, false, rows.s, &SteamSkinPalette::steam_deck_dark(),
+        Some(reason), rows.ui.opacity(),
+    );
 }
 
 // ---- QAM Performance tab controller ----
@@ -1943,7 +2178,15 @@ impl Panel {
         if !isolated { armada_power::observe_tuning_context(f.app.state.steam_id, f.app.state.playing, f.app.state.playing_revision); }
         self.poll_background();
         self.ensure_loaded(isolated, f, rows.ui.ctx().clone());
+        let native_context = (!isolated && cfg!(target_os = "linux") && f.app.state.steam_id != 0)
+            .then(|| f.app.state.playing.filter(|&app| app != 0).map(|app| NativePerfContext {
+                owner: f.app.state.steam_id,
+                app,
+                playing_revision: f.app.state.playing_revision,
+            }))
+            .flatten();
         if !self.store_ready() {
+            select_native_perf(rows.ui.ctx(), native_context, None);
             // Never let the default placeholder replace a still-unread multi-game store.
             rows.note(if self.load_retry.is_some() { t!("Unavailable") } else { t!("Loading…") });
             return;
@@ -1977,6 +2220,18 @@ impl Panel {
             self.apply_armada_profile(next, isolated, f, rows.ui.ctx().clone());
         }
         let profile = self.store.active_profile(active_app);
+        // Use the same canonical precedence as the final child launch. In
+        // particular, opening QAM must not replace a saved per-title display
+        // choice with a global preference. The live policy stays game-scoped.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let display_scaling = native_context.and_then(|context| {
+            client::launch::odin_display::saved_scaling_for_managed_launch(context.app)
+        });
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let display_scaling = None;
+        select_native_perf(rows.ui.ctx(), native_context,
+            native_context.map(|context| self.store.launch_profile(Some(context.app), display_scaling)));
+        let native = native_perf_state(rows.ui.ctx());
 
         #[cfg(target_os = "linux")]
         if !isolated {
@@ -2013,7 +2268,7 @@ impl Panel {
                 let running = f.app.state.playing.filter(|&id| id != 0);
                 rows.note(t!("Frame limit and tearing are launch preferences; renderer support is required."));
                 if running.is_some() && self.store.scope_applies_live(scope, running) {
-                    rows.note(t!("Restart the game to apply launch preferences."));
+                    rows.note(t!("Launch-only preferences can change on the next game start."));
                 }
                 let native = self.current_panel_mode(isolated || !rows.active, scope, running, f, rows.ui.ctx().clone());
                 let now = Instant::now();
@@ -2048,6 +2303,17 @@ impl Panel {
                         changed |= self.store.update_active(active_app, |p| p.fps_limit = next);
                     }
                 }
+                if native_context.is_some_and(|context| Some(context.app) == active_app) {
+                    let target = self.store.active_profile(active_app).fps_limit;
+                    let (_, pacing) = native.frame_pacing.view(target);
+                    // Keep configured cap, observed FPS and proof of an actual
+                    // native limiter distinct even if they happen to agree.
+                    if pacing != NativePerfPhase::Unavailable {
+                        rows.note(&t!("Native Vulkan frame limit: {status}", status = native_phase_caption(pacing)));
+                    } else if target.as_u32().is_some() {
+                        rows.note(t!("Native Vulkan frame limit not independently confirmed."));
+                    }
+                }
             } else {
                 let fps_delta = qa_choice(rows, step, qa_id("perf-profile-fps-limit"), icons::CHART_BAR,
                     t!("FPS limit"), &fps_limit_label(profile.fps_limit));
@@ -2065,22 +2331,25 @@ impl Panel {
             }
 
             let extra = self.active_extra(active_app);
-            // Do not infer half-rate shading or scaling mode from the other
-            // control. Leave frozen compatibility behavior alone; the Steam
-            // native route requires its own backend and readback for each.
-            let half_rate_capable = if steam_skin {
-                native_perf_route(NativePerfControl::HalfRate, false) != NativePerfRoute::Unwired
-            } else {
-                !client::odin_sway_direct_resolution() && is_gamescope_session()
-            };
+            // A user's unrelated detail page cannot borrow a running game's
+            // admission, even if the two resolve to the same global profile.
+            let owns_native = native_context.is_some_and(|context| Some(context.app) == active_app);
+            let (half_edit, half_phase) = if owns_native {
+                native.half_rate.view(extra.half_rate_shading)
+            } else { (false, NativePerfPhase::Unavailable) };
+            let half_rate_capable = if steam_skin { half_edit }
+                else { !client::odin_sway_direct_resolution() && is_gamescope_session() };
             if half_rate_capable {
-                if let Some(next) = qa_toggle(rows, step, qa_id("perf-profile-half-rate-shading"),
-                    icons::SLIDERS, t!("Half-rate shading"), extra.half_rate_shading) {
-                    changed |= self.update_active_extra(active_app, |e| e.half_rate_shading = next);
+                let edited = qa_toggle(rows, step, qa_id("perf-profile-half-rate-shading"),
+                    icons::SLIDERS, t!("Half-rate shading"), extra.half_rate_shading)
+                    .is_some_and(|next| self.update_active_extra(active_app, |e| e.half_rate_shading = next));
+                changed |= edited;
+                if steam_skin {
+                    rows.note(native_phase_caption(if edited { NativePerfPhase::Selected } else { half_phase }));
                 }
             } else if steam_skin {
-                super::qa_disabled_perf_toggle(rows, qa_id("perf-profile-half-rate-shading"),
-                    icons::SLIDERS, t!("Half-rate shading"));
+                disabled_native_toggle(rows, "perf-profile-half-rate-shading", icons::SLIDERS,
+                    t!("Half-rate shading"), extra.half_rate_shading, native_phase_caption(half_phase));
             } else if client::odin_sway_direct_resolution() {
                 rows.note(t!("Half-rate shading and scaling mode are unavailable in this session."));
             } else {
@@ -2088,18 +2357,21 @@ impl Panel {
             }
 
             if steam_skin {
-                // The Odin power preset is not a writable thermal-watt cap.
-                // Keep the standard TDP switch visible without inventing one.
-                debug_assert_eq!(native_perf_route(NativePerfControl::Tdp, false), NativePerfRoute::Unwired);
-                super::qa_disabled_perf_toggle(rows, qa_id("perf-tdp-limit"),
-                    icons::LIGHTNING, "TDP");
+                use armada_power::managed_limit::{power_limit_readout, PowerDomain, PowerLimitAvailability};
+                // The signed provider inquiry has no independent mW limit,
+                // hence no watt slider/lease even with live power telemetry.
+                let power = power_limit_readout(PowerDomain::System);
+                let reason = match power.availability {
+                    PowerLimitAvailability::NoVerifiedProvider => t!("No verified power-limit provider"),
+                };
+                disabled_native_toggle(rows, "perf-tdp-limit", icons::LIGHTNING, "TDP", false, reason);
                 use super::super::steam_ui::qam::performance::{gpu_exact_notch, gpu_notch_target, gpu_hz_label};
                 let observed_gpu = gpu_sample(self.armada_telemetry.as_ref());
                 let capability = self.armada_telemetry.as_ref().and_then(|t| t.gpu_capability.clone());
                 // A live read-only capability is still useful, but is not a
                 // write authorization. Never infer legal steps from a target.
                 let targets = capability.as_ref().and_then(|cap| cap.writable_targets());
-                let can_write = native_perf_route(NativePerfControl::Gpu, targets.is_some()) == NativePerfRoute::ArmadaGamePolicy;
+                let can_write = cfg!(target_os = "linux") && targets.is_some();
                 let mut configured = profile.manual_gpu_clock_mhz;
                 let original = configured;
                 let running = f.app.state.playing.filter(|&id| id != 0);
@@ -2120,7 +2392,8 @@ impl Panel {
                     if let Some(on) = qa_toggle(rows, step, qa_id("perf-manual-gpu"),
                         icons::SLIDERS, t!("Manual GPU clock"), configured.is_some()) {
                         if !on { configured = None; }
-                        else if let Some((_, observed)) = observed_gpu.filter(|(_, mhz)| gpu_exact_notch(targets, *mhz).is_some()) {
+                        else if let Some((true, observed)) = observed_gpu.filter(|(_, mhz)|
+                            capability.as_ref().is_some_and(|cap| cap.permits(*mhz))) {
                             configured = Some(observed);
                         } else {
                             // No exact current legal target: require a fresh
@@ -2191,9 +2464,12 @@ impl Panel {
                 // Report exact available kernel OPPs as read-only facts,
                 // not a promise the managed service can set every value.
                 if let Some(capability) = &capability {
-                    rows.note(t!("Available GPU frequencies (device readback)"));
-                    for chunk in capability.available_hz.chunks(6) {
-                        rows.note(&chunk.iter().map(|hz| gpu_hz_label(*hz)).collect::<Vec<_>>().join(" · "));
+                    if let Some(legal_mhz) = capability.manual_targets_mhz() {
+                        rows.note(t!("Supported manual GPU targets"));
+                        for chunk in legal_mhz.chunks(6) {
+                            rows.note(&chunk.iter().map(|mhz| telemetry_quantity(mhz, "MHz"))
+                                .collect::<Vec<_>>().join(" · "));
+                        }
                     }
                     if let Some(hz) = capability.current_hz {
                         rows.note(&t!("Measured GPU frequency: {value}", value = gpu_hz_label(hz)));
@@ -2203,7 +2479,9 @@ impl Panel {
                     rows.note(t!("GPU device frequencies not confirmed"));
                 }
                 if let Some((manual, target)) = observed_gpu {
-                    rows.note(&t!("Provider GPU target: {value}", value = telemetry_quantity(target, "MHz")));
+                    let value = telemetry_quantity(target, "MHz");
+                    rows.note(&if manual { t!("Provider GPU target: {value}", value = value) }
+                        else { t!("Stored auto-mode target (not the measured clock): {value}", value = value) });
                     rows.note(if manual { t!("GPU: manual") } else { t!("GPU: auto") });
                 }
                 if let Some(mhz) = configured {
@@ -2255,24 +2533,40 @@ impl Panel {
                 }
             }
 
-            let scaling_mode_capable = if steam_skin {
-                native_perf_route(NativePerfControl::ScalingMode, false) != NativePerfRoute::Unwired
-            } else {
-                !client::odin_sway_direct_resolution() && is_gamescope_session()
-            };
+            let game_display_override = if owns_native && scope == ProfileScope::Global {
+                display_scaling
+            } else { None };
+            let (scaling_edit, scaling_phase) = if owns_native {
+                native.scaling.view(game_display_override.unwrap_or(extra.scaling_mode))
+            } else { (false, NativePerfPhase::Unavailable) };
+            let scaling_mode_capable = if steam_skin { scaling_edit }
+                else { !client::odin_sway_direct_resolution() && is_gamescope_session() };
             if scaling_mode_capable {
                 let delta = profile_notches(
                     rows, step, "perf-profile-scaling-mode", icons::MONITOR, t!("Scaling mode"),
                     ScalingMode::ALL, extra.scaling_mode, scaling_mode_label, true,
                 );
-                if delta != 0 {
-                    let next = scaling_mode_step(extra.scaling_mode, delta);
-                    changed |= self.update_active_extra(active_app, |e| e.scaling_mode = next);
+                let edited = delta != 0 && self.update_active_extra(active_app, |e| {
+                    e.scaling_mode = scaling_mode_step(extra.scaling_mode, delta);
+                });
+                changed |= edited;
+                if steam_skin {
+                    let fresh = edited && game_display_override.is_none();
+                    rows.note(native_phase_caption(if fresh { NativePerfPhase::Selected } else { scaling_phase }));
                 }
             } else if steam_skin {
                 let ticks = [ScalingMode::Auto, ScalingMode::Integer, ScalingMode::Fit,
                     ScalingMode::Stretch, ScalingMode::Fill].map(scaling_mode_label);
                 super::qa_disabled_perf_slider(rows, t!("Scaling mode"), &ticks);
+                if owns_native {
+                    rows.note(&t!("Selected scaling mode: {mode}", mode = scaling_mode_label(extra.scaling_mode)));
+                    rows.note(native_phase_caption(scaling_phase));
+                }
+            }
+
+            if steam_skin && let Some(mode) = game_display_override {
+                rows.note(&t!("This game's display preference overrides the global scaling mode: {mode}",
+                    mode = scaling_mode_label(mode)));
             }
 
             if !steam_skin {
@@ -2318,18 +2612,15 @@ impl Panel {
                 (delta != 0).then(|| stepped(&filters, profile.scaling_filter, delta))
             };
             let mut launch_filter_edit = false;
-            if let Some(filter) = next_filter
-                && (!steam_skin || native_perf_route(NativePerfControl::Filter, false) == NativePerfRoute::NextLaunch)
-            {
+            // Existing next-launch settings do not borrow an active provider.
+            if let Some(filter) = next_filter {
                 launch_filter_edit = self.store.update_active(active_app, |p| p.scaling_filter = filter);
                 changed |= launch_filter_edit;
             }
 
             let sharpness = clamp_sharpness(profile.sharpness);
             let sharpness_delta = sharpness_step(rows, step, sharpness);
-            if sharpness_delta != 0
-                && (!steam_skin || native_perf_route(NativePerfControl::Sharpness, false) == NativePerfRoute::NextLaunch)
-            {
+            if sharpness_delta != 0 {
                 let next = stepped(&SHARPNESS_LEVELS, sharpness, sharpness_delta);
                 let edited = self.store.update_active(active_app, |p| p.sharpness = next);
                 launch_filter_edit |= edited;
@@ -2523,6 +2814,8 @@ impl Panel {
             armada_power::queue_game_power_edit(game, &self.store);
         }
         let final_profile = self.store.active_profile(active_app);
+        select_native_perf(rows.ui.ctx(), native_context,
+            native_context.map(|context| self.store.launch_profile(Some(context.app), display_scaling)));
         rows.ui.ctx().data_mut(|d| {
             d.insert_temp(egui::Id::unique(ACTIVE_PERF_PROFILE_CTX_KEY), final_profile);
         });
@@ -3055,24 +3348,6 @@ fn launcher_hud_row(rows: &mut DrawerRows<'_>, step: Step, f: &Frame<'_>, isolat
 
 // These capabilities have different owners. A telemetry getter, an Odin power
 // preset, or a launch-env hint does not establish a live writable native path.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum NativePerfRoute {
-    Unwired,
-    NextLaunch,
-    ArmadaGamePolicy,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum NativePerfControl { HalfRate, Tdp, Gpu, ScalingMode, Filter, Sharpness }
-fn native_perf_route(control: NativePerfControl, gpu_sample_available: bool) -> NativePerfRoute {
-    match control {
-        NativePerfControl::HalfRate | NativePerfControl::Tdp | NativePerfControl::ScalingMode => NativePerfRoute::Unwired,
-        NativePerfControl::Gpu if gpu_sample_available && cfg!(target_os = "linux") => NativePerfRoute::ArmadaGamePolicy,
-        NativePerfControl::Gpu => NativePerfRoute::Unwired,
-        // Existing exporters deliver owned *next launch* settings; neither is
-        // an active Sway hardware/renderer acknowledgement.
-        NativePerfControl::Filter | NativePerfControl::Sharpness => NativePerfRoute::NextLaunch,
-    }
-}
 fn gpu_sample(tel: Option<&ArmadaPowerTelemetry>) -> Option<(bool, u16)> {
     tel.and_then(|t| t.gpu_manual.zip(t.gpu_clock_mhz)).filter(|(_, mhz)| *mhz != 0)
 }
@@ -3163,17 +3438,118 @@ mod uiw07_native_performance_tests {
 
     #[test]
     fn uiw07_native_routes_do_not_alias_or_infer_hardware_success() {
-        for control in [NativePerfControl::HalfRate, NativePerfControl::Tdp, NativePerfControl::ScalingMode] {
-            assert_eq!(native_perf_route(control,true),NativePerfRoute::Unwired);
-        }
-        for control in [NativePerfControl::Filter, NativePerfControl::Sharpness] {
-            assert_eq!(native_perf_route(control,true),NativePerfRoute::NextLaunch);
-        }
-        assert_eq!(native_perf_route(NativePerfControl::Gpu,false),NativePerfRoute::Unwired);
+        assert_eq!(NativePerfLane::<bool>::default().view(true), (false, NativePerfPhase::Unavailable));
+        assert_eq!(NativePerfLane::<ScalingMode>::default().view(ScalingMode::Fit),
+            (false, NativePerfPhase::Unavailable));
+        let limit = armada_power::managed_limit::power_limit_readout(
+            armada_power::managed_limit::PowerDomain::System);
+        assert!(!limit.writable && limit.readback_mw.is_none() && limit.discrete_targets_mw.is_empty());
         assert!(!gpu_observed_matches(600, Some((false, 600))));
         assert!(!gpu_observed_matches(600, Some((true, 590))));
         assert!(!gpu_observed_matches(600, None));
         assert!(gpu_observed_matches(600, Some((true, 600))));
+    }
+
+    fn w18_ticket(context: NativePerfContext, output: u64, request: u64) -> NativePerfTicket {
+        NativePerfTicket {
+            context, connection_generation: 1, output_generation: output,
+            resource_generation: 2, request_id: request,
+        }
+    }
+
+    #[test]
+    fn w18_native_publishers_isolate_scope_selection_and_feature_evidence() {
+        use NativePerfPhase::*;
+        let ui = egui::Context::default();
+        let scope = NativePerfContext { owner: 51, app: 71, playing_revision: 6 };
+        let first = PerformanceProfile { half_rate_shading: true, scaling_mode: ScalingMode::Fit,
+            fps_limit: FpsLimit::Fps40, ..Default::default() };
+        select_native_perf(&ui, Some(scope), Some(first));
+        let mut shading = NativePerfFeedback { ticket: w18_ticket(scope, 1, 8), desired: true, phase: Pending };
+        assert!(publish_native_half_rate(&ui, scope, Some(shading)));
+        assert_eq!(native_perf_state(&ui).half_rate.view(true), (false, Pending));
+        assert_eq!(native_perf_state(&ui).scaling.view(ScalingMode::Fit), (false, Unavailable));
+        shading.phase = Partial { sequence: 16 };
+        assert!(publish_native_half_rate(&ui, scope, Some(shading)));
+        assert_eq!(native_perf_state(&ui).half_rate.view(true), (true, Partial { sequence: 16 }));
+        shading.phase = Pending;
+        assert!(!publish_native_half_rate(&ui, scope, Some(shading)));
+        shading.phase = Applied { sequence: 15 };
+        assert!(!publish_native_half_rate(&ui, scope, Some(shading)));
+        shading.phase = Applied { sequence: 17 };
+        assert!(publish_native_half_rate(&ui, scope, Some(shading)));
+        assert_eq!(native_perf_state(&ui).frame_pacing.view(FpsLimit::Fps40), (false, Unavailable));
+        let mut pacing = NativePerfFeedback { ticket: w18_ticket(scope, 1, 1), desired: FpsLimit::Fps40,
+            phase: Pending };
+        assert!(publish_native_frame_pacing(&ui, scope, Some(pacing)));
+        pacing.phase = Applied { sequence: 0 };
+        assert!(!publish_native_frame_pacing(&ui, scope, Some(pacing)));
+        pacing.phase = Applied { sequence: 18 };
+        assert!(publish_native_frame_pacing(&ui, scope, Some(pacing)));
+        assert_eq!(native_perf_state(&ui).frame_pacing.view(FpsLimit::Fps40), (true, Applied { sequence: 18 }));
+        let mut scaling = NativePerfFeedback {
+            ticket: w18_ticket(scope, 1, 3), desired: ScalingMode::Fit, phase: Ready,
+        };
+        assert!(publish_native_scaling(&ui, scope, Some(scaling)));
+        assert_eq!(native_perf_state(&ui).half_rate.view(true), (true, Applied { sequence: 17 }));
+
+        // A->B->A UI edits cannot acknowledge A using an old request.
+        let changed = PerformanceProfile { scaling_mode: ScalingMode::Fill, ..first };
+        select_native_perf(&ui, Some(scope), Some(changed));
+        assert_eq!(native_perf_state(&ui).scaling.view(ScalingMode::Fill), (true, Selected));
+        select_native_perf(&ui, Some(scope), Some(first));
+        scaling.phase = Applied { sequence: 29 };
+        assert!(!publish_native_scaling(&ui, scope, Some(scaling)));
+        scaling.ticket.request_id += 1;
+        assert!(publish_native_scaling(&ui, scope, Some(scaling)));
+        assert_eq!(native_perf_selection(&ui, scope), Some(first));
+        let relaunch = NativePerfContext { playing_revision: 7, ..scope };
+        assert!(native_perf_selection(&ui, relaunch).is_none());
+        select_native_perf(&ui, Some(relaunch), Some(first));
+        assert!(!publish_native_scaling(&ui, scope, Some(scaling)));
+        assert_eq!(native_perf_state(&ui).half_rate.view(true), (false, Unavailable));
+
+        select_native_perf(&ui, None, None);
+        assert!(native_perf_selection(&ui, relaunch).is_none());
+        assert!(!publish_native_scaling(&ui, scope, Some(scaling)));
+    }
+
+    #[test]
+    fn w18_native_hotplug_delegation_rejection_and_restore_reject_stale_tickets() {
+        use NativePerfPhase::*;
+        let scope = NativePerfContext { owner: 51, app: 71, playing_revision: 6 };
+        let mut lane = NativePerfLane::<ScalingMode>::default();
+        let mut ticket = NativePerfFeedback {
+            ticket: w18_ticket(scope, 1, 100), desired: ScalingMode::Fit, phase: Pending,
+        };
+        assert!(lane.publish(scope, ScalingMode::Fit, Some(ticket)));
+        let mut previous = ticket;
+        // Fresh output/chain starts a new generation, even if request IDs start over.
+        ticket.ticket = w18_ticket(scope, 2, 2);
+        ticket.phase = Rejected;
+        assert!(lane.publish(scope, ScalingMode::Fit, Some(ticket)));
+        assert_eq!(lane.view(ScalingMode::Fit), (true, Rejected));
+        previous.phase = Applied { sequence: 4 };
+        assert!(!lane.publish(scope, ScalingMode::Fit, Some(previous)));
+        ticket.ticket.request_id += 1;
+        ticket.phase = Applied { sequence: 1 };
+        assert!(lane.publish(scope, ScalingMode::Fit, Some(ticket)));
+        ticket.phase = Delegated;
+        assert!(lane.publish(scope, ScalingMode::Fit, Some(ticket)));
+        assert_eq!(lane.view(ScalingMode::Fit), (false, Delegated));
+        ticket.phase = Applied { sequence: 2 };
+        assert!(!lane.publish(scope, ScalingMode::Fit, Some(ticket)));
+        ticket.ticket.request_id += 1;
+        ticket.phase = Restored;
+        assert!(lane.publish(scope, ScalingMode::Fit, Some(ticket)));
+        assert_eq!(lane.view(ScalingMode::Fit), (true, Restored));
+        assert!(lane.publish(scope, ScalingMode::Fit, None));
+        assert_eq!(lane.view(ScalingMode::Fit), (false, Unavailable));
+        assert!(!lane.publish(scope, ScalingMode::Fit, Some(ticket)));
+        ticket.ticket.request_id = 0;
+        ticket.ticket.output_generation += 1;
+        ticket.phase = Applied { sequence: 3 };
+        assert!(!lane.publish(scope, ScalingMode::Fit, Some(ticket)));
     }
 
     #[test]
@@ -3985,7 +4361,7 @@ mod tests {
         assert_eq!(overrides.get("MANGOHUD").map(String::as_str), Some("1"));
         assert_eq!(
             overrides.get("MANGOHUD_CONFIG").map(String::as_str),
-            Some("position=top-right,fps_only,fps_limit=60")
+            Some("position=top-right,fps_limit=30,fps_only")
         );
         assert!(!overrides.contains_key("MESA_VK_WSI_PRESENT_MODE"));
         assert!(!overrides.contains_key("WINE_FULLSCREEN_FSR"));

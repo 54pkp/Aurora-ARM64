@@ -33,9 +33,15 @@ mod renderer;
 mod spv;
 #[cfg(any(target_os = "linux", test))]
 mod vk_abi;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod half_rate;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod frame_pacing;
 
 #[cfg(any(target_os = "linux", test))]
 mod layer {
+    use crate::frame_pacing;
+    use crate::half_rate;
     use crate::input::{self, SurfaceKind};
     use crate::net;
     use crate::renderer::OverlayRenderer;
@@ -122,6 +128,7 @@ mod layer {
             self.release_input(key);
             if let Some(entry) = self.live.remove(&key) {
                 entry.retired.store(true, Ordering::Release);
+                frame_pacing::retire(entry.present_source);
                 self.retired.insert(key, entry);
             }
         }
@@ -130,6 +137,7 @@ mod layer {
             self.release_input(key);
             let entry = self.live.remove(&key).or_else(|| self.retired.remove(&key))?;
             entry.retired.store(true, Ordering::Release);
+            frame_pacing::retire(entry.present_source);
             Some(entry)
         }
 
@@ -254,6 +262,7 @@ mod layer {
                 get_physical_device_surface_capabilities: unsafe { load_inst_fn(next_gipa, inst, c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR") },
             };
             INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).insert(key, id);
+            half_rate::instance_created(key, inst);
         }
         res
     }
@@ -264,6 +273,8 @@ mod layer {
             let mut g = INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
             (g.remove(&key), g.is_empty())
         };
+        half_rate::instance_destroyed(key);
+        frame_pacing::instance_destroyed(key);
         if empty {
             net::shared().shutdown();
         }
@@ -332,6 +343,7 @@ mod layer {
     ) {
         let key = unsafe { dispatch_key(instance) };
         let surface_key = (key, surface);
+        half_rate::surface_destroyed(surface_key);
         SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).retire_surface(surface_key);
         SURFACES.lock().unwrap_or_else(|e| e.into_inner()).remove(&surface_key);
         let f = INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).and_then(|d| d.destroy_surface);
@@ -369,6 +381,7 @@ mod layer {
         let dev = unsafe { *p_device };
         let dev_key = unsafe { dispatch_key(dev) };
         let inst_key = unsafe { dispatch_key(physical_device) };
+        unsafe { half_rate::device_created(dev_key, inst_key, physical_device, p_create_info, next_gipa) };
 
         let mut mem_props = VkPhysicalDeviceMemoryProperties::default();
         if let Some(get_mem) = INSTANCES
@@ -502,6 +515,7 @@ mod layer {
             with_device_queues(key, || {
                 // Remove old gates before the downstream driver recycles any handles.
                 QUEUES.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, info| info.device_key != key);
+                unsafe { half_rate::device_destroyed(key, device, state.dd.get_device_proc_addr) };
                 unsafe { (state.dd.destroy_device)(device, p_allocator) }
             });
         }
@@ -599,6 +613,7 @@ mod layer {
         // Retire at the creation attempt, including when the downstream creation fails.
         // Already-acquired images are still passed through until the application destroys it.
         if ci.oldSwapchain != 0 {
+            half_rate::chain_retired(dev_key, ci.oldSwapchain);
             SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).retire((dev_key, ci.oldSwapchain));
         }
         let mut res = if mutated_usage {
@@ -612,21 +627,45 @@ mod layer {
             ci.imageUsage = orig_usage;
             res = unsafe { create_fn(device, p_create_info, p_allocator, p_swapchain) };
         }
+        half_rate::device_result(dev_key, res);
+        record_pacing_device_result(dev_key, res);
         if res == VK_SUCCESS && !p_swapchain.is_null() {
             let sw = unsafe { *p_swapchain };
             if sw != 0 {
                 let can_color_att = (ci.imageUsage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
-                SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).live.insert((dev_key, sw), Arc::new(Entry {
-                    surface: (inst_key, ci.surface),
-                    present_source: NEXT_PRESENT_SOURCE.fetch_add(1, Ordering::Relaxed),
-                    retired: AtomicBool::new(false),
-                    state: Mutex::new(SwapchainState {
-                        device, device_key: dev_key, format: ci.imageFormat,
-                        can_copy_src: (ci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0,
-                        width: ci.imageExtent.width, height: ci.imageExtent.height,
-                        renderer: None, init_failed: !can_color_att,
-                    }),
-                }));
+                let surface = (inst_key, ci.surface);
+                let present_source = NEXT_PRESENT_SOURCE.fetch_add(1, Ordering::Relaxed);
+                let native = SURFACES.lock().unwrap_or_else(|e| e.into_inner())
+                    .get(&surface).is_some_and(|kind| matches!(kind, SurfaceKind::Wayland));
+                {
+                    let mut chains = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner());
+                    chains.live.insert((dev_key, sw), Arc::new(Entry {
+                        surface,
+                        present_source,
+                        retired: AtomicBool::new(false),
+                        state: Mutex::new(SwapchainState {
+                            device, device_key: dev_key, format: ci.imageFormat,
+                            can_copy_src: (ci.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0,
+                            width: ci.imageExtent.width, height: ci.imageExtent.height,
+                            renderer: None, init_failed: !can_color_att,
+                        }),
+                    }));
+                    // Pacing is independent of overlay rendering usage, the
+                    // graphics queue family, and whether the app uses VRS.
+                    // A splash/helper chain is not a gameplay authority.
+                    if native && ci.imageExtent.width >= 128 && ci.imageExtent.height >= 128 {
+                        frame_pacing::register(dev_key, inst_key, present_source);
+                    }
+                }
+                // Inspect only original native color targets, not transfers
+                // or attachment usage the HUD layer added on the app's behalf.
+                if native && ci.imageArrayLayers == 1
+                    && orig_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT != 0
+                {
+                    unsafe {
+                        half_rate::chain_created(device, dev_key, sw, present_source, surface, ci.imageFormat);
+                    }
+                }
             }
         }
         res
@@ -641,11 +680,18 @@ mod layer {
             return;
         }
         let dev_key = unsafe { dispatch_key(device) };
+        half_rate::chain_retired(dev_key, swapchain);
         let removed = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner()).take((dev_key, swapchain));
         if let Some(entry) = removed { teardown(entry); }
         let f = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&dev_key).and_then(|s| s.dd.destroy_swapchain);
         if let Some(f) = f {
             unsafe { f(device, swapchain, p_allocator) };
+        }
+    }
+
+    fn record_pacing_device_result(dev_key: usize, result: VkResult) {
+        if result == VK_VRS_DEVICE_LOST {
+            frame_pacing::device_lost(dev_key);
         }
     }
 
@@ -672,25 +718,66 @@ mod layer {
         let img_idx = unsafe { *pi.pImageIndices };
 
         let record_result = |result| {
+            record_pacing_device_result(dev_key, result);
             if matches!(result, VK_ERROR_OUT_OF_DATE_KHR | VK_ERROR_SURFACE_LOST_KHR) {
                 let mut chains = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner());
                 for i in 0..pi.swapchainCount as usize {
                     // Preserve healthy siblings when the caller requested per-chain results.
                     let item = if pi.pResults.is_null() { result } else { unsafe { *pi.pResults.add(i) } };
                     if matches!(item, VK_ERROR_OUT_OF_DATE_KHR | VK_ERROR_SURFACE_LOST_KHR) {
-                        chains.retire((dev_key, unsafe { *pi.pSwapchains.add(i) }));
+                        let sw = unsafe { *pi.pSwapchains.add(i) };
+                        half_rate::chain_retired(dev_key, sw);
+                        chains.retire((dev_key, sw));
                     }
                 }
             }
             result
         };
-        let passthrough = || record_result(with_queue(queue, || unsafe { present_fn(queue, p_present_info) }));
+        let forward = |provided, direct, pace: Option<(&Entry, Option<frame_pacing::Waited>)>| with_queue(queue, || unsafe {
+            let call = pace.and_then(|(entry, waited)| {
+                frame_pacing::before_present(entry.present_source, waited, || !entry.retired.load(Ordering::Acquire))
+            });
+            let r = present_fn(queue, provided);
+            if let (Some(call), Some((entry, _))) = (call, pace) {
+                let after = Instant::now();
+                // A failed aggregate operation need not populate every item.
+                // With a single chain and no pResults, aggregate is its result.
+                let per_chain = (accepted_present(r, None) && !pi.pResults.is_null()).then(|| *pi.pResults);
+                frame_pacing::after_present(call, after, r, per_chain, || !entry.retired.load(Ordering::Acquire));
+            }
+            if net::is_enabled() {
+                half_rate::presented(dev_key, queue, &pi, r, direct);
+            }
+            r
+        });
+        let passthrough = || record_result(forward(p_present_info, true, None));
         if !net::is_enabled() { return passthrough(); }
-        let entry = SWAPCHAINS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .live.get(&(dev_key, sw_handle)).cloned();
+        let (entry, _mixed) = {
+            let chains = SWAPCHAINS.lock().unwrap_or_else(|e| e.into_inner());
+            let mixed = (pi.swapchainCount > 1).then(|| {
+                // Keep the affected sources unattributable until this whole
+                // mixed call has returned, even on a different queue.
+                frame_pacing::ambiguous((0..pi.swapchainCount as usize).filter_map(|i| {
+                    let handle = unsafe { *pi.pSwapchains.add(i) };
+                    chains.live.get(&(dev_key, handle)).map(|entry| entry.present_source)
+                }))
+            });
+            (chains.live.get(&(dev_key, sw_handle)).cloned(), mixed)
+        };
         let Some(sw_entry) = entry else { return passthrough(); };
+        let native_pacing = pi.swapchainCount == 1
+            && SURFACES.lock().unwrap_or_else(|e| e.into_inner())
+                .get(&sw_entry.surface).is_some_and(|kind| matches!(kind, SurfaceKind::Wayland))
+            && QUEUES.lock().unwrap_or_else(|e| e.into_inner())
+                .get(&(queue as usize)).is_some_and(|q| q.device_key == dev_key);
+        let _unattributed = (!native_pacing && pi.swapchainCount == 1)
+            .then(|| frame_pacing::ambiguous([sw_entry.present_source]));
+        let pace = native_pacing.then(|| {
+            // The wait can be revoked, and neither the queue nor swapchain
+            // nor device-state mutex is held while the thread is sleeping.
+            let waited = frame_pacing::wait(sw_entry.present_source, || !sw_entry.retired.load(Ordering::Acquire));
+            (sw_entry.as_ref(), waited)
+        });
 
         // Keep the per-swapchain lock held across `present_fn` whenever we
         // chain `done_sem` so concurrent `vkDestroySwapchainKHR` /
@@ -800,9 +887,9 @@ mod layer {
             let mut modified_pi = pi;
             modified_pi.waitSemaphoreCount = 1;
             modified_pi.pWaitSemaphores = &done_sem;
-            with_queue(queue, || unsafe { present_fn(queue, &modified_pi) })
+            forward(&modified_pi, false, pace)
         } else {
-            with_queue(queue, || unsafe { present_fn(queue, p_present_info) })
+            forward(p_present_info, true, pace)
         };
         if let Some(generation) = native_present && accepted_present(res, None)
             && !sw_entry.retired.load(Ordering::Acquire)
@@ -1408,11 +1495,73 @@ mod layer {
             }
         };
     }
-    queue_forward!(guarded_submit, c"vkQueueSubmit", (n: u32, p: *const VkSubmitInfo, fence: VkFence), VkResult, -3);
-    queue_forward!(guarded_submit2, c"vkQueueSubmit2", (n: u32, p: *const c_void, fence: VkFence), VkResult, -3);
-    queue_forward!(guarded_submit2_khr, c"vkQueueSubmit2KHR", (n: u32, p: *const c_void, fence: VkFence), VkResult, -3);
-    queue_forward!(guarded_sparse, c"vkQueueBindSparse", (n: u32, p: *const c_void, fence: VkFence), VkResult, -3);
-    queue_forward!(guarded_queue_idle, c"vkQueueWaitIdle", (), VkResult, -3);
+    pub(super) unsafe fn half_rate_next<T>(handle: *mut c_void, name: &CStr) -> Option<(usize, T)> {
+        if handle.is_null() {
+            return None;
+        }
+        let key = unsafe { dispatch_key(handle) };
+        let (device, gdpa) = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+            .map(|s| (s.device, s.dd.get_device_proc_addr))?;
+        Some((key, unsafe { load_dev_fn(gdpa, device, name) }?))
+    }
+
+    unsafe extern "C" fn guarded_submit(queue: VkQueue, n: u32, p: *const VkSubmitInfo, fence: VkFence) -> VkResult {
+        let Some((key, f)) = (unsafe { half_rate_next::<PFN_vkQueueSubmit>(queue, c"vkQueueSubmit") }) else { return -3 };
+        with_queue(queue, || unsafe {
+            let result = f(queue, n, p, fence);
+            record_pacing_device_result(key, result);
+            if net::is_enabled() {
+                half_rate::submitted(key, queue, n, p, result);
+            }
+            result
+        })
+    }
+
+    unsafe fn forward_submit2(queue: VkQueue, n: u32, p: *const VkSubmitInfo2, fence: VkFence, name: &CStr) -> VkResult {
+        type Submit = unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo2, VkFence) -> VkResult;
+        let Some((key, f)) = (unsafe { half_rate_next::<Submit>(queue, name) }) else { return -3 };
+        with_queue(queue, || unsafe {
+            let result = f(queue, n, p, fence);
+            record_pacing_device_result(key, result);
+            if net::is_enabled() {
+                half_rate::submitted2(key, queue, n, p, result);
+            }
+            result
+        })
+    }
+
+    unsafe extern "C" fn guarded_submit2(queue: VkQueue, n: u32, p: *const VkSubmitInfo2, fence: VkFence) -> VkResult {
+        unsafe { forward_submit2(queue, n, p, fence, c"vkQueueSubmit2") }
+    }
+
+    unsafe extern "C" fn guarded_submit2_khr(queue: VkQueue, n: u32, p: *const VkSubmitInfo2, fence: VkFence) -> VkResult {
+        unsafe { forward_submit2(queue, n, p, fence, c"vkQueueSubmit2KHR") }
+    }
+
+    unsafe extern "C" fn guarded_sparse(queue: VkQueue, n: u32, p: *const c_void, fence: VkFence) -> VkResult {
+        type Sparse = unsafe extern "C" fn(VkQueue, u32, *const c_void, VkFence) -> VkResult;
+        let Some((key, f)) = (unsafe { half_rate_next::<Sparse>(queue, c"vkQueueBindSparse") }) else { return -3 };
+        with_queue(queue, || unsafe {
+            let result = f(queue, n, p, fence);
+            record_pacing_device_result(key, result);
+            if net::is_enabled() {
+                half_rate::forget_signals(key, result);
+            }
+            result
+        })
+    }
+
+    unsafe extern "C" fn guarded_queue_idle(queue: VkQueue) -> VkResult {
+        let Some((key, f)) = (unsafe { half_rate_next::<PFN_vkQueueWaitIdle>(queue, c"vkQueueWaitIdle") }) else { return -3 };
+        with_queue(queue, || unsafe {
+            let result = f(queue);
+            record_pacing_device_result(key, result);
+            if net::is_enabled() {
+                half_rate::device_result(key, result);
+            }
+            result
+        })
+    }
     queue_forward!(guarded_begin_label, c"vkQueueBeginDebugUtilsLabelEXT", (p: *const c_void), (), ());
     queue_forward!(guarded_end_label, c"vkQueueEndDebugUtilsLabelEXT", (), (), ());
     queue_forward!(guarded_insert_label, c"vkQueueInsertDebugUtilsLabelEXT", (p: *const c_void), (), ());
@@ -1423,7 +1572,14 @@ mod layer {
         let key = unsafe { dispatch_key(device) };
         let f = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|s| s.dd.device_wait_idle);
         let Some(f) = f else { return -3 };
-        with_device_queues(key, || unsafe { f(device) })
+        with_device_queues(key, || unsafe {
+            let result = f(device);
+            record_pacing_device_result(key, result);
+            if net::is_enabled() {
+                half_rate::device_result(key, result);
+            }
+            result
+        })
     }
 
     // Snapshot before blocking. No driver or entry teardown runs under the queue
@@ -1496,7 +1652,9 @@ mod layer {
         let key = unsafe { dispatch_key(instance) };
         let next = INSTANCES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|d| d.get_instance_proc_addr);
         let next = next.and_then(|f| unsafe { f(instance, p_name) })?;
-        Some(if let Some(p) = queue_proc(name) {
+        Some(if let Some(p) = queue_proc(name).or_else(|| {
+            if net::is_enabled() { half_rate::proc(name) } else { None }
+        }) {
             unsafe { std::mem::transmute::<*const (), unsafe extern "C" fn()>(p) }
         } else { next })
     }
@@ -1529,7 +1687,9 @@ mod layer {
         let key = unsafe { dispatch_key(device) };
         let next = DEVICES.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|s| s.dd.get_device_proc_addr);
         let next = next.and_then(|f| unsafe { f(device, p_name) })?;
-        Some(if let Some(p) = queue_proc(name) {
+        Some(if let Some(p) = queue_proc(name).or_else(|| {
+            if net::is_enabled() { half_rate::proc(name) } else { None }
+        }) {
             unsafe { std::mem::transmute::<*const (), unsafe extern "C" fn()>(p) }
         } else { next })
     }

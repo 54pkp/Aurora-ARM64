@@ -36,6 +36,11 @@ struct OutboundState {
 }
 
 struct Outbound {
+    // Nonzero only after a versioned native HELLO, its launch token and the
+    // kernel's exact loopback client socket owner have all been checked.
+    render_generation: std::sync::atomic::AtomicU64,
+    render_peer_birth: std::sync::atomic::AtomicU64,
+    render_inbox: Mutex<VecDeque<(std::time::Instant, FromGame)>>,
     state: Mutex<OutboundState>,
     notify: tokio::sync::Notify,
     closed_notify: tokio::sync::Notify,
@@ -44,6 +49,9 @@ struct Outbound {
 impl Outbound {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            render_generation: 0.into(),
+            render_peer_birth: 0.into(),
+            render_inbox: Default::default(),
             state: Mutex::new(OutboundState {
                 reliable: VecDeque::new(),
                 reliable_bytes: 0,
@@ -156,11 +164,46 @@ pub struct Conn {
 }
 
 impl Conn {
+    pub fn take_render_packets(&self) -> Vec<(std::time::Instant, FromGame)> {
+        let mut q = self
+            .to_game
+            .render_inbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_closed() {
+            q.clear();
+        }
+        q.drain(..).collect()
+    }
+    /// Compare the compositor-authenticated root's process identity with the
+    /// kernel-verified IPC peer. A PID alone is never sufficient to issue.
+    pub fn managed_game_peer(&self, pid: u32, start_ticks: u64) -> Option<u64> {
+        let recorded = self
+            .to_game
+            .render_peer_birth
+            .load(std::sync::atomic::Ordering::Acquire);
+        if start_ticks == 0 || recorded != start_ticks {
+            return None;
+        }
+        self.managed_layer_generation(pid)
+    }
+    pub fn managed_layer_generation(&self, expected_pid: u32) -> Option<u64> {
+        let g = self
+            .to_game
+            .render_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        (expected_pid != 0 && self.pid == expected_pid && g != 0 && !self.is_closed()).then_some(g)
+    }
+
     /// Queue a message; false once the game is gone.
     /// Mesh-only frames coalesce into a single latest-frame slot so a stalled
     /// game never causes unbounded memory growth.
     pub fn send(&self, m: &ToGame) -> bool {
         if self.is_closed() { return false }
+        if let ToGame::RenderRequest{ticket,..} = m {
+            if self.managed_layer_generation(self.pid) != Some(ticket.connection_generation){return false;}
+        }
+        if matches!(m,ToGame::RenderChallenge{..}|ToGame::RenderWelcome(_)){return false;} // transport handshake only
         let Some(body)=encode_parent_overlay_message(parent_screenshot_allowed(),m) else {return false;};
         match m {
             ToGame::Frame { set, free, .. } if set.is_empty() && free.is_empty() => {
@@ -175,6 +218,9 @@ impl Conn {
 
     /// Queue an already encoded message.
     pub fn send_encoded(&self, body: Vec<u8>) -> bool {
+        if body.first().is_some_and(|v| wire::is_managed_to_game(*v)) {
+            return ToGame::decode(&body).is_ok_and(|m| self.send(&m));
+        }
         if !parent_screenshot_allowed() {
             // Encoded callers cannot bypass the same typed QA gate.
             return ToGame::decode(&body).is_ok_and(|m|self.send(&m));
@@ -187,6 +233,18 @@ impl Conn {
     }
 }
 
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if self
+            .to_game
+            .render_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0
+        {
+            self.to_game.close();
+        }
+    }
+}
 static NEW: Mutex<Vec<Conn>> = Mutex::new(Vec::new());
 type Waker = Arc<dyn Fn() + Send + Sync>;
 static WAKER: OnceLock<Waker> = OnceLock::new();
@@ -261,7 +319,8 @@ pub(crate) async fn accept_tcp(listener: tokio::net::TcpListener, app_for: impl 
         match listener.accept().await {
             Ok((stream, peer)) if peer.ip().is_loopback() => {
                 let _ = stream.set_nodelay(true);
-                tokio::spawn(serve(stream, app_for.clone()));
+                let endpoints = stream.local_addr().ok().map(|server| (server, peer));
+                tokio::spawn(serve_bound(stream, app_for.clone(), endpoints));
             }
             Ok(_) => {}
             Err(e) => {
@@ -286,14 +345,177 @@ async fn read_message(r: &mut (impl tokio::io::AsyncRead + Unpin), max_bytes: us
     Ok(body)
 }
 
+#[cfg(any(windows, test))]
 async fn serve<S>(pipe: S, app_for: Arc<dyn Fn(&str) -> Option<LaunchLease> + Send + Sync>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    serve_bound(pipe, app_for, None).await;
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn birth_from_stat(stat: &str, pid: u32) -> Option<u64> {
+    // Field 2 may contain spaces or ')'; count after the last close paren.
+    let (head, fields) = stat.rsplit_once(')')?;
+    if head.split_once('(')?.0.trim().parse::<u32>().ok()? != pid {
+        return None;
+    }
+    fields
+        .split_ascii_whitespace()
+        .nth(19)?
+        .parse::<u64>()
+        .ok()
+        .filter(|n| *n != 0)
+}
+#[cfg(target_os = "linux")]
+fn birth_ticks(pid: u32) -> Option<u64> {
+    birth_from_stat(
+        &std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?,
+        pid,
+    )
+}
+/// Credentials come from a kernel AF_UNIX connection, not from TCP. The
+/// abstract name is bound BEFORE the prompt, contains no credential/token,
+/// and disappears on close (including timeout/cancel). The stream carries no
+/// app data. Port owner, process birth and actual Unix PID/UID must all agree.
+#[cfg(target_os = "linux")]
+async fn credential_handshake(
+    w: &mut (impl tokio::io::AsyncWrite + Unpin),
+    pid: u32,
+    g: u64,
+    endpoints: (std::net::SocketAddr, std::net::SocketAddr),
+) -> Option<u64> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            fs::MetadataExt,
+            net::{SocketAddr, UnixListener},
+        },
+    };
+    use tokio::io::AsyncWriteExt;
+    let (server, client) = endpoints;
+    if pid == 0 || g == 0 {
+        return None;
+    }
+    let birth = tokio::task::spawn_blocking(move || {
+        let before = birth_ticks(pid)?;
+        (verified_socket_owner(pid, server, client) && birth_ticks(pid) == Some(before))
+            .then_some(before)
+    })
+    .await
+    .ok()??;
+    let host_pid = std::process::id();
+    let addr = SocketAddr::from_abstract_name(wire::credential_socket(host_pid, g)).ok()?;
+    let listener = UnixListener::bind_addr(&addr).ok()?;
+    listener.set_nonblocking(true).ok()?;
+    let listener = tokio::net::UnixListener::from_std(listener).ok()?;
+    let m = ToGame::RenderChallenge {
+        host_pid,
+        connection: g,
+    }
+    .encode();
+    let mut frame = Vec::with_capacity(m.len() + 4);
+    frame.extend_from_slice(&(m.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&m);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        w.write_all(&frame).await.ok()?;
+        w.flush().await.ok()?;
+        let (stream, _) = listener.accept().await.ok()?;
+        let cred = stream.peer_cred().ok()?; // SO_PEERCRED on Linux
+        let pid_ok = cred.pid().and_then(|n| u32::try_from(n).ok()) == Some(pid);
+        let uid = std::fs::metadata("/proc/self").ok()?.uid();
+        (pid_ok && cred.uid() == uid && birth_ticks(pid) == Some(birth)).then_some(birth)
+    })
+    .await
+    .ok()?
+}
+
+/// A self-reported PID or a loopback token alone isn't a layer identity.
+/// Check the already established *client-side* socket inode against the
+/// claimed process. No command lines, FD targets or network contents are used.
+/// If procfs, IPv4 tuples or identity are unavailable retain legacy overlay only.
+#[cfg(target_os = "linux")]
+fn verified_socket_owner(
+    pid: u32,
+    server: std::net::SocketAddr,
+    client: std::net::SocketAddr,
+) -> bool {
+    use std::{
+        fs,
+        io::{BufRead, BufReader},
+        os::unix::fs::{FileTypeExt, MetadataExt},
+    };
+    let (std::net::SocketAddr::V4(server), std::net::SocketAddr::V4(client)) = (server, client)
+    else {
+        return false;
+    };
+    if pid == 0 || !server.ip().is_loopback() || !client.ip().is_loopback() {
+        return false;
+    }
+    let root = std::path::PathBuf::from(format!("/proc/{pid}"));
+    let Ok(process) = fs::metadata(&root) else {
+        return false;
+    };
+    let address = |a: std::net::SocketAddrV4| {
+        format!(
+            "{:08X}:{:04X}",
+            u32::from_ne_bytes(a.ip().octets()),
+            a.port()
+        )
+    };
+    let (local, remote) = (address(client), address(server));
+    let Ok(tcp) = fs::File::open(root.join("net/tcp")) else {
+        return false;
+    };
+    let mut inode = None;
+    for row in BufReader::new(tcp).lines().skip(1).take(65536) {
+        let Ok(row) = row else { return false };
+        let mut f = row.split_ascii_whitespace();
+        f.next();
+        if f.next() != Some(local.as_str())
+            || f.next() != Some(remote.as_str())
+            || f.next() != Some("01")
+        {
+            continue;
+        }
+        let Some(n) = f
+            .nth(5)
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|n| *n != 0)
+        else {
+            return false;
+        };
+        if inode.replace(n).is_some() {
+            return false;
+        }
+    }
+    let Some(inode) = inode else { return false };
+    let Ok(fds) = fs::read_dir(root.join("fd")) else {
+        return false;
+    };
+    // stat follows the procfs link, without inspecting paths or opening user FDs.
+    let owns = fds.take(65536).filter_map(Result::ok).any(|f| {
+        fs::metadata(f.path()).is_ok_and(|m| m.file_type().is_socket() && m.ino() == inode)
+    });
+    owns && fs::metadata(&root)
+        .is_ok_and(|now| now.dev() == process.dev() && now.ino() == process.ino())
+}
+static NEXT_RENDER_CONNECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+async fn serve_bound<S>(pipe: S, app_for: Arc<dyn Fn(&str) -> Option<LaunchLease> + Send + Sync>,
+    endpoints: Option<(std::net::SocketAddr,std::net::SocketAddr)>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
     use tokio::io::AsyncWriteExt;
     let (mut r, mut w) = tokio::io::split(pipe);
     let hello = tokio::time::timeout(std::time::Duration::from_secs(10), read_message(&mut r, MAX_HELLO_BYTES)).await;
-    let Ok(Ok(Ok(FromGame::Hello { token, pid, width, height }))) = hello.map(|m| m.map(|b| FromGame::decode(&b))) else { return };
+    let Ok(Ok(Ok(handshake))) = hello.map(|m| m.map(|b| FromGame::decode(&b))) else {return;};
+    let (token,pid,width,height,versioned)=match handshake {
+        FromGame::Hello{token,pid,width,height}=>(token,pid,width,height,false),
+        FromGame::LayerHello{token,pid,width,height}=>(token,pid,width,height,true),
+        _=>return,
+    };
     let Some((app_id, mut lifetime)) = app_for(&token) else {
         tracing::warn!("overlay: connection with an unknown launch token");
         return;
@@ -301,6 +523,39 @@ where
     tracing::info!("in-game overlay: app {app_id} (pid {pid}) draws it, {width}x{height}");
     let (in_tx, in_rx) = std::sync::mpsc::channel();
     let outbound = Outbound::new();
+    let generation = if versioned && endpoints.is_some() && lifetime.has_changed().is_ok() {
+        NEXT_RENDER_CONNECTION
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |v| v.checked_add(1),
+            )
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    #[cfg(target_os = "linux")]
+    let birth = if let (Some(ep), true) = (endpoints, generation != 0) {
+        tokio::select! {biased; _=lifetime.changed()=>return, result=credential_handshake(&mut w,pid,generation,ep)=>result}
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let birth = None::<u64>;
+    let generation = if let Some(birth) = birth.filter(|_| lifetime.has_changed().is_ok()) {
+        outbound
+            .render_peer_birth
+            .store(birth, std::sync::atomic::Ordering::Release);
+        outbound
+            .render_generation
+            .store(generation, std::sync::atomic::Ordering::Release);
+        if !outbound.push_reliable(ToGame::RenderWelcome(generation).encode(), false) {
+            return;
+        }
+        generation
+    } else {
+        0
+    };
     NEW.lock().unwrap().push(Conn {
         app_id, pid, size: (width, height), from_game: in_rx, to_game: outbound.clone(), lifetime: lifetime.clone(),
     });
@@ -336,7 +591,33 @@ where
         };
         match FromGame::decode(&body) {
             // The handshake belongs to this connection only.
-            Ok(FromGame::Hello { .. }) => break,
+            Ok(FromGame::Hello { .. } | FromGame::LayerHello { .. }) => break,
+            Ok(FromGame::RenderOffer { connection, .. })
+                if generation == 0 || connection != generation =>
+            {
+                continue;
+            }
+            Ok(FromGame::RenderReply(t, _))
+                if generation == 0 || t.connection_generation != generation =>
+            {
+                continue;
+            }
+            Ok(m @ (FromGame::RenderOffer { .. } | FromGame::RenderReply(..))) => {
+                // Timestamp on ingress, never when a stalled UI eventually polls.
+                // Overflow invalidates the connection (and its permits) rather
+                // than silently dropping an ordered revoke/chain transition.
+                {
+                    let mut q = outbound
+                        .render_inbox
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if q.len() >= 64 {
+                        break;
+                    }
+                    q.push_back((std::time::Instant::now(), m));
+                }
+                wake();
+            }
             Ok(m) => {
                 // Drop the entire capture family at the transport boundary,
                 // including unsolicited/late ACKs and partial RGB streams.
@@ -1131,4 +1412,36 @@ mod tests {
             assert_eq!(std::str::from_utf8(&buf[..written - 1]).unwrap(), expected);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn managed_peer_requires_real_birth_and_same_pid_not_hello_fields() {
+    let mut fields = vec!["0"; 21];
+    fields[0] = "R";
+    fields[19] = "4317";
+    let stat = format!("73 (process ) with space) {}", fields.join(" "));
+    assert_eq!(birth_from_stat(&stat, 73), Some(4317));
+    assert_eq!(birth_from_stat(&stat, 74), None);
+    let live = tokio::sync::watch::channel(());
+    let conn = Conn {
+        app_id: 7,
+        pid: 73,
+        size: (8, 8),
+        from_game: std::sync::mpsc::channel().1,
+        to_game: Outbound::new(),
+        lifetime: live.1,
+    };
+    assert_eq!(conn.managed_game_peer(73, 4317), None); // ordinary Steam/TCP hello
+    conn.to_game
+        .render_peer_birth
+        .store(4317, std::sync::atomic::Ordering::Release);
+    conn.to_game
+        .render_generation
+        .store(19, std::sync::atomic::Ordering::Release);
+    assert_eq!(conn.managed_game_peer(73, 4317), Some(19));
+    assert_eq!(conn.managed_game_peer(74, 4317), None);
+    assert_eq!(conn.managed_game_peer(73, 4318), None);
+    drop(live.0);
+    assert_eq!(conn.managed_game_peer(73, 4317), None);
 }
