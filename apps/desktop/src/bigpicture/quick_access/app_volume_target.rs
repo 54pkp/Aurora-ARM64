@@ -438,6 +438,10 @@ pub(in crate::bigpicture) struct Intent {
 }
 
 impl Intent {
+    fn track_id(&self) -> Id {
+        self.binding.row_id()
+    }
+
     #[cfg(test)]
     pub(super) fn receipt_fixture() -> Self {
         let stream = tests::stream("41", "Fixture", Some(42), 26);
@@ -778,7 +782,6 @@ impl Gate {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn current_track(&self) -> Option<Id> {
         self.group_current.or_else(|| self.displayed.as_ref().map(Binding::row_id))
     }
