@@ -320,6 +320,11 @@ macro_rules! t {
     ($s:literal) => {
         $crate::tr($s)
     };
+    // Keep the literal first so the same application-string extraction
+    // covers explicit-language renderers without a duplicate dead lookup.
+    ($s:literal, @lang $lang:expr $(,)?) => {
+        $crate::tr_for_language($lang, $s)
+    };
     ($s:literal, $($k:ident = $v:expr),+ $(,)?) => {
         $crate::trf($s, &[$((stringify!($k), ($v).to_string())),+])
     };
@@ -383,25 +388,43 @@ mod tests {
     #[test]
     fn w203_gap2_system_headings_have_four_locale_labels() {
         let labels = [
-            ("Software Updates", "软件更新"),
-            ("Client update package", "客户端更新包"),
-            ("Launcher clock", "启动器时钟"),
-            ("Device and build information", "设备与构建信息"),
+            ("Updates", "更新", "Updates"),
+            ("Client update package", "客户端更新包", "ClientPackage"),
+            ("Beta Participation", "参与测试", "BetaParticipation"),
+            ("System Settings", "系统设置", "Clock"),
+            ("Aurora maintenance", "Aurora 维护", "Maintenance"),
+            ("Device and build information", "设备与构建信息", "Device"),
         ];
         let used = app_strings();
-        for (key, _) in labels {
+        // The actual renderer's title_for match must use each literal
+        // through the same extractable macro as its visible translation.
+        // Merely retaining an obsolete catalog entry, test-only t! or an
+        // unrelated call site does not prove that title is used here.
+        let source = include_str!("../../../apps/desktop/src/bigpicture/settings/system.rs");
+        let (_, body) = source.split_once("impl SystemGroup {").expect("system group provider");
+        let (body, _) = body.split_once("// Compatibility projection for tests").expect("provider boundary");
+        for (key, _, variant) in labels {
             assert!(used.iter().any(|s| s == key), "unused system heading: {key}");
+            let origin = format!("Self::{variant} => t!(\"{key}\", @lang lang)");
+            assert!(body.contains(&origin), "missing actual SystemGroup title origin: {key}");
         }
         for lang in Lang::ALL.into_iter().filter(|lang| *lang != Lang::English) {
             let catalog = table(lang).unwrap();
-            for (key, original_zh) in labels {
+            let mut unique = std::collections::HashSet::new();
+            for (key, original_zh, _) in labels {
                 let value = catalog.get(key).copied().unwrap_or_default();
                 assert!(!value.trim().is_empty() && value != key, "{lang:?}: {key}");
+                assert_eq!(tr_for_language(lang,key),value,"{lang:?}: actual lookup {key}");
+                assert!(unique.insert(value), "{lang:?}: duplicate title {key}");
                 if lang == Lang::SimplifiedChinese {
                     assert_eq!(value, original_zh);
                 }
             }
         }
+        // Explicit locale uses the exact same implementation and never
+        // mutates the app's global current-language state.
+        assert_eq!(t!("Updates", @lang Lang::SimplifiedChinese), "更新");
+        assert_eq!(t!("System Settings", @lang Lang::English), "System Settings");
     }
 
     #[test]

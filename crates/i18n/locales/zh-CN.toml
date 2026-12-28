@@ -6943,3 +6943,16 @@
 "Confirmed friends only" = "仅限已确认好友"
 "More" = "更多"
 "Steam Networking" = "Steam 网络"
+
+# W50 controller, System and scoped filter/gyro labels
+"For games without official controller support, browse Community Layouts." = "没有官方手柄支持的游戏，可浏览社区布局。"
+"Controller-specific changes are available through the gear icon menu above." = "通过上方齿轮菜单可更改特定手柄的设置。"
+"Quick Settings by Action Set" = "操作集快捷设置"
+"Add command" = "添加命令"
+"Beta Participation" = "参与测试"
+"System Settings" = "系统设置"
+"Aurora maintenance" = "Aurora 维护"
+"Press {key} to close and discard unsaved changes." = "按 {key} 关闭并丢弃未保存的更改。"
+"No gyro sensor" = "未检测到陀螺仪传感器"
+"Gyroscope inspection only" = "仅查看陀螺仪状态"
+"Controller selection expired" = "手柄选择已失效"

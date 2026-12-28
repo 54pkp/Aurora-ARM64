@@ -6949,3 +6949,16 @@
 "Confirmed friends only" = "Amis confirmés uniquement"
 "More" = "Plus"
 "Steam Networking" = "Réseau Steam"
+
+# W50 controller, System and scoped filter/gyro labels
+"For games without official controller support, browse Community Layouts." = "Pour les jeux sans prise en charge officielle des manettes, parcourez les configurations de la communauté."
+"Controller-specific changes are available through the gear icon menu above." = "Les réglages propres à la manette sont accessibles depuis le menu en forme d’engrenage ci-dessus."
+"Quick Settings by Action Set" = "Réglages rapides par ensemble d’actions"
+"Add command" = "Ajouter une commande"
+"Beta Participation" = "Programmes bêta"
+"System Settings" = "Paramètres du système"
+"Aurora maintenance" = "Maintenance Aurora"
+"Press {key} to close and discard unsaved changes." = "Appuyez sur {key} pour fermer et abandonner les modifications non enregistrées."
+"No gyro sensor" = "Aucun capteur gyroscopique"
+"Gyroscope inspection only" = "Consultation du gyroscope uniquement"
+"Controller selection expired" = "La sélection de manette a expiré"
