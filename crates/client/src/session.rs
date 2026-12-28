@@ -9,6 +9,214 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+// enums_clientserver.proto: ClientGetEmoticonList / ClientEmoticonList.
+// These are CM packet IDs, not Unified Service names. The CM response has
+// no list revision; the authenticated connection + one read per login is its fence.
+const GET_OSK_LIST: u32 = 9330;
+const OSK_LIST: u32 = 9331;
+const OSK_WIRE_MAX: usize = 128 * 1024;
+const OSK_ROWS_MAX: usize = 4096;
+
+#[derive(Default)]
+struct OskListRead {
+    attempted: Option<(SteamId, u64)>,
+    pending: bool,
+}
+
+impl OskListRead {
+    fn begin(&mut self, owner: SteamId, epoch: u64, live: bool, send: impl FnOnce() -> bool) {
+        if !live || owner == 0 || epoch == 0 || self.attempted == Some((owner, epoch)) {
+            return;
+        }
+        self.attempted = Some((owner, epoch));
+        self.pending = send();
+    }
+
+    fn receive(&mut self, owner: SteamId, epoch: u64, live: bool, p: &Packet) -> Option<Event> {
+        if !live || !self.pending || self.attempted != Some((owner, epoch)) || p.emsg != OSK_LIST
+            || p.header.steamid.is_some_and(|v| v != 0 && v != owner)
+        {
+            return None;
+        }
+        self.pending = false;
+        if p.header.eresult.is_some_and(|v| v != 1) || p.body.len() > OSK_WIRE_MAX {
+            return None;
+        }
+        let m: CMsgClientEmoticonList = p.body().ok()?;
+        if m.emoticons.len() + m.stickers.len() + m.effects.len() > OSK_ROWS_MAX {
+            return None;
+        }
+        let emoticons = osk_owned_names(m.emoticons.into_iter().map(|r| (r.name, r.count)), true)?;
+        let stickers = osk_owned_names(m.stickers.into_iter().map(|r| (r.name, r.count)), false)?;
+        Some(Event::OwnedOskAssets {
+            owner, epoch, assets: std::sync::Arc::new(crate::OwnedOskAssets { emoticons, stickers }),
+        })
+    }
+}
+
+// Preserve CM order, and deduplicate within (never across) the two categories.
+// An invalid row is not evidence of an empty/complete answer. Explicit zero
+// quantities are not owned; omitted quantities are not assumed positive.
+fn osk_owned_names(rows: impl Iterator<Item = (Option<String>, Option<i32>)>, emoticon: bool) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for (raw, count) in rows {
+        match count? {
+            0 => continue,
+            n if n < 0 => return None,
+            _ => {}
+        }
+        let raw = raw?;
+        let mut name = raw.as_str();
+        if emoticon {
+            for delim in [':', 'ː'] {
+                if let Some(inner) = name.strip_prefix(delim) {
+                    name = inner.strip_suffix(delim)?;
+                    break;
+                }
+            }
+        }
+        if !(2..=64).contains(&name.len())
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !name.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        if seen.insert(name.to_owned()) {
+            names.push(name.to_owned());
+        }
+    }
+    Some(names)
+}
+
+#[cfg(test)]
+mod w35_owned_osk_assets_tests {
+    use super::*;
+    use proto::c_msg_client_emoticon_list::{Emoticon, Sticker};
+    use std::cell::Cell;
+
+    fn emo(name: &str, count: Option<i32>) -> Emoticon {
+        Emoticon { name: Some(name.into()), count, ..Default::default() }
+    }
+
+    fn packet(owner: SteamId, rows: CMsgClientEmoticonList) -> Packet {
+        Packet {
+            emsg: OSK_LIST,
+            header: CMsgProtoBufHeader { steamid: Some(owner), ..Default::default() },
+            body: rows.encode_to_vec(),
+        }
+    }
+
+    fn begin(owner: SteamId, epoch: u64) -> OskListRead {
+        let mut read = OskListRead::default();
+        read.begin(owner, epoch, true, || true);
+        read
+    }
+
+    fn login(state: &mut crate::State, owner: SteamId, epoch: u64, account: &str) {
+        state.apply(&Event::LoggedIn { steam_id: owner, account: account.into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch });
+        state.apply(&Event::Link(Link::Online));
+    }
+
+    #[test]
+    fn cm_owned_osk_once_per_live_login_and_single_terminal_answer() {
+        let mut read = OskListRead::default();
+        let calls = Cell::new(0);
+        let send = || { calls.set(calls.get() + 1); true };
+        read.begin(0, 1, true, send);
+        read.begin(7, 0, true, send);
+        read.begin(7, 1, false, send);
+        assert_eq!(calls.get(), 0);
+        read.begin(7, 1, true, send);
+        read.begin(7, 1, true, send);
+        assert_eq!(calls.get(), 1);
+        let p = packet(7, Default::default());
+        assert!(read.receive(7, 2, true, &p).is_none());
+        assert!(read.receive(7, 1, false, &p).is_none());
+        assert!(read.receive(7, 1, true, &packet(8, Default::default())).is_none());
+        assert!(read.receive(7, 1, true, &p).is_some());
+        assert!(read.receive(7, 1, true, &p).is_none());
+        read.begin(7, 2, true, || false);
+        read.begin(7, 2, true, || panic!("failed send is not retried per frame"));
+        assert!(read.receive(7, 2, true, &p).is_none());
+        read.begin(7, 3, true, send);
+        assert_eq!(calls.get(), 2);
+        assert!(read.receive(7, 3, true, &p).is_some());
+    }
+
+    #[test]
+    fn cm_owned_osk_bare_names_order_distinct_kinds_and_known_empty() {
+        let rows = CMsgClientEmoticonList {
+            emoticons: vec![emo(":Beta:", Some(1)), emo("Beta", Some(2)), emo("ːAlpha_2ː", Some(1)), emo("Gone", Some(0))],
+            stickers: vec![Sticker { name: Some("Beta".into()), count: Some(1), ..Default::default() }],
+            ..Default::default()
+        };
+        let mut state = crate::State::default();
+        login(&mut state, 7, 1, "fixture");
+        assert!(state.owned_osk_assets().is_none());
+        let event = begin(7, 1).receive(7, 1, true, &packet(7, rows)).unwrap();
+        state.apply(&event);
+        let (emoticons, stickers) = state.owned_osk_assets().unwrap();
+        assert_eq!(emoticons, ["Beta", "Alpha_2"]);
+        assert_eq!(stickers, ["Beta"]);
+        let old_empty = begin(7, 1).receive(7, 1, true, &packet(7, Default::default())).unwrap();
+        state.apply(&old_empty);
+        assert_eq!(state.owned_osk_assets().unwrap().0, ["Beta", "Alpha_2"]);
+        login(&mut state, 7, 2, "fixture");
+        state.apply(&event);
+        assert!(state.owned_osk_assets().is_none());
+        state.apply(&begin(7, 2).receive(7, 2, true, &packet(7, Default::default())).unwrap());
+        let (a, b) = state.owned_osk_assets().unwrap();
+        assert!(a.is_empty() && b.is_empty());
+    }
+
+    #[test]
+    fn cm_owned_osk_corrupt_negative_unknown_and_limits_stay_unknown() {
+        let reject = |p| assert!(begin(7, 1).receive(7, 1, true, &p).is_none());
+        let mut failed = packet(7, Default::default());
+        failed.header.eresult = Some(2);
+        reject(failed);
+        let mut bad = packet(7, Default::default());
+        bad.body = vec![0xff];
+        reject(bad);
+        let mut large = packet(7, Default::default());
+        large.body = vec![0; OSK_WIRE_MAX + 1];
+        reject(large);
+        reject(packet(7, CMsgClientEmoticonList { emoticons: vec![Emoticon::default(); OSK_ROWS_MAX + 1], ..Default::default() }));
+        for row in [emo("../test", Some(1)), emo(":bad", Some(1)), emo("good", None), emo("good", Some(-1)), emo(&"a".repeat(65), Some(1))] {
+            // Do not silently publish the rest as a complete inventory.
+            reject(packet(7, CMsgClientEmoticonList { emoticons: vec![emo("OK", Some(1)), row], ..Default::default() }));
+        }
+    }
+
+    #[test]
+    fn cm_owned_osk_logout_offline_and_same_owner_reauth_fence_old_receipts() {
+        let mut state = crate::State::default();
+        let event = begin(7, 11).receive(7, 11, true, &packet(7, Default::default())).unwrap();
+        login(&mut state, 7, 11, "fixture");
+        state.apply(&event);
+        assert!(state.owned_osk_assets().is_some());
+        state.apply(&Event::Link(Link::Offline));
+        assert!(state.owned_osk_assets().is_none());
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&event);
+        assert!(state.owned_osk_assets().is_none());
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&event);
+        assert!(state.owned_osk_assets().is_none());
+        login(&mut state, 8, 12, "fixture2");
+        state.apply(&event);
+        assert!(state.owned_osk_assets().is_none());
+        state.apply(&Event::LoggedOut { reason: "fixture".into() });
+        state.apply(&event);
+        assert!(state.owned_osk_assets().is_none());
+        login(&mut state, 7, 13, "demo");
+        state.apply(&begin(7, 13).receive(7, 13, true, &packet(7, Default::default())).unwrap());
+        assert!(state.owned_osk_assets().is_none());
+    }
+}
+
 /// Compare only fields rendered by the social UI. Transport bookkeeping such
 /// as last_logoff is still saved on the session even without notifying the UI.
 fn same_visible_persona(a: &Persona, b: &Persona) -> bool {
@@ -5420,6 +5628,7 @@ fn ui_w18_inspection_scope_retirement_rejects_old_worker_after_same_owner_relogi
 }
 
 struct Online {
+    osk_read: OskListRead,
     launch_epoch: u64,
     inspection_epoch: InspectionEpoch,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7889,6 +8098,7 @@ async fn online(
     let mut achievement_reads = achievement_reads::Reads::default();
     let (conn_tx, _) = tokio::sync::watch::channel(conn.clone());
     let mut st = Online {
+        osk_read: OskListRead::default(),
         conn: conn.clone(),
         conn_tx,
         voice: VoiceTransport::new(sink, cmds.voice_rooms.clone()),
@@ -12072,6 +12282,12 @@ impl Online {
                 let m: CMsgClientTicketAuthComplete = p.body()?;
                 self.auth.lock().unwrap().on_auth_complete(&m);
             }
+            OSK_LIST => {
+                let live = self.live_social() && self.account != "demo";
+                if let Some(event) = self.osk_read.receive(self.me, self.launch_epoch, live, &p) {
+                    sink(event);
+                }
+            }
             emsg::CLIENT_ACCOUNT_INFO => {
                 let info: CMsgClientAccountInfo = p.body()?;
                 let name = info.persona_name().to_string();
@@ -15359,6 +15575,7 @@ impl Online {
         self.sale_assets.clear();
         self.quote_events = None;
         self.wallet_currency = None;
+        self.osk_read = OskListRead::default();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.collection_epoch = None; }
         self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
@@ -15478,6 +15695,11 @@ impl Online {
     /// What a fresh connection needs: our status, the game we're in, level
     /// and notifications. Steam sends licenses, friends and personas itself.
     fn connected(&mut self, sink: &Sink) {
+        let live = self.live_social() && self.account != "demo";
+        let conn = &self.conn;
+        self.osk_read.begin(self.me, self.launch_epoch, live, || {
+            conn.send(GET_OSK_LIST, &CMsgClientGetEmoticonList::default()).is_ok()
+        });
         // A fresh immutable family source for this transport. Old workers
         // may only hold the retired instance, even for the same SteamID.
         self.family_launch.retire();
