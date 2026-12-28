@@ -1368,24 +1368,61 @@ mod tests {
 
     #[test]
     fn w37_pipewire_readiness_needs_post_proof_playback_frame() {
+        struct ProvingSink<'a> {
+            signal: &'a Signal,
+            bytes: Vec<u8>,
+            frames: usize,
+        }
+
+        impl Write for ProvingSink<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert_eq!(bytes.len(), FRAME_BYTES);
+                // A third write is a test failure, not an endless silence loop.
+                assert!(self.frames < 2, "retired playback must not write again");
+                assert_eq!(
+                    self.signal.io_pulse.load(Ordering::Relaxed),
+                    self.frames as u64,
+                );
+                assert_eq!(self.signal.pulse.load(Ordering::Relaxed), 0);
+                if self.frames == 0 {
+                    // Route verification is external to Pull: it is forbidden
+                    // before proof. Model that proof arriving during the first
+                    // complete write, which must still not count as ready.
+                    assert!(!self.signal.live());
+                    assert!(bytes.iter().all(|b| *b == 0));
+                    assert!(self.signal.verify());
+                }
+                self.frames += 1;
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("retired playback must not flush");
+            }
+        }
+
         let signal = Arc::new(Signal::default());
         let state = signal.clone();
-        let mut attempts = 0;
-        let mut sink = Vec::new();
+        let mut pulls = 0;
+        let mut sink = ProvingSink { signal: &signal, bytes: Vec::new(), frames: 0 };
         playback(&mut sink, Box::new(move |frame| {
-            attempts += 1;
-            match attempts {
-                // The first frame began before the graph proof. A complete
-                // pipe write does not make it part of the readiness receipt.
-                1 => state.verified.store(true, Ordering::Release),
-                2 => frame.fill(0.25),
-                3 => state.retire(),
+            assert!(state.live(), "unverified playback must not pull");
+            pulls += 1;
+            match pulls {
+                1 => frame.fill(0.25),
+                2 => state.retire(),
                 _ => panic!("cancelled playback must not pull again"),
             }
         }), &signal).unwrap();
-        assert_eq!(sink.len(), FRAME_BYTES * 2);
-        assert!(sink[..FRAME_BYTES].iter().all(|b| *b == 0));
+
+        assert_eq!(sink.frames, 2);
+        assert_eq!(sink.bytes.len(), FRAME_BYTES * 2);
+        assert!(sink.bytes[..FRAME_BYTES].iter().all(|b| *b == 0));
+        assert!(sink.bytes[FRAME_BYTES..].chunks_exact(2).all(|b| b == 8192_i16.to_ne_bytes()));
+        assert_eq!(signal.io_pulse.load(Ordering::Relaxed), 2);
         assert_eq!(signal.pulse.load(Ordering::Relaxed), 1);
+        assert!(signal.stopping());
     }
 
     #[test]
