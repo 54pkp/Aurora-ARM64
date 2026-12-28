@@ -494,20 +494,60 @@ pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame, steam_launcher: boo
         return vec![action_row("store-settings-unlock", icons::SHIELD, t!("Restricted by Family View PIN"),
             act(|bp, _, _| { bp.gate_pin_surface(family_pin::RestrictedSurface::Store); }))];
     }
-    let entries = crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_descriptor_rows());
-    let descriptors = entries.map(|entries| entries.into_iter().map(|(id, label, on)| toggle(
-        format!("store-content-{id}"), &i18n::tr_dyn(label),
-        t!("Allow this kind of content in the Aurora store."), on,
-        act(move |bp, f, _| {
-            if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
-                crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_toggle_descriptor(id));
-            }
-        }))).collect());
-    project_store_rows(descriptors, steam_launcher.then_some(f.app.prefs.bp_home_store_recommendations))
+    let entries = crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| {
+        (store.bp_descriptor_rows(), store.bp_platform_rows())
+    });
+    let preferences = entries.map(|(descriptors, platforms)| {
+        let mut rows: Vec<_> = descriptors.into_iter().map(|(id, label, on)| toggle(
+            format!("store-content-{id}"), &i18n::tr_dyn(label),
+            t!("Allow this kind of content in the Aurora store."), on,
+            act(move |bp, f, _| {
+                if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
+                    crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_toggle_descriptor(id));
+                }
+            }))).collect();
+        rows.extend(store_platform_rows(platforms));
+        rows
+    });
+    project_store_rows(preferences, steam_launcher.then_some(f.app.prefs.bp_home_store_recommendations))
 }
 
-fn project_store_rows(descriptors: Option<Vec<Row>>, home_readout: Option<bool>) -> Vec<Row> {
-    let mut rows = descriptors.unwrap_or_else(|| vec![Row::Info {
+fn store_platform_rows(platforms: Vec<(u8, &'static str, bool)>) -> Vec<Row> {
+    if platforms.is_empty() {
+        return Vec::new();
+    }
+    let translated: Vec<_> = platforms.into_iter()
+        .map(|(id, label, on)| (id, i18n::tr_dyn(label), on)).collect();
+    let selected = translated.iter().filter_map(|(_, label, on)| on.then_some(label.as_str()))
+        .collect::<Vec<_>>().join(", ");
+    let mut rows = vec![Row::Info {
+        label: t!("Operating systems").into(),
+        value: if selected.is_empty() { t!("All platforms").into() } else { selected },
+    }];
+    rows.extend(translated.into_iter().map(|(id, label, on)| toggle(
+        format!("store-platform-{id}"), &label, t!("No selection shows all platforms."), on,
+        act(move |bp, f, ctx| {
+            // Recheck both the live Store PIN gate and the rendered selection.
+            // Do not invert a changed row or substitute another platform.
+            if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store)
+                && crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| {
+                    let current = store.bp_platform_rows();
+                    if !current.iter().any(|&(live, _, selected)| live == id && selected == on) {
+                        return false;
+                    }
+                    store.bp_toggle_platform(id);
+                    true
+                }) == Some(true)
+            {
+                ctx.request_repaint();
+            }
+        }),
+    )));
+    rows
+}
+
+fn project_store_rows(preferences: Option<Vec<Row>>, home_readout: Option<bool>) -> Vec<Row> {
+    let mut rows = preferences.unwrap_or_else(|| vec![Row::Info {
         label: t!("Store preferences").into(),
         value: t!("Store extension unavailable").into(),
     }]);
@@ -985,6 +1025,22 @@ fn launcher_interface_reorders_existing_keys_without_building_a_handheld_startup
         toggle("gen-start-bp", "", "", false, act(|_, _, _| {}))
     });
     assert_eq!(keys(&desktop), ["gen-lang", "gen-start-bp", "gen-scale", "gen-instant-menus", "gen-nav-sounds", "gen-scroll", "gen-smooth-scroll"]);
+}
+
+#[cfg(test)]
+#[test]
+fn w49_store_platform_rows_keep_zero_selection_as_all_and_exact_keys() {
+    let rows = store_platform_rows(vec![(0, "Windows", false), (1, "macOS", false), (2, "Linux", false)]);
+    assert!(matches!(&rows[0], Row::Info { value, .. } if value == t!("All platforms")));
+    assert_eq!(rows.len(), 4);
+    for (i, row) in rows[1..].iter().enumerate() {
+        assert!(matches!(row, Row::Toggle { key, on: false, enabled: true, .. }
+            if key == &format!("store-platform-{i}")));
+    }
+    let rows = store_platform_rows(vec![(0, "Windows", false), (1, "macOS", true), (2, "Linux", false)]);
+    assert!(matches!(&rows[0], Row::Info { value, .. } if value == &i18n::tr_dyn("macOS")));
+    assert!(matches!(&rows[2], Row::Toggle { key, on: true, .. } if key == "store-platform-1"));
+    assert!(store_platform_rows(Vec::new()).is_empty());
 }
 
 #[cfg(test)]
