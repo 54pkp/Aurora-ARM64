@@ -9368,7 +9368,36 @@ mod tests {
             scene.at(general, Place::Bar);
             assert!(scene.bp.focus.direction_source().is_none());
             assert!(!scene.bp.focus.take_press(), "no opener A replay");
+            if cloud_only && client::STANDALONE_ARM {
+                // This is the actual *first* Library visit frame. The
+                // original assertion after two more paints was already past
+                // the ready-after-entry fence, not evidence of early I/O.
+                let game = scene.app.local.games.iter().find(|g| g.app_id == id).unwrap();
+                let source = client::CloudReportSource::capture(
+                    scene.app.state.steam_id, scene.app.state.launch_epoch, id, &game.install_dir)
+                    .expect("actual isolated native copy scope");
+                assert!(source.still_current(), "fixture ACF and native library must match");
+                let selection = &scene.bp.manage.cloud_selection;
+                assert_eq!(selection.source(), Some(&source));
+                assert!(!selection.failed_request(&scene.app.state),
+                    "the fresh library visit has not attempted a copy check in its entry frame");
+                assert!(!selection.waiting(&scene.app.state));
+                let rx = cloud_rx.as_mut().expect("isolated native command channel");
+                while let Ok(cmd) = rx.try_recv() {
+                    assert!(!matches!(cmd, Command::CloudSync { .. } | Command::CheckCloudCopy { .. }),
+                        "fresh library entry must not dispatch cloud I/O");
+                }
+            }
             scene.frame(None, false, 0);
+            if cloud_only && client::STANDALONE_ARM {
+                // One real settled frame permits the check; the deliberately
+                // custom channel cannot execute this Engine-only request.
+                let selection = &scene.bp.manage.cloud_selection;
+                assert!(selection.ready(ctx.cumulative_frame_nr()));
+                assert!(selection.failed_request(&scene.app.state),
+                    "settled native check must report the real isolated-channel rejection");
+                assert!(!selection.waiting(&scene.app.state));
+            }
             let first = scene.enter(general, false, installed);
             assert_eq!(scene.bp.focus.direction_source(), Some((general.id(), Place::Bar)));
             if cloud_only {
@@ -9382,10 +9411,11 @@ mod tests {
                         .expect("actual isolated native copy scope");
                     assert!(source.still_current(), "fixture ACF and native library must match");
                     assert_eq!(scene.bp.manage.cloud_selection.source(),Some(&source));
-                    assert!(!scene.bp.manage.cloud_selection.failed_request(&scene.app.state),
-                        "the fresh library visit has not attempted a copy check in its entry frame");
-                    // One actual settled frame admits the same source. The
-                    // custom client rejects automatic Engine-only checks.
+                    // The initial no-attempt proof is above in the real
+                    // entry frame. The same isolated rejection must not
+                    // become a fake successful report on later paints.
+                    assert!(scene.bp.manage.cloud_selection.failed_request(&scene.app.state));
+                    assert!(scene.bp.manage.cloud_selection.report(&scene.app.state).is_none());
                     scene.frame(None,false,0);
                     assert!(scene.bp.manage.cloud_selection.ready(ctx.cumulative_frame_nr()));
                     assert!(!scene.bp.manage.cloud_selection.waiting(&scene.app.state));
