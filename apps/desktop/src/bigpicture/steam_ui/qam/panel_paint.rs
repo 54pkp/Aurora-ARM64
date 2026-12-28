@@ -1136,12 +1136,16 @@ impl QuickSliderGeometry {
         )
     }
 
+    pub(super) fn is_adjustable(self) -> bool {
+        self.track.is_finite() && self.track.is_positive() && self.travel_max > self.travel_min
+    }
+
     pub(super) fn fraction_at(self, x: f32) -> f32 {
         ((x - self.travel_min) / (self.travel_max - self.travel_min)).clamp(0.0, 1.0)
     }
 
     pub(super) fn contains(self, pos: Pos2, fraction: f32, knob_scale: f32) -> bool {
-        if !self.track.is_finite() || self.travel_max <= self.travel_min {
+        if !self.is_adjustable() {
             return false;
         }
         let resting_band = Rect::from_center_size(
@@ -1153,6 +1157,33 @@ impl QuickSliderGeometry {
             || (pos - self.thumb_center(fraction)).length_sq() <= ink_r * ink_r
     }
 }
+/// Preserve the reference slider in normal drawers. In a narrowed drawer,
+/// fit the icon column and thumb before deriving travel from the real rail.
+/// Paint, pointer hit testing and controller stepping use this one geometry.
+pub(super) fn qam_slider_geometry(
+    row: Rect, span: Rangef, icon: QamRowIcon, scale: f32,
+) -> QuickSliderGeometry {
+    let s = sanitize_scale(scale);
+    if !row.is_positive() || !rect_is_finite(row) || !span.min.is_finite() || !span.max.is_finite() {
+        return QuickSliderGeometry::new(Rect::ZERO, 0.0);
+    }
+    let left = span.min.clamp(row.left(), row.right());
+    let right_gap = (12.0 * s).min(row.width() * 0.12);
+    // Golden DOM extends 1.8 CSS px beyond the nominal content span.
+    let right = (span.max + 1.8 * s).min(row.right() - right_gap).max(left);
+    let icon_column = if icon == QamRowIcon::None { 0.0 }
+        else { (30.0 * s).min((right - left) * 0.42) };
+    let track_h = ((SLIDER_TRACK_HEIGHT_CSS + 0.3) * s).min(row.height());
+    let track = Rect::from_min_max(
+        pos2(left + icon_column, row.center().y - track_h * 0.5),
+        pos2(right, row.center().y + track_h * 0.5),
+    );
+    let thumb = (SLIDER_HANDLE_DIAMETER_CSS * 0.5 * s)
+        .min(track.width() * 0.25)
+        .min(row.height() * 0.32);
+    QuickSliderGeometry::new(track, thumb)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_qam_slider_row_at_scale(
     p: &Painter,
@@ -1175,25 +1206,20 @@ pub(super) fn paint_qam_slider_row_at_scale(
     let cy = row_rect.center().y;
     let icon_color = if focused { QamPalette::WHITE } else { QamPalette::SLIDER_ICON_INK };
     let icon_bg = if focused { Color32::from_rgb(50, 55, 61) } else { QamPalette::PANEL_BG };
+    let geometry = qam_slider_geometry(row_rect, content_span_x, icon, s);
+    let track = geometry.track;
     if icon != QamRowIcon::None {
-        paint_row_icon(p, pos2(content_span_x.min + 10.0 * s, cy), 20.0 * s, icon, icon_color, icon_bg);
+        let start = content_span_x.min.max(row_rect.left());
+        let size = (20.0 * s).min((track.left() - start) * (2.0 / 3.0));
+        if size > 0.0 {
+            paint_row_icon(p, pos2(start + size * 0.5, cy), size, icon, icon_color, icon_bg);
+        }
     }
-    let track_left = if icon != QamRowIcon::None {
-        content_span_x.min + 30.0 * s
-    } else {
-        content_span_x.min
-    };
-    // Golden DOM: slider track ends 1.8 CSS px beyond nominal 267.5 span (`94 + 240 = 334` -> `1901px`).
-    let track_right = (content_span_x.max + 1.8 * s).min(row_rect.right() - 12.0 * s).max(track_left + 1.0);
-    let track_h = (SLIDER_TRACK_HEIGHT_CSS + 0.3) * s;
-    let track = Rect::from_min_max(
-        pos2(track_left, cy - track_h * 0.5),
-        pos2(track_right, cy + track_h * 0.5),
-    );
-    let r = corner_radius(track_h * 0.5);
-    let geometry = QuickSliderGeometry::new(track, (SLIDER_HANDLE_DIAMETER_CSS * 0.5) * s);
-    p.rect_filled(track, r, QamPalette::SURFACE_15);
-    if !measured {
+    let r = corner_radius(track.height() * 0.5);
+    if track.is_positive() {
+        p.rect_filled(track, r, QamPalette::SURFACE_15);
+    }
+    if !measured || !geometry.is_adjustable() {
         // A retained rail explains geometry only; it certifies no zero value or knob.
         if show_separator { paint_row_separator(p, content_span_x, row_rect.bottom(), s); }
         return geometry;
@@ -3259,6 +3285,25 @@ mod tests {
             let narrow = Rect::from_min_size(track.min, egui::vec2(10.0 * s, track.height()));
             let collapsed = QuickSliderGeometry::new(narrow, 12.0 * s);
             assert!(!collapsed.contains(narrow.center(), 0.5, 1.4));
+        }
+    }
+
+    #[test]
+    fn w47_quick_slider_keeps_real_bounded_travel_in_compact_drawers() {
+        for factor in [1.0, 1.25, 1.5] {
+            let s = 1.42 * factor;
+            for width in [35.0, 56.0, 95.0, 298.6] {
+                let row = Rect::from_min_size(pos2(20.0, 100.0), vec2(width, 44.0 * s));
+                let geom = qam_slider_geometry(row, qam_content_span(row, s), QamRowIcon::VolumeSpeaker, s);
+                assert!(geom.is_adjustable() && row.contains_rect(geom.track));
+                let low = geom.thumb_center(0.0);
+                let high = geom.thumb_center(1.0);
+                assert!(high.x > low.x && row.contains(low) && row.contains(high));
+                assert_eq!(geom.fraction_at(low.x), 0.0);
+                assert!((geom.fraction_at(high.x) - 1.0).abs() < 0.0001);
+                assert!(geom.contains(low, 0.0, 1.0));
+                assert!(geom.contains(high, 1.0, 1.0));
+            }
         }
     }
 
