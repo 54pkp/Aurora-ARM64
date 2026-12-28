@@ -618,13 +618,14 @@ fn guide_tile(ui: &mut Ui, t: &Theme, io: &mut Io, g: &FileEntry, width: f32) ->
                 _ => w::placeholder(ui, t, img, &g.title, radius),
             }
         }
+        let tile_anchor = resp.id;
         open = io.hit(ui, &resp.on_hover_cursor(egui::CursorIcon::PointingHand));
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width((width - 20.0).max(0.0));
             ui.spacing_mut().item_spacing.y = 3.0;
             let title = ui.add(egui::Label::new(w::text_semibold(&g.title, 14.0, t.text)).truncate().sense(Sense::click()));
             if open.is_none() && title.clicked() {
-                open = Some(ReaderHit { source: super::ReaderSource::Pointer, anchor: Some(resp.id) });
+                open = Some(ReaderHit { source: super::ReaderSource::Pointer, anchor: Some(tile_anchor) });
             }
             author(ui, t, io, g.creator, "", 18.0);
             stars(ui, t, g.votes_up, g.votes_down, 12.0);
