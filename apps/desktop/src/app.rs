@@ -1211,6 +1211,192 @@ impl WebFallbackBanner {
     }
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RootNoticeScope {
+    owner: model::SteamId,
+    login: u64,
+    viewport: egui::ViewportId,
+    frame: u64,
+}
+
+impl RootNoticeScope {
+    fn immediately_follows(self, prior: Self) -> bool {
+        self.owner == prior.owner
+            && self.login == prior.login
+            && self.viewport == prior.viewport
+            && prior.frame.checked_add(1) == Some(self.frame)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootNotice {
+    Critical(u8),
+    Deferred,
+    Web { armed: bool },
+    Empty,
+}
+
+#[derive(Default)]
+struct RootNoticeGate {
+    critical_frame: Option<RootNoticeScope>,
+    // The most recent real Web paint and whether it could accept input.
+    web_frame: Option<(RootNoticeScope, bool)>,
+}
+
+impl RootNoticeGate {
+    fn claim_critical(&mut self, scope: RootNoticeScope) {
+        self.critical_frame = Some(scope);
+        self.web_frame = None;
+    }
+
+    fn select(
+        &mut self,
+        scope: RootNoticeScope,
+        critical: Option<u8>,
+        web_pending: bool,
+    ) -> RootNotice {
+        if let Some(secs) = critical {
+            self.claim_critical(scope);
+            RootNotice::Critical(secs)
+        } else if self.critical_frame == Some(scope) {
+            RootNotice::Deferred
+        } else if web_pending {
+            let armed = self.web_frame.is_some_and(|(prior, was_armed)| {
+                if prior == scope {
+                    was_armed // Multiple layout passes are still the same input frame.
+                } else {
+                    scope.immediately_follows(prior)
+                }
+            });
+            RootNotice::Web { armed }
+        } else {
+            self.web_frame = None;
+            RootNotice::Empty
+        }
+    }
+}
+
+/// Return only the visible frame painted by this invocation. Shell uses it
+/// directly, not an Area cached from a prior pass or a guessed battery rect.
+fn show_root_notice<T>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    theme: &Theme,
+    y_offset: f32,
+    max_width: f32,
+    border_width: f32,
+    paint: impl FnOnce(&mut egui::Ui) -> T,
+) -> (T, Option<egui::Rect>) {
+    let safe = ctx.content_rect().shrink(4.0);
+    let padding = 30.0 + 2.0 * border_width;
+    let width = (safe.width() - padding).clamp(1.0, max_width);
+    let xy = egui::pos2(
+        (safe.center().x - (width + padding) / 2.0).max(safe.left()),
+        (safe.top() + (y_offset - 4.0).min((safe.height() - 128.0).max(0.0))).max(safe.top()),
+    );
+    egui::Area::new(id)
+        .fixed_pos(xy)
+        .default_width(width + padding)
+        .constrain(false)
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(safe));
+            let painted = ui.is_visible() && !ui.is_sizing_pass();
+            let frame = egui::Frame::new()
+                .fill(theme.raised)
+                .stroke(egui::Stroke::new(border_width, theme.danger))
+                .corner_radius(theme.corner())
+                .inner_margin(egui::Margin { left: 16, right: 14, top: 10, bottom: 10 })
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    paint(ui)
+                });
+            let rect = frame.response.rect.intersect(ui.clip_rect());
+            let rect = (painted && rect.is_finite() && rect.is_positive()).then_some(rect);
+            (frame.inner, rect)
+        })
+        .inner
+}
+
+fn root_notice_title(ui: &mut egui::Ui, theme: &Theme, title: &str) {
+    ui.add(egui::Label::new(ui::widgets::text_semibold(
+        format!("{}  {title}", ui::icons::WARNING),
+        14.0,
+        theme.text,
+    )).wrap());
+}
+
+struct RootWebButtons {
+    library: Option<egui::Response>,
+    dismiss: egui::Response,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootWebAction {
+    Dismiss,
+    Library,
+}
+
+impl RootWebButtons {
+    fn action(&self, armed: bool) -> Option<RootWebAction> {
+        if !armed {
+            None
+        } else if self.dismiss.clicked() {
+            Some(RootWebAction::Dismiss)
+        } else if self.library.as_ref().is_some_and(|response| response.clicked()) {
+            Some(RootWebAction::Library)
+        } else {
+            None
+        }
+    }
+}
+
+fn show_root_critical_notice(
+    ctx: &egui::Context,
+    theme: &Theme,
+    secs: u8,
+) -> (egui::Response, Option<egui::Rect>) {
+    show_root_notice(
+        ctx, egui::Id::unique("critical-battery-sleep-banner"), theme, 96.0, 520.0, 1.5,
+        |ui| {
+            root_notice_title(ui, theme, &i18n::t!("Critical battery — sleeping in {secs}s", secs = secs));
+            let cancel = ui::widgets::button(ui, theme, None, i18n::t!("Cancel"),
+                ui::widgets::Kind::Secondary, ui::widgets::Size::Sm);
+            ui.add(egui::Label::new(i18n::t!("Press A, B or Esc to cancel sleep")).wrap());
+            cancel
+        },
+    )
+}
+
+fn show_root_web_notice(
+    ctx: &egui::Context,
+    scope: RootNoticeScope,
+    theme: &Theme,
+    banner: &WebFallbackBanner,
+    on_library: bool,
+) -> (RootWebButtons, Option<egui::Rect>) {
+    show_root_notice(
+        ctx, egui::Id::new(("web-fallback-banner", scope.owner, scope.login)), theme, 48.0, 560.0, 1.0,
+        |ui| {
+            root_notice_title(ui, theme, &banner.title);
+            let buttons = ui.horizontal_wrapped(|ui| {
+                let library = (!on_library).then(|| ui.push_id("library", |ui|
+                    ui::widgets::button(ui, theme, None, "进入本地游戏库",
+                        ui::widgets::Kind::Primary, ui::widgets::Size::Sm)).inner);
+                let dismiss = ui.push_id("dismiss", |ui|
+                    ui::widgets::button(ui, theme, None, "关闭",
+                        ui::widgets::Kind::Secondary, ui::widgets::Size::Sm)).inner;
+                RootWebButtons { library, dismiss }
+            }).inner;
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(ui::widgets::text(&banner.detail, 12.5, theme.text_dim)).wrap());
+            buttons
+        },
+    )
+}
+
 pub(crate) fn classify_web_failure(raw: &str) -> Option<WebFailureKind> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1656,6 +1842,7 @@ pub struct SteamApp {
     last_policy_rev: u64,
     last_sleep_inhibit_status: String,
     critical_battery_banner_secs: Option<u8>,
+    root_notice_gate: RootNoticeGate,
     pending_policy_sleep: bool,
     last_manual_sleep_releasing: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2164,6 +2351,7 @@ impl SteamApp {
             last_policy_rev: 0,
             last_sleep_inhibit_status: String::new(),
             critical_battery_banner_secs: None,
+            root_notice_gate: RootNoticeGate::default(),
             pending_policy_sleep: false,
             last_manual_sleep_releasing: false,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2537,6 +2725,7 @@ impl SteamApp {
         drop(client::ingame::take_new());
         self.toasts.clear();
         self.web_fallback = None;
+        self.root_notice_gate = RootNoticeGate::default();
         self.activate = None;
         self.launch_popup = None;
         self.current_arg = None;
@@ -3599,13 +3788,7 @@ impl SteamApp {
         }
     }
 
-    fn critical_battery_banner(&mut self, ctx: &egui::Context) {
-        let Some(secs) = self.critical_battery_banner_secs else { return; };
-        let (cancel, _) = Self::paint_critical_battery_banner(ctx, &self.prefs.theme, secs, true);
-        if cancel { self.cancel_critical_battery_countdown(); }
-    }
-
-    // ROOT and Odin's actual Wayland layer use the same banner. A passive
+    // Odin's actual Wayland layer uses the same authoritative guard. A passive
     // feedback layer paints only the current guard value, never accepts input.
     pub(crate) fn paint_critical_battery_banner(
         ctx: &egui::Context, t: &ui::Theme, secs: u8, interactive: bool,
@@ -3649,6 +3832,24 @@ impl SteamApp {
         (cancel && interactive, (rect.is_finite() && rect.is_positive()).then_some(rect))
     }
 
+    fn root_notice_scope(&self, ctx: &egui::Context) -> Option<RootNoticeScope> {
+        (ctx.viewport_id() == egui::ViewportId::ROOT && self.state.phase == Phase::LoggedIn
+            && !self.hidden && !self.exiting).then(|| RootNoticeScope {
+            owner: self.state.steam_id,
+            login: self.state.launch_epoch,
+            viewport: ctx.viewport_id(),
+            frame: ctx.cumulative_frame_nr(),
+        })
+    }
+
+    fn critical_battery_banner(&mut self, ctx: &egui::Context, secs: u8) -> Option<egui::Rect> {
+        let (cancel, rect) = show_root_critical_notice(ctx, &self.prefs.theme, secs);
+        if rect.is_some() && cancel.clicked() && self.cancel_critical_battery_countdown() {
+            ctx.request_repaint();
+        }
+        rect
+    }
+
     pub(crate) fn record_web_failure(&mut self, raw: &str, fallback_to_library: bool) {
         let Some(banner) = WebFallbackBanner::from_error(raw) else { return };
         let should_fallback = fallback_to_library
@@ -3659,68 +3860,50 @@ impl SteamApp {
         }
     }
 
-    fn web_fallback_banner(&mut self, ctx: &egui::Context) {
-        let Some(banner) = self.web_fallback.as_ref() else { return };
-        let title = banner.title.clone();
-        let detail = banner.detail.clone();
-        let on_library = self.prefs.page == "library";
-        let t = self.prefs.theme.clone();
-        let mut go_library = false;
-        let mut dismiss = false;
-        egui::Area::new(egui::Id::unique("web-fallback-banner"))
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 48.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(t.raised)
-                    .stroke(egui::Stroke::new(1.0, t.danger))
-                    .corner_radius(t.corner())
-                    .inner_margin(egui::Margin { left: 16, right: 14, top: 10, bottom: 10 })
-                    .show(ui, |ui| {
-                        ui.set_max_width(560.0);
-                        ui.horizontal(|ui| {
-                            ui.label(ui::widgets::text_semibold(
-                                format!("{}  {title}", ui::icons::WARNING),
-                                14.0,
-                                t.text,
-                            ));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui::widgets::button(
-                                    ui,
-                                    &t,
-                                    None,
-                                    "关闭",
-                                    ui::widgets::Kind::Secondary,
-                                    ui::widgets::Size::Sm,
-                                )
-                                .clicked()
-                                {
-                                    dismiss = true;
-                                }
-                                if !on_library
-                                    && ui::widgets::button(
-                                        ui,
-                                        &t,
-                                        None,
-                                        "进入本地游戏库",
-                                        ui::widgets::Kind::Primary,
-                                        ui::widgets::Size::Sm,
-                                    )
-                                    .clicked()
-                                {
-                                    go_library = true;
-                                }
-                            });
-                        });
-                        ui.add_space(4.0);
-                        ui.add(egui::Label::new(ui::widgets::text(detail, 12.5, t.text_dim)).wrap());
-                    });
-            });
-        if go_library {
-            self.navigate("library".into(), None);
+    fn web_fallback_banner(
+        &mut self,
+        ctx: &egui::Context,
+        scope: RootNoticeScope,
+        armed: bool,
+    ) -> Option<egui::Rect> {
+        let banner = self.web_fallback.as_ref()?;
+        let (buttons, rect) = show_root_web_notice(
+            ctx, scope, &self.prefs.theme, banner, self.prefs.page == "library",
+        );
+        if rect.is_some() {
+            self.root_notice_gate.web_frame = Some((scope, armed));
+            // On resumption, register fresh hit geometry before accepting an
+            // action; a held pointer/release or old keyboard focus cannot use
+            // the critical countdown's closing frame to act on this banner.
+            if !armed {
+                ctx.request_repaint();
+            }
+            match buttons.action(armed) {
+                Some(RootWebAction::Dismiss) => self.web_fallback = None,
+                Some(RootWebAction::Library) => self.navigate("library".into(), None),
+                None => {}
+            }
         }
-        if dismiss {
-            self.web_fallback = None;
+        rect
+    }
+
+    fn root_notice(&mut self, ctx: &egui::Context) -> Option<egui::Rect> {
+        let scope = self.root_notice_scope(ctx)?;
+        let critical = self.native_critical_battery_remaining();
+        match self.root_notice_gate.select(
+            scope, critical, self.web_fallback.is_some(),
+        ) {
+            RootNotice::Critical(secs) => self.critical_battery_banner(ctx, secs),
+            RootNotice::Deferred => {
+                // The countdown was cancelled or invalidated earlier in this
+                // frame. Re-evaluate the still-live notice on the next frame.
+                if self.web_fallback.is_some() {
+                    ctx.request_repaint();
+                }
+                None
+            }
+            RootNotice::Web { armed } => self.web_fallback_banner(ctx, scope, armed),
+            RootNotice::Empty => None,
         }
     }
 
@@ -5820,6 +6003,13 @@ impl eframe::App for SteamApp {
         // The poll above fills the controller queue. Give the visible countdown first
         // refusal before drawer/page input or the power-policy deadline in this frame.
         if visible {
+            // Claim the frame before pad/Escape can clear the live countdown
+            // and before the existing battery policy can invalidate it.
+            if self.critical_battery_banner_secs.is_some()
+                && let Some(scope) = self.root_notice_scope(ctx)
+            {
+                self.root_notice_gate.claim_critical(scope);
+            }
             consume_critical_cancel(
                 &mut self.battery_guard,
                 &mut self.critical_battery_banner_secs,
@@ -6527,11 +6717,10 @@ impl eframe::App for SteamApp {
             (1.0, 48.0_f32.max(keyboard_inset + 12.0), false)
         };
         self.refresh_popups();
-        if signed_in {
-            self.web_fallback_banner(&ctx);
-        self.critical_battery_banner(&ctx);
-        }
-        crate::shell::toasts(self, &ctx, toast_bottom_inset, toast_scale, toast_steam_skin);
+        let notice_rect = self.root_notice(&ctx);
+        crate::shell::toasts(
+            self, &ctx, toast_bottom_inset, toast_scale, toast_steam_skin, notice_rect,
+        );
         crate::builtin::chat_render::show_lightbox(&ctx, &self.prefs.theme);
         if !big_picture || self.bigpicture.is_windowed() {
             if signed_in || self.bigpicture.is_windowed() {
@@ -7165,6 +7354,161 @@ mod web_fallback_tests {
         assert!(req.detail.contains("本地游戏库"));
         assert!(!req.detail.contains("secretTok99"));
         assert!(req.detail.contains("[REDACTED]"));
+    }
+}
+
+#[cfg(test)]
+mod w21_root_notice_tests {
+    use super::*;
+
+    fn scope(frame: u64) -> RootNoticeScope {
+        RootNoticeScope { owner: 41, login: 7, viewport: egui::ViewportId::ROOT, frame }
+    }
+
+    #[test]
+    fn w21_countdown_preempts_and_defers_both_pointer_and_pad_cancellation_frames() {
+        use crate::bigpicture::input::Press;
+        use crate::bigpicture::system::display_ergonomics::BatteryGuard;
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now(); // An explicitly advanced fake clock only.
+        let mut pending = WebFallbackBanner::from_error("ERROR DISPLAY");
+        let original = pending.clone();
+        for pads in [vec![Press::A], vec![Press::B], vec![], vec![Press::A, Press::B]] {
+            let mut gate = RootNoticeGate::default();
+            assert_eq!(gate.select(scope(9), None, pending.is_some()), RootNotice::Web { armed: false });
+            gate.web_frame = Some((scope(9), false));
+            assert_eq!(gate.select(scope(10), None, true), RootNotice::Web { armed: true });
+            let mut guard = BatteryGuard::default();
+            let _ = guard.update(t0, Some(5), true);
+            let _ = guard.update(t0, Some(5), true);
+            let mut secs = guard.countdown_remaining_secs(t0 + Duration::from_secs(3));
+            assert_eq!(gate.select(scope(11), secs, true), RootNotice::Critical(12));
+            // The logic-stage claim also protects a cancel before paint.
+            gate.claim_critical(scope(12));
+            let escape = pads.is_empty();
+            let mut queue = pads;
+            assert!(consume_critical_cancel(&mut guard, &mut secs, &mut queue, || escape));
+            assert!(queue.is_empty());
+            assert_eq!(gate.select(scope(12), secs, true), RootNotice::Deferred);
+            assert_eq!(gate.select(scope(12), secs, true), RootNotice::Deferred);
+            assert_eq!(gate.select(scope(13), secs, true), RootNotice::Web { armed: false });
+            gate.web_frame = Some((scope(13), false));
+            assert_eq!(gate.select(scope(13), secs, true), RootNotice::Web { armed: false });
+            assert_eq!(gate.select(scope(14), secs, true), RootNotice::Web { armed: true });
+            assert_eq!(pending, original);
+        }
+
+        let mut gate = RootNoticeGate::default();
+        assert_eq!(gate.select(scope(20), Some(3), true), RootNotice::Critical(3));
+        // Pointer cancel or telemetry invalidation after the frame claims input.
+        assert_eq!(gate.select(scope(20), None, true), RootNotice::Deferred);
+        pending = None; // Existing owner teardown or dismiss, not a deferred replay.
+        assert_eq!(gate.select(scope(21), None, pending.is_some()), RootNotice::Empty);
+    }
+
+    #[test]
+    fn w21_web_hit_arming_cannot_cross_lost_owner_viewport_or_paint() {
+        let mut gate = RootNoticeGate::default();
+        gate.web_frame = Some((scope(8), true));
+        assert_eq!(gate.select(scope(9), None, true), RootNotice::Web { armed: true });
+        for stale in [
+            RootNoticeScope { owner: 42, ..scope(9) },
+            RootNoticeScope { login: 8, ..scope(9) },
+            RootNoticeScope { viewport: egui::ViewportId::from_hash_of("secondary"), ..scope(9) },
+            scope(10),
+        ] {
+            assert_eq!(gate.select(stale, None, true), RootNotice::Web { armed: false });
+        }
+        assert_eq!(gate.select(scope(9), None, false), RootNotice::Empty);
+        assert_eq!(gate.select(scope(10), None, true), RootNotice::Web { armed: false });
+    }
+
+    #[test]
+    fn w21_real_web_panel_bounds_and_two_distinct_buttons_fit_short_and_long_text() {
+        let theme = Theme::default();
+        for scale in [1.0, 1.25, 1.5, 1.42] {
+            for pixels in [340.0, 850.0] {
+                let ctx = egui::Context::default();
+                let vp = egui::Rect::from_min_size(egui::pos2(18.0, 11.0), egui::vec2(pixels / scale, 620.0 / scale));
+                let mut short = WebFallbackBanner::from_error("ERROR DISPLAY").unwrap();
+                short.detail = "Offline".into();
+                let mut long = short.clone();
+                long.title = "Long translated network failure title on a narrow launcher".into();
+                long.detail = "Temporary offline message. ".repeat(10);
+                let mut sizes = Vec::new();
+                for banner in [&short, &long] {
+                    let mut measured = None;
+                    for _ in 0..3 {
+                        let mut input = egui::RawInput { screen_rect: Some(vp), ..Default::default() };
+                        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        let _ = ctx.run_ui(input, |ui| {
+                            let (buttons, rect) = show_root_web_notice(ui.ctx(), scope(4), &theme, banner, false);
+                            if let Some(rect) = rect {
+                                let library = buttons.library.expect("not on library");
+                                assert!(vp.contains_rect(rect));
+                                assert!(rect.contains_rect(library.rect));
+                                assert!(rect.contains_rect(buttons.dismiss.rect));
+                                assert!(!library.rect.intersects(buttons.dismiss.rect));
+                                assert_ne!(library.id, buttons.dismiss.id);
+                                measured = Some(rect.height());
+                            }
+                        });
+                    }
+                    sizes.push(measured.expect("must report measured paint after sizing"));
+                }
+                assert!(sizes[1] > sizes[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn w21_release_after_countdown_does_not_replay_a_web_click() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 540.0));
+        let web = WebFallbackBanner::from_error("ERROR WEBKIT").unwrap();
+        let mut gate = RootNoticeGate::default();
+        let mut step = |events, n, secs, cancelled| {
+            let mut result = (None, None, None);
+            let _ = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(vp), time: Some(n as f64 * 0.03), events, ..Default::default()
+            }, |ui| {
+                let scope = scope(n);
+                if cancelled { gate.claim_critical(scope); }
+                match gate.select(scope, secs, true) {
+                    RootNotice::Web { armed } => {
+                        let (buttons, rect) = show_root_web_notice(ui.ctx(), scope, &theme, &web, false);
+                        let target = buttons.dismiss.rect.center();
+                        if rect.is_some() {
+                            gate.web_frame = Some((scope, armed));
+                            result = (Some(target), buttons.action(armed), None);
+                        }
+                    }
+                    RootNotice::Critical(secs) => {
+                        let (_, rect) = show_root_critical_notice(ui.ctx(), &theme, secs);
+                        result.2 = rect;
+                    }
+                    RootNotice::Deferred | RootNotice::Empty => {}
+                }
+            });
+            result
+        };
+        for n in 1..=3 { let _ = step(vec![], n, None, false); }
+        let target = step(vec![], 4, None, false).0.unwrap();
+        let click = |pressed| Event::PointerButton {
+            pos: target, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        // A press is captured by the old Web button, then the critical owner wins.
+        assert_eq!(step(vec![Event::PointerMoved(target), click(true)], 5, None, false).1, None);
+        let _ = step(vec![], 6, Some(13), false);
+        let (web_hit, web_action, critical_rect) = step(vec![], 7, Some(12), false);
+        assert!(critical_rect.is_some());
+        assert!(web_hit.is_none() && web_action.is_none());
+        assert_eq!(step(vec![click(false)], 8, None, true), (None, None, None));
+        assert_eq!(step(vec![], 9, None, false).1, None);
+        assert_eq!(step(vec![Event::PointerMoved(target), click(true)], 10, None, false).1, None);
+        assert_eq!(step(vec![click(false)], 11, None, false).1, Some(RootWebAction::Dismiss));
     }
 }
 

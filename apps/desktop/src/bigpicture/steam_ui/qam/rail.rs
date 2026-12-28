@@ -411,6 +411,9 @@ pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> R
     let was_rail = previous_focus.is_some_and(|id| input.visible_tabs.contains(&id));
     let steppable = previous_focus.is_some_and(|id| focus.was_steppable(id));
     let dir = input.dir.filter(|_| input.active);
+    let revealing = super::quick_settings::observe_reveal_rail(
+        ui, input.active_tab, input.active && !input.decky_subpage,
+    );
     let entering = !input.decky_subpage && was_rail && dir == Some(Dir::Right);
     let first_page = entering.then(|| focus.preferred_drawer_page_item(input.preferred_entry)).flatten();
     let (nav, horizontal, direct) = if input.decky_subpage {
@@ -425,13 +428,13 @@ pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> R
     };
     let step = (
         previous_focus.filter(|_| focus.current_place() == Some(Place::Page)),
-        horizontal,
+        if revealing { 0 } else { horizontal },
     );
 
     focus.begin_drawer(
         ui,
         if entering { None } else { nav },
-        input.active && input.pressed && dir.is_none(),
+        input.active && input.pressed && dir.is_none() && !revealing,
         |id| {
             // The prior frame may still contain AuroraDefault's Close when
             // changing skins. Never navigate to it in the Steam drawer.
@@ -449,6 +452,12 @@ pub(crate) fn begin_focus(ui: &Ui, focus: &mut Focus, input: RailInput<'_>) -> R
         },
         false,
     );
+    if revealing && matches!(dir, Some(Dir::Up | Dir::Down)) {
+        // Repeats are resolved against the pending semantic origin, not the
+        // last visible jump candidate (possibly a different rail/tab).
+        focus.current = previous_focus;
+        focus.moved = false;
+    }
     if let Some(target) = first_page.or_else(|| direct.filter(|id| input.visible_tabs.contains(id))) {
         focus.current = Some(target);
         focus.by_pointer = false;
