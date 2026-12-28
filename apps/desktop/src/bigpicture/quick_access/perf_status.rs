@@ -1650,9 +1650,11 @@ pub(super) fn frame_limit_caption(
     format!("{} · {note}", t!("FPS limit"))
 }
 
-pub(super) fn format_frame_pacing_summary(level: PerfOverlayLevel, telemetry: &TelemetrySnapshot) -> String {
-    let hud_label = level.label(HudLocale::current());
-    let mut parts: Vec<String> = vec![hud_label.to_owned()];
+fn format_frame_pacing_summary(selected: Option<PerfOverlayLevel>, telemetry: &TelemetrySnapshot) -> String {
+    // The scoped profile preference is not a compositor-presented receipt.
+    let mut parts = vec![selected.map_or_else(|| t!("Not confirmed").to_owned(), |level| {
+        format!("{}: {}", t!("Selected"), level.label(HudLocale::current()))
+    })];
     if let Some(mw) = telemetry.battery.power_mw.filter(|_| !telemetry.battery.fault) {
         parts.push(format!("{} {}", t!("Battery"), format_watts(mw)));
     }
@@ -2436,9 +2438,11 @@ impl Panel {
             }
         }
         let decky_text = format_decky_summary(view.decky);
-        let show_diagnostics = render_performance_heading(
-            rows, &view.battery, &battery_text, battery_eta_note.as_deref(), after_battery,
-        );
+        let (show_diagnostics, hud_selection) = draw_with_current_hud_selection(&ctx, || {
+            render_performance_heading(
+                rows, &view.battery, &battery_text, battery_eta_note.as_deref(), after_battery,
+            )
+        });
         // Keep the actual game's hint separate from scanout telemetry. The
         // drawer's saved boolean is a request, not a Wayland surface receipt.
         if super::is_steam_skin(rows.ui.ctx())
@@ -2477,12 +2481,7 @@ impl Panel {
             let filter = format!("Sway · {}", t!("Scaling filter"));
             status_row(rows, "perf-native-game-scaling-filter", icons::SLIDERS, &filter, t!("Not measured"), false);
         }
-        let hud_level = rows
-            .ui
-            .ctx()
-            .data(|d| d.get_temp::<PerfOverlayLevel>(egui::Id::unique("aurora_perf_overlay_level")))
-            .unwrap_or(PerfOverlayLevel::Off);
-        let pacing_text = format_frame_pacing_summary(hud_level, &view);
+        let pacing_text = format_frame_pacing_summary(hud_selection, &view);
 
         let projected = self.profile_readout.filter(|_| !demo && !isolated && self.last_updated
             .is_some_and(|at| now.saturating_duration_since(at) <= REFRESH_INTERVAL + Duration::from_secs(2)));
@@ -2588,6 +2587,53 @@ impl Panel {
             rows.ui.ctx().request_repaint_after(delay);
         }
     }
+}
+
+#[test]
+fn w41_hud_selection_reads_only_this_profile_draw_and_does_not_guess_off() {
+    use PerfOverlayLevel::*;
+    let ctx = egui::Context::default();
+    let id = egui::Id::unique("aurora_perf_overlay_level");
+    for (expanded, current) in [
+        (true, Some(FpsOnly)), (true, Some(HorizontalBar)), (true, Some(FullVertical)),
+        (false, Some(DetailVertical)), (true, None), (true, Some(Off)),
+        (true, None), (true, Some(FpsOnly)),
+    ] {
+        ctx.data_mut(|d| d.insert_temp(id, FullVertical));
+        let (actual_expanded, selected) = draw_with_current_hud_selection(&ctx, || {
+            assert!(ctx.data(|d| d.get_temp::<PerfOverlayLevel>(id)).is_none());
+            if let Some(level) = current {
+                ctx.data_mut(|d| d.insert_temp(id, level));
+            }
+            expanded
+        });
+        assert_eq!((actual_expanded, selected), (expanded, current));
+        assert!(ctx.data(|d| d.get_temp::<PerfOverlayLevel>(id)).is_none());
+        let summary = format_frame_pacing_summary(selected, &TelemetrySnapshot::default());
+        if let Some(level) = current {
+            assert!(summary.contains(level.label(HudLocale::current())));
+            assert!(summary.starts_with(t!("Selected")));
+        } else {
+            assert_eq!(summary, t!("Not confirmed"));
+        }
+    }
+}
+
+/// Consume only the profile value written by this heading's current draw.
+fn draw_with_current_hud_selection<R>(ctx: &egui::Context, draw: impl FnOnce() -> R)
+    -> (R, Option<PerfOverlayLevel>)
+{
+    // Loading/hidden profile rows return without publishing. The old temp
+    // survives drawer close and can otherwise be mistaken for the new game.
+    let id = egui::Id::unique("aurora_perf_overlay_level");
+    ctx.data_mut(|d| d.remove::<PerfOverlayLevel>(id));
+    let shown = draw();
+    let selected = ctx.data_mut(|d| {
+        let value = d.get_temp::<PerfOverlayLevel>(id);
+        d.remove::<PerfOverlayLevel>(id);
+        value
+    });
+    (shown, selected)
 }
 
 fn render_performance_heading<'rows>(
@@ -4529,7 +4575,7 @@ POWER_SUPPLY_POWER_NOW=72433729";
         assert!(bad_snap.frametime_history.is_empty());
 
         for level in PerfOverlayLevel::ALL {
-            let line = format_frame_pacing_summary(level, &telemetry);
+            let line = format_frame_pacing_summary(Some(level), &telemetry);
             assert!(line.contains("12.4\u{00a0}W"), "level={level:?}, line={line}");
             assert!(line.contains(t!("Direct scanout")), "level={level:?}, line={line}");
         }

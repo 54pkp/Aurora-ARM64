@@ -12,12 +12,12 @@
 //! - Native rendered FPS (`原生 FPS` / `Native FPS`) and optional frame-generation output FPS
 //!   (`插帧输出` / `FrameGen Out`) are always kept strictly separate and never merged or substituted.
 //! - Missing, `NaN`, infinite, or invalid negative metrics format cleanly as `"--"` without panics.
-//! - The `egui` paint helper always uses `Area::interactable(false)` so the HUD never steals
+//! - The HUD paints only into a clipped layer, with no area or focusable widget to steal
 //!   gamepad, keyboard, or pointer input from games or Big Picture UI.
 
 use crate::bigpicture::system::accessibility::{const_label, label_for};
 use crate::builtin::settings::FpsCorner;
-use egui::{Align2, Color32, CornerRadius, FontId, Id, Order, Pos2, Rect, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Id, LayerId, Order, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 use i18n::Lang;
 use std::collections::VecDeque;
 
@@ -1081,9 +1081,7 @@ fn visible_hud_observation(ctx: &egui::Context, active_app: model::AppId) -> Opt
         .then_some(value)
 }
 
-/// Paints the Performance Overlay HUD in a strictly non-interactive `egui::Area`.
-///
-/// Uses `Area::interactable(false)` so the HUD never steals gamepad, keyboard, or pointer input.
+/// Paints the Performance Overlay HUD without registering an egui input surface.
 pub(crate) fn paint_perf_hud(
     ctx: &egui::Context,
     level: PerfOverlayLevel,
@@ -1153,16 +1151,12 @@ fn paint_perf_hud_with_observation(
         level, snapshot, live.unwrap_or(snapshot.pack), viewport, corner, locale, estimate,
     )?;
     reflow_hud_rows(ctx, &mut layout, viewport, corner);
-    egui::Area::new(Id::unique("bp-perf-hud-overlay"))
-        .order(Order::Foreground)
-        .interactable(false)
-        .fixed_pos(layout.panel_rect.min)
-        .default_size(layout.panel_rect.size())
-        .constrain(false)
-        .fade_in(false)
-        .show(ctx, |ui| {
-            paint_layout_contents(ui, &layout, snapshot);
-        });
+    // Draw absolute geometry in the current pass. An Area retains sizing
+    // across level switches and can hide the first pass of a new HUD behind
+    // egui's sizing pass. The paint-only layer neither sizes nor owns input.
+    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::unique("bp-perf-hud-overlay")))
+        .with_clip_rect(viewport.intersect(layout.panel_rect));
+    paint_layout_contents(&painter, &layout, snapshot);
     Some(layout)
 }
 
@@ -1273,10 +1267,8 @@ fn paint_hud_galley(p: &egui::Painter, x: f32, y: f32, g: std::sync::Arc<egui::G
     p.galley(pos2(x, y - g.size().y * 0.5) - g.rect.min.to_vec2(), g, color);
 }
 
-fn paint_layout_contents(ui: &mut Ui, layout: &PerfHudLayout, snapshot: &PerfHudSnapshot) {
+fn paint_layout_contents(p: &Painter, layout: &PerfHudLayout, snapshot: &PerfHudSnapshot) {
     let scale = layout.scale;
-    ui.set_min_size(layout.panel_rect.size());
-    let p = ui.painter();
     let radius = CornerRadius::same((8.0 * scale).clamp(4.0, 14.0) as u8);
     let bg = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
     let border = Color32::from_rgba_unmultiplied(255, 255, 255, 32);
@@ -1780,7 +1772,7 @@ mod tests {
                     let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(vp), ..Default::default() },
                         |ui| {
                             reflow_hud_rows(ui.ctx(), &mut layout, vp, HudCorner::TopLeft);
-                            paint_layout_contents(ui, &layout, &snap);
+                            paint_layout_contents(ui.painter(), &layout, &snap);
                         });
                     output.textures_delta.clear();
                     let mut seen = Vec::new();
@@ -1831,7 +1823,7 @@ mod tests {
                 let mut layout = compute_perf_hud_layout(level, &snap, vp, HudCorner::BottomRight, HudLocale::ZhCn).unwrap();
                 let output = ctx.run_ui(raw, |ui| {
                     reflow_hud_rows(ui.ctx(), &mut layout, vp, HudCorner::BottomRight);
-                    paint_layout_contents(ui, &layout, &snap);
+                    paint_layout_contents(ui.painter(), &layout, &snap);
                 });
                 assert!(vp.contains_rect(layout.panel_rect), "{dpi} {level:?}");
                 let rect = hud_text_rect(&layout);
@@ -2110,8 +2102,7 @@ mod tests {
         let layout = painted_layout.expect("painted full HUD layout");
         assert!(layout.panel_rect.contains(pos2(30.0, 30.0)));
         assert!(has_shapes);
-        // Area::interactable(false) guarantees the HUD does not steal pointer/keyboard input
-        // from underlying controls even after the Foreground Area is registered.
+        // A paint-only layer leaves the underlying control and keyboard ownership alone.
         assert!(under_hovered);
         assert!(!ctx.egui_wants_keyboard_input());
     }
@@ -2141,6 +2132,44 @@ mod tests {
             },
         );
         frame_output.textures_delta.clear();
+    }
+
+    #[test]
+    fn w41_hud_level_switch_paints_on_the_first_pass_and_leaves_no_old_panel() {
+        let ctx = egui::Context::default();
+        let snap = sample_snapshot();
+        let background = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        let steps = [
+            PerfOverlayLevel::FpsOnly, PerfOverlayLevel::HorizontalBar,
+            PerfOverlayLevel::FullVertical, PerfOverlayLevel::DetailVertical,
+            PerfOverlayLevel::FpsOnly, PerfOverlayLevel::Off, PerfOverlayLevel::FullVertical,
+        ];
+        for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+            let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0 / scale, 800.0 / scale));
+            for level in steps {
+                let mut panel = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(viewport), ..Default::default()
+                }, |ui| {
+                    panel = paint_perf_hud_with_observation(ui.ctx(), level, &snap,
+                        HudCorner::TopLeft, HudLocale::En, None, false).map(|layout| layout.panel_rect);
+                });
+                let painted: Vec<_> = out.shapes.iter().filter_map(|shape| {
+                    match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.fill == background => Some((rect.rect, shape.clip_rect)),
+                        _ => None,
+                    }
+                }).collect();
+                assert_eq!(panel.is_some(), level.is_visible());
+                if let Some(panel) = panel {
+                    assert_eq!(painted, vec![(panel, panel)]);
+                    assert!(viewport.contains_rect(panel));
+                } else {
+                    assert!(painted.is_empty());
+                }
+                out.textures_delta.clear();
+            }
+        }
     }
 
     #[test]

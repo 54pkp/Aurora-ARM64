@@ -411,7 +411,7 @@ pub(crate) fn paint_hud_overlay_slider(
         &rail_painter, rail, fraction, (tick_visible && !full_rail).then_some(5), focused, false,
         slider_s, full_rail, motion,
     );
-    if tick_visible && travel.width() > 0.0 && tick_y + tick_height < rect.bottom() {
+    if tick_visible && travel.width() > 0.0 && tick_y + tick_height <= rect.bottom() {
         let notch_ink = if idle { Color32::from_rgb(150, 150, 150) } else { palette.text_secondary };
         let step = travel.width() / 4.0;
         let width = (step * 0.85).min(48.0 * s).max(1.0);
@@ -420,7 +420,26 @@ pub(crate) fn paint_hud_overlay_slider(
                 text, font.clone(), notch_ink, width);
         }
     }
-    travel
+    let geom = primitives::compute_sp_slider_geometry(rail, fraction, slider_s);
+    usable_hud_overlay_travel(travel, track_clip, geom.handle_radius)
+}
+
+/// The returned rect is also the edit contract. A cut thumb must not hand
+/// an invisible or partially painted stop to the host's input path.
+fn usable_hud_overlay_travel(travel: Rect, clip: Rect, knob_radius: f32) -> Rect {
+    if !primitives::rect_is_finite(travel) || !travel.is_positive() || !clip.is_positive()
+        || !knob_radius.is_finite() || knob_radius <= 0.0
+    {
+        return Rect::NOTHING;
+    }
+    // The two end-stop thumb bounds enclose all five positions. Measure the
+    // base thumb, not the transient focus pop, which is intentionally clipped.
+    let band = Rect::from_min_max(
+        pos2(travel.left() - knob_radius, travel.top().min(travel.center().y - knob_radius)),
+        pos2(travel.right() + knob_radius, travel.bottom().max(travel.center().y + knob_radius)),
+    );
+    // Tolerate float round-off at equal computed edges, never a physical cut.
+    if clip.expand(0.0001).contains_rect(band) { travel } else { Rect::NOTHING }
 }
 
 /// Reserve a right-side passive information badge before laying out the
@@ -713,6 +732,37 @@ mod tests {
                     let hidden = ui.painter().with_clip_rect(row.translate(vec2(0.0, 100.0 * s)));
                     assert_eq!(paint_hud_overlay_slider(&hidden, row, "Overlay level", "Off",
                         0.0, &ticks, false, s, None), Rect::NOTHING);
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn w41_clipped_hud_slider_returns_no_edit_travel_even_with_visible_centers() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0));
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), ..Default::default()
+        }, |ui| {
+            for s in [1.0_f32, 1.25, 1.42, 1.5] {
+                for width in [128.0, 280.0, 380.0] {
+                    let row = Rect::from_min_size(pos2(60.0, 60.0), vec2(width * s, 76.0 * s));
+                    let ticks = ["Off", "1", "2", "3", "4"];
+                    for notch in 0..5 {
+                        let draw = |p: &Painter| paint_hud_overlay_slider(p, row,
+                            "Performance overlay level", ticks[notch], notch as f32 / 4.0,
+                            &ticks, true, s, None);
+                        let full = draw(ui.painter());
+                        assert!(full.is_positive() && row.contains_rect(full));
+                        let cut = Rect::from_min_max(
+                            pos2(row.left(), full.center().y - s), row.max);
+                        assert!(cut.contains(full.center()));
+                        assert_eq!(draw(&ui.painter().with_clip_rect(cut)), Rect::NOTHING);
+                        let next_focus = row.translate(vec2(0.0, row.height()));
+                        assert_eq!(draw(&ui.painter().with_clip_rect(next_focus)), Rect::NOTHING);
+                    }
                 }
             }
         });
