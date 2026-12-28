@@ -336,14 +336,18 @@ struct ActionSetContext {
     install: Option<super::controller_view::SelectedInstallation>,
     root: PathBuf,
     preferences: u64,
+    actor_login: u64,
+    ui_login: u64,
 }
 fn selected_action_document(bp: &BigPicture, f: &Frame, scope: Visit, saved: &BindingChoice) -> Option<LayoutDocument> {
     let selected = super::controller_view::selected_installation(bp, f, scope.game);
     if selected.is_none() && *saved == BindingChoice::Auto
         && f.app.local.games.iter().filter(|g|g.app_id==scope.game).take(2).count() > 1 { return None; }
     let install = selected.as_ref().map(|game|game.path.as_path()).unwrap_or(Path::new(""));
-    client::ActionSetSummary::selected_document(saved, &f.app.local.steam_root,
-        model::account_id(scope.owner), scope.game, install)
+    if f.app.state.steam_id != scope.owner || f.app.state.phase != client::state::Phase::LoggedIn { return None; }
+    let actor_login = if f.app.state.online() { f.app.state.launch_epoch } else { 0 };
+    client::ActionSetSummary::selected_document_scoped(saved, &f.app.local.steam_root,
+        scope.owner, actor_login, scope.game, install)
 }
 
 impl ActionSetContext {
@@ -354,6 +358,8 @@ impl ActionSetContext {
         let install = super::controller_view::selected_installation(bp, f, scope.game);
         let root = f.app.local.steam_root.clone();
         let preferences = client::preferences_revision();
+        let actor_login = if f.app.state.online() { f.app.state.launch_epoch } else { 0 };
+        let ui_login = f.app.qam_identity_epochs().0;
         let document = selected_action_document(bp, f, scope, saved)?;
         let (_, sets) = client::parse_vdf_summary(&document.write());
         let snapshot = client::poll_controllers();
@@ -374,8 +380,11 @@ impl ActionSetContext {
         if client::app_binding(scope.game) != *saved
             || client::ActionSetSummary::selection_revision(scope.game) != revision
             || client::preferences_revision() != preferences
+            || (if f.app.state.online() { f.app.state.launch_epoch } else { 0 }) != actor_login
+            || f.app.qam_identity_epochs().0 != ui_login || f.app.state.steam_id != scope.owner
             || super::controller_view::selected_installation(bp, f, scope.game) != install { return None; }
-        Some(Self { document, sets, choice: saved.clone(), revision, scope: binding_scope, install, root, preferences })
+        Some(Self { document, sets, choice: saved.clone(), revision, scope: binding_scope, install, root, preferences,
+            actor_login, ui_login })
     }
     fn selectable(&self, index: usize) -> bool {
         self.scope.get("device").is_some()
@@ -419,6 +428,7 @@ fn save_real_action_set(
     if current.document != observed.document || current.choice != observed.choice
         || current.revision != observed.revision || current.install != observed.install
         || current.root != observed.root || current.preferences != observed.preferences
+        || current.actor_login != observed.actor_login || current.ui_login != observed.ui_login
         || current.identity(index).as_ref() != Some(&identity) {
         return false;
     }
@@ -911,7 +921,7 @@ fn build_action_layer_engine(layout: &GameControllerLayout) -> ActionLayerEngine
     engine
 }
 
-fn template_mode_label(mode: templates::BindingMode) -> &'static str {
+pub(super) fn template_mode_label(mode: templates::BindingMode) -> &'static str {
     use templates::BindingMode;
     match mode {
         BindingMode::JoystickMove => t!("Movement"),
@@ -920,8 +930,8 @@ fn template_mode_label(mode: templates::BindingMode) -> &'static str {
         BindingMode::DirectionalPad => t!("D-Pad"),
         BindingMode::WasdKeys => "WASD",
         BindingMode::ArrowKeys => t!("Arrow keys"),
-        BindingMode::StandardFaceButtons => "Xbox (ABXY)",
-        BindingMode::NintendoSwappedFaceButtons => "Nintendo (BAYX)",
+        BindingMode::StandardFaceButtons => t!("Xbox (ABXY)"),
+        BindingMode::NintendoSwappedFaceButtons => t!("Nintendo (BAYX)"),
         BindingMode::KeyboardActions => t!("Keyboard"),
         BindingMode::BrowserShortcuts => t!("Browser shortcuts"),
         BindingMode::BrowserNavigation => t!("Browser navigation"),
@@ -5858,7 +5868,7 @@ mod tests {
         let (_,sets) = client::parse_vdf_summary(&doc.write());
         let ctx = ActionSetContext { document: doc.clone(), sets, choice: BindingChoice::Auto, revision: 1,
             scope: serde_json::json!({"account":1,"game":2,"device":{"id":"one"},"layout_sha256":"fixture"}),
-            install: None, root: PathBuf::new(), preferences: 0 };
+            install: None, root: PathBuf::new(), preferences: 0, actor_login: 1, ui_login: 1 };
         assert_eq!(ctx.sets[0].bindings[0].2, vec!["jump","roll"]);
         assert!(!ctx.selectable(2)); // a layer cannot masquerade as a base set
         let mut cfg = GameControllerConfig::default();
