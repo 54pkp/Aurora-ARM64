@@ -36,6 +36,9 @@ pub(crate) struct LaunchProgress {
     abort_ticket: Option<(PendingWindowStart, client::LaunchScope, client::LaunchAbortTicket)>,
     progress_modal_owner: Option<u64>,
     scoped_popup: Option<ScopedPopup>,
+    // Shared by detail CTA and progress-card B. One attempt per real
+    // owner/login/app/turn, even if the card is covered or recreated.
+    cancel_submission: CancelSubmission,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     copy_retries: Vec<CopyRetry>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -721,6 +724,14 @@ impl LaunchProgress {
 
 
 
+    pub(crate) fn cancel_turn_available(&self, scope: &client::LaunchScope) -> bool {
+        self.cancel_submission.available(scope)
+    }
+
+    pub(crate) fn cancel_turn_feedback(&self, scope: &client::LaunchScope, now: f64) -> Option<&'static str> {
+        self.cancel_submission.request(scope, now).and_then(|r| r.feedback(false))
+    }
+
     pub(crate) fn for_app(&self, app: AppId) -> Preparation {
         if self.next_steam == Some(app) {
             return Preparation::Steam;
@@ -1005,6 +1016,29 @@ impl CancelRequest {
     }
 }
 
+#[derive(Default)]
+struct CancelSubmission(Option<(client::LaunchScope, CancelRequest)>);
+
+impl CancelSubmission {
+    fn available(&self, scope: &client::LaunchScope) -> bool {
+        !self.0.is_some_and(|(previous, _)| previous.same_turn(scope))
+    }
+
+    fn request(&self, scope: &client::LaunchScope, now: f64) -> Option<CancelRequest> {
+        let (previous, mut request) = self.0?;
+        if !previous.same_turn(scope) { return None; }
+        request.expire(now);
+        Some(request)
+    }
+
+    fn mark(&mut self, scope: client::LaunchScope, delivered: bool, now: f64) -> CancelRequest {
+        if let Some(request) = self.request(&scope, now) { return request; }
+        let request = CancelRequest::submitted(delivered, now);
+        self.0 = Some((scope, request));
+        request
+    }
+}
+
 pub struct LaunchPopup {
     // Distinguish same-AppID retry/replacement even at the same frame time.
     instance: u64,
@@ -1233,6 +1267,7 @@ impl LaunchPopup {
         let current = state.pending_launch_cancel_scope(self.app_id)?;
         (bound.matches(current.owner,current.login_epoch,current.app_id,current.turn,self.instance)
             && matches!(self.stage, Stage::Launching) && self.cancel_request.can_request()
+            && progress.cancel_turn_available(&current)
             && state.playing.is_none() && self.copy_pending.is_none()
             && self.copy_origin.as_ref().is_none_or(|(ticket, scope)|
                 scope.is_some_and(|copy| copy.same_turn(&current))
@@ -2323,11 +2358,25 @@ fn preparation_detail(state: &client::State, app: AppId) -> Option<String> {
     state.cloud_syncing.contains(&app).then(|| t!("Syncing Steam Cloud…").to_owned())
 }
 
+// Project the shared submission only into the exact bound popup, never a
+// same-AppID replacement. It is a request status, not actor confirmation.
+fn sync_cancel_presentation(app: &mut SteamApp, now: f64) {
+    let Some(p) = app.launch_popup.as_mut() else { return; };
+    let Some(scope) = app.state.pending_launch_cancel_scope(p.app_id) else { return; };
+    if matches!(p.stage, Stage::Launching) && app.launch_progress.scoped_popup.is_some_and(|b|
+        b.matches(scope.owner, scope.login_epoch, scope.app_id, scope.turn, p.instance))
+        && let Some(request) = app.launch_progress.cancel_submission.request(&scope, now)
+    {
+        p.cancel_request = request;
+    }
+}
+
 pub(crate) fn show_progress(app: &mut SteamApp, ctx: &egui::Context, pad: Option<(i8, bool, bool)>,
     menu_request: Option<LaunchMenuTarget>,
 ) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     settle_copy_admission(app, ctx.input(|i| i.time), None);
+    sync_cancel_presentation(app, ctx.input(|i| i.time));
     if let Some(p) = app.launch_popup.as_mut() {
         p.cancel_request.expire(ctx.input(|i| i.time));
         p.preparation_detail = preparation_detail(&app.state, p.app_id);
@@ -2627,6 +2676,7 @@ pub(crate) fn dismiss_if_stale_or_cancelled(app: &mut SteamApp, msg: &str) -> Op
 pub(crate) fn expire_progress(app: &mut SteamApp, now: f64) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     settle_copy_admission(app, now, None);
+    sync_cancel_presentation(app, now);
     if let Some(p) = app.launch_popup.as_mut() {
         p.cancel_request.expire(now);
     }
@@ -2642,9 +2692,12 @@ pub(crate) fn expire_progress(app: &mut SteamApp, now: f64) {
 // longer than 45 seconds. A live preparation wakes us through client events.
 fn progress_deadline(p: &LaunchPopup, launching: Option<AppId>, playing: Option<AppId>) -> Option<f64> {
     match p.stage {
+        // A different observed running game, with no remaining preparation,
+        // retires the previous presentation even after Cancel was submitted.
+        // This does not report that the old request succeeded.
+        Stage::Launching if launching.is_none() && playing.is_some_and(|id| id != p.app_id) => Some(0.0),
         Stage::Launching if p.cancel_request != CancelRequest::Idle => None,
         Stage::Launching if launching == Some(p.app_id) => None,
-        Stage::Launching if launching.is_none() && playing.is_some_and(|id| id != p.app_id) => Some(0.0),
         Stage::Launching => Some(p.since + 45.0),
         Stage::Running(at) if playing == Some(p.app_id) => Some(at + 2.5),
         Stage::Running(_) => Some(0.0),
@@ -3197,7 +3250,7 @@ fn send_native_popup_cancel(app: &mut SteamApp, instance: u64, original: client:
         // Current mount/copy evidence was revoked after the row was painted.
         // This is a refusal, not a cancellation or a queue admission.
         let popup=app.launch_popup.as_mut().filter(|p|p.app_id==app_id&&p.instance==instance)?;
-        popup.cancel_request=CancelRequest::submitted(false,now);
+        popup.cancel_request=app.launch_progress.cancel_submission.mark(original, false, now);
         return Some(false);
     }
     let abort = app.launch_progress.abort_ticket.as_ref().filter(|(binding, scope, ticket)|
@@ -3217,14 +3270,29 @@ fn send_native_popup_cancel(app: &mut SteamApp, instance: u64, original: client:
     };
     app.launch_progress.abort_ticket=None;
     let popup=app.launch_popup.as_mut().filter(|p|p.app_id==app_id && p.instance==instance)?;
-    popup.cancel_request=CancelRequest::submitted(delivered,now);
+    popup.cancel_request=app.launch_progress.cancel_submission.mark(original, delivered, now);
     Some(delivered)
+}
+
+/// Original copy safety is checked by the detail caller; the exact live
+/// turn is checked again here before writing the same gate as card B.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) fn send_detail_cancel(app: &mut SteamApp, original: client::LaunchScope, now: f64) {
+    if app.demo || !app.state.accepts_pending_launch_cancel(&original)
+        || !app.launch_progress.cancel_turn_available(&original)
+    {
+        return;
+    }
+    let delivered = app.client.try_cancel_launch_scope(original);
+    app.launch_progress.cancel_submission.mark(original, delivered, now);
+    sync_cancel_presentation(app, now);
 }
 
 pub fn show(app: &mut SteamApp, ctx: &egui::Context) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     settle_copy_admission(app, ctx.input(|i| i.time), None);
     let now=ctx.input(|i| i.time);
+    sync_cancel_presentation(app, now);
     if let Some(p)=app.launch_popup.as_mut(){p.cancel_request.expire(now);}
     let Some(p) = &app.launch_popup else { return };
     // The same receipt-aware deadline applies even to this desktop card.
@@ -3393,6 +3461,41 @@ mod tests {
         assert!(preparation_detail(&state, 43).unwrap().contains("12"));
         assert!(preparation_detail(&state, 44).is_some());
         assert_eq!(preparation_detail(&state, 45), None);
+    }
+
+    #[test]
+    fn w41_cancel_submission_is_shared_by_detail_and_card_b_for_one_exact_turn() {
+        use client::{LaunchScope, LaunchPhase};
+        let scope = LaunchScope { owner: 7, login_epoch: 3, app_id: 42, turn: 11, phase: LaunchPhase::Prepare };
+        let same = LaunchScope { phase: LaunchPhase::Cloud, ..scope };
+        let next = LaunchScope { turn: 12, ..scope };
+        let mut gate = CancelSubmission::default();
+        assert!(gate.available(&scope));
+        assert_eq!(gate.mark(scope, true, 2.0), CancelRequest::Sent(2.0));
+        assert!(!gate.available(&same));
+        assert_eq!(gate.mark(same, false, 3.0), CancelRequest::Sent(2.0));
+        assert_eq!(gate.request(&same, 32.0), Some(CancelRequest::TimedOut));
+        assert!(!gate.available(&same)); // no confirmation is not a new request
+        for other in [LaunchScope { owner: 8, ..scope }, LaunchScope { app_id: 43, ..scope },
+            LaunchScope { login_epoch: 4, ..scope }, next] {
+            assert!(gate.available(&other));
+            assert_eq!(gate.request(&other, 32.0), None);
+        }
+        assert_eq!(gate.mark(next, false, 33.0), CancelRequest::Rejected);
+        assert!(!gate.available(&next));
+        assert_eq!(gate.request(&next, 90.0), Some(CancelRequest::Rejected));
+    }
+
+    #[test]
+    fn w41_old_cancel_card_retires_for_other_observed_running_game_only() {
+        let mut p = LaunchPopup::new(42, "Synthetic".into(), 2.0);
+        for request in [CancelRequest::Idle, CancelRequest::Sent(3.0), CancelRequest::Rejected, CancelRequest::TimedOut] {
+            p.cancel_request = request;
+            assert_eq!(progress_deadline(&p, None, Some(99)), Some(0.0));
+            assert_eq!(progress_deadline(&p, Some(42), Some(99)), None);
+            assert_eq!(progress_deadline(&p, None, None),
+                if request == CancelRequest::Idle { Some(47.0) } else { None });
+        }
     }
 
     #[test]

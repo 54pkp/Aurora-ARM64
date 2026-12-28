@@ -974,6 +974,19 @@ pub(crate) fn draw(
     top: f32,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
+    // The model's original cancelable result comes from copy authorization.
+    // Present the actual shared admission readback while that turn remains
+    // pending; neither rejection nor timeout means the game was cancelled.
+    let waiting_model = if matches!(model.primary_cta, PrimaryCtaKind::Launching { cancelable: true, .. }) {
+        f.app.state.pending_launch_cancel_scope(model.app_id)
+            .and_then(|scope| f.app.launch_progress.cancel_turn_feedback(&scope, f.now))
+            .map(|label| {
+                let mut waiting = model.clone();
+                waiting.primary_cta = PrimaryCtaKind::Launching { label: label.into(), cancelable: false };
+                waiting
+            })
+    } else { None };
+    let model = waiting_model.as_ref().unwrap_or(model);
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let glyph_family = bp.active_glyph_family(pad_mode);
     let steam_surface = bp.is_steam_skin();

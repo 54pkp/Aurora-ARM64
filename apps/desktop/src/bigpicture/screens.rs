@@ -8585,7 +8585,8 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     let target = game_button(bp.in_game(), state.playing, id, action);
     let preparing = client::STANDALONE_ARM && action == MainAction::Preparing && target == GameButton::Normal;
     let cancel_scope = detail_cancel_scope(state, copy.as_ref(),
-        preparing && f.app.launch_progress.for_app(id) == crate::launch_popup::Preparation::Local && !f.app.demo);
+        preparing && f.app.launch_progress.for_app(id) == crate::launch_popup::Preparation::Local && !f.app.demo)
+        .filter(|scope| f.app.launch_progress.cancel_turn_available(scope));
     let cancel = cancel_scope.is_some();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let shared_job = bp.slot.active(id) && matches!(action, MainAction::Busy { .. } | MainAction::Finishing);
@@ -8869,7 +8870,7 @@ fn dispatch_game_detail_action(
                     && let (Some(original), Some(copy)) = (_original_cancel, installed.as_ref())
                     && f.app.state.accepts_pending_launch_cancel_for_copy(&original, copy)
                 {
-                    f.app.client.send(Command::cancel_launch(original));
+                    crate::launch_popup::send_detail_cancel(f.app, original, f.now);
                 }
             } else if target == GameButton::Resume {
                 bp.leave(ui.ctx());
