@@ -70,6 +70,9 @@ pub(crate) use account::{
     clamp_bp_scale, clamp_scroll_speed, step_bp_scale, step_scroll_speed, step_button_hints,
 };
 mod notifications;
+pub(in crate::bigpicture) use notifications::quick_chat;
+#[path = "steam_ui/settings_pages/quick_chat.rs"]
+pub(in crate::bigpicture) mod quick_chat_host;
 use notifications::notification_provider;
 use notifications::*;
 pub(crate) use notifications::{
@@ -362,6 +365,8 @@ pub struct SettingsState {
     pub(super) controller_templates: super::screens::controller_templates_preview::State,
     section: usize,
     section_initialized: bool,
+    quick_chat_owned: bool,
+    quick_chat_back_pending: bool,
     /// Local to this launcher session; no OS clock, timezone or RTC writes.
     gap2_clock_zone: usize,
     steam_theme_nav: steam_theme_nav::Navigation,
@@ -752,6 +757,12 @@ fn back_from_root_body(bp: &mut BigPicture) -> bool { SettingsPageLayout::back_f
 
 /// One active Settings layer handles Back, before the launcher pops the page.
 pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
+    // Context-free callers cannot act on the private draft. Defer only the
+    // already-owned Back to its next real root pass, never pop the parent.
+    if bp.settings.quick_chat_owned {
+        bp.settings.quick_chat_back_pending = true;
+        return true;
+    }
     if matches!(bp.page(), Page::Settings) {
         if system::cancel_pair_back(bp) { return true; }
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
