@@ -2,6 +2,12 @@
 
 use super::*;
 
+#[path = "store_discovery.rs"]
+mod store_discovery;
+
+pub(super) fn consume_store_preferences_back(bp:&mut BigPicture)->bool { store_discovery::consume_back(bp) }
+pub(super) fn store_manage_card_note(key:&str)->Option<String> { store_discovery::management_pane(key).map(|pane|pane.note()) }
+
 pub(super) const SIZES: [f32; 6] = [0.85, 1.0, 1.15, 1.25, 1.3, 1.5];
 pub(super) const SCROLL_SPEEDS: [f32; 7] = [0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0];
 pub(super) const DEFAULT_BP_SCALE: f32 = 1.0;
@@ -491,28 +497,70 @@ fn interface_rows_for_surface(
 pub(super) fn store_rows(bp: &mut BigPicture, f: &mut Frame, steam_launcher: bool) -> Vec<Row> {
     let restricted = family_pin::RestrictedSurface::Store;
     if bp.is_surface_pin_restricted(restricted) {
+        store_discovery::retire();
         return vec![action_row("store-settings-unlock", icons::SHIELD, t!("Restricted by Family View PIN"),
             act(|bp, _, _| { bp.gate_pin_surface(family_pin::RestrictedSurface::Store); }))];
     }
+    if steam_launcher {
+        if let Some(mut panel)=store_discovery::panel_rows(bp,f) {
+            use store_discovery::Pane;
+            match panel.pane {
+                Pane::Mature|Pane::Platform=>{
+                    if f.app.demo {
+                        panel.rows.push(Row::Info{label:t!("Store preferences").into(),value:t!("Unavailable").into()});
+                        return panel.rows;
+                    }
+                    let entries=crate::bigpicture::screens::with_store(f.app,f.actions,|store,_|
+                        (store.bp_descriptor_rows(),store.bp_platform_rows()));
+                    if let Some((descriptors,platforms))=entries {
+                        if panel.pane==Pane::Mature {
+                            panel.rows.extend(store_descriptor_rows(descriptors,Some(panel.serial)));
+                        }else{
+                            panel.rows.extend(store_platform_rows_scoped(platforms,Some(panel.serial)));
+                        }
+                    }else{
+                        panel.rows.push(Row::Info{label:t!("Store preferences").into(),
+                            value:t!("Store extension unavailable").into()});
+                    }
+                }
+                _=>(),
+            }
+            return panel.rows;
+        }
+        return project_store_rows(Some(store_discovery::root_rows(bp,f)),
+            Some(f.app.prefs.bp_home_store_recommendations));
+    }
+    store_discovery::retire();
     let entries = crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| {
         (store.bp_descriptor_rows(), store.bp_platform_rows())
     });
-    let preferences = entries.map(|(descriptors, platforms)| {
-        let mut rows: Vec<_> = descriptors.into_iter().map(|(id, label, on)| toggle(
-            format!("store-content-{id}"), &i18n::tr_dyn(label),
-            t!("Allow this kind of content in the Aurora store."), on,
-            act(move |bp, f, _| {
-                if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
-                    crate::bigpicture::screens::with_store(f.app, f.actions, |store, _| store.bp_toggle_descriptor(id));
-                }
-            }))).collect();
-        rows.extend(store_platform_rows(platforms));
-        rows
+    let preferences=entries.map(|(descriptors,platforms)|{
+        let mut rows=store_descriptor_rows(descriptors,None);
+        rows.extend(store_platform_rows(platforms));rows
     });
-    project_store_rows(preferences, steam_launcher.then_some(f.app.prefs.bp_home_store_recommendations))
+    project_store_rows(preferences,None)
+}
+
+fn store_descriptor_rows(descriptors:Vec<(u32,&'static str,bool)>,panel:Option<u64>)->Vec<Row>{
+    descriptors.into_iter().map(|(id,label,on)|toggle(
+        panel.map_or_else(||format!("store-content-{id}"),|v|format!("store-content-{v}-{id}")),
+        &i18n::tr_dyn(label),t!("Allow this kind of content in the Aurora store."),on,
+        act(move|bp,f,ctx|{
+            if panel.is_some_and(|serial|!store_discovery::panel_current(serial,bp,f,ctx)){return;}
+            if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store) {
+                crate::bigpicture::screens::with_store(f.app,f.actions,|store,_|{
+                    if store.bp_descriptor_rows().iter().any(|&(live,_,shown)|live==id&&shown==on){
+                        store.bp_toggle_descriptor(id);ctx.request_repaint();
+                    }
+                });
+            }
+        }))).collect()
 }
 
 fn store_platform_rows(platforms: Vec<(u8, &'static str, bool)>) -> Vec<Row> {
+    store_platform_rows_scoped(platforms,None)
+}
+fn store_platform_rows_scoped(platforms: Vec<(u8, &'static str, bool)>,panel:Option<u64>) -> Vec<Row> {
     if platforms.is_empty() {
         return Vec::new();
     }
@@ -525,8 +573,10 @@ fn store_platform_rows(platforms: Vec<(u8, &'static str, bool)>) -> Vec<Row> {
         value: if selected.is_empty() { t!("All platforms").into() } else { selected },
     }];
     rows.extend(translated.into_iter().map(|(id, label, on)| toggle(
-        format!("store-platform-{id}"), &label, t!("No selection shows all platforms."), on,
+        panel.map_or_else(||format!("store-platform-{id}"),|v|format!("store-platform-{v}-{id}")),
+        &label, t!("No selection shows all platforms."), on,
         act(move |bp, f, ctx| {
+            if panel.is_some_and(|serial|!store_discovery::panel_current(serial,bp,f,ctx)){return;}
             // Recheck both the live Store PIN gate and the rendered selection.
             // Do not invert a changed row or substitute another platform.
             if !bp.gate_pin_surface(family_pin::RestrictedSurface::Store)
