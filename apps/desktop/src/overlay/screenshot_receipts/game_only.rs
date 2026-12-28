@@ -1,0 +1,196 @@
+//! Single immutable frame from the authenticated managed game producer.
+//! No output capture, temporary files or secondary consumer.
+use super::PNG_MAGIC;
+use image::ImageEncoder;
+use std::io::{self, Write};
+
+const XR24: u32 = u32::from_le_bytes(*b"XR24");
+const AR24: u32 = u32::from_le_bytes(*b"AR24");
+// The private Sway producer attests a normal surface transform, no viewport
+// crop/scale, and copies B8G8R8A8 rows tightly. These are buffer dimensions,
+// not output coordinates; do not rotate or crop by physical output geometry.
+const MAX_WIDTH: u32 = 3840;
+const MAX_HEIGHT: u32 = 2160;
+const MAX_RAW: usize = MAX_WIDTH as usize * MAX_HEIGHT as usize * 4;
+const MAX_PNG: usize = MAX_RAW + 1024 * 1024;
+
+fn frame_len(width: u32, height: u32, stride: u32, format: u32) -> Result<usize, String> {
+    if !cfg!(target_endian = "little")
+        || width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT
+        || !matches!(format, XR24 | AR24)
+        || width.checked_mul(4) != Some(stride)
+    {
+        return Err("Unsupported game frame geometry or format".into());
+    }
+    (stride as usize).checked_mul(height as usize)
+        .filter(|&len| len <= MAX_RAW)
+        .ok_or_else(|| "Game frame size exceeds limit".into())
+}
+
+struct BoundedPng {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+impl Write for BoundedPng {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.bytes.len().checked_add(buf.len()).is_none_or(|n| n > self.limit) {
+            return Err(io::Error::other("game PNG size exceeds limit"));
+        }
+        let needed = self.bytes.len() + buf.len();
+        if needed > self.bytes.capacity() {
+            let capacity = self.bytes.capacity().saturating_mul(2).max(needed)
+                .min(self.limit);
+            self.bytes.try_reserve_exact(capacity - self.bytes.len())
+                .map_err(|_| io::Error::other("game PNG allocation failed"))?;
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+fn encode_game_png(
+    mut raw: Vec<u8>, width: u32, height: u32, stride: u32, format: u32,
+) -> Result<Vec<u8>, String> {
+    if raw.len() != frame_len(width, height, stride, format)? {
+        return Err("Invalid game frame byte count".into());
+    }
+    // XR24's unused byte is not alpha. AR24's nonopaque samples cannot be
+    // proven straight-alpha by this producer; fail closed instead of
+    // inventing a backdrop or silently misrepresenting translucent pixels.
+    for pixel in raw.chunks_exact_mut(4) {
+        if format == AR24 && pixel[3] != 255 {
+            return Err("Game frame alpha is not opaque".into());
+        }
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    let mut out = BoundedPng { bytes: Vec::new(), limit: MAX_PNG };
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(&raw, width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|_| "Game PNG encoding failed".to_owned())?;
+    if !out.bytes.starts_with(PNG_MAGIC) {
+        return Err("Invalid game PNG".into());
+    }
+    Ok(out.bytes)
+}
+
+fn fresh_frame(now_ns: u64, pts_ns: u64) -> bool {
+    pts_ns != 0 && now_ns.checked_sub(pts_ns).is_some_and(|age| age <= 150_000_000)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn capture(
+    scope: &crate::bigpicture::system::recording::RecordingScope,
+    allowed: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, String> {
+    use crate::odin_sway::game_capture::open_game_snapshot_frames;
+    use std::{os::unix::fs::FileExt, time::{Duration, Instant}};
+
+    let current = || {
+        if client::ingame::parent_screenshot_allowed() && allowed() {
+            Ok(())
+        } else {
+            Err("Game screenshot authorization expired".to_owned())
+        }
+    };
+    current()?;
+    let mut snapshot = open_game_snapshot_frames(scope)
+        .map_err(|_| "Current exclusive game frame unavailable or recording busy".to_owned())?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        current()?;
+        if !snapshot.is_live() {
+            return Err("Current game frame authorization expired".into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() { return Err("Current game frame timed out".into()); }
+        let ready = snapshot.wait_frame(remaining.min(Duration::from_millis(20)))
+            .map_err(|_| "Current exclusive game frame unavailable".to_owned())?;
+        current()?;
+        if !snapshot.is_live() { return Err("Current game frame authorization expired".into()); }
+        if Instant::now() >= deadline { return Err("Current game frame timed out".into()); }
+        if ready { break; }
+    }
+
+    current()?;
+    if !snapshot.is_live() { return Err("Current game frame authorization expired".into()); }
+    let frame = snapshot.frame().ok_or_else(|| "Current game frame unavailable".to_owned())?;
+    // Same monotonic timestamp domain as the verified recording input.
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: writable timespec, supported CLOCK_MONOTONIC.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0
+        || now.tv_sec < 0 || !(0..1_000_000_000).contains(&now.tv_nsec)
+    {
+        return Err("Game frame clock unavailable".into());
+    }
+    let ns = (now.tv_sec as u64).checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(now.tv_nsec as u64))
+        .ok_or_else(|| "Game frame clock unavailable".to_owned())?;
+    if !fresh_frame(ns, frame.pts_ns) {
+        return Err("Game frame timestamp is not current".into());
+    }
+
+    let bytes = frame_len(frame.width, frame.height, frame.stride, frame.format)?;
+    // Existing sealed descriptor validation is retained; verify exact length
+    // again before allocating/reading. Borrow the descriptor, never reopen it.
+    if frame.file().metadata().map_err(|_| "Invalid game frame descriptor".to_owned())?.len() != bytes as u64 {
+        return Err("Invalid game frame byte count".into());
+    }
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(bytes).map_err(|_| "Game frame allocation failed".to_owned())?;
+    raw.resize(bytes, 0);
+    current()?;
+    if !snapshot.is_live() { return Err("Current game frame authorization expired".into()); }
+    frame.file().read_exact_at(&mut raw, 0)
+        .map_err(|_| "Game frame read failed".to_owned())?;
+    current()?;
+    if !snapshot.is_live() { return Err("Current game frame authorization expired".into()); }
+    let png = encode_game_png(raw, frame.width, frame.height, frame.stride, frame.format)?;
+    current()?;
+    if !snapshot.is_live() { return Err("Current game frame authorization expired".into()); }
+    // Dropping cancels before the held frame can send a release. The route
+    // revalidates the original request before any eventual publication.
+    Ok(png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn w50_game_only_png_preserves_buffer_rows_channels_and_unused_x() {
+        let bgra = vec![3,2,1,0, 6,5,4,42, 9,8,7,255, 12,11,10,7];
+        let png = encode_game_png(bgra, 2, 2, 8, XR24).unwrap();
+        let rgba = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .unwrap().to_rgba8();
+        assert_eq!(rgba.dimensions(), (2,2));
+        assert_eq!(rgba.into_raw(), vec![1,2,3,255, 4,5,6,255, 7,8,9,255, 10,11,12,255]);
+        assert!(encode_game_png(vec![3,2,1,255],1,1,4,AR24).is_ok());
+        assert!(encode_game_png(vec![3,2,1,254],1,1,4,AR24).is_err());
+    }
+    #[test]
+    fn w50_game_only_frame_time_rejects_future_stale_or_unknown() {
+        assert!(fresh_frame(1_150_000_000,1_000_000_000));
+        assert!(!fresh_frame(1_150_000_001,1_000_000_000));
+        assert!(!fresh_frame(1_000_000_000,1_000_000_001));
+        assert!(!fresh_frame(0,0));
+    }
+    #[test]
+    fn w50_game_only_png_rejects_unproved_geometry_size_format_and_alpha() {
+        for (w,h,stride,format) in [
+            (0,1,0,XR24),(1,0,4,XR24),(1,1,8,XR24),
+            (2,1,4,XR24),(3841,1,15364,XR24),(1,2161,4,XR24),
+            (u32::MAX,1,u32::MAX,XR24),(1,1,4,0),
+        ] {
+            assert!(frame_len(w,h,stride,format).is_err());
+        }
+        assert_eq!(frame_len(MAX_WIDTH, MAX_HEIGHT, MAX_WIDTH*4, XR24).unwrap(), MAX_RAW);
+        assert!(encode_game_png(vec![0;3],1,1,4,XR24).is_err());
+        assert!(encode_game_png(vec![0;5],1,1,4,XR24).is_err());
+        assert!(encode_game_png(vec![0;4],1,1,4,AR24).is_err());
+        let mut out = BoundedPng { bytes:Vec::new(), limit:5 };
+        out.write_all(&[1,2,3]).unwrap();
+        assert!(out.write_all(&[4,5,6]).is_err());
+        assert_eq!(out.bytes, vec![1,2,3]);
+    }
+}

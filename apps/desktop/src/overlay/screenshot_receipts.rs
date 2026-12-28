@@ -4,6 +4,20 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+mod game_only;
+
+/// Worker-thread only. The route supplies the same live, explicit one-shot
+/// authorization through acquisition and encoding, and rechecks before saving.
+/// Never falls back to an output/desktop capture.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn capture_game_only_png(
+    scope: &crate::bigpicture::system::recording::RecordingScope,
+    allowed: &dyn Fn() -> bool,
+) -> Result<Vec<u8>, String> {
+    game_only::capture(scope, allowed)
+}
+
 const MAX_RECEIPTS: usize = 16;
 const CAPTURE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(300);
 pub(super) const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);

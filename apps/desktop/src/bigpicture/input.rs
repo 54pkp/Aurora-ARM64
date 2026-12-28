@@ -741,6 +741,9 @@ pub enum PadEvent {
     /// Native replay chord stamped at the actual physical reader's enqueue.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     Replay(super::ReplayQueueStamp),
+    /// Exact native screenshot chord stamp at the existing reader's enqueue.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    Screenshot(Option<crate::overlay::shot_route::PadStamp>),
     /// On the same existing physical reader, not a synthetic UI release.
     ForceQuitWitness(ForceQuitEvent),
     /// Live touchpad contacts (`[left, right]` on dual-pad devices such as Steam Deck).
@@ -1854,6 +1857,23 @@ struct PadTouches {
 }
 
 impl PadTouches {
+    /// The UI receives ordinary trigger Press edges without device IDs.
+    /// Do not lend another controller's current contact to that edge.
+    /// Ordinary Shift/Enter/navigation edges still follow their old path.
+    fn cancel_foreign_trigger(&mut self, pads: &[client::LauncherPadSample],
+        source: u32, ambiguous: bool) -> bool {
+        let foreign = self.owner.is_some_and(|id| id != source)
+            || pads.iter().any(|pad| pad.id != source
+                && pad.touchpads.iter().any(|finger| finger.down || finger.click))
+            || (ambiguous && pads.iter().any(|pad|
+                pad.touchpads.iter().any(|finger| finger.down || finger.click)));
+        if !foreign { return false; }
+        self.owner = None;
+        self.last = Default::default();
+        self.blocked = true;
+        true
+    }
+
     fn update(&mut self, pads: &[client::LauncherPadSample]) -> Option<PadEvent> {
         let mut active = pads.iter().filter(|p| p.touchpads.iter().any(|t| t.down || t.click));
         let first = active.next();
@@ -2163,6 +2183,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     let Some(queued) = super::capture_replay_queue_stamp() else { return true; };
                     PadEvent::Replay(queued)
                 }
+                PadEvent::Press(Press::Screenshot) =>
+                    PadEvent::Screenshot(crate::overlay::shot_route::capture_pad_stamp()),
                 other => other,
             };
             let is_press = matches!(e, PadEvent::Press(_) | PadEvent::OskHeldXPress | PadEvent::ForceQuitWitness(ForceQuitEvent::Prompt(_)));
@@ -2179,7 +2201,7 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 tx.send(e).is_ok()
             };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let is_press = is_press || matches!(e, PadEvent::Replay(_));
+            let is_press = is_press || matches!(e, PadEvent::Replay(_) | PadEvent::Screenshot(_));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !matches!(e, PadEvent::Connected(_)) && focus.stamp() != seen_focus {
                 return true;
@@ -2260,6 +2282,8 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                     let mut multiple_glyph_sources = false;
                     let mut x_source = None;
                     let mut x_presses = 0;
+                    let mut trigger_source = None;
+                    let mut trigger_sources_ambiguous = false;
                     let fps_inventory_unchanged = same_fps_inventory;
                     if !fps_inventory_unchanged { paint_qam_fps_pad(&ctx, None); }
                     let fps_scope = fps_pad_input.as_ref().and_then(|input| input.lock().scope);
@@ -2289,6 +2313,10 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         state.update_sample(sample, &mut presses);
                         if active {
+                            if presses[before..].iter().any(|press| matches!(press, Press::Lt | Press::Rt)) {
+                                trigger_sources_ambiguous |= trigger_source.is_some_and(|id| id != sample.id);
+                                trigger_source = Some(sample.id);
+                            }
                             let emitted = presses[before..].iter().filter(|&&press| press == Press::X).count();
                             if emitted != 0 {
                                 x_source = Some(sample.id);
@@ -2346,6 +2374,12 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                         }
                     }
                     let witnessed_x = x_source.filter(|_| x_presses == 1);
+                    if let Some(source) = trigger_source
+                        && touches.cancel_foreign_trigger(&frame.pads, source, trigger_sources_ambiguous)
+                        && !send(PadEvent::CancelTouchpads)
+                    {
+                        return;
+                    }
                     for p in presses.drain(..) {
                         if !send(osk_x_hold.envelope(p, witnessed_x, x_current)) {
                             return;
@@ -2883,6 +2917,25 @@ mod tests {
         pad.update_sample(&client::LauncherPadSample { buttons: 0, ..both }, &mut out);
         pad.update_sample(&both, &mut out);
         assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn w50_trigger_does_not_borrow_another_controller_contact() {
+        let mut first = client::LauncherPadSample { id:1,..Default::default() };
+        first.touchpads[0].down = true;
+        let second = client::LauncherPadSample { id:2,..Default::default() };
+        let mut source = PadTouches::default();
+        assert!(matches!(source.update(&[first,second]),Some(PadEvent::Touchpads(_))));
+        assert!(!source.cancel_foreign_trigger(&[first,second],1,false));
+        assert!(source.cancel_foreign_trigger(&[first,second],2,false));
+        assert!(source.update(&[first,second]).is_none());
+        assert!(source.update(&[first,second]).is_none());
+        first.touchpads = Default::default();
+        assert!(source.update(&[first,second]).is_none());
+        first.touchpads[0].down = true;
+        assert!(matches!(source.update(&[first,second]),Some(PadEvent::Touchpads(_))));
+        assert!(source.cancel_foreign_trigger(&[first,second],1,true));
+        assert!(source.update(&[first,second]).is_none());
     }
 
     #[test]

@@ -21808,6 +21808,7 @@ fn friend_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: mo
 mod chat_emoticons;
 mod chat_history;
 mod chat_invites;
+mod quick_chat;
 
 /// The chat's message history (scrolls with up/down while focused).
 pub fn chat_history_id() -> Id {
@@ -22261,6 +22262,12 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         let vp_fill = Rect::from_min_size(pos2(f.view.left(), f.view.top()), vec2(f.view.width(), f.view.height()));
         ui.painter().rect_filled(vp_fill, egui::CornerRadius::ZERO, transcript_bg);
     }
+    let quick_was_open = bp.drafts.quick_chat_open();
+    // Keep a quick-chat controller gesture within its current modal owner;
+    // the header and composer are registered before the tray itself.
+    if quick_was_open && bp.chat_emoticon_picker && !quick_chat::owns_focus(target, bp.focus.current) {
+        bp.focus.redirect_direction(quick_chat::slot_id(target, 0));
+    }
     let opened = bp.chat_for != Some(target);
     let (name, status, avatar, color, peer_status_kind) = match target {
         ChatTarget::Friend(id) => {
@@ -22363,7 +22370,32 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         .data(|d| d.get_temp::<Option<String>>(pending_url_key))
         .flatten();
     let url_modal_open = steam_skin && pending_url.is_some();
-    let chat_interactive = ui.is_enabled() && !url_modal_open;
+    let quick_interactive = steam_skin && !f.app.demo && !f.app.exiting
+        && ui.is_enabled() && ui.opacity() >= 0.99 && !url_modal_open
+        && !bp.chat_keys && !bp.osk.composing() && !bp.drafts.emoticon_search.editing
+        && bp.chat_visible(target, ui.ctx())
+        && super::handoff::focused(ui.ctx())
+        && bp.drafts.quick_chat_owner(&f.app.state, target);
+    let quick_set = if quick_interactive {
+        super::osk_prefs::quick_chat::snapshot(f.app.state.steam_id)
+    } else {
+        None
+    };
+    let first_pass = ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
+    if quick_was_open && first_pass {
+        if !bp.chat_emoticon_picker || quick_set.as_ref().is_none_or(|set|
+            !bp.drafts.observe_quick_chat(ui.ctx(), &f.app.state, target, set))
+        {
+            bp.drafts.close_quick_chat(ui.ctx());
+            bp.chat_emoticon_picker = false;
+            let _ = bp.focus.take_press();
+            bp.focus.redirect_direction(chat_input_id());
+            bp.osk.cancel_confirm();
+        }
+    }
+    // The tray, its close/release pass and its underlying composer must not
+    // admit two actions from the same physical gesture.
+    let chat_interactive = ui.is_enabled() && !url_modal_open && !quick_was_open;
 
     // Group text remains guarded by !voice_allowed above. This row simply
     // enters the group's separate voice page; it cannot join a channel.
@@ -22406,8 +22438,14 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         paint::pill_width(ui, true, send_label, s)
     };
     let btn_gap = if steam_skin { 10.0 * s } else { 14.0 * s };
-    let (field_w, emo_w, send_w, btn_gap, stacked_buttons) =
-        chat_composer_widths(right - left, 160.0 * s, emo_w, send_w, btn_gap);
+    let quick_label = t!("Quick Chat");
+    let quick_w = if steam_skin && right - left >= 3.0 * paint::MIN_HIT_TARGET_PX + 2.0 * btn_gap {
+        (paint::text_width(&p, quick_label, w::font_bold(14.5 * s)) + 28.0 * s).max(110.0 * s)
+    } else { 0.0 };
+    let pair_w = emo_w + if quick_w > 0.0 { quick_w + btn_gap } else { 0.0 };
+    let (field_w, picker_w, send_w, btn_gap, stacked_buttons) =
+        chat_composer_widths(right - left, 160.0 * s, pair_w, send_w, btn_gap);
+    let (quick_w, emo_w, picker_gap) = quick_chat::split_picker_width(picker_w, quick_w, emo_w, btn_gap);
     let font = w::font_semibold(if steam_skin { 18.0 * s } else { 26.0 * s });
     let text_pad_x = if steam_skin { 16.0 * s } else { 32.0 * s };
     let text_w = (field_w - 2.0 * text_pad_x).max(60.0 * s);
@@ -22433,7 +22471,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let field_h = field_h.min((field_bottom - head_bottom).max(1.0));
     let field = Rect::from_min_max(pos2(left, field_bottom - field_h), pos2(left + field_w, field_bottom));
     let button_left = if stacked_buttons { left } else { field.right() + btn_gap };
-    let send_bounds = Rect::from_min_size(pos2(button_left + emo_w + btn_gap, bottom - button_h), vec2(send_w, button_h));
+    let send_bounds = Rect::from_min_size(pos2(button_left + picker_w + btn_gap, bottom - button_h), vec2(send_w, button_h));
     let send_clip = ui.clip_rect().intersect(f.view);
     let mut send_visible = send_bounds.is_positive() && send_bounds.intersect(send_clip) == send_bounds;
     if steam_skin {
@@ -22527,12 +22565,57 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     let empty_box = !connected || bp.drafts.text.trim().is_empty();
     let (emo_hit, send_hit) = if steam_skin {
         use super::steam_ui::primitives::{SpButtonKind, sp_button};
-        let emo_rect = Rect::from_min_size(
+        let quick_rect = Rect::from_min_size(
             pos2(button_left, bottom - steam_btn_h),
+            vec2(quick_w, steam_btn_h),
+        );
+        let emo_rect = Rect::from_min_size(
+            pos2(quick_rect.right() + picker_gap, bottom - steam_btn_h),
             vec2(emo_w, steam_btn_h),
         );
+        let quick_visible = quick_rect.width() >= paint::MIN_HIT_TARGET_PX
+            && quick_rect.height() >= paint::MIN_HIT_TARGET_PX && quick_rect.intersect(send_clip) == quick_rect;
+        let quick_ready = chat_interactive && quick_interactive && quick_set.is_some()
+            && quick_visible && !bp.chat_keys && !BigPicture::chat_back_frame(ui.ctx());
+        let qid = quick_chat::button_id(target);
+        let qhit = if quick_ready {
+            sp_button(ui, &mut bp.focus, qid, quick_rect, ui.clip_rect(), None,
+                quick_label, SpButtonKind::Neutral, None, s)
+        } else if quick_rect.is_positive() {
+            let selected = bp.drafts.quick_chat_open() && bp.chat_emoticon_picker;
+            p.rect_filled(quick_rect, paint::radius(2.0 * s), if selected {
+                super::steam_skin::SpPalette::BLUE_8
+            } else { super::steam_skin::SpPalette::GREYNEUTRAL_7 });
+            let unavailable = quick_set.is_none() && !selected;
+            let color = super::steam_skin::SpPalette::HIGH_EMPHASIS;
+            let center = quick_rect.center() - vec2(0.0, if unavailable { 7.0 * s } else { 0.0 });
+            paint::line(&p, center, Align2::CENTER_CENTER, quick_label,
+                w::font_bold(14.5 * s), color, (quick_rect.width() - 12.0 * s).max(1.0));
+            if unavailable {
+                paint::line(&p, quick_rect.center() + vec2(0.0, 9.0 * s), Align2::CENTER_CENTER,
+                    t!("Unavailable"), w::font(11.0 * s), color.gamma_multiply(0.64),
+                    (quick_rect.width() - 12.0 * s).max(1.0));
+            }
+            Hit { activated: false, focused: false, glow: 0.0, response: None }
+        } else {
+            Hit { activated: false, focused: false, glow: 0.0, response: None }
+        };
+        if qhit.activated && first_pass {
+            if let Some(set) = quick_set.as_ref() {
+                if bp.drafts.begin_quick_chat(ui.ctx(), &f.app.state, target, set.clone(),
+                    bp.osk.caret, bp.osk.selected_all)
+                {
+                    bp.drafts.emoticon_search = Default::default();
+                    bp.chat_emoticon_picker = true;
+                    bp.osk.cancel_confirm();
+                    bp.focus.redirect_direction(quick_chat::slot_id(target, 0));
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        let composer_enabled = chat_interactive && !bp.drafts.quick_chat_open();
         let send_rect = Rect::from_min_size(
-            pos2(emo_rect.right() + btn_gap, bottom - steam_btn_h),
+            send_bounds.min,
             vec2(send_w, steam_btn_h),
         );
         let emo_kind = if bp.chat_emoticon_picker {
@@ -22545,7 +22628,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         } else {
             SpButtonKind::InstallBlue
         };
-        let eh = shelf_hit(chat_interactive, || {
+        let eh = shelf_hit(composer_enabled, || {
             sp_button(
                 ui,
                 &mut bp.focus,
@@ -22559,7 +22642,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 s,
             )
         });
-        let sh = shelf_hit(chat_interactive && send_visible, || {
+        let sh = shelf_hit(composer_enabled && send_visible, || {
             sp_button(
                 ui,
                 &mut bp.focus,
@@ -22573,7 +22656,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
                 s,
             )
         });
-        if !chat_interactive {
+        if !composer_enabled {
             let r = paint::radius(2.0 * s);
             p.rect_filled(emo_rect, r, super::steam_skin::SpPalette::GREYNEUTRAL_7);
             paint::line(&p, emo_rect.center(), Align2::CENTER_CENTER, emo_label, w::font_bold(14.5 * s), super::steam_skin::SpPalette::HIGH_EMPHASIS, (emo_rect.width() - 12.0 * s).max(1.0));
@@ -22609,6 +22692,7 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         send_visible = actual_send.is_positive() && actual_send.intersect(send_clip) == actual_send;
         (eh, sh)
     };
+    let chat_interactive = chat_interactive && !bp.drafts.quick_chat_open();
     if chat_interactive && (emo_hit.activated || (!bp.chat_keys && f.y)) {
         bp.chat_emoticon_picker = !bp.chat_emoticon_picker;
         if bp.chat_emoticon_picker {
@@ -22681,7 +22765,22 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
         stack_bottom -= bar_h + 10.0 * s;
     }
     stack_bottom -= chat_emoticons::draw_draft_preview(ui, f, left, right, stack_bottom, &bp.drafts.text, steam_skin);
-    if bp.chat_emoticon_picker {
+    if bp.chat_emoticon_picker && bp.drafts.quick_chat_open() {
+        // No phrase is sent to Focus/reader/QA metadata or formatted for logs.
+        // Only the visible private painter below receives the current slots.
+        let tray_h = quick_set.as_ref().and_then(|set| {
+            quick_chat::draw(bp, ui, f, target, set, left, right, stack_bottom, head_bottom)
+        });
+        if let Some(height) = tray_h {
+            stack_bottom -= height;
+        } else if first_pass {
+            bp.drafts.close_quick_chat(ui.ctx());
+            bp.chat_emoticon_picker = false;
+            let _ = bp.focus.take_press();
+            bp.focus.redirect_direction(chat_input_id());
+            bp.osk.cancel_confirm();
+        }
+    } else if bp.chat_emoticon_picker && !quick_was_open {
         let (tray_h, picked) = chat_emoticons::draw_tray(bp, ui, f, left, right, stack_bottom, head_bottom, steam_skin);
         stack_bottom -= tray_h;
         if let Some(token) = picked {
