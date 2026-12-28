@@ -66,7 +66,8 @@ diff --git a/sway/desktop/output.c b/sway/desktop/output.c
  
 +	odin_scaling_prepare(output);
  	output_configure_scene(output, &root->root_scene->tree.node, 1.0f);
- 
+-
++	odin_sampling_configure(output);
  	struct wlr_scene_output_state_options opts = {
 @@ -291,6 +293,7 @@
  	struct wlr_output_state pending;
@@ -388,7 +389,7 @@ diff --git a/sway/game_scaling.c b/sway/game_scaling.c
 new file mode 100644
 --- /dev/null
 +++ b/sway/game_scaling.c
-@@ -0,0 +1,903 @@
+@@ -0,0 +1,1008 @@
 +// Private independent native game scaling lease. No desktop/output mode mutation.
 +#ifndef _GNU_SOURCE
 +#define _GNU_SOURCE
@@ -400,10 +401,15 @@ new file mode 100644
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
++#include <time.h>
++#include <wlr/render/pass.h>
 +#include <sys/syscall.h>
 +#include <unistd.h>
 +#include <wayland-server-core.h>
 +#include <wlr/config.h>
++#if WLR_HAS_VULKAN_RENDERER
++#include <wlr/render/vulkan.h>
++#endif
 +#if WLR_HAS_DRM_BACKEND
 +#include <wlr/backend/drm.h>
 +#endif
@@ -462,6 +468,12 @@ new file mode 100644
 +	struct wlr_fbox buffer_src;
 +	bool modified, pending, sample, restoring;
 +	bool limit_pending, limit_owns_size, limit_configured, limit_acked, limit_buffer_ready;
++	struct wl_resource *sampler;
++	uint32_t filter, filter_seq, filter_commit;
++	int reported_sample;
++	int64_t report_ms;
++	enum wlr_scale_filter_mode filter_base;
++	bool filter_configured, filter_sample;
 +	char instance[INSTANCE_MAX + 1];
 +};
 +static struct scaling *active;
@@ -889,6 +901,72 @@ new file mode 100644
 +	aurora_game_scaling_v1_send_result(resource, epoch, gen, seq, mode,
 +		REJECTED, 0,0,0,0, 0,0,0,0, 0);
 +}
++static void sampling_damage(struct scaling *in) {
++	if (!in->output || in->output->node.destroying || !in->output->scene_output ||
++			!in->output->wlr_output || !in->output->enabled) return;
++	wlr_damage_ring_add_whole(&in->output->scene_output->damage_ring);
++	wlr_output_schedule_frame(in->output->wlr_output);
++}
++static enum wlr_scale_filter_mode sampler_mode(const struct scaling *in) {
++	return in->filter == 2 ? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR;
++}
++static void sampling_restore(struct scaling *in) {
++	if (in->filter_configured && in->buffer && in->buffer->filter_mode == sampler_mode(in)) {
++		in->buffer->filter_mode = in->filter_base;
++	}
++	in->filter_configured = in->filter_sample = false;
++	if (in->filter) sampling_damage(in);
++	in->filter = 0;
++	in->reported_sample = -1;
++}
++static void select_filter(struct wl_client *client, struct wl_resource *resource,
++		struct wl_resource *lease, uint32_t epoch, uint32_t generation,
++		uint32_t seq, uint32_t filter) {
++	struct scaling *in = active;
++	if (!in || in->restoring || in->resource != lease || !epoch || epoch != in->epoch ||
++			generation != in->generation || !trusted(client) || peer(client) != in->owner ||
++			wl_resource_get_client(lease) != client || (in->sampler && in->sampler != resource) ||
++			!seq || in->filter_seq == UINT32_MAX || seq <= in->filter_seq || filter > 2) return;
++	if (!eligible(in) || !geometry_same(in)) { odin_scaling_revoke(); return; }
++	sampling_restore(in);
++	in->sampler = resource;
++	in->filter_seq = seq;
++	in->filter = filter;
++	if (filter) sampling_damage(in);
++}
++// Called AFTER Sway sets the per-output filter and BEFORE this repaint builds
++// the render pass. No output-wide filter setting, transfer function, crop,
++// cursor or scanout inhibition: wlroots remains free to bypass composition.
++void odin_sampling_configure(struct sway_output *output) {
++	struct scaling *in = active;
++	if (!in || in->output != output || !in->filter || !in->buffer) return;
++	in->filter_sample = in->filter_configured = false;
++	if (in->limit_pending || !eligible(in) || !geometry_same(in)) return;
++#if WLR_HAS_VULKAN_RENDERER
++	if (!output->wlr_output->renderer || !wlr_renderer_is_vk(output->wlr_output->renderer)) return;
++#else
++	return; // An unsupported renderer never applies or certifies a Vulkan sampler.
++#endif
++	in->filter_base = in->buffer->filter_mode;
++	in->buffer->filter_mode = sampler_mode(in);
++	in->filter_configured = true;
++}
++static void sampling_committed(struct scaling *in, struct sway_output *output, bool committed) {
++	if (!in || in->output != output || !in->sampler || !in->filter || !committed) return;
++	uint32_t serial = output->wlr_output->commit_seq;
++	if (!serial || serial <= in->filter_commit) { odin_scaling_revoke(); return; }
++	in->filter_commit = serial;
++	bool seen = in->filter_sample && in->filter_configured && !in->limit_pending &&
++		!output->scene_output->WLR_PRIVATE.prev_scanout && eligible(in) && geometry_same(in);
++	struct timespec ts;
++	if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) { odin_scaling_revoke(); return; }
++	int64_t ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++	if ((int)seen == in->reported_sample && (!seen || ms - in->report_ms < 125)) return;
++	in->reported_sample = seen;
++	in->report_ms = ms;
++	aurora_game_sampling_v1_send_frame(in->sampler, in->epoch, in->generation,
++		in->filter_seq, in->filter, (uint32_t)seen, serial);
++}
 +static void scaling_revoke_lease(struct scaling *in, uint32_t reason, bool notify) {
 +	if (!in || !in->epoch || in->restoring) return;
 +	in->restoring = true;
@@ -897,6 +975,9 @@ new file mode 100644
 +	if (in->limit_pending && notify) limit_rejected(in->resource, epoch, in->generation, in->seq);
 +	in->pending = false;
 +	in->limit_pending = in->limit_buffer_ready = false;
++	sampling_restore(in);
++	in->sampler = NULL;
++	in->filter_seq = in->filter_commit = 0;
 +	in->epoch = 0;
 +	if (in->timeout) { wl_event_source_remove(in->timeout); in->timeout = NULL; }
 +	wl_list_remove(&in->surface_destroy.link);
@@ -1013,6 +1094,9 @@ new file mode 100644
 +static void sampled(struct wl_listener *l, void *data) {
 +	struct scaling *in = wl_container_of(l, in, sampled);
 +	struct wlr_scene_output_sample_event *event = data;
++	if (in == active && in->filter && in->filter_configured &&
++			event->output == in->output->scene_output && !event->direct_scanout &&
++			in->buffer && in->buffer->filter_mode == sampler_mode(in)) in->filter_sample = true;
 +	if (in == active && (in->pending || (in->limit_pending && in->limit_buffer_ready)) &&
 +			event->output == in->output->scene_output)
 +		in->sample = true;
@@ -1027,6 +1111,8 @@ new file mode 100644
 +static void ready(struct scaling *in);
 +void odin_scaling_commit(struct sway_output *output, bool committed) {
 +	struct scaling *in = active;
++	sampling_committed(in, output, committed);
++	if (in != active) return;
 +	if (!in || in->output != output || (!in->pending && !in->limit_pending)) return;
 +	if (!committed) { scaling_revoke_lease(in, UNAVAILABLE, true); return; }
 +	if (!in->sample || !eligible(in) || !geometry_same(in)) return;
@@ -1284,19 +1370,39 @@ new file mode 100644
 +	if (!in->resource) { free(in); wl_client_post_no_memory(client); return; }
 +	wl_resource_set_implementation(in->resource, &implementation, in, unbind);
 +}
++static void sampler_unbind(struct wl_resource *resource) {
++	struct scaling *in = active;
++	if (in && in->sampler == resource) {
++		sampling_restore(in);
++		in->sampler = NULL;
++		in->filter_seq = in->filter_commit = 0;
++	}
++}
++static const struct aurora_game_sampling_v1_interface sampling_impl = {
++	.destroy = destroy, .select = select_filter,
++};
++static void bind_sampling(struct wl_client *client, void *data, uint32_t version, uint32_t id) {
++	(void)data;
++	if (!trusted(client)) { wl_client_post_implementation_error(client, "unauthorized sampling"); return; }
++	struct wl_resource *resource = wl_resource_create(client, &aurora_game_sampling_v1_interface, version, id);
++	if (!resource) { wl_client_post_no_memory(client); return; }
++	wl_resource_set_implementation(resource, &sampling_impl, NULL, sampler_unbind);
++}
 +bool odin_scaling_global(const struct wl_global *global) {
-+	return wl_global_get_interface(global) == &aurora_game_scaling_v1_interface;
++	return wl_global_get_interface(global) == &aurora_game_scaling_v1_interface ||
++		wl_global_get_interface(global) == &aurora_game_sampling_v1_interface;
 +}
 +void odin_scaling_init(struct wl_display *display) {
 +	// The same trusted executable identity is established by managed native
 +	// Sway initialization. No menu/IMU/capture lease or opt-in is inherited.
++	wl_global_create(display, &aurora_game_sampling_v1_interface, 1, NULL, bind_sampling);
 +	wl_global_create(display, &aurora_game_scaling_v1_interface, 2, NULL, bind_scaling);
 +}
 diff --git a/include/sway/game_scaling.h b/include/sway/game_scaling.h
 new file mode 100644
 --- /dev/null
 +++ b/include/sway/game_scaling.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,21 @@
 +#ifndef SWAY_GAME_SCALING_H
 +#define SWAY_GAME_SCALING_H
 +#include <stdbool.h>
@@ -1312,6 +1418,7 @@ new file mode 100644
 +void odin_scaling_revoke(void);
 +void odin_scaling_revalidate(void);
 +void odin_scaling_prepare(struct sway_output *output);
++void odin_sampling_configure(struct sway_output *output);
 +void odin_scaling_commit(struct sway_output *output, bool committed);
 +bool odin_scaling_layout_to_surface(struct wlr_surface *surface, double lx, double ly, double *sx, double *sy);
 +bool odin_scaling_surface_to_layout(struct wlr_surface *surface, double sx, double sy, double *lx, double *ly);
