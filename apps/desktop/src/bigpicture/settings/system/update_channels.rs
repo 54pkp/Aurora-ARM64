@@ -689,9 +689,32 @@ fn preview_rows(rows: &mut Vec<Row>, state: &Shared, preview: Preview) {
         })));
 }
 
-/// W13 Coder-02 replaces the old owner + two channel rows and cache splice
-/// with one call inside Software Updates; keep the adjacent clock/device rows.
-pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
+/// Preserve the actual source-bound rows, but present the official System
+/// groups separately from Aurora maintenance. No row action is executed here.
+#[derive(Default)]
+pub(super) struct UpdateRows {
+    pub(super) updates: Vec<Row>,
+    pub(super) beta: Vec<Row>,
+    pub(super) maintenance: Vec<Row>,
+}
+
+struct RowProjection {
+    os: Option<ManagedStatus>,
+    client: Option<ManagedStatus>,
+    os_epoch: u64,
+    client_epoch: u64,
+    os_lookup: Lookup,
+    client_lookup: Lookup,
+    retry_os: bool,
+    retry_client: bool,
+    cache: String,
+    running: Option<u64>,
+    seen_request: u64,
+    preview: Option<Preview>,
+    resolution: Option<ResolutionNotice>,
+}
+
+pub(super) fn rows(ctx: &egui::Context) -> UpdateRows {
     let state = ctx.data_mut(|data| {
         let key = egui::Id::new("sys-managed-update-channels");
         data.get_temp::<Shared>(key).unwrap_or_else(|| {
@@ -758,12 +781,36 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
             ctx.request_repaint_after(left);
         }
     }
-    let mut out = vec![
-        info(t!("Software Updates"), t!("Managed separately by the OS; Aurora never installs or reboots")),
-        channel_row(&state, Target::Os, os_epoch, os.clone(), os_lookup, now),
-        steam_client_channel_row(),
-        channel_row(&state, Target::Client, client_epoch, client.clone(), client_lookup, now),
-    ];
+    project_rows(&state, now, RowProjection {
+        os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
+        cache, running, seen_request, preview, resolution,
+    })
+}
+
+fn project_rows(state: &Shared, now: Instant, projection: RowProjection) -> UpdateRows {
+    let RowProjection {
+        os, client, os_epoch, client_epoch, os_lookup, client_lookup, retry_os, retry_client,
+        cache, running, seen_request, preview, resolution,
+    } = projection;
+    let mut out = UpdateRows {
+        updates: vec![info(t!("Software Updates"), t!("Managed separately by the OS; Aurora never installs or reboots"))],
+        beta: vec![
+            channel_row(state, Target::Os, os_epoch, os.clone(), os_lookup, now),
+            steam_client_channel_row(),
+        ],
+        maintenance: vec![channel_row(state, Target::Client, client_epoch, client.clone(), client_lookup, now)],
+    };
+    // A missing or unconfirmed candidate is not "up to date". The real OS
+    // readback supplies this status; keep the verified candidate/review path below.
+    if os.as_ref().and_then(|status| status.candidate(now)).is_none() {
+        let reason = lookup_note(os_lookup);
+        let value = if reason.is_empty() {
+            steam_system_text("No verified update candidate", "Aucun candidat de mise à jour vérifié",
+                "No hay una actualización candidata verificada", "Нет проверенного кандидата обновления", "没有已验证的更新候选版本")
+        } else { reason };
+        out.updates.push(info(steam_system_text("Software update status", "État des mises à jour",
+            "Estado de actualización", "Состояние обновления", "软件更新状态"), value));
+    }
     for (target, epoch, lookup, retry) in [
         (Target::Os, os_epoch, os_lookup, retry_os),
         (Target::Client, client_epoch, client_lookup, retry_client),
@@ -778,7 +825,7 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
             )
         } else { t!("Retry") };
         let label = format!("{} · {action}", target.label());
-        out.push(action_row(key, icons::REFRESH, &label, act(move |bp, f, ctx| {
+        out.maintenance.push(action_row(key, icons::REFRESH, &label, act(move |bp, f, ctx| {
             if !can_act(bp, f, ctx) { return; }
             let mut model = lock(&state);
             let now = Instant::now();
@@ -792,10 +839,10 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
     for (target, epoch, snapshot) in [(Target::Os, os_epoch, os), (Target::Client, client_epoch, client)] {
         if let Some(status) = snapshot.as_ref().filter(|value| value.live(now)) {
             if let Some(deployment) = &status.deployment {
-                out.push(info(&format!("{} · {}", target.label(), t!("Version")), deployment));
+                out.maintenance.push(info(&format!("{} · {}", target.label(), t!("Version")), deployment));
             }
             if let Some(source) = &status.source {
-                out.push(info(&format!("{} · {}", target.label(), t!("Build source")), source));
+                out.maintenance.push(info(&format!("{} · {}", target.label(), t!("Build source")), source));
             }
         }
         if let Some(reviewed) = snapshot
@@ -805,11 +852,12 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
                 "Verified candidate", "Candidat vérifié", "Candidato verificado",
                 "Проверенный кандидат", "已验证候选版本",
             );
-            out.push(info(&format!("{} · {candidate}", target.label()), version.clone()));
+            let group = match target { Target::Os => &mut out.updates, Target::Client => &mut out.maintenance };
+            group.push(info(&format!("{} · {candidate}", target.label()), version.clone()));
             let preview = state.clone();
             let key = match target { Target::Os => "sys-os-review-release", Target::Client => "sys-client-review-release" };
             let label = format!("{} · {}", target.label(), t!("Preview|update channel"));
-            out.push(action_row(key, icons::REFRESH, &label,
+            group.push(action_row(key, icons::REFRESH, &label,
                 act(move |bp, f, ctx| {
                     if !can_act(bp, f, ctx) { return; }
                     let mut model = lock(&preview);
@@ -823,15 +871,20 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
         }
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    out.push(cache_action(state.clone(), running, seen_request));
+    out.maintenance.push(cache_action(state.clone(), running, seen_request));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let _ = seen_request;
-    out.push(info(steam_system_text(
+    let _ = (running, seen_request);
+    out.maintenance.push(info(steam_system_text(
         "Aurora release metadata", "Métadonnées de version Aurora", "Metadatos de la versión de Aurora",
         "Метаданные выпуска Aurora", "Aurora 发布元数据",
     ), cache));
     if let Some(preview) = preview {
-        preview_rows(&mut out, &state, preview);
+        let group = match (preview.target, &preview.proposed) {
+            (Target::Os, Operation::Apply(_)) => &mut out.updates,
+            (Target::Os, Operation::Switch(_)) => &mut out.beta,
+            (Target::Client, _) => &mut out.maintenance,
+        };
+        preview_rows(group, state, preview);
     }
     if let Some(note) = resolution.filter(|note| matches!(note.kind, Resolution::Invalidated | Resolution::Refused)) {
         let status = if note.switching_channel {
@@ -845,9 +898,26 @@ pub(super) fn rows(ctx: &egui::Context) -> Vec<Row> {
                 "Обновление не применено", "未应用更新",
             )
         };
-        out.push(info(&format!("{} · {}", note.target.label(), channel_label(note.channel)), status));
+        let group = match (note.target, note.switching_channel) {
+            (Target::Os, false) => &mut out.updates,
+            (Target::Os, true) => &mut out.beta,
+            (Target::Client, _) => &mut out.maintenance,
+        };
+        group.push(info(&format!("{} · {}", note.target.label(), channel_label(note.channel)), status));
     }
     out
+}
+
+/// Pure unavailable fixture shared with the System order regression. No
+/// provider refresh, config read, cache check, or action invocation.
+#[cfg(test)]
+pub(super) fn unavailable_fixture_rows() -> UpdateRows {
+    project_rows(&Shared::default(), Instant::now(), RowProjection {
+        os: None, client: None, os_epoch: 1, client_epoch: 2,
+        os_lookup: Lookup::NoOsAdapter, client_lookup: Lookup::ManualArchive,
+        retry_os: true, retry_client: true, cache: t!("Unknown").into(),
+        running: None, seen_request: 0, preview: None, resolution: None,
+    })
 }
 
 #[cfg(test)]
@@ -884,6 +954,61 @@ mod tests {
             deployment: None,
             source: None,
         }
+    }
+
+    #[test]
+    fn w50_system_verified_row_groups_keep_target_scope_and_preview_keys() {
+        fn keys(rows: &[Row]) -> Vec<&str> {
+            rows.iter().filter_map(|row| match row {
+                Row::Choice { key, .. } | Row::Button { key, .. } => Some(key.as_str()),
+                _ => None,
+            }).collect()
+        }
+
+        let now = Instant::now();
+        let state = Shared::default();
+        let os = status(Target::Os, now);
+        let client = status(Target::Client, now);
+        for (target, operation, expected_group) in [
+            (Target::Os, Operation::Apply("0.8.1-rc1".into()), 0),
+            (Target::Os, Operation::Switch(Channel::Preview), 1),
+            (Target::Client, Operation::Apply("0.8.1-rc1".into()), 2),
+        ] {
+            let reviewed = if target == Target::Os { os.clone() } else { client.clone() };
+            let groups = project_rows(&state, now, RowProjection {
+                os: Some(os.clone()), client: Some(client.clone()), os_epoch: 7, client_epoch: 9,
+                os_lookup: Lookup::Ready, client_lookup: Lookup::Ready,
+                retry_os: true, retry_client: true, cache: t!("Unknown").into(),
+                running: None, seen_request: 0,
+                preview: Some(Preview { request: 12, target, snapshot: reviewed, proposed: operation, opened: now }),
+                resolution: None,
+            });
+            let grouped = [&groups.updates, &groups.beta, &groups.maintenance].map(|rows| keys(rows));
+            assert!(grouped[0].contains(&"sys-os-review-release"));
+            assert!(!grouped[2].contains(&"sys-os-review-release"));
+            assert!(grouped[2].contains(&"sys-client-review-release"));
+            assert_eq!(&grouped[1][..2], &[OS_ROW, "sys-steam-update-channel"]);
+            for key in ["sys-update-preview-confirm", "sys-update-preview-cancel"] {
+                assert_eq!(grouped.iter().flatten().filter(|seen| **seen == key).count(), 1);
+                assert!(grouped[expected_group].contains(&key));
+            }
+            assert!(grouped[2].contains(&"sys-os-update-read-retry"));
+            assert!(grouped[2].contains(&"sys-client-update-read-retry"));
+            let all: Vec<_> = grouped.iter().flatten().copied().collect();
+            assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), all.len());
+            let Row::Choice { key, step, .. } = &groups.beta[0] else { panic!("OS selector") };
+            assert_eq!(key, OS_ROW);
+            let menu = step.menu.as_ref().expect("verified OS options");
+            assert!(menu.entries.iter().all(|(id,_)| id.starts_with("7:")));
+            let Row::Choice { key, step, .. } = &groups.maintenance[0] else { panic!("Aurora selector") };
+            assert_eq!(key, CLIENT_ROW);
+            let menu = step.menu.as_ref().expect("verified Aurora options");
+            assert!(menu.entries.iter().all(|(id,_)| id.starts_with("9:")));
+        }
+
+        let unavailable = unavailable_fixture_rows();
+        assert!(!keys(&unavailable.updates).contains(&"sys-os-review-release"));
+        assert!(!keys(&unavailable.maintenance).contains(&"sys-client-review-release"));
     }
 
     #[test]

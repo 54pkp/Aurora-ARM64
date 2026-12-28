@@ -2965,8 +2965,8 @@ mod row_renderer {
                         } else {
                             match group {
                                 SystemGroup::Updates => 1,
-                                SystemGroup::ClientPackage => 2,
-                                SystemGroup::Clock | SystemGroup::Device => 0,
+                                SystemGroup::ClientPackage | SystemGroup::BetaParticipation => 2,
+                                SystemGroup::Clock | SystemGroup::Maintenance | SystemGroup::Device => 0,
                             }
                         };
                         let title = group.title();
@@ -3667,7 +3667,7 @@ mod row_renderer {
                             continue;
                         }
                         let disabled_update_selector = section == SYSTEM
-                            && matches!(key.as_str(), "sys-os-update-channel" | "sys-client-update-channel");
+                            && matches!(key.as_str(), "sys-os-update-channel" | "sys-steam-update-channel" | "sys-client-update-channel");
                         // The managed Proton selector and category exist only in the Linux section map.
                         #[cfg(target_os = "linux")]
                         let disabled_compatibility_selector = section == COMPATIBILITY && key == "compat-tool";

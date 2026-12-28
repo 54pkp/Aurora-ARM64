@@ -866,16 +866,25 @@ pub(super) fn current_wake_epoch() -> u64 {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum SystemGroup { Updates, ClientPackage, Clock, Device }
+pub(super) enum SystemGroup { Updates, ClientPackage, BetaParticipation, Clock, Maintenance, Device }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl SystemGroup {
     pub(super) fn title(self) -> &'static str {
+        self.title_for(i18n::language())
+    }
+
+    fn title_for(self, lang: i18n::Lang) -> &'static str {
         match self {
-            Self::Updates => t!("Software Updates"),
-            Self::ClientPackage => t!("Client update package"),
-            Self::Clock => t!("Launcher clock"),
-            Self::Device => t!("Device and build information"),
+            Self::Updates => i18n::tr_for_language(lang, "Updates"),
+            Self::ClientPackage => i18n::tr_for_language(lang, "Client update package"),
+            Self::BetaParticipation => steam_system_text_for(lang, "Beta Participation", "Programmes bêta",
+                "Participación en beta", "Бета-тестирование", "参与测试"),
+            Self::Clock => steam_system_text_for(lang, "System Settings", "Paramètres du système",
+                "Ajustes del sistema", "Системные настройки", "系统设置"),
+            Self::Maintenance => steam_system_text_for(lang, "Aurora maintenance", "Maintenance Aurora",
+                "Mantenimiento de Aurora", "Обслуживание Aurora", "Aurora 维护"),
+            Self::Device => i18n::tr_for_language(lang, "Device and build information"),
         }
     }
 }
@@ -1029,7 +1038,11 @@ impl Default for SteamClockPreference {
 }
 
 fn steam_system_text(en: &'static str, fr: &'static str, es: &'static str, ru: &'static str, zh: &'static str) -> &'static str {
-    match i18n::language() {
+    steam_system_text_for(i18n::language(), en, fr, es, ru, zh)
+}
+
+fn steam_system_text_for(lang: i18n::Lang, en: &'static str, fr: &'static str, es: &'static str, ru: &'static str, zh: &'static str) -> &'static str {
+    match lang {
         i18n::Lang::English => en,
         i18n::Lang::French => fr,
         i18n::Lang::Spanish => es,
@@ -1284,13 +1297,16 @@ fn steam_persisted_timezone_row(pref: SteamClockPreference, available: bool) -> 
 
 // and observed device facts. Package/build diagnostics remain available in the other skin.
 fn steam_system_controls(
-    pref: SteamClockPreference, clock_available: bool, hw: Option<&HardwareProbeSnapshot>, updates: Vec<Row>,
+    pref: SteamClockPreference, clock_available: bool, hw: Option<&HardwareProbeSnapshot>, updates: update_channels::UpdateRows,
 ) -> Vec<Row> {
     let info = |label: &str, value: &str| Row::Info { label: label.into(), value: value.into() };
     let mut rows = vec![interface_language_row(true)];
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     rows.push(Row::SystemGroupHeading { group: SystemGroup::Updates });
-    rows.extend(updates);
+    rows.extend(updates.updates);
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    rows.push(Row::SystemGroupHeading { group: SystemGroup::BetaParticipation });
+    rows.extend(updates.beta);
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     rows.push(Row::SystemGroupHeading { group: SystemGroup::Clock });
     rows.push(toggle_enabled("sys-clock-24h", t!("24-hour clock"), steam_clock_note(clock_available),
@@ -1301,6 +1317,11 @@ fn steam_system_controls(
             apply_steam_clock(f, ctx, next);
         })));
     rows.push(steam_persisted_timezone_row(pref, clock_available));
+    // Managed Aurora extras retain their stable IDs and actions, but never
+    // displace the official controls ahead of the time-zone field.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    rows.push(Row::SystemGroupHeading { group: SystemGroup::Maintenance });
+    rows.extend(updates.maintenance);
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     rows.push(Row::SystemGroupHeading { group: SystemGroup::Device });
     rows.push(info(t!("Aurora version"), env!("CARGO_PKG_VERSION")));
@@ -7411,7 +7432,7 @@ mod uiw06_system_controls {
 
     #[test]
     fn system_language_clock_zone_and_device_order_survives_gap_layout() {
-        let mut rows = steam_system_controls(SteamClockPreference { zone: 4, ..SteamClockPreference::default() }, true, None, Vec::new());
+        let mut rows = steam_system_controls(SteamClockPreference { zone: 4, ..SteamClockPreference::default() }, true, None, update_channels::UpdateRows::default());
         assert!(matches!(&rows[0], Row::Choice { key, step, .. } if key == "gen-lang" && step.menu.is_some()));
         let pos = |key: &str| rows.iter().position(|r| match r {
             Row::Choice { key: k, .. } | Row::Toggle { key: k, .. } => k == key, _ => false,
@@ -7464,14 +7485,67 @@ mod uiw06_system_controls {
 
     #[test]
     fn w13_settings_uses_each_signed_update_channel_once_before_clock() {
-        let ctx = egui::Context::default();
-        let rows = steam_system_controls(SteamClockPreference::default(), false, None, update_channels::rows(&ctx));
-        let clock = rows.iter().position(|r| matches!(r, Row::Toggle {key, ..} if key == "sys-clock-24h")).unwrap();
-        for label in ["sys-os-update-channel", "sys-client-update-channel"] {
-            let hits = rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Choice {key, ..} if key == label))
-                .map(|(index, _)| index).collect::<Vec<_>>();
-            assert_eq!(hits.len(), 1);
-            assert!(hits[0] > 0 && hits[0] < clock);
+        // Retain the established test selector; the official OS/Steam channels
+        // precede the clock, while the independent Aurora channel follows it.
+        // Real row projection, synthetic unavailable providers; no refresh or
+        // settings read. Stable keys survive the official group separation.
+        let rows = steam_system_controls(SteamClockPreference::default(), false, None, update_channels::unavailable_fixture_rows());
+        let groups = rows.iter().filter_map(|row| match row {
+            Row::SystemGroupHeading { group } => Some(*group), _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(groups, [SystemGroup::Updates, SystemGroup::BetaParticipation,
+            SystemGroup::Clock, SystemGroup::Maintenance, SystemGroup::Device]);
+        let position = |wanted: &str| {
+            let hits = rows.iter().enumerate().filter_map(|(index, row)| match row {
+                Row::Choice { key, .. } | Row::Toggle { key, .. } | Row::Button { key, .. }
+                    if key == wanted => Some(index), _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(hits.len(), 1, "{wanted}");
+            hits[0]
+        };
+        let heading = |wanted| rows.iter().position(|r|
+            matches!(r, Row::SystemGroupHeading {group} if *group == wanted)).unwrap();
+        let language = position("gen-lang");
+        let os = position("sys-os-update-channel");
+        let steam = position("sys-steam-update-channel");
+        let clock = position("sys-clock-24h");
+        let zone = position("sys-launcher-clock-zone");
+        let client = position("sys-client-update-channel");
+        assert_eq!(language, 0);
+        assert!(language < heading(SystemGroup::Updates));
+        assert!(heading(SystemGroup::BetaParticipation) < os && os < steam && steam < heading(SystemGroup::Clock));
+        assert_eq!(clock + 1, zone);
+        assert!(zone < heading(SystemGroup::Maintenance) && heading(SystemGroup::Maintenance) < client);
+        assert!(client < position("sys-os-update-read-retry"));
+        assert!(client < position("sys-client-update-read-retry"));
+        assert!(client < heading(SystemGroup::Device));
+        assert!(matches!(&rows[steam], Row::Choice {step, value, note, at_start:true, at_end:true, ..}
+            if step.menu.is_none() && value == t!("Unknown") && !note.is_empty()));
+        assert!(matches!(&rows[os], Row::Choice {step, ..} if step.menu.is_none()));
+        assert!(matches!(&rows[client], Row::Choice {step, ..} if step.menu.is_none()));
+    }
+
+    #[test]
+    fn w50_system_group_headers_keep_language_and_scale_independent_identity() {
+        let groups = [SystemGroup::Updates, SystemGroup::BetaParticipation,
+            SystemGroup::Clock, SystemGroup::Maintenance, SystemGroup::Device];
+        for lang in i18n::Lang::ALL {
+            let labels = groups.map(|group| group.title_for(lang));
+            assert!(labels.iter().all(|label| !label.trim().is_empty()));
+            assert_eq!(labels.iter().collect::<std::collections::BTreeSet<_>>().len(), groups.len());
+            for scale in [1.0_f32, 1.25, 1.5] {
+                for width in [340.0_f32, 1000.0] {
+                    let mut y = 0.0;
+                    for group in groups {
+                        assert!(!group.title_for(lang).is_empty());
+                        let r = steam_system_group_rect(egui::pos2(0.0,y), width, scale);
+                        assert!((r.width()-width).abs() < 0.01);
+                        assert!((r.height()-36.0*scale).abs() < 0.01);
+                        assert!(r.top() > y && r.bottom() > r.top());
+                        y = r.bottom();
+                    }
+                }
+            }
         }
     }
 
