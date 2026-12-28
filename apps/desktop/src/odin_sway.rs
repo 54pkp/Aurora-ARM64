@@ -525,7 +525,8 @@ async fn require_free_seat() -> Result<()> {
 // All potentially blocking backend reads/writes run on one worker. The
 // compositor event/repaint loop never waits on sysfs or a full queue.
 struct HeadroomActuator {
-    tx: Option<std::sync::mpsc::SyncSender<(u64, bool)>>,
+    tx: Option<std::sync::mpsc::SyncSender<(u64, ipc::HeadroomEdge)>>,
+    receipts: Option<tokio::sync::mpsc::Receiver<(u64, bool)>>,
     revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     drained: Option<tokio::sync::oneshot::Receiver<()>>,
 }
@@ -533,29 +534,35 @@ struct HeadroomActuator {
 impl HeadroomActuator {
     fn new(target: u32) -> Option<Self> {
         use std::sync::{Arc, atomic::{AtomicU64, Ordering}, mpsc};
-        let (tx, rx) = mpsc::sync_channel::<(u64, bool)>(4);
+        let (tx, rx) = mpsc::sync_channel::<(u64, ipc::HeadroomEdge)>(4);
+        let (report, receipts) = tokio::sync::mpsc::channel(4);
         let revision = Arc::new(AtomicU64::new(0));
         let latest = Arc::clone(&revision);
         let (done, drained) = tokio::sync::oneshot::channel();
         let _worker = std::thread::Builder::new().name("odin-headroom".into()).spawn(move || {
             let mut lease = headroom::Headroom::new(target);
-            while let Ok((revision, on)) = rx.recv() {
-                if !on {
-                    lease.off();
-                } else if revision == latest.load(Ordering::Acquire) {
-                    // Recheck after the backend reads, immediately before raising brightness.
-                    lease.on(&|| revision == latest.load(Ordering::Acquire));
+            while let Ok((revision, edge)) = rx.recv() {
+                match edge {
+                    ipc::HeadroomEdge::Menu(serial) => {
+                        let proven = lease.pause_readback();
+                        if report.try_send((serial, proven)).is_err() { break; }
+                    }
+                    ipc::HeadroomEdge::Off => lease.off(),
+                    ipc::HeadroomEdge::On => {
+                        let valid = || revision == latest.load(Ordering::Acquire);
+                        if valid() { lease.on(&valid); }
+                    }
                 }
             }
             drop(lease); // Restore before acknowledging shutdown.
             let _ = done.send(());
         }).ok()?;
-        Some(Self { tx: Some(tx), revision, drained: Some(drained) })
+        Some(Self { tx: Some(tx), revision, receipts: Some(receipts), drained: Some(drained) })
     }
 
-    fn update(&self, on: bool) -> bool {
+    fn update(&self, edge: ipc::HeadroomEdge) -> bool {
         let revision = self.revision.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
-        self.tx.as_ref().is_some_and(|tx| tx.try_send((revision, on)).is_ok())
+        self.tx.as_ref().is_some_and(|tx| tx.try_send((revision, edge)).is_ok())
     }
 
     fn disable(&mut self) {
@@ -579,10 +586,21 @@ impl Drop for HeadroomActuator {
 
 async fn follow_headroom(pair: Option<(&mut UnixStream, &mut HeadroomActuator)>) {
     if let Some((owner, actuator)) = pair {
-        while let Ok(on) = ipc::headroom_transition(owner).await {
-            if !actuator.update(on) {
-                break;
-            }
+        if let Some(mut receipts) = actuator.receipts.take() {
+            let (mut reader, mut writer) = owner.split();
+            let incoming = async {
+                while let Ok(edge) = ipc::headroom_transition(&mut reader).await {
+                    if !actuator.update(edge) { break; }
+                }
+            };
+            let outgoing = async {
+                while let Some((serial, proven)) = receipts.recv().await {
+                    if ipc::menu_readback(&mut writer, serial, proven).await.is_err() { break; }
+                }
+            };
+            // Independent halves: a slow rollback never prevents EOF or a newer
+            // edge from cancelling an outstanding raise. No per-frame read restart.
+            tokio::select! { _ = incoming => {}, _ = outgoing => {} }
         }
         // Fault, EOF, malformed/partial frame or overload retires only this
         // brightness lease; none of these proves that the LUT was withdrawn.

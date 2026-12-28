@@ -81,6 +81,8 @@ enum Msg {
     Notice(VoiceSessionScope, Wire),
     ForCall(VoiceCallScope, Input),
     EngineEvent(VoiceCallScope, u64, voice::EngineEvent),
+    // A wake, not a historical endpoint or a Settings acknowledgement.
+    OutputRouteChanged(VoiceCallScope, u64),
     // Room RPCs outlive the local call; only their originating scope may
     // settle the room fence, never the currently displayed call.
     FriendOpened(VoiceCallScope, FriendOpen, FriendResult),
@@ -1569,13 +1571,15 @@ impl Runner {
         let setup = self.engine_setup.checked_add(1).ok_or("Voice setup identity exhausted")?;
         self.engine_setup = setup;
         self.capture_proof = None;
-        let engine = Arc::new(Engine::start_scoped(
+        let route_wake = tx.clone();
+        let engine = Arc::new(Engine::start_scoped_with_output(
             link,
             config,
             Self::pad_call(call),
             Box::new(move |event| {
                 let _ = callback.send(Msg::EngineEvent(call, setup, event));
             }),
+            Box::new(move || { let _ = route_wake.send(Msg::OutputRouteChanged(call, setup)); }),
         ));
         *self.capture.current.lock().unwrap() = Some((call, Arc::downgrade(&engine)));
         self.engine = Some((call, engine));
@@ -1924,8 +1928,59 @@ impl Runner {
         machine.settings.readback.input_device.verified_route.take().is_some()
     }
 
+    fn engine_origin_matches(current_call: Option<VoiceCallScope>, current_engine: Option<(VoiceCallScope, u64)>,
+        call: VoiceCallScope, setup: u64) -> bool {
+        setup != 0 && current_call == Some(call) && current_engine == Some((call, setup))
+    }
+
+    fn owns_engine_event(&self, machine: &Machine, call: VoiceCallScope, setup: u64) -> bool {
+        self.is_current(machine, call.session) && Self::engine_origin_matches(machine.call_scope(),
+            self.engine.as_ref().map(|(owner, _)| (*owner, self.engine_setup)), call, setup)
+    }
+
+    // A room lease may disappear before its queued notice arrives. Read only
+    // the currently registered engine under its existing lease; never query,
+    // configure or open an audio device from the actor.
+    fn with_live_output<R>(&self, call: VoiceCallScope, accept: impl FnOnce(Option<u64>, &voice::audio::DeviceRoute) -> R) -> Option<R> {
+        let (owner, engine) = self.engine.as_ref()?;
+        if *owner != call { return None; }
+        let apply = || engine.with_active_output(|request, route| {
+            (self.epoch.load(Ordering::Acquire) == call.session.epoch).then(|| accept(request, route))
+        }).flatten();
+        if let CallTarget::Room { group, room } = call.target {
+            let mut result = None;
+            if self.room_lease.is_some_and(|(g, r, lease)| g == group && r == room
+                && self.groups.as_ref().is_some_and(|registry|
+                    registry.with_voice_lease(g, r, lease, || { result = apply(); }))) {
+                result
+            } else { None }
+        } else { apply() }
+    }
+
+    // Called only under the current engine's exact active route gate. Does not
+    // touch the preference, pending request, receipt, revision, or save state.
+    fn observe_active_output(machine: &mut Machine, call: VoiceCallScope, route: &voice::audio::DeviceRoute) -> Option<bool> {
+        if route.id.is_empty() || route.serial == 0 || route.instance == 0
+            || !machine.confirmed_device(call, false) { return None; }
+        let saved = &mut machine.settings.readback.output_device.verified_route;
+        if saved.as_ref().is_some_and(|(owner, id)| *owner == call && id == &route.id) { return Some(false); }
+        *saved = Some((call, route.id.clone()));
+        Some(true)
+    }
+
+    fn refresh_output_route(&self, machine: &mut Machine) -> bool {
+        let scope = machine.call_scope().filter(|call| self.is_current(machine, call.session)
+            && machine.settings.readback.session == Some(call.session));
+        let observed = scope.and_then(|call| self.with_live_output(call,
+            |_, route| Self::observe_active_output(machine, call, route))).flatten();
+        observed.unwrap_or_else(|| machine.settings.readback.output_device.verified_route.take().is_some())
+    }
+
     fn publish(&mut self, machine: &mut Machine) {
         let scope = machine.call_scope();
+        // Activation may precede Joined/Reported. Recheck on that transition,
+        // on MediaBack and on route wakes using only live in-memory ownership.
+        let output_changed = self.refresh_output_route(machine);
         let state = machine.state();
         if state != self.shown || scope != self.shown_scope {
             self.shown = state.clone();
@@ -1953,7 +2008,7 @@ impl Runner {
                 route_changed = true;
             }
         }
-        if machine.settings.readback.capture != capture || route_changed {
+        if machine.settings.readback.capture != capture || route_changed || output_changed {
             machine.settings.readback.capture = capture;
             if machine.settings.readback.session.is_some() {
                 voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
@@ -2210,7 +2265,7 @@ impl Runner {
     }
 
     fn finish_device(&mut self, machine: &mut Machine, call: Option<VoiceCallScope>, request: u64,
-        input: bool, selection: &Option<String>, available: bool, live_route: Option<&str>) {
+        input: bool, selection: &Option<String>, available: bool, live_route: Option<&voice::audio::DeviceRoute>) {
         let Some(session) = machine.session_scope().filter(|scope| self.is_current(machine, *scope))
             else { return };
         if machine.call_scope() != call { return; }
@@ -2223,7 +2278,7 @@ impl Runner {
         // capture proof can clear no_mic or set verified_route.
         if input {
             self.capture_proof = None;
-            let outcome = Self::apply_input_preference(machine, call, selection, available, live_route);
+            let outcome = Self::apply_input_preference(machine, call, selection, available, live_route.map(|route| route.id.as_str()));
             if outcome == VoiceSettingsOutcome::Unavailable {
                 self.settings_receipt(machine, ticket, change, outcome);
                 return;
@@ -2235,17 +2290,20 @@ impl Runner {
         // Output is an actual playback route receipt. On failure the old
         // stream may remain running; never discard that verified readback.
         let verified = match (call, live_route) {
-            (Some(call), Some(id)) if available && !id.is_empty()
-                && selection.as_deref().is_none_or(|wanted| wanted == id) => {
-                if !machine.confirmed_device(call, false) { false } else {
-                    machine.settings.readback.output_device.verified_route = Some((call, id.to_owned()));
-                    true
-                }
+            (Some(call), Some(route)) if available
+                && selection.as_deref().is_none_or(|wanted| wanted == route.id.as_str()) => {
+                self.with_live_output(call, |owner, live| {
+                    owner == Some(request) && live == route
+                        && Self::observe_active_output(machine, call, live).is_some()
+                }) == Some(true)
             }
             (None, None) => available,
             _ => false,
         };
         if !verified {
+            // The failure settles this selection, not the actual stream. Read
+            // back the real current owner before publishing this receipt.
+            self.refresh_output_route(machine);
             self.settings_receipt(machine, ticket, change, VoiceSettingsOutcome::Unavailable);
             return;
         }
@@ -2485,13 +2543,11 @@ impl Runner {
             }
             Input::Engine(voice::EngineEvent::InputDeviceApplied { request, selection, result }) => {
                 let route = result.as_ref().ok().and_then(Option::as_ref);
-                self.finish_device(machine, Some(call), *request, true, selection,
-                    route.is_some(), route.map(|route| route.id.as_str()));
+                self.finish_device(machine, Some(call), *request, true, selection, route.is_some(), route);
             }
             Input::Engine(voice::EngineEvent::OutputDeviceApplied { request, selection, result }) => {
                 let route = result.as_ref().ok().and_then(Option::as_ref);
-                self.finish_device(machine, Some(call), *request, false, selection,
-                    route.is_some(), route.map(|route| route.id.as_str()));
+                self.finish_device(machine, Some(call), *request, false, selection, route.is_some(), route);
             }
             Input::Engine(voice::EngineEvent::InputCaptureOpened(proof)) => {
                 if self.input_capture_origin_current(machine, call, proof)
@@ -2534,11 +2590,10 @@ impl Runner {
                 }
                 return;
             }
-            Input::Engine(voice::EngineEvent::NoSpeakers(_)) => {
-                if machine.settings.readback.output_device.verified_route.take().is_some() {
-                    voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
-                }
-            }
+            // A delayed graph fault cannot clear a replacement, even if the
+            // replacement has the same node name. Otherwise publish samples loss.
+            Input::Engine(voice::EngineEvent::NoSpeakers(_))
+                if self.with_live_output(call, |_, _| ()).is_some() => return,
             Input::Engine(voice::EngineEvent::NoMic(_)) => {
                 if self.clear_input_capture(machine) {
                     voice_event(&self.sink, VoiceEvent::Settings(machine.settings.clone()));
@@ -2745,9 +2800,12 @@ async fn run(
                 runner.end_unauthorized_room(&mut machine);
                 runner.notice(&mut machine, scope, notice);
             }
-            Msg::EngineEvent(call, setup, event) if runner.is_current(&machine, call.session)
-                && runner.engine_setup == setup
-                && runner.engine.as_ref().is_some_and(|(live, _)| *live == call) =>
+            Msg::OutputRouteChanged(call, setup) if runner.owns_engine_event(&machine, call, setup) => {
+                // No request/revision or endpoint is accepted from the wake:
+                // publish below samples the actual current owner for this call.
+                runner.end_unauthorized_room(&mut machine);
+            }
+            Msg::EngineEvent(call, setup, event) if runner.owns_engine_event(&machine, call, setup) =>
             {
                 runner.end_unauthorized_room(&mut machine);
                 runner.deliver(&mut machine, call, Input::Engine(event));
@@ -3128,6 +3186,58 @@ mod tests {
         assert!(wire.blocks(b.session, 3, 4));
         wire.left(b, true);
         assert!(!wire.blocks(b.session, 3, 4));
+    }
+
+    #[test]
+    fn w35_first_live_output_is_not_a_preference_or_ticket_and_cannot_regrant_input() {
+        let scope = VoiceSessionScope { account: 7, epoch: 3 };
+        let mut m = Machine::new(0, VoiceSettings::default());
+        m.bind_session(scope);
+        m.handle_session(scope, Input::Op(VoiceOp::JoinRoom { group: 10, room: 20 }));
+        let call = m.call_scope().unwrap();
+        let output = voice::audio::DeviceRoute { id: "synthetic-default".into(), serial: 8, instance: 4 };
+        assert_eq!(Runner::observe_active_output(&mut m, call, &output), None, "not in a call yet");
+        m.handle_call(call, Input::Reply(Reply::Offer(Ok("synthetic".into()))));
+        m.handle_call(call, Input::Engine(voice::EngineEvent::Connected));
+        m.handle_call(call, Input::Notice(Notice::SessionConnected(Session { ssrc: 9, client_ip: 1, client_port: 2, server_ip: 3, server_port: 4 })));
+        m.handle_call(call, Input::Reply(Reply::Joined(Ok(77))));
+        m.handle_call(call, Input::Reply(Reply::Reported(Ok(()))));
+        assert_eq!(m.state().call.unwrap().phase, CallPhase::InCall);
+        let ticket = VoiceSettingsTicket { session: scope, call: Some(call), request: 17,
+            revision: m.settings.readback.revision };
+        let pending = Some((ticket, Some("other-device".to_owned())));
+        m.settings.readback.output_device.pending = pending.clone();
+        m.handle_call(call, Input::Engine(voice::EngineEvent::NoSpeakers("earlier fault".into())));
+        assert_eq!(Runner::observe_active_output(&mut m, call, &output), Some(true));
+        assert_eq!(Runner::observe_active_output(&mut m, call, &output), Some(false));
+        assert_eq!(m.settings.readback.output_device.verified_route, Some((call, output.id.clone())));
+        assert!(m.settings.output.is_none());
+        assert!(m.settings.readback.output_device.receipt.is_none());
+        assert_eq!(m.settings.readback.output_device.pending, pending);
+        assert_eq!(m.settings.readback.revision, ticket.revision);
+        assert!(m.settings.readback.input_device.verified_route.is_none());
+        assert!(m.state().call.unwrap().speaker_problem.is_none());
+        assert!(!m.microphone_authorized());
+        m.handle_call(call, Input::Engine(voice::EngineEvent::MediaLost));
+        assert_eq!(Runner::observe_active_output(&mut m, call, &output), None);
+        assert!(!m.microphone_authorized());
+    }
+
+    #[test]
+    fn w35_output_wakes_cannot_retarget_reconnect_call_or_replaced_setup() {
+        let a = friend_call(1,10,3);
+        let reconnect = VoiceCallScope { session: VoiceSessionScope { epoch: a.session.epoch + 1, ..a.session }, ..a };
+        let other_account = VoiceCallScope { session: VoiceSessionScope { account: a.session.account + 1, ..a.session }, ..a };
+        let other_call = VoiceCallScope { generation: a.generation + 1, ..a };
+        let other_target = VoiceCallScope { target: CallTarget::Friend(11), ..a };
+        assert!(Runner::engine_origin_matches(Some(a), Some((a, 2)), a, 2));
+        for other in [reconnect, other_account, other_call, other_target] {
+            assert!(!Runner::engine_origin_matches(Some(other), Some((other, 2)), a, 2));
+            assert!(!Runner::engine_origin_matches(Some(a), Some((other, 2)), a, 2));
+        }
+        assert!(!Runner::engine_origin_matches(Some(a), Some((a, 3)), a, 2));
+        assert!(!Runner::engine_origin_matches(None, Some((a, 2)), a, 2));
+        assert!(!Runner::engine_origin_matches(Some(a), None, a, 2));
     }
 
     #[test]

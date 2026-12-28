@@ -656,6 +656,45 @@ where T: serde::Serialize + serde::de::DeserializeOwned {
     serde_json::from_value(raw.clone()).map_err(invalid)
 }
 
+const PREFERENCE_FILE_LIMIT: u64 = 64 * 1024;
+
+// Only for the leaf below the already validated and held native QA parent.
+// Pin the leaf before reading: metadata on a path plus a later regular open
+// would otherwise allow a symlink replacement (or an unexpected FIFO).
+fn read_qa_accessibility_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::{fs, io::{Error, ErrorKind, Read},
+            os::{fd::AsRawFd, unix::fs::{MetadataExt, OpenOptionsExt}}};
+        let pinned = match fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW).open(path)
+        {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        let meta = pinned.metadata()?;
+        // SAFETY: geteuid takes no arguments and has no error return.
+        let uid = unsafe { libc::geteuid() };
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != uid
+            || meta.mode() & 0o7777 != 0o600 || meta.len() > PREFERENCE_FILE_LIMIT
+        {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid private accessibility file"));
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        fs::File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?
+            .take(PREFERENCE_FILE_LIMIT + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > PREFERENCE_FILE_LIMIT {
+            return Err(Error::new(ErrorKind::InvalidData, "private accessibility file exceeds limit"));
+        }
+        Ok(Some(bytes))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// Merge an explicit edit with the latest owner-private file, preserving
 /// fields outside the edit and refusing conflicting newer values. The byte
 /// comparison detects changes up to replacement; it is not a cross-process lock.
@@ -663,11 +702,19 @@ pub(crate) fn persist_preference_fields<T>(
     path: &Path, expected: &T, desired: &T, defaults: T,
 ) -> std::io::Result<T>
 where T: serde::Serialize + serde::de::DeserializeOwned + PartialEq {
+    persist_preference_fields_at(path, expected, desired, defaults, false)
+}
+
+fn persist_preference_fields_at<T>(
+    path: &Path, expected: &T, desired: &T, defaults: T, qa: bool,
+) -> std::io::Result<T>
+where T: serde::Serialize + serde::de::DeserializeOwned + PartialEq {
     use std::io::{Error, ErrorKind, Read};
     static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    const LIMIT: u64 = 64 * 1024;
+    const LIMIT: u64 = PREFERENCE_FILE_LIMIT;
     let _lock = GUARD.lock().map_err(|_| Error::other("preference store unavailable"))?;
     let read = || -> std::io::Result<Option<Vec<u8>>> {
+        if qa { return read_qa_accessibility_bytes(path); }
         let meta = match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             result => result?,
@@ -1662,20 +1709,50 @@ use super::accessibility::AccessibilityConfig;
 // Serialise in-process edits shared by Display, QAM and Interface.
 static ACCESSIBILITY_PREFS_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn accessibility_preferences_path() -> PathBuf {
-    client::store::config_dir().join("accessibility.json")
+pub(crate) fn with_accessibility_root<T>(
+    operation: impl FnOnce(&Path, bool) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    with_accessibility_root_using(crate::qa_accessibility_directory, client::store::config_dir, operation)
 }
 
-fn read_accessibility_preferences_at(path: &Path, allow_missing: bool) -> std::io::Result<AccessibilityConfig> {
-    use std::io::{Error, ErrorKind};
-    match std::fs::symlink_metadata(path) {
-        Err(error) if allow_missing && error.kind() == ErrorKind::NotFound => return Ok(AccessibilityConfig::default()),
-        Err(error) => return Err(error),
-        Ok(meta) if !meta.is_file() || meta.len() > 64 * 1024 =>
-            return Err(Error::new(ErrorKind::InvalidData, "invalid accessibility preference file")),
-        Ok(_) => {}
+fn with_accessibility_root_using<T>(
+    qa_directory: impl Fn() -> std::io::Result<Option<PathBuf>>,
+    normal_directory: impl FnOnce() -> PathBuf,
+    operation: impl FnOnce(&Path, bool) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let Some(dir) = qa_directory()? else {
+        return operation(&normal_directory(), false);
+    };
+    let result = operation(&dir, true)?;
+    // A successful I/O on the original pin isn't a valid UI receipt if its
+    // named QA root vanished or changed while processing the edit.
+    if qa_directory()?.as_deref() != Some(dir.as_path()) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
     }
-    let config = AccessibilityConfig::from_json(&std::fs::read_to_string(path)?)
+    Ok(result)
+}
+
+pub(crate) fn read_accessibility_preferences_at(
+    path: &Path, allow_missing: bool, qa: bool,
+) -> std::io::Result<AccessibilityConfig> {
+    use std::io::{Error, ErrorKind};
+    let json = if qa {
+        match read_qa_accessibility_bytes(path)? {
+            Some(bytes) => String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::InvalidData, e))?,
+            None if allow_missing => return Ok(AccessibilityConfig::default()),
+            None => return Err(ErrorKind::NotFound.into()),
+        }
+    } else {
+        match std::fs::symlink_metadata(path) {
+            Err(error) if allow_missing && error.kind() == ErrorKind::NotFound => return Ok(AccessibilityConfig::default()),
+            Err(error) => return Err(error),
+            Ok(meta) if !meta.is_file() || meta.len() > PREFERENCE_FILE_LIMIT =>
+                return Err(Error::new(ErrorKind::InvalidData, "invalid accessibility preference file")),
+            Ok(_) => {}
+        }
+        std::fs::read_to_string(path)?
+    };
+    let config = AccessibilityConfig::from_json(&json)
         .map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
     if config.ui_view_scale.is_some_and(|value| !value.valid()) {
         return Err(Error::new(ErrorKind::InvalidData, "invalid view scale preference"));
@@ -1693,7 +1770,7 @@ pub(crate) fn view_scale_preference(
 }
 
 pub(crate) fn read_scale_preferences() -> std::io::Result<AccessibilityConfig> {
-    read_accessibility_preferences_at(&accessibility_preferences_path(), true)
+    with_accessibility_root(|dir, qa| read_accessibility_preferences_at(&dir.join("accessibility.json"), true, qa))
 }
 
 pub(crate) fn read_view_scale_preference(legacy_manual: f32) -> std::io::Result<ViewScalePreference> {
@@ -1706,8 +1783,13 @@ pub(crate) fn read_view_scale_preference(legacy_manual: f32) -> std::io::Result<
 pub(crate) fn read_qam_view_scale_after_conflict(
     legacy_manual: f32,
 ) -> std::io::Result<(ViewScalePreference, AccessibilityConfig)> {
-    let current = read_view_scale_preference(legacy_manual)?;
-    match_view_scale_readback(&accessibility_preferences_path(), legacy_manual, current)
+    with_accessibility_root(|dir, qa| {
+        let path = dir.join("accessibility.json");
+        let config = read_accessibility_preferences_at(&path, true, qa)?;
+        let current = view_scale_preference(&config, legacy_manual)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid view scale preference"))?;
+        match_view_scale_readback(&path, legacy_manual, current, qa)
+    })
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1715,10 +1797,11 @@ fn match_view_scale_readback(
     path: &Path,
     legacy_manual: f32,
     expected_read: ViewScalePreference,
+    qa: bool,
 ) -> std::io::Result<(ViewScalePreference, AccessibilityConfig)> {
     // Do not use the missing-file defaults for a failed write. A second
     // writer between these two reads must not publish a mixed generation.
-    let observed = read_accessibility_preferences_at(path, false)?;
+    let observed = read_accessibility_preferences_at(path, false, qa)?;
     if view_scale_preference(&observed, legacy_manual) != Some(expected_read) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::WouldBlock, "view scale changed during QAM readback",
@@ -1727,13 +1810,28 @@ fn match_view_scale_readback(
     Ok((expected_read, observed))
 }
 
-fn write_accessibility_confirmed(
+pub(crate) fn save_qa_accessibility_preferences(
     path: &Path, candidate: &AccessibilityConfig,
+) -> std::io::Result<()> {
+    let _guard = ACCESSIBILITY_PREFS_WRITE.lock()
+        .map_err(|_| std::io::Error::other("accessibility store unavailable"))?;
+    write_accessibility_confirmed(path, candidate, true).map(|_| ())
+}
+
+fn write_accessibility_confirmed(
+    path: &Path, candidate: &AccessibilityConfig, qa: bool,
 ) -> std::io::Result<AccessibilityConfig> {
     use std::io::{Error, ErrorKind};
+    if qa {
+        if candidate.ui_view_scale.is_some_and(|mode| !mode.valid()) {
+            return Err(Error::new(ErrorKind::InvalidData, "invalid view scale preference"));
+        }
+        // Preserve the distinction between first use and corrupt/private file.
+        read_accessibility_preferences_at(path, true, true)?;
+    }
     let json = candidate.to_json_pretty().map_err(|error| Error::new(ErrorKind::InvalidData, error))?;
     save_json_atomic_private(path, &json)?;
-    let observed = read_accessibility_preferences_at(path, false)?;
+    let observed = read_accessibility_preferences_at(path, false, qa)?;
     if &observed == candidate {
         Ok(observed)
     } else {
@@ -1742,28 +1840,34 @@ fn write_accessibility_confirmed(
 }
 
 fn commit_view_scale_at(
-    path: &Path, legacy_manual: f32, expected: ViewScalePreference, next: ViewScalePreference,
+    path: &Path, legacy_manual: f32, expected: ViewScalePreference, next: ViewScalePreference, qa: bool,
 ) -> std::io::Result<AccessibilityConfig> {
     use std::io::{Error, ErrorKind};
     let _guard = ACCESSIBILITY_PREFS_WRITE.lock().map_err(|_| Error::other("accessibility store unavailable"))?;
-    let mut config = read_accessibility_preferences_at(path, true)?;
+    let mut config = read_accessibility_preferences_at(path, true, qa)?;
     if !next.valid() || view_scale_preference(&config, legacy_manual) != Some(expected) {
         return Err(Error::new(ErrorKind::WouldBlock, "view scale preference changed"));
     }
     if next == expected { return Ok(config); }
     config.ui_view_scale = Some(next);
-    write_accessibility_confirmed(path, &config)
+    write_accessibility_confirmed(path, &config, qa)
 }
 
 pub(crate) fn commit_view_scale_preference(
     legacy_manual: f32, expected: ViewScalePreference, next: ViewScalePreference,
 ) -> std::io::Result<AccessibilityConfig> {
-    commit_view_scale_at(&accessibility_preferences_path(), legacy_manual, expected, next)
+    with_accessibility_root(|dir, qa| commit_view_scale_at(&dir.join("accessibility.json"), legacy_manual, expected, next, qa))
 }
 
 /// Appearance writers cannot replace V or clobber a newer accessibility edit.
 pub(crate) fn commit_accessibility_appearance(
-    path: &Path, expected: &AccessibilityConfig, desired: &AccessibilityConfig,
+    expected: &AccessibilityConfig, desired: &AccessibilityConfig,
+) -> std::io::Result<AccessibilityConfig> {
+    with_accessibility_root(|dir, qa| commit_accessibility_appearance_at(&dir.join("accessibility.json"), expected, desired, qa))
+}
+
+fn commit_accessibility_appearance_at(
+    path: &Path, expected: &AccessibilityConfig, desired: &AccessibilityConfig, qa: bool,
 ) -> std::io::Result<AccessibilityConfig> {
     use std::io::{Error, ErrorKind};
     let _guard = ACCESSIBILITY_PREFS_WRITE.lock().map_err(|_| Error::other("accessibility store unavailable"))?;
@@ -1772,11 +1876,11 @@ pub(crate) fn commit_accessibility_appearance(
     }
     // A changed V can invalidate the coordinates/focus of the initiating
     // control; require a fresh action. Other unrelated appearance fields merge.
-    if read_accessibility_preferences_at(path, true)?.ui_view_scale != expected.ui_view_scale {
+    if read_accessibility_preferences_at(path, true, qa)?.ui_view_scale != expected.ui_view_scale {
         return Err(Error::new(ErrorKind::WouldBlock, "interface scale preference changed"));
     }
-    persist_preference_fields(path, &expected.clone().sanitized(), &desired.clone().sanitized(),
-        AccessibilityConfig::default())
+    persist_preference_fields_at(path, &expected.clone().sanitized(), &desired.clone().sanitized(),
+        AccessibilityConfig::default(), qa)
 }
 
 #[cfg(test)]
@@ -1789,19 +1893,19 @@ mod w11_view_scale_tests {
         let path = dir.path().join("accessibility.json");
         let mut initial = AccessibilityConfig::default();
         initial.set_ui_text_scale_pct(125);
-        assert_eq!(write_accessibility_confirmed(&path, &initial).unwrap(), initial);
+        assert_eq!(write_accessibility_confirmed(&path, &initial, false).unwrap(), initial);
         let manual = ViewScalePreference::Manual(1.15);
         let auto = manual.request_auto(true).unwrap();
         assert_eq!(auto.manual_restore_value(), 1.15);
-        assert_eq!(commit_view_scale_at(&path, 1.15, manual, auto).unwrap().ui_text_scale_pct, 125);
+        assert_eq!(commit_view_scale_at(&path, 1.15, manual, auto, false).unwrap().ui_text_scale_pct, 125);
         let mut stale = initial.clone();
         stale.set_ui_text_scale_pct(140);
-        assert_eq!(commit_accessibility_appearance(&path, &initial, &stale).unwrap_err().kind(),
+        assert_eq!(commit_accessibility_appearance_at(&path, &initial, &stale, false).unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock);
-        let read = read_accessibility_preferences_at(&path, false).unwrap();
+        let read = read_accessibility_preferences_at(&path, false, false).unwrap();
         assert_eq!(read.ui_text_scale_pct, 125);
         assert_eq!(read.ui_view_scale, Some(auto));
-        assert_eq!(commit_view_scale_at(&path, 1.0, auto, auto.request_auto(false).unwrap()).unwrap().ui_view_scale,
+        assert_eq!(commit_view_scale_at(&path, 1.0, auto, auto.request_auto(false).unwrap(), false).unwrap().ui_view_scale,
             Some(manual));
     }
     #[test]
@@ -1810,22 +1914,22 @@ mod w11_view_scale_tests {
         let path = dir.path().join("accessibility.json");
         for manual in [0.85, 1.0, 1.15, 1.3, 1.5] {
             let source = ViewScalePreference::Manual(manual);
-            let old = read_accessibility_preferences_at(&path, true).unwrap();
+            let old = read_accessibility_preferences_at(&path, true, false).unwrap();
             let expected = view_scale_preference(&old, manual).unwrap();
-            let saved = commit_view_scale_at(&path, manual, expected, source).unwrap();
+            let saved = commit_view_scale_at(&path, manual, expected, source, false).unwrap();
             let mode = source.request_auto(true).unwrap();
             assert_ne!(source, mode);
-            let entered = commit_view_scale_at(&path, manual, source, mode).unwrap();
+            let entered = commit_view_scale_at(&path, manual, source, mode, false).unwrap();
             assert_eq!(entered.ui_text_scale_pct, saved.ui_text_scale_pct);
             assert_eq!(mode.effective_multiplier(), 1.0);
             let mut next = entered.clone();
             next.set_ui_text_scale_pct(if entered.ui_text_scale_pct == 150 { 100 } else { 150 });
-            assert_eq!(commit_accessibility_appearance(&path, &entered, &next).unwrap(), next);
-            assert_eq!(view_scale_preference(&read_accessibility_preferences_at(&path, true).unwrap(), 1.0), Some(mode));
-            assert!(commit_view_scale_at(&path, 1.0, source, mode).is_err());
+            assert_eq!(commit_accessibility_appearance_at(&path, &entered, &next, false).unwrap(), next);
+            assert_eq!(view_scale_preference(&read_accessibility_preferences_at(&path, true, false).unwrap(), 1.0), Some(mode));
+            assert!(commit_view_scale_at(&path, 1.0, source, mode, false).is_err());
             let restored = mode.request_auto(false).unwrap();
             assert_eq!(restored, source);
-            let cfg = commit_view_scale_at(&path, 1.0, mode, restored).unwrap();
+            let cfg = commit_view_scale_at(&path, 1.0, mode, restored, false).unwrap();
             assert_eq!(cfg.ui_view_scale, Some(source));
             assert_eq!(cfg.ui_text_scale_pct, next.ui_text_scale_pct);
         }
@@ -1838,24 +1942,24 @@ mod w11_view_scale_tests {
         let path = dir.path().join("accessibility.json");
         let stale = ViewScalePreference::Manual(1.15);
         let external = ViewScalePreference::Auto { restore: 1.5 };
-        assert_eq!(match_view_scale_readback(&path, 1.15, stale).unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(match_view_scale_readback(&path, 1.15, stale, false).unwrap_err().kind(), ErrorKind::NotFound);
         let mut actual = AccessibilityConfig::default();
         actual.set_ui_text_scale_pct(145);
         actual.ui_view_scale = Some(external);
-        write_accessibility_confirmed(&path, &actual).unwrap();
+        write_accessibility_confirmed(&path, &actual, false).unwrap();
         let external_bytes = std::fs::read(&path).unwrap();
 
-        assert_eq!(commit_view_scale_at(&path, 1.15, stale, stale.request_auto(true).unwrap())
+        assert_eq!(commit_view_scale_at(&path, 1.15, stale, stale.request_auto(true).unwrap(), false)
             .unwrap_err().kind(), ErrorKind::WouldBlock);
-        assert_eq!(match_view_scale_readback(&path, 1.15, stale).unwrap_err().kind(), ErrorKind::WouldBlock);
-        let (mode, snapshot) = match_view_scale_readback(&path, 1.15, external).unwrap();
+        assert_eq!(match_view_scale_readback(&path, 1.15, stale, false).unwrap_err().kind(), ErrorKind::WouldBlock);
+        let (mode, snapshot) = match_view_scale_readback(&path, 1.15, external, false).unwrap();
         assert_eq!(mode.effective_multiplier(), 1.0);
         assert_eq!(mode.request_auto(false), Some(ViewScalePreference::Manual(1.5)));
         assert_eq!(snapshot.ui_text_scale_pct, actual.ui_text_scale_pct);
         assert_eq!(std::fs::read(&path).unwrap(), external_bytes, "reconciliation did not retry a write");
 
         std::fs::write(&path, "{invalid").unwrap();
-        assert_eq!(match_view_scale_readback(&path, 1.15, external).unwrap_err().kind(), ErrorKind::InvalidData);
+        assert_eq!(match_view_scale_readback(&path, 1.15, external, false).unwrap_err().kind(), ErrorKind::InvalidData);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{invalid");
     }
 
@@ -1866,11 +1970,148 @@ mod w11_view_scale_tests {
         let manual = ViewScalePreference::Manual(1.15);
         let auto = manual.request_auto(true).unwrap();
         std::fs::write(&path, "{malformed").unwrap();
-        assert!(commit_view_scale_at(&path, 1.15, manual, auto).is_err());
+        assert!(commit_view_scale_at(&path, 1.15, manual, auto, false).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{malformed");
         assert!(ViewScalePreference::from_manual(f32::NAN).is_none());
         assert!(auto.request_manual(1.6).is_none());
     }
+
+    #[cfg(target_os = "linux")]
+    fn qa_fixture() -> (tempfile::TempDir, PathBuf) {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let root = tempfile::Builder::new().prefix("agy-qa-").tempdir_in("/tmp").unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let seed = root.path().join("qa-app.ron");
+        fs::write(&seed, b"()").unwrap();
+        fs::set_permissions(&seed, fs::Permissions::from_mode(0o600)).unwrap();
+        (root, seed)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reopened_qa(seed: &Path) -> crate::AccessibilityRoot {
+        crate::NativePersistence::select(None, Some(seed.as_os_str()), true)
+            .unwrap().accessibility_root(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn qa_operation<T>(
+        root: &crate::AccessibilityRoot, normal: &Path,
+        operation: impl FnOnce(&Path, bool) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        with_accessibility_root_using(|| root.qa_directory(), || normal.to_path_buf(), |dir, qa| {
+            assert!(qa, "QA must not access the ordinary profile even on error");
+            operation(&dir.join("accessibility.json"), qa)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w35_qa_accessibility_reopens_manual_auto_and_text_without_touching_other_profiles() {
+        use std::fs;
+        let (_a, seed_a) = qa_fixture();
+        let (b, seed_b) = qa_fixture();
+        let normal = tempfile::tempdir().unwrap();
+        let normal_leaf = normal.path().join("accessibility.json");
+        fs::write(&normal_leaf, b"normal profile sentinel").unwrap();
+
+        let mut independent = AccessibilityConfig::default();
+        independent.ui_view_scale = Some(ViewScalePreference::Manual(0.95));
+        qa_operation(&reopened_qa(&seed_b), normal.path(), |path, qa|
+            write_accessibility_confirmed(path, &independent, qa)).unwrap();
+        let b_leaf = b.path().join("accessibility.json");
+        let b_before = fs::read(&b_leaf).unwrap();
+
+        for pct in [100u8, 110, 120, 130, 140, 150] {
+            let mode = ViewScalePreference::Manual(f32::from(pct) / 100.0);
+            let auto = mode.request_auto(true).unwrap();
+            let live = reopened_qa(&seed_a);
+            qa_operation(&live, normal.path(), |path, qa| {
+                let current = read_accessibility_preferences_at(path, true, qa)?;
+                let expected = view_scale_preference(&current, 1.0).unwrap();
+                commit_view_scale_at(path, 1.0, expected, mode, qa)?;
+                let entered = commit_view_scale_at(path, 1.0, mode, auto, qa)?;
+                let mut desired = entered.clone();
+                desired.set_ui_text_scale_pct(pct);
+                assert_eq!(commit_accessibility_appearance_at(path, &entered, &desired, qa)?, desired);
+                Ok(())
+            }).unwrap();
+            drop(live);
+
+            let reopened = reopened_qa(&seed_a);
+            qa_operation(&reopened, normal.path(), |path, qa| {
+                let (actual, config) = match_view_scale_readback(path, 1.0, auto, qa)?;
+                assert_eq!(actual, auto);
+                assert_eq!(config.ui_text_scale_pct, pct);
+                assert_eq!(actual.request_auto(false), Some(mode));
+                commit_view_scale_at(path, 1.0, auto, mode, qa)?;
+                Ok(())
+            }).unwrap();
+            drop(reopened);
+            qa_operation(&reopened_qa(&seed_a), normal.path(), |path, qa| {
+                let config = read_accessibility_preferences_at(path, false, qa)?;
+                assert_eq!(config.ui_view_scale, Some(mode));
+                assert_eq!(config.ui_text_scale_pct, pct);
+                Ok(())
+            }).unwrap();
+        }
+
+        assert_eq!(fs::read(&normal_leaf).unwrap(), b"normal profile sentinel");
+        assert_eq!(fs::read(&b_leaf).unwrap(), b_before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w35_qa_accessibility_denies_missing_root_permission_changes_and_linked_leaf() {
+        use std::{fs, io::ErrorKind, os::unix::fs::{PermissionsExt, symlink}};
+        let (root, seed) = qa_fixture();
+        // Keep the hard-link fixture on the same synthetic /tmp filesystem.
+        let normal = tempfile::tempdir_in("/tmp").unwrap();
+        let normal_leaf = normal.path().join("accessibility.json");
+        let leaf = root.path().join("accessibility.json");
+        fs::write(&normal_leaf, b"ordinary stays untouched").unwrap();
+        fs::set_permissions(&normal_leaf, fs::Permissions::from_mode(0o600)).unwrap();
+        let live = reopened_qa(&seed);
+        let default = AccessibilityConfig::default();
+        let check_denied = |route: &crate::AccessibilityRoot| {
+            let e = qa_operation(route, normal.path(), |_, _| -> std::io::Result<()> {
+                panic!("invalid root authorized I/O")
+            }).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+        };
+        let missing = crate::NativePersistence::select(None, None, true)
+            .unwrap().accessibility_root(true);
+        check_denied(&missing);
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o750)).unwrap();
+        check_denied(&live);
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Replacing the named scope must not let the held route follow it.
+        let staging = tempfile::tempdir_in("/tmp").unwrap();
+        let original = staging.path().join("original");
+        fs::rename(root.path(), &original).unwrap();
+        symlink(normal.path(), root.path()).unwrap();
+        check_denied(&live);
+        fs::rename(root.path(), staging.path().join("redirect-fixture")).unwrap();
+        fs::rename(&original, root.path()).unwrap();
+
+        symlink(&normal_leaf, &leaf).unwrap();
+        let check_link = || {
+            qa_operation(&live, normal.path(), |path, qa| {
+                assert_eq!(read_accessibility_preferences_at(path, true, qa).unwrap_err().kind(),
+                    ErrorKind::InvalidData);
+                assert!(write_accessibility_confirmed(path, &default, qa).is_err());
+                let mode = ViewScalePreference::Manual(1.0);
+                assert!(commit_view_scale_at(path, 1.0, mode, mode.request_auto(true).unwrap(), qa).is_err());
+                Ok(())
+            }).unwrap();
+        };
+        check_link();
+        fs::rename(&leaf, root.path().join("symlink-fixture")).unwrap();
+        fs::hard_link(&normal_leaf, &leaf).unwrap();
+        check_link();
+        assert_eq!(fs::read(&normal_leaf).unwrap(), b"ordinary stays untouched");
+    }
+
 }
 
 #[cfg(any(test, target_os = "linux"))]

@@ -780,7 +780,7 @@ pub(crate) fn compute_perf_hud_layout(
     corner: HudCorner,
     locale: HudLocale,
 ) -> Option<PerfHudLayout> {
-    layout_with_pack(level, snapshot, snapshot.pack, viewport, corner, locale)
+    layout_with_pack(level, snapshot, snapshot.pack, viewport, corner, locale, None)
 }
 
 fn layout_with_pack(
@@ -790,6 +790,7 @@ fn layout_with_pack(
     viewport: Rect,
     corner: HudCorner,
     locale: HudLocale,
+    window_interval_ms: Option<f32>,
 ) -> Option<PerfHudLayout> {
     if !level.is_visible()
         || !viewport.is_positive()
@@ -824,10 +825,12 @@ fn layout_with_pack(
     let framegen_seg = framegen_fps.map(|fg| {
         HudSegment::new(l.framegen_fps, format_fps(Some(fg)), MetricTone::Accent)
     });
+    let estimated = frametime_ms.is_none() && window_interval_ms.is_some();
+    let ft_display = format_frametime_ms(frametime_ms.or(window_interval_ms));
     let ft_seg = HudSegment::new(
         l.frametime,
-        format_frametime_ms(frametime_ms),
-        if frametime_ms.is_some() { MetricTone::Normal } else { MetricTone::Muted },
+        if estimated { format!("≈{ft_display}") } else { ft_display },
+        if estimated || frametime_ms.is_some() { MetricTone::Normal } else { MetricTone::Muted },
     );
     let cpu_seg = HudSegment::new(
         l.cpu,
@@ -1061,17 +1064,52 @@ pub(crate) fn paint_perf_hud(
     corner: HudCorner,
     locale: HudLocale,
 ) -> Option<PerfHudLayout> {
+    let observed = visible_hud_observation(ctx, client::pads::active_game_app_id());
+    paint_perf_hud_with_observation(ctx, level, snapshot, corner, locale, observed, false)
+}
+
+/// Managed overlay evidence is standalone, scoped to the exact game launch
+/// and current paint. Never consume even a same-frame QAM receipt here.
+pub(crate) fn paint_perf_hud_for_managed_game(
+    ctx: &egui::Context, level: PerfOverlayLevel, snapshot: &PerfHudSnapshot,
+    corner: HudCorner, launch: (model::AppId, u64),
+) -> Option<PerfHudLayout> {
+    let observed = managed_standalone_observation(ctx, launch);
+    paint_perf_hud_with_observation(ctx, level, snapshot, corner, HudLocale::current(), observed, true)
+}
+
+fn managed_standalone_observation(
+    ctx: &egui::Context, launch: (model::AppId, u64),
+) -> Option<HudObservation> {
+    let stamp = (ctx.viewport_id(), ctx.cumulative_frame_nr());
+    let (written, observed) = ctx.data(|d| d.get_temp::<StampedHud>(Id::unique("w35-standalone-paint")))?;
+    let observed = observed?;
+    (written == stamp && launch.0 != 0 && launch.1 != 0 && observed.launch == launch).then_some(observed)
+}
+
+fn snapshot_with_observation(snapshot: &PerfHudSnapshot, observed: HudObservation) -> PerfHudSnapshot {
+    let mut s = snapshot.clone();
+    if let Some(mfps) = observed.native_mfps { s.native_fps = Some(mfps as f32 / 1000.0); }
+    s.framegen_output_fps = observed.output_mfps.map(|v| v as f32 / 1000.0);
+    s.generated_frames = observed.generated;
+    s.upscale = observed.upscale;
+    s.direct_scanout = observed.direct;
+    s
+}
+
+fn window_interval_ms(snapshot: &PerfHudSnapshot) -> Option<f32> {
+    // FPS from a window gives only an average interval estimate. It is
+    // display-only, never a measured frame or an entry in the history.
+    snapshot.sanitized_native_fps().filter(|fps| *fps > 0.0)
+        .map(|fps| 1000.0_f32 / fps).filter(|ms| valid_frametime(*ms))
+}
+
+fn paint_perf_hud_with_observation(
+    ctx: &egui::Context, level: PerfOverlayLevel, snapshot: &PerfHudSnapshot,
+    corner: HudCorner, locale: HudLocale, observed: Option<HudObservation>, estimate_interval: bool,
+) -> Option<PerfHudLayout> {
     if !level.is_visible() { return None; }
-    let enriched = visible_hud_observation(ctx, client::pads::active_game_app_id())
-        .map(|observed| {
-            let mut s = snapshot.clone();
-            if let Some(mfps) = observed.native_mfps { s.native_fps = Some(mfps as f32 / 1000.0); }
-            s.framegen_output_fps = observed.output_mfps.map(|v| v as f32 / 1000.0);
-            s.generated_frames = observed.generated;
-            s.upscale = observed.upscale;
-            s.direct_scanout = observed.direct;
-            s
-        });
+    let enriched = observed.map(|sample| snapshot_with_observation(snapshot, sample));
     let snapshot = enriched.as_ref().unwrap_or(snapshot);
     // Production overlay snapshots carry the battery percent but not its terminal
     // measurement. Reuse the Odin background refresh; never read sysfs in a frame.
@@ -1080,10 +1118,10 @@ pub(crate) fn paint_perf_hud(
         .then(super::system::SystemStatus::latest_pack_readout).flatten();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64", not(test))))]
     let live: Option<PackReadout> = None;
-    let layout = match live {
-        Some(pack) => layout_with_pack(level, snapshot, pack, ctx.content_rect(), corner, locale),
-        None => compute_perf_hud_layout(level, snapshot, ctx.content_rect(), corner, locale),
-    }?;
+    let estimate = estimate_interval.then(|| window_interval_ms(snapshot)).flatten();
+    let layout = layout_with_pack(
+        level, snapshot, live.unwrap_or(snapshot.pack), ctx.content_rect(), corner, locale, estimate,
+    )?;
     egui::Area::new(Id::unique("bp-perf-hud-overlay"))
         .order(Order::Foreground)
         .interactable(false)
@@ -1444,6 +1482,63 @@ mod tests {
             assert!(visible_hud_observation(ui.ctx(), 7).is_none());
         });
         next.textures_delta.clear();
+    }
+
+    #[test]
+    fn w35_managed_rate_is_launch_scoped_and_never_enters_the_frame_history() {
+        let ctx = egui::Context::default();
+        let launch = (7, 3);
+        let receipt = HudObservation {
+            launch,
+            native_mfps: Some(41_000),
+            output_mfps: Some(84_000),
+            generated: Some(5),
+            direct: None,
+            upscale: Default::default(),
+        };
+        ctx.run_ui(egui::RawInput { screen_rect: Some(viewport_1080p()), ..Default::default() }, |ui| {
+            let ctx = ui.ctx();
+            publish_hud_observation(ctx, Some(receipt));
+            assert!(managed_standalone_observation(ctx, launch).is_none());
+            for level in PerfOverlayLevel::ALL {
+                stage_standalone_observation(ctx, Some(receipt));
+                paint_with_staged_observation(ctx, || {
+                    let observed = managed_standalone_observation(ctx, launch).unwrap();
+                    for other in [(7, 4), (8, 3), (7, 0)] {
+                        assert!(managed_standalone_observation(ctx, other).is_none());
+                    }
+                    let snapshot = snapshot_with_observation(&PerfHudSnapshot::default(), observed);
+                    assert_eq!(snapshot.native_fps, Some(41.0));
+                    assert_eq!(snapshot.framegen_output_fps, Some(84.0));
+                    assert_eq!(snapshot.sanitized_frametime_ms(), None);
+                    assert!(snapshot.frametime_history.stats().is_none());
+                    let draw = paint_perf_hud_with_observation(
+                        ctx, level, &PerfHudSnapshot::default(), HudCorner::TopLeft,
+                        HudLocale::En, Some(observed), true,
+                    );
+                    assert_eq!(draw.is_some(), level.is_visible());
+                    if let Some(draw) = draw {
+                        let text = flat_text(&draw);
+                        assert!(text.contains("Native FPS 41"), "{text}");
+                        assert_eq!(text.contains("≈24.4 ms"), level != PerfOverlayLevel::FpsOnly, "{text}");
+                        if level == PerfOverlayLevel::FullVertical {
+                            assert!(text.contains("FT Range --"), "{text}");
+                        }
+                    }
+                });
+                assert!(managed_standalone_observation(ctx, launch).is_none());
+            }
+            let missing = snapshot_with_observation(&PerfHudSnapshot::default(), HudObservation {
+                native_mfps: None, ..receipt
+            });
+            assert_eq!(missing.native_fps, None);
+            assert!(window_interval_ms(&missing).is_none());
+            let stopped = snapshot_with_observation(&PerfHudSnapshot::default(), HudObservation {
+                native_mfps: Some(0), ..receipt
+            });
+            assert_eq!(stopped.native_fps, Some(0.0));
+            assert!(window_interval_ms(&stopped).is_none());
+        }).textures_delta.clear();
     }
 
     #[test]

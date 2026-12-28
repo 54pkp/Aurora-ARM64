@@ -177,6 +177,25 @@ impl<P: Panel> Lease<P> {
         }
     }
 
+    // A menu receipt is a fresh observation, not an acknowledgement of enqueue,
+    // logind acceptance, LUT removal, or a previous menu generation.
+    fn pause_readback(&mut self) -> bool {
+        self.off();
+        let Some(base) = &self.baseline else { return false };
+        let Ok(now) = self.panel.read(None) else { return false };
+        if now.id != base.id || now.actual != now.raw { return false; }
+        if &now == base {
+            return self.state == State::Ready;
+        }
+        // Only a stable different value on the *same* panel proves a user
+        // takeover. Never write it or rearm on it; unresolved dispatch is not proof.
+        if now.raw != self.target && matches!(self.state, State::Ready | State::Disabled) {
+            self.finish(false);
+            return true;
+        }
+        false
+    }
+
     fn defer_unsent(&mut self) {
         match self.state {
             State::Raised(Return::Normal | Return::Retire) => {
@@ -245,6 +264,9 @@ impl Headroom {
 
     pub(super) fn on(&mut self, valid: &dyn Fn() -> bool) {
         self.0.on(valid);
+    }
+    pub(super) fn pause_readback(&mut self) -> bool {
+        self.0.pause_readback()
     }
     pub(super) fn off(&mut self) {
         self.0.off();
@@ -626,6 +648,27 @@ mod tests {
         fn revoked(&self) {
             self.notices.borrow_mut().push("revoked");
         }
+    }
+
+    #[test]
+    fn menu_receipt_requires_current_same_panel_readback() {
+        let f = Fake::new();
+        let mut l = Lease::new(f.clone(), 3123);
+        l.on(&|| true);
+        assert!(l.pause_readback());
+        assert_eq!(&*f.writes.borrow(), &[3123, 1041]);
+        l.on(&|| true);
+        f.raw(1900);
+        assert!(l.pause_readback());
+        l.on(&|| true);
+        assert_eq!(&*f.writes.borrow(), &[3123, 1041, 3123]);
+        f.live.borrow_mut().as_mut().unwrap().actual = 1800;
+        assert!(!l.pause_readback());
+        f.raw(1800);
+        f.live.borrow_mut().as_mut().unwrap().id.connector.1 += 1;
+        assert!(!l.pause_readback());
+        *f.live.borrow_mut() = None;
+        assert!(!l.pause_readback());
     }
 
     #[test]
