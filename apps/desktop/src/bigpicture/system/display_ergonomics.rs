@@ -2229,8 +2229,8 @@ pub(crate) mod live_output {
         /// policy, never a desired value alone. Sway builds that don't
         /// expose scale_filter still only prove the numeric readback.
         pub(crate) fn image_scale_for(&self, plan: &ActiveOutputPlan) -> Option<f64> {
-            if !self.id.stable_external() || self.id.0 != plan.connector_id
-                || !matches!(&plan.mode_state, dock_profile::DockMode::Docked { connector_id, .. } if connector_id == &self.id.0)
+            if !self.id.stable_external()
+                || plan.managed_image_connector() != Some(self.id.0.as_str())
             {
                 return None;
             }
@@ -2425,6 +2425,12 @@ pub(crate) mod live_output {
             };
             let id = Identity("DP-1".into(), ["".into(), "".into(), "serial-A".into()]);
             let correct = fixture("DP-1", "serial-A", 2.0, Some("nearest"));
+            let mut handheld = auto.clone();
+            handheld.connector_id = "DSI-1".into();
+            handheld.mode_state = dock_profile::DockMode::Handheld;
+            let panel = parse(&serde_json::json!([fixture("DSI-1", "serial-A", 2.0, Some("nearest"))]));
+            assert_eq!(panel[0].image_scale_for(&handheld), None);
+            assert_eq!(panel[0].image_scale_for(&auto), None);
             for (sample, expected) in [
                 (correct.clone(), Some(2.0)),
                 (fixture("DP-1", "serial-A", 2.0, None), Some(2.0)),
