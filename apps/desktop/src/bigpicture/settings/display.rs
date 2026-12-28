@@ -528,7 +528,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 let id = requested.connector_id.clone();
                 let cur = requested.scaling;
                 move |bp, f, ctx, change| {
-                    if f.app.demo { return; }
+                    if f.app.demo || display_mode_preview_pending(bp) { return; }
                     let next = change.item(&dock_profile::ScalingMode::ALL,cur);
                     #[cfg(target_os="linux")]
                     if !f.app.demo && dock_profile::live_dock_session() {
@@ -564,19 +564,8 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     #[cfg(target_os="linux")]
     if !f.app.demo && dock_profile::live_dock_session() && !receipt.detail.is_empty() {
         out.push(Row::Info {label:t!("External display apply status").into(), value:receipt.detail});
-        if !receipt.modes.is_empty() {
-            let mode = requested.display_mode;
-            let modes = receipt.modes;
-            let selected=modes.iter().position(|m|*m==mode);
-            let label=output_mode_label;
-            let entries=modes.iter().copied().map(label).collect::<Vec<_>>();
-            let id=requested.connector_id.clone();
-            out.push(choice("disp-dock-mode",t!("External display mode"),t!("Advertised connector modes"),
-                label(mode),selected==Some(0),selected==Some(modes.len()-1),
-                menu_step(entries,selected,move |bp,f,ctx,change| {
-                    queue_external_edit(bp,f,ctx,dock_profile::DockEdit::Mode(id,change.item(&modes,mode)));
-                })));
-        }
+        // Physical resolution has one exact native selector below; never
+        // feed the legacy rounded-Hz DockEdit::Mode path from Settings.
     }
     #[cfg(target_os = "linux")]
     if !f.app.demo && !bp.in_game() && dock_profile::live_dock_session() {
@@ -593,7 +582,11 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         }
     }
     if !bp.in_game() {
-        out.splice(0..0, display_resolution_rows(f.app.prefs.display_resolution));
+        let mode = if f.app.demo { unavailable_display_modes() } else { dock_profile::mode_snapshot() };
+        let editable = steam_skin && !f.app.demo && !f.app.exiting && listed_dropdown_root(bp)
+            && crate::bigpicture::handoff::focused(ctx) && !display_mode_preview_pending(bp);
+        let saved_view = display_mode_saved_snapshot(bp,&mode);
+        out.splice(0..0, display_resolution_rows(f.app.prefs.display_resolution, &saved_view, editable));
     }
     if steam_skin {
         let overview = steam_display_rows(out, settings_brightness_row(bp, f.app.demo));
@@ -734,54 +727,114 @@ fn saved_game_resolution_cap_note(preset: crate::app::ResolutionPreset) -> &'sta
 }
 
 pub(super) fn resolution_choice(prefs: crate::app::DisplayResolutionPrefs, game: bool) -> Row {
-    let current = if game { prefs.game_max } else { prefs.manual };
-    let idx = RESOLUTION_PRESETS.iter().position(|p| *p == current).unwrap_or(0);
-    let (key, title) = if game {
-        ("disp-max-game-resolution", t!("Maximum Game Resolution"))
-    } else {
-        ("disp-resolution", t!("Resolution"))
-    };
-    let note = if !game {
-        t!("Saved display preference; this does not change the active display mode.")
-    } else {
-        // This row is a saved global preference, not an observation of a
-        // running title or a request to change the physical display mode.
-        saved_game_resolution_cap_note(current)
-    };
-    choice(key, title, note, resolution_label(current, game).to_owned(),
-        idx == 0, idx + 1 == RESOLUTION_PRESETS.len(),
-        menu_step(RESOLUTION_PRESETS.map(|p| resolution_label(p, game)), Some(idx),
-            move |_, f, _, change| {
-                let prefs = &mut f.app.prefs.display_resolution;
-                if game {
-                    let next = change.item(&RESOLUTION_PRESETS, prefs.game_max);
-                    let path = client::store::config_dir().join("display_max_resolution.json");
-                    match save_game_resolution_cap(&path, next) {
-                        Ok(()) => prefs.game_max = next,
-                        Err(_) => f.actions.push(Action::Toast(t!("Could not save the game resolution limit.").into())),
-                    }
-                } else if !prefs.automatic {
-                    prefs.manual = change.item(&RESOLUTION_PRESETS, prefs.manual);
-                }
-            }))
+    // Only the saved game-buffer cap uses curated presets. The physical
+    // resolution row has its own exact-output mode enumerator.
+    if !game { return choice("disp-resolution",t!("Resolution"),t!("Managed external output is unavailable or read-only."),
+        t!("Unavailable").to_owned(),true,true,step_act(|_,_,_,_| {})); }
+    let current=prefs.game_max;
+    let idx=RESOLUTION_PRESETS.iter().position(|p| *p == current).unwrap_or(0);
+    choice("disp-max-game-resolution",t!("Maximum Game Resolution"),saved_game_resolution_cap_note(current),
+        resolution_label(current,true).to_owned(),idx==0,idx+1==RESOLUTION_PRESETS.len(),
+        menu_step(RESOLUTION_PRESETS.map(|p| resolution_label(p,true)),Some(idx),move |_,f,_,change| {
+            let prefs=&mut f.app.prefs.display_resolution;
+            let next=change.item(&RESOLUTION_PRESETS,prefs.game_max);
+            let path=client::store::config_dir().join("display_max_resolution.json");
+            match save_game_resolution_cap(&path,next) {
+                Ok(())=>prefs.game_max=next,
+                Err(_)=>f.actions.push(Action::Toast(t!("Could not save the game resolution limit.").into())),
+            }
+        }))
 }
 
-pub(super) fn display_resolution_rows(prefs: crate::app::DisplayResolutionPrefs) -> [Row; 3] {
-    [
-        toggle("disp-auto-resolution", t!("Automatically Set Resolution"),
-            t!("Turn off to select a saved display resolution."),
-            prefs.automatic, act(|_, f, _| {
-                let pref = &mut f.app.prefs.display_resolution.automatic;
-                *pref = !*pref;
-            })),
-        if prefs.automatic {
-            Row::Info { label: t!("Resolution").into(), value: t!("Automatic").into() }
-        } else {
-            resolution_choice(prefs, false)
-        },
-        resolution_choice(prefs, true),
-    ]
+pub(super) fn unavailable_display_modes() -> dock_profile::ModeSnapshot {
+    dock_profile::ModeSnapshot { generation:0, connector:String::new(), current:None, modes:Vec::new(),
+        automatic:false, ticket:None, phase:dock_profile::ModePhase::Unavailable, remaining_ms:0,
+        detail:t!("Managed external output modes are unavailable.").into() }
 }
+
+fn valid_exact_output_mode(mode: dock_profile::OutputMode) -> bool {
+    mode.width > 0 && mode.width <= 32768 && mode.height > 0 && mode.height <= 32768
+        && mode.mhz > 0 && mode.mhz <= 1_000_000
+}
+
+pub(super) fn exact_output_mode_label(mode: dock_profile::OutputMode) -> String {
+    format!("{} \u{00d7} {} @ {}.{:03} Hz", mode.width, mode.height, mode.mhz / 1000, mode.mhz % 1000)
+}
+
+pub(super) fn managed_mode_ready(snap: &dock_profile::ModeSnapshot) -> bool {
+    use dock_profile::ModePhase::*;
+    snap.generation != 0 && dock_profile::is_external_connector_name(&snap.connector)
+        && matches!(snap.phase, Idle | Confirmed | Reverted | Failed)
+        && (snap.phase != Confirmed || snap.remaining_ms == 0)
+        && snap.current.is_some_and(|m| valid_exact_output_mode(m) && snap.modes.contains(&m))
+}
+
+pub(super) fn exact_mode_choices(snap: &dock_profile::ModeSnapshot) -> Vec<Option<dock_profile::OutputMode>> {
+    if !managed_mode_ready(snap) { return Vec::new(); }
+    let mut modes:Vec<_> = snap.modes.iter().copied().filter(|m| valid_exact_output_mode(*m)).collect();
+    modes.sort_by_key(|m| (m.width,m.height,m.mhz)); modes.dedup();
+    std::iter::once(None).chain(modes.into_iter().map(Some)).collect()
+}
+
+pub(super) fn exact_mode_option_key(snap: &dock_profile::ModeSnapshot, target: Option<dock_profile::OutputMode>) -> String {
+    match target {
+        None => format!("{}:{}:auto", snap.generation, snap.connector),
+        Some(m) => format!("{}:{}:{}:{}:{}", snap.generation, snap.connector, m.width, m.height, m.mhz),
+    }
+}
+
+fn physical_resolution_value(snap: &dock_profile::ModeSnapshot) -> String {
+    let Some(current) = snap.current.filter(|m| valid_exact_output_mode(*m)) else { return t!("Unavailable").to_owned(); };
+    let mode = exact_output_mode_label(current);
+    if snap.automatic { format!("{} | {mode}",t!("Automatic")) } else { mode }
+}
+
+fn physical_mode_step(snap: &dock_profile::ModeSnapshot) -> StepAct {
+    let choices = exact_mode_choices(snap);
+    let selected = if snap.automatic { Some(0).filter(|_| !choices.is_empty()) }
+        else { choices.iter().position(|mode| *mode == snap.current) };
+    let entries = choices.iter().map(|target| (exact_mode_option_key(snap,*target),
+        target.map(exact_output_mode_label).unwrap_or_else(|| t!("Automatic (preferred mode)").into())));
+    let reviewed = snap.clone(); let captured = choices.clone();
+    keyed_menu_step(entries, selected, move |bp, f, ctx, change| {
+        let ChoiceChange::Pick(index) = change else { return; };
+        if let Some(&target) = captured.get(index) {
+            begin_display_mode_preview(bp, f, ctx, &reviewed, target);
+        }
+    })
+}
+
+pub(super) fn display_resolution_rows(prefs: crate::app::DisplayResolutionPrefs,
+    snap: &dock_profile::ModeSnapshot, editable: bool) -> [Row; 3] {
+    let available = editable && managed_mode_ready(snap);
+    let source = snap.clone();
+    let note = if available { t!("Choose an advertised external mode and keep or restore it after preview.") }
+        else if matches!(snap.phase,dock_profile::ModePhase::Applying | dock_profile::ModePhase::Preview) { t!("External display preview in progress.") }
+        else { t!("Managed external output is unavailable or read-only.") };
+    let automatic = snap.automatic && snap.current.is_some();
+    let auto = toggle_enabled("disp-auto-resolution", t!("Automatically Set Resolution"), note, automatic,
+        available, act(move |bp, f, ctx| {
+            if !eligible_for_display_mode_action(bp, f, ctx) { return; }
+            let current = dock_profile::mode_snapshot();
+            if !same_mode_selector_source(&source, &current) {
+                f.actions.push(Action::Toast(t!("External display changed. Reopen resolution settings.").into())); return;
+            }
+            if source.automatic {
+                // Turning Automatic off opens the same exact native selector;
+                // do not change the saved automatic flag until a real preview is kept.
+                let id = Id::unique(("bp-set-row", DISPLAY, "disp-resolution"));
+                let step = physical_mode_step(&current);
+                route_listed_setting_row(bp, ctx, id, t!("Resolution"), &physical_resolution_value(&current), true, true, step);
+            } else {
+                begin_display_mode_preview(bp, f, ctx, &source, None);
+            }
+        }));
+    let step = if available { physical_mode_step(snap) } else { step_act(|_,_,_,_| {}) };
+    let mode = choice("disp-resolution", t!("Resolution"), note, physical_resolution_value(snap),
+        !available, !available, step);
+    [auto, mode, resolution_choice(prefs, true)]
+}
+
 
 pub(super) fn steam_display_rows(mut rows: Vec<Row>, brightness: Row) -> Vec<Row> {
     // The swatches are a color tool, not the first/top-level display setting.
@@ -882,12 +935,9 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
             Row::Toggle { key, .. } if key == "disp-adaptive-brightness" => adaptive_brightness = Some(row),
             Row::Toggle { key, .. } if key == "disp-auto-ui-scale" => auto_ui = Some(row),
             Row::Toggle { key, .. } if key == "disp-auto-image-scale" => auto_image = Some(row),
-            Row::Toggle { key, note, .. } if key == "disp-auto-resolution" => {
-                note.clear();
-                resolution.push(row);
-            }
+            Row::Toggle { key, .. } if key == "disp-auto-resolution" => resolution.push(row),
             Row::Choice { key, .. } if matches!(key.as_str(), "disp-resolution" | "disp-max-game-resolution") => resolution.push(row),
-            // Automatic mode has no independently adjustable resolution value.
+            // The managed physical readback is a separate selector even while automatic is active.
             Row::Info { label, value } if label == t!("Resolution") && value == t!("Automatic") => {},
             Row::Toggle { key, note, enabled, .. } if key.starts_with("disp-night-") => {
                 note.clear();
@@ -1600,6 +1650,9 @@ fn queue_external_edit_inner(
     bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, edit: dock_profile::DockEdit,
     image: Option<ImageModeEdit>,
 ) {
+    if matches!(&edit,dock_profile::DockEdit::Mode(_, _)) || display_mode_preview_pending(bp) {
+        f_busy_notice(ctx); return;
+    }
     // Keep one owner of apply/readback/rollback. A previous click must not
     // restore its old settings over a newer edit for the same connector.
     static APPLYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1690,32 +1743,12 @@ fn queue_external_edit_inner(
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return;
         }
-        let before=outputs.into_iter().find(|out|out.id.0==id);
-        let old_valid=before.as_ref().is_some_and(|out|out.mode.is_some_and(|(w,h,mhz)|
-            w==previous.display_mode.width && h==previous.display_mode.height &&
-            mhz.abs_diff(previous.display_mode.refresh_hz.saturating_mul(1000))<500)
-            && out.scale.is_some() && out.id.1.iter().any(|s|!s.is_empty() && s!="Unknown"))
-            && previous.connector_id==id && matches!(previous.mode_state,dock_profile::DockMode::Docked{..});
+        // C10 is the sole writer/rollback owner for explicit same-generation
+        // image scale. The old rounded physical-mode fallback is forbidden.
         dock_profile::enqueue_dock_edit(edit);
-        let mut result=dock_profile::refresh_dock_linux();
-        let mut notice=None;
+        let result=dock_profile::refresh_dock_linux();
         let receipt=dock_profile::dock_receipt();
-        if receipt.detail.contains("fallback:") || receipt.detail.contains("fallback failed:")
-            || saved_display::dock_save_failed(&receipt.detail) {
-            notice=Some(receipt.detail.clone());
-            if let Some(old)=before.filter(|_|old_valid)
-                && snapshot().iter().any(|out|out.id==old.id) {
-                // The dock worker independently rechecks connector, advertised mode,
-                // exact refresh and supported scaling, and retains its DSI fallback.
-                dock_profile::enqueue_dock_edit(dock_profile::DockEdit::Mode(id.clone(),previous.display_mode));
-                dock_profile::enqueue_dock_edit(dock_profile::DockEdit::Scale(id,previous.scaling));
-                result=dock_profile::refresh_dock_linux();
-                let restored=snapshot().iter().any(|out|out.id==old.id && out.mode==old.mode
-                    && out.scale.zip(old.scale).is_some_and(|(a,b)|(a-b).abs()<=1.0/120.0))
-                    && result.0.active_plan().connector_id==old.id.0;
-                notice=Some(format!("{}; {}",receipt.detail, if restored {"previous external mode restored"} else {"previous external mode not confirmed"}));
-            }
-        }
+        let notice = (!image_route_confirmed(result.0.active_plan(), &receipt)).then(|| receipt.detail.clone());
         if let Some(message)=notice {
             ctx.data_mut(|d|d.insert_temp(Id::unique("display-route-notice"),message));
         }

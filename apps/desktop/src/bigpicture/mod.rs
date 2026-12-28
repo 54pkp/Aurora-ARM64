@@ -694,6 +694,8 @@ pub struct BigPicture {
     magnifier_active: bool,
     /// Hold-Guide shortcut chord cheat-sheet overlay visibility (event-driven from `input.rs`).
     guide_chord_sheet: bool,
+    /// One real Guide+B producer ticket, bound to the originating game/page.
+    force_quit: Option<menu::ForceQuitAdmission>,
     /// Live Big Picture visual skin switcher (`AuroraDefault` <-> `SteamGameMode`).
     pub(crate) skin: steam_skin_switch::SteamSkinSwitcher,
     /// Last `skin.change_revision()` synced with `egui::Context` temp storage.
@@ -1083,6 +1085,7 @@ impl BigPicture {
     }
 
     pub fn open_quick_access(&mut self, ctx: &egui::Context, section: quick_access::Section, now: f64) {
+        self.force_quit = None;
         self.qam_voice_return = None;
         self.close_m3_overlays();
         self.support_pending = None;
@@ -1099,6 +1102,7 @@ impl BigPicture {
     }
 
     pub fn open_menu(&mut self, now: f64) {
+        self.force_quit = None;
         self.qam_return_section = None;
         self.qam_voice_return = None;
         self.close_m3_overlays();
@@ -1590,11 +1594,21 @@ impl BigPicture {
         activation_closed
     }
 
-    fn chat_visible(&self, target: ChatTarget, ctx: &egui::Context) -> bool {
+    fn chat_page_open(&self, target: ChatTarget) -> bool {
         self.active && !self.chat_input_blocked && !self.launch_dialog && self.menu.is_none()
             && self.quick_access.is_none() && !self.activate_product.is_open()
             && !self.pin_modal_open()
             && self.stack.last() == Some(&Page::Chat(target))
+    }
+
+    /// Is this exact private conversation the currently open native chat page?
+    /// No stale history/composer, group identity or covered page may claim it.
+    pub(crate) fn direct_chat_open(&self, friend: SteamId) -> bool {
+        self.chat_page_open(ChatTarget::Friend(friend))
+    }
+
+    fn chat_visible(&self, target: ChatTarget, ctx: &egui::Context) -> bool {
+        self.chat_page_open(target)
             && ctx.input(|i| i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true)
                 && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
     }
@@ -2857,6 +2871,29 @@ fn id_pair(arg: &str) -> Option<(GroupChatId, ChatRoomId)> {
     Some((group.parse().ok()?, room.parse().ok()?))
 }
 
+// A destructive chord opens only a review. Isolate its whole opening
+// batch, even outside reader pages. Ordinary Guide is otherwise unchanged.
+#[cfg(test)]
+#[test]
+fn w24_force_quit_batch_isolates_opening_and_does_not_change_guide() {
+    let mut batch = vec![(Press::A, false), (Press::Guide, false), (Press::ForceQuitPrompt, false),
+                         (Press::Move(Dir::Down), false)];
+    isolate_force_quit_opening(&mut batch);
+    assert_eq!(batch, [(Press::ForceQuitPrompt, false)]);
+    let mut ordinary = vec![(Press::Guide, false), (Press::A, false)];
+    isolate_force_quit_opening(&mut ordinary);
+    assert_eq!(ordinary, [(Press::Guide, false), (Press::A, false)]);
+    let mut synthetic = vec![(Press::ForceQuitPrompt, true)];
+    isolate_force_quit_opening(&mut synthetic);
+    assert_eq!(synthetic, [(Press::ForceQuitPrompt, true)]);
+}
+fn isolate_force_quit_opening(presses: &mut Vec<(Press, bool)>) {
+    let force = presses.iter().any(|&(p, from_keys)| p == Press::ForceQuitPrompt && !from_keys);
+    if !force { return; }
+    presses.retain(|(p, _)| matches!(p, Press::Screenshot | Press::SaveClip));
+    presses.push((Press::ForceQuitPrompt, false));
+}
+
 // A page reader and its covering drawer cannot own the same input batch.
 // Keep capture shortcuts independent; never replay the rest into either layer.
 fn reader_drawer_opening_batch(
@@ -3079,6 +3116,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let (shortcuts, shortcut_exit) = shortcut_snapshot.unwrap_or_default();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let shortcuts = Vec::new();
+    let force_quit_identity = menu::ForceQuitIdentity::current(app);
     let bp = &mut app.bigpicture;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let unbridged = bp.odin.has_unbridged_drawer();
@@ -3097,9 +3135,10 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
         ctx.request_repaint();
     }
     if !focused {
+        bp.force_quit = None;
         // A hidden launcher may not paint a frame during this focus change.
         if let Some(menu) = &mut bp.menu {
-            menu.blur();
+            if !menu.revoke_force_quit() { menu.blur(); }
         }
         // A footer click is deferred even on pages without a menu.
         bp.modal_keys.clear();
@@ -3189,7 +3228,44 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             DrawerPadRoute::Root => {}
         }
         match event {
-            PadEvent::Connected(n) => bp.controllers_connected(n),
+            PadEvent::Connected(n) => {
+                if n == 0 && bp.force_quit.is_some() {
+                    bp.force_quit = None;
+                    if let Some(menu) = &mut bp.menu { menu.revoke_force_quit(); }
+                    bp.queued.retain(|p| *p != Press::ForceQuitPrompt && *p != Press::A);
+                }
+                bp.controllers_connected(n);
+            }
+            PadEvent::ForceQuitWitness(witness) => {
+                use input::ForceQuitEvent;
+                match witness {
+                    ForceQuitEvent::Prompt(ticket) => {
+                        bp.force_quit = None;
+                        // A replacement prompt cannot re-arm an already open
+                        // destructive review; it first cancels that source.
+                        if let Some(menu) = &mut bp.menu {
+                            menu.revoke_force_quit();
+                        } else if focused && bp.active && signed_in && !show_window
+                            && let Some(identity) = force_quit_identity
+                        {
+                            bp.force_quit = Some(menu::ForceQuitAdmission::new(bp, identity, ticket));
+                            bp.queued.push(Press::ForceQuitPrompt);
+                            bp.device = Device::Pad;
+                        }
+                    }
+                    ForceQuitEvent::Neutral(ticket) => {
+                        if let Some(admission) = &mut bp.force_quit { admission.release(ticket); }
+                    }
+                    ForceQuitEvent::Revoked(ticket) => {
+                        if bp.force_quit.as_ref().is_some_and(|a| a.matches(ticket)) {
+                            bp.force_quit = None;
+                            bp.queued.retain(|p| *p != Press::ForceQuitPrompt && *p != Press::A);
+                            if let Some(menu) = &mut bp.menu { menu.revoke_force_quit(); }
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
             PadEvent::GuideChordSheet(shown) => {
                 if shown && focused && bp.active && !bp.in_game() && !show_window {
                     bp.device = Device::Pad;
@@ -3286,13 +3362,14 @@ fn background_drawer_press(playing: bool, focused: bool, drawer_owns_input: bool
 
 fn pad_event_counts_as_user_activity(event: &PadEvent) -> bool {
     match event {
-        PadEvent::Press(_) => true,
+        PadEvent::Press(_) | PadEvent::ForceQuitWitness(input::ForceQuitEvent::Prompt(_)) => true,
         PadEvent::ConfirmDown(true, _, _) => true,
         PadEvent::GuideChordSheet(true) => true,
         PadEvent::Touchpads(pads) => pads.iter().any(|t| t.down || t.click),
         PadEvent::ConfirmDown(false, _, _)
         | PadEvent::GuideChordSheet(false)
         | PadEvent::Connected(_)
+        | PadEvent::ForceQuitWitness(_)
         | PadEvent::CancelTouchpads => false,
     }
 }
@@ -5633,6 +5710,7 @@ impl BigPicture {
             presses.clear();
             presses.push(back);
         }
+        isolate_force_quit_opening(&mut presses);
         let native_reader = self.is_steam_skin() && !self.in_game() && direct_reader_page(&page);
         let reader_cover_at_start = drawer_open || osk_active || conflict_open || activate_open || pin_open
             || self.launch_dialog || self.launch_modal_owns_input() || self.guide_chord_sheet
@@ -6005,10 +6083,17 @@ impl BigPicture {
                         nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                     }
                     Press::ForceQuitPrompt => {
-                        if app.state.playing.is_some() {
-                            self.open_menu(now);
+                        if !from_keys && menu::open_force_quit(self, ui, app, now) {
+                            // The original input batch never reaches the new
+                            // confirm button or the background tile.
+                            dir = None;
+                            press = false;
+                            submit = false;
+                            (x, y, lt, rt, lb, rb, start) = (false, false, false, false, false, false, false);
+                            stick_scroll = 0.0;
                             nav_sound::play_with_policy(nav_sound::Cue::Back, nav_sounds);
                         }
+                        break;
                     }
                     Press::Scroll(delta) => stick_scroll += delta as f32 * 110.0 * s,
                     Press::Lb => {
@@ -9172,6 +9257,28 @@ mod layout_tests {
         assert!(!bp.drafts.has(current));
         assert!(!bp.chat_exit_blocked());
         assert!(bp.chat_navigation_notice.is_none());
+    }
+
+    #[test]
+    fn w24_direct_chat_open_reports_only_active_exact_uncovered_native_page() {
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.bind_chat_account(1);
+        assert!(!bp.direct_chat_open(2));
+        bp.open(Page::Chat(ChatTarget::Friend(2)), 1.0);
+        assert!(bp.direct_chat_open(2));
+        assert!(!bp.direct_chat_open(3));
+        bp.launch_dialog = true;
+        assert!(!bp.direct_chat_open(2));
+        bp.launch_dialog = false;
+        bp.open(Page::Chat(ChatTarget::Group(2, 4)), 2.0);
+        assert!(!bp.direct_chat_open(2));
+        bp.back(3.0);
+        assert!(bp.direct_chat_open(2));
+        bp.active = false;
+        assert!(!bp.direct_chat_open(2));
+        bp.active = true;
+        bp.bind_chat_account(0);
+        assert!(!bp.direct_chat_open(2));
     }
 
     #[test]
