@@ -345,6 +345,8 @@ pub(crate) struct LibraryShortcutItem {
     pub cover_path: Option<String>,
     pub has_custom_cover: bool,
     pub stop: Option<ShortcutStop>,
+    /// Same-owner launch evidence only; None is unknown, not zero play time.
+    pub history: Option<crate::bigpicture::shortcuts::NonSteamLaunchHistory>,
 }
 
 /// Shortcut filters never consume Steam facets or source ordinals.
@@ -359,11 +361,34 @@ impl ShortcutScope {
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct ShortcutView { pub scope: ShortcutScope, pub alphabetical: bool }
+pub(crate) enum ShortcutSort {
+    #[default]
+    Library,
+    Alphabetical,
+    Recent,
+}
+
+impl ShortcutSort {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Library => t!("Library order"),
+            Self::Alphabetical => t!("Alphabetical"),
+            Self::Recent => t!("Last played date|library-sort"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ShortcutView {
+    pub scope: ShortcutScope,
+    pub sort: ShortcutSort,
+}
 impl ShortcutView {
     pub(crate) fn project(self, items: &mut Vec<LibraryShortcutItem>) {
         items.retain(|item| self.scope.includes(item.needs_import));
-        if self.alphabetical { items.sort_by_cached_key(|item| item.name.to_lowercase()); }
+        if self.sort == ShortcutSort::Alphabetical { items.sort_by_cached_key(|item| item.name.to_lowercase()); }
+        // Recent needs the authenticated owner and the current UI wall time;
+        // apply it once in the grid plan, not in the cached host model.
     }
     pub(crate) fn active_count(self) -> usize { usize::from(self.scope != ShortcutScope::All) }
 }
@@ -649,6 +674,17 @@ struct FilterSession {
     consumed: bool,
 }
 
+/// Scope and original (un-normalized) draft captured before the host opens
+/// its naming/review page. The host holds this only for its verified return.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone)]
+pub(crate) struct DynamicFilterReturn {
+    scope: FilterScope,
+    tab: LibraryTab,
+    expected: FilterDraft,
+    draft: FilterDraft,
+}
+
 /// Pure user intent returned by [`draw`] and [`draw_filter_drawer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryAction {
@@ -684,6 +720,8 @@ pub(crate) enum LibraryAction {
     ToggleTag(Option<String>),
     ClearFilters,
     ApplyFilters(FilterDraft),
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    SaveDynamic { draft: FilterDraft },
     ScopedFilter { scope:FilterScope, change:Box<LibraryAction> },
 }
 
@@ -1026,6 +1064,68 @@ impl LibraryFilterDrawerState {
 
     fn draft_dirty(&self) -> bool {
         self.filter_draft.as_ref().is_some_and(|s| !s.consumed && s.draft != s.expected)
+    }
+
+    /// Return a copy for the host's explicit name/review flow. Unlike Apply,
+    /// Save never changes the Library's live filters or consumes this editor.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn dynamic_save_draft(&self, model: &LibraryModel, view: Option<W08View>, frame: u64) -> Option<FilterDraft> {
+        let scope = model.filter_scope.filter(|scope| scope.owner != 0)?;
+        let session = self.filter_draft.as_ref()?;
+        let view = view?;
+        if self.view != LibraryOverlayView::Filters || !model.can_manage_local_collections
+            || !model.active_tab.has_gap16_filter_sheet() || model.search_open
+            || !model.search_query.is_empty() || model.drilled_collection.is_some()
+            || self.filter_scope != Some(scope) || session.scope != Some(scope)
+            || session.tab != model.active_tab || session.consumed
+            || session.expected != FilterDraft::from_model(model)
+            || view.owner != scope.owner || view.tab != session.tab || view.frame != frame
+            || view.ready != session.expected.ready_only
+        {
+            return None;
+        }
+        let mut draft = session.draft.clone();
+        // Installed is a real implicit filter in this drawer. Persisting
+        // "All" here would widen the user's explicitly visible selection.
+        if model.active_tab == LibraryTab::Installed && draft.install_scope == InstallScope::All {
+            draft.install_scope = InstallScope::InstalledLocal;
+        }
+        Some(draft)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn dynamic_filter_return(&self, source: FilterScope) -> Option<DynamicFilterReturn> {
+        let session = self.filter_draft.as_ref()?;
+        if source.owner == 0 || self.view != LibraryOverlayView::Filters
+            || self.filter_scope != Some(source) || session.scope != Some(source)
+            || session.consumed || !session.tab.has_gap16_filter_sheet()
+        {
+            return None;
+        }
+        Some(DynamicFilterReturn { scope: source, tab: session.tab,
+            expected: session.expected.clone(), draft: session.draft.clone() })
+    }
+
+    /// Only the host can authorize the intended return to a new Library
+    /// visit. A different account/epoch/tab or committed filter retires it.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn restore_dynamic_filter(now: f64, model: &LibraryModel, saved: &DynamicFilterReturn) -> Option<Self> {
+        let scope = model.filter_scope?;
+        let returned_scope = scope == saved.scope || (scope.visit != saved.scope.visit
+            && scope.epoch == saved.scope.epoch.wrapping_add(2));
+        if scope.owner == 0 || scope.owner != saved.scope.owner || !returned_scope
+            || model.active_tab != saved.tab || !model.can_manage_local_collections
+            || model.search_open || !model.search_query.is_empty() || model.drilled_collection.is_some()
+            || saved.expected != FilterDraft::from_model(model)
+        {
+            return None;
+        }
+        let mut state = Self::new(now);
+        state.bind_scope(scope);
+        state.filter_draft = Some(FilterSession { tab: saved.tab, scope: Some(scope),
+            expected: saved.expected.clone(), draft: saved.draft.clone(),
+            ready: Some((saved.expected.ready_only, saved.draft.ready_only)), consumed: false });
+        Some(state)
     }
 
     fn stage_ready(&mut self, ready: bool) {
@@ -1640,7 +1740,7 @@ fn w08_sync_view(bp: &BigPicture, ui: &Ui, f: &Frame<'_>, model: &LibraryModel) 
     let previous = ui.data(|d| d.get_temp::<W08View>(w08_view_id()));
     let mut view = previous.filter(|v| v.owner == owner && previous_scope == model.filter_scope)
         .unwrap_or(W08View { owner, frame, tab, ready: model.ready_only,
-            shortcut_scope: model.shortcut_view.scope, shortcut_alphabetical: model.shortcut_view.alphabetical,
+            shortcut_scope: model.shortcut_view.scope, shortcut_alphabetical: model.shortcut_view.sort == ShortcutSort::Alphabetical,
             shortcut_opener: None });
     if view.tab != tab || frame.saturating_sub(view.frame) > 1 { view.shortcut_opener = None; }
     view.tab = tab;
@@ -1648,7 +1748,7 @@ fn w08_sync_view(bp: &BigPicture, ui: &Ui, f: &Frame<'_>, model: &LibraryModel) 
     // Mirror the authoritative session view for this exact paint.
     view.ready = model.ready_only;
     view.shortcut_scope = model.shortcut_view.scope;
-    view.shortcut_alphabetical = model.shortcut_view.alphabetical;
+    view.shortcut_alphabetical = model.shortcut_view.sort == ShortcutSort::Alphabetical;
     if let Some(scope) = model.filter_scope { ui.data_mut(|d| d.insert_temp(scope_key, scope)); }
     w08_store_view(ui, view);
     Some(view)
@@ -1665,7 +1765,7 @@ fn w08_live_view(ui: &Ui, m: &LibraryModel) -> Option<W08View> {
             if m.filter_scope.is_some_and(|scope| scope.owner == view.owner) {
                 view.ready = m.ready_only;
                 view.shortcut_scope = m.shortcut_view.scope;
-                view.shortcut_alphabetical = m.shortcut_view.alphabetical;
+                view.shortcut_alphabetical = m.shortcut_view.sort == ShortcutSort::Alphabetical;
             }
             view
         })
@@ -1681,7 +1781,8 @@ fn w08_ready_action(reachable_game: bool, action: crate::builtin::library::MainA
 fn w08_project_shortcuts(items: &mut Vec<LibraryShortcutItem>, scope: ShortcutScope, alphabetical: bool) {
     // The existing W08 stable-source regression now exercises the actual
     // host projection, never a parallel implementation.
-    ShortcutView { scope, alphabetical }.project(items);
+    let sort = if alphabetical { ShortcutSort::Alphabetical } else { ShortcutSort::Library };
+    ShortcutView { scope, sort }.project(items);
 }
 
 /// Authoritative SteamOS Game Mode Library renderer invoked from `screens::library_tab()`.
@@ -2098,7 +2199,7 @@ fn draw_inner(
         let entry = gap16_installed_entry(bp, ui, &input, model);
         paint_recent_section_header(ui.painter(), filter_header_rect, high_contrast, s, entry);
     } else if model.active_tab == LibraryTab::NonSteam {
-        let order=if model.shortcut_view.alphabetical {t!("Alphabetical")} else {t!("Library order")};
+        let order=model.shortcut_view.sort.label();
         let status=if model.shortcut_view.active_count()>0 {format!("{order} · {}",model.shortcut_view.scope.label())} else {order.to_string()};
         paint_filter_header(ui.painter(),filter_header_rect,&status,model.shortcut_view.active_count()>0,s);
     } else if let Some(scope) = model.root_collection_sort_scope() {
@@ -4391,6 +4492,155 @@ fn library_import_action(
     }))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutHistoryFact {
+    Last(u64),
+    Unrecorded,
+    Unknown,
+    Importable,
+}
+
+impl ShortcutHistoryFact {
+    fn for_card(row: &LibraryShortcutItem, owner: Option<u64>, now: Option<u64>) -> Self {
+        use crate::bigpicture::shortcuts::NonSteamLaunchHistory as History;
+        if row.needs_import {
+            return Self::Importable;
+        }
+        if row.owner == 0 || owner != Some(row.owner) {
+            return Self::Unknown;
+        }
+        match row.history {
+            Some(History::LastLaunch(unix)) =>
+                recent_card_timestamp(Some(unix), now).map_or(Self::Unknown, Self::Last),
+            Some(History::Unrecorded) => Self::Unrecorded,
+            None => Self::Unknown,
+        }
+    }
+
+    fn sort_key(self) -> (u8, std::cmp::Reverse<u64>) {
+        let (rank, stamp) = match self {
+            Self::Last(unix) => (0, unix),
+            Self::Unrecorded => (1, 0),
+            Self::Unknown => (2, 0),
+            Self::Importable => (3, 0),
+        };
+        (rank, std::cmp::Reverse(stamp))
+    }
+
+    fn caption(self, today: Option<RecentCalendarDay>) -> Option<std::borrow::Cow<'static, str>> {
+        match self {
+            Self::Last(unix) => Some(format_recent_card_date(unix, today)),
+            Self::Unrecorded => Some(shortcut_unrecorded_label().into()),
+            Self::Unknown => Some(t!("Unknown").into()),
+            Self::Importable => None,
+        }
+    }
+}
+
+fn shortcut_unrecorded_label() -> &'static str {
+    use i18n::Lang::*;
+    // Absence of a local observation does NOT prove that this app never ran.
+    match i18n::language() {
+        English => "No local history",
+        SimplifiedChinese => "本机无记录",
+        Russian => "Нет локальной истории",
+        French => "Aucun historique local",
+        Spanish => "Sin historial local",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutHistoryGroup {
+    Played(gap15::Section),
+    Unrecorded,
+    Unknown,
+    Importable,
+}
+
+impl ShortcutHistoryGroup {
+    fn label(self) -> String {
+        match self {
+            Self::Played(section) => gap15::heading(section).unwrap_or_else(|| t!("Last played date|library-sort").into()).into_owned(),
+            Self::Unrecorded => shortcut_unrecorded_label().into(),
+            Self::Unknown => t!("Unknown").into(),
+            Self::Importable => t!("Available to import").into(),
+        }
+    }
+}
+
+fn shortcut_year_month(unix: u64) -> Option<(i32, u8)> {
+    if let Some(day) = local_recent_day(unix) {
+        return Some((day.year, day.month));
+    }
+    // Same absolute-calendar fallback as the date caption on non-Linux hosts.
+    let (year, month, _) = ui::calendar_date(unix);
+    Some((i32::try_from(year).ok()?, u8::try_from(month).ok()?))
+}
+
+struct ShortcutTile {
+    source: usize,
+    col: usize,
+    top: f32,
+    fact: ShortcutHistoryFact,
+}
+
+struct ShortcutGridPlan {
+    tiles: Vec<ShortcutTile>,
+    headings: Vec<(ShortcutHistoryGroup, f32)>,
+    height: f32,
+}
+
+fn shortcut_grid_plan(
+    shortcuts: &[LibraryShortcutItem], sort: ShortcutSort, owner: Option<u64>, now: Option<u64>,
+    cols: usize, row_h: f32, header_h: f32,
+) -> ShortcutGridPlan {
+    let group = |fact| match fact {
+        ShortcutHistoryFact::Last(unix) => ShortcutHistoryGroup::Played(gap15::dated_bucket(
+            shortcut_year_month(unix), now.and_then(shortcut_year_month), gap15::Section::Recent,
+        )),
+        ShortcutHistoryFact::Unrecorded => ShortcutHistoryGroup::Unrecorded,
+        ShortcutHistoryFact::Unknown => ShortcutHistoryGroup::Unknown,
+        ShortcutHistoryFact::Importable => ShortcutHistoryGroup::Importable,
+    };
+    let mut ordered: Vec<_> = shortcuts.iter().enumerate()
+        .map(|(i, row)| (i, ShortcutHistoryFact::for_card(row, owner, now))).collect();
+    // Stable ties retain library order. Other sort modes keep the host's order.
+    if sort == ShortcutSort::Recent {
+        ordered.sort_by_key(|(_, fact)| fact.sort_key());
+    }
+    let mut previous = None;
+    let mut col = 0;
+    let mut top = 0.0;
+    let mut headings = Vec::new();
+    let mut tiles = Vec::with_capacity(ordered.len());
+    for (source, fact) in ordered {
+        if sort == ShortcutSort::Recent {
+            let next = group(fact);
+            if previous != Some(next) {
+                if col != 0 { top += row_h; col = 0; }
+                headings.push((next, top));
+                top += header_h;
+                previous = Some(next);
+            }
+        }
+        tiles.push(ShortcutTile { source, col, top, fact });
+        col += 1;
+        if col == cols {
+            col = 0;
+            top += row_h;
+        }
+    }
+    ShortcutGridPlan { tiles, headings, height: if col == 0 { top } else { top + row_h } }
+}
+
+#[derive(Clone, Copy)]
+struct ShortcutGridAnchor {
+    scope: FilterScope,
+    revision: u64,
+    id: Id,
+    content_top: f32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_non_steam_grid(
     bp: &mut BigPicture,
@@ -4458,19 +4708,61 @@ fn draw_non_steam_grid(
     let gap = metrics.gap;
     let card_w = metrics.card_w;
     let card_h = metrics.card_h;
-    let footer_h = 74.0 * s;
+    let owner = model.filter_scope.map(|scope| scope.owner).filter(|&owner| owner != 0);
+    let show_history = owner.is_some();
+    let meta_h = if show_history { 20.0 * s } else { 0.0 };
+    let footer_h = 74.0 * s + meta_h;
     let row_h = card_h + footer_h + gap;
+    let header_h = 42.0 * s;
+    let today = input.wall_unix.and_then(local_recent_day);
+    let plan = shortcut_grid_plan(&model.shortcuts, model.shortcut_view.sort, owner,
+        input.wall_unix, cols, row_h, header_h);
 
+    for &(group, offset) in &plan.headings {
+        let band = Rect::from_min_size(pos2(left, y + offset), vec2(width, header_h - 6.0 * s));
+        if band.intersect(body_clip).is_positive() {
+            paint_library_section_header(ui.painter(), band, &group.label(),
+                is_high_contrast_ctx(ui.ctx()), s, None);
+        }
+    }
     if !model.search_open {
-        bp.preferred = Some(model.shortcuts[0].focus_id);
+        bp.preferred = plan.tiles.first().map(|tile| model.shortcuts[tile.source].focus_id);
+    }
+
+    // Retain the current stable focus key through group/row changes. Do not
+    // write a scroll anchor while covered, changing owner, or manually scrolling.
+    if ui.is_enabled() && ui.is_visible() && !model.search_open && !bp.focus.by_pointer
+        && body_clip.is_positive()
+        && let (Some(scope), Some(id)) = (model.filter_scope, bp.focus.current)
+        && let Some(tile) = plan.tiles.iter().find(|tile| model.shortcuts[tile.source].focus_id == id)
+    {
+        let key = Id::unique(("bp-shortcut-grid-anchor", bp.in_game()));
+        let content_top = y + tile.top;
+        let sc = bp.scroller("page");
+        let old = ui.data_mut(|d| {
+            let old = d.get_temp::<ShortcutGridAnchor>(key);
+            d.insert_temp(key, ShortcutGridAnchor { scope, revision: model.shortcut_revision,
+                id, content_top: content_top + sc.pos - body_clip.top() });
+            old
+        });
+        let moved = old.is_some_and(|old| old.scope == scope && old.id == id
+            && (old.revision != model.shortcut_revision
+                || (old.content_top - (content_top + sc.pos - body_clip.top())).abs() > 0.5));
+        let manual = input.stick_scroll != 0.0 || (ui.rect_contains_pointer(input.view)
+            && ui.input(library_vertical_wheel_active));
+        if moved && !manual && (content_top < body_clip.top() || content_top + card_h > body_clip.bottom()) {
+            let start = content_top + sc.pos - body_clip.top();
+            sc.reveal(start, start + card_h, body_clip.height(), 0.0);
+            ui.ctx().request_repaint();
+        }
     }
 
     let mut visible_cards: Vec<(usize, Rect, Hit)> = Vec::new();
-    for (idx, sc) in model.shortcuts.iter().enumerate() {
-        let row = idx / cols;
-        let col = idx % cols;
-        let cell_x = left + col as f32 * (card_w + gap);
-        let cell_y = y + row as f32 * row_h;
+    for tile in &plan.tiles {
+        let idx = tile.source;
+        let sc = &model.shortcuts[idx];
+        let cell_x = left + tile.col as f32 * (card_w + gap);
+        let cell_y = y + tile.top;
         let cover_rect = Rect::from_min_size(pos2(cell_x, cell_y), vec2(card_w, card_h));
         let hit = bp.focus.item(ui, sc.focus_id, cover_rect, clip, Place::Page);
         if let Some(resp) = &hit.response {
@@ -4524,11 +4816,16 @@ fn draw_non_steam_grid(
                     SpPalette::HIGH_EMPHASIS,
                     card_w,
                 );
+                if show_history && let Some(caption) = tile.fact.caption(today) {
+                    paint::line(ui.painter(), pos2(cover_rect.left(), label_y + 19.0 * s),
+                        Align2::LEFT_TOP, caption.as_ref(), w::font(SpTypography::ACTIVITY_META * s),
+                        if is_high_contrast_ctx(ui.ctx()) { Color32::WHITE } else { Color32::from_rgb(174, 182, 194) }, card_w);
+                }
             }
 
             // Discovery never launches or changes covers before explicit import.
             if sc.needs_import { continue; }
-            let btn_y = label_y + 22.0 * s;
+            let btn_y = label_y + 22.0 * s + meta_h;
             let btn_h = paint::row_height(44.0, s).min(44.0 * s);
             if let Some(stop) = sc.stop {
                 let rect = Rect::from_min_size(pos2(cell_x, btn_y), vec2(card_w, btn_h));
@@ -4675,8 +4972,7 @@ fn draw_non_steam_grid(
     }
 
     activation.finish(ui);
-    let rows = model.shortcuts.len().div_ceil(cols);
-    (y + rows as f32 * row_h, action)
+    (y + plan.height, action)
 }
 
 // ---------- Empty State ----------
@@ -5800,7 +6096,7 @@ fn w11_drawer_cover_target_rejects_stale_foreign_or_duplicate_key() {
     };
     let row = LibraryShortcutItem {
         owner: 7, needs_import: false, import_source: None, index: 4, focus_id: key, name: "fixture".into(),
-        cover_path: None, has_custom_cover: false, stop: None,
+        cover_path: None, has_custom_cover: false, stop: None, history: None,
     };
     assert_eq!(w11_shortcut_cover_target(std::slice::from_ref(&row), view).map(|r| (r.owner, r.focus_id)), Some((7, key)));
     let reordered = LibraryShortcutItem { index: 19, ..row.clone() };
@@ -5910,8 +6206,8 @@ fn draw_shortcut_options(state: &mut LibraryFilterDrawerState, ui: &mut Ui, scre
     let sorting = state.view == LibraryOverlayView::Sort;
     let title = if sorting { t!("Sort by") } else { t!("Filters") };
     let mut rows: Vec<(String, Option<ShortcutView>)> = if sorting {
-        vec![(t!("Library order").into(), Some(ShortcutView { alphabetical: false, ..draft })),
-             (t!("Alphabetical").into(), Some(ShortcutView { alphabetical: true, ..draft }))]
+        [ShortcutSort::Library, ShortcutSort::Alphabetical, ShortcutSort::Recent].into_iter()
+            .map(|sort| (sort.label().into(), Some(ShortcutView { sort, ..draft }))).collect()
     } else {
         [ShortcutScope::All, ShortcutScope::Added, ShortcutScope::Importable].into_iter()
             .map(|scope| (scope.label(), Some(ShortcutView { scope, ..draft }))).collect()
@@ -6014,7 +6310,7 @@ pub(crate) fn draw_library_overlay(
             let view = w08_live_view(ui, model).filter(|view| view.owner == scope.owner)
                 .unwrap_or(W08View { owner: scope.owner, frame: ui.ctx().cumulative_frame_nr(),
                     tab: model.active_tab, ready: false, shortcut_scope: model.shortcut_view.scope,
-                    shortcut_alphabetical: model.shortcut_view.alphabetical, shortcut_opener: None });
+                    shortcut_alphabetical: model.shortcut_view.sort == ShortcutSort::Alphabetical, shortcut_opener: None });
             draw_w08_nonsteam(state, ui, screen, scale, model, view)
         } else {
             draw_shortcut_options(state, ui, screen, scale, model)
@@ -7695,22 +7991,105 @@ mod tests {
     }
 
     #[test]
+    fn w35_dynamic_save_snapshot_keeps_draft_and_rejects_stale_scope_or_view() {
+        let mut model = sample_model(LibraryTab::Installed);
+        let scope = FilterScope { owner: 7, visit: 3, epoch: 2 };
+        model.filter_scope = Some(scope);
+        model.can_manage_local_collections = true;
+        model.install_scope = InstallScope::All;
+        let view = W08View { owner: 7, frame: 9, tab: LibraryTab::Installed, ready: model.ready_only,
+            shortcut_scope: ShortcutScope::All, shortcut_alphabetical: false, shortcut_opener: None };
+        let mut drawer = LibraryFilterDrawerState::new(1.0);
+        drawer.bind_scope(scope);
+        let before = drawer.draft_for_live(&model, Some(view)).unwrap();
+        drawer.stage_filter(LibraryAction::ToggleCategory(2));
+        drawer.stage_filter(LibraryAction::SetFacetLanguage(Some("french".into())));
+        drawer.stage_filter(LibraryAction::SetPlayed(Some(false)));
+        let pending = drawer.draft_for_live(&model, Some(view)).unwrap();
+        let save = drawer.dynamic_save_draft(&model, Some(view), 9).unwrap();
+        assert_eq!(save.install_scope, InstallScope::InstalledLocal);
+        assert_eq!(save.gap16_facets, pending.gap16_facets, "unsupported choices go to host intact");
+        assert_eq!(drawer.draft_for_live(&model, Some(view)), Some(pending));
+        assert_eq!(FilterDraft::from_model(&model), before);
+        assert!(drawer.dynamic_save_draft(&model, Some(view), 10).is_none());
+        assert!(drawer.dynamic_save_draft(&model, Some(W08View { owner: 8, ..view }), 9).is_none());
+        let saved = drawer.dynamic_filter_return(scope).unwrap();
+        model.filter_scope = Some(FilterScope { visit: 4, epoch: 4, ..scope });
+        let mut restored = LibraryFilterDrawerState::restore_dynamic_filter(2.0, &model, &saved).unwrap();
+        assert_eq!(restored.draft_for_live(&model, Some(view)).unwrap().install_scope, InstallScope::All);
+        assert!(drawer.dynamic_filter_return(FilterScope { owner: 9, ..scope }).is_none());
+        model.filter_scope = Some(FilterScope { visit: 5, epoch: 6, ..scope });
+        assert!(LibraryFilterDrawerState::restore_dynamic_filter(2.0, &model, &saved).is_none());
+        assert!(drawer.dynamic_save_draft(&model, Some(view), 9).is_none());
+        model.filter_scope = Some(scope);
+        model.search_query = "filter title".into();
+        assert!(drawer.dynamic_save_draft(&model, Some(view), 9).is_none());
+        model.search_query.clear();
+        drawer.finish_filter(false);
+        assert!(drawer.dynamic_save_draft(&model, Some(view), 9).is_none());
+    }
+
+    #[test]
+    fn w35_nonsteam_history_distinguishes_same_owner_unrecorded_unknown_and_import() {
+        use crate::bigpicture::shortcuts::NonSteamLaunchHistory as H;
+        let mut row = sample_model(LibraryTab::NonSteam).shortcuts.remove(0);
+        row.history = Some(H::LastLaunch(100));
+        assert_eq!(ShortcutHistoryFact::for_card(&row, Some(7), Some(100)), ShortcutHistoryFact::Last(100));
+        assert_eq!(ShortcutHistoryFact::for_card(&row, Some(7), Some(99)), ShortcutHistoryFact::Unknown);
+        assert_eq!(ShortcutHistoryFact::for_card(&row, Some(9), Some(100)), ShortcutHistoryFact::Unknown);
+        assert_eq!(ShortcutHistoryFact::for_card(&row, Some(7), None), ShortcutHistoryFact::Unknown);
+        row.history = Some(H::LastLaunch(0));
+        assert_eq!(ShortcutHistoryFact::for_card(&row, Some(7), Some(100)), ShortcutHistoryFact::Unknown);
+        row.history = Some(H::Unrecorded);
+        assert_eq!(ShortcutHistoryFact::for_card(&row, Some(7), Some(100)), ShortcutHistoryFact::Unrecorded);
+        row.history = None;
+        assert_eq!(ShortcutHistoryFact::for_card(&row, Some(7), Some(100)), ShortcutHistoryFact::Unknown);
+        row.needs_import = true;
+        row.history = Some(H::LastLaunch(100));
+        assert_eq!(ShortcutHistoryFact::for_card(&row, Some(7), Some(100)), ShortcutHistoryFact::Importable);
+        assert!(ShortcutHistoryFact::Importable.caption(None).is_none());
+    }
+
+    #[test]
+    fn w35_nonsteam_history_recent_packs_stable_keys_and_keeps_other_orders() {
+        use crate::bigpicture::shortcuts::NonSteamLaunchHistory as H;
+        let template = sample_model(LibraryTab::NonSteam).shortcuts.remove(0);
+        let now = 1_790_000_000;
+        let items: Vec<_> = [None, Some(H::LastLaunch(now - 20)), Some(H::Unrecorded),
+            Some(H::LastLaunch(now - 10)), Some(H::LastLaunch(now - 10)), Some(H::LastLaunch(now))]
+            .into_iter().enumerate().map(|(index, history)| LibraryShortcutItem {
+                index, focus_id: Id::new(index), history, needs_import: index == 5, ..template.clone()
+            }).collect();
+        let make = |sort| shortcut_grid_plan(&items, sort, Some(7), Some(now), 2, 100.0, 40.0);
+        let recent = make(ShortcutSort::Recent);
+        let order = |grid: &ShortcutGridPlan| grid.tiles.iter().map(|tile| items[tile.source].focus_id).collect::<Vec<_>>();
+        assert_eq!(order(&recent), [3_usize, 4, 1, 2, 0, 5].map(Id::new));
+        assert_eq!(recent.headings.iter().map(|&(kind, _)| kind).collect::<Vec<_>>(),
+            [ShortcutHistoryGroup::Played(gap15::Section::Recent), ShortcutHistoryGroup::Unrecorded,
+             ShortcutHistoryGroup::Unknown, ShortcutHistoryGroup::Importable]);
+        assert_eq!(recent.tiles[3].col, 0);
+        assert_eq!(recent.height, 660.0);
+        assert_eq!(order(&make(ShortcutSort::Library)), [0_usize, 1, 2, 3, 4, 5].map(Id::new));
+        assert!(make(ShortcutSort::Alphabetical).headings.is_empty());
+    }
+
+    #[test]
     fn w19_nonsteam_projection_preserves_owner_key_and_source_index() {
         let item=|index,key,name:&str,needs_import:bool|LibraryShortcutItem{
             owner:7,index,focus_id:Id::new(key),name:name.into(),needs_import,
             import_source: needs_import.then(|| import_fixture_key(index, name)),
-            cover_path:None,has_custom_cover:false,stop:None
+            cover_path:None,has_custom_cover:false,stop:None,history:None
         };
         let base=vec![item(9,19,"Zulu",false),item(2,12,"Alpha",false),item(7,17,"Alpha",true)];
         let mut all=base.clone();
-        ShortcutView{scope:ShortcutScope::All,alphabetical:true}.project(&mut all);
+        ShortcutView{scope:ShortcutScope::All,sort:ShortcutSort::Alphabetical}.project(&mut all);
         assert_eq!(all.iter().map(|r|(r.owner,r.focus_id,r.index)).collect::<Vec<_>>(),
             [(7,Id::new(12),2),(7,Id::new(17),7),(7,Id::new(19),9)]);
         let mut added=base.clone();
-        ShortcutView{scope:ShortcutScope::Added,alphabetical:false}.project(&mut added);
+        ShortcutView{scope:ShortcutScope::Added,sort:ShortcutSort::Library}.project(&mut added);
         assert_eq!(added.iter().map(|r|r.focus_id).collect::<Vec<_>>(),[Id::new(19),Id::new(12)]);
         let mut available=base;
-        ShortcutView{scope:ShortcutScope::Importable,alphabetical:true}.project(&mut available);
+        ShortcutView{scope:ShortcutScope::Importable,sort:ShortcutSort::Alphabetical}.project(&mut available);
         assert_eq!(available.len(),1);assert_eq!(available[0].focus_id,Id::new(17));
         assert!(available[0].needs_import);
         assert_eq!(available[0].import_source, Some(import_fixture_key(7, "Alpha")));
@@ -8315,6 +8694,7 @@ mod tests {
             has_custom_cover: false,
             cover_path: None,
             stop: None,
+            history: None,
         };
         let baseline = vec![item(2, 12, "Zulu", false), item(9, 19, "alpha", true),
                             item(7, 17, "Beta", false)];
@@ -8417,6 +8797,7 @@ mod tests {
                 cover_path: Some("file:///tmp/retroarch.png".into()),
                 has_custom_cover: true,
                 stop: None,
+                history: None,
             }],
             can_manage_local_collections: true,
             remote_play_notice: None,
