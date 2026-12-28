@@ -5,6 +5,40 @@
 use model::{AppId, SteamId};
 use net::Connection;
 
+// Serialise mutations/reads to Steam's one queue on this transport.
+// Dropping a UI token doesn't undo a rebuild which was already submitted;
+// wait for that operation before the next same-transport read.
+#[derive(Clone,Default)]
+pub(crate) struct QueueReadLane(std::sync::Arc<QueueReadLaneInner>);
+#[derive(Default)]
+struct QueueReadLaneInner {
+    retired:std::sync::atomic::AtomicBool,
+    serial:tokio::sync::Mutex<()>,
+}
+impl QueueReadLane {
+    pub(crate) fn is_live(&self)->bool {
+        !self.0.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) fn retire(&mut self) {
+        self.0.retired.store(true,std::sync::atomic::Ordering::Release);
+        *self=Self::default();
+    }
+    pub(crate) async fn serial(&self)->tokio::sync::MutexGuard<'_,()> {
+        self.0.serial.lock().await
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w43_discovery_lane_retirement_does_not_revive_old_transport() {
+    let mut lane=QueueReadLane::default();
+    let old=lane.clone();
+    assert!(old.is_live());
+    lane.retire();
+    assert!(!old.is_live());
+    assert!(lane.is_live());
+}
+
 /// Shared admission for native scoped queue commands and their companion receipt.
 pub(crate) fn scoped_queue_current(owner:SteamId, epoch:u64, current_owner:SteamId, current_epoch:u64,
     online:bool, request:&std::sync::Weak<()>) -> bool {
