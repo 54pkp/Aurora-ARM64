@@ -6,6 +6,8 @@
 //! platform-independent so they compile and unit-test cleanly on both Linux
 //! ARM64 and Windows CI without touching live host audio daemons.
 
+pub(crate) mod mono;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]

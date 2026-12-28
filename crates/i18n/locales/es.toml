@@ -6889,3 +6889,33 @@
 "This preference is unavailable." = "Esta preferencia no está disponible."
 "Unavailable: no verified playable startup movie." = "No disponible: no hay ningún vídeo de inicio cuya reproducción esté confirmada."
 "Use up to 127 characters without control characters." = "Usa hasta 127 caracteres, sin caracteres de control."
+
+# W50: verified gyro and screen reader status
+"Gyro mapping saved; runtime output is not verified here." = "Se ha guardado la asignación del giroscopio; aquí no se ha verificado la salida en tiempo de ejecución."
+"Mouse mode requires an authorized native foreground game and relative pointer output." = "El modo ratón requiere un juego nativo autorizado en primer plano y salida de movimiento relativo del puntero."
+"Read public focused controls aloud." = "Leer en voz alta los controles públicos que tienen el foco."
+"Screen reader settings unavailable." = "Los ajustes del lector de pantalla no están disponibles."
+"Screen reader unavailable. Change a setting or disable it to retry." = "El lector de pantalla no está disponible. Cambia un ajuste o desactívalo para volver a intentarlo."
+
+"Mono Audio" = "Audio mono"
+"Combine all channels into one audio channel that plays on all speakers." = "Combina todos los canales en un solo canal de audio que se reproduce en todos los altavoces."
+"Reader Language" = "Idioma del lector de pantalla"
+
+# W50: screenshot and keyboard quick chat
+"Can't pause right now" = "No puedo pausar ahora"
+"Enable Trigger Click" = "Activar clic con los gatillos"
+"Game-only screenshot." = "Captura solo del juego."
+"Give me a few minutes" = "Dame unos minutos"
+"Hello!" = "¡Hola!"
+"Include Steam UI elements in screenshots" = "Incluir elementos de la interfaz de Steam en las capturas"
+"Invite me" = "Invítame"
+"Keyboard setting save could not be confirmed." = "No se ha podido confirmar que se guardó el ajuste del teclado."
+"Option {n}" = "Opción {n}"
+"Quick Chat" = "Chat rápido"
+"Quick Chat Options" = "Opciones de chat rápido"
+"Quick chat option was not saved. Try again." = "No se guardó la opción de chat rápido. Inténtalo de nuevo."
+"Quick chat options changed. Reopen to edit." = "Las opciones de chat rápido han cambiado. Vuelve a abrirlas para editarlas."
+"Quick chat options unavailable." = "Opciones de chat rápido no disponibles."
+"Trackpad Input" = "Entrada con panel táctil"
+"Use Left and Right Triggers to select highlighted keys under left and right cursors." = "Usa los gatillos izquierdo y derecho para seleccionar las teclas resaltadas bajo sus respectivos cursores."
+"Want to play?" = "¿Jugamos?"

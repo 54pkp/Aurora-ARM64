@@ -716,7 +716,7 @@ fn wifi_pressed_matches(pressed: Option<&WifiInventory>, id: Id, origin: &WifiOr
         .is_some_and(|i| &rows[i].1 == origin && !matches!(origin, WifiOrigin::Scan)))
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone)]
 struct WifiVisitInventory {
     scope: RadioSettingsVisit,
@@ -725,7 +725,7 @@ struct WifiVisitInventory {
     pressed_frame: Option<u64>,
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn wifi_inventory_key(ctx: &egui::Context) -> Id {
     Id::unique(("bp-wifi-visit-inventory", ctx.viewport_id()))
 }
@@ -783,10 +783,13 @@ fn reconcile_wifi_inventory(bp: &mut BigPicture, ctx: &egui::Context, scope: Rad
     ctx.data_mut(|d| d.insert_temp(key, WifiVisitInventory { scope, rows, pressed, pressed_frame }));
 }
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn wifi_pointer_target(ctx: &egui::Context, id: Id, origin: &WifiOrigin) -> bool {
-    !ctx.input(|i| i.pointer.primary_released()) || ctx.data(|d|
-        d.get_temp::<WifiVisitInventory>(wifi_inventory_key(ctx)))
+    if !ctx.input(|i| i.pointer.primary_released()) { return true; }
+    // The key getter reads viewport_id from the same Context. Do that
+    // before the data transaction, even though the lookup is read-only.
+    let key = wifi_inventory_key(ctx);
+    ctx.data(|d| d.get_temp::<WifiVisitInventory>(key))
         .is_some_and(|v| wifi_pressed_matches(v.pressed.as_ref(), id, origin))
 }
 
@@ -6884,6 +6887,64 @@ mod wave8_settings_tests {
         full.push(a);
         assert_eq!(origin.resolve(&[], &full), safe);
         assert_eq!(origin.profile_index(&full), None);
+    }
+
+    #[test]
+    fn w50_wifi_release_reads_actual_viewport_inventory_without_context_reentry() {
+        let ctx=egui::Context::default();
+        let ap=net_diag::WifiNetwork {
+            ssid:"synthetic".into(),bssid:"02:00:00:00:00:AA".into(),
+            security:net_diag::WifiSecurity::Wpa2,signal:None,band:Default::default(),
+            in_use:false,saved:false,saved_uuid:None,
+        };
+        let rows=wifi_inventory(std::slice::from_ref(&ap),&[]);
+        let id=rows[0].0;
+        let origin=rows[0].1.clone();
+        let replacement=net_diag::WifiNetwork {security:net_diag::WifiSecurity::Open,..ap.clone()};
+        let changed=WifiOrigin::ap(&replacement,std::slice::from_ref(&replacement));
+        let scope=RadioSettingsVisit {page_epoch:9,viewport:egui::ViewportId::ROOT,
+            owner:Some(41),login_epoch:7,online:true};
+        let pos=pos2(20.0,20.0);
+        let input=|pressed|egui::RawInput {
+            focused:true,events:vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton {
+                pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE
+            }],..Default::default()
+        };
+        // Non-release input retains the old controller/non-pointer behavior.
+        ctx.run_ui(input(true),|ui|{
+            let ctx=ui.ctx();
+            assert!(!ctx.input(|i|i.pointer.primary_released()));
+            assert!(wifi_pointer_target(ctx,id,&origin));
+            let key=wifi_inventory_key(ctx);
+            assert_eq!(key,Id::unique(("bp-wifi-visit-inventory",egui::ViewportId::ROOT)));
+            let frame=ctx.cumulative_frame_nr();
+            let snapshot=WifiVisitInventory{scope,rows:rows.clone(),pressed:Some(rows.clone()),
+                pressed_frame:Some(frame)};
+            ctx.data_mut(|d|d.insert_temp(key,snapshot));
+        }).textures_delta.clear();
+        ctx.run_ui(input(false),|ui|{
+            let ctx=ui.ctx();
+            assert!(ctx.input(|i|i.pointer.primary_released()));
+            // Invoke the real release path; the synthetic inventory contains
+            // no account files, scanning or backend calls.
+            let key=wifi_inventory_key(ctx);
+            assert!(wifi_pointer_target(ctx,id,&origin));
+            assert!(!wifi_pointer_target(ctx,id,&changed));
+            assert!(!wifi_pointer_target(ctx,Id::new("unrelated"),&origin));
+            assert!(!wifi_pointer_target(ctx,id,&WifiOrigin::Scan));
+            let mut ambiguous=rows.clone();
+            ambiguous.extend(rows.clone());
+            let frame=ctx.cumulative_frame_nr();
+            ctx.data_mut(|d|d.insert_temp(key,WifiVisitInventory {
+                scope,rows:rows.clone(),pressed:Some(ambiguous),pressed_frame:Some(frame)
+            }));
+            assert!(!wifi_pointer_target(ctx,id,&origin));
+            ctx.data_mut(|d|d.remove::<WifiVisitInventory>(key));
+            assert!(!wifi_pointer_target(ctx,id,&origin));
+        }).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(),|ui|{
+            assert!(wifi_pointer_target(ui.ctx(),id,&origin));
+        }).textures_delta.clear();
     }
 
     #[test]

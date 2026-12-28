@@ -2776,7 +2776,7 @@ impl QuickAccess {
         self.body_input_gate = QamBodyInputGate::default();
     }
 
-    fn active_focus(&self) -> &Focus {
+    pub(super) fn active_focus(&self) -> &Focus {
         if self.help_active {
             &self.help_state.focus
         } else {
@@ -3383,6 +3383,118 @@ impl QuickAccess {
 
 fn qa_id(key: &str) -> Id {
     Id::unique(("bp-qa", key))
+}
+
+// No arbitrary label, endpoint name, status text, game name, or plugin
+// caption enters these helpers. Values are typed render-model readbacks.
+fn reader_switch(label: &str, value: bool) -> String {
+    format!("{label}, {}", if value { t!("On") } else { t!("Off") })
+}
+
+fn reader_percent(label: &str, value: Option<u8>) -> Option<String> {
+    value.filter(|&v| v <= 100).map(|v| format!("{label}, {v}%"))
+}
+
+fn reader_quick_settings_label(
+    id: Id, model: &super::steam_ui::qam::quick_settings::QuickSettingsSectionsModel,
+) -> Option<String> {
+    if id == qa_id("brightness") {
+        return reader_percent(t!("Brightness"), model.brightness_pct);
+    }
+    if id == qa_id("volume") {
+        return model.volume_pct.filter(|&v| v <= 100).and_then(|v| {
+            if model.volume_muted {
+                Some(format!("{}, {}", t!("Volume"), t!("Muted")))
+            } else {
+                reader_percent(t!("Volume"), Some(v))
+            }
+        });
+    }
+    if id == qa_id("microphone") {
+        return reader_percent(t!("Microphone"), model.microphone_pct);
+    }
+    [
+        ("system-airplane", t!("Airplane mode"), model.airplane_mode),
+        ("system-wifi", t!("Wi-Fi"), model.wifi_enabled),
+        ("system-bluetooth", t!("Bluetooth"), model.bluetooth_enabled),
+        ("night-mode", t!("Night mode"), model.night_mode),
+        ("auto-scale-ui", t!("Automatically scale UI"), model.auto_scale_ui),
+    ].into_iter().find(|(key, _, _)| qa_id(key) == id)
+        .and_then(|(_, label, value)| value.map(|on| reader_switch(label, on)))
+}
+
+fn reader_perf_switch_label(id: Id, state: bool) -> Option<String> {
+    [
+        ("perf-profile-per-game", t!("Use per-game profile")),
+        ("perf-profile-fps-disabled", t!("Disable Frame Limit")),
+        ("perf-profile-half-rate-shading", t!("Half-rate shading")),
+        ("perf-manual-gpu", t!("Manual GPU clock")),
+        ("perf-profile-integer-filter", t!("Integer scaling filter")),
+        ("perf-cpu-scheduler-override", t!("Game CPU scheduler override")),
+        ("perf-cpu-lavd", t!("LAVD CPU scheduler")),
+    ].into_iter().find(|(key, _)| qa_id(key) == id).map(|(_, label)| reader_switch(label, state))
+}
+
+fn reader_perf_static_label(id: Id) -> Option<&'static str> {
+    // These production renderers have no typed value exported to this
+    // module. Speak their control name alone, never caption/value_text.
+    [
+        ("perf-profile-overlay", t!("Performance overlay level")),
+        ("perf-profile-tearing", t!("Allow tearing")),
+        ("perf-profile-scaling-mode", t!("Scaling mode")),
+        ("perf-profile-scaling", t!("Scaling filter")),
+        ("perf-gpu-mhz", t!("Manual GPU clock")),
+    ].into_iter().find(|(key, _)| qa_id(key) == id).map(|(_, label)| label)
+}
+
+fn reader_fps_label(id: Id, fps: u32) -> Option<String> {
+    (id == qa_id("perf-profile-fps-limit") && (24..=120).contains(&fps))
+        .then(|| format!("{}, {fps} FPS", t!("FPS limit")))
+}
+
+#[test]
+fn w50_reader_performance_whitelist_rejects_dynamic_or_unbounded_values() {
+    assert_eq!(reader_fps_label(qa_id("perf-profile-fps-limit"), 120), Some(format!("{}, 120 FPS", t!("FPS limit"))));
+    assert_eq!(reader_fps_label(qa_id("perf-profile-fps-limit"), 0), None);
+    assert_eq!(reader_fps_label(qa_id("perf-profile-fps-limit"), 121), None);
+    assert_eq!(reader_fps_label(qa_id("plugin-private"), 60), None);
+    assert_eq!(reader_perf_switch_label(qa_id("perf-profile-per-game"), true), Some(reader_switch(t!("Use per-game profile"), true)));
+    assert_eq!(reader_perf_switch_label(qa_id("friend-status"), true), None);
+    assert_eq!(reader_perf_static_label(qa_id("perf-profile-overlay")), Some(t!("Performance overlay level")));
+    assert_eq!(reader_perf_static_label(qa_id("perf-profile-scope")), None);
+    assert_eq!(reader_perf_static_label(qa_id("system-output")), None);
+}
+
+fn offer_qam_reader(rows: &DrawerRows<'_>, id: Id, label: &str) {
+    // Keep the callback scoped to Steam's own real control. The focus
+    // coordinator additionally checks the current top layer and opt-in.
+    if is_steam_skin(rows.ui.ctx()) {
+        super::menu::offer_presented_reader(rows.ui, rows.focus, rows.active, rows.clip, id, label);
+    }
+}
+
+#[test]
+fn w50_reader_quick_settings_only_typed_public_values() {
+    let mut model = super::steam_ui::qam::quick_settings::QuickSettingsSectionsModel {
+        brightness_pct: Some(54), can_set_brightness: true,
+        volume_pct: Some(17), volume_muted: false, can_set_volume: true,
+        microphone_pct: Some(75), airplane_mode: Some(false), wifi_enabled: Some(true),
+        bluetooth_enabled: None, night_mode: Some(false), auto_scale_ui: Some(true),
+    };
+    assert_eq!(reader_quick_settings_label(qa_id("brightness"), &model), Some(format!("{}, 54%", t!("Brightness"))));
+    assert_eq!(reader_quick_settings_label(qa_id("system-wifi"), &model), Some(reader_switch(t!("Wi-Fi"), true)));
+    assert_eq!(reader_quick_settings_label(qa_id("system-bluetooth"), &model), None);
+    assert_eq!(reader_quick_settings_label(qa_id("system-output"), &model), None);
+    assert_eq!(reader_quick_settings_label(qa_id("chat-private"), &model), None);
+    assert_eq!(reader_quick_settings_label(qa_id("plugin-arbitrary-label"), &model), None);
+    model.microphone_pct = None;
+    model.volume_muted = true;
+    model.brightness_pct = Some(255);
+    assert_eq!(reader_quick_settings_label(qa_id("microphone"), &model), None);
+    assert_eq!(reader_quick_settings_label(qa_id("brightness"), &model), None);
+    assert_eq!(reader_quick_settings_label(qa_id("volume"), &model), Some(format!("{}, {}", t!("Volume"), t!("Muted"))));
+    model.volume_pct = None;
+    assert_eq!(reader_quick_settings_label(qa_id("volume"), &model), None);
 }
 
 fn qa_tab_id(tab: Section) -> Id {
@@ -5121,6 +5233,11 @@ fn show_with_geometry(
                 } else {
                     performance_rows(&mut rows, bp, f, step, steam_skin, &palette)
                 };
+                if steam_skin && let Some(id) = rows.focus.current
+                    && let Some(label) = reader_perf_static_label(id)
+                {
+                    offer_qam_reader(&rows, id, label);
+                }
                 if steam_skin
                     && let Some((id, rect)) = end_qam_perf_edits(rows.ui.ctx())
                 {
@@ -5964,6 +6081,13 @@ fn draw_steam_header_and_rail_calibrated(
             && rect.intersect(clip).is_positive()
             && focus.controller_press_on(id);
         let hit = focus.item(ui, id, rect, clip, Place::Bar);
+        if active && hit.focused && ui.is_enabled() && ui.is_visible() && !ui.ctx().will_discard()
+            && clip.contains_rect(rect) && p.clip_rect().contains_rect(rect)
+            && matches!(tab, SteamRailTab::Notifications | SteamRailTab::Friends | SteamRailTab::Settings
+                | SteamRailTab::Performance | SteamRailTab::Media | SteamRailTab::Help)
+        {
+            crate::bigpicture::focus::offer_reader_label(ui.ctx(), id, true, tab.title());
+        }
         if let Some(response) = hit.response {
             response.on_hover_text(tab.title());
         }
@@ -6565,6 +6689,11 @@ fn qam_perf_fps_edit<T>(
     use egui::{Event, Key, PointerButton};
     let ctx = rows.ui.ctx();
     let discard = ctx.will_discard();
+    // Paired FPS has just painted the typed selected limit, before an input
+    // can mutate it. Ignore the separate observed-Hz caption and all errors.
+    if focused && !discard && let Some(label) = reader_fps_label(paint.item, paint.selected) {
+        offer_qam_reader(rows, paint.item, &label);
+    }
     let (pointer_down, pointer_up, raw_release, horizontal_held, fresh_key, repeated_key) = rows.ui.input(|i| {
         let horizontal = |key| matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::A | Key::D);
         let held = [Key::ArrowLeft, Key::ArrowRight, Key::A, Key::D].into_iter().any(|key| i.key_down(key));
@@ -6804,6 +6933,13 @@ fn quick_settings_navigation(rows: &mut DrawerRows<'_>, target: QuickSettingsNav
     } else {
         qa_button(rows, qa_id(key), icon, label, icons::CARET_RIGHT, false)
     };
+    if is_steam_skin(rows.ui.ctx()) {
+        let spoken = match target {
+            QuickSettingsNavigation::OpenControllerSettings => t!("Controller settings"),
+            QuickSettingsNavigation::OpenGeneralSettings => t!("Settings"),
+        };
+        offer_qam_reader(rows, qa_id(key), spoken);
+    }
     confirmed.then_some(destination)
 }
 
@@ -7215,6 +7351,9 @@ fn qa_toggle(
         rows.button_text(rect, icon, label, toggle_value(on), rows.theme.text);
         (rect, hit)
     };
+    if hit.focused && let Some(label) = reader_perf_switch_label(item, on) {
+        offer_qam_reader(rows, item, &label);
+    }
     let delta = qa_value_step(rows, step, item, rect, &hit);
     let next = match delta {
         0 => return None,
@@ -8731,7 +8870,13 @@ fn render_do_not_disturb(
     shared: &crate::builtin::settings::SharedFlags,
 ) -> bool {
     if is_steam_skin(rows.ui.ctx()) {
-        return super::steam_ui::qam::render_do_not_disturb(rows, shared);
+        let before = shared.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb;
+        let changed = super::steam_ui::qam::render_do_not_disturb(rows, shared);
+        let after = shared.lock().unwrap_or_else(|e| e.into_inner()).do_not_disturb;
+        if !changed && before == after {
+            offer_qam_reader(rows, qa_id("quick-dnd"), &reader_switch(t!("Do Not Disturb"), before));
+        }
+        return changed;
     }
 
     // Preserve the AuroraDefault renderer, control ID and shared preference.
@@ -9419,6 +9564,13 @@ fn steam_quick_settings_rows(
         drag,
     );
     rows.y = end_y;
+    // The authoritative model above is the one actually painted. Require
+    // that registration, not a reconstructed row or provider/plug-in text.
+    if let Some(id) = rows.focus.current
+        && let Some(label) = reader_quick_settings_label(id, &model)
+    {
+        super::menu::offer_presented_reader(rows.ui, rows.focus, rows.active, viewport, id, &label);
+    }
     if !night_hdr && let Some(note) = night_runtime_note {
         rows.note(&note);
     }

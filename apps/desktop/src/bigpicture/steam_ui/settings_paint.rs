@@ -64,7 +64,10 @@ pub(crate) fn publish_settings_text_preview(ctx: &egui::Context, pct: Option<u8>
 
 pub(crate) fn settings_text_scale_pct(ctx: &egui::Context) -> u8 {
     let stamp = SettingsPaintPass::current(ctx);
-    ctx.data(|d| d.get_temp::<(SettingsPaintPass, u8)>(settings_text_preview_id(ctx)))
+    // Resolving this viewport-dependent key re-enters Context::read.
+    // Capture it before the data read; do not hold nested Context locks.
+    let id = settings_text_preview_id(ctx);
+    ctx.data(|d| d.get_temp::<(SettingsPaintPass, u8)>(id))
         .filter(|(at, _)| *at == stamp)
         .map_or_else(|| native_text_scale_pct(ctx), |(_, pct)| pct)
 }
@@ -103,6 +106,37 @@ mod w19_settings_scale_tests {
             publish_settings_scale_readback(ctx, Some((100, 1.0, 1.0, false)));
             publish_settings_scale_readback(ctx, None);
             assert_eq!(settings_scale_readback(ctx), None);
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn w50_settings_text_preview_lookup_uses_live_pass_and_clear_without_nested_lock() {
+        let ctx = egui::Context::default();
+        let mut passes = 0;
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() == 0 {
+                publish_native_text_scale(ctx, 125);
+                // Real getter with a missing key and the saved-value fallback.
+                assert_eq!(settings_text_scale_pct(ctx),125);
+                publish_settings_text_preview(ctx,Some(150));
+                assert_eq!(settings_text_scale_pct(ctx),150);
+                assert_eq!(native_text_scale_pct(ctx),125);
+                ctx.request_discard("discard text preview paint pass");
+            } else {
+                // The same viewport's discarded pass cannot leak its draft.
+                assert_eq!(settings_text_scale_pct(ctx),125);
+                publish_settings_text_preview(ctx,Some(110));
+                assert_eq!(settings_text_scale_pct(ctx),110);
+                publish_settings_text_preview(ctx,None);
+                assert_eq!(settings_text_scale_pct(ctx),125);
+                assert_eq!(native_text_scale_pct(ctx),125);
+            }
+            passes += 1;
+        }).textures_delta.clear();
+        assert_eq!(passes,2);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert_eq!(settings_text_scale_pct(ui.ctx()),125);
         }).textures_delta.clear();
     }
 

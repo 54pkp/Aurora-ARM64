@@ -7006,3 +7006,33 @@
 "This preference is unavailable." = "Эта настройка недоступна."
 "Unavailable: no verified playable startup movie." = "Недоступно: нет заставок запуска с подтверждённой возможностью воспроизведения."
 "Use up to 127 characters without control characters." = "Используйте до 127 символов без управляющих символов."
+
+# W50: verified gyro and screen reader status
+"Gyro mapping saved; runtime output is not verified here." = "Назначение гироскопа сохранено. Фактический вывод здесь не проверен."
+"Mouse mode requires an authorized native foreground game and relative pointer output." = "Для режима мыши требуется разрешённая нативная игра на переднем плане и вывод относительных перемещений указателя."
+"Read public focused controls aloud." = "Озвучивать общедоступные элементы управления в фокусе."
+"Screen reader settings unavailable." = "Настройки экранного диктора недоступны."
+"Screen reader unavailable. Change a setting or disable it to retry." = "Экранный диктор недоступен. Измените настройку или отключите его, чтобы повторить попытку."
+
+"Mono Audio" = "Монофонический звук"
+"Combine all channels into one audio channel that plays on all speakers." = "Объединить все каналы в один звуковой канал, воспроизводимый через все динамики."
+"Reader Language" = "Язык экранного диктора"
+
+# W50: screenshot and keyboard quick chat
+"Can't pause right now" = "Сейчас не могу поставить игру на паузу"
+"Enable Trigger Click" = "Разрешить нажатие триггерами"
+"Game-only screenshot." = "Скриншот только игрового изображения."
+"Give me a few minutes" = "Дай мне несколько минут"
+"Hello!" = "Привет!"
+"Include Steam UI elements in screenshots" = "Включать элементы интерфейса Steam в скриншоты"
+"Invite me" = "Пригласи меня"
+"Keyboard setting save could not be confirmed." = "Не удалось подтвердить сохранение настройки клавиатуры."
+"Option {n}" = "Вариант {n}"
+"Quick Chat" = "Быстрые сообщения"
+"Quick Chat Options" = "Настройки быстрых сообщений"
+"Quick chat option was not saved. Try again." = "Не удалось сохранить параметр быстрого сообщения. Повторите попытку."
+"Quick chat options changed. Reopen to edit." = "Настройки быстрых сообщений изменились. Снова откройте их для редактирования."
+"Quick chat options unavailable." = "Настройки быстрых сообщений недоступны."
+"Trackpad Input" = "Ввод с трекпада"
+"Use Left and Right Triggers to select highlighted keys under left and right cursors." = "Нажимайте левый и правый триггеры, чтобы выбирать подсвеченные клавиши под соответствующими курсорами."
+"Want to play?" = "Сыграем?"

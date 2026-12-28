@@ -4,6 +4,9 @@
 use egui::{Color32, CornerRadius, Id, Rect, Sense, Stroke, StrokeKind, Ui};
 use ui::Theme;
 
+pub(super) mod reader;
+pub(crate) use reader::offer_reader_label;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dir {
     Up,
@@ -29,6 +32,28 @@ struct Item {
     pointer_rect: Option<Rect>,
 }
 
+// Speech is stricter than logical D-pad focus: no clipped, disabled,
+// duplicate or merely revealed row may be published.
+fn reader_visible_registered(items: &[Item], id: Id) -> bool {
+    let mut matching = items.iter().filter(|item| item.id == id);
+    let Some(item) = matching.next() else { return false };
+    matching.next().is_none() && item.pointer_rect == Some(item.rect)
+}
+
+#[test]
+fn w50_reader_requires_unique_complete_visible_registration() {
+    let id = Id::new("reader-fixture-focus");
+    let rect = Rect::from_min_size(egui::pos2(2.0, 3.0), egui::vec2(30.0, 20.0));
+    let item = Item { id, rect, place: Place::Page, pointer_rect: Some(rect) };
+    assert!(reader_visible_registered(&[item], id));
+    assert!(!reader_visible_registered(&[item, item], id));
+    assert!(!reader_visible_registered(&[], id));
+    assert!(!reader_visible_registered(&[item], Id::new("other")));
+    assert!(!reader_visible_registered(&[Item { pointer_rect: None, ..item }], id));
+    let clipped = Rect::from_min_max(rect.min, rect.center());
+    assert!(!reader_visible_registered(&[Item { pointer_rect: Some(clipped), ..item }], id));
+}
+
 pub struct Focus {
     pub current: Option<Id>,
     /// The focus got where it is by the mouse pointing at it (not keys, a
@@ -42,6 +67,7 @@ pub struct Focus {
     last_steppable: Vec<Id>,
     press: bool,
     input_frame: Option<(u64, egui::ViewportId, u64)>,
+    reader_pass: Option<(u64, egui::ViewportId, u64)>,
     activation_claimed: bool,
     pointer_return_fence: bool,
     pointer_moved: bool,
@@ -109,6 +135,7 @@ impl Default for Focus {
             last_steppable: Vec::new(),
             press: false,
             input_frame: None,
+            reader_pass: None,
             activation_claimed: false,
             pointer_return_fence: false,
             pointer_moved: false,
@@ -207,6 +234,7 @@ impl Focus {
         let frame = ctx.cumulative_frame_nr();
         let owner = input_context_id(ctx);
         let viewport = ctx.viewport_id();
+        self.reader_pass = Some((owner, viewport, ctx.cumulative_pass_nr()));
         let changed_scope = self.input_frame.is_some_and(|(old, view, _)|
             old != owner || view != viewport);
         // A different surface may reuse the logical opener, but not old hit
@@ -368,6 +396,7 @@ impl Focus {
     /// Freeze focus state while an overlay drawer owns input: clears transient
     /// input and the current frame's item buffer without discarding `current` or `last`.
     pub fn pause_frame(&mut self) {
+        self.reader_pass = None;
         // Only the transition from an active pass may publish its geometry.
         // A disabled background is still painted on successive overlay frames;
         // its partial registrations must never replace the last active history.
@@ -539,6 +568,8 @@ impl Focus {
         if focused && !self.paused {
             self.ring_target = Some((id, rect, 0.0, None));
         }
+        reader::offer_accessibility(ui.ctx(), id, focused && !self.paused && visible_hit
+            && visible == rect && ui.is_visible() && ui.is_enabled());
         Hit { focused, activated, glow, response }
     }
 
@@ -742,6 +773,16 @@ impl Focus {
     pub fn focused(&self) -> Option<(Rect, Place)> {
         let c = self.current?;
         self.items.iter().find(|i| i.id == c).map(|i| (i.rect, i.place))
+    }
+
+    /// The final focus must be registered in this actual paint pass and
+    /// fully inside its enabled visible clip. Repeated IDs are ambiguous.
+    pub(super) fn reader_visible_focus(&self, ctx: &egui::Context) -> Option<Id> {
+        if self.paused || self.reader_pass != Some((input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_pass_nr())) {
+            return None;
+        }
+        let id = self.current?;
+        reader_visible_registered(&self.items, id).then_some(id)
     }
 
     /// Paint the ring around the current visual bounds, clipped to its region.
