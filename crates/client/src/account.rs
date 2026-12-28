@@ -187,6 +187,11 @@ async fn preferred_lenders(conn: &Connection, family_id: u64) -> Vec<(u32, Steam
 
 /// Choose whose copy of `app_id` you play (Steam's "Change Preferred Copy").
 pub async fn set_preferred_lender(conn: &Connection, family_id: u64, app_id: u32, lender: SteamId) -> Result<(), String> {
+    let owner = conn.steam_id();
+    let same_connection = || owner != 0 && conn.steam_id() == owner && conn.is_logged_on() && !conn.is_closed();
+    if !same_connection() || family_id == 0 || app_id == 0 || lender == 0 {
+        return Err("Preferred copy request lacks a live family target".into());
+    }
     let _: CFamilyGroupsSetPreferredLenderResponse = conn
         .call(
             "FamilyGroups.SetPreferredLender#1",
@@ -194,7 +199,40 @@ pub async fn set_preferred_lender(conn: &Connection, family_id: u64, app_id: u32
         )
         .await
         .map_err(|e| e.to_string())?;
+    // A successful mutation response is an acknowledgment, not the actual
+    // preference. Re-read the same family on the same authenticated connection.
+    // Never replay a write if this bounded read fails or returns a different value.
+    if !same_connection() {
+        return Err("Could not verify the preferred copy after the connection changed".into());
+    }
+    let live: CFamilyGroupsGetPreferredLendersResponse = conn
+        .call(
+            "FamilyGroups.GetPreferredLenders#1",
+            &CFamilyGroupsGetPreferredLendersRequest { family_groupid: Some(family_id) },
+        )
+        .await
+        .map_err(|_| "Could not verify the preferred copy".to_owned())?;
+    let matching = live.members.iter().flat_map(|member| {
+        member.preferred_appids.iter().filter(move |&&id| id == app_id).map(move |_| member.steamid())
+    });
+    if !same_connection() || !exact_lender_readback(matching, lender) {
+        return Err("Could not verify the selected preferred copy".into());
+    }
     Ok(())
+}
+
+fn exact_lender_readback(mut rows: impl Iterator<Item = SteamId>, lender: SteamId) -> bool {
+    lender != 0 && rows.next() == Some(lender) && rows.next().is_none()
+}
+
+#[cfg(test)]
+#[test]
+fn w14_preferred_copy_requires_a_unique_exact_readback() {
+    assert!(exact_lender_readback([8].into_iter(), 8));
+    for rows in [vec![], vec![7], vec![8, 8], vec![8, 0], vec![0, 8]] {
+        assert!(!exact_lender_readback(rows.into_iter(), 8));
+    }
+    assert!(!exact_lender_readback([0].into_iter(), 0));
 }
 
 /// Validate and trim a Steam Family name before sending it to Steam.

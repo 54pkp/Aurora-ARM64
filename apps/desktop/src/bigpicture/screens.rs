@@ -5,6 +5,8 @@
 mod broadcasts;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(crate) mod community_news;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) mod hub_reader;
 pub(super) mod library_search;
 mod library_search_entry;
 mod friends_voice;
@@ -1604,18 +1606,11 @@ fn cached_game_notes(ui: &Ui, steam_id: u64, app_id: AppId) -> std::sync::Arc<lo
     notes
 }
 
-fn toggle_favorite_with_feedback(bp: &mut BigPicture, f: &mut Frame, id: AppId, was_fav: bool) {
+fn toggle_favorite_with_feedback(bp: &mut BigPicture, f: &mut Frame, id: AppId, _was_fav: bool) {
+    // The supplied writer has not returned an owner/request-scoped receipt
+    // here. Refresh the projection, but no success toast, sound or Undo.
     with_library(f.app, f.actions, |lib, cx| lib.toggle_favorite(cx, id));
     bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
-    let policy = super::nav_sound::PlaybackPolicy {
-        ui_nav_sounds: f.app.prefs.ui_nav_sounds,
-        do_not_disturb: f.app.prefs.do_not_disturb,
-        system_muted: bp.sys_status.volume_muted,
-        volume_percent: bp.sys_status.volume_percent,
-    };
-    super::nav_sound::play_with_policy(super::nav_sound::Cue::Confirm, policy);
-    let msg = if was_fav { t!("Removed from Favorites") } else { t!("Added to Favorites") };
-    f.actions.push(extensions::Action::Toast(msg.into()));
 }
 
 /// Recently played games merged across account history and local installs, newest first.
@@ -1786,7 +1781,7 @@ fn home_news_inputs(
             Some(folder_rows(f.app).get(i)?.app_id)
         });
     let ids: Vec<_> = first.into_iter().chain(recent.iter().map(|g| g.0).filter(|id| Some(*id) != first)).collect();
-    let (posts, loading) = with_library(f.app, f.actions, |lib, _| lib.whats_new_posts(&ids)).unwrap_or_default();
+    let (posts, loading) = with_library(f.app, f.actions, |lib, _| lib.home_whats_new_posts(&ids)).unwrap_or_default();
     HomeNewsInputs { enabled, loading, posts }
 }
 
@@ -2234,7 +2229,7 @@ fn build_home_model(
     let online_friends_count = friends.len();
 
     // Tab 3: Play Next (owned unplayed/installed) + Steam Store recommendations.
-    let owned_for_play_next: Vec<(AppId, u32, bool)> = f
+    let owned_for_play_next: Vec<(AppId, Option<u32>, Option<bool>)> = f
         .app
         .state
         .apps
@@ -2256,14 +2251,14 @@ fn build_home_model(
                         && playing != Some(a.app_id)
                 })
                 .map(|a| {
-                    let mins = history_map.get(&a.app_id).copied().unwrap_or(0);
-                    let is_inst = installed.is_some_and(|rows| rows.contains_key(&a.app_id));
+                    let mins = history_map.get(&a.app_id).copied();
+                    let is_inst = installed.map(|rows| rows.contains_key(&a.app_id));
                     (a.app_id, mins, is_inst)
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let play_next = client::store_recs::build_play_next_candidates(&owned_for_play_next, 8);
+    let play_next = client::store_recs::build_play_next_candidates_scoped(&owned_for_play_next, 8);
     let mut recommended: Vec<HomeRecommendedCard> = Vec::with_capacity(16);
     for cand in play_next {
         let aid = cand.app_id;
@@ -2273,11 +2268,10 @@ fn build_home_model(
             .app_name(aid)
             .map(String::from)
             .unwrap_or_else(|| format!("App {aid}"));
-        let is_inst = installed.is_some_and(|rows| rows.contains_key(&aid));
-        let subtitle = if is_inst {
-            t!("Installed").to_string()
-        } else {
-            t!("Not installed").to_string()
+        let subtitle = match installed.map(|rows| rows.contains_key(&aid)) {
+            Some(true) => t!("Installed").to_owned(),
+            Some(false) => t!("Not installed").to_owned(),
+            None => String::new(),
         };
         recommended.push(HomeRecommendedCard {
             app_id: aid,
@@ -2738,7 +2732,7 @@ fn whats_new(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, first
     let s = f.s;
     let mut ids: Vec<AppId> = first.into_iter().collect();
     ids.extend(recent.iter().map(|g| g.0).filter(|id| Some(*id) != first));
-    let (posts, loading) = with_library(f.app, f.actions, |lib, _| lib.whats_new_posts(&ids)).unwrap_or_default();
+    let (posts, loading) = with_library(f.app, f.actions, |lib, _| lib.home_whats_new_posts(&ids)).unwrap_or_default();
     if posts.is_empty() && (!loading || ids.is_empty()) {
         return;
     }
@@ -4324,6 +4318,17 @@ pub(crate) fn apply_library_action(
     action: super::steam_ui::library::LibraryAction,
 ) {
     use super::steam_ui::library::{DeckFilter, LibraryAction};
+    if !super::steam_ui::library::uses_steam_facets(bp.steam_library_tab)
+        && matches!(&action, LibraryAction::ScopedFilter{..} | LibraryAction::ToggleFilterDrawer
+            | LibraryAction::OpenSort | LibraryAction::LibraryOptions
+            | LibraryAction::SetSort(_) | LibraryAction::SetSteamOsFilter(_)
+            | LibraryAction::ToggleDeckFilter(_) | LibraryAction::ToggleCategory(_)
+            | LibraryAction::SetFacetLanguage(_) | LibraryAction::SetPlayed(_)
+            | LibraryAction::ToggleControllerFull | LibraryAction::SetInstallScope(_)
+            | LibraryAction::ToggleTag(_) | LibraryAction::ClearFilters)
+    {
+        return;
+    }
 
     let action=match action {
         LibraryAction::ScopedFilter{scope,change}=>{
@@ -5797,8 +5802,8 @@ pub(crate) fn apply_game_detail_action(
             }
         }
         GameDetailAction::StopRunning => {
-            if !soundtrack && f.app.state.playing == Some(id) {
-                f.app.client.send(Command::StopGame { app_id: id });
+            if !soundtrack && !super::menu::open_detail_stop(bp, ui, f, id) {
+                f.actions.push(Action::Toast(t!("Unavailable").into()));
             }
         }
         GameDetailAction::OpenController => {
@@ -5872,10 +5877,7 @@ pub(crate) fn apply_game_detail_action(
                     bp.open(Page::Workshop(f.app.state.steam_id, id, None), f.now);
                     return;
                 }
-                crate::links::open_page(
-                    ui.ctx(),
-                    &format!("https://steamcommunity.com/app/{id}/workshop/"),
-                );
+                f.actions.push(Action::Toast(t!("Unavailable").into()));
             }
         }
         GameDetailAction::OpenCommunityNews => {
@@ -5890,35 +5892,29 @@ pub(crate) fn apply_game_detail_action(
                     );
                     return;
                 }
-                crate::links::open_page(
-                    ui.ctx(),
-                    &format!("https://store.steampowered.com/news/app/{id}"),
-                );
+                f.actions.push(Action::Toast(t!("Unavailable").into()));
             }
         }
         GameDetailAction::OpenNewsPost(idx) => {
             open_news_from_intent(bp, ui, f, id, idx, detail_news_intent_id());
         }
         GameDetailAction::OpenCommunityHub => {
-            if id != 0 {
-                crate::links::open_page(ui.ctx(), &format!("https://steamcommunity.com/app/{id}"));
-            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !soundtrack && id != 0 { hub_reader::open(bp, f, id, hub_reader::Target::Hub); }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if id != 0 { f.actions.push(Action::Toast(t!("Unavailable").into())); }
         }
         GameDetailAction::OpenGuides => {
-            if id != 0 {
-                crate::links::open_page(
-                    ui.ctx(),
-                    &format!("https://steamcommunity.com/app/{id}/guides/"),
-                );
-            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !soundtrack && id != 0 { hub_reader::open(bp, f, id, hub_reader::Target::Guides); }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if id != 0 { f.actions.push(Action::Toast(t!("Unavailable").into())); }
         }
         GameDetailAction::OpenDiscussions => {
-            if id != 0 {
-                crate::links::open_page(
-                    ui.ctx(),
-                    &format!("https://steamcommunity.com/app/{id}/discussions/"),
-                );
-            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if !soundtrack && id != 0 { hub_reader::open(bp, f, id, hub_reader::Target::Discussions); }
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            if id != 0 { f.actions.push(Action::Toast(t!("Unavailable").into())); }
         }
     }
     ui.ctx().request_repaint();
@@ -7177,7 +7173,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 let face = game_input::effective_game_face_label(id);
                 (game_input::virtual_target_row_value(id), face, game_input::target_capability_hint(target))
             }),
-            can_edit.then(|| controller_layout::overview_summary(id)),
+            can_edit.then(|| controller_layout::overview_summary_scoped(bp, f, id)),
         )
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -11409,6 +11405,27 @@ fn re5_paused_transfer(d: &model::DownloadStatus) -> bool {
     d.paused && d.error.is_none() && matches!(d.phase, Preparing | Checking | Downloading)
 }
 
+// Project only the signed typed sample. Unknown totals stay absent (0 is the
+// legacy display adapter's sentinel, never a measured zero-denominator).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn project_native_transfer(id: AppId, m: client::download::TransferReadback) -> Option<model::DownloadStatus> {
+    use client::download::TransferActivity as Activity;
+    use model::DownloadPhase as Phase;
+    let phase = match m.phase {
+        Activity::Preparing | Activity::Waiting | Activity::Offline => Phase::Preparing,
+        Activity::Checking => Phase::Checking,
+        Activity::Downloading | Activity::DiskWrite | Activity::DiskReuse | Activity::Paused(_) => Phase::Downloading,
+        Activity::Finishing => Phase::Finishing,
+        Activity::LocalVerify => Phase::Verifying,
+        Activity::Failed | Activity::Queued => return None,
+    };
+    Some(model::DownloadStatus { app_id:id, phase,
+        paused: matches!(m.phase, Activity::Paused(_)),
+        downloaded: m.network.done, download_total: m.network.total.unwrap_or(0),
+        disk_done: m.disk.done, disk_total: m.disk.total.unwrap_or(0),
+        speed:m.network_bps, disk_speed:m.disk_bps, reused:m.reused_bytes, ..Default::default() })
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Re5DownloadWorker {
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -12472,18 +12489,37 @@ fn steam_downloads(
     let page_x = left + inset;
     let page_w = (width - 2.0 * inset).max(1.0);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let reported_worker = f.app.state.held.worker();
+    let native = with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let reported_worker = native.as_ref().and_then(|lease| lease.worker);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let queue = native.as_ref().map_or(&[][..], |lease| lease.upcoming.as_slice());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_current = native.as_ref().and_then(|lease| lease.current.as_ref()).filter(|job| {
+        reported_worker == Some((job.app, job.job)) && job.owner == f.app.state.steam_id
+    });
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_status = native_current.and_then(|job| project_native_transfer(job.app, job.metrics));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let active = native_status.as_slice();
     let can_control = |d: &model::DownloadStatus| {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { crate::builtin::downloads::held_ui::active_controls(d, reported_worker) }
+        { native_current.is_some_and(|job| job.app == d.app_id
+            && if d.paused { job.resumable } else { job.pausable }) }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         { !matches!(d.phase, model::DownloadPhase::Queued | model::DownloadPhase::Finishing) }
     };
+    // The typed frame owns worker placement; current=None must not borrow
+    // an older raw AppId-keyed worker or manufacture an idle report.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let worker = Re5DownloadWorker::Reported(reported_worker.map(|(id, _)| id));
+    let top_item = match native.as_ref() {
+        Some(lease) if lease.worker.is_none() && lease.catalog_ready && lease.queue_published =>
+            queue.first().copied().map_or(Re5DownloadTop::Empty, Re5DownloadTop::Pending),
+        Some(_) => native_status.as_ref().map_or(Re5DownloadTop::Transition, Re5DownloadTop::Transfer),
+        None => Re5DownloadTop::Transition,
+    };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    let worker = Re5DownloadWorker::Untracked;
-    let top_item = re5_download_top(active, queue, worker, can_control);
+    let top_item = re5_download_top(active, queue, Re5DownloadWorker::Untracked, can_control);
     let active_download = top_item.transfer();
     let remote_clients = DOWNLOADS_REMOTE_TARGETS;
     let show_remote_pill = re5_download_remote_management(remote_clients);
@@ -12523,6 +12559,10 @@ fn steam_downloads(
         let id = d.app_id;
         let online = f.app.state.online();
         let (net, disk) = bp_download_totals(std::slice::from_ref(d), online);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let hist_key = Id::unique(("bp-dl-throughput-hist", bp.in_game(), owner, id,
+            native_current.map(|job| (job.login_epoch,job.job))));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let hist_key = Id::unique(("bp-dl-throughput-hist", bp.in_game(), owner, id));
         let mut hist = ui.ctx().data(|data| data.get_temp::<DownloadThroughputHistory>(hist_key)).unwrap_or_default();
         hist.record(f.now, net as f64, disk as f64, d.downloaded);
@@ -12540,7 +12580,12 @@ fn steam_downloads(
             format!("{} {lim}", i18n::steam_loc_or("#Downloads_Throttle", "Downloads limited to:"))
         });
         let (net_bar, disk_bar, fallback_status) = re5_download_active_bars(d);
-        let eta_text = download_minutes_left(d, net).map(|mins| {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let eta = native_current.and_then(|job| job.metrics.eta_seconds)
+            .map(|seconds| seconds.saturating_add(59)/60);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let eta = download_minutes_left(d, net);
+        let eta_text = eta.map(|mins| {
             i18n::steam_loc_args("#Downloads_Time_Remaining", "Estimated %1$s remaining", &[&ui::playtime(mins)])
         });
         let controls = can_control(d);
@@ -12560,7 +12605,7 @@ fn steam_downloads(
             paused: d.paused,
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let hero_key = Id::unique(("bp-re5-dl-hero", owner, id, f.app.state.held.worker().filter(|(app, _)| *app == id)));
+        let hero_key = Id::unique(("bp-re5-dl-hero", owner, id, native_current.map(|j|(j.login_epoch,j.job))));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let hero_key = Id::unique(("bp-re5-dl-hero", owner, id));
         let mut row = Re5DownloadRow::new(hero_key, Some(id), title.clone(), String::new());
@@ -12574,6 +12619,12 @@ fn steam_downloads(
             };
             hero_primary_label = Some(toggle_lbl.clone());
             row.primary = Some((toggle_act, toggle_lbl));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let cancellable = native_current.is_some_and(|job| job.app == id && job.cancellable);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let cancellable = controls;
+        if cancellable {
             row.option(Re5DownloadAction::Stop(id, false, false),
                 &i18n::steam_loc_or("#Downloads_RemoveFromQueue_Tooltip", t!("Cancel download")));
         }
@@ -12666,6 +12717,7 @@ fn steam_downloads(
         let next = upcoming.is_empty() && active_download.is_some();
         upcoming.push(re5_download_pending_row(f, id, n, queue.len(), next));
     }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     for d in active.iter().filter(|d| active_download.is_none_or(|job| job.app_id != d.app_id) && !queue.contains(&d.app_id)) {
         let id = d.app_id;
         let (done, total) = d.shown();
@@ -13032,7 +13084,8 @@ fn steam_downloads(
             // painted top, never queue[0], with the current native worker.
             let sample = re5_downloads_sample(owner, reported_worker, top_item, queue, active,
                 remote_clients, drawn_rates, paint);
-            super::qa_state::stage_downloads_sample(ui.ctx().cumulative_pass_nr(), owner, sample);
+            super::qa_state::stage_downloads_sample(ui.ctx().cumulative_pass_nr(), owner,
+                sample.bound_to_native_frame(native.as_ref()));
         }
         super::qa_downloads_observed(
             observation.active, observation.upcoming, observation.scheduled,
@@ -13068,6 +13121,32 @@ fn steam_downloads(
         ui.data_mut(|d| d.insert_temp(Id::unique(("bp-download-footer", owner)), (frame, bp.focus.current, footer)));
     }
     if let Some(action) = chosen.filter(|_| re5_download_commands_ready(bp, ui, f)) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if matches!(action, Re5DownloadAction::Pause(_) | Re5DownloadAction::Resume(_)
+            | Re5DownloadAction::Move(..) | Re5DownloadAction::Stop(..)) {
+            let live = with_downloads(f.app, f.actions, |dl, cx| dl.native_queue_frame(cx.state)).flatten();
+            let queue_current = native.as_ref().zip(live.as_ref()).is_some_and(|(old,new)|
+                old.worker == new.worker && old.upcoming == new.upcoming && old.queue_published && new.queue_published && new.catalog_ready);
+            let worker_current = native_current.zip(live.as_ref().and_then(|q| q.current.as_ref()))
+                .is_some_and(|(old,new)| (old.owner,old.login_epoch,old.app,old.job)
+                    == (new.owner,new.login_epoch,new.app,new.job));
+            let current_live = live.as_ref().and_then(|q| q.current.as_ref());
+            let permitted = match action {
+                Re5DownloadAction::Move(..) => queue_current,
+                Re5DownloadAction::Stop(id, true, _) => queue_current && queue.contains(&id),
+                Re5DownloadAction::Pause(id) =>
+                    worker_current && current_live.is_some_and(|job| job.app == id && job.pausable),
+                Re5DownloadAction::Resume(id) =>
+                    worker_current && current_live.is_some_and(|job| job.app == id && job.resumable),
+                Re5DownloadAction::Stop(id, false, _) =>
+                    worker_current && current_live.is_some_and(|job| job.app == id && job.cancellable),
+                _ => false,
+            };
+            if !permitted {
+                f.actions.push(Action::Toast(t!("Unavailable").into()));
+                return (y-top+30.0*s).max(f.view.height());
+            }
+        }
         match action {
             Re5DownloadAction::Details(id) => open_game(bp, f, id),
             Re5DownloadAction::Manage(id) => bp.open(Page::GameManage(id), f.now),
@@ -16966,6 +17045,8 @@ fn activate_inventory_control(bp: &mut BigPicture, now: f64, target: &InventoryT
 }
 
 fn embedded(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, page: &str, arg: Option<&str>) -> f32 {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if page == hub_reader::ROUTE { return hub_reader::draw(bp,ui,f,arg); }
     let want = (page.to_owned(), arg.map(str::to_owned));
     if bp.embedded.as_ref() != Some(&want) {
         f.app.registry.navigate(page, arg);
@@ -18545,4 +18626,19 @@ mod steam_skin_screens_tests {
         let (arow_w, _) = measure(Some(ActiveSkin::AuroraDefault), row_id, Kind::Secondary, true);
         assert!(arow_w > arow_wo, "AuroraDefault compact_row must preserve focus.ring_around");
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn unknown_denominator_native_transfer_never_borrows_app_history() {
+    use client::download::{TransferActivity,TransferAmount,TransferReadback};
+    let d = project_native_transfer(17,TransferReadback{
+        phase:TransferActivity::DiskWrite,network:TransferAmount{done:9,total:None},
+        disk:TransferAmount{done:3,total:Some(5)},network_bps:0,disk_bps:2,reused_bytes:1,eta_seconds:None,
+    }).unwrap();
+    assert_eq!((d.app_id,d.downloaded,d.download_total,d.disk_done,d.disk_total),(17,9,0,3,5));
+    let (network,disk,_) = re5_download_active_bars(&d);
+    assert!(network.is_none());
+    assert!(disk.is_some());
 }

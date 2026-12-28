@@ -14,7 +14,7 @@ mod forum;
 pub mod post;
 pub mod rich;
 
-use client::hub::{self, FileKind, FileQuery, Request};
+use client::hub::{self, FileEntry, FileKind, FileQuery, ReaderPage, ReaderTarget, ReaderTicket, Request};
 use client::{Command, Event, State};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Rect, Sense, Ui, vec2};
 use extensions::{Action, Ctx, Extension, Manifest, PageSpec};
@@ -301,6 +301,42 @@ pub fn subscribed_for(owner: SteamId, id: u64) -> Option<bool> {
         .and_then(|(_, m)| m.get(&id).copied())
 }
 
+#[derive(Default)]
+struct ReaderLogin {
+    owner: SteamId,
+    generation: u64,
+}
+
+static READER_LOGIN: Mutex<ReaderLogin> = Mutex::new(ReaderLogin { owner: 0, generation: 0 });
+static READER_ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn note_reader_login(event: &Event, state: &State) {
+    let mut stamp = READER_LOGIN.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = match event {
+        Event::LoggedIn { steam_id, account } => if account == "demo" { 0 } else { *steam_id },
+        Event::LoggedOut { .. } | Event::LoginCancelled | Event::LoginFailed(_)
+        | Event::ConnectionError { .. } | Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => 0,
+        Event::Link(client::Link::Online) if state.phase == client::state::Phase::LoggedIn => {
+            if stamp.owner == state.steam_id { return; }
+            state.steam_id
+        }
+        _ => return,
+    };
+    stamp.owner = owner;
+    stamp.generation = stamp.generation.saturating_add(1);
+}
+
+/// Login observation is independent of rendered frames, including a fast same-account relogin.
+pub(crate) fn native_reader_owner(state: &State) -> Option<(SteamId, u64)> {
+    if state.phase != client::state::Phase::LoggedIn || state.link != client::Link::Online || state.steam_id == 0 {
+        return None;
+    }
+    let stamp = READER_LOGIN.lock().unwrap_or_else(|e| e.into_inner());
+    (stamp.owner == state.steam_id && stamp.generation != 0).then_some((stamp.owner, stamp.generation))
+}
+
+type ReaderFocus<'a> = &'a mut dyn FnMut(&Ui, &egui::Response) -> bool;
+
 /// What a view needs from the app while it draws; commands, actions and
 /// pages to open are collected and handed over afterwards.
 pub struct Io<'a> {
@@ -310,11 +346,22 @@ pub struct Io<'a> {
     pub open: Vec<View>,
     /// Drawn inside an overlay window (narrower, no app navigation).
     pub overlay: bool,
+    native_app: Option<AppId>,
+    focus: Option<ReaderFocus<'a>>,
 }
 
 impl<'a> Io<'a> {
     pub fn new(state: &'a State, overlay: bool) -> Self {
-        Self { state, cmds: Vec::new(), actions: Vec::new(), open: Vec::new(), overlay }
+        Self { state, cmds: Vec::new(), actions: Vec::new(), open: Vec::new(), overlay,
+            native_app: None, focus: None }
+    }
+    pub(crate) fn new_reader(state: &'a State, app: AppId, focus: ReaderFocus<'a>) -> Self {
+        Self { native_app: Some(app), focus: Some(focus), .. Self::new(state, false) }
+    }
+    fn native(&self) -> bool { self.native_app.is_some() }
+    fn activate(&mut self, ui: &Ui, response: egui::Response) -> bool {
+        let confirm = self.focus.as_mut().is_some_and(|hit| hit(ui, &response));
+        response.clicked() || confirm
     }
     fn send(&mut self, c: Command) {
         self.cmds.push(c);
@@ -374,6 +421,8 @@ pub struct HubView {
     user_filters: HashMap<(SteamId, FileKind), hub::UserFilter>,
     /// The search in that page's game menu.
     user_game_search: String,
+    reader_slots: HashMap<u8, (ReaderTicket, std::time::Instant, bool)>,
+    native_guide: Option<FileEntry>,
 }
 
 impl HubView {
@@ -393,6 +442,56 @@ impl HubView {
             self.stack.push(v);
         }
         self.scroll_to = None;
+    }
+
+    fn reader_page(
+        &mut self,
+        io: &mut Io,
+        app: AppId,
+        target: ReaderTarget,
+        retry: bool,
+    ) -> Option<Result<ReaderPage, String>> {
+        let Some((owner, login_generation)) = native_reader_owner(io.state) else {
+            self.reader_slots.clear();
+            return Some(Err("Sign in to Steam to read community content.".into()));
+        };
+        if app == 0 || io.native_app.is_some_and(|bound| bound != app) {
+            return Some(Err("Not available in the read-only community reader.".into()));
+        }
+        let slot = match &target {
+            ReaderTarget::Guides(_) => 0, ReaderTarget::Guide { .. } => 1,
+            ReaderTarget::Comments { .. } => 2, ReaderTarget::Topics { .. } => 3,
+            ReaderTarget::Thread { .. } => 4,
+        };
+        let lang = io.lang();
+        if retry || self.reader_slots.get(&slot).is_none_or(|(v, _, _)| {
+            v.owner != owner || v.login_generation != login_generation
+                || v.app != app || v.language != lang || v.target != target
+        }) {
+            let attempt = READER_ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let t = ReaderTicket { owner, login_generation, app, language: lang, attempt, target };
+            self.reader_slots.insert(slot, (t.clone(), std::time::Instant::now(), false));
+            io.send(Command::Hub(Request::Reader(t)));
+        }
+        let (ticket, since, expired) = self.reader_slots.get_mut(&slot)?;
+        if !*expired && since.elapsed() < std::time::Duration::from_secs(15) {
+            return io.state.hub.reader(ticket).cloned();
+        }
+        // Cache hits already observed on screen stay usable; a locally timed-out
+        // attempt is never allowed to reappear after its retry/error surface.
+        if !*expired {
+            if let Some(result) = io.state.hub.reader(ticket) { return Some(result.clone()); }
+            *expired = true;
+        }
+        Some(Err("The community request timed out.".into()))
+    }
+
+    fn open_guide(&mut self, io: &mut Io, entry: &FileEntry) {
+        if let Some(app) = io.native_app {
+            if entry.app_id != app || entry.creator == 0 || entry.id == 0 || entry.mature { return; }
+            self.native_guide = Some(entry.clone());
+        }
+        io.go(View::Item(entry.id));
     }
 
     /// Send a request once (until `retry`).
@@ -423,6 +522,7 @@ impl HubView {
     /// Open a link from content: our own page when we have one, the
     /// picture viewer for pictures, the browser for other websites.
     fn follow(&mut self, io: &mut Io, click: rich::Click) {
+        if io.native() { return; } // Never hand off a native reader link or image to a browser.
         match click {
             rich::Click::Image(img) => {
                 if crate::links::validate_http_url(&img).is_some() {
@@ -445,6 +545,7 @@ impl HubView {
         if self.language != language {
             self.language = language;
             self.asked.clear();
+            self.reader_slots.clear();
             self.scroll_to = None;
         }
         let Some(view) = self.stack.last().cloned() else {
@@ -471,6 +572,12 @@ impl HubView {
                     self.hub_header(ui, t, io, *app, HubTab::Discussions);
                     w::centered(ui, 1240.0, pad, |ui| forum::forum(self, ui, t, io, *app, ""));
                 }
+                View::Hub { app, tab: HubTab::All } if io.native() => {
+                    self.hub_header(ui, t, io, *app, HubTab::All);
+                    w::centered(ui, 1240.0, pad, |ui| {
+                        ui.label(w::text(t!("Browse guides and discussions."), 15.0, t.text_dim));
+                    });
+                }
                 View::Hub { app, tab } => {
                     self.hub_header(ui, t, io, *app, *tab);
                     w::centered(ui, 1240.0, pad, |ui| files::hub_tab(self, ui, t, io, *app, *tab));
@@ -479,7 +586,17 @@ impl HubView {
                     self.hub_header(ui, t, io, *app, HubTab::Guides);
                     w::centered(ui, 1240.0, pad, |ui| files::guides(self, ui, t, io, *app));
                 }
-                View::Item(id) => w::centered(ui, 1240.0, pad, |ui| files::item(self, ui, t, io, *id)),
+                View::Item(id) => w::centered(ui, 1240.0, pad, |ui| {
+                    if io.native() {
+                        if let Some(entry) = self.native_guide.clone().filter(|e| e.id == *id && Some(e.app_id) == io.native_app) {
+                            files::native_guide(self, ui, t, io, entry);
+                        } else {
+                            ui.label(w::text(t!("This guide isn't available."), 14.0, t.text_dim));
+                        }
+                    } else {
+                        files::item(self, ui, t, io, *id)
+                    }
+                }),
                 View::Forum { app, forum } => {
                     self.hub_header(ui, t, io, *app, HubTab::Discussions);
                     w::centered(ui, 1240.0, pad, |ui| forum::forum(self, ui, t, io, *app, forum));
@@ -544,7 +661,7 @@ impl HubView {
         // Store page and Workshop on the right, like Steam's hub header.
         let right = Rect::from_min_max(egui::pos2(banner.right() - 360.0, cap.top()), egui::pos2(banner.right() - pad, cap.bottom()));
         let mut r = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)));
-        if w::button(&mut r, t, Some(icons::STOREFRONT), t!("Store page"), w::Kind::Secondary, w::Size::Sm).clicked() {
+        if !io.native() && w::button(&mut r, t, Some(icons::STOREFRONT), t!("Store page"), w::Kind::Secondary, w::Size::Sm).clicked() {
             io.go(View::Page("store".into(), Some(format!("app:{app}"))));
         }
         ui.add_space(6.0);
@@ -554,7 +671,9 @@ impl HubView {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(2.0, 4.0);
                 for tab in HubTab::ALL {
-                    if w::nav_tab(ui, t, &tab.label(), tab == active, 34.0).clicked() && tab != active {
+                    if io.native() && !matches!(tab, HubTab::All | HubTab::Discussions | HubTab::Guides) { continue; }
+                    let hit = w::nav_tab(ui, t, &tab.label(), tab == active, 34.0);
+                    if tab != active && io.activate(ui, hit) {
                         io.go(match tab {
                             HubTab::Discussions => View::Forum { app, forum: String::new() },
                             HubTab::Guides => View::Guides(app),
@@ -615,6 +734,66 @@ fn pager(ui: &mut Ui, t: &Theme, page: u32, pages: u32) -> Option<u32> {
     to
 }
 
+fn reader_image(url: &str) -> bool {
+    crate::links::validate_http_url(url).is_some_and(|u| {
+        u.scheme() == "https" && u.username().is_empty() && u.password().is_none() && u.port().is_none()
+            && matches!(u.host_str(), Some("avatars.steamstatic.com" | "avatars.akamai.steamstatic.com"
+                | "cdn.akamai.steamstatic.com" | "clan.akamai.steamstatic.com" | "shared.akamai.steamstatic.com"
+                | "shared.fastly.steamstatic.com" | "shared.cloudflare.steamstatic.com"
+                | "steamuserimages-a.akamaihd.net" | "images.steamusercontent.com"))
+    })
+}
+
+fn reader_doc(io: &Io, raw: &str) -> rich::Doc {
+    let mut doc = rich::parse(raw);
+    if !io.native() { return doc; }
+    fn filter(blocks: &mut Vec<rich::Block>) {
+        blocks.retain_mut(|block| match block {
+            rich::Block::Image(url) => reader_image(url),
+            rich::Block::Video(_) => false,
+            rich::Block::Para(spans) => {
+                for span in spans { span.style.link = None; }
+                true
+            }
+            rich::Block::Quote(inner) => { filter(inner); true }
+            _ => true,
+        });
+    }
+    doc.links.clear();
+    filter(&mut doc.blocks);
+    doc
+}
+
+fn reader_button(io: &mut Io, ui: &mut Ui, t: &Theme, icon: Option<&str>, label: &str) -> bool {
+    let response = w::button(ui, t, icon, label, w::Kind::Secondary, w::Size::Sm);
+    io.activate(ui, response)
+}
+
+fn reader_pager(io: &mut Io, ui: &mut Ui, t: &Theme, page: u32, pages: u32) -> Option<u32> {
+    if pages <= 1 && page <= 1 { return None; }
+    let mut to = None;
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(page > 1, |ui| {
+            if reader_button(io, ui, t, Some(icons::CARET_LEFT), &t!("Previous")) { to = Some((page - 1).min(pages.max(1))); }
+        });
+        ui.label(w::text(t!("Page {page} of {pages}", page = page, pages = pages), 13.0, t.text_dim));
+        ui.add_enabled_ui(page < pages, |ui| {
+            if reader_button(io, ui, t, Some(icons::CARET_RIGHT), &t!("Next")) { to = Some(page + 1); }
+        });
+    });
+    to
+}
+
+fn reader_error(io: &mut Io, ui: &mut Ui, t: &Theme, msg: &str) -> bool {
+    let mut retry = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(16.0);
+        ui.label(w::text(i18n::tr_dyn(msg), 14.0, t.text_dim));
+        retry = reader_button(io, ui, t, Some(icons::REFRESH), &t!("Try again"));
+    });
+    retry
+}
+
 /// Steam's 0–5 stars, or "Not enough ratings".
 fn stars(ui: &mut Ui, t: &Theme, up: u32, down: u32, size: f32) {
     ui.horizontal(|ui| {
@@ -655,7 +834,7 @@ fn author(ui: &mut Ui, t: &Theme, io: &mut Io, id: SteamId, fallback: &str, size
         w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), size, None);
         ui.label(w::text_semibold(if name.is_empty() { "…".to_string() } else { name }, (size * 0.5).clamp(11.5, 14.0), t.text));
     });
-    if id != 0 && r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("View profile")).clicked() {
+    if !io.native() && id != 0 && r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(t!("View profile")).clicked() {
         io.go(View::Page("profile".into(), Some(id.to_string())));
     }
 }
@@ -683,6 +862,7 @@ impl Extension for Hub {
     }
 
     fn on_event(&mut self, event: &Event, ctx: &mut Ctx) {
+        note_reader_login(event, ctx.state);
         if matches!(
             event,
             Event::LoggedIn { .. }

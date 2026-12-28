@@ -684,6 +684,85 @@ struct NativePadHold {
     target: Id,
 }
 
+/// Native Stop uses the same root login and game-instance epochs as QAM W13-17.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StopScope {
+    owner: SteamId,
+    login: u64,
+    instance: u64,
+    app: AppId,
+    playing_revision: u64,
+    visit: u64,
+    page: u64,
+}
+
+impl StopScope {
+    fn current(bp: &BigPicture, f: &Frame, id: AppId) -> Option<Self> {
+        let (login, instance) = f.app.qam_identity_epochs();
+        let st = &f.app.state;
+        (!f.app.demo && !f.app.exiting && st.steam_id != 0 && id != 0
+            && st.phase == client::state::Phase::LoggedIn
+            && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+            && st.playing == Some(id) && st.playing_revision != 0 && st.launching.is_none()
+            && login != 0 && instance != 0
+            && !bp.osk_open() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
+            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            && !bp.launch_dialog && !bp.guide_chord_sheet
+            && bp.game_gear_menu.is_none() && bp.quick_access.is_none())
+            .then_some(Self { owner: st.steam_id, login, instance, app: id,
+                playing_revision: st.playing_revision, visit: bp.page_focus_epoch,
+                page: bp.page_since.to_bits() })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StopReview {
+    scope: StopScope,
+    from_detail: bool,
+    opened: f64,
+    opened_frame: u64,
+    presented: Option<u64>,
+}
+
+impl StopReview {
+    fn fresh(&self, scope: Option<StopScope>, frame: u64) -> bool {
+        scope == Some(self.scope) && self.presented.is_some_and(|shown| frame > shown)
+    }
+
+    fn observe(&mut self, scope: Option<StopScope>, frame: u64, now: f64, full: bool, neutral: bool) {
+        if scope != Some(self.scope) || !full {
+            self.presented = None;
+        } else if neutral && frame > self.opened_frame && now >= self.opened + 0.5
+            && self.presented.is_none()
+        {
+            self.presented = Some(frame);
+        }
+    }
+}
+
+/// Detail requests the existing native Stop modal, never a command.
+pub(super) fn open_detail_stop(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId) -> bool {
+    if bp.page() != Page::Game(id) || bp.menu.is_some() || !ui.is_enabled()
+        || !super::handoff::focused(ui.ctx()) || bp.focus.moved
+        || ui.ctx().current_pass_index() != 0
+    {
+        return false;
+    }
+    let Some(scope) = StopScope::current(bp, f, id) else { return false; };
+    let origin = bp.focus.current;
+    bp.open_menu(f.now);
+    if let Some(menu) = &mut bp.menu {
+        menu.capture_parent_focus(origin);
+        menu.set_view(View::ConfirmStop(id));
+        menu.stop_review = Some(StopReview { scope, from_detail: true, opened: f.now,
+            opened_frame: ui.ctx().cumulative_frame_nr(), presented: None });
+        menu.wait_pointer_up = true;
+    }
+    bp.focus.pause_frame();
+    ui.ctx().request_repaint();
+    true
+}
+
 pub struct Menu {
     native_pad_hold: Option<NativePadHold>,
     native_pad_poisoned: bool,
@@ -691,6 +770,7 @@ pub struct Menu {
     running_origin: Option<(SteamId, AppId, u64)>,
     running_recorder: RunningRecorder,
     running_notes: Option<RunningNotesEditor>,
+    stop_review: Option<StopReview>,
     desktop_switch: Option<DesktopSwitchReview>,
     pad_target: Option<Id>,
     key_down: Option<(egui::Key, f64)>,
@@ -733,6 +813,7 @@ impl Menu {
         focus.current = Some(View::Main.default_item());
         Self {
             view: View::Main,
+            stop_review: None,
             stop_from_running_menu: false,
             running_notes: None,
             running_recorder: RunningRecorder::default(),
@@ -805,6 +886,7 @@ impl Menu {
     }
 
     fn set_view(&mut self, view: View) {
+        self.stop_review = None;
         let wait_pointer_up = self.wait_pointer_up | self.scroll.cancel_drawer_gesture();
         self.cancel_native_pad();
         self.lifecycle_stamp = None;
@@ -909,6 +991,18 @@ impl Menu {
         {
             notes.discard_review = !notes.discard_review;
             notes.button = 0;
+            return true;
+        }
+        if self.stop_review.is_some_and(|r| r.from_detail) {
+            // A detail-owned confirmation returns directly to its original row.
+            self.stop_review = None;
+            self.reviewed = None;
+            self.cancel_native_pad();
+            self.key_down = None;
+            self.key_requested = false;
+            self.dir = None;
+            self.cancelled = true;
+            self.closing = Some(self.opened);
             return true;
         }
         let Some(default_parent) = self.view.parent() else { return false };
@@ -1027,7 +1121,9 @@ impl Menu {
         if press != Press::A || !self.on_confirm() {
             return false;
         }
-        if self.reviewed.is_some() && !self.cancelled && self.closing.is_none() {
+        if self.reviewed.is_some() && !self.cancelled && self.closing.is_none()
+            && (!matches!(self.view, View::ConfirmStop(_))
+                || self.stop_review.is_none_or(|r| r.presented.is_some())) {
             self.pad_target = self.focus.current;
         }
         true
@@ -1161,6 +1257,7 @@ impl Menu {
             return None;
         }
         self.closing = Some(now);
+        self.stop_review = None;
         self.reviewed = None;
         self.pad_target = None;
         self.key_down = None;
@@ -1261,6 +1358,19 @@ impl Menu {
 
     fn input_with_guide_exit(&mut self, presses: &[(Press, bool)], now: f64, guide_exit: bool) -> Outcome {
         if self.closing.is_some() {
+            return Outcome::None;
+        }
+        // Cancel owns a mixed batch even if A precedes B in the producer list.
+        if matches!(self.view, View::ConfirmStop(_))
+            && presses.iter().any(|(p, _)| matches!(p, Press::B | Press::Guide | Press::Start))
+        {
+            self.press = false;
+            self.dir = None;
+            self.pad_target = None;
+            self.key_down = None;
+            self.key_requested = false;
+            self.leave_to_parent();
+            self.cancelled = true;
             return Outcome::None;
         }
         for (p, keyboard) in presses {
@@ -1446,6 +1556,12 @@ pub(super) fn show_with_picture_scale(
     let desktop_target = (matches!(menu.view, View::Power | View::ConfirmDesktop)
         && !bp.in_game() && f.app.state.playing.is_none())
         .then(managed_desktop_switch_target).flatten();
+    if let View::ConfirmStop(id) = menu.view && menu.closing.is_none() {
+        let live = StopScope::current(bp, f, id);
+        if !menu.stop_review.is_some_and(|r| live == Some(r.scope)) {
+            menu.blur();
+        }
+    }
     let mut ready = menu.review(&review_state, bp.in_game());
     if menu.view == View::ConfirmDesktop {
         if let Some(guard) = menu.desktop_switch.as_mut()
@@ -1597,6 +1713,23 @@ pub(super) fn show_with_picture_scale(
             action = Some(MenuAction::Page(Page::Profile(f.app.state.steam_id)));
         }
         let height = rows.y - top + 10.0 * s;
+        if let View::ConfirmStop(id) = menu.view {
+            let live = StopScope::current(bp, f, id);
+            let frame = ui.ctx().cumulative_frame_nr();
+            let full = active && ready && e >= 0.999 && top >= body_clip.top() - 0.01
+                && rows.y <= body_clip.bottom() && menu.scroll.pos.abs() < 0.01;
+            let neutral = !press && dir.is_none() && menu.key_down.is_none()
+                && menu.pad_target.is_none() && action.is_none()
+                && ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released());
+            if let Some(review) = &mut menu.stop_review {
+                review.observe(live, frame, now, full && now >= review.opened + 0.5, neutral);
+                if matches!(&action, Some(MenuAction::Stop(_))) && !review.fresh(live, frame) {
+                    action = None;
+                }
+            } else if matches!(&action, Some(MenuAction::Stop(_))) {
+                action = None;
+            }
+        }
         if menu.view == View::Main && footer.is_positive() {
             let clip = footer.intersect(screen);
             let footer_ui = clipped_child(ui, footer, clip);
@@ -1650,7 +1783,13 @@ pub(super) fn show_with_picture_scale(
             },
             _ => return true,
         };
-        let valid = ready && menu.permits_dispatch(expected, &f.app.state, &bp.power.snapshot(), bp.in_game());
+        let stop_ready = match expected {
+            View::ConfirmStop(id) => menu.stop_review.is_some_and(|review| {
+                review.fresh(StopScope::current(bp, f, id), ui.ctx().cumulative_frame_nr())
+            }),
+            _ => true,
+        };
+        let valid = ready && stop_ready && menu.permits_dispatch(expected, &f.app.state, &bp.power.snapshot(), bp.in_game());
         if !valid { ui.ctx().request_repaint(); }
         valid
     });
@@ -1672,6 +1811,18 @@ pub(super) fn show_with_picture_scale(
             }
             // Cancel/blur/stale paths derive the restored row from the view.
             if view == View::ConfirmDesktop && desktop_target.is_none() { return; }
+            let stop_scope = match view {
+                View::ConfirmStop(id) => {
+                    let Some(scope) = StopScope::current(bp, f, id) else {
+                        f.actions.push(Action::Toast(t!("Unavailable").into()));
+                        bp.menu = Some(menu);
+                        ui.ctx().request_repaint();
+                        return;
+                    };
+                    Some(scope)
+                }
+                _ => None,
+            };
             menu.open_action_view(view, steam_skin);
             if let View::RunningGame(id) = view {
                 menu.running_origin = Some((f.app.state.steam_id, id, f.app.state.playing_revision));
@@ -1685,6 +1836,10 @@ pub(super) fn show_with_picture_scale(
                 } else {
                     menu.leave_to_parent();
                 }
+            }
+            if let Some(scope) = stop_scope {
+                menu.stop_review = Some(StopReview { scope, from_detail: false, opened: now,
+                    opened_frame: ui.ctx().cumulative_frame_nr(), presented: None });
             }
             if view == View::ConfirmDesktop {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2952,8 +3107,41 @@ fn show_steam_modal(
             // direction move this frame, and either a primary click or a
             // press that started on the confirm row.
             let pressed = press.then_some(previous).flatten();
+            let mut reviewed_ready = ready && dir.is_none();
+            if let View::ConfirmStop(id) = view {
+                let frame = ui.ctx().cumulative_frame_nr();
+                let live = StopScope::current(bp, f, id);
+                let complete_buttons = ui.ctx().read_response(menu_id("cancel"))
+                    .zip(ui.ctx().read_response(confirm_id))
+                    .filter(|(c, a)| screen.contains_rect(c.rect) && screen.contains_rect(a.rect)
+                        && ui.clip_rect().contains_rect(c.rect) && ui.clip_rect().contains_rect(a.rect)
+                        && c.rect.is_positive() && a.rect.is_positive());
+                // Estimate a conservative complete disclosure using the actual
+                // button bounds' inner width, never a stale screenshot/text size.
+                let complete = complete_buttons.is_some_and(|(c,a)| {
+                    let w = c.rect.union(a.rect).width().max(1.0);
+                    let text = ui.painter().layout(game_name(&f.app.state, id),
+                        w::font(20.0 * s), Color32::WHITE, w);
+                    let title = ui.painter().layout(t!("Stop game").to_owned(),
+                        w::font(24.0 * s), Color32::WHITE, w);
+                    screen.height() >= text.size().y + title.size().y + 200.0 * s
+                        && menu.scroll.pos.abs() < 0.01 && menu.scroll.target.abs() < 0.01
+                });
+                let neutral = !press && dir.is_none() && menu.key_down.is_none()
+                    && menu.pad_target.is_none() && !outcome.cancel_activated
+                    && !outcome.confirm_activated && !outcome.dismissed_outside
+                    && ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released());
+                if let Some(review) = &mut menu.stop_review {
+                    review.observe(live, frame, now, complete && active && ready
+                        && e >= 0.999 && now >= review.opened + 0.5, neutral);
+                    reviewed_ready &= review.fresh(live, frame);
+                } else {
+                    reviewed_ready = false;
+                }
+                if !reviewed_ready { ui.ctx().request_repaint(); }
+            }
             let action = steam_confirm_intent(
-                outcome, active, ready && dir.is_none(), pressed == Some(confirm_id), confirm_action,
+                outcome, active, reviewed_ready, pressed == Some(confirm_id), confirm_action,
             );
             (action, outcome.dismissed_outside)
         }
@@ -5059,4 +5247,41 @@ mod power_tests {
         assert!((fallback_s - 1.7665).abs() < 1e-4);
         assert!((fallback_pic - 1.90).abs() < 1e-4);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn detail_stop_requires_later_visible_neutral_frame_and_exact_instance() {
+    let scope = StopScope { owner: 8, login: 2, instance: 6, app: 42,
+        playing_revision: 7, visit: 10, page: 5 };
+    let mut review = StopReview { scope, from_detail: true, opened: 0.0,
+        opened_frame: 10, presented: None };
+    review.observe(Some(scope), 11, 0.6, true, false);
+    assert!(!review.fresh(Some(scope), 12));
+    review.observe(Some(scope), 12, 0.7, true, true);
+    assert!(!review.fresh(Some(scope), 12));
+    assert!(review.fresh(Some(scope), 13));
+    for wrong in [
+        StopScope { owner: 9, ..scope }, StopScope { login: 3, ..scope },
+        StopScope { instance: 7, ..scope }, StopScope { visit: 11, ..scope },
+    ] {
+        assert!(!review.fresh(Some(wrong), 13));
+    }
+    review.observe(Some(scope), 13, 0.8, false, true);
+    assert!(!review.fresh(Some(scope), 14));
+}
+
+#[cfg(test)]
+#[test]
+fn detail_stop_b_preempts_a_without_dispatch() {
+    let mut menu = Menu::new(1.0);
+    menu.set_view(View::ConfirmStop(42));
+    let scope = StopScope { owner: 8, login: 2, instance: 6, app: 42,
+        playing_revision: 7, visit: 10, page: 5 };
+    menu.stop_review = Some(StopReview { scope, from_detail: true, opened: 1.0,
+        opened_frame: 10, presented: Some(12) });
+    menu.focus.current = Some(Id::unique(("bp-stop", 42)));
+    assert!(matches!(menu.input(&[(Press::A, false), (Press::B, false)], 2.0), Outcome::None));
+    assert!(menu.closing.is_some() && menu.stop_review.is_none() && !menu.press);
 }

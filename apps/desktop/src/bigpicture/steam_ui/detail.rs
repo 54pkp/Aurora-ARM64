@@ -32,8 +32,9 @@ use std::{
 };
 use ui::{icons, widgets as w};
 
+use super::super::identity::{FamilyDetail, FamilyRecheck, FamilyRemedy};
 use super::super::paint::{self, GlyphFamily};
-use super::super::identity::{FamilyDetail, FamilyRemedy};
+
 use super::super::steam_skin::{SpMetrics, SpPalette, SpTypography};
 use super::super::{BigPicture, DEFAULT_HEADER_BG_OPACITY, Frame};
 pub(crate) use super::detail_body_paint::GameDetailHeroLayout;
@@ -776,17 +777,18 @@ pub(crate) fn draw(
             posts.into_iter().map(|(_,index,event)|(index,(event.title,event.time))).collect()
         }).unwrap_or_default();
     }
-    // Keep only a negative guard for the last shared detail. A switch, disconnect or
-    // revoked share can never reuse its lender name, availability or launch grant.
-    let guard_key = Id::unique("sp-detail-family-recheck");
-    let was_shared = ui.ctx().data(|d| d.get_temp::<AppId>(guard_key)) == Some(model.app_id);
-    let family = (steam_launcher && !f.app.demo && !model.is_soundtrack && model.app_id != 0)
-        .then(|| super::super::identity::family_detail(&f.app.state, model.app_id, was_shared)).flatten();
-    if family.as_ref().is_some_and(|value| value.needs_family) {
-        ui.ctx().data_mut(|d| d.insert_temp(guard_key, model.app_id));
-    } else if was_shared && !f.app.demo && steam_launcher {
-        ui.ctx().data_mut(|d| d.remove::<AppId>(guard_key));
-    }
+    // Per-viewport cache carries only the current verified scope's negative
+    // AppId guard; current ownership and occupancy are always re-inspected.
+    let family_key = Id::unique(("detail-family-recheck", ui.ctx().viewport_id()));
+    let family = if steam_launcher && !f.app.demo && !model.is_soundtrack && model.app_id != 0 {
+        let mut cache = ui.ctx().data(|d| d.get_temp::<FamilyRecheck>(family_key)).unwrap_or_default();
+        let detail = super::super::identity::family_detail(&f.app.state, model.app_id, &mut cache);
+        ui.ctx().data_mut(|d| d.insert_temp(family_key, cache));
+        detail
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<FamilyRecheck>(family_key));
+        None
+    };
     let can_share = personal && f.app.state.online() && f.app.state.steam_id != 0;
     let mut open_share = false;
     let mut qa_detail = qa_tool_detail::begin(bp, ui, f, model);
@@ -816,14 +818,7 @@ pub(crate) fn draw(
         qa_detail.as_mut(),
         activity_read,
     );
-    if action == Some(GameDetailAction::OpenProperties)
-        && family.as_ref().is_some_and(|value| value.remedy == Some(FamilyRemedy::ReviewCopies))
-        && let Some(owner) = super::super::identity::viewer(&f.app.state) {
-        // Open the existing review surface. Only its explicit confirm and correlated Steam
-        // receipt may change a preferred copy; viewing or dismissing this panel changes nothing.
-        let key = Id::unique(("sp-props-family-open", owner, model.app_id));
-        ui.ctx().data_mut(|d| d.insert_temp(key, true));
-    }
+
     if action.is_none() && !open_share && auxiliary.is_none() {
         if let Some(q) = qa_detail { q.finish(ui, bp); }
     }
@@ -839,6 +834,15 @@ pub(crate) fn draw(
     }
     if action.is_none() && !open_share {
         match auxiliary {
+            Some(DetailAuxiliary::ReviewFamilyCopies) if family.as_ref().is_some_and(|detail| {
+                detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available
+            }) && super::super::identity::copy_access_scope(&f.app.state, model.app_id).is_some() => {
+                // Recheck the current account/connection and copy catalog as
+                // well as this painted intent. The native helper then binds
+                // the short-lived owner/app/visit read-only review; neither
+                // open nor dismiss changes a preference or starts a title.
+                super::game_menus::open_family_copy_review(bp, ui, &f.app.state, model.app_id, f.now);
+            }
             Some(DetailAuxiliary::RetryActivity) if personal && activity_enabled => {
                 // Reset only this failed, selected AppID/language, not successful
                 // friends/news caches or another account's visit.
@@ -857,7 +861,7 @@ pub(crate) fn draw(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DetailAuxiliary { RetryActivity }
+enum DetailAuxiliary { ReviewFamilyCopies, RetryActivity }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailRead { NotRequested, InFlight, Empty, Ready, Failed }
@@ -1211,21 +1215,45 @@ fn draw_inner_observed(
     // 3. One action row: primary CTA, optional Stop, metadata and two icon squares.
     let play_id = detail_play_id(model.app_id);
     bp.preferred = Some(play_id);
-    let remedy = family_primary_remedy(&model.primary_cta, input.family);
-    let (play_hit, primary_action) = match remedy {
-        Some(remedy) => {
-            let (label, destination) = match remedy {
-                FamilyRemedy::ReviewCopies => (t!("View copies"), GameDetailAction::OpenProperties),
-                FamilyRemedy::ViewStore => (t!("Store Page"), GameDetailAction::OpenStorePage),
-            };
-            (primitives::sp_button(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip,
-                Some(icons::INFO), label, SpButtonKind::Neutral, None, s), destination)
+    if let Some(remedy) = family_primary_remedy(&model.primary_cta, input.family) {
+        let label = match remedy {
+            FamilyRemedy::ReviewCopies => t!("View copies"),
+            FamilyRemedy::ViewStore => t!("Store Page"),
+            FamilyRemedy::NoAction => input.family.map_or(t!("Unavailable"), |family| family.occupancy.as_str()),
+        };
+        // Missing/offline/foreign scope has no actionable primary. Paint its
+        // actual reason without registering a control or artificial focus.
+        let available = match remedy {
+            FamilyRemedy::ReviewCopies => input.family.is_some_and(|detail| detail.review_available),
+            FamilyRemedy::ViewStore => true,
+            FamilyRemedy::NoAction => false,
+        };
+        let hit = if available {
+            Some(primitives::sp_button(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip,
+                Some(icons::INFO), label, SpButtonKind::Neutral, None, s))
+        } else {
+            bp.preferred = None;
+            let rect = layout.play_btn_rect;
+            let p = ui.painter().with_clip_rect(rect.intersect(clip));
+            let reason = input.family.map_or(t!("Unavailable"), |detail| detail.occupancy.as_str());
+            paint::line(&p, rect.center(), Align2::CENTER_CENTER, reason,
+                w::font_medium(15.0 * s), SpPalette::GREYNEUTRAL_11, (rect.width() - 8.0 * s).max(1.0));
+            None
+        };
+        if available && hit.is_some_and(|hit| hit.activated) && action.is_none()
+            && auxiliary.is_none() && !bp.focus.moved
+        {
+            match remedy {
+                FamilyRemedy::ReviewCopies => auxiliary = Some(DetailAuxiliary::ReviewFamilyCopies),
+                FamilyRemedy::ViewStore => action = Some(GameDetailAction::OpenStorePage),
+                FamilyRemedy::NoAction => {}
+            }
         }
-        None => (paint_model_cta(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip,
-            model, style, &prepared.cta), GameDetailAction::PrimaryCta),
-    };
-    if play_hit.activated && action.is_none() {
-        action = Some(primary_action);
+    } else {
+        let hit = paint_model_cta(ui, &mut bp.focus, play_id, layout.play_btn_rect, clip, model, style, &prepared.cta);
+        if hit.activated && action.is_none() && auxiliary.is_none() {
+            action = Some(GameDetailAction::PrimaryCta);
+        }
     }
 
     if let Some(stop_rect) = layout.stop_btn_rect {
@@ -3918,6 +3946,16 @@ mod tests {
     }
 
     #[test]
+    fn w12_family_remedy_only_intercepts_the_launch_actions() {
+        let review = FamilyDetail { source: String::new(), occupancy: String::new(),
+            remedy: Some(FamilyRemedy::ReviewCopies) };
+        for cta in [PrimaryCtaKind::Play, PrimaryCtaKind::Install, PrimaryCtaKind::Update] {
+            assert_eq!(family_primary_remedy(&cta, Some(&review)), Some(FamilyRemedy::ReviewCopies));
+            assert_eq!(family_primary_remedy(&cta, None), None);
+        }
+    }
+
+    #[test]
     fn re5_detail_social_uses_only_real_viewer_scoped_friend_data() {
         use model::detail_social::{AppUserNewsEvent,AppUserNewsKind,FriendGameplay,FriendsGameplayInfo};
         let mut state=client::State::default();
@@ -6432,35 +6470,50 @@ mod tests {
         let model = sample_game_model(DetailTab::Activity);
         let play = detail_play_id(model.app_id);
         bp.focus.current = Some(play);
-        let mut frame = |remedy, press, events| {
-            let mut action = None;
+        let mut frame = |remedy, available, press, events| {
+            let mut result = (None, None);
             let mut center = Pos2::ZERO;
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, press);
                 let evidence = FamilyDetail { source: "Family fixture".into(), occupancy: "Synthetic report".into(),
-                    remedy, needs_family: true };
-                let (_, got) = draw_inner(&mut bp, ui, DetailDrawInput {
+                    remedy, needs_family: true, review_available: available };
+                let (_, action, auxiliary) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
                     view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
                     glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
                     interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
                     steam_art: None, store_shots: Vec::new(), social: None, share: None, family: Some(&evidence),
-                }, &model);
-                action = got;
-                center = ui.ctx().read_response(play).expect("real primary hit target").interact_rect.center();
+                }, &model, None, None);
+                result = (action, auxiliary);
+                let blocked = remedy == Some(FamilyRemedy::NoAction)
+                    || (remedy == Some(FamilyRemedy::ReviewCopies) && !available);
+                if blocked {
+                    assert!(!bp.focus.exists(play), "unavailable primary cannot register a focus/hit target");
+                    assert_ne!(bp.preferred, Some(play));
+                } else {
+                    center = ui.ctx().read_response(play).expect("available primary must publish a real hit target").interact_rect.center();
+                }
             });
             out.textures_delta.clear();
-            (action, center)
+            (result, center)
         };
         let review = Some(FamilyRemedy::ReviewCopies);
         let store = Some(FamilyRemedy::ViewStore);
-        let (_, at) = frame(review, false, vec![]);
-        assert_eq!(frame(review, true, vec![]).0, Some(GameDetailAction::OpenProperties));
+        let (_, at) = frame(review, true, false, vec![]);
+        assert_eq!(frame(review, true, true, vec![]).0, (None, Some(DetailAuxiliary::ReviewFamilyCopies)));
         let pointer = |pressed| egui::Event::PointerButton {
             pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
         };
-        frame(store, false, vec![egui::Event::PointerMoved(at), pointer(true)]);
-        assert_eq!(frame(store, false, vec![pointer(false)]).0, Some(GameDetailAction::OpenStorePage));
-        assert_eq!(frame(None, true, vec![]).0, Some(GameDetailAction::PrimaryCta));
+        frame(store, true, false, vec![egui::Event::PointerMoved(at), pointer(true)]);
+        assert_eq!(frame(store, true, false, vec![pointer(false)]).0, (Some(GameDetailAction::OpenStorePage), None));
+        assert_eq!(frame(None, true, true, vec![]).0, (Some(GameDetailAction::PrimaryCta), None));
+        // A lost scope cannot make Play actionable or emit a review intent.
+        assert_eq!(frame(review, false, true, vec![]).0, (None, None));
+        frame(review, false, false, vec![egui::Event::PointerMoved(at), pointer(true)]);
+        assert_eq!(frame(review, false, false, vec![pointer(false)]).0, (None, None));
+        let no_action = Some(FamilyRemedy::NoAction);
+        assert_eq!(frame(no_action, true, true, vec![]).0, (None, None));
+        frame(no_action, true, false, vec![egui::Event::PointerMoved(at), pointer(true)]);
+        assert_eq!(frame(no_action, true, false, vec![pointer(false)]).0, (None, None));
     }
 
     #[test]
@@ -7008,7 +7061,7 @@ mod tests {
                     interface_high_contrast: Some(false), steam_launcher: true,
                     standard_text_scale: true, steam_art: None,
                     store_shots: Vec::new(), social: Some(&social),
-                    share: Some(&mut open_share), family: Some(&FamilyDetail { source: "Fixture source".into(), occupancy: "1/1".into(), remedy: None, needs_family: true }),
+                    share: Some(&mut open_share), family: Some(&FamilyDetail { source: "Fixture source".into(), occupancy: "1/1".into(), remedy: None, needs_family: true, review_available: false }),
                 }, &model);
             });
             out.textures_delta.clear();

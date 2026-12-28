@@ -71,6 +71,17 @@ fn apply_quota_readout(report: &mut CloudReport, q: CCloudClientGetAppQuotaUsage
 mod w13_capacity_tests {
     use super::*;
     #[test]
+    fn w14_interruption_reasons_do_not_invent_rollback_or_cancel(){
+        for issue in [CloudIssue::Interrupted,CloudIssue::PermissionChanged,CloudIssue::SessionChanged,CloudIssue::Cancelled] {
+            let report=CloudReport{app_id:9,errors:vec![(String::new(),issue.interruption_reason().into())],..Default::default()};
+            assert_eq!(CloudIssue::from_report(&report),Some(issue));
+            assert_eq!(CloudIssue::from_choice_failure(issue.interruption_reason()),issue);
+        }
+        let report=CloudReport{app_id:9,errors:vec![("synthetic/cancelled".into(),"server failure".into())],..Default::default()};
+        assert_eq!(CloudIssue::from_report(&report),Some(CloudIssue::Failed));
+        assert_eq!(CloudIssue::from_choice_failure("synthetic cancelled"),CloudIssue::Failed);
+    }
+    #[test]
     fn explicit_zero_usage_overrides_file_list_and_absence_keeps_measured_list() {
         let mut report = CloudReport { app_id: 9, finished: 1, cloud_bytes: 17,
             ..Default::default() };
@@ -98,9 +109,30 @@ mod w13_capacity_tests {
 
 /// Presentation must not convert interruption or failure into a conflict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CloudIssue { Interrupted, Cancelled, Timeout, Failed, ReviewChanged }
+pub enum CloudIssue { Interrupted, PermissionChanged, SessionChanged, Cancelled, Timeout, Failed, ReviewChanged }
 
 impl CloudIssue {
+    /// Fixed actor-controlled descriptions. An interrupted job is not proof
+    /// that its writes were rolled back, nor that the user requested cancel.
+    pub fn interruption_reason(self)->&'static str {
+        match self {
+            Self::PermissionChanged=>"Cloud permission or target changed; operation interrupted.",
+            Self::SessionChanged=>"Connection changed; cloud operation interrupted.",
+            Self::Cancelled=>"Cloud operation was cancelled before I/O",
+            _=>"Steam Cloud sync was interrupted.",
+        }
+    }
+    pub fn from_choice_failure(reason:&str)->Self{
+        match reason {
+            "Cloud permission or target changed; operation interrupted." |
+            "Cloud policy changed; continuation was stopped."=>Self::PermissionChanged,
+            "Connection changed; cloud operation interrupted." |
+            "Connection changed. The sync result may be unknown; no launch will continue."=>Self::SessionChanged,
+            "Cloud operation was cancelled before I/O"=>Self::Cancelled,
+            "Steam Cloud sync was interrupted."|"Cloud operation not started or interrupted."=>Self::Interrupted,
+            _=>Self::Failed,
+        }
+    }
     pub fn from_report(report: &CloudReport) -> Option<Self> {
         if report.errors.is_empty() {
             return report.review_changed.then_some(Self::ReviewChanged);
@@ -109,6 +141,12 @@ impl CloudIssue {
         let reason = report.errors.first()?.1.to_ascii_lowercase();
         if reason == "cloud operation was cancelled before i/o" {
             Some(Self::Cancelled)
+        } else if reason == "cloud permission or target changed; operation interrupted."
+            || reason == "cloud policy changed; continuation was stopped." {
+            Some(Self::PermissionChanged)
+        } else if reason == "connection changed; cloud operation interrupted."
+            || reason == "connection changed. the sync result may be unknown; no launch will continue." {
+            Some(Self::SessionChanged)
         } else if reason == CANCELLED.to_ascii_lowercase()
             || reason == "steam cloud sync was interrupted."
             || reason == "cloud operation not started or interrupted."

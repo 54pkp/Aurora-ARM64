@@ -115,6 +115,7 @@ pub struct State {
     pub family: Option<Result<model::FamilyStatus, String>>,
     /// Live running apps in the current Steam Family (connection-scoped).
     pub family_running: Option<crate::family::RunningSnapshot>,
+    pub family_copy_index: Option<crate::family::TrustedCopyIndex>,
     /// Sequence number and outcome of the most recent family management action.
     pub family_action: Option<(u64, Result<model::FamilyActionDone, String>)>,
     pub support_messages: HashMap<String, Result<Vec<model::SupportMessage>, String>>,
@@ -178,6 +179,9 @@ pub struct State {
     pub launch_epoch: u64,
     pub cloud_review_origins: HashMap<AppId, (std::sync::Arc<()>, Option<crate::LaunchScope>)>,
     pub cloud_choice_receipts: BTreeMap<u64, (crate::CloudChoiceTicket, crate::CloudChoiceStatus)>,
+    pub cloud_terminal_inbox: Vec<(crate::CloudChoiceTicket, crate::CloudChoiceStatus)>,
+    pub cloud_terminal_seen: std::collections::BTreeSet<u64>,
+    pub dlc_plan_receipts: BTreeMap<(AppId, u64), bool>,
     pub cloud_hold_cancel_rejected: Option<crate::LaunchScope>,
     pub other_device_playing: Option<(bool, Option<AppId>, std::time::Instant)>,
     pub steam_collection_rules: Option<Result<model::CollectionRules, String>>,
@@ -312,6 +316,7 @@ impl State {
         self.retire_detail_social();
         self.family = None;
         self.family_running = None;
+        self.family_copy_index = None;
         self.family_action = None;
         self.session_coplay.clear();
         self.recent_players = None;
@@ -359,6 +364,9 @@ impl State {
         self.cloud_readouts.clear();
         self.cloud_review_origins.clear();
         self.cloud_choice_receipts.clear();
+        self.cloud_terminal_inbox.clear();
+        self.cloud_terminal_seen.clear();
+        self.dlc_plan_receipts.clear();
         self.cloud_hold_cancel_rejected = None;
     }
 
@@ -367,16 +375,37 @@ impl State {
         if !self.online() || self.steam_id == 0 || self.steam_id != ticket.owner()
             || self.launch_epoch != ticket.epoch() || ticket.request_id() == 0 { return; }
         let id = ticket.request_id();
+        if self.cloud_terminal_seen.contains(&id) { return; }
+        if let Accepted { scope } = status {
+            if ticket.origin().is_some() != scope.is_some()
+                || scope.is_some_and(|s| s.owner != ticket.owner() || s.login_epoch != ticket.epoch()
+                    || s.app_id != ticket.app_id() || s.phase != crate::LaunchPhase::Cloud)
+            { return; }
+        }
         if let Some((old, prior)) = self.cloud_choice_receipts.get(&id) {
             if old != ticket || matches!(prior, Cancelled | Rejected(_) | Failed(_) | Completed { .. }) { return; }
             if matches!(prior, Irrevocable) && matches!(status, Accepted { .. } | CancelRejected(_) | Cancelled) { return; }
         }
         self.cloud_choice_receipts.insert(id, (ticket.clone(), status.clone()));
+        if matches!(status, Cancelled | Rejected(_) | Failed(_) | Completed { .. }) {
+            self.cloud_terminal_seen.insert(id);
+            self.cloud_terminal_inbox.push((ticket.clone(), status.clone()));
+        }
         // Bounded session readout, not durable history. Receipts do not outlive the account.
         while self.cloud_choice_receipts.len() > 64 {
             let Some(oldest) = self.cloud_choice_receipts.keys().next().copied() else { break };
             self.cloud_choice_receipts.remove(&oldest);
         }
+    }
+
+    /// Current-login terminal notifications are consumed exactly once, even if
+    /// the reviewed modal has closed or the game-mode surface changed.
+    /// Keep the receipt itself for any still-visible watcher.
+    pub fn take_cloud_choice_terminal_receipts(&mut self) -> Vec<(crate::CloudChoiceTicket, crate::CloudChoiceStatus)> {
+        let mut pending = std::mem::take(&mut self.cloud_terminal_inbox);
+        pending.retain(|(ticket, _)| self.online() && self.steam_id != 0
+            && self.steam_id == ticket.owner() && self.launch_epoch == ticket.epoch());
+        pending
     }
 
     pub fn matches_applied_launch_outcome(&self, scope: &crate::LaunchScope, outcome: &crate::LaunchOutcome) -> bool {
@@ -441,13 +470,13 @@ impl State {
                 // Even the same account can represent a new authenticated CM transport.
                 self.family = None;
                 self.family_running = None;
+                self.family_copy_index = None;
                 self.family_action = None;
                 self.retire_voice();
                 self.retire_detail_social();
                 self.notification_access = None;
                 self.cloud_pending_owned.clear();
                 self.inventory_access = None;
-                self.family_running = None;
                 self.retire_quotes();
                 self.my_reviews.clear();
                 self.wishlist_status = Default::default();
@@ -710,54 +739,26 @@ impl State {
                         .filter(|id| *id != 0);
                     if self.family_running.as_ref().is_some_and(|running| Some(running.family_id) != next_id) {
                         self.family_running = None;
+                        self.family_copy_index = None;
                     }
                     self.family = Some(result.clone());
+                    crate::family::refresh_trusted_copies(self);
                 }
             }
             Event::FamilyRunningApps { steam_id, family_id, apps } => {
-                if self.phase == Phase::LoggedIn
-                    && self.steam_id != 0
-                    && self.steam_id == *steam_id
-                    && self.account != "demo"
-                    && self.online()
-                    && *family_id != 0
-                    && self.family.as_ref().is_none_or(|res| {
-                        res.as_ref()
-                            .ok()
-                            .and_then(|status| status.family.as_ref())
-                            .is_some_and(|group| group.id == *family_id)
-                    })
-                {
-                    let mut map: BTreeMap<AppId, Vec<model::FamilyPlayingMember>> = BTreeMap::new();
-                    for row in apps {
-                        if row.app_id == 0 {
-                            continue;
-                        }
-                        let members: Vec<model::FamilyPlayingMember> = row
-                            .playing_members
-                            .iter()
-                            .copied()
-                            .filter(|m| m.member != 0)
-                            .collect();
-                        if !members.is_empty() {
-                            map.insert(row.app_id, members);
-                        }
-                    }
-                    self.family_running = Some(crate::family::RunningSnapshot {
-                        family_id: *family_id,
-                        apps: map,
-                    });
-                }
+                crate::family::apply_running_report(self, *steam_id, *family_id, apps);
             }
             Event::PreferredCopyChanged { steam_id, family_id, app_id, lender, result, .. } => {
                 if self.phase == Phase::LoggedIn
                     && self.steam_id == *steam_id
+                    && self.online() && self.steam_id != 0 && self.account != "demo"
                     && result.is_ok()
                     && let Some(Ok(status)) = self.family.as_mut()
                     && let Some(family) = status.family.as_mut()
                     && family.id == *family_id
                 {
                     family.set_preferred_copy(*app_id, *lender);
+                    crate::family::refresh_trusted_copies(self);
                 }
             }
             Event::FamilyAction(r) => {
@@ -766,6 +767,17 @@ impl State {
                 }
                 let seq = self.family_action.as_ref().map_or(1, |(s, _)| s.saturating_add(1));
                 self.family_action = Some((seq, r.clone()));
+                if r.is_ok() {
+                    // Membership-changing commands don't prove a new roster.
+                    // Invalidate the old catalogue at the actor receipt, then
+                    // wait for a new verified Family response.
+                    if matches!(r, Ok(model::FamilyActionDone::Left | model::FamilyActionDone::Deleted
+                        | model::FamilyActionDone::Created | model::FamilyActionDone::Joined { .. }
+                        | model::FamilyActionDone::Removed)) {
+                        self.family = None;
+                    }
+                    crate::family::refresh_trusted_copies(self);
+                }
             }
             Event::SupportTicket { id, result } => {
                 self.support_messages.insert(id.clone(), result.clone());
@@ -1168,6 +1180,10 @@ impl State {
                 if self.phase == Phase::LoggedIn && self.steam_id == *owner && *epoch > self.launch_epoch {
                     self.launch_epoch = *epoch;
                     self.retire_cloud_choice_views();
+                    self.family = None;
+                    self.family_running = None;
+                    self.family_copy_index = None;
+                    self.family_action = None;
                     self.other_device_playing = None;
                     self.steam_collection_rules = None;
                     self.launch_scope = None;
@@ -1181,6 +1197,13 @@ impl State {
                     && *app_id != 0 && origin.is_none_or(|s| s.owner == *owner && s.login_epoch == *epoch && s.app_id == *app_id
                         && s.phase == crate::LaunchPhase::Cloud && self.matches_launch_receipt(&s)) {
                     self.cloud_review_origins.insert(*app_id, (report.clone(), *origin));
+                }
+            }
+            Event::DlcPlanReceipt { owner, login_epoch, app_id, ticket, accepted } => {
+                if self.online() && self.phase == Phase::LoggedIn && *owner != 0
+                    && self.steam_id == *owner && self.launch_epoch == *login_epoch
+                    && *app_id != 0 && *ticket != 0 {
+                    self.dlc_plan_receipts.entry((*app_id, *ticket)).or_insert(*accepted);
                 }
             }
             Event::CloudChoiceReceipt { ticket, status } => self.receive_cloud_choice(ticket, status),
@@ -1350,6 +1373,7 @@ impl State {
             Event::InventoryAccess { owner, key } => {
                 if self.phase == Phase::LoggedIn && self.online() && *owner == self.steam_id && *owner != 0 && self.account != "demo" {
                     self.inventory_access = Some(key.clone());
+                    crate::family::refresh_trusted_copies(self);
                 }
             }
             Event::CartStatus(status) => {
@@ -1450,6 +1474,7 @@ impl State {
                     self.retire_cloud_choice_views();
                     self.family = None;
                     self.family_running = None;
+                    self.family_copy_index = None;
                     self.family_action = None;
                     self.other_device_playing = None;
                     self.steam_collection_rules = None;
@@ -1459,7 +1484,6 @@ impl State {
                     self.retire_voice();
                     self.notification_access = None;
                     self.inventory_access = None;
-                    self.family_running = None;
                     self.retire_quotes();
                     self.my_reviews.clear();
                     self.wishlist_status = Default::default();
@@ -1504,6 +1528,20 @@ impl State {
         self.online() && self.phase == Phase::LoggedIn
             && self.steam_id != 0 && self.steam_id == s.owner
             && self.launch_epoch == s.epoch
+    }
+
+    /// Exact admission receipt in the current login, not a completion or progress signal.
+    pub fn frozen_dlc_receipt(&self, owner: SteamId, login_epoch: u64, app: AppId, ticket: u64) -> Option<bool> {
+        if owner == 0 || login_epoch == 0 || app == 0 || ticket == 0 || !self.online()
+            || self.phase != Phase::LoggedIn || self.steam_id != owner || self.launch_epoch != login_epoch { return None; }
+        self.dlc_plan_receipts.get(&(app,ticket)).copied()
+    }
+
+    /// Pending paired begin for the current browser visit. Unlike the finished
+    /// stamp this cannot authorize a file list or display a successful read.
+    pub fn cloud_pending_readout_stamp(&self, app: AppId) -> Option<CloudReadoutStamp> {
+        self.cloud_readouts.get(&app)
+            .filter(|s| self.cloud_stamp_current(s) && !s.finished && self.cloud_syncing.contains(&app)).copied()
     }
 
     /// Exact current display readout. No cache or a disconnected generation is not zero.
@@ -2305,22 +2343,45 @@ mod family_tests {
     #[test]
     fn retired_viewer_drops_family_actions_and_private_social_caches() {
         let login = |steam_id| Event::LoggedIn { steam_id, account: String::from("fixture") };
+        // A valid current account, complete member catalogue and actual per-App
+        // observation must exist before testing retirement of private caches.
+        // A globally empty running-apps response cannot prove copy availability.
+        let roster = Event::Family { steam_id: 20, result: Ok(FamilyStatus {
+            role: model::FamilyRole::Adult,
+            family: Some(Family {
+                id: 5,
+                shared_available: true,
+                members: vec![20, 30].into_iter().map(|steam_id| model::FamilyMember {
+                    steam_id, role: model::FamilyRole::Adult, ..Default::default()
+                }).collect(),
+                shared: vec![SharedApp { app_id: 10, name: "Game".into(), owners: vec![20, 30], excluded: false }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }) };
+        let running = Event::FamilyRunningApps { steam_id: 20, family_id: 5, apps: vec![
+            model::FamilyRunningApp { app_id: 10, playing_members: vec![
+                model::FamilyPlayingMember { member: 30, owner: 30 }] }
+        ] };
         for boundary in [
             Event::LoginCancelled, Event::LoginFailed("fixture".into()),
             Event::LoggedOut { reason: "fixture".into() }, Event::Link(crate::Link::Offline), login(30),
         ] {
             let mut state = State::default();
             state.apply(&login(20));
-            state.apply(&snapshot(20));
+            state.apply(&Event::Link(crate::Link::Online));
+            state.apply(&roster);
             state.apply(&Event::FamilyAction(Err("fixture".into())));
-            state.apply(&Event::FamilyRunningApps { steam_id: 20, family_id: 5, apps: vec![] });
+            state.apply(&running);
+            assert_eq!(state.family_running.as_ref().map(|r| r.family_id), Some(5));
             state.chats.insert(8, vec![]);
             state.chat_groups.insert(4, ChatGroup { id: 4, ..Default::default() });
             state.aliases.insert(8, Ok(vec![]));
             state.session_coplay.push((8, 10, 123));
             assert!(state.family.is_some() && state.family_running.is_some() && state.family_action.is_some());
             state.apply(&boundary);
-            state.apply(&snapshot(20));
+            state.apply(&roster);
+            state.apply(&running);
             assert!(state.family.is_none() && state.family_running.is_none() && state.family_action.is_none());
             assert!(!state.chats.contains_key(&8) && state.chat_groups.is_empty());
             assert!(!state.aliases.contains_key(&8) && state.session_coplay.is_empty());
@@ -3045,50 +3106,96 @@ mod group_tests {
     #[test]
     fn family_running_apps_retires_on_reconnect_offline_logout_and_family_error() {
         let mut s = State::default();
-        s.apply(&Event::LoggedIn { steam_id: 7, account: "alice".into() });
-        let running = Event::FamilyRunningApps {
-            steam_id: 7,
-            family_id: 11,
-            apps: vec![model::FamilyRunningApp {
-                app_id: 620,
-                playing_members: vec![model::FamilyPlayingMember { member: 8, owner: 8 }],
-            }],
-        };
+        let login = Event::LoggedIn { steam_id: 7, account: "alice".into() };
+        let roster = Event::Family { steam_id: 7, result: Ok(model::FamilyStatus {
+            role: model::FamilyRole::Adult,
+            family: Some(model::Family {
+                id: 11, shared_available: true,
+                members: vec![7,8].into_iter().map(|steam_id| model::FamilyMember {
+                    steam_id, role: model::FamilyRole::Adult, ..Default::default()
+                }).collect(),
+                shared: vec![model::SharedApp { app_id: 620, owners: vec![8], ..Default::default() }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }) };
+        let running = Event::FamilyRunningApps { steam_id: 7, family_id: 11, apps: vec![
+            model::FamilyRunningApp { app_id: 620, playing_members: vec![
+                model::FamilyPlayingMember { member: 8, owner: 8 }] }
+        ] };
+        s.apply(&login);
+        s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&running); // No signed family catalogue, not a valid observation.
+        assert!(s.family_running.is_none());
+        s.apply(&roster);
         s.apply(&running);
         assert_eq!(s.family_running.as_ref().map(|r| r.family_id), Some(11));
-
-        // Same-account reconnect clears connection-scoped running-apps state.
-        s.apply(&Event::LoggedIn { steam_id: 7, account: "alice".into() });
+        s.apply(&login);
+        s.apply(&running);
         assert!(s.family_running.is_none());
-
-        // Offline link clears running-apps state and blocks new running-apps events until online.
+        s.apply(&roster);
         s.apply(&running);
         assert!(s.family_running.is_some());
         s.apply(&Event::Link(crate::Link::Offline));
-        assert!(s.family_running.is_none());
         s.apply(&running);
         assert!(s.family_running.is_none());
-
-        // Back online: family error clears running-apps state.
         s.apply(&Event::Link(crate::Link::Online));
+        s.apply(&running);
+        assert!(s.family_running.is_none());
+        s.apply(&roster);
         s.apply(&running);
         assert!(s.family_running.is_some());
         s.apply(&Event::Family { steam_id: 7, result: Err("timeout".into()) });
         assert!(s.family_running.is_none());
-
-        // Logout clears running-apps state.
-        s.apply(&Event::Family {
-            steam_id: 7,
-            result: Ok(model::FamilyStatus {
-                role: model::FamilyRole::Adult,
-                family: Some(model::Family { id: 11, ..Default::default() }),
-                ..Default::default()
-            }),
-        });
+        s.apply(&roster);
         s.apply(&running);
         assert!(s.family_running.is_some());
         s.apply(&Event::LoggedOut { reason: "user".into() });
         assert!(s.family_running.is_none());
+    }
+
+    #[test]
+    fn frozen_dlc_rejected_receipt_is_current_and_cannot_be_replaced() {
+        let mut state = State { steam_id: 7, launch_epoch: 3, phase: Phase::LoggedIn,
+            account: "fixture".into(), ..Default::default() };
+        let receipt = |owner, login_epoch, accepted| Event::DlcPlanReceipt {
+            owner, login_epoch, app_id: 42, ticket: 8, accepted,
+        };
+        state.apply(&receipt(8, 3, true));
+        state.apply(&receipt(7, 2, true));
+        assert!(state.dlc_plan_receipts.is_empty());
+        state.apply(&receipt(7, 3, false));
+        state.apply(&receipt(7, 3, true));
+        assert_eq!(state.dlc_plan_receipts.get(&(42, 8)), Some(&false));
+        assert_eq!(state.frozen_dlc_receipt(7,3,42,8),Some(false));
+        assert_eq!(state.frozen_dlc_receipt(7,2,42,8),None);
+        assert_eq!(state.frozen_dlc_receipt(8,3,42,8),None);
+        state.apply(&Event::Link(crate::Link::Offline));
+        assert!(state.dlc_plan_receipts.is_empty());
+    }
+
+    #[test]
+    fn cloud_terminal_inbox_is_once_and_does_not_remove_watcher_receipt() {
+        use crate::{CloudChoiceStatus as S, CloudChoiceTicket, LaunchScope, LaunchPhase};
+        let mut s = State { steam_id: 7, account: "fixture".into(), launch_epoch: 9,
+            phase: Phase::LoggedIn, link: crate::Link::Online, ..Default::default() };
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 43, turn: 10, phase: LaunchPhase::Cloud };
+        let report = model::CloudReport { app_id: 43, review: Some(std::sync::Arc::new(())),
+            conflicts: vec![model::CloudConflict { name:"fixture".into(), ..Default::default() }], ..Default::default() };
+        let ticket = CloudChoiceTicket::prepare(7,9,Some(scope),&report).unwrap();
+        let event = |status| Event::CloudChoiceReceipt { ticket: ticket.clone(), status };
+        s.apply(&event(S::Accepted { scope:Some(scope) }));
+        s.apply(&event(S::Irrevocable));
+        assert!(s.take_cloud_choice_terminal_receipts().is_empty());
+        s.apply(&event(S::Completed { continued_launch:true }));
+        s.apply(&event(S::Completed { continued_launch:true }));
+        assert_eq!(s.take_cloud_choice_terminal_receipts().len(), 1);
+        assert!(s.cloud_choice_receipts.contains_key(&ticket.request_id()));
+        s.cloud_choice_receipts.clear(); // Even an evicted ticket cannot republish its terminal.
+        s.apply(&event(S::Completed { continued_launch:true }));
+        assert!(s.take_cloud_choice_terminal_receipts().is_empty());
+        s.apply(&Event::Link(crate::Link::Offline));
+        assert!(s.take_cloud_choice_terminal_receipts().is_empty());
     }
 }
 

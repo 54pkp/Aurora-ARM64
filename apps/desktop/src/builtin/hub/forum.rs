@@ -1,8 +1,8 @@
 //! Discussions: a game's forums with their topics, and threads with pages.
 //! Reading only; replying and starting topics are left to Steam for now.
 
-use super::{HubTab, HubView, Io, View, columns, error, pager, rich};
-use client::hub::{self, Request};
+use super::{HubTab, HubView, Io, View, columns, reader_error, reader_pager, rich};
+use client::hub::{self, ReaderPage, ReaderTarget};
 use egui::{Align, Align2, CornerRadius, Layout, Sense, Ui, vec2};
 use i18n::t;
 use model::AppId;
@@ -63,8 +63,8 @@ fn return_view(hv: &HubView, url: &str) -> Option<View> {
 
 // A removed last page can return either an error or an empty result.
 // Never request another page until the reader explicitly chooses it.
-fn previous(ui: &mut Ui, t: &Theme, page: u32, last: u32) -> Option<u32> {
-    if page > 1 && w::button(ui, t, Some(icons::CARET_LEFT), t!("Previous"), w::Kind::Secondary, w::Size::Sm).clicked() {
+fn previous(io: &mut Io, ui: &mut Ui, t: &Theme, page: u32, last: u32) -> Option<u32> {
+    if page > 1 && super::reader_button(io, ui, t, Some(icons::CARET_LEFT), &t!("Previous")) {
         Some((page - 1).min(last.max(1)))
     } else {
         None
@@ -74,22 +74,21 @@ fn previous(ui: &mut Ui, t: &Theme, page: u32, last: u32) -> Option<u32> {
 pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: AppId, forum: &str) {
     let page_key = format!("forum{app}/{forum}");
     let page = hv.pages.get(&page_key).copied().unwrap_or(1).max(1);
-    let key = hub::topics_key(app, forum, page);
-    let lang = io.lang();
-    let req = || Request::Topics { app_id: app, forum: forum.to_string(), page, language: lang.clone() };
-    let have = io.state.hub.topics.contains_key(&key);
-    hv.ask(io, key.clone(), have, req);
-    let data = match io.state.hub.topics.get(&key) {
-        None => return w::loading(ui, t, &t!("Loading…")),
-        Some(Err(e)) => {
-            if error(ui, t, e) {
-                hv.retry(io, req());
-            } else if let Some(p) = previous(ui, t, page, page) {
-                hv.pages.insert(page_key, p);
-            }
+    let target = ReaderTarget::Topics { forum: forum.to_owned(), page };
+    let data = match hv.reader_page(io, app, target.clone(), false) {
+        None => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            w::loading(ui, t, &t!("Loading…"));
+            if let Some(p) = previous(io, ui, t, page, page) { hv.pages.insert(page_key, p); }
             return;
         }
-        Some(Ok(d)) => d.clone(),
+        Some(Err(e)) => {
+            if reader_error(io, ui, t, &e) { hv.reader_page(io, app, target, true); }
+            if let Some(p) = previous(io, ui, t, page, page) { hv.pages.insert(page_key, p); }
+            return;
+        }
+        Some(Ok(ReaderPage::Topics(p))) => p,
+        Some(Ok(_)) => return,
     };
     let side = if io.overlay { 220.0 } else { 280.0 };
     columns(
@@ -118,13 +117,13 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
                 }
             }
             for topic in &data.topics {
-                if topic_row(ui, t, topic) && parent(&topic.url).and_then(|v| v.app()) == Some(app) {
+                if parent(&topic.url).and_then(|v| v.app()) == Some(app) && ui.push_id(topic.id, |ui| topic_row(io, ui, t, topic)).inner {
                     hv.thread_origin = hv.current().cloned().map(|v| (topic.url.clone(), v));
                     io.go(View::Thread(topic.url.clone()));
                 }
             }
             ui.add_space(10.0);
-            let next = if page > pages { previous(ui, t, page, pages) } else { pager(ui, t, page, pages) };
+            let next = if page > pages { previous(io, ui, t, page, pages) } else { reader_pager(io, ui, t, page, pages) };
             if let Some(p) = next {
                 hv.pages.insert(page_key.clone(), p);
             }
@@ -149,7 +148,7 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
                     let name = ui.painter().layout(f.name.clone(), w::font_medium(13.0), if current { t.accent } else { t.text }, r.width() - 70.0);
                     ui.painter().galley(egui::pos2(r.left() + 8.0, r.center().y - name.size().y / 2.0), name, t.text);
                     ui.painter().text(egui::pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, super::files::group(f.threads), w::font(12.0), t.text_faint);
-                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && let Some(path) = target {
+                    if let Some(path) = target && io.activate(ui, resp.on_hover_cursor(egui::CursorIcon::PointingHand)) {
                         io.go(View::Forum { app, forum: path.to_owned() });
                     }
                 }
@@ -161,7 +160,7 @@ pub(super) fn forum(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: 
 }
 
 /// One topic in the list. True when clicked.
-fn topic_row(ui: &mut Ui, t: &Theme, topic: &hub::Topic) -> bool {
+fn topic_row(io: &mut Io, ui: &mut Ui, t: &Theme, topic: &hub::Topic) -> bool {
     let width = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(width, 54.0), Sense::click());
     let hover = resp.hovered();
@@ -187,39 +186,46 @@ fn topic_row(ui: &mut Ui, t: &Theme, topic: &hub::Topic) -> bool {
     }
     ui.add_space(2.0);
     let resp = if topic.preview.is_empty() { resp } else { resp.on_hover_text(&topic.preview) };
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    io.activate(ui, resp.on_hover_cursor(egui::CursorIcon::PointingHand))
 }
 
 pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url: &str) {
     let page = hv.pages.get(url).copied().unwrap_or(1).max(1);
-    let key = hub::thread_key(url, page);
-    let lang = io.lang();
-    let req = || Request::Thread { url: url.to_string(), page, language: lang.clone() };
-    let label = io.state.hub.threads.get(&key).and_then(|result| result.as_ref().ok())
-        .map(|data| data.forum.as_str()).filter(|name| !name.is_empty());
-    if let Some(back) = return_view(hv, url)
-        && ui.link(w::text(format!("{}  {}", icons::CARET_LEFT, label.unwrap_or_else(|| t!("Discussions"))), 13.0, t.accent)).clicked()
-    {
-        if io.overlay && hv.stack.iter().rev().nth(1) == Some(&back) {
-            hv.stack.pop();
-        } else {
-            io.go(back);
-        }
+    let Some(app) = parent(url).and_then(|v| v.app()) else {
+        ui.label(w::text(t!("This discussion isn't available."), 14.0, t.text_dim));
         return;
-    }
-    let have = io.state.hub.threads.contains_key(&key);
-    hv.ask(io, key.clone(), have, req);
-    let data = match io.state.hub.threads.get(&key) {
-        None => return w::loading(ui, t, &t!("Loading…")),
-        Some(Err(e)) => {
-            if error(ui, t, e) {
-                hv.retry(io, req());
-            } else if let Some(p) = previous(ui, t, page, page) {
-                hv.pages.insert(url.to_string(), p);
+    };
+    let target = ReaderTarget::Thread { url: url.to_owned(), page };
+    let data = hv.reader_page(io, app, target.clone(), false);
+    let label = match &data {
+        Some(Ok(ReaderPage::Thread(d))) if !d.forum.is_empty() => d.forum.clone(),
+        _ => t!("Discussions").to_string(),
+    };
+    if let Some(back) = return_view(hv, url) {
+        let response = ui.link(w::text(format!("{}  {label}", icons::CARET_LEFT), 13.0, t.accent));
+        if io.activate(ui, response) {
+            if io.overlay && hv.stack.iter().rev().nth(1) == Some(&back) {
+                hv.stack.pop();
+            } else {
+                io.go(back);
             }
             return;
         }
-        Some(Ok(d)) => d.clone(),
+    }
+    let data = match data {
+        None => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            w::loading(ui, t, &t!("Loading…"));
+            if let Some(p) = previous(io, ui, t, page, page) { hv.pages.insert(url.to_string(), p); }
+            return;
+        }
+        Some(Err(e)) => {
+            if reader_error(io, ui, t, &e) { hv.reader_page(io, app, target, true); }
+            if let Some(p) = previous(io, ui, t, page, page) { hv.pages.insert(url.to_string(), p); }
+            return;
+        }
+        Some(Ok(ReaderPage::Thread(t))) => t,
+        Some(Ok(_)) => return,
     };
     ui.horizontal(|ui| {
         if data.locked {
@@ -238,14 +244,14 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
         if data.posts.is_empty() {
             ui.label(w::text(t!("No results"), 13.0, t.text_dim));
         }
-        if let Some(p) = previous(ui, t, page, pages) {
+        if let Some(p) = previous(io, ui, t, page, pages) {
             hv.pages.insert(url.to_string(), p);
         }
     }
     ui.horizontal(|ui| {
         ui.label(w::text_bold(t!("{n} replies", n = data.total), 13.0, t.text_dim));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if page <= pages && let Some(p) = pager_compact(ui, t, page, pages) {
+            if page <= pages && let Some(p) = pager_compact(io, ui, t, page, pages) {
                 hv.pages.insert(url.to_string(), p);
             }
         });
@@ -256,24 +262,26 @@ pub(super) fn thread(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, url:
         post(hv, ui, t, io, p, Some(first + i as u64 + 1), false);
         ui.add_space(8.0);
     }
-    if page <= pages && let Some(p) = pager(ui, t, page, pages) {
+    if page <= pages && let Some(p) = reader_pager(io, ui, t, page, pages) {
         hv.pages.insert(url.to_string(), p);
     }
 }
 
-fn pager_compact(ui: &mut Ui, t: &Theme, page: u32, pages: u32) -> Option<u32> {
+fn pager_compact(io: &mut Io, ui: &mut Ui, t: &Theme, page: u32, pages: u32) -> Option<u32> {
     if pages <= 1 {
         return None;
     }
     let mut to = None;
     ui.add_enabled_ui(page < pages, |ui| {
-        if w::icon_button(ui, t, icons::CARET_RIGHT, &t!("Next"), false, 0).clicked() {
+        let go = w::icon_button(ui, t, icons::CARET_RIGHT, &t!("Next"), false, 0);
+        if io.activate(ui, go) {
             to = Some(page + 1);
         }
     });
     ui.label(w::text(format!("{page} / {pages}"), 12.5, t.text_dim));
     ui.add_enabled_ui(page > 1, |ui| {
-        if w::icon_button(ui, t, icons::CARET_LEFT, &t!("Previous"), false, 0).clicked() {
+        let go = w::icon_button(ui, t, icons::CARET_LEFT, &t!("Previous"), false, 0);
+        if io.activate(ui, go) {
             to = Some(page - 1);
         }
     });
@@ -286,10 +294,11 @@ fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, nu
     egui::Frame::new().fill(fill).corner_radius(t.corner_small()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            let avatar = p.avatar.clone().unwrap_or_else(|| model::art::avatar(None));
+            let avatar = p.avatar.as_ref().filter(|url| !io.native() || super::reader_image(url))
+                .cloned().unwrap_or_else(|| model::art::avatar(None));
             let r = w::avatar(ui, t, &avatar, if op { 40.0 } else { 32.0 }, None);
             let name = ui.add(egui::Label::new(w::text_semibold(&p.name, 14.0, if op { t.accent } else { t.text })).sense(Sense::click()));
-            if (r.clicked() || name.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()) && p.author != 0 {
+            if !io.native() && (r.clicked() || name.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()) && p.author != 0 {
                 io.go(View::Page("profile".into(), Some(p.author.to_string())));
             }
             if p.time > 0 {
@@ -302,7 +311,7 @@ fn post(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, p: &hub::Post, nu
             }
         });
         ui.add_space(6.0);
-        let doc = rich::parse(&p.html);
+        let doc = super::reader_doc(io, &p.html);
         if let Some(click) = rich::show(ui, t, &doc, 14.0) {
             hv.follow(io, click);
         }

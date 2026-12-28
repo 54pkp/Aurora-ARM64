@@ -1742,6 +1742,132 @@ async fn catalog_app_info_counted(conn: &Connection, ids: &[AppId], language: &s
     Ok(CatalogBatchReply { apps, unknown, terminal, meta, tokens: token_counts, counts })
 }
 
+/// Public Game Info read, kept separate from user news and catalog mutations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailGameInfoRequest {
+    pub owner: model::SteamId,
+    pub app_id: AppId,
+    pub language: String,
+    pub login_generation: u64,
+    pub visit_generation: u64,
+    /// Opaque request generation, advanced on a fresh retry.
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetailGameInfoData {
+    pub category_ids: Vec<u32>,
+    pub release_unix: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetailGameInfoResult {
+    Ready(DetailGameInfoData),
+    Empty,
+    Failed,
+}
+
+/// Once out of Loading, further results from the old request are ignored.
+pub fn take_detail_game_info_receipt(
+    active: &mut Option<DetailGameInfoRequest>,
+    (request, result): (DetailGameInfoRequest, DetailGameInfoResult),
+) -> Option<DetailGameInfoResult> {
+    if active.as_ref() != Some(&request) {
+        return None;
+    }
+    active.take();
+    Some(result)
+}
+
+fn exact_detail_game_info(batch: CatalogBatchReply, app_id: AppId) -> DetailGameInfoResult {
+    // Missing/filtered/ambiguous replies are not an explicit empty Game Info.
+    let Some(app) = exact_manual_metadata(batch, app_id) else {
+        return DetailGameInfoResult::Failed;
+    };
+    let mut category_ids: Vec<u32> = app.categories.into_iter().filter_map(|id| u32::try_from(id).ok()).collect();
+    category_ids.sort_unstable();
+    category_ids.dedup();
+    let release_unix = app.library_sort.release.filter(|&time| time != 0);
+    if category_ids.is_empty() && release_unix.is_none() {
+        DetailGameInfoResult::Empty
+    } else {
+        DetailGameInfoResult::Ready(DetailGameInfoData { category_ids, release_unix })
+    }
+}
+
+/// The session owner must check the opaque login and visit generations before
+/// dispatching and again before publishing this result. This read never fills
+/// an owned catalog, makes a user news request or grants family entitlement.
+pub async fn read_detail_game_info(
+    conn: &Connection,
+    request: DetailGameInfoRequest,
+) -> (DetailGameInfoRequest, DetailGameInfoResult) {
+    let same_connection = || request.owner != 0 && conn.steam_id() == request.owner
+        && conn.is_logged_on() && !conn.is_closed();
+    let locale_ok = !request.language.is_empty() && request.language.len() <= 32
+        && request.language.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+    let result = if request.app_id == 0 || request.generation == 0
+        || request.login_generation == 0 || request.visit_generation == 0
+        || !locale_ok || !same_connection()
+    {
+        DetailGameInfoResult::Failed
+    } else {
+        let ids = [request.app_id];
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            catalog_app_info_counted(conn, &ids, &request.language),
+        ).await {
+            Ok(Ok(batch)) if same_connection() => exact_detail_game_info(batch, request.app_id),
+            _ => DetailGameInfoResult::Failed,
+        }
+    };
+    (request, result)
+}
+
+#[cfg(test)]
+#[test]
+fn w14_game_info_distinguishes_verified_empty_from_missing_and_foreign() {
+    let batch = |apps| CatalogBatchReply {
+        apps,
+        unknown: Default::default(), terminal: Default::default(),
+        meta: Default::default(), tokens: Default::default(), counts: Default::default(),
+    };
+    let fixture = || OwnedApp { app_id: 123, kind: "game".into(), ..Default::default() };
+    assert_eq!(exact_detail_game_info(batch(Vec::new()), 123), DetailGameInfoResult::Failed);
+    assert_eq!(exact_detail_game_info(batch(vec![fixture()]), 124), DetailGameInfoResult::Failed);
+    assert_eq!(exact_detail_game_info(batch(vec![fixture(), fixture()]), 123), DetailGameInfoResult::Failed);
+    assert_eq!(exact_detail_game_info(batch(vec![fixture()]), 123), DetailGameInfoResult::Empty);
+    let mut app = fixture();
+    app.categories = vec![29, 2, 2];
+    app.library_sort.release = Some(1234);
+    assert_eq!(exact_detail_game_info(batch(vec![app]), 123), DetailGameInfoResult::Ready(DetailGameInfoData {
+        category_ids: vec![2, 29], release_unix: Some(1234)
+    }));
+}
+
+#[cfg(test)]
+#[test]
+fn w14_game_info_rejects_old_locale_app_login_visit_and_retry_receipts() {
+    let current = DetailGameInfoRequest {
+        owner: 7, app_id: 123, language: "schinese".into(),
+        login_generation: 2, visit_generation: 3, generation: 4,
+    };
+    let mut active = Some(current.clone());
+    for candidate in [
+        DetailGameInfoRequest { owner: 8, ..current.clone() },
+        DetailGameInfoRequest { app_id: 124, ..current.clone() },
+        DetailGameInfoRequest { language: "english".into(), ..current.clone() },
+        DetailGameInfoRequest { login_generation: 1, ..current.clone() },
+        DetailGameInfoRequest { visit_generation: 2, ..current.clone() },
+        DetailGameInfoRequest { generation: 3, ..current.clone() },
+    ] {
+        assert_eq!(take_detail_game_info_receipt(&mut active, (candidate, DetailGameInfoResult::Empty)), None);
+    }
+    assert_eq!(take_detail_game_info_receipt(&mut active, (current.clone(), DetailGameInfoResult::Failed)),
+        Some(DetailGameInfoResult::Failed));
+    assert_eq!(take_detail_game_info_receipt(&mut active, (current, DetailGameInfoResult::Empty)), None);
+}
+
 // The targeted result is read from the same strict CM/HTTP PICS path as
 // the catalog but has no cache/publication authority. Entitlement is checked
 // independently using the current accepted package-membership receipt.

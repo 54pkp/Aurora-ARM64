@@ -42,6 +42,8 @@ pub enum Request {
     Guide { file_id: u64, language: String },
     /// Comments under a Workshop item or guide.
     FileComments { file_id: u64, creator: SteamId, start: u32 },
+    /// Read-only native reader request with a per-login, per-attempt receipt.
+    Reader(ReaderTicket),
     /// A page of a discussion forum. `forum` is the forum's path after
     /// `/app/<id>/` (`discussions/0/`, `tradingforum/`); empty = the game's
     /// main forum. Also lists the game's other forums.
@@ -75,6 +77,7 @@ pub enum Response {
     UserFileGames { steam_id: SteamId, kind: FileKind, language: String, result: Result<Vec<(AppId, String)>, String> },
     Guide { file_id: u64, language: String, result: Result<Guide, String> },
     FileComments { file_id: u64, result: Result<model::Comments, String> },
+    Reader { ticket: ReaderTicket, result: Result<ReaderPage, String> },
     Topics { key: String, result: Result<TopicPage, String> },
     Thread { key: String, result: Result<Thread, String> },
     News { app_id: AppId, result: Result<Vec<News>, String> },
@@ -168,6 +171,35 @@ impl FileQuery {
     pub fn key(&self) -> String {
         format!("{self:?}")
     }
+}
+
+/// All dimensions that distinguish an asynchronous native reader result.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReaderTicket {
+    pub owner: SteamId,
+    pub login_generation: u64,
+    pub app: AppId,
+    pub language: String,
+    pub attempt: u64,
+    pub target: ReaderTarget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ReaderTarget {
+    Guides(FileQuery),
+    Guide { file_id: u64, creator: SteamId },
+    Comments { file_id: u64, creator: SteamId, start: u32 },
+    Topics { forum: String, page: u32 },
+    Thread { url: String, page: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub enum ReaderPage {
+    Guides(FilePage),
+    Guide(Guide),
+    Comments(model::Comments),
+    Topics(TopicPage),
+    Thread(Thread),
 }
 
 /// One entry in a list of shared files.
@@ -390,6 +422,7 @@ pub struct Cache {
     pub user_file_games: crate::read_cache::ReadCache<(SteamId, FileKind), Result<Vec<(AppId, String)>, String>, 32>,
     pub guides: crate::read_cache::ReadCache<u64, Result<Guide, String>, 32>,
     pub comments: crate::read_cache::ReadCache<u64, Result<model::Comments, String>, 64>,
+    reader: crate::read_cache::ReadCache<ReaderTicket, Result<ReaderPage, String>, 48>,
     pub topics: crate::read_cache::ReadCache<String, Result<TopicPage, String>, 64>,
     pub threads: crate::read_cache::ReadCache<String, Result<Thread, String>, 64>,
     pub news: crate::read_cache::ReadCache<AppId, Result<Vec<News>, String>, 64>,
@@ -409,6 +442,10 @@ impl Cache {
         self.home_activity.get(&(owner, language.to_owned()))
     }
 
+    pub fn reader(&self, ticket: &ReaderTicket) -> Option<&Result<ReaderPage, String>> {
+        self.reader.get(ticket)
+    }
+
     pub fn apply(&mut self, r: &Response) {
         match r {
             Response::Item { file_id, result, .. } => {
@@ -425,6 +462,12 @@ impl Cache {
             }
             Response::FileComments { file_id, result } => {
                 self.comments.insert(*file_id, result.clone());
+            }
+            Response::Reader { ticket, result } => {
+                // One terminal result per exact request. Other attempts can arrive in any order.
+                if !self.reader.contains_key(ticket) {
+                    self.reader.insert(ticket.clone(), result.clone());
+                }
             }
             Response::Topics { key, result } => {
                 self.topics.insert(key.clone(), result.clone());
@@ -607,8 +650,18 @@ pub(crate) async fn handle(conn: Connection, me: SteamId, web: Result<Arc<Web>, 
             out(Response::Guide { file_id, result, language });
         }
         Request::FileComments { file_id, creator, start } => {
-            let result = file_comments(&web_or_anon, file_id, creator, start).await;
+            let result = file_comments(&web_or_anon, file_id, creator, start, None).await;
             out(Response::FileComments { file_id, result });
+        }
+        Request::Reader(ticket) => {
+            let result = if ticket.owner != me || ticket.owner == 0 || ticket.login_generation == 0
+                || ticket.attempt == 0 || ticket.app == 0 || ticket.language.is_empty()
+            {
+                Err("The community reader session changed.".into())
+            } else {
+                read_reader_page(&conn, &web_or_anon, &ticket).await
+            };
+            out(Response::Reader { ticket, result });
         }
         Request::Topics { app_id, forum, page, language } => {
             let key = topics_key(app_id, &forum, page);
@@ -902,23 +955,94 @@ async fn favorite(web: &Web, app_id: AppId, file_id: u64, add: bool) -> Result<(
     if r.status().is_success() { Ok(()) } else { Err(format!("Steam answered {}", r.status())) }
 }
 
-async fn file_comments(web: &Web, file_id: u64, creator: SteamId, start: u32) -> Result<model::Comments, String> {
-    let v: serde_json::Value = web
-        .http
-        .get(format!("{COMMUNITY}/comment/PublishedFile_Public/render/{creator}/{file_id}/"))
-        .query(&[("start", start.to_string()), ("count", "10".to_string())])
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|_| "Comments aren't available".to_string())?;
-    if v.get("success").and_then(|s| s.as_bool()) != Some(true) {
-        return Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("Comments aren't available").to_string());
+async fn read_reader_page(conn: &Connection, web: &Web, t: &ReaderTicket) -> Result<ReaderPage, String> {
+    match &t.target {
+        ReaderTarget::Guides(q) if q.app_id == t.app && q.kind == FileKind::Guides && !q.mature => {
+            files(conn, q).await.map(ReaderPage::Guides)
+        }
+        ReaderTarget::Guide { file_id, creator } if *file_id != 0 && *creator != 0 => {
+            let url = guide_url(*file_id, &t.language);
+            let g = crate::market::page(web, &url).await.and_then(|body| parse_guide(&body))?;
+            if g.title.is_empty() && g.overview.is_empty() && g.sections.is_empty() {
+                return Err("Steam didn't send the guide".into());
+            }
+            Ok(ReaderPage::Guide(g))
+        }
+        ReaderTarget::Comments { file_id, creator, start } if *file_id != 0 && *creator != 0 && *start % 10 == 0 => {
+            file_comments(web, *file_id, *creator, *start, Some(&t.language))
+                .await.map(ReaderPage::Comments)
+        }
+        ReaderTarget::Topics { forum, page } if *page > 0 && reader_forum(forum) => {
+            let url = topics_url(t.app, forum, *page, &t.language)?;
+            crate::market::page(web, &url).await
+                .and_then(|b| parse_topics(&b, t.app)).map(ReaderPage::Topics)
+        }
+        ReaderTarget::Thread { url, page } if *page > 0 && reader_thread(t.app, url) => {
+            let url = thread_url(url, *page, &t.language)?;
+            crate::market::page(web, &url).await
+                .and_then(|b| parse_thread(&b)).map(ReaderPage::Thread)
+        }
+        _ => Err("Not available in the read-only community reader.".into()),
     }
-    let html = v.get("comments_html").and_then(|h| h.as_str()).unwrap_or_default();
-    let total = v.get("total_count").and_then(|n| n.as_u64().or_else(|| n.as_str()?.parse().ok())).unwrap_or(0) as u32;
-    Ok(model::Comments { items: crate::social::parse_comments(html), total })
+}
+
+fn numeric_segment(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn reader_forum(forum: &str) -> bool {
+    let s = forum.strip_suffix('/').unwrap_or(forum);
+    match s.split('/').collect::<Vec<_>>().as_slice() {
+        [""] | ["discussions"] | ["tradingforum"] | ["eventcomments"] => true,
+        ["discussions" | "tradingforum" | "eventcomments", n] => numeric_segment(n),
+        _ => false,
+    }
+}
+
+fn reader_thread(app: AppId, url: &str) -> bool {
+    let prefix = format!("{COMMUNITY}/app/{app}/");
+    let Some(s) = url.strip_prefix(&prefix) else { return false };
+    let s = s.strip_suffix('/').unwrap_or(s);
+    match s.split('/').collect::<Vec<_>>().as_slice() {
+        ["discussions" | "tradingforum" | "eventcomments", n, topic] => {
+            numeric_segment(n) && numeric_segment(topic) && topic.parse::<u64>().is_ok_and(|id| id != 0)
+        }
+        ["tradingforum" | "eventcomments", topic] => numeric_segment(topic)
+            && topic.parse::<u64>().is_ok_and(|id| id != 0),
+        _ => false,
+    }
+}
+
+async fn file_comments(web: &Web, file_id: u64, creator: SteamId, start: u32, language: Option<&str>) -> Result<model::Comments, String> {
+    let mut req = web.http
+        .get(format!("{COMMUNITY}/comment/PublishedFile_Public/render/{creator}/{file_id}/"))
+        .query(&[("start", start.to_string()), ("count", "10".to_string())]);
+    if let Some(language) = language { req = req.query(&[("l", language)]); }
+    let v: serde_json::Value = req.send().await
+        .and_then(|r| r.error_for_status())
+        .map_err(|_| "Comments aren't available".to_string())?
+        .json().await
+        .map_err(|_| "Steam sent an unreadable comments page.".to_string())?;
+    parse_reader_comments(&v, start)
+}
+
+fn parse_reader_comments(v: &serde_json::Value, start: u32) -> Result<model::Comments, String> {
+    if v.get("success").and_then(|s| s.as_bool()) != Some(true) {
+        return Err("Comments aren't available".into());
+    }
+    let invalid = || "Steam sent an unreadable comments page.".to_string();
+    let total = v.get("total_count").and_then(|n| n.as_u64().or_else(|| n.as_str()?.parse().ok()))
+        .and_then(|n| u32::try_from(n).ok()).ok_or_else(invalid)?;
+    let html = match v.get("comments_html") {
+        Some(v) => v.as_str().ok_or_else(invalid)?,
+        None if start >= total => "", // The explicit count proves a now-empty page.
+        None => return Err(invalid()),
+    };
+    let items = crate::social::parse_comments(html);
+    if items.is_empty() && start < total {
+        return Err(invalid());
+    }
+    Ok(model::Comments { items, total })
 }
 
 async fn news(app_id: AppId, count: u32, language: &str) -> Result<Vec<News>, String> {
@@ -1542,4 +1666,53 @@ fn home_activity_isolated_by_owner_and_language_and_cleared_after_post() {
     assert!(cache.home_activity(2, "schinese").is_none());
     cache.apply(&Response::StatusPosted { result: Ok(()) });
     assert!(cache.home_activity(1, "schinese").is_none());
+}
+
+#[cfg(test)]
+mod w14_reader_tests {
+    use super::*;
+
+    fn ticket(start: u32, attempt: u64, language: &str) -> ReaderTicket {
+        ReaderTicket { owner: 11, login_generation: 4, app: 17, language: language.into(), attempt,
+            target: ReaderTarget::Comments { file_id: 27, creator: 37, start } }
+    }
+
+    #[test]
+    fn w14_reader_out_of_order_pages_retries_and_language_do_not_alias() {
+        let mut cache = Cache::default();
+        let page_zero = ticket(0, 1, "english");
+        let older = ticket(10, 2, "english");
+        let current = ticket(10, 3, "english");
+        cache.apply(&Response::Reader { ticket: current.clone(), result: Err("new failure".into()) });
+        for ticket in [older, page_zero, current.clone()] {
+            cache.apply(&Response::Reader {
+                ticket,
+                result: Ok(ReaderPage::Comments(model::Comments { items: vec![], total: 10 })),
+            });
+        }
+        assert!(matches!(cache.reader(&current), Some(Err(reason)) if reason == "new failure"));
+        assert!(cache.reader(&ticket(10, 3, "schinese")).is_none());
+        assert!(cache.reader(&ReaderTicket { login_generation: 5, .. current.clone() }).is_none());
+        assert!(cache.reader(&ReaderTicket { owner: 12, .. current.clone() }).is_none());
+        assert!(cache.reader(&ReaderTicket { app: 18, .. current.clone() }).is_none());
+        assert!(cache.reader(&ReaderTicket { target: ReaderTarget::Comments { file_id: 27, creator: 38, start: 10 }, .. current }).is_none());
+    }
+
+    #[test]
+    fn w14_reader_empty_is_not_missing_or_malformed() {
+        let ok = serde_json::json!({"success": true, "total_count": "10", "comments_html": ""});
+        assert!(parse_reader_comments(&ok, 10).unwrap().items.is_empty());
+        assert!(parse_reader_comments(&ok, 0).is_err());
+        assert!(parse_reader_comments(&serde_json::json!({"success": true}), 0).is_err());
+        assert!(parse_reader_comments(&serde_json::json!({"success": false, "total_count": 0, "comments_html": ""}), 0).is_err());
+    }
+
+    #[test]
+    fn w14_reader_discussions_stay_on_exact_app_and_read_route() {
+        assert!(reader_thread(42, "https://steamcommunity.com/app/42/discussions/0/7/"));
+        assert!(!reader_thread(42, "https://steamcommunity.com/app/41/discussions/0/7/"));
+        assert!(!reader_thread(42, "https://steamcommunity.com/app/42/discussions/0/7/?foo=1"));
+        assert!(!reader_thread(42, "https://steamcommunity.com/app/42/workshop/7/"));
+        assert!(!reader_forum("discussions/../edit"));
+    }
 }

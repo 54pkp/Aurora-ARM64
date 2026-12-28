@@ -739,6 +739,7 @@ struct View {
     stale: bool,
     motion_reason: MotionReason,
     selected_back_only: bool,
+    exact_gyro_instance: bool,
     details: Option<details::Tracking>,
     retired: bool,
 }
@@ -807,6 +808,7 @@ impl View {
             return (same.next().is_none() && bound.matches(pad) && transport_matches(pad)
                 && bound.has_gyro == pad.has_gyro && addressable(pads, pad)).then_some((pad, false));
         }
+        if self.exact_gyro_instance { return None; }
         // A changed instance ID has no stable meaning for external USB/Bluetooth twins.
         // Only the launcher's source-bound primary Odin stream has a trusted composite mark.
         let profile = owned_target(self.bound.as_ref()?)?;
@@ -905,7 +907,7 @@ impl View {
                 self.gyro_scope = scope;
             }
             // A B press wins even if it was released before the next UI frame.
-            self.motion_back |= pad.live.raw_buttons & back != 0;
+            self.motion_back |= !self.exact_gyro_instance && pad.live.raw_buttons & back != 0;
             if self.motion_back {
                 self.motion_capture.stop();
             } else if self.gyro_scope.is_some() {
@@ -922,6 +924,7 @@ impl View {
             self.stale = false;
         } else if !chosen_id.is_empty()
             && match_count == 0
+            && !self.exact_gyro_instance
             && !self.stale
             && self.live.is_none()
             && !self.disconnected
@@ -1292,14 +1295,18 @@ pub(super) fn device_rows(
         .collect()
 }
 
+fn wizard_motion_gate(
+    pad: &DetectedController, eligible: &[&DetectedController], global: Option<EmulatedDevice>,
+) -> Result<(), String> {
+    let targets = active_target_metadata(eligible, global);
+    gyro_gate_warning(gyro_calibration_gate(pad, targets.as_deref())).map_or(Ok(()), Err)
+}
+
 fn wizard_gyro_device(devices: &DetectionSnapshot, global: Option<EmulatedDevice>) -> Result<&DetectedController, String> {
     let usable: Vec<_> = devices.controllers.iter().filter(|p| addressable(&devices.controllers, p)).collect();
     let primary = select_gyro_pad(&usable, global)
         .ok_or_else(|| t!("No accessible motion controller").to_owned())?;
-    let targets = active_target_metadata(&usable, global);
-    if let Some(reason) = gyro_gate_warning(gyro_calibration_gate(primary, targets.as_deref())) {
-        return Err(reason);
-    }
+    wizard_motion_gate(primary, &usable, global)?;
     Ok(primary)
 }
 
@@ -1313,6 +1320,192 @@ pub(super) fn wizard_gyro_rows(bp: &BigPicture, devices: &DetectionSnapshot) -> 
     device_rows(bp, devices, TestOrigin::WizardGyro).into_iter().filter(|r| {
         matches!(r, Row::Button { act: Act::TestController(req), .. } if req.pad.matches(primary))
     }).collect()
+}
+
+/// A visible choice is bound to the wizard's full live endpoint, never its
+/// name, current slot, or array position. The Settings wizard and layout page
+/// use the same motion gate; the latter offers explicit selection of twins.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) struct LayoutGyroChoice {
+    device: Device,
+    transport: client::ConnectionKind,
+    pub(in crate::bigpicture) label: String,
+    pub(in crate::bigpicture) unavailable: Option<String>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl LayoutGyroChoice {
+    pub(in crate::bigpicture) fn focus_id(&self, stem: Id) -> Id {
+        stem.with((self.device.id.as_str(), self.device.backend, self.device.vendor, self.device.product,
+            format!("{:?}", self.transport)))
+    }
+
+    fn selected<'a>(&self, devices: &'a DetectionSnapshot) -> Option<&'a DetectedController> {
+        devices.controllers.iter().find(|p| self.device.matches(p) && self.device.has_gyro == p.has_gyro
+            && self.transport == p.connection && addressable(&devices.controllers, p))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) fn layout_gyro_choices(devices: &DetectionSnapshot) -> Vec<LayoutGyroChoice> {
+    let eligible: Vec<_> = devices.controllers.iter().filter(|p| addressable(&devices.controllers, p)).collect();
+    let global = configured_global_target();
+    eligible.iter().enumerate().map(|(index, &pad)| LayoutGyroChoice {
+        device: Device::from(pad), transport: pad.connection,
+        label: t!("Controller {number} · {name}", number = index + 1, name = controller_label(pad)),
+        unavailable: wizard_motion_gate(pad, &eligible, global).err(),
+    }).collect()
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const LAYOUT_GYRO_SAMPLE_AGE: Duration = Duration::from_millis(750);
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+const LAYOUT_GYRO_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutGyroState { Sampling, Applied, Lost, TimedOut, Rejected }
+
+/// Page-owned passive tap. It never replaces Settings' input-test owner or
+/// blocks normal Back navigation; only the explicit calibrated bias can write.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) struct LayoutGyroCalibration {
+    scope: GyroCalibrationScope,
+    device: Device,
+    source: Arc<Mutex<(View, Option<Instant>)>>,
+    subscription: Option<Box<dyn Send + Sync>>,
+    cal: GyroCalibrator,
+    started: Instant,
+    virtual_target: Option<EmulatedDevice>,
+    status: LayoutGyroState,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl LayoutGyroCalibration {
+    pub(in crate::bigpicture) fn start(choice: &LayoutGyroChoice, ctx: &Context) -> Result<Self, String> {
+        let snapshot = client::poll_controllers();
+        let pad = choice.selected(&snapshot)
+            .ok_or_else(|| t!("The selected controller is no longer available.").to_owned())?;
+        let eligible: Vec<_> = snapshot.controllers.iter().filter(|p| addressable(&snapshot.controllers, p)).collect();
+        let virtual_target = configured_global_target();
+        wizard_motion_gate(pad, &eligible, virtual_target)?;
+        let (scope, bias) = gyro_calibration_snapshot(&pad.id)
+            .ok_or_else(|| t!("Waiting for live motion input. Try again when a sample is available.").to_owned())?;
+        if !pad.live.has_motion {
+            return Err(t!("Waiting for live motion input. Try again when a sample is available.").into());
+        }
+        let mut cal = GyroCalibrator::with_prior_bias(true, bias);
+        cal.start().map_err(|_| t!("Gyro calibration is unavailable.").to_owned())?;
+        let mut view = View {
+            transport: Some(pad.connection), exact_gyro_instance: true,
+            bound: Some(Arc::new(Device::from(pad))), gyro_scope: Some(scope.clone()),
+            ..View::default()
+        };
+        view.motion_capture.start();
+        let source = Arc::new(Mutex::new((view, None)));
+        let received = source.clone();
+        let device = Device::from(pad);
+        let target = device.clone();
+        let wake = ctx.clone();
+        let swap = false; // Launcher Back is owned by the page; do not interpret raw B here.
+        let subscription = Box::new(DetectionSnapshot::observe_inputs(move |next| {
+            let mut lock = received.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            lock.0.ingest(&target, next, swap, now);
+            lock.1 = Some(now);
+            wake.request_repaint_after(Duration::from_millis(16));
+        }));
+        Ok(Self { scope, device, source, subscription: Some(subscription), cal,
+            started: Instant::now(), virtual_target, status: LayoutGyroState::Sampling })
+    }
+
+    /// Consume at most one new finite observation and verify the write against
+    /// the same backend sensor generation. No persistent profile is implied.
+    pub(in crate::bigpicture) fn tick(&mut self, ctx: &Context, authorize: impl FnOnce(&mut dyn FnMut() -> bool) -> bool) {
+        if self.status != LayoutGyroState::Sampling {
+            if self.status == LayoutGyroState::Applied
+                && !gyro_calibration_snapshot(&self.device.id).is_some_and(|(scope, _)| scope == self.scope)
+            {
+                self.status = LayoutGyroState::Lost;
+            }
+            return;
+        }
+        let virtual_target = configured_global_target();
+        let mut lock = self.source.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let (view, observed) = &mut *lock;
+        let same_source = view.gyro_scope.as_ref() == Some(&self.scope)
+            && virtual_target == self.virtual_target;
+        self.status = if let Some(reason) = layout_gyro_invalid_at(
+            now, self.started, *observed, same_source, view.disconnected,
+        ) {
+            reason
+        } else if let Some(bias) = finish_gyro_sample(&mut self.cal, view.motion_capture.take(), false) {
+            let mut write = || apply_gyro_calibration(&self.scope, bias)
+                && gyro_calibration_snapshot(&self.device.id)
+                    .is_some_and(|(scope, value)| scope == self.scope && value == bias);
+            if authorize(&mut write) {
+                LayoutGyroState::Applied
+            } else {
+                LayoutGyroState::Rejected
+            }
+        } else {
+            LayoutGyroState::Sampling
+        };
+        if self.status != LayoutGyroState::Sampling {
+            self.cal.cancel();
+            view.retire_calibration();
+            drop(lock); // Never drop a subscription while holding its callback lock.
+            self.subscription = None;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(LAYOUT_GYRO_SAMPLE_AGE);
+        }
+    }
+
+    pub(in crate::bigpicture) fn message(&self) -> String {
+        match self.status {
+            LayoutGyroState::Sampling => match self.cal.state() {
+                CalibrationState::Sampling { collected, target, .. } =>
+                    t!("Keep the controller still · {collected}/{target}", collected = collected, target = target),
+                _ => t!("Waiting for live motion input").into(),
+            },
+            LayoutGyroState::Applied => t!("Gyro calibrated and verified for this connection.").into(),
+            LayoutGyroState::Lost => t!("The selected controller or motion source changed. Select it again.").into(),
+            LayoutGyroState::TimedOut => t!("No new stationary motion samples. Retry calibration.").into(),
+            LayoutGyroState::Rejected => t!("Gyro calibration could not be verified. Select the controller again.").into(),
+        }
+    }
+
+    pub(in crate::bigpicture) fn sampling(&self) -> bool {
+        self.status == LayoutGyroState::Sampling
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn layout_gyro_invalid_at(
+    now: Instant, started: Instant, last_observation: Option<Instant>,
+    same_source: bool, disconnected: bool,
+) -> Option<LayoutGyroState> {
+    if disconnected || !same_source {
+        Some(LayoutGyroState::Lost)
+    } else if now.saturating_duration_since(started) > LAYOUT_GYRO_TIMEOUT
+        || now.saturating_duration_since(last_observation.unwrap_or(started)) > LAYOUT_GYRO_SAMPLE_AGE
+    {
+        Some(LayoutGyroState::TimedOut)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl Drop for LayoutGyroCalibration {
+    fn drop(&mut self) {
+        // Only the UI's explicit, still-current tick can commit. A passive
+        // callback already queued when Back was pressed cannot keep sampling.
+        self.source.lock().unwrap_or_else(|e| e.into_inner()).0.retire_calibration();
+        self.subscription = None;
+    }
 }
 
 fn rows_with_global_target(
@@ -1666,6 +1859,46 @@ fn example() -> Test {
 mod selection_tests {
     use super::*;
     use client::{ConnectionKind, ControllerFamily};
+
+    #[test]
+    fn ui_w14_layout_gyro_selection_never_retargets_a_same_name_or_transport_change() {
+        let original = detected("pad-1", "Twin", "SDL3", 0);
+        let mut second = original.clone();
+        second.id = "pad-2".into();
+        let choice = LayoutGyroChoice {
+            device: Device::from(&original), transport: original.connection,
+            label: "Twin".into(), unavailable: None,
+        };
+        assert_eq!(choice.selected(&DetectionSnapshot {
+            controllers: vec![second.clone(), original.clone()], ..Default::default()
+        }).map(|p| p.id.as_str()), Some("pad-1"));
+        assert!(choice.selected(&DetectionSnapshot {
+            controllers: vec![second], ..Default::default()
+        }).is_none());
+        let mut changed = original;
+        changed.connection = ConnectionKind::Wireless;
+        if changed.connection != choice.transport {
+            assert!(choice.selected(&DetectionSnapshot {
+                controllers: vec![changed], ..Default::default()
+            }).is_none());
+        }
+    }
+
+    #[test]
+    fn ui_w14_layout_gyro_without_fresh_samples_or_the_original_generation_never_commits() {
+        let now = Instant::now();
+        let still_fresh = now + Duration::from_millis(100);
+        assert!(layout_gyro_invalid_at(still_fresh, now, Some(still_fresh), true, false).is_none());
+        assert!(matches!(layout_gyro_invalid_at(still_fresh, now, Some(still_fresh), false, false),
+            Some(LayoutGyroState::Lost)));
+        assert!(matches!(layout_gyro_invalid_at(still_fresh, now, Some(still_fresh), true, true),
+            Some(LayoutGyroState::Lost)));
+        let expired = now + LAYOUT_GYRO_SAMPLE_AGE + Duration::from_millis(1);
+        assert!(matches!(layout_gyro_invalid_at(expired, now, None, true, false),
+            Some(LayoutGyroState::TimedOut)));
+        assert!(matches!(layout_gyro_invalid_at(expired, now, Some(now), true, false),
+            Some(LayoutGyroState::TimedOut)));
+    }
 
     fn detected(id: &str, name: &str, backend: &'static str, raw_buttons: u16) -> DetectedController {
         DetectedController {

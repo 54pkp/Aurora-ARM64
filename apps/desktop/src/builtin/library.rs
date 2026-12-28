@@ -162,6 +162,65 @@ impl WrapperFile {
     }
 }
 
+/// Drafts live solely in the current Properties visit, never in Library's
+/// saved preference map (which is read by AutoInstall).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DlcDraftScope {
+    pub owner:model::SteamId, pub epoch:u64, pub app:AppId, pub visit:u64,
+    pub(crate) native:bool, pub(crate) source:Option<(PathBuf,PathBuf,u64,Option<u64>)>,
+}
+impl DlcDraftScope {
+    pub(crate) fn matches_game(&self,g:&model::InstalledGame)->bool {
+        self.app==g.app_id && self.source.as_ref()==Some(&(g.library.clone(),g.install_dir.clone(),g.size_on_disk,g.last_updated))
+    }
+}
+#[derive(Clone)]
+pub(crate) struct DlcDraft {
+    pub scope:DlcDraftScope, pub(crate) last_frame:u64,
+    pub baseline_enabled:BTreeSet<AppId>, pub baseline_disabled:BTreeSet<AppId>,
+    pub enabled:BTreeSet<AppId>, pub disabled:BTreeSet<AppId>,
+    pub branch:String, pub language:String,
+}
+impl DlcDraft {
+    pub(crate) fn matches(&self,scope:&DlcDraftScope,snap:&crate::builtin::library::GameManageSnapshot,frame:u64)->bool {
+        self.scope==*scope && frame.checked_sub(self.last_frame).is_some_and(|n|n<=1)
+            &&self.baseline_enabled==snap.enabled_dlc && self.baseline_disabled==snap.disabled_dlc
+            &&self.branch==snap.branch && self.language==snap.language
+    }
+    pub(crate) fn current_preferences(&self,snap:&crate::builtin::library::GameManageSnapshot)->bool {
+        self.baseline_enabled==snap.enabled_dlc && self.baseline_disabled==snap.disabled_dlc
+            &&self.branch==snap.branch && self.language==snap.language
+    }
+    pub(crate) fn set(&mut self,dlc:AppId,enable:bool) {
+        if enable {self.enabled.insert(dlc);self.disabled.remove(&dlc);}
+        else {self.disabled.insert(dlc);self.enabled.remove(&dlc);}
+    }
+    pub(crate) fn desired(&self,dlc:AppId,installed:bool,has_content:bool,has_install:bool)->bool {
+        if has_install&&has_content {(installed&&!self.disabled.contains(&dlc))||self.enabled.contains(&dlc)}
+        else {!self.disabled.contains(&dlc)}
+    }
+}
+/// Exact worker-facing frozen payload. No request is reconstructed at confirmation.
+#[derive(Clone)]
+pub(crate) struct FrozenDlcReview {
+    pub draft:DlcDraft,
+    pub request:client::download::InstallRequest,
+    pub installed_build:(u64,String),
+    pub installed_language:Option<String>,
+    pub installed_depots:Vec<(u32,u64,u64,Option<AppId>)>,
+    pub target_depots:Vec<(u32,u64,u64,Option<AppId>)>,
+    pub release:(u64,u64),
+}
+impl FrozenDlcReview {
+    pub(crate) fn same_as(&self,other:&Self)->bool{
+        self.draft.scope==other.draft.scope&&self.draft.enabled==other.draft.enabled&&self.draft.disabled==other.draft.disabled
+            &&self.draft.baseline_enabled==other.draft.baseline_enabled&&self.draft.baseline_disabled==other.draft.baseline_disabled
+            &&self.draft.branch==other.draft.branch&&self.draft.language==other.draft.language
+            &&self.installed_build==other.installed_build&&self.installed_language==other.installed_language
+            &&self.installed_depots==other.installed_depots&&self.target_depots==other.target_depots&&self.release==other.release
+            &&serde_json::to_value(&self.request).ok().zip(serde_json::to_value(&other.request).ok()).is_some_and(|(a,b)|a==b)
+    }
+}
 /// Per-game options the user can change.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -909,6 +968,9 @@ pub(crate) fn contains_raw_path(s: &str) -> bool {
     false
 }
 
+fn shortcut_redaction_category(error:&str)->&'static str {
+    if error.contains("://") {"url"} else if contains_raw_path(error) {"path"} else {"other"}
+}
 pub(crate) fn format_shortcut_error(error: &str) -> String {
     let trimmed = error.trim();
     if trimmed.is_empty() {
@@ -954,7 +1016,7 @@ pub(crate) fn format_shortcut_error(error: &str) -> String {
     {
         t!("Shortcut launch failed. Check the program path and permissions.").into()
     } else if contains_raw_path(trimmed) || trimmed.contains("://") {
-        tracing::warn!(error = %trimmed, "Redacted raw path from shortcut error");
+        tracing::warn!(category = shortcut_redaction_category(trimmed), "Redacted shortcut error");
         t!("Shortcut launch failed. Check the program path and permissions.").into()
     } else {
         i18n::tr_dyn(trimmed)
@@ -1237,6 +1299,7 @@ mod w124_verify_lifetime {
 
 #[derive(Default)]
 pub struct Library {
+    pending_dlc: std::collections::BTreeMap<u64,DlcDraft>,
     /// Declarative library layout tree from the active theme (empty = default Aurora library).
     layout: Option<SharedLibraryLayout>,
     /// This frame's downloads (paused?) and queue, for the right-click menu.
@@ -1447,6 +1510,25 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        self.pending_dlc.retain(|_,d|d.scope.owner==ctx.state.steam_id&&d.scope.epoch==ctx.state.launch_epoch);
+        if let client::Event::DlcPlanReceipt{owner,login_epoch,app_id,ticket,accepted}=event {
+            let exact=self.pending_dlc.get(ticket).is_some_and(|d|d.scope.owner==*owner
+                &&d.scope.epoch==*login_epoch&&d.scope.app==*app_id
+                &&*owner==ctx.state.steam_id&&*login_epoch==ctx.state.launch_epoch);
+            if exact && let Some(draft)=self.pending_dlc.remove(ticket) {
+                if *accepted && draft.current_preferences(&self.game_manage_snapshot(*app_id)) {
+                    let saved=self.games.entry(*app_id).or_default();
+                    saved.enabled_dlc=draft.enabled;
+                    saved.disabled_dlc=draft.disabled;
+                    ctx.toast(t!("Added to downloads"));
+                } else if *accepted {
+                    ctx.toast(t!("The game or its installation has changed. Return to the game and try again."));
+                } else {
+                    ctx.toast(t!("The request could not be sent. Review the changes and try again."));
+                }
+            }
+        }
+
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if matches!(event, client::Event::DownloadFinished { .. } | client::Event::LoggedOut { .. }
             | client::Event::LoginFailed(_) | client::Event::LoggedIn { .. })
@@ -2083,9 +2165,8 @@ impl Library {
         let enabled = self.cloud_global();
         let disabled = self.games.iter().filter(|(_, s)| s.cloud_off).map(|(id, _)| *id).collect();
         let steam_root = Some(ctx.local.steam_root.clone()).filter(|p| !p.as_os_str().is_empty());
-        if self.cloud_hold.as_ref().is_some_and(|hold| hold.watch.is_none() && hold.cancel_wait.is_none() && !self.cloud_enabled(hold.app)) {
-            self.cloud_hold = None;
-        }
+        // Saving a cloud preference is NOT admission of a held launch.
+        // Retire only an applied current launch terminal/choice receipt.
         ctx.send(Command::CloudPreferences { account: ctx.state.steam_id, steam_root, enabled, disabled });
     }
 
@@ -2276,8 +2357,13 @@ impl Library {
             hold.cancel_rejected = false;
             hold.opened_frame = None;
             hold.draft = None;
-        } else if !watch.current(state) || watch.finished() {
+        } else if !watch.current(state) {
+            // The owner/connection has changed; this is not a claim of admission.
             self.cloud_hold = None;
+        } else if watch.finished() || watch.bypass_admitted() {
+            let scope=hold.scope;
+            let report=hold.report.clone();
+            self.clear_scoped_cloud_hold_after_receipt(state,scope,&report);
         }
     }
 
@@ -6494,12 +6580,12 @@ impl Library {
         }
     }
 
-    /// Recent news for Big Picture and the desktop library.
-    /// Single-app Detail queries (`ids.len() == 1`) lift the 45-day home cutoff
-    /// so older games' official announcements still appear on their Detail page.
-    pub(crate) fn whats_new_posts(&mut self, ids: &[AppId]) -> (Vec<(AppId, usize, store::events::GameEvent)>, bool) {
-        let max_age_secs = if ids.len() == 1 { 0 } else { whats_new::DEFAULT_MAX_AGE_SECS };
-        self.whats_new_posts_with_limit(ids, whats_new::DEFAULT_PER_APP, max_age_secs)
+    /// Home applies its recency window regardless of candidate count.
+    pub(crate) fn home_whats_new_posts(&mut self, ids:&[AppId])->(Vec<(AppId,usize,store::events::GameEvent)>,bool){
+        self.whats_new_posts_with_limit(ids,whats_new::DEFAULT_PER_APP,whats_new::DEFAULT_MAX_AGE_SECS)
+    }
+    pub(crate) fn whats_new_posts(&mut self, ids:&[AppId])->(Vec<(AppId,usize,store::events::GameEvent)>,bool){
+        self.home_whats_new_posts(ids)
     }
 
     /// Official news posts for a single game's Detail page (no 45-day age cutoff).
@@ -6714,10 +6800,38 @@ impl Library {
         }
     }
 
-    pub(crate) fn clear_scoped_cloud_hold(&mut self, scope: client::LaunchScope, report: &model::CloudReport) {
-        if self.cloud_hold.as_ref().is_some_and(|hold| hold.scope == scope
-            && matches!((&hold.report.review, &report.review), (Some(a), Some(b)) if std::sync::Arc::ptr_eq(a,b)))
-        { self.cloud_hold = None; }
+    // The existing f05b981a callers are intentionally retained. Without
+    // state, they may retire only a watch that already observed exact admission.
+    // A missing installation or merely queued bypass never satisfies this.
+    pub(crate) fn clear_scoped_cloud_hold(&mut self,scope:client::LaunchScope,report:&model::CloudReport){
+        let admitted=self.cloud_hold.as_ref().is_some_and(|hold|hold.scope==scope
+            && hold.watch.as_ref().is_some_and(|watch|watch.admitted_for(scope,report))
+            && matches!((&hold.report.review,&report.review),(Some(a),Some(b)) if std::sync::Arc::ptr_eq(a,b)));
+        if admitted{self.cloud_hold=None;}
+    }
+
+    /// State-aware path for the signed cloud-choice actor receipt. Transport
+    /// enqueue, mismatched origin and a late receipt for another review are
+    /// never permission to retire this holder.
+    pub(crate) fn clear_scoped_cloud_hold_after_receipt(&mut self,state:&client::State,scope:client::LaunchScope,report:&model::CloudReport){
+        if scope.owner!=state.steam_id||scope.login_epoch!=state.launch_epoch{return;}
+        let terminal=state.matches_applied_launch_outcome(&scope,&client::LaunchOutcome::Started)
+            ||state.matches_applied_launch_outcome(&scope,&client::LaunchOutcome::Cancelled);
+        let expected=self.cloud_hold.as_ref().filter(|hold|hold.scope==scope)
+            .and_then(|hold|hold.watch.as_ref()).map(|watch|&watch.ticket);
+        let actor_admitted=state.cloud_choice_receipts.values().any(|(ticket,status)|{
+            expected==Some(ticket)&&ticket.owner()==scope.owner&&ticket.epoch()==scope.login_epoch&&ticket.app_id()==scope.app_id
+                &&ticket.origin()==Some(scope)&&ticket.matches_review_report(report)
+                &&match status{
+                    client::CloudChoiceStatus::Accepted{scope:accepted}=>*accepted==Some(scope),
+                    client::CloudChoiceStatus::Irrevocable|client::CloudChoiceStatus::Completed{..}|client::CloudChoiceStatus::Cancelled=>true,
+                    _=>false,
+                }
+        });
+        if (terminal||actor_admitted)&&self.cloud_hold.as_ref().is_some_and(|hold|hold.scope==scope
+            &&matches!((&hold.report.review,&report.review),(Some(a),Some(b))if std::sync::Arc::ptr_eq(a,b))){
+            self.cloud_hold=None;
+        }
     }
 
     /// Questions the library may need answered whatever page is open (a
@@ -10317,6 +10431,7 @@ impl Library {
             language: s.map(|g| g.language.clone()).unwrap_or_default(),
             disabled_dlc: s.map(|g| g.disabled_dlc.clone()).unwrap_or_default(),
             enabled_dlc: s.map(|g| g.enabled_dlc.clone()).unwrap_or_default(),
+            dlc_pending:self.pending_dlc.values().any(|d|d.scope.app==id),
             uninstalling: self.uninstalling.contains_key(&id),
             verify_report,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10558,15 +10673,95 @@ impl Library {
         self.games.entry(id).or_default().branch = branch;
     }
 
-    pub(crate) fn toggle_game_dlc(&mut self, id: AppId, dlc_id: AppId, enable: bool) {
-        let s = self.games.entry(id).or_default();
-        if enable {
-            s.disabled_dlc.remove(&dlc_id);
-            s.enabled_dlc.insert(dlc_id);
-        } else {
-            s.disabled_dlc.insert(dlc_id);
-            s.enabled_dlc.remove(&dlc_id);
+    pub(crate) fn freeze_dlc_review(&self,ctx:&Ctx,draft:&DlcDraft,g:&InstalledGame)
+        ->Option<FrozenDlcReview> {
+        let id=draft.scope.app;
+        if id==0||draft.scope.owner!=ctx.state.steam_id||draft.scope.epoch!=ctx.state.launch_epoch
+            || !ctx.state.online()||!draft.scope.matches_game(g)
+            || !draft.current_preferences(&self.game_manage_snapshot(id))
+            ||self.is_app_busy(ctx,id)||ctx.state.playing==Some(id)||ctx.state.launching==Some(id)
+            ||self.pending_dlc.values().any(|d|d.scope.app==id) {return None;}
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let copies=if ctx.local.installations.iter().any(|x|x.app_id==id){&ctx.local.installations}else{&ctx.local.games};
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        let copies=&ctx.local.games;
+        let mut matching=copies.iter().filter(|x|x.app_id==id&&x.library==g.library);
+        if !matching.next().is_some_and(|x|draft.scope.matches_game(x))||matching.next().is_some(){return None;}
+        let apps=ctx.state.apps.as_ref()?;
+        let app=apps.get(&id)?;
+        if app.is_dlc()||app.app_id!=id{return None;}
+        let (language,branch)=game_download_preferences(&draft.language,&draft.branch,Some(g),Some(app));
+        let installed_build=local::manage::installed_build(g);
+        let installed_language=client::ipc::manifest_info(id,&g.install_dir).0;
+        let mut installed_depots:Vec<_>=local::manage::installed_depots(g).into_iter().map(|d|(d.depot,d.manifest,d.size,d.dlc_app)).collect();
+        installed_depots.sort_unstable();
+        if installed_build.0==0||installed_depots.is_empty()||installed_depots.iter().any(|d|d.0==0||d.1==0)
+            ||installed_depots.windows(2).any(|p|p[0].0==p[1].0){return None;}
+        let mut releases=app.branches.iter().filter(|b|b.name==branch&&b.build_id!=0);
+        let release=releases.next().map(|b|(b.build_id,b.updated))?;
+        if releases.next().is_some(){return None;}
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        let target=client::download::odin::Target::update(g).ok()?;
+        let steam_root=if ctx.local.steam_root.as_os_str().is_empty(){g.library.clone()}else{ctx.local.steam_root.clone()};
+        let mut request=client::download::InstallRequest{
+            app_id:id,library:g.library.clone(),steam_root,branch,language,
+            skip_dlc:draft.disabled.iter().copied().collect(),add_dlc:draft.enabled.iter().copied().collect(),platform:String::new(),
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            target:Some(target),
+        };
+        let owned=apps.keys().copied().collect::<std::collections::HashSet<_>>();
+        let old=installed_depots.iter().map(|d|d.0).collect::<std::collections::HashSet<_>>();
+        request.platform=client::download::platform_for(app,&request,&old).to_owned();
+        let mut target_depots=client::download::pick_depots(app,&owned,&request,&old).into_iter().map(|d|{
+            d.manifest(&request.branch).filter(|(gid,_)|*gid!=0).map(|(gid,size)|(d.id,gid,size,d.dlc_app))
+        }).collect::<Option<Vec<_>>>()?;
+        target_depots.sort_unstable();
+        if target_depots.is_empty()||target_depots.windows(2).any(|p|p[0].0==p[1].0){return None;}
+        // The DLC review must not silently download unrelated base-game changes
+        // or auto-remove an unselected/unknown DLC. Those belong to a new review.
+        let base=|rows:&[(u32,u64,u64,Option<AppId>)]|rows.iter().filter(|d|d.3.is_none()).map(|d|(d.0,d.1)).collect::<Vec<_>>();
+        if base(&installed_depots)!=base(&target_depots){return None;}
+        for d in &installed_depots {
+            if !target_depots.iter().any(|t|(t.0,t.1)==(d.0,d.1))
+                && !d.3.is_some_and(|dlc|draft.disabled.contains(&dlc)){return None;}
         }
+        for d in &target_depots{
+            if !installed_depots.iter().any(|t|(t.0,t.1)==(d.0,d.1))
+                && !d.3.is_some_and(|dlc|draft.enabled.contains(&dlc)){return None;}
+        }
+        // Re-read the actual baseline after planning rather than mix two file generations.
+        let mut rechecked:Vec<_>=local::manage::installed_depots(g).into_iter().map(|d|(d.depot,d.manifest,d.size,d.dlc_app)).collect();
+        rechecked.sort_unstable();
+        if rechecked!=installed_depots||local::manage::installed_build(g)!=installed_build
+            ||client::ipc::manifest_info(id,&g.install_dir).0!=installed_language{return None;}
+        Some(FrozenDlcReview{draft:draft.clone(),request,installed_build,installed_language,
+            installed_depots,target_depots,release})
+    }
+
+    pub(crate) fn submit_frozen_dlc(&mut self,ctx:&mut Ctx,client:&client::Client,
+        frozen:&FrozenDlcReview,g:&InstalledGame)->bool {
+        let Some(current)=self.freeze_dlc_review(ctx,&frozen.draft,g) else {
+            ctx.toast(t!("The game or its installation has changed. Return to the game and try again."));return false;
+        };
+        if !frozen.same_as(&current) {
+            ctx.toast(t!("The game or its installation has changed. Return to the game and try again."));return false;
+        }
+        static TICKETS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+        let Ok(ticket)=TICKETS.fetch_update(std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire,|n|n.checked_add(1)) else {return false;};
+        let scope=&frozen.draft.scope;
+        let plan=client::download::FrozenDlcPlan{owner:scope.owner,login_epoch:scope.epoch,ticket,app_id:scope.app,
+            request:frozen.request.clone(),installed_build:frozen.installed_build.0,
+            depot_manifests:frozen.installed_depots.iter().map(|d|(d.0,d.1)).collect(),
+            target_manifests:frozen.target_depots.iter().map(|d|(d.0,d.1)).collect()};
+        if !plan.is_well_formed()||!plan.matches_scope(ctx.state.steam_id,ctx.state.launch_epoch)||!plan.matches_installed(g)||!plan.matches_target(&frozen.target_depots.iter().map(|d|(d.0,d.1)).collect::<Vec<_>>()){
+            ctx.toast(t!("The game or its installation has changed. Return to the game and try again."));return false;
+        }
+        if !client.try_submit_frozen_dlc(plan){
+            ctx.toast(t!("The request could not be sent. Review the changes and try again."));return false;
+        }
+        self.pending_dlc.insert(ticket,frozen.draft.clone());
+        ctx.toast(t!("Download requested"));
+        true
     }
 
     pub(crate) fn apply_game_changes(&mut self, ctx: &mut Ctx, id: AppId, library: std::path::PathBuf) {
@@ -10705,6 +10900,7 @@ pub(crate) struct GameManageSnapshot {
     pub language: String,
     pub disabled_dlc: BTreeSet<AppId>,
     pub enabled_dlc: BTreeSet<AppId>,
+    pub dlc_pending: bool,
     pub uninstalling: bool,
     pub verify_report: Option<(usize, usize, bool)>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -11909,5 +12105,37 @@ mod w121_verify_ui_receipt_tests {
         assert_eq!(Library::odin_verify_ui_outcome(&report, false), Outcome::Incomplete);
         report.cancelled = true;
         assert_eq!(Library::odin_verify_ui_outcome(&report, false), Outcome::Cancelled);
+    }
+}
+
+#[cfg(test)]
+mod w14_dlc_transaction_tests {
+    use super::*;
+    #[test]
+    fn shortcut_sensitive_input_is_never_a_log_field(){
+        let fake_url="https://example.invalid/private-token-xyz";
+        let fake_path="/home/fixture/private-token-xyz/file";
+        assert_eq!(shortcut_redaction_category(fake_url),"url");
+        assert_eq!(shortcut_redaction_category(fake_path),"path");
+        assert!(!format_shortcut_error(fake_url).contains("private-token-xyz"));
+        assert!(!format_shortcut_error(fake_path).contains("private-token-xyz"));
+    }
+    #[test]
+    fn draft_never_mutates_saved_preferences_and_cross_scope_rejected(){
+        let mut snapshot=GameManageSnapshot::default();
+        snapshot.enabled_dlc.insert(7);
+        let scope=DlcDraftScope{owner:10,epoch:1,app:42,visit:5,native:true,source:None};
+        let mut draft=DlcDraft{scope:scope.clone(),last_frame:10,baseline_enabled:snapshot.enabled_dlc.clone(),
+            baseline_disabled:snapshot.disabled_dlc.clone(),enabled:snapshot.enabled_dlc.clone(),disabled:snapshot.disabled_dlc.clone(),
+            branch:String::new(),language:String::new()};
+        draft.set(7,false);
+        assert!(snapshot.enabled_dlc.contains(&7));assert!(snapshot.disabled_dlc.is_empty());
+        assert!(draft.disabled.contains(&7));assert!(draft.matches(&scope,&snapshot,11));
+        assert!(!draft.matches(&DlcDraftScope{visit:6,..scope.clone()},&snapshot,11));
+        assert!(!draft.matches(&DlcDraftScope{owner:11,..scope.clone()},&snapshot,11));
+        assert!(!draft.matches(&DlcDraftScope{epoch:2,..scope.clone()},&snapshot,11));
+        assert!(!draft.matches(&scope,&snapshot,12));
+        snapshot.disabled_dlc.insert(8);
+        assert!(!draft.current_preferences(&snapshot));
     }
 }

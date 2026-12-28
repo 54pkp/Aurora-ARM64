@@ -1538,6 +1538,7 @@ enum View {
     Loading,
     Browse,
     Calibration,
+    GyroCalibration,
     Templates,
     TemplatePreview(ControllerTemplateId),
     R5(R5Page),
@@ -1661,6 +1662,8 @@ pub(in crate::bigpicture) struct Picker {
     gap4_touch_return: Option<Gap4Touch>,
     gap4_touch_failed: bool,
     calibration_visit: Option<CalibrationVisit>,
+    gyro_calibration: Option<crate::bigpicture::settings::LayoutGyroCalibration>,
+    gyro_calibration_error: Option<String>,
     calibration_opener: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     calibration_restore: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     summary_set: usize,
@@ -1775,6 +1778,10 @@ impl Picker {
 
     fn switch(&mut self, view: View) {
         if view != View::Calibration { self.calibration_visit = None; }
+        if view != View::GyroCalibration {
+            self.gyro_calibration = None;
+            self.gyro_calibration_error = None;
+        }
         if view == View::R5(R5Page::Menu) && !matches!(self.view, View::R5(_)) {
             self.gap9_menu_row = 0;
         }
@@ -1907,8 +1914,12 @@ impl Picker {
             self.return_template = Some(template);
             return true;
         }
-        if self.view == View::Calibration {
+        if matches!(self.view, View::Calibration | View::GyroCalibration) {
             self.calibration_restore = self.calibration_opener.take();
+            if let Some((tab, _)) = self.calibration_restore {
+                self.steam_nav_tab = Some(tab);
+                self.steam_section = section_for_nav_tab(tab);
+            }
             self.switch(View::Browse);
             return true;
         }
@@ -3031,7 +3042,9 @@ fn draw_steam_configurator_editor(
             }
             if paint_inline_btn(bp, &mut y, 1, t!("Calibration & Advanced Settings"), t!("Calibrate")) {
                 picker.calibration_opener = Some((Tab::Gyro,1));
-                picker.switch(View::Calibration);
+                picker.switch(View::GyroCalibration);
+                bp.focus.current = None;
+                bp.focus.moved = true;
                 ui.ctx().request_repaint();
             }
         }
@@ -3756,7 +3769,9 @@ pub(super) fn overview_control(
     }
     let edit = match action {
         Action::SelectActionSet(_) => {
-            open_from_overview(bp, ui, f, id, controller::choose_layout_id(id), Some(ControllerBindingSection::ActionSets), false);
+            // Match the visible action-set pill, not the Choose Layout card.
+            let opener = Id::unique(("bp-controller-quick", id, "action-set-pill")).with(0);
+            open_from_overview(bp, ui, f, id, opener, Some(ControllerBindingSection::ActionSets), false);
             return;
         },
         Action::ToggleExtendedButtons(expected) => Some(OverviewEdit::ToggleExtendedButtons(expected)),
@@ -4027,24 +4042,32 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 GyroBehaviorMode::CHOICES.iter().position(|m| *m == cfg.gyro_behavior).unwrap_or(0)),
         };
         labels.push(t!("Cancel"));
-        if overview_busy(f,id) {
+        if overview_busy(f, id) {
             picker.back();
-        } else {
-            match primitives::sp_dropdown_overlay(ui, &mut bp.focus, f.view, &title, &labels, selected, s) {
+        } else if let Some(opener) = picker.overview_opener {
+            let owner = Id::unique(("bp-overview-controller-choice", scope.owner, id, scope.opened, epoch));
+            match primitives::sp_dropdown_overlay_owned(
+                ui, &mut bp.focus, f.view, &title, &labels, selected, s, owner, opener, false,
+            ) {
                 SpDropdownOutcome::Selected(index) if ready => {
-                    if index < labels.len()-1 {
-                        let apply = || match mode {
-                            View::OverviewPaddle(slot, _) => update_overview_choice(id, OverviewEdit::Paddle(slot,index)),
-                            View::OverviewGyro => {
-                                let Some(&mode) = GyroBehaviorMode::CHOICES.get(index) else { return false; };
-                                let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
-                                { let expected=store.clone(); save_gyro_to(&mut store,id,mode,|cfg| commit_controller_config_at(&controller_config_path(),&expected,cfg)) }
+                    if index < labels.len() - 1 {
+                        let save = || {
+                            let mut store = controller_config_store().lock().unwrap_or_else(|e| e.into_inner());
+                            if store.get(id) != cfg { return false; }
+                            let expected = store.clone();
+                            let write = |next: &GameControllerConfigStore|
+                                commit_controller_config_at(&controller_config_path(), &expected, next);
+                            match mode {
+                                View::OverviewPaddle(slot, _) if slot < 3 && cfg.extended_buttons_enabled =>
+                                    save_overview_choice(&mut store, id, OverviewEdit::Paddle(slot, index), write),
+                                View::OverviewGyro => GyroBehaviorMode::CHOICES.get(index).copied()
+                                    .is_some_and(|gyro| save_gyro_to(&mut store, id, gyro, write)),
+                                _ => false,
                             }
-                            _ => false,
                         };
                         let ok = match (input.as_ref(), wake) {
-                            (Some(source), Some(stamp)) => source.if_current(stamp, apply).unwrap_or(false),
-                            (None, None) => apply(),
+                            (Some(source), Some(stamp)) => source.if_current(stamp, save).unwrap_or(false),
+                            (None, None) => save(),
                             _ => false,
                         };
                         if !ok { f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into())); }
@@ -4054,6 +4077,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 SpDropdownOutcome::Cancelled => { picker.back(); }
                 _ => {}
             }
+        } else {
+            picker.back();
         }
         if before != picker.epoch { ui.ctx().request_repaint(); }
         bp.settings.layout = picker;
@@ -4263,6 +4288,89 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             bp.settings.layout=picker;
             return Some(0.0);
         }
+    }
+    if picker.view == View::GyroCalibration {
+        use crate::bigpicture::settings::{LayoutGyroCalibration, layout_gyro_choices};
+        use crate::bigpicture::system::family_pin::RestrictedSurface;
+
+        // The visit, wake and foreground checks above run before sensor use.
+        let admitted = !bp.in_game() && bp.playback == crate::bigpicture::Playback::Idle
+            && f.app.state.playing.is_none() && f.app.state.launching.is_none()
+            && !bp.is_surface_pin_restricted(RestrictedSurface::Settings)
+            && !bp.osk_open() && !bp.pin_modal_open() && !bp.cloud_conflict.is_open()
+            && !bp.activate_product.is_open();
+        if !admitted {
+            picker.gyro_calibration = None;
+            picker.gyro_calibration_error = None;
+        }
+
+        heading(ui, f, &mut y, t!("Gyro calibration"));
+        let back_key = key(700);
+        bp.preferred = Some(back_key);
+        let back = layout_action_row(bp, ui, f, back_key, rect(y), icons::CARET_LEFT, t!("Back"), "");
+        y += step;
+        if (ready && back.activated) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Cancel before consuming any observation from this frame.
+            picker.back();
+            ui.ctx().request_repaint();
+        } else if !admitted {
+            note(ui, f, &mut y, t!("Available when no game is running and controller settings are unlocked."));
+        } else {
+            note(ui, f, &mut y, t!("Put the controller on a stable surface, then calibrate it. This applies only to the current connection."));
+            if let Some(session) = picker.gyro_calibration.as_mut() {
+                // Only authorize the backend's short write/readback with the
+                // wake stamp; never request repaint or subscribe under it.
+                session.tick(ui.ctx(), |commit| match (input.as_ref(), wake) {
+                    (Some(source), Some(stamp)) => source.if_current(stamp, commit).unwrap_or(false),
+                    (None, None) => commit(),
+                    _ => false,
+                });
+                note(ui, f, &mut y, &session.message());
+            }
+            if picker.gyro_calibration.as_ref().is_none_or(|session| !session.sampling()) {
+                if let Some(error) = picker.gyro_calibration_error.as_deref() {
+                    note(ui, f, &mut y, error);
+                }
+                let snapshot = bp.settings.observe_controllers(bp.pads, ui.ctx()).0;
+                let choices = layout_gyro_choices(snapshot);
+                if choices.is_empty() {
+                    note(ui, f, &mut y, t!("No accessible motion controller"));
+                }
+                for choice in choices {
+                    if let Some(reason) = choice.unavailable.as_deref() {
+                        note(ui, f, &mut y, &format!("{} · {reason}", choice.label));
+                        continue;
+                    }
+                    let target = layout_action_row(bp, ui, f, choice.focus_id(key(701)), rect(y),
+                        icons::CONTROLLER, &choice.label, t!("Calibrate"));
+                    y += step;
+                    if ready && !bp.focus.moved && target.activated {
+                        let current = match (input.as_ref(), wake) {
+                            (Some(source), Some(stamp)) => source.accepts(stamp),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        // Opening the passive reader never mutates a device.
+                        let selected = current.then(|| LayoutGyroCalibration::start(&choice, ui.ctx()));
+                        match selected {
+                            Some(Ok(session)) => {
+                                picker.gyro_calibration = Some(session);
+                                picker.gyro_calibration_error = None;
+                                bp.focus.current = None;
+                                bp.focus.moved = true;
+                            }
+                            Some(Err(reason)) => picker.gyro_calibration_error = Some(reason),
+                            None => {}
+                        }
+                        ui.ctx().request_repaint();
+                        break;
+                    }
+                }
+            }
+        }
+        bp.bg_want = Some(id);
+        bp.settings.layout = picker;
+        return Some(y - top + 24.0 * s);
     }
     if picker.view == View::Calibration {
         use crate::bigpicture::system::family_pin::RestrictedSurface;
@@ -5446,7 +5554,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     note(ui, f, &mut y, &line);
                 }
             }
-            View::Closed | View::Calibration | View::Verified | View::GyroIntro | View::GyroChoices
+            View::Closed | View::Calibration | View::GyroCalibration | View::Verified | View::GyroIntro | View::GyroChoices
             | View::OverviewHelp | View::OverviewPaddle(..) | View::OverviewGyro | View::Gap4RightPad(_) | View::ConfigChoice => {}
         }
     }
@@ -6616,5 +6724,23 @@ mod w11_checked_controller_tests {
         let origin=ReviewOrigin::Card(2,"drop",0);
         assert_ne!(origin.id(scope,1),origin.id(scope,2));
         assert_ne!(ReviewOrigin::Row(1,3,false).id(scope,2),ReviewOrigin::Row(1,3,true).id(scope,2));
+    }
+}
+
+#[cfg(test)]
+mod ui_w14_calibration_route_tests {
+    use super::*;
+    use cfg_paint::ConfiguratorNavTab as Tab;
+
+    #[test]
+    fn ui_w14_gyro_calibration_back_returns_to_its_exact_editor_row() {
+        let mut picker = Picker { view: View::GyroCalibration, calibration_opener: Some((Tab::Gyro, 1)),
+            steam_nav_tab: Some(Tab::Joysticks), gyro_calibration_error: Some("retired".into()), ..Picker::default() };
+        assert!(picker.back());
+        assert!(picker.view == View::Browse);
+        assert_eq!(picker.steam_nav_tab, Some(Tab::Gyro));
+        assert_eq!(picker.calibration_restore, Some((Tab::Gyro, 1)));
+        assert!(picker.gyro_calibration_error.is_none());
+        assert!(!picker.return_to_entry);
     }
 }

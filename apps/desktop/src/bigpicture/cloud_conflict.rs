@@ -326,15 +326,17 @@ fn review_path_key(name: &str) -> Option<String> {
     Some(key)
 }
 
-/// W14 must provide actor admission of the original held ticket.
+/// Only the exact current held review can be continued without syncing.
 pub(crate) fn scoped_bypass_reason() -> &'static str {
-    t!("Playing without syncing is unavailable for this pending review. Cancel or recheck the saves.")
+    t!("Playing without syncing requires the current reviewed launch. No save changes are made by this choice.")
 }
 
 pub(crate) fn issue_reason(issue: client::cloud::CloudIssue) -> &'static str {
     use client::cloud::CloudIssue::*;
     match issue {
         Interrupted => t!("Steam Cloud sync was interrupted. Refresh after reconnecting."),
+        PermissionChanged => t!("Steam Cloud permission or destination changed. Check the current saves again."),
+        SessionChanged => t!("The connection changed. The sync result may be unknown. Check again."),
         Cancelled => t!("Cloud operation was cancelled before I/O"),
         Timeout => t!("Steam Cloud did not respond in time. Check again."),
         Failed => t!("Steam Cloud did not finish. Check the connection and review both saves again."),
@@ -345,11 +347,28 @@ pub(crate) fn issue_reason(issue: client::cloud::CloudIssue) -> &'static str {
 /// New verified report, not a late completion of the old choice.
 pub(crate) fn replacement_for_terminal_choice<'a>(state: &'a client::State,
     old: &CloudReport, scope: client::LaunchScope, watch: &ChoiceWatch) -> Option<&'a CloudReport> {
-    if !watch.current(state) || !(watch.failed() || watch.finished()) { return None; }
-    let latest = state.cloud.get(&old.app_id)?;
-    if same_live_report(old, latest) || verified_origin(state, latest) != Some(Some(scope))
-        || !state.matches_applied_launch_outcome(&scope, &client::LaunchOutcome::HeldCloudReview) { return None; }
+    replacement_for_choice(state,old,Some(scope),watch)
+}
+fn replacement_for_choice<'a>(state:&'a client::State,old:&CloudReport,origin:Option<client::LaunchScope>,watch:&ChoiceWatch)->Option<&'a CloudReport>{
+    if !watch.current(state)||!watch.terminal()||watch.ticket.origin()!=origin||!watch.ticket.matches_review_report(old){return None;}
+    let latest=state.cloud.get(&old.app_id)?;
+    if same_live_report(old,latest)||verified_origin(state,latest)!=Some(origin)
+        ||origin.is_some_and(|scope|!state.matches_applied_launch_outcome(&scope,&client::LaunchOutcome::HeldCloudReview)){return None;}
     Some(latest)
+}
+/// State's current-account terminal inbox is consumed once, independent of
+/// modal lifetime or presentation mode. Never equate launch continuation with
+/// a spawned/started game or say that already-performed writes were undone.
+pub(crate) fn choice_terminal_notice(status:&client::CloudChoiceStatus)->Option<&'static str>{
+    use client::CloudChoiceStatus::*;
+    match status {
+        Completed{continued_launch:true}=>Some(t!("Cloud review completed. Launch continuation accepted; wait for the game to start.")),
+        Completed{continued_launch:false}=>Some(t!("Cloud choice completed. No game launch was confirmed.")),
+        Cancelled=>Some(t!("Cancellation confirmed. Completed save changes are not undone.")),
+        Rejected(_)=>Some(t!("The request was rejected. Review the latest saves before choosing again.")),
+        Failed(reason)=>Some(issue_reason(client::cloud::CloudIssue::from_choice_failure(reason))),
+        _=>None,
+    }
 }
 
 fn same_live_report(a: &CloudReport, b: &CloudReport) -> bool {
@@ -446,20 +465,35 @@ pub(crate) struct ChoiceWatch {
     cancelling: Option<std::time::Instant>,
     cancel_not_sent: bool,
     irrevocable: bool,
+    admitted:bool,
+    bypass:bool,
 }
 impl ChoiceWatch {
     pub(crate) fn new(ticket: client::CloudChoiceTicket) -> Self {
         Self { ticket, status: None, since: std::time::Instant::now(), cancelling: None,
-            cancel_not_sent: false, irrevocable: false }
+            cancel_not_sent: false, irrevocable: false,admitted:false,bypass:false }
     }
     pub(crate) fn current(&self, state: &client::State) -> bool {
         self.ticket.owner() == state.steam_id && self.ticket.epoch() == state.launch_epoch
             && crate::offline_ui::cloud_live(state)
     }
+    pub(crate) fn new_bypass(ticket:client::CloudChoiceTicket)->Self{
+        let mut watch=Self::new(ticket);watch.bypass=true;watch
+    }
+    pub(crate) fn admitted(&self)->bool{self.admitted}
+    pub(crate) fn admitted_for(&self,scope:client::LaunchScope,report:&CloudReport)->bool{
+        self.admitted&&self.ticket.origin()==Some(scope)&&self.ticket.matches_review_report(report)
+    }
+    pub(crate) fn bypass_admitted(&self)->bool{self.bypass&&self.admitted}
+    pub(crate) fn terminal(&self)->bool{self.finished()||self.failed()}
     pub(crate) fn observe(&mut self, state: &client::State) {
+        if !self.current(state)||self.terminal(){return;}
         if let Some((ticket, status)) = state.cloud_choice_receipts.get(&self.ticket.request_id()) {
             if ticket != &self.ticket || self.status.as_ref() == Some(status) { return; }
             use client::CloudChoiceStatus::*;
+            if matches!(status,Accepted{scope} if *scope!=self.ticket.origin()){return;}
+            if self.irrevocable&&matches!(status,Accepted{..}|CancelRejected(_)|Cancelled){return;}
+            if matches!(status,Accepted{..}|Irrevocable|Completed{..}|Cancelled){self.admitted=true;}
             if matches!(status, Irrevocable) { self.irrevocable = true; }
             if matches!(status, CancelRejected(_) | Irrevocable | Rejected(_) | Failed(_) | Completed { .. } | Cancelled) {
                 self.cancelling = None;
@@ -496,12 +530,13 @@ impl ChoiceWatch {
         } else {
             match &self.status {
                 Some(Rejected(_)) => t!("The request was rejected. Review the latest saves before choosing again."),
-                Some(Failed(_)) => t!("Steam Cloud did not finish. Check the connection and review both saves again."),
+                Some(Failed(reason)) => issue_reason(client::cloud::CloudIssue::from_choice_failure(reason)),
                 Some(CancelRejected(_)) => t!("Cancellation was rejected. Waiting for the operation result."),
                 Some(Irrevocable) => t!("This operation can no longer be cancelled. It can continue in the background."),
                 Some(Accepted { .. }) => t!("Steam Cloud is processing your choice…"),
                 Some(Cancelled) => t!("Cancelled"),
-                Some(Completed { .. }) => t!("Completed"),
+                Some(Completed { continued_launch: true }) => t!("Launch continuation accepted"),
+                Some(Completed { continued_launch: false }) => t!("Cloud choice completed"),
                 None if self.since.elapsed() >= std::time::Duration::from_secs(15) =>
                     t!("Still waiting for confirmation. Do not submit the same choice again."),
                 None => t!("Waiting for Steam Cloud to accept your choice…"),
@@ -582,11 +617,14 @@ impl ReviewSession {
     }
 
     fn cancel_label(&self) -> &'static str {
-        if let Some(watch) = &self.watch { watch.cancel_label() }
-        else if self.hold_cancel.is_some() { t!("Cancelling…") }
+        if self.hold_cancel.is_some() { t!("Cancelling…") }
+        else if let Some(watch) = &self.watch {
+            if watch.failed()&&!watch.admitted()&&self.origin.is_some(){t!("Cancel")}else{watch.cancel_label()}
+        }
         else { t!("Cancel") }
     }
     pub(crate) fn actions(&self) -> Vec<ConflictAction> {
+        if self.hold_cancel.is_some(){return vec![ConflictAction::Cancel];}
         if let Some(watch) = &self.watch {
             return if watch.failed() { vec![ConflictAction::Cancel, ConflictAction::CheckAgain] }
                 else { vec![ConflictAction::Cancel] };
@@ -628,10 +666,11 @@ impl ReviewSession {
     /// Whether an explicit action may be applied without silently dropping or
     /// auto-resolving any conflict.
     pub(crate) fn can_apply(&self, action: ConflictAction) -> bool {
-        // Do not turn this exact held review into an unrelated legacy launch.
-        // Keep the official action visible but unavailable until the actor has
-        // a ticket-bound bypass command.
-        if action == ConflictAction::PlayWithoutSyncing { return false; }
+        // No unscoped legacy launch: only a current holder with exact owner,
+        // login epoch, app and Cloud phase may attempt the actor admission.
+        if action == ConflictAction::PlayWithoutSyncing && !self.origin.is_some_and(|scope|
+            scope.owner==self.owner&&scope.login_epoch==self.login_epoch&&self.login_epoch!=0
+                &&scope.app_id==self.app_id&&scope.turn!=0&&scope.phase==client::LaunchPhase::Cloud){return false;}
         self.actions().contains(&action) && (action == ConflictAction::CheckAgain && self.watch.as_ref().is_some_and(ChoiceWatch::failed)
             || action_allowed(action, &self.report, self.held_launch.is_some()))
     }
@@ -698,9 +737,9 @@ impl ReviewSession {
 
     fn control_enabled(&self, control: ReviewControl) -> bool {
         match control {
+            ReviewControl::Action(ConflictAction::Cancel) if self.hold_cancel.is_some() => false,
             ReviewControl::Action(ConflictAction::Cancel) if self.watch.is_some() =>
                 self.watch.as_ref().is_some_and(|w| w.close_only() || w.can_cancel()),
-            ReviewControl::Action(ConflictAction::Cancel) if self.hold_cancel.is_some() => false,
             ReviewControl::Action(action) => self.can_apply(action),
             ReviewControl::Continue => self.selected_source().is_some(),
         }
@@ -1052,6 +1091,11 @@ pub(crate) fn sync_state(
     let owner = app.state.steam_id;
     let epoch = app.state.launch_epoch;
     let live = (!app.demo || crate::demo::mock_cloud_active()) && crate::offline_ui::cloud_live(&app.state);
+    if live {
+        for (_ticket,status) in app.state.take_cloud_choice_terminal_receipts(){
+            if let Some(notice)=choice_terminal_notice(&status){actions.push(extensions::Action::Toast(notice.into()));}
+        }
+    }
     if bp.cloud_conflict.session.as_ref().is_some_and(|s| !live || owner == 0 || s.owner != owner
         || (s.login_epoch != 0 && s.login_epoch != epoch)) { bp.cloud_conflict.close(); }
 
@@ -1076,13 +1120,25 @@ pub(crate) fn sync_state(
     let mut finished = false;
     if let Some(session) = bp.cloud_conflict.session.as_mut() {
         if session.login_epoch == 0 { session.login_epoch = epoch; }
-        if let Some(watch) = session.watch.as_mut() {
+        if session.hold_cancel.is_some() {
+            finished=session.origin.is_some_and(|scope|app.state.matches_applied_launch_outcome(&scope,&client::LaunchOutcome::Cancelled));
+            if !finished&&session.origin.is_some_and(|scope|app.state.cloud_hold_cancel_rejected==Some(scope)){
+                session.hold_cancel=None;session.hold_cancel_rejected=true;session.reset_controls(frame);
+            }
+            if finished{retire=session.origin.map(|scope|(scope,session.report.clone()));}
+            if session.origin.is_some_and(|scope|app.state.launch_scope.is_some_and(|current|!scope.same_turn(&current))){finished=true;}
+        } else if let Some(watch) = session.watch.as_mut() {
             watch.observe(&app.state);
-            let replacement = session.origin.and_then(|scope|
-                replacement_for_terminal_choice(&app.state, &session.report, scope, watch)).cloned();
-            finished = replacement.is_none() && (!watch.current(&app.state) || watch.finished());
-            if matches!(watch.status, Some(client::CloudChoiceStatus::Cancelled)) && watch.current(&app.state) {
-                actions.push(extensions::Action::Toast(t!("Cancellation confirmed. Completed save changes are not undone.").into()));
+            let replacement=replacement_for_choice(&app.state,&session.report,session.origin,watch).cloned();
+            // A late terminal for an old turn must not prevent a verified new
+            // holder from becoming visible; never clear that newer holder.
+            let superseded=watch.terminal()&&session.origin.is_some_and(|old|
+                app.state.launch_scope.is_some_and(|current|!old.same_turn(&current)
+                    &&app.state.matches_applied_launch_outcome(&current,&client::LaunchOutcome::HeldCloudReview)));
+            finished=replacement.is_none()&&(!watch.current(&app.state)||watch.finished()||watch.bypass_admitted()||superseded);
+            if finished&&watch.current(&app.state){
+                retire=session.origin.filter(|scope|watch.admitted_for(*scope,&session.report))
+                    .map(|scope|(scope,session.report.clone()));
             }
             if let Some(report) = replacement {
                 session.report = report;
@@ -1092,21 +1148,7 @@ pub(crate) fn sync_state(
                 session.hold_cancel_rejected = false;
                 session.reset_controls(frame);
             }
-        } else if session.hold_cancel.is_some() {
-            finished = session.origin.is_some_and(|scope| app.state.matches_applied_launch_outcome(
-                &scope, &client::LaunchOutcome::Cancelled));
-            if !finished && session.origin.is_some_and(|scope| app.state.cloud_hold_cancel_rejected == Some(scope)) {
-                session.hold_cancel = None;
-                session.hold_cancel_rejected = true;
-                session.reset_controls(frame);
-            }
-            // A new turn supersedes the unsent launch, not the save operation.
-            // Retire the old presentation without claiming cancellation.
-            if session.origin.is_some_and(|scope| app.state.launch_scope.is_some_and(|current| !scope.same_turn(&current))) {
-                finished = true;
-            }
         }
-        if finished { retire = session.origin.map(|scope| (scope, session.report.clone())); }
     }
     if finished {
         bp.cloud_conflict.close();
@@ -1358,10 +1400,7 @@ pub(crate) fn show(
         0.0
     };
     let (note_icon, note_text, note_color): (&str, std::borrow::Cow<'_, str>, Color32) =
-        if let Some(watch) = &session.watch {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-            (icons::REFRESH, std::borrow::Cow::Borrowed(watch.note()), if watch.failed() { t.away } else { t.accent })
-        } else if session.hold_cancel_failed || session.hold_cancel_rejected || session.hold_cancel.is_some() {
+        if session.hold_cancel_failed || session.hold_cancel_rejected || session.hold_cancel.is_some() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             let msg = if session.hold_cancel_failed {
                 t!("Cancellation could not be sent. The launch has not been confirmed cancelled.")
@@ -1371,6 +1410,9 @@ pub(crate) fn show(
                 t!("Cancellation has not been confirmed. The launch may still be pending.")
             } else { t!("Waiting for cancellation confirmation…") };
             (icons::REFRESH, std::borrow::Cow::Borrowed(msg), t.away)
+        } else if let Some(watch)=&session.watch{
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            (icons::REFRESH,std::borrow::Cow::Borrowed(watch.note()),if watch.failed(){t.away}else{t.accent})
         } else if let Some(res) = &session.resolving {
             if let Some(err) = &res.error {
                 (icons::WARNING, std::borrow::Cow::Borrowed(err.as_str()), t.away)
@@ -1675,7 +1717,20 @@ pub(crate) fn show(
             ConflictAction::Cancel => {
                 let mut close = false;
                 if let Some(session) = bp.cloud_conflict.session.as_mut() {
-                    if let Some(watch) = session.watch.as_mut() {
+                    if session.hold_cancel.is_some(){ /* wait for the exact actor reply */ }
+                    else if session.watch.as_ref().is_some_and(|w|w.failed()&&!w.admitted())&&session.origin.is_some(){
+                        // The actor rejected this ticket before accepting it.
+                        // Cancel the original held launch by its own scope, never
+                        // silently discard it or send a new launch.
+                        let scope=session.origin.unwrap();
+                        if verified_origin(&f.app.state,&session.report)==Some(Some(scope)){
+                            f.app.state.clear_cloud_hold_cancel_rejected(&scope);
+                            session.hold_cancel_rejected=false;
+                            let sent=f.app.client.try_cancel_held_cloud_launch(scope);
+                            session.hold_cancel_failed=!sent;
+                            if sent{session.hold_cancel=Some(std::time::Instant::now());}
+                        }else{close=true;}
+                    } else if let Some(watch) = session.watch.as_mut() {
                         if watch.close_only() { close = true; }
                         else if watch.can_cancel() {
                             let sent = f.app.client.try_cancel_cloud_choice(&watch.ticket);
@@ -1693,8 +1748,11 @@ pub(crate) fn show(
                 }
                 if close {
                     if let Some(session) = bp.cloud_conflict.take() {
-                        if let Some(scope) = session.origin {
-                            screens::with_library(f.app, f.actions, |lib, _| lib.clear_scoped_cloud_hold(scope, &session.report));
+                        // Closing the UI does not terminate the operation.
+                        // State owns its independent exact terminal inbox.
+                        if let Some(scope)=session.origin
+                            &&session.watch.as_ref().is_some_and(|watch|watch.admitted_for(scope,&session.report)){
+                            screens::with_library(f.app,f.actions,|lib,_|lib.clear_scoped_cloud_hold(scope,&session.report));
                         }
                     }
                 }
@@ -1728,10 +1786,19 @@ pub(crate) fn show(
                 }
             }
             ConflictAction::PlayWithoutSyncing => {
-                // Defensive even if a pointer or a stale QA event reaches the
-                // dispatch branch: do not clear the hold or send an unbound Play.
-                if let Some(session) = bp.cloud_conflict.session.as_mut() {
-                    session.reset_controls(frame);
+                if let Some(session)=bp.cloud_conflict.session.as_mut(){
+                    if let Some(scope)=session.origin
+                        &&let Some(ticket)=f.app.client.try_play_without_cloud_scoped(session.owner,
+                            session.login_epoch,scope,&session.report,session.install_dir.clone()){
+                        session.begin_resolving(ConflictAction::PlayWithoutSyncing);
+                        session.watch=Some(ChoiceWatch::new_bypass(ticket));
+                    }else{
+                        // Channel admission alone is not a launch receipt, and
+                        // failure to send does not consume this original review.
+                        session.begin_resolving(ConflictAction::PlayWithoutSyncing);
+                        session.resolving.as_mut().unwrap().error=Some(t!("The request could not be sent. Recheck the saves before submitting again.").into());
+                        session.reset_controls(frame);
+                    }
                 }
             }
         }
@@ -3067,6 +3134,9 @@ mod tests {
             Some(client::LaunchArgs::user(String::new())), DriveLocation::Internal, 1);
         assert!(session.footer_controls().contains(&ReviewControl::Action(ConflictAction::PlayWithoutSyncing)));
         assert!(!session.can_apply(ConflictAction::PlayWithoutSyncing));
+        let mut session=session;session.login_epoch=9;session.origin=Some(scope);
+        assert!(session.can_apply(ConflictAction::PlayWithoutSyncing));
+        session.login_epoch=10;assert!(!session.can_apply(ConflictAction::PlayWithoutSyncing));
     }
 
     #[test]
@@ -3077,7 +3147,7 @@ mod tests {
         let ticket = CloudChoiceTicket::prepare(7, 9, Some(scope), &report).unwrap();
         let reopened = CloudChoiceTicket::prepare(7, 9, Some(LaunchScope { turn: 12, ..scope }), &sample_report(true)).unwrap();
         let mut watch = ChoiceWatch::new(reopened.clone());
-        let mut state = client::State::default();
+        let mut state=client::State{steam_id:7,account:"fixture".into(),launch_epoch:9,phase:client::state::Phase::LoggedIn,link:client::Link::Online,..Default::default()};
         // Deliberately reuse the new request key with the wrong capability.
         state.cloud_choice_receipts.insert(reopened.request_id(), (ticket, S::Completed { continued_launch: true }));
         watch.observe(&state);
@@ -3102,10 +3172,49 @@ mod tests {
     }
 
     #[test]
+    fn w14_cloud_bypass_only_same_ticket_admission_retires_holder(){
+        use client::{CloudChoiceStatus as S,CloudChoiceTicket,LaunchScope,LaunchPhase};
+        let report=sample_report(true);let scope=LaunchScope{owner:7,login_epoch:9,app_id:440,turn:11,phase:LaunchPhase::Cloud};
+        let ticket=CloudChoiceTicket::prepare(7,9,Some(scope),&report).unwrap();
+        let other=CloudChoiceTicket::prepare(7,9,Some(scope),&report).unwrap();
+        let mut state=client::State{steam_id:7,account:"fixture".into(),launch_epoch:9,phase:client::state::Phase::LoggedIn,link:client::Link::Online,..Default::default()};
+        let mut watch=ChoiceWatch::new_bypass(ticket.clone());
+        state.cloud_choice_receipts.insert(ticket.request_id(),(other,S::Completed{continued_launch:true}));
+        watch.observe(&state);assert!(!watch.admitted());
+        state.cloud_choice_receipts.insert(ticket.request_id(),(ticket.clone(),S::Accepted{scope:Some(LaunchScope{turn:12,..scope})}));
+        watch.observe(&state);assert!(!watch.admitted());
+        state.cloud_choice_receipts.insert(ticket.request_id(),(ticket.clone(),S::Rejected("fixture".into())));
+        watch.observe(&state);assert!(watch.failed()&&!watch.admitted());
+        let mut accepted=ChoiceWatch::new_bypass(ticket.clone());
+        state.cloud_choice_receipts.insert(ticket.request_id(),(ticket.clone(),S::Accepted{scope:Some(scope)}));
+        accepted.observe(&state);assert!(accepted.bypass_admitted()&&!accepted.finished());
+        assert!(accepted.admitted_for(scope,&report));
+        assert!(!accepted.admitted_for(scope,&sample_report(true)));
+        state.launch_epoch=10;
+        state.cloud_choice_receipts.insert(ticket.request_id(),(ticket,S::Completed{continued_launch:true}));
+        accepted.observe(&state);assert!(!accepted.finished()&&!accepted.current(&state));
+    }
+    #[test]
+    fn w14_manual_watch_replaces_only_its_own_fresh_conflict_after_terminal(){
+        use client::{CloudChoiceStatus as S,CloudChoiceTicket};
+        let old=sample_report(true);let fresh=sample_report(true);
+        let ticket=CloudChoiceTicket::prepare(7,9,None,&old).unwrap();
+        let mut state=client::State{steam_id:7,account:"fixture".into(),launch_epoch:9,phase:client::state::Phase::LoggedIn,link:client::Link::Online,..Default::default()};
+        state.cloud.insert(old.app_id,fresh.clone());state.cloud_review_origins.insert(old.app_id,(fresh.review.clone().unwrap(),None));
+        let mut watch=ChoiceWatch::new(ticket.clone());
+        assert!(replacement_for_choice(&state,&old,None,&watch).is_none());
+        state.cloud_choice_receipts.insert(ticket.request_id(),(ticket.clone(),S::Failed("fixture".into())));
+        watch.observe(&state);assert!(replacement_for_choice(&state,&old,None,&watch).is_some());
+        state.cloud_choice_receipts.insert(ticket.request_id(),(ticket,S::Completed{continued_launch:false}));
+        watch.observe(&state);assert!(watch.failed()); // no regression after terminal
+        assert!(choice_terminal_notice(&S::Irrevocable).is_none());
+        assert!(choice_terminal_notice(&S::Completed{continued_launch:true}).is_some());
+    }
+    #[test]
     fn w12_cloud_backup_failure_is_not_request_rejection_or_cancel_success() {
         use client::{CloudChoiceStatus as S, CloudChoiceTicket};
         let report = sample_report(true);
-        let mut state = client::State::default();
+        let mut state=client::State{steam_id:7,account:"fixture".into(),launch_epoch:9,phase:client::state::Phase::LoggedIn,link:client::Link::Online,..Default::default()};
         let ticket = CloudChoiceTicket::prepare(7, 9, None, &report).unwrap();
         let mut watch = ChoiceWatch::new(ticket.clone());
         watch.requested_cancel(false);

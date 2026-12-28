@@ -42,13 +42,21 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
         let held_rows = fold_holds(held.rows.iter().map(|row| {
             (row.request.app_id, hold_tag(&row.reason))
         }));
-        let worker = held.worker().map(|(id, _)| WorkerView {
+        let Some(frame) = downloads.native_queue_frame(state) else {
+            return disclose_warning(summary(t!("Unknown")), warning, false, state.online());
+        };
+        let worker = frame.worker.map(|(id, job)| WorkerView {
             id,
-            sampled_this_job: downloads.capsule_worker_seen(state, id),
+            sampled_this_job: frame.current.is_some_and(|d| (d.app, d.job) == (id, job)),
             pause: PauseHint::from_snapshot(held.paused_for_game(id),
                 held.paused.as_ref().is_some_and(|(app, _)| *app == id)),
         });
-        let rows = project_with_mode(state, &held_rows, worker, mode, |bytes| downloads.tv_rate(bytes));
+        let mode = if !frame.queue_published && mode == SnapshotMode::Ready && state.online() {
+            SnapshotMode::CatalogPending
+        } else { mode };
+        let rows = project_with_queue(state, &held_rows, worker, mode, &frame.upcoming, |id| {
+            frame.last_result.is_some_and(|r| r.app == id)
+        }, |bytes| downloads.tv_rate(bytes));
         disclose_warning(rows, warning, mode == SnapshotMode::Ready, state.online())
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -317,7 +325,8 @@ fn active_observation(
     let no_disk_left = matches!(d.phase, Phase::Downloading | Phase::Verifying)
         && d.disk_total > 0 && d.disk_done >= d.disk_total;
     let (net, disk) = if mode == SnapshotMode::Ready && hint == PauseHint::None && d.phase != Phase::Finishing {
-        crate::builtin::downloads::live_rates(d, online)
+        let observed = client::download::transfer_readback(d, online, None);
+        (observed.network_bps, observed.disk_bps)
     } else {
         (0, 0)
     };
@@ -343,7 +352,16 @@ fn active_observation(
     } else {
         i18n::tr_dyn(d.activity())
     };
-    let progress = amount.map_or_else(|| t!("Unknown").to_owned(), ObservedAmount::label);
+    let mut progress = amount.map_or_else(|| t!("Unknown").to_owned(), ObservedAmount::label);
+    // A shared denominator would turn reused disk blocks into downloaded
+    // bytes. Where both axes are real, show each against its own total.
+    if d.phase == Phase::Downloading && amount.is_some_and(|v| v.kind == AmountKind::Network) {
+        let disk = client::download::transfer_readback(d, online, None).disk;
+        if let Some(total) = disk.total {
+            let disk_amount = ObservedAmount { kind: AmountKind::Disk, done: disk.done, total };
+            progress.push_str(&format!(" · {}", disk_amount.label()));
+        }
+    }
     let network = if net > 0 { rate(net) } else { t!("Unknown").to_owned() };
     let disk = if online && disk > 0 { format!("{}/s", ui::bytes(disk)) } else { t!("Unknown").to_owned() };
     let mut value = format!("{activity} · {progress}\n{} {network} · {} {disk}", t!("Network"), t!("Disk"));
@@ -370,10 +388,19 @@ fn project_details(
     project_with_mode(state, held, worker, SnapshotMode::Ready, rate)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 fn project_with_mode(
     state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
     mode: SnapshotMode, rate: impl Fn(u64) -> String,
+) -> Vec<Row> {
+    project_with_queue(state, held, worker, mode, &state.download_queue, |_| true, rate)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn project_with_queue(
+    state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
+    mode: SnapshotMode, queue_order: &[AppId], trusts_terminal: impl Fn(AppId) -> bool,
+    rate: impl Fn(u64) -> String,
 ) -> Vec<Row> {
     let mut snapshot_conflict = worker.is_some_and(|worker| worker.id == 0);
     let worker = worker.filter(|worker| worker.id != 0);
@@ -432,7 +459,7 @@ fn project_with_mode(
         }
         out.push(info(title(state, d.app_id), value));
     }
-    let queued: Vec<_> = state.download_queue.iter().copied().filter(|id| !held.contains_key(id))
+    let queued: Vec<_> = queue_order.iter().copied().filter(|id| !held.contains_key(id))
         .filter(|&id| visible.insert(id)).collect();
     for id in queued.into_iter().take(LIMIT) {
         out.push(info(title(state, id), t!("Queued")));
@@ -444,7 +471,8 @@ fn project_with_mode(
     }
     let mut results: Vec<_> = state.downloads.iter()
         .filter_map(|(&id, d)| (id != 0 && id == d.app_id
-            && matches!(d.phase, Phase::Done | Phase::Failed) && visible.insert(id)).then_some(d))
+            && matches!(d.phase, Phase::Done | Phase::Failed) && trusts_terminal(id)
+            && visible.insert(id)).then_some(d))
         .collect();
     results.sort_unstable_by_key(|d| d.app_id);
     // A history result is not needed to describe a pending catalog and

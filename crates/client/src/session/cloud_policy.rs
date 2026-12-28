@@ -133,6 +133,15 @@ impl Permit {
     pub(super) fn valid(&self) -> bool {
         self.transfer && self.same_generation()
     }
+    /// Only classify an invalid *issued* permit from its actual live witnesses.
+    /// A placeholder/unknown permit is interruption, not user cancellation.
+    pub(super) fn interruption_issue(&self)->crate::cloud::CloudIssue{
+        use crate::cloud::CloudIssue::*;
+        if !self.transfer||self.valid(){return Interrupted;}
+        if self.connection.strong_count()==0{return SessionChanged;}
+        if !self.same_target(){return PermissionChanged;}
+        Interrupted
+    }
 }
 
 impl Policy {
@@ -828,8 +837,18 @@ impl crate::CloudChoiceTicket {
     }
     pub(super) fn revoked(&self) -> bool { self.0.phase.load(std::sync::atomic::Ordering::Acquire) == CHOICE_REVOKED }
     pub(super) fn seal(&self) -> bool { self.choice_cas(CHOICE_WORKING, CHOICE_SEALED) }
+    /// A reviewed bypass consumes the held launch capability once without
+    /// admitting any cloud work. Manual report tickets cannot take this route.
+    pub(super) fn seal_without_io(&self)->bool{
+        self.origin().is_some()&&self.choice_cas(CHOICE_ACCEPTED,CHOICE_SEALED)
+    }
     pub(super) fn finish(&self) { self.0.phase.store(CHOICE_FINISHED, std::sync::atomic::Ordering::Release); }
     pub(super) fn exact_report(&self, key: &Arc<()>) -> bool { Arc::ptr_eq(&self.0.report, key) }
+    /// Pure identity check for a presentation's original held report. This
+    /// exposes no capability other than matching an already-issued ticket.
+    pub fn matches_review_report(&self,report:&model::CloudReport)->bool{
+        self.app_id()==report.app_id&&report.review.as_ref().is_some_and(|key|self.exact_report(key))
+    }
     pub(super) fn report_key(&self) -> Arc<()> { self.0.report.clone() }
 }
 
@@ -871,6 +890,22 @@ mod w12_cloud_ticket_regression {
         let t = fixture(false);
         assert!(t.accept() && t.begin_io());
         assert!(!t.revoke()); // manual writes have crossed their own boundary
+    }
+    #[test]
+    fn w14_bypass_seal_cannot_cross_cloud_io_or_be_reused(){
+        let t=fixture(true);assert!(t.accept());assert!(t.seal_without_io());
+        assert!(!t.revoke()&&!t.begin_io()&&!t.seal_without_io());
+        let t=fixture(true);assert!(t.accept()&&t.revoke());assert!(!t.seal_without_io());
+        let t=fixture(false);assert!(t.accept());assert!(!t.seal_without_io());assert!(t.begin_io());
+    }
+    #[test]
+    fn w14_permit_interruption_has_only_witnessed_cause(){
+        use crate::cloud::CloudIssue::*;
+        let grant=std::sync::Arc::new(());let conn=std::sync::Arc::new(());let root=std::sync::Arc::new(());
+        let permit=super::Permit{grant:std::sync::Arc::downgrade(&grant),connection:std::sync::Arc::downgrade(&conn),root:std::sync::Arc::downgrade(&root),transfer:true};
+        assert!(permit.valid());assert_eq!(permit.interruption_issue(),Interrupted);
+        drop(root);assert_eq!(permit.interruption_issue(),PermissionChanged);
+        drop(conn);assert_eq!(permit.interruption_issue(),SessionChanged);
     }
     #[test]
     fn w12_ticket_identity_is_not_same_app_or_same_turn() {

@@ -3637,6 +3637,59 @@ impl PropertiesInputShown {
     }
 }
 
+/// A destructive/consent row is armed only by a prior complete paint of
+/// the exact scope and geometry. Layout passes in the same frame cannot arm
+/// it, a partially visible row may focus/reveal but never execute, and a
+/// pointer press belongs to the row that received it (not a future row).
+#[derive(Clone,Copy,Debug,Default)]
+struct CompleteRowInput {
+    shown:Option<PropertiesInputShown>,
+    pointer_press:bool,
+    consumed:Option<u64>,
+}
+fn complete_row_clip(rect:Rect,clip:Rect)->bool {
+    primitives::rect_is_finite(rect)&&rect.is_positive()&&clip.contains_rect(rect)
+}
+impl CompleteRowInput {
+    fn observe(&mut self,signature:Option<Id>,frame:u64,down:bool,pressed_inside:bool,released:bool,scrolling:bool)->bool {
+        let Some(signature)=signature.filter(|_|!scrolling) else {
+            self.shown=None;self.pointer_press=false;return false;
+        };
+        let continuity=self.shown.is_some_and(|v|v.scope==signature&&performance_contiguous(v.frame,frame));
+        let next=PropertiesInputShown::observe(self.shown,signature,frame,down||released);
+        let ready=continuity&&next.ready&&!next.wait_pointer_up&&self.consumed!=Some(frame);
+        if !ready {self.pointer_press=false;}
+        else if pressed_inside&&down {self.pointer_press=true;}
+        else if !down&&!released {self.pointer_press=false;}
+        self.shown=Some(next);
+        ready
+    }
+    fn consume(&mut self,frame:u64){self.consumed=Some(frame);self.pointer_press=false;}
+}
+fn guarded_complete_property_row(ui:&mut Ui,focus:&mut Focus,row_id:Id,rect:Rect,clip:Rect,scope:Option<Id>,
+    draw:impl FnOnce(&mut Ui,&mut Focus)->bool)->bool {
+    let frame=ui.ctx().cumulative_frame_nr();
+    let key=row_id.with("complete-row-input");
+    let mut gate=ui.ctx().data(|d|d.get_temp::<CompleteRowInput>(key)).unwrap_or_default();
+    let (down,pressed,released,inside,scrolling)=ui.input(|i|{
+        (i.pointer.primary_down(),i.pointer.primary_pressed(),i.pointer.primary_released(),
+            i.pointer.interact_pos().is_some_and(|p|rect.contains(p)),
+            i.smooth_scroll_delta!=Vec2::ZERO||i.raw_scroll_delta!=Vec2::ZERO)
+    });
+    let signature=scope.filter(|_|complete_row_clip(rect,clip)&&complete_row_clip(rect,ui.clip_rect())&&ui.is_enabled())
+        .map(|scope|scope.with((rect.min.x.to_bits(),rect.min.y.to_bits(),rect.max.x.to_bits(),rect.max.y.to_bits())));
+    let ready=gate.observe(signature,frame,down,pressed&&inside,released,scrolling);
+    let controller=ready&&!down&&!released&&focus.last_dir.is_none()&&!focus.moved&&focus.controller_press_on(row_id);
+    if !controller&&focus.controller_press_on(row_id){focus.take_press();}
+    let activated=draw(ui,focus);
+    let pointer=ready&&released&&inside&&gate.pointer_press&&!scrolling
+        &&ui.ctx().read_response(row_id).is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+    let accepted=activated&&(controller||pointer);
+    if released||activated{gate.consume(frame);}
+    ui.ctx().data_mut(|d|d.insert_temp(key,gate));
+    if activated&&!accepted {ui.ctx().request_repaint();}
+    accepted
+}
 fn property_language_shown_key() -> Id {
     Id::unique("properties-language-entrance-shown")
 }
@@ -4603,6 +4656,10 @@ fn draw_properties_inner(
     let fresh_visit = bp.manage.app_id != Some(id);
     bp.manage
         .refresh_if_needed(id, installed.as_ref(), &f.app.local.libraries, op_busy);
+    if bp.manage.dlc_draft.as_ref().is_some_and(|d|d.scope.owner!=f.app.state.steam_id
+        ||d.scope.epoch!=f.app.state.launch_epoch||d.scope.app!=id||d.scope.visit!=bp.page_since.to_bits()) {
+        bp.manage.clear_dlc_draft();
+    }
     let controller_handoff =
         restore_properties_destination(ui.ctx(), bp, f.app.state.steam_id, id, fresh_visit);
     let family_scope = family_panel_scope(bp, &f.app.state, id);
@@ -6424,6 +6481,7 @@ fn draw_properties_inner(
         GamePropertiesTab::Betas => include!("properties_betas.rs"),
         GamePropertiesTab::Controller => include!("properties_controller.rs"),
         GamePropertiesTab::Dlc => {
+            manage::sync_dlc_draft(bp,f,id,installed.as_ref(),&snap,true,frame);
             let dlcs = f
                 .app
                 .state
@@ -6476,12 +6534,7 @@ fn draw_properties_inner(
                         .installed_depots
                         .iter()
                         .any(|x| x.dlc_app == Some(dlc_id));
-                    let on = if installed.is_some() && has_content {
-                        (is_installed && !snap.disabled_dlc.contains(&dlc_id))
-                            || snap.enabled_dlc.contains(&dlc_id)
-                    } else {
-                        !snap.disabled_dlc.contains(&dlc_id)
-                    };
+                    let on=bp.manage.dlc_draft.as_ref().map_or(!snap.disabled_dlc.contains(&dlc_id),|d|d.desired(dlc_id,is_installed,has_content,installed.is_some()));
                     let size: u64 = owned
                         .as_ref()
                         .map(|o| {
@@ -6500,29 +6553,28 @@ fn draw_properties_inner(
                         })
                         .unwrap_or(0);
                     let sub = (size > 0).then(|| ui::bytes(size));
-                    let toggled = if odin_body {
+                    let row_scope=identity::viewer(&f.app.state).filter(|_|!f.app.demo&&!snap.dlc_pending&&property_view_clear(bp,ui,id,false))
+                        .map(|owner|Id::new((owner,f.app.state.launch_epoch,id,bp.page_since.to_bits(),dlc_id,on)));
+                    let toggled = guarded_complete_property_row(ui,&mut bp.focus,target,rect,clip,row_scope,|ui,focus| if odin_body {
                         paint_properties_card_toggle(
-                            ui, &mut bp.focus, target, rect, clip,
+                            ui, focus, target, rect, clip,
                             dlc_name, sub.as_deref(), on, s,
                         )
                     } else {
                         primitives::sp_row_toggle(
-                            ui, &mut bp.focus, target, rect, clip,
+                            ui, focus, target, rect, clip,
                             dlc_name, sub.as_deref(), on, s,
                         ).activated
-                    };
+                    });
                     if toggled {
-                        bp.manage.dlc_plan = None;
-                        with_library(f.app, f.actions, |lib, _| {
-                            lib.toggle_game_dlc(id, dlc_id, !on)
-                        });
+                        manage::toggle_dlc_draft(bp,dlc_id,!on);
                     }
                     y += item_step;
                 }
 
                 if let Some(g) = &installed {
                     let dlc_apply_id = Id::unique(("bp-manage-dlc-apply", id));
-                    let dlc_label = if defer_copy {
+                    let dlc_label = if snap.dlc_pending {t!("Download requested")} else if bp.manage.dlc_plan.is_some()&&bp.manage.frozen_dlc.is_none() {t!("Unavailable")} else if defer_copy {
                         t!("Busy")
                     } else if offline_apply {
                         t!("Go online to apply changes")
@@ -6580,39 +6632,27 @@ fn draw_properties_inner(
                             None,
                             s,
                         );
-                        let confirm_hit = primitives::sp_button(
-                            ui,
-                            &mut bp.focus,
-                            Id::unique(("bp-manage-dlc-confirm", id)),
-                            confirm_rect,
-                            clip,
-                            Some(icons::DOWNLOAD),
-                            dlc_label,
-                            if defer_copy || offline_apply || !plan.has_changes() {
-                                SpButtonKind::Neutral
-                            } else {
-                                SpButtonKind::InstallBlue
-                            },
-                            None,
-                            s,
-                        );
+                        let confirm_id=Id::unique(("bp-manage-dlc-confirm",id));
+                        let review_scope=bp.manage.frozen_dlc.as_ref().filter(|_|!snap.dlc_pending&&!defer_copy&&!offline_apply
+                            &&property_view_clear(bp,ui,id,false)).map(|frozen|Id::new((frozen.draft.scope.owner,frozen.draft.scope.epoch,
+                            frozen.draft.scope.visit,id,&frozen.target_depots,&frozen.installed_depots)));
+                        let confirm_active=guarded_complete_property_row(ui,&mut bp.focus,confirm_id,confirm_rect,clip,review_scope,|ui,focus|primitives::sp_button(
+                            ui,focus,confirm_id,confirm_rect,clip,Some(icons::DOWNLOAD),dlc_label,
+                            if defer_copy||offline_apply||snap.dlc_pending||!plan.has_changes(){SpButtonKind::Neutral}else{SpButtonKind::InstallBlue},
+                            None,s).activated);
                         if cancel_hit.activated {
                             bp.manage.cancel_inline_confirm(&mut bp.focus);
                             pending_focus = Some(dlc_apply_id);
                             ui.ctx().request_repaint();
-                        } else if confirm_hit.activated {
-                            if defer_copy {
+                        } else if confirm_active {
+                            if defer_copy||snap.dlc_pending {
                                 manage::notify_locked(bp, f, manage::busy_message());
                             } else if offline_apply {
                                 manage::notify_locked(bp, f, t!("Go online to apply changes"));
                             } else if !plan.has_changes() {
                                 manage::notify_locked(bp, f, t!("No DLC changes to apply."));
                             } else {
-                                bp.manage.dlc_plan = None;
-                                let lib_path = g.library.clone();
-                                with_library(f.app, f.actions, |lib, cx| {
-                                    lib.apply_game_changes(cx, id, lib_path)
-                                });
+                                manage::confirm_frozen_dlc(bp,f,g);
                             }
                         }
                         y = confirm_rect.bottom() + 14.0 * s;
@@ -6627,43 +6667,18 @@ fn draw_properties_inner(
                             pos2(left, y),
                             vec2(width.min(280.0 * s), paint::row_height(48.0, s)),
                         );
-                        if primitives::sp_button(
-                            ui,
-                            &mut bp.focus,
-                            dlc_apply_id,
-                            btn_rect,
-                            clip,
-                            Some(icons::DOWNLOAD),
-                            dlc_label,
-                            if defer_copy || offline_apply {
-                                SpButtonKind::Neutral
-                            } else {
-                                SpButtonKind::InstallBlue
-                            },
-                            None,
-                            s,
-                        )
-                        .activated
+                        let apply_scope=identity::viewer(&f.app.state).filter(|_|!snap.dlc_pending&&!f.app.demo
+                            &&property_view_clear(bp,ui,id,false)).map(|owner|Id::new((owner,id,bp.page_since.to_bits(),f.app.state.launch_epoch)));
+                        if guarded_complete_property_row(ui,&mut bp.focus,dlc_apply_id,btn_rect,clip,apply_scope,|ui,focus|primitives::sp_button(
+                            ui,focus,dlc_apply_id,btn_rect,clip,Some(icons::DOWNLOAD),dlc_label,
+                            if defer_copy||offline_apply||snap.dlc_pending{SpButtonKind::Neutral}else{SpButtonKind::InstallBlue},None,s).activated)
                         {
-                            if defer_copy {
+                            if defer_copy||snap.dlc_pending {
                                 manage::notify_locked(bp, f, manage::busy_message());
                             } else if offline_apply {
                                 manage::notify_locked(bp, f, t!("Go online to apply changes"));
                             } else {
-                                let dlc_branch = crate::builtin::library::display_branch(
-                                    &snap.branch,
-                                    &bp.manage.installed_build.1,
-                                );
-                                let plan = manage::build_dlc_change_plan(
-                                    id,
-                                    owned.as_ref(),
-                                    &dlcs,
-                                    &bp.manage.installed_depots,
-                                    &snap.enabled_dlc,
-                                    &snap.disabled_dlc,
-                                    dlc_branch,
-                                    g,
-                                );
+                                let plan=manage::review_dlc(bp,f,id,g,owned.as_ref(),&dlcs,&snap);
                                 manage::remember_review_row(bp, f.app.state.steam_id, id, dlc_apply_id);
                                 bp.manage.dlc_plan = Some(plan);
                                 pending_focus = Some(Id::unique(("bp-manage-dlc-cancel", id)));
@@ -6996,6 +7011,23 @@ fn draw_properties_inner(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn w14_complete_row_requires_previous_full_frame_and_same_pointer_press(){
+        let a=Id::new("scope-a");let b=Id::new("scope-b");let mut gate=CompleteRowInput::default();
+        assert!(!gate.observe(Some(a),1,false,false,false,false));
+        assert!(!gate.observe(Some(a),1,false,false,false,false));
+        assert!(gate.observe(Some(a),2,false,false,false,false));
+        assert!(gate.observe(Some(a),3,true,true,false,false));assert!(gate.pointer_press);
+        assert!(!gate.observe(Some(b),4,false,false,true,false));assert!(!gate.pointer_press);
+        assert!(!gate.observe(None,5,false,false,false,false));
+        assert!(!gate.observe(Some(a),6,false,false,false,false));
+        assert!(gate.observe(Some(a),7,false,false,false,false));
+        assert!(!gate.observe(Some(a),8,true,true,false,true));assert!(!gate.pointer_press);
+        let full=Rect::from_min_max(pos2(0.,0.),pos2(100.,100.));
+        let clipped=Rect::from_min_max(pos2(0.,0.),pos2(99.,100.));
+        assert!(complete_row_clip(full,full));assert!(!complete_row_clip(full,clipped));
+    }
+
 
 
     // Render the production page, not stand-in focus items. The application's

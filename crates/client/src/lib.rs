@@ -250,6 +250,8 @@ pub enum Command {
     CancelHeldCloudLaunch { scope: LaunchScope },
     ReviewCloudChoice { ticket: CloudChoiceTicket, install_dir: PathBuf, keep_local: Vec<String>, keep_cloud: Vec<String>, then_launch: Option<LaunchArgs> },
     CancelCloudChoice { ticket: CloudChoiceTicket },
+    /// Continue the exact authenticated held review without selecting either save.
+    PlayWithoutCloudChoice { ticket: CloudChoiceTicket, install_dir: PathBuf },
     /// Explicit Abort Game on the currently displayed local launch stage.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     AbortPendingLaunch(LaunchAbortTicket),
@@ -454,6 +456,10 @@ pub enum Command {
     ActivateKey { key: String },
     /// Install or update a game (queued; one download runs at a time).
     Install(download::InstallRequest),
+    /// Separate frozen DLC intent. Never downgrade this to a legacy Install.
+    SubmitFrozenDlc(download::FrozenDlcPlan),
+    /// Revoke an unadmitted frozen review, never another worker by AppID.
+    CancelFrozenDlc { owner: SteamId, login_epoch: u64, app_id: AppId, ticket: u64 },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     AutoInstall(download::InstallRequest),
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -615,6 +621,7 @@ impl std::fmt::Debug for Command {
             Command::CloudDelete { app_id, install_dir, names } => f.debug_struct("CloudDelete").field("app_id", app_id).field("install_dir", install_dir).field("names", names).finish(),
             Command::CancelHeldCloudLaunch { .. } => f.write_str("CancelHeldCloudLaunch"),
             Command::ReviewCloudChoice { ticket, .. } => f.debug_tuple("ReviewCloudChoice").field(ticket).finish(),
+            Command::PlayWithoutCloudChoice { ticket, .. } => f.debug_tuple("PlayWithoutCloudChoice").field(ticket).finish(),
             Command::CancelCloudChoice { ticket } => f.debug_tuple("CancelCloudChoice").field(ticket).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::CancelLaunch { app_id } => f.debug_struct("CancelLaunch").field("app_id", app_id).finish(),
@@ -753,6 +760,8 @@ impl std::fmt::Debug for Command {
             Command::CheckAchievementUnlocks { app_id, .. } => f.debug_struct("CheckAchievementUnlocks").field("app_id", app_id).finish(),
             Command::ActivateKey { .. } => f.debug_struct("ActivateKey").field("key", &"[REDACTED]").finish(),
             Command::Install(req) => f.debug_tuple("Install").field(req).finish(),
+            Command::SubmitFrozenDlc(plan) => f.debug_tuple("SubmitFrozenDlc").field(plan).finish(),
+            Command::CancelFrozenDlc { app_id, ticket, .. } => f.debug_tuple("CancelFrozenDlc").field(app_id).field(ticket).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::AutoInstall(req) => f.debug_tuple("AutoInstall").field(&req.app_id).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -931,6 +940,7 @@ impl LaunchOutcome {
 pub enum Event {
     LaunchEpoch { owner: SteamId, epoch: u64 },
     CloudReviewOrigin { owner: SteamId, epoch: u64, app_id: AppId, report: Arc<()>, origin: Option<LaunchScope> },
+    DlcPlanReceipt { owner: SteamId, login_epoch: u64, app_id: AppId, ticket: u64, accepted: bool },
     CloudChoiceReceipt { ticket: CloudChoiceTicket, status: CloudChoiceStatus },
     CloudHoldCancelRejected { scope: LaunchScope, reason: String },
     OtherDevicePlaying { owner: SteamId, epoch: u64, blocked: Option<bool>, app_id: Option<AppId> },
@@ -1546,6 +1556,30 @@ impl Client {
         let ticket = CloudChoiceTicket::prepare(owner, epoch, origin, report)?;
         let cmd = ticket.resolve_command(install_dir, choice, then_launch)?;
         self.send_with_review(cmd, None).then_some(ticket)
+    }
+
+    /// Channel delivery is not queue admission. Wait for the exact receipt.
+    pub fn try_submit_frozen_dlc(&self, plan: download::FrozenDlcPlan) -> bool {
+        matches!(&self.tx, ClientTx::Engine(..)) && plan.is_well_formed()
+            && self.send_with_review(Command::SubmitFrozenDlc(plan), None)
+    }
+
+    /// Pending-only cancellation. An already accepted transfer remains on the
+    /// existing verified Download worker controls; do not replay this as Stop.
+    pub fn try_cancel_frozen_dlc(&self, owner: SteamId, login_epoch: u64, app_id: AppId, ticket: u64) -> bool {
+        owner != 0 && login_epoch != 0 && app_id != 0 && ticket != 0
+            && matches!(&self.tx, ClientTx::Engine(..))
+            && self.send_with_review(Command::CancelFrozenDlc { owner, login_epoch, app_id, ticket }, None)
+    }
+
+    /// Only enqueue; never erase a holder or swap caller-supplied launch args.
+    /// The actor must consume the exact ticket under its cloud lock.
+    pub fn try_play_without_cloud_scoped(&self, owner: SteamId, epoch: u64,
+        origin: LaunchScope, report: &model::CloudReport, install_dir: PathBuf) -> Option<CloudChoiceTicket> {
+        if !matches!(&self.tx, ClientTx::Engine(..)) || install_dir.as_os_str().is_empty() { return None; }
+        let ticket = CloudChoiceTicket::prepare(owner, epoch, Some(origin), report)?;
+        self.send_with_review(Command::PlayWithoutCloudChoice { ticket: ticket.clone(), install_dir }, None)
+            .then_some(ticket)
     }
 
     pub fn try_cancel_cloud_choice(&self, ticket: &CloudChoiceTicket) -> bool {

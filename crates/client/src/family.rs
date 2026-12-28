@@ -6,7 +6,7 @@
 //! report never produces a borrowed badge or conflict claim.
 
 use crate::state::{Phase, State};
-use model::{AppId, Family, FamilyPlayingMember, FamilyRole, FamilyStatus, SharedApp, SteamId};
+use model::{AppId, Family, FamilyPlayingMember, FamilyRole, FamilyRunningApp, FamilyStatus, SharedApp, SteamId};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
@@ -65,6 +65,7 @@ pub struct ScopedValue<T> {
     generation: Option<Generation>,
     role: Option<FamilyRole>,
     mutation_revision: Option<u64>,
+    revision: Option<Generation>,
     value: T,
 }
 
@@ -76,6 +77,7 @@ impl<T> ScopedValue<T> {
             generation: state.inventory_access.as_ref().map(|key| Generation(std::sync::Arc::downgrade(key))),
             mutation_revision: state.family_action.as_ref().map(|(seq, _)| *seq),
             role: verified_family(state).and_then(|(me, group)| group.members.iter().find(|m| m.steam_id == me).map(|m| m.role)),
+            revision: authority_revision(state),
             value,
         })
     }
@@ -83,6 +85,7 @@ impl<T> ScopedValue<T> {
     fn matches(&self, state: &State) -> bool {
         self.scope.matches_live(state)
             && self.mutation_revision == state.family_action.as_ref().map(|(seq, _)| *seq)
+            && self.revision == authority_revision(state)
             && self.role == verified_family(state).and_then(|(me, group)| group.members.iter().find(|m| m.steam_id == me).map(|m| m.role))
             && match (&self.generation, &state.inventory_access) {
                 (Some(old), Some(now)) => old.0.ptr_eq(&std::sync::Arc::downgrade(now)),
@@ -169,7 +172,7 @@ pub enum LenderConflict {
         active_players: Vec<SteamId>,
         total_copies: usize,
     },
-    /// The preferred lender's copy is currently in use, while another copy is free.
+    /// The required personal or preferred lender's copy is in use while another copy is free.
     PreferredLenderBusy {
         lender: SteamId,
         active_player: SteamId,
@@ -263,6 +266,7 @@ pub fn apply_scoped_event(state: &mut State, event: &crate::Event) {
     if reset {
         state.family = None;
         state.family_running = None;
+        state.family_copy_index = None;
         state.family_action = None;
     }
     if matches!(event, Event::Family { .. } | Event::FamilyRunningApps { .. } | Event::FamilyAction(_))
@@ -325,106 +329,213 @@ pub fn verified_family(state: &State) -> Option<(SteamId, &Family)> {
     Some((me, group))
 }
 
-fn verified_shared_app<'a>(
-    group: &'a Family,
-    status: &FamilyStatus,
-    me: SteamId,
-    app_id: AppId,
-) -> Option<&'a SharedApp> {
-    if app_id == 0 {
-        return None;
-    }
-    let mut rows = group.shared.iter().filter(|a| a.app_id == app_id);
-    let row = rows.next()?;
-    if rows.next().is_some() {
-        return None;
-    }
-    if (!row.excluded && row.owners.is_empty())
-        || row.owners.len() > group.members.len()
-        || row
-            .owners
-            .iter()
-            .enumerate()
-            .any(|(i, id)| !is_verified_member(group, status.role, me, *id) || row.owners[..i].contains(id))
-    {
-        return None;
-    }
-    if row.excluded { return Some(row); }
-    let mut choices = group.preferred.iter().filter(|(a, _)| *a == app_id);
-    if let Some((_, id)) = choices.next()
-        && (choices.next().is_some() || !row.owners.contains(id))
-    {
-        return None;
-    }
-    Some(row)
+/// A negative-only UI scope. It may keep a launch gate while this signed-in
+/// roster temporarily lacks a catalogue; it never grants use of a copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyGuardScope {
+    steam_id: SteamId,
+    family_id: u64,
+    generation: Option<Generation>,
 }
 
-/// Verified copy source for `app_id`, matching Big Picture's strict read-only semantics.
-pub fn copy_source(state: &State, app_id: AppId) -> CopySource {
-    let Some(me) = viewer(state) else {
-        return CopySource::Unknown;
-    };
-    if !state.online() {
-        return CopySource::Offline;
+impl FamilyGuardScope {
+    pub fn has_connection_identity(&self) -> bool { self.generation.is_some() }
+}
+
+fn generation(state: &State) -> Option<Generation> {
+    state.inventory_access.as_ref().map(|key| Generation(std::sync::Arc::downgrade(key)))
+}
+
+pub fn family_guard_scope(state: &State) -> Option<FamilyGuardScope> {
+    let steam_id = viewer(state)?;
+    if !state.online() || membership_ended(state) {
+        return None;
     }
-    if membership_ended(state) {
+    let status = state.family.as_ref()?.as_ref().ok()?;
+    if !status_matches_viewer(steam_id, status) {
+        return None;
+    }
+    Some(FamilyGuardScope {
+        steam_id,
+        family_id: status.family.as_ref()?.id,
+        generation: generation(state),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexedCopy {
+    owned_by_viewer: bool,
+    excluded: bool,
+    owners: Vec<SteamId>,
+    preferred: Option<SteamId>,
+}
+
+/// Reducer-owned index of one coherent, signed-in roster and copy snapshot.
+/// Seeing a different family, role, member, catalogue or preference retires
+/// the old revision and its per-app running reports before UI can use them.
+#[derive(Clone, Debug)]
+pub struct TrustedCopyIndex {
+    scope: FamilyGuardScope,
+    revision: std::sync::Arc<()>,
+    members: BTreeMap<SteamId, FamilyRole>,
+    apps: BTreeMap<AppId, IndexedCopy>,
+}
+
+impl TrustedCopyIndex {
+    fn from_state(state: &State) -> Option<Self> {
+        let (me, group) = verified_family(state)?;
+        let scope = family_guard_scope(state)?;
+        let members: BTreeMap<_, _> = group.members.iter().map(|m| (m.steam_id, m.role)).collect();
+        let mut preferred = BTreeMap::new();
+        for &(id, lender) in &group.preferred {
+            preferred.entry(id).and_modify(|v| *v = None).or_insert(Some(lender));
+        }
+        let mut observed: BTreeMap<AppId, Option<IndexedCopy>> = BTreeMap::new();
+        for SharedApp { app_id, excluded, owners, .. } in &group.shared {
+            if *app_id == 0 { continue; }
+            let mut exact = owners.clone();
+            exact.sort_unstable();
+            let valid = (*excluded || !exact.is_empty())
+                && exact.windows(2).all(|p| p[0] != p[1])
+                && exact.iter().all(|id| members.contains_key(id));
+            let checked_preference = if *excluded { Some(None) } else {
+                match preferred.get(app_id) {
+                    None => Some(None),
+                    Some(Some(lender)) if exact.binary_search(lender).is_ok() => Some(Some(*lender)),
+                    _ => None,
+                }
+            };
+            let row = checked_preference.filter(|_| valid).map(|preferred| IndexedCopy {
+                owned_by_viewer: exact.binary_search(&me).is_ok(), excluded: *excluded,
+                owners: exact, preferred,
+            });
+            observed.entry(*app_id).and_modify(|v| *v = None).or_insert(row);
+        }
+        let apps = observed.into_iter().filter_map(|(id, row)| row.map(|row| (id, row))).collect();
+        Some(Self { scope, revision: std::sync::Arc::new(()), members, apps })
+    }
+}
+
+/// Call after an accepted catalogue/roster/preference update and on generation
+/// change. A refresh of the same data is not a new revision.
+pub fn refresh_trusted_copies(state: &mut State) {
+    let next = TrustedCopyIndex::from_state(state);
+    match (&state.family_copy_index, &next) {
+        (Some(old), Some(new)) if old.scope == new.scope && old.members == new.members => {
+            if old.apps == new.apps { return; }
+            // Revoke reports only for the affected app revision. Other apps
+            // retain their exact prior evidence until their own row changes.
+            if let Some(running) = state.family_running.as_mut().filter(|r| r.family_id == new.scope.family_id) {
+                running.apps.retain(|id, _| {
+                    old.apps.get(id).is_some_and(|app| new.apps.get(id) == Some(app))
+                });
+            }
+        }
+        _ => state.family_running = None,
+    }
+    state.family_copy_index = next;
+}
+
+fn current_index(state: &State) -> Option<&TrustedCopyIndex> {
+    let index = state.family_copy_index.as_ref()?;
+    // No catalogue scan at a paint call. The reducer installs/clears the
+    // index and its occupancy together; check the live boundary as well.
+    if viewer(state) != Some(index.scope.steam_id) || !state.online()
+        || membership_ended(state) || generation(state) != index.scope.generation
+    {
+        return None;
+    }
+    // The live roster is bounded; never reuse an index across a stale role or
+    // member change while avoiding any catalogue scan at paint time.
+    let (me, group) = verified_family(state)?;
+    if me != index.scope.steam_id || group.id != index.scope.family_id
+        || group.members.len() != index.members.len()
+        || !group.members.iter().all(|member| index.members.get(&member.steam_id) == Some(&member.role))
+    {
+        return None;
+    }
+    Some(index)
+}
+
+fn authority_revision(state: &State) -> Option<Generation> {
+    current_index(state).map(|index| Generation(std::sync::Arc::downgrade(&index.revision)))
+}
+
+/// Apply only app-specific evidence within the verified current scope. An
+/// omitted app (including an entirely empty notification) never means idle.
+/// Inconsistent rows retire the affected app's observation only.
+pub fn apply_running_report(state: &mut State, steam_id: SteamId, family_id: u64, apps: &[FamilyRunningApp]) {
+    if viewer(state) != Some(steam_id) || !state.online() || family_id == 0 {
+        return;
+    }
+    // An inventory generation can be issued after the first catalogue reply.
+    if current_index(state).is_none() {
+        refresh_trusted_copies(state);
+    }
+    let Some(index) = current_index(state).filter(|i| i.scope.family_id == family_id) else { return };
+    let mut updates = BTreeMap::new();
+    for row in apps {
+        let Some(copy) = index.apps.get(&row.app_id).filter(|copy| !copy.excluded) else { continue };
+        let mut by_player = BTreeMap::new();
+        let mut bound_owners = std::collections::BTreeSet::new();
+        let mut consistent = true;
+        for &player in &row.playing_members {
+            let owner = if player.owner == 0 && copy.owners.len() == 1 { copy.owners[0] } else { player.owner };
+            if player.member == 0 || !index.members.contains_key(&player.member)
+                || (owner != 0 && copy.owners.binary_search(&owner).is_err())
+            {
+                consistent = false;
+                break;
+            }
+            match by_player.entry(player.member) {
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    consistent = false;
+                    break;
+                }
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    if owner != 0 && !bound_owners.insert(owner) { consistent = false; break; }
+                    slot.insert(owner);
+                }
+            }
+        }
+        let members: Option<Vec<_>> = (consistent && by_player.len() <= copy.owners.len()).then(|| {
+            by_player.into_iter().filter(|&(member, _)| member != steam_id)
+                .map(|(member, owner)| FamilyPlayingMember { member, owner }).collect()
+        });
+        updates.entry(row.app_id).and_modify(|prior| *prior = None).or_insert(members);
+    }
+    if updates.is_empty() { return; }
+    if state.family_running.as_ref().is_some_and(|r| r.family_id != family_id) {
+        state.family_running = None;
+    }
+    let snapshot = state.family_running.get_or_insert_with(|| RunningSnapshot {
+        family_id,
+        apps: BTreeMap::new(),
+    });
+    for (id, value) in updates {
+        if let Some(members) = value { snapshot.apps.insert(id, members); }
+        else { snapshot.apps.remove(&id); }
+    }
+}
+
+fn indexed_copy_source(row: &IndexedCopy) -> CopySource {
+    if row.excluded { return CopySource::Excluded; }
+    if let [id] = row.owners.as_slice() { return CopySource::Sole(*id); }
+    row.preferred.map_or(CopySource::Multiple, CopySource::Preferred)
+}
+
+/// Verified copy source for one AppID inside the current Steam Family.
+pub fn copy_source(state: &State, app_id: AppId) -> CopySource {
+    let Some(me) = viewer(state) else { return CopySource::Unknown };
+    if !state.online() { return CopySource::Offline; }
+    if membership_ended(state) { return CopySource::NoFamily; }
+    if let Some(Ok(status)) = &state.family
+        && status.family.is_none() && status_matches_viewer(me, status)
+    {
         return CopySource::NoFamily;
     }
-    let Some(Ok(status)) = &state.family else {
-        return CopySource::Unknown;
-    };
-    if !status_matches_viewer(me, status) {
-        return CopySource::Unknown;
-    }
-    let Some(group) = &status.family else {
-        return if status.role == FamilyRole::Unknown {
-            CopySource::NoFamily
-        } else {
-            CopySource::Unknown
-        };
-    };
-    if app_id == 0 || group.id == 0 || !group.shared_available || !is_verified_member(group, status.role, me, me) {
-        return CopySource::Unknown;
-    }
-    let Some(row) = verified_shared_app(group, status, me, app_id) else {
-        return CopySource::Unknown;
-    };
-    if row.excluded {
-        return CopySource::Excluded;
-    }
-    match row.owners.as_slice() {
-        [id] => CopySource::Sole(*id),
-        _ => group.preferred_copy(app_id).map_or(CopySource::Multiple, CopySource::Preferred),
-    }
-}
-
-/// Active sessions come only from Steam's current family-wide notification.
-/// Persona presence is neither a copy reservation nor an exhaustive list.
-fn active_other_sessions(
-    state: &State, group: &Family, status: &FamilyStatus, me: SteamId, row: &SharedApp,
-) -> Option<Vec<FamilyPlayingMember>> {
-    let running = state.family_running.as_ref().filter(|r| r.family_id == group.id)?;
-    let mut players = BTreeMap::new();
-    let mut owners = std::collections::BTreeSet::new();
-    for entry in running.apps.get(&row.app_id).into_iter().flatten() {
-        if entry.member == me { continue; } // Same-account device conflicts have their own authority.
-        if !is_verified_member(group, status.role, me, entry.member) { return None; }
-        let owner = match (entry.owner, row.owners.as_slice()) {
-            (0, [only]) => *only,
-            (0, _) => 0,
-            (owner, list) if list.contains(&owner) => owner,
-            _ => return None,
-        };
-        if let Some(prior) = players.get_mut(&entry.member) {
-            if owner != 0 && *prior != 0 && *prior != owner { return None; }
-            if owner != 0 { *prior = owner; }
-        } else {
-            players.insert(entry.member, owner);
-        }
-    }
-    if players.len() > row.owners.len()
-        || players.values().any(|owner| *owner != 0 && !owners.insert(*owner)) { return None; }
-    Some(players.into_iter().map(|(member, owner)| FamilyPlayingMember { member, owner }).collect())
+    current_index(state).and_then(|i| i.apps.get(&app_id))
+        .map_or(CopySource::Unknown, indexed_copy_source)
 }
 
 /// Inspect borrowed-library ownership and live copy availability for `app_id`.
@@ -459,47 +570,18 @@ pub fn inspect(state: &State, app_id: AppId) -> AppFamilyStatus {
         CopySource::Excluded | CopySource::Multiple | CopySource::Sole(_) | CopySource::Preferred(_) => {}
     }
 
-    let Some(me) = viewer(state) else {
-        return AppFamilyStatus {
-            scope: None,
-            source: CopySource::Unknown,
-            ownership: Ownership::Unknown,
-            availability: Availability::Unknown,
-        };
+    let Some(index) = current_index(state) else {
+        return AppFamilyStatus { scope, source: CopySource::Unknown,
+            ownership: Ownership::Unknown, availability: Availability::Unknown };
     };
-    let Some(Ok(status)) = &state.family else {
-        return AppFamilyStatus {
-            scope,
-            source: CopySource::Unknown,
-            ownership: Ownership::Unknown,
-            availability: Availability::Unknown,
-        };
+    let Some(row) = index.apps.get(&app_id) else {
+        return AppFamilyStatus { scope, source: CopySource::Unknown,
+            ownership: Ownership::Unknown, availability: Availability::Unknown };
     };
-    let Some(group) = &status.family else {
-        return AppFamilyStatus {
-            scope,
-            source: CopySource::Unknown,
-            ownership: Ownership::Unknown,
-            availability: Availability::Unknown,
-        };
-    };
-    let Some(row) = verified_shared_app(group, status, me, app_id) else {
-        return AppFamilyStatus {
-            scope,
-            source: CopySource::Unknown,
-            ownership: Ownership::Unknown,
-            availability: Availability::Unknown,
-        };
-    };
-
     if row.excluded {
-        let owned_by_viewer = row.owners.contains(&me);
-        return AppFamilyStatus {
-            scope,
-            source,
-            ownership: Ownership::Excluded { owned_by_viewer },
-            availability: Availability::Excluded,
-        };
+        return AppFamilyStatus { scope, source,
+            ownership: Ownership::Excluded { owned_by_viewer: row.owned_by_viewer },
+            availability: Availability::Excluded };
     }
 
     let total_copies = row.owners.len();
@@ -507,10 +589,10 @@ pub fn inspect(state: &State, app_id: AppId) -> AppFamilyStatus {
         CopySource::Sole(id) | CopySource::Preferred(id) => Some(id),
         _ => None,
     };
-    let ownership = if row.owners.contains(&me) {
+    let ownership = if row.owned_by_viewer {
         Ownership::Owned {
             family_copies: total_copies,
-            preferred_lender: group.preferred_copy(app_id),
+            preferred_lender: row.preferred,
         }
     } else {
         Ownership::Borrowed {
@@ -520,8 +602,16 @@ pub fn inspect(state: &State, app_id: AppId) -> AppFamilyStatus {
         }
     };
 
-    let Some(sessions) = active_other_sessions(state, group, status, me, row) else {
-        return AppFamilyStatus { scope, source, ownership, availability: Availability::Unknown };
+    let Some(sessions) = state.family_running.as_ref()
+        .filter(|running| running.family_id == index.scope.family_id)
+        .and_then(|running| running.apps.get(&app_id))
+    else { return AppFamilyStatus { scope, source, ownership, availability: Availability::Unknown }; };
+    // A personal copy is its own required authority; a spare relative's copy
+    // is not consent to replace it. Preserve the selected-source metadata above.
+    let required_copy = if row.owned_by_viewer {
+        Some(index.scope.steam_id)
+    } else {
+        active_lender
     };
     let in_use = sessions.len().min(total_copies);
     let free_copies = total_copies.saturating_sub(in_use);
@@ -529,11 +619,11 @@ pub fn inspect(state: &State, app_id: AppId) -> AppFamilyStatus {
 
     let availability = if free_copies == 0 {
         Availability::Conflict(LenderConflict::AllCopiesInUse {
-            lender: active_lender,
+            lender: required_copy,
             active_players,
             total_copies,
         })
-    } else if let Some(lender) = active_lender
+    } else if let Some(lender) = required_copy
         && let Some(holder) = sessions.iter().find(|s| s.owner == lender)
     {
         Availability::Conflict(LenderConflict::PreferredLenderBusy {
@@ -542,7 +632,7 @@ pub fn inspect(state: &State, app_id: AppId) -> AppFamilyStatus {
             free_copies,
             total_copies,
         })
-    } else if active_lender.is_some() && sessions.iter().any(|s| s.owner == 0) {
+    } else if required_copy.is_some() && sessions.iter().any(|s| s.owner == 0) {
         // The pool has spare capacity but Steam did not identify which copy is occupied.
         Availability::Unknown
     } else {
@@ -558,7 +648,9 @@ pub fn state_fingerprint(state: &State) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     viewer(state).hash(&mut h);
     state.online().hash(&mut h);
-    if let Some((_, group)) = verified_family(state) {
+    if let Some((_, group)) = verified_family(state)
+        && current_index(state).is_some()
+    {
         group.id.hash(&mut h);
         group.members.len().hash(&mut h);
         for member in &group.members {
@@ -594,7 +686,7 @@ pub fn state_fingerprint(state: &State) -> u64 {
 mod tests {
     use super::*;
     use crate::{Event, Link};
-    use model::{FamilyMember, FamilyRunningApp, Persona, PersonaState};
+    use model::{FamilyMember, Persona, PersonaState};
 
     fn make_family(id: u64, members: &[SteamId], shared: Vec<SharedApp>, preferred: Vec<(AppId, SteamId)>) -> FamilyStatus {
         FamilyStatus {
@@ -672,6 +764,10 @@ mod tests {
         let mut s = logged_in_state(7, status);
         assert_eq!(inspect(&s, 100).availability, Availability::Unknown);
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![] });
+        assert_eq!(inspect(&s, 100).copy_counts(), None);
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42,
+            apps: (100..=104).map(|app_id| FamilyRunningApp { app_id, playing_members: vec![] }).collect(),
+        });
 
         let borrowed_sole = inspect(&s, 100);
         assert!(borrowed_sole.is_borrowed());
@@ -716,6 +812,36 @@ mod tests {
         assert!(!excluded_mine.is_borrowed());
         assert!(excluded_mine.is_owned_by_viewer());
         assert_eq!(excluded_mine.availability, Availability::Excluded);
+    }
+
+    #[test]
+    fn owned_required_copy_cannot_be_substituted_by_a_spare_family_copy() {
+        let status = make_family(42, &[7, 8, 9, 10], vec![
+            SharedApp { app_id: 202, owners: vec![7, 8], ..Default::default() },
+        ], vec![(202, 8)]);
+        let mut s = logged_in_state(7, status);
+        let report = |playing_members| Event::FamilyRunningApps { steam_id: 7, family_id: 42,
+            apps: vec![FamilyRunningApp { app_id: 202, playing_members }] };
+        assert!(inspect(&s, 202).is_owned_by_viewer());
+        assert_eq!(inspect(&s, 202).availability, Availability::Unknown);
+        s.apply(&report(vec![FamilyPlayingMember { member: 9, owner: 7 }]));
+        let busy = inspect(&s, 202);
+        assert!(busy.is_owned_by_viewer());
+        assert_eq!(busy.active_lender(), Some(8)); // selection metadata, not authority to borrow
+        assert_eq!(busy.conflict(), Some(&LenderConflict::PreferredLenderBusy {
+            lender: 7, active_player: 9, free_copies: 1, total_copies: 2,
+        }));
+        s.apply(&report(vec![FamilyPlayingMember { member: 9, owner: 8 }]));
+        assert_eq!(inspect(&s, 202).availability, Availability::Available { free_copies: 1, total_copies: 2 });
+        s.apply(&report(vec![FamilyPlayingMember { member: 9, owner: 0 }]));
+        assert_eq!(inspect(&s, 202).availability, Availability::Unknown);
+        s.apply(&report(vec![FamilyPlayingMember { member: 9, owner: 7 },
+            FamilyPlayingMember { member: 10, owner: 8 }]));
+        assert_eq!(inspect(&s, 202).conflict(), Some(&LenderConflict::AllCopiesInUse {
+            lender: Some(7), active_players: vec![9, 10], total_copies: 2,
+        }));
+        s.apply(&report(vec![]));
+        assert_eq!(inspect(&s, 202).copy_counts(), Some((2, 2)));
     }
 
     #[test]
@@ -832,19 +958,49 @@ mod tests {
         );
         let mut s = logged_in_state(7, status);
         s.apply(&Event::Personas(vec![Persona {
-            steam_id: 8,
-            name: "Bob".into(),
-            state: PersonaState::Online,
-            game_app_id: Some(300),
-            ..Default::default()
+            steam_id: 8, state: PersonaState::Online, game_app_id: Some(300), ..Default::default()
         }]));
         let via_persona = inspect(&s, 300);
         assert_eq!(via_persona.availability, Availability::Unknown);
         assert_eq!(via_persona.copy_counts(), None);
 
-        // Once authoritative NotifyRunningApps arrives with no active players, it overrides stale persona.
+        // An omitted AppID, including an empty report, is not proof of availability.
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![] });
+        assert_eq!(inspect(&s, 300).availability, Availability::Unknown);
+        assert_eq!(inspect(&s, 300).copy_counts(), None);
+        // An explicit idle row for this AppID supersedes stale persona.
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![
+            FamilyRunningApp { app_id: 300, playing_members: vec![] }
+        ] });
         assert!(!inspect(&s, 300).is_busy());
+        assert_eq!(inspect(&s, 300).copy_counts(), Some((1, 1)));
+    }
+
+    #[test]
+    fn family_presence_and_an_unrelated_notice_do_not_prove_availability() {
+        let status = make_family(42, &[7, 8], vec![
+            SharedApp { app_id: 300, owners: vec![8], ..Default::default() },
+            SharedApp { app_id: 301, owners: vec![8], ..Default::default() },
+        ], vec![]);
+        let mut s = logged_in_state(7, status);
+        s.apply(&Event::Personas(vec![Persona {
+            steam_id: 8, state: PersonaState::Online, game_app_id: Some(300), ..Default::default()
+        }]));
+        assert_eq!(inspect(&s, 300).availability, Availability::Unknown);
+        let report = |rows| Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: rows };
+        let free = |app_id| FamilyRunningApp { app_id, playing_members: vec![] };
+        s.apply(&report(vec![free(301)]));
+        assert_eq!(inspect(&s, 301).copy_counts(), Some((1, 1)));
+        assert_eq!(inspect(&s, 300).availability, Availability::Unknown);
+        s.apply(&report(vec![FamilyRunningApp { app_id: 300,
+            playing_members: vec![FamilyPlayingMember { member: 8, owner: 8 }] }]));
+        assert!(inspect(&s, 300).is_busy());
+        s.apply(&report(vec![]));
+        assert!(inspect(&s, 300).is_busy());
+        assert_eq!(inspect(&s, 301).copy_counts(), Some((1, 1)));
+        s.apply(&report(vec![free(300)]));
+        assert_eq!(inspect(&s, 300).copy_counts(), Some((1, 1)));
+        assert_eq!(inspect(&s, 301).copy_counts(), Some((1, 1)));
     }
 
     #[test]
@@ -872,9 +1028,12 @@ mod tests {
         let owned_copy = ScopedValue::new(&s, 123u32).unwrap();
         assert_eq!(owned_copy.into_if_current(&s), Some(123));
 
-        // Mismatched steam_id or family_id running-apps notifications are ignored.
-        s.apply(&Event::FamilyRunningApps { steam_id: 99, family_id: 42, apps: vec![] });
-        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 999, apps: vec![] });
+        // Explicit apparent idle reports from the wrong viewer/family cannot clear occupancy.
+        let wrong_idle = |steam_id, family_id| Event::FamilyRunningApps {
+            steam_id, family_id, apps: vec![FamilyRunningApp { app_id: 400, playing_members: vec![] }],
+        };
+        s.apply(&wrong_idle(99, 42));
+        s.apply(&wrong_idle(7, 999));
         assert!(inspect(&s, 400).is_busy());
 
         // Going offline clears live running snapshot and fails closed.
@@ -915,59 +1074,76 @@ mod tests {
     }
 
     #[test]
-    fn running_apps_before_family_load_is_dropped_if_family_id_differs() {
+    fn running_report_without_verified_family_never_seeds_the_next_revision() {
         let mut s = State::default();
-        s.apply(&Event::LoggedIn { steam_id: 7, account: "alice".into() });
-        s.apply(&Event::FamilyRunningApps {
-            steam_id: 7,
-            family_id: 55,
-            apps: vec![FamilyRunningApp {
-                app_id: 500,
-                playing_members: vec![FamilyPlayingMember { member: 8, owner: 8 }],
-            }],
-        });
-        assert!(s.family_running.is_some());
-
-        // Loading a different family retires the mismatched running snapshot.
-        let other = make_family(
-            77,
-            &[7, 8],
-            vec![SharedApp { app_id: 500, owners: vec![8], ..Default::default() }],
-            vec![],
-        );
-        s.apply(&Event::Family { steam_id: 7, result: Ok(other) });
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        let running = |family_id| Event::FamilyRunningApps {
+            steam_id: 7, family_id, apps: vec![FamilyRunningApp { app_id: 500,
+                playing_members: vec![FamilyPlayingMember { member: 8, owner: 8 }] }],
+        };
+        s.apply(&running(55));
         assert!(s.family_running.is_none());
-        assert!(!inspect(&s, 500).is_busy());
+        let status = make_family(55, &[7, 8],
+            vec![SharedApp { app_id: 500, owners: vec![8], ..Default::default() }], vec![]);
+        s.apply(&Event::Family { steam_id: 7, result: Ok(status) });
+        assert_eq!(inspect(&s, 500).availability, Availability::Unknown);
+        s.apply(&running(54));
+        assert_eq!(inspect(&s, 500).availability, Availability::Unknown);
+        s.apply(&running(55));
+        assert!(inspect(&s, 500).is_busy());
     }
 
     #[test]
-    fn rejects_invalid_and_duplicate_running_member_entries() {
-        let status = make_family(
-            42,
-            &[7, 8, 9],
-            vec![SharedApp { app_id: 600, owners: vec![8, 9], ..Default::default() }],
-            vec![(600, 8)],
-        );
+    fn rejects_malformed_running_rows_without_erasing_another_apps_report() {
+        let status = make_family(42, &[7, 8, 9], vec![
+            SharedApp { app_id: 600, owners: vec![8], ..Default::default() },
+            SharedApp { app_id: 601, owners: vec![9], ..Default::default() },
+        ], vec![]);
         let mut s = logged_in_state(7, status);
-        s.apply(&Event::FamilyRunningApps {
-            steam_id: 7,
-            family_id: 42,
-            apps: vec![FamilyRunningApp {
-                app_id: 600,
-                playing_members: vec![
-                    // Non-member should be ignored.
-                    FamilyPlayingMember { member: 999, owner: 8 },
-                    // Invalid owner should be ignored.
-                    FamilyPlayingMember { member: 9, owner: 999 },
-                    // Duplicate member 9 (once with 0, once with 9) counts once.
-                    FamilyPlayingMember { member: 9, owner: 0 },
-                    FamilyPlayingMember { member: 9, owner: 9 },
-                ],
-            }],
-        });
-        let st = inspect(&s, 600);
-        assert!(!st.is_busy());
-        assert_eq!(st.availability, Availability::Unknown);
+        let report = |rows| Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: rows };
+        let idle = |app_id| FamilyRunningApp { app_id, playing_members: vec![] };
+        s.apply(&report(vec![idle(600), idle(601)]));
+        s.apply(&report(vec![FamilyRunningApp { app_id: 600, playing_members: vec![
+            FamilyPlayingMember { member: 999, owner: 8 },
+        ] }]));
+        assert_eq!(inspect(&s, 600).availability, Availability::Unknown);
+        assert_eq!(inspect(&s, 601).copy_counts(), Some((1, 1)));
+        s.apply(&report(vec![idle(600)]));
+        assert_eq!(inspect(&s, 600).copy_counts(), Some((1, 1)));
+        s.apply(&report(vec![FamilyRunningApp { app_id:600, playing_members: vec![
+            FamilyPlayingMember { member:0, owner:8 }] }]));
+        assert_eq!(inspect(&s, 600).availability, Availability::Unknown);
+        assert_eq!(inspect(&s, 601).copy_counts(), Some((1, 1)));
+        s.apply(&report(vec![idle(600), idle(600)]));
+        assert_eq!(inspect(&s, 600).availability, Availability::Unknown);
+
+        // Retain the W10 malformed-member, owner and conflicting duplicate
+        // cases; none can manufacture a free or a busy receipt for app 600.
+        for malformed in [
+            vec![FamilyPlayingMember { member: 9, owner: 999 }],
+            vec![FamilyPlayingMember { member: 9, owner: 0 },
+                FamilyPlayingMember { member: 9, owner: 9 }],
+            vec![FamilyPlayingMember { member: 999, owner: 8 },
+                FamilyPlayingMember { member: 9, owner: 999 },
+                FamilyPlayingMember { member: 9, owner: 0 },
+                FamilyPlayingMember { member: 9, owner: 9 }],
+        ] {
+            s.apply(&report(vec![idle(600)]));
+            assert_eq!(inspect(&s, 600).copy_counts(), Some((1, 1)));
+            s.apply(&report(vec![FamilyRunningApp { app_id: 600, playing_members: malformed }]));
+            let st = inspect(&s, 600);
+            assert!(!st.is_busy());
+            assert_eq!(st.availability, Availability::Unknown);
+            assert_eq!(st.copy_counts(), None);
+            assert_eq!(inspect(&s, 601).copy_counts(), Some((1, 1)));
+        }
+        // An identical repeat is one member, not two occupied copies.
+        s.apply(&report(vec![FamilyRunningApp { app_id: 600, playing_members: vec![
+            FamilyPlayingMember { member: 9, owner: 8 },
+            FamilyPlayingMember { member: 9, owner: 8 },
+        ] }]));
+        assert_eq!(inspect(&s, 600).copy_counts(), Some((0, 1)));
+        assert_eq!(inspect(&s, 601).copy_counts(), Some((1, 1)));
     }
 
     #[test]
@@ -980,9 +1156,14 @@ mod tests {
         );
         let mut s = logged_in_state(7, status);
 
-        // Only an explicit empty running-apps report establishes all three copies are free.
+        // The catalogue proves there are copies, not that they are free.
         assert_eq!(inspect(&s, 700).copy_counts(), None);
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![] });
+        assert_eq!(inspect(&s, 700).copy_counts(), None);
+        // Only the explicit AppID-specific idle row establishes all three free.
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![
+            FamilyRunningApp { app_id: 700, playing_members: vec![] }
+        ] });
         assert_eq!(inspect(&s, 700).copy_counts(), Some((3, 3)));
 
         // Two of the three copies are occupied by other family members.
@@ -1035,6 +1216,10 @@ mod tests {
             assert_eq!(inspect(&s, 800).availability, Availability::Unknown);
         }
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![] });
+        assert_eq!(inspect(&s, 800).availability, Availability::Unknown);
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![
+            FamilyRunningApp { app_id: 800, playing_members: vec![] }
+        ] });
         assert_eq!(inspect(&s, 800).copy_counts(), Some((1, 1)));
         s.apply(&Event::Link(Link::Offline));
         assert_eq!(inspect(&s, 800).copy_counts(), None);
@@ -1045,6 +1230,10 @@ mod tests {
         let f = make_family(42, &[7, 8], vec![SharedApp { app_id: 900, owners: vec![8], ..Default::default() }], vec![]);
         let mut s = logged_in_state(7, f.clone());
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![] });
+        assert_eq!(inspect(&s, 900).availability, Availability::Unknown);
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![
+            FamilyRunningApp { app_id: 900, playing_members: vec![] }
+        ] });
         let receipt = ScopedValue::new(&s, "available-for-7").unwrap();
         assert_eq!(inspect(&s, 900).copy_counts(), Some((1, 1)));
         s.apply(&Event::FamilyAction(Ok(model::FamilyActionDone::Left)));
@@ -1059,7 +1248,52 @@ mod tests {
         s.apply(&Event::Family { steam_id: 7, result: Ok(f) });
         assert_eq!(inspect(&s, 900).availability, Availability::Unknown);
         s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![] });
+        assert_eq!(inspect(&s, 900).availability, Availability::Unknown);
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![
+            FamilyRunningApp { app_id: 900, playing_members: vec![] }
+        ] });
         assert_eq!(inspect(&s, 900).copy_counts(), Some((1, 1)));
+    }
+
+    #[test]
+    fn revoke_owner_or_session_revision_drops_copy_evidence_before_next_view() {
+        let make = |owner| make_family(42, &[7, 8, 9], vec![
+            SharedApp { app_id: 800, owners: vec![owner], ..Default::default() },
+            SharedApp { app_id: 802, owners: vec![8], ..Default::default() },
+        ], vec![]);
+        let mut s = logged_in_state(7, make(8));
+        let idle = Event::FamilyRunningApps { steam_id: 7, family_id: 42,
+            apps: vec![
+                FamilyRunningApp { app_id: 800, playing_members: vec![] },
+                FamilyRunningApp { app_id: 802, playing_members: vec![] },
+            ] };
+        s.apply(&idle);
+        assert_eq!(inspect(&s, 800).copy_counts(), Some((1, 1)));
+        let prior = ScopedValue::new(&s, "prior").unwrap();
+        s.apply(&Event::Family { steam_id: 7, result: Ok(make(9)) });
+        assert_eq!(copy_source(&s, 800), CopySource::Sole(9));
+        assert_eq!(inspect(&s, 800).availability, Availability::Unknown);
+        assert_eq!(inspect(&s, 802).copy_counts(), Some((1, 1)));
+        assert_eq!(prior.get(&s), None);
+        s.apply(&idle);
+        assert_eq!(inspect(&s, 800).copy_counts(), Some((1, 1)));
+        s.apply(&Event::LoggedIn { steam_id: 7, account: "same-owner, new session".into() });
+        s.apply(&Event::Family { steam_id: 7, result: Ok(make(9)) });
+        assert_eq!(inspect(&s, 800).availability, Availability::Unknown);
+    }
+
+    #[test]
+    fn explicit_membership_end_hides_index_immediately() {
+        let mut s = logged_in_state(7, make_family(42, &[7, 8], vec![
+            SharedApp { app_id: 801, owners: vec![8], ..Default::default() },
+        ], vec![]));
+        s.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![
+            FamilyRunningApp { app_id: 801, playing_members: vec![] }
+        ] });
+        let prior = ScopedValue::new(&s, "prior").unwrap();
+        s.apply(&Event::FamilyAction(Ok(model::FamilyActionDone::Left)));
+        assert_eq!(copy_source(&s, 801), CopySource::NoFamily);
+        assert!(prior.get(&s).is_none());
     }
 
     #[test]

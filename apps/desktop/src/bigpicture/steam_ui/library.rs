@@ -1474,9 +1474,9 @@ fn draw_inner(
             if next != model.active_tab {
                 action = Some(LibraryAction::SelectTab(next));
             }
-        } else if input.x {
+        } else if input.x && uses_steam_facets(model.active_tab) {
             action = Some(LibraryAction::ToggleFilterDrawer);
-        } else if input.y {
+        } else if input.y && uses_steam_facets(model.active_tab) {
             action = Some(LibraryAction::OpenSort);
         }
     }
@@ -1639,7 +1639,7 @@ fn draw_inner(
         // Same-machine Steam's recent sort uses a leading group label.
         let entry = gap16_installed_entry(bp, ui, &input, model);
         paint_recent_section_header(ui.painter(), filter_header_rect, high_contrast, s, entry);
-    } else if collection_reference.is_none()
+    } else if collection_reference.is_none() && uses_steam_facets(model.active_tab)
         && (!ordinary_game_gallery(model.active_tab) || model.active_filter_count != 0 || sort != LibrarySortMode::Title) {
         let status_text = format_filter_header_status(sort, model.active_filter_count);
         paint_filter_header(ui.painter(), filter_header_rect, &status_text, model.active_filter_count > 0, s);
@@ -1816,8 +1816,14 @@ fn library_disabled_sort_contrast(
     )
 }
 
+pub(in crate::bigpicture) fn uses_steam_facets(tab: LibraryTab) -> bool {
+    tab != LibraryTab::NonSteam
+}
+
 fn applied_filter_label(model: &LibraryModel) -> Option<String> {
-    if model.active_filter_count == 0 { return None; }
+    if !uses_steam_facets(model.active_tab) || model.active_filter_count == 0 {
+        return None;
+    }
     if model.active_filter_count == 1 && model.install_scope != InstallScope::All {
         Some(model.install_scope.localized_label().to_owned())
     } else {
@@ -4455,16 +4461,19 @@ fn draw_sort_menu(
 
 /// Start on a tab or the empty shelf never borrows an unrelated game's AppId.
 fn draw_library_options(
-    state: &mut LibraryFilterDrawerState, ui: &Ui, screen: Rect, scale: f32,
+    state: &mut LibraryFilterDrawerState, ui: &Ui, screen: Rect, scale: f32, steam_facets: bool,
 ) -> (Option<LibraryAction>, bool) {
     if !primitives::rect_is_finite(screen) { return (None, false); }
     let s = primitives::sanitize_scale(scale);
-    let entries = [
-        (t!("Search").to_owned(), LibraryAction::OpenSearch),
-        (i18n::steam_loc_or("#Library_FilteredBy_None", t!("Filters")), LibraryAction::ToggleFilterDrawer),
-        (i18n::steam_loc_or("#Library_SortCollectionBy", t!("Sort by")), LibraryAction::OpenSort),
-    ];
-    let card = Rect::from_center_size(screen.center(), vec2((320.0 * s).min(screen.width()), (227.0 * s).min(screen.height())));
+    let mut entries = vec![(t!("Search").to_owned(), LibraryAction::OpenSearch)];
+    if steam_facets {
+        entries.extend([
+            (i18n::steam_loc_or("#Library_FilteredBy_None", t!("Filters")), LibraryAction::ToggleFilterDrawer),
+            (i18n::steam_loc_or("#Library_SortCollectionBy", t!("Sort by")), LibraryAction::OpenSort),
+        ]);
+    }
+    let height = if steam_facets { 227.0 } else { 131.0 };
+    let card = Rect::from_center_size(screen.center(), vec2((320.0 * s).min(screen.width()), (height * s).min(screen.height())));
     let title = i18n::steam_loc_or("#ActionButtonLabelContextMenu", t!("Options"));
     let shell = primitives::sp_modal_shell(ui, screen, card, 1.0, Some(&title), s);
     if shell.dismissed_outside { return (None, true); }
@@ -4662,16 +4671,20 @@ pub(crate) fn draw_library_overlay(
     }
     state.w08_controls = w08_native_path();
     state.stage_filters = false;
+    let steam_facets = uses_steam_facets(model.active_tab);
     let (action, close) = if model.active_tab == LibraryTab::NonSteam && state.w08_controls
-        && let Some(view) = w08_live_view(ui, model)
+        && let Some(view) = w08_live_view(ui, model).filter(|view| view.owner == scope.owner)
     {
         draw_w08_nonsteam(state, ui, screen, scale, model, view)
     } else if state.view == LibraryOverlayView::Options {
-        draw_library_options(state, ui, screen, scale)
+        draw_library_options(state, ui, screen, scale, steam_facets)
+    } else if !steam_facets {
+        // A stale shortcut drawer cannot fall through to Steam filters or sort.
+        return (None, true);
     } else if state.is_sort_menu() {
         draw_sort_menu(state, ui, screen, scale, model.sort_mode, true)
     } else {
-        // Every native scale uses the same live, scoped centered controls.
+        // At every scale the wrapper uses the immediate centered Steam filter sheet.
         draw_filter_drawer(state, ui, screen, scale, now, 0.0, model)
     };
     (action.map(|change| LibraryAction::ScopedFilter { scope, change: Box::new(change) }), close)
@@ -6158,6 +6171,19 @@ mod tests {
         let (returned, _, _) = multirow_frame(&ctx, &mut bp, screen, view, &model, false);
         assert_eq!(returned, offset);
         assert_eq!(bp.focus.current, Some(picked.focus_id));
+    }
+
+    #[test]
+    fn ui_w14_nonsteam_hides_steam_filter_without_discarding_it() {
+        let mut model = sample_model(LibraryTab::AllGames);
+        model.active_filter_count = 2;
+        let label = applied_filter_label(&model).expect("active Steam filter");
+        model.active_tab = LibraryTab::NonSteam;
+        assert_eq!(applied_filter_label(&model), None);
+        assert!(!uses_steam_facets(model.active_tab));
+        assert_eq!(model.active_filter_count, 2);
+        model.active_tab = LibraryTab::AllGames;
+        assert_eq!(applied_filter_label(&model).as_deref(), Some(label.as_str()));
     }
 
     #[test]

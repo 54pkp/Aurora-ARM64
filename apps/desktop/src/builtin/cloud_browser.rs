@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 pub(crate) struct Browser {
     scope: Option<(u64, u32, PathBuf)>,
     phase: Phase,
+    bound_epoch:Option<u64>,
+    last_turn:u64,
+    checking_stamp:Option<client::state::CloudReadoutStamp>,
+    listed_stamp:Option<client::state::CloudReadoutStamp>,
     pub open: bool,
     pub submitted: bool,
     pub selection: Option<Selection>,
@@ -102,6 +106,7 @@ impl Browser {
     }
 
     pub fn request(&mut self, now: Instant) {
+        self.checking_stamp=None;self.listed_stamp=None;
         self.selection = None;
         self.open = false;
         self.submitted = false;
@@ -125,14 +130,54 @@ impl Browser {
     pub fn started(&mut self, app: u32, now: Instant) {
         if !self.scope.as_ref().is_some_and(|s| s.1 == app) { return; }
         self.selection = None;
+        self.checking_stamp=None;self.listed_stamp=None;
         self.phase = if matches!(self.phase, Phase::Sent(deadline) if now < deadline) {
             Phase::Checking
         } else { Phase::Idle };
     }
 
+    /// The Library event consumer must pass the current applied State, not
+    /// guess a report cycle from an AppID or an arbitrary queue event.
+    pub fn started_scoped(&mut self,state:&client::State,app:u32,now:Instant){
+        let Some(stamp)=state.cloud_readouts.get(&app).copied().filter(|stamp|
+            state.online()&&state.phase==client::state::Phase::LoggedIn&&state.steam_id!=0
+                &&stamp.owner==state.steam_id&&stamp.epoch==state.launch_epoch&&stamp.app_id==app
+                &&!stamp.finished&&state.cloud_syncing.contains(&app)) else{return};
+        self.start_with_stamp(stamp,now);
+    }
+    fn start_with_stamp(&mut self,stamp:client::state::CloudReadoutStamp,now:Instant){
+        if stamp.epoch==0||stamp.turn==0||stamp.finished||stamp.issue.is_some()
+            ||!self.scope.as_ref().is_some_and(|s|s.0==stamp.owner&&s.1==stamp.app_id){return;}
+        if self.bound_epoch.is_some_and(|epoch|epoch!=stamp.epoch){
+            self.scope=None;*self=Self::default();return; // fresh bind/request only
+        }
+        if stamp.turn<=self.last_turn{return;}
+        self.bound_epoch=Some(stamp.epoch);self.last_turn=stamp.turn;
+        self.started(stamp.app_id,now);
+        self.checking_stamp=Some(stamp);
+    }
+    pub fn finished_scoped(&mut self,state:&client::State,report:&model::CloudReport){
+        let Some(stamp)=state.cloud_readout_stamp(report.app_id) else{return};
+        // State must have applied this report, not a late report with the same AppID.
+        let current=state.cloud.get(&report.app_id).is_some_and(|r|
+            r.finished==report.finished&&r.errors==report.errors&&r.review_changed==report.review_changed
+                &&r.uploaded==report.uploaded&&r.downloaded==report.downloaded&&r.conflicts.len()==report.conflicts.len()
+                &&r.cloud_files==report.cloud_files&&r.cloud_bytes==report.cloud_bytes
+                &&r.files.iter().map(|f|(&f.raw,&f.name,f.size,f.time)).eq(report.files.iter().map(|f|(&f.raw,&f.name,f.size,f.time)))
+                &&match (&r.review,&report.review){(None,None)=>true,(Some(a),Some(b))=>std::sync::Arc::ptr_eq(a,b),_=>false});
+        if current{self.finish_with_stamp(stamp,report);}
+    }
+    fn finish_with_stamp(&mut self,stamp:client::state::CloudReadoutStamp,report:&model::CloudReport){
+        if !stamp.finished||stamp.app_id!=report.app_id
+            ||!self.checking_stamp.is_some_and(|start|start.owner==stamp.owner&&start.epoch==stamp.epoch
+                &&start.app_id==stamp.app_id&&start.turn==stamp.turn){return;}
+        self.finished(report);
+        if matches!(self.phase,Phase::Listed(_))&&stamp.issue.is_none(){self.listed_stamp=Some(stamp);}
+    }
     pub fn finished(&mut self, report: &model::CloudReport) {
         if !self.scope.as_ref().is_some_and(|s| s.1 == report.app_id) { return; }
         self.selection = None;
+        self.checking_stamp=None;self.listed_stamp=None;
         // Delete is followed by a Check. Surface a failed, conflicting, or changed
         // result through the normal retry UI instead of masking it with the submission hint.
         if self.submitted
@@ -166,6 +211,13 @@ impl Browser {
     pub fn confirm(&mut self, report: &model::CloudReport, frame: u64) -> Option<Vec<String>> {
         let pick = self.selection.take()?;
         let contiguous = self.frame.is_some_and(|last| frame >= last && frame - last <= 1);
+        // An unpaired legacy list can be displayed, but cannot authorize
+        // writes. Require the exact completed owner/login/app/readout turn.
+        if !self.listed_stamp.is_some_and(|stamp|stamp.finished&&stamp.issue.is_none()
+            &&self.bound_epoch==Some(stamp.epoch)&&self.last_turn==stamp.turn
+            &&self.scope.as_ref().is_some_and(|s|s.0==stamp.owner&&s.1==stamp.app_id)){
+            self.phase=Phase::Failed;return None;
+        }
         if !self.open || !self.focused || !contiguous || !self.listed(report) || frame <= pick.frame
             || !report.conflicts.is_empty() || !report.errors.is_empty() || pick.names.is_empty()
         {
@@ -197,18 +249,40 @@ mod tests {
         }
     }
 
+    fn stamp(epoch:u64,turn:u64,finished:bool)->client::state::CloudReadoutStamp{
+        client::state::CloudReadoutStamp{owner:1,epoch,app_id:10,turn,finished,issue:None}
+    }
     fn selected() -> Browser {
         let mut b = Browser::default();
         let now = Instant::now();
         b.bind(1, 10, Path::new("/a"), 4, true);
         b.request(now);
-        b.started(10, now);
-        b.finished(&sample());
+        let start=stamp(1,1,false);
+        b.start_with_stamp(start,now);
+        b.finish_with_stamp(client::state::CloudReadoutStamp{finished:true,..start},&sample());
         b.open = true;
         b.selection = Some(Selection { names: vec!["prefix//one".into()], label: "one".into(), frame: 4 });
         b
     }
 
+    #[test]
+    fn w14_browser_late_epoch_or_turn_cannot_confirm_write(){
+        let now=Instant::now();let mut b=Browser::default();
+        b.bind(1,10,Path::new("/a"),4,true);b.request(now);
+        b.start_with_stamp(stamp(2,8,false),now);
+        for old in [stamp(1,8,true),stamp(2,7,true),stamp(2,9,true)]{
+            b.finish_with_stamp(old,&sample());assert!(!b.listed(&sample()));
+        }
+        b.finish_with_stamp(stamp(2,8,true),&sample());
+        assert!(b.listed(&sample()));
+        b.open=true;b.selection=Some(Selection{names:vec!["prefix//one".into()],label:"one".into(),frame:4});
+        assert!(b.confirm(&sample(),5).is_some());
+        b.request(now);b.started(10,now);b.finished(&sample());
+        b.open=true;b.selection=Some(Selection{names:vec!["prefix//one".into()],label:"one".into(),frame:4});
+        assert!(b.confirm(&sample(),5).is_none());
+        b.request(now);b.start_with_stamp(stamp(3,10,false),now);
+        assert!(b.scope.is_none());assert!(!b.listed(&sample()));
+    }
     #[test]
     fn missing_install_clears_a_previous_destructive_selection() {
         let mut b = selected();

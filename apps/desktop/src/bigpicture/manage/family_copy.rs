@@ -19,7 +19,7 @@ struct Target {
     lender: SteamId,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CopyInfo {
     owner: SteamId,
     extras: Vec<(AppId, String)>,
@@ -37,8 +37,9 @@ impl CopyInfo {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Catalog {
+    scope: Option<client::family::FamilyGuardScope>,
     key: Key,
     family: u64,
     preferred: Option<SteamId>,
@@ -53,8 +54,11 @@ impl Catalog {
         if identity::viewer(state)? != key.0 {
             return None;
         }
+        let scope = identity::copy_access_scope(state, key.1)?;
         let family = identity::selectable_family(state, key.1)?;
-        Self::build(family, key)
+        let mut catalog = Self::build(family, key)?;
+        catalog.scope = Some(scope);
+        Some(catalog)
     }
 
     fn build(family: &Family, key: Key) -> Option<Self> {
@@ -97,6 +101,7 @@ impl Catalog {
             copies.push(CopyInfo { owner, extras });
         }
         Some(Self {
+            scope: None,
             key,
             family: family.id,
             preferred: family.preferred_copy(key.1),
@@ -123,6 +128,18 @@ impl Catalog {
         Some((selected.difference(&preferred).count(), preferred.difference(&selected).count()))
     }
 
+    fn confirms_readback(&self, current: &Self, lender: SteamId) -> bool {
+        self.scope.is_some()
+            && self.scope == current.scope
+            && self.key == current.key
+            && self.family == current.family
+            && self.copies == current.copies
+            && self.common == current.common
+            && self.complete == current.complete
+            && current.preferred == Some(lender)
+            && self.target(lender).is_some()
+    }
+
     fn target(&self, lender: SteamId) -> Option<Target> {
         (lender != 0 && Some(lender) != self.preferred && self.copies.iter().any(|c| c.owner == lender))
             .then_some(Target { key: self.key, family: self.family, lender })
@@ -145,6 +162,10 @@ pub(super) struct Panel {
     review: Option<Review>,
     return_focus: Option<SteamId>,
     pending: Option<(u64, Target)>,
+    pending_catalog: Option<Catalog>,
+    // An acknowledged request is not a read-back. The owner and family may
+    // change between event delivery and the next visible pass.
+    accepted: Option<(Target, Catalog, Instant)>,
     loading: bool,
     waiting_since: Option<Instant>,
     // A cached client snapshot alone cannot prove that this visit has seen
@@ -162,7 +183,7 @@ impl Panel {
     }
 
     fn notice_for(&self, key: Key) -> Option<&'static str> {
-        if self.pending.is_some() || self.loading {
+        if self.pending.is_some() || self.loading || self.accepted.as_ref().is_some_and(|(target, _, _)| target.key == key) {
             return None;
         }
         self.notice.or_else(|| {
@@ -183,6 +204,7 @@ impl Panel {
 
     fn expire(&mut self) {
         if let Some((_, target)) = self.pending.take() {
+            self.pending_catalog = None;
             // A write can time out while a different game is open.
             self.waiting_since = None;
             self.unverified.insert(target.key);
@@ -240,6 +262,7 @@ impl Panel {
         let target = live?.target(review.lender)?;
         let request = (NEXT.fetch_add(1, Ordering::Relaxed), target);
         self.pending = Some(request);
+        self.pending_catalog = live.cloned();
         self.waiting_since = Some(Instant::now());
         Some(request)
     }
@@ -256,6 +279,20 @@ impl Panel {
         self.pending = None;
         self.waiting_since = None;
         true
+    }
+
+    fn verify_accepted(&mut self, key: Key, live: Option<&Catalog>) {
+        let Some((target, before, started)) = self.accepted.take_if(|entry| entry.0.key == key) else {
+            return;
+        };
+        if started.elapsed() < Duration::from_secs(30)
+            && live.is_some_and(|book| before.confirms_readback(book, target.lender))
+        {
+            self.unverified.remove(&key);
+            self.notice = Some(t!("Preferred copy updated."));
+        } else {
+            self.unverified.insert(key);
+        }
     }
 
     pub(super) fn clear_view(&mut self) {
@@ -294,20 +331,12 @@ impl ManageState {
                 let reviewing = panel.review.is_some();
                 panel.clear_view();
                 panel.loading = false;
-                if let Some((_, target)) = panel.pending {
-                    if !result.as_ref().ok().and_then(|s| s.family.as_ref()).is_some_and(|group| {
-                        group.id == target.family
-                            && group.shared_available
-                            && group.members.iter().any(|m| m.steam_id == me)
-                            && group.members.iter().any(|m| m.steam_id == target.lender)
-                            && group.copies(target.key.1, me).contains(&target.lender)
-                    }) {
-                        panel.pending = None;
-                    }
-                }
-                if panel.pending.is_none() {
-                    panel.waiting_since = None;
-                }
+                // A replacement authoritative catalog invalidates an in-flight review
+                // even if the numeric family and lender happen to be unchanged.
+                panel.pending = None;
+                panel.pending_catalog = None;
+                panel.accepted = None;
+                panel.waiting_since = None;
                 panel.unverified.clear();
                 panel.fresh_for = result.is_ok().then_some(me);
                 if result.is_err() {
@@ -320,14 +349,16 @@ impl ManageState {
                 if me != 0 && me == *steam_id =>
             {
                 let key = (me, *app_id);
-                let matched = panel.receipt(*request_id, Target { key, family: *family_id, lender: *lender });
+                let target = Target { key, family: *family_id, lender: *lender };
+                let started = panel.waiting_since;
+                let matched = panel.receipt(*request_id, target);
                 // Steam rejection and transport failure arrive as the same
                 // error. Never claim we know the saved copy after either.
                 if matched {
-                    if result.is_err() {
-                        panel.unverified.insert(key);
-                    } else {
-                        panel.unverified.remove(&key);
+                    let book = panel.pending_catalog.take();
+                    panel.unverified.insert(key);
+                    if result.is_ok() {
+                        panel.accepted = book.zip(started).map(|(book, started)| (target, book, started));
                     }
                 }
                 // State::apply also accepts desktop changes. Never leave a stale
@@ -340,9 +371,7 @@ impl ManageState {
                         panel.unverified.insert(key);
                     }
                     panel.clear_view();
-                    if matched && result.is_ok() {
-                        panel.notice = Some(t!("Preferred copy updated."));
-                    }
+                    // No success text until verify_accepted re-reads the live scope and catalog.
                 }
             }
             _ => {}
@@ -416,8 +445,16 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
         && bp.manage.launch.is_none()
         && handoff::focused(ui.ctx());
 
+    let scope = identity::copy_access_scope(&f.app.state, key.1);
     let panel = &mut bp.manage.family_copy;
-    panel.revisit(enabled, frame, wake);
+    panel.revisit(enabled && scope.is_some(), frame, wake);
+    if panel.catalog.as_ref().is_some_and(|book| book.scope != scope) {
+        panel.clear_view();
+    }
+    if panel.accepted.as_ref().is_some_and(|entry| entry.0.key == key) {
+        let live = Catalog::read(&f.app.state, key);
+        panel.verify_accepted(key, live.as_ref());
+    }
     // A timeout is not a rejection. Require a fresh read, never resend a write.
     if let Some(start) = panel.waiting_since {
         let left = Duration::from_secs(30).saturating_sub(start.elapsed());
@@ -547,6 +584,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Key, y: &mu
                 };
                 if !sent {
                     panel.pending = None;
+                    panel.pending_catalog = None;
                     panel.waiting_since = None;
                     panel.notice = Some(t!("Family details changed. Review the copies again."));
                 }
@@ -655,6 +693,50 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    fn scoped_book(key: &std::sync::Arc<()>, group: &Family) -> Catalog {
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::InventoryAccess { owner: 7, key: key.clone() });
+        let mut group = group.clone();
+        group.members = [7, 8].into_iter().map(|steam_id| model::FamilyMember {
+            steam_id, role: model::FamilyRole::Adult, ..Default::default()
+        }).collect();
+        state.apply(&Event::Family { steam_id: 7, result: Ok(model::FamilyStatus {
+            role: model::FamilyRole::Adult, family: Some(group.clone()), ..Default::default()
+        }) });
+        Catalog::read(&state, (7, 91)).expect("valid same-login catalog fixture")
+    }
+
+    #[test]
+    fn w14_copy_readback_is_for_exact_live_scope_and_catalog() {
+        let owner = std::sync::Arc::new(());
+        let before = scoped_book(&owner, &group());
+        let mut saved = group();
+        saved.preferred = vec![(91, 8)];
+        assert!(before.confirms_readback(&scoped_book(&owner, &saved), 8));
+        assert!(!before.confirms_readback(&scoped_book(&std::sync::Arc::new(()), &saved), 8));
+        assert!(!before.confirms_readback(&scoped_book(&owner, &group()), 8));
+        saved.shared_dlc[1].name = "changed".into();
+        assert!(!before.confirms_readback(&scoped_book(&owner, &saved), 8));
+    }
+
+    #[test]
+    fn w14_same_numeric_family_snapshot_still_retires_an_inflight_confirmation() {
+        let mut state = ManageState::default();
+        state.family_details = Some((7, 91));
+        state.family_copy = ready();
+        let (request_id, _) = state.family_copy.confirm(Catalog::build(&group(), (7, 91)).as_ref(), 11, None).unwrap();
+        state.family_event(&Event::Family { steam_id: 7, result: Ok(model::FamilyStatus {
+            family: Some(group()), ..Default::default()
+        }) }, 7);
+        assert!(state.family_copy.pending.is_none());
+        state.family_event(&Event::PreferredCopyChanged {
+            request_id, steam_id: 7, family_id: 12, app_id: 91, lender: 8, result: Ok(())
+        }, 7);
+        assert!(state.family_copy.accepted.is_none());
+        assert!(state.family_copy.notice.is_none());
     }
 
     #[test]
@@ -870,7 +952,11 @@ mod tests {
         assert!(state.family_copy.notice_for((7, 91)).is_none());
         assert!(!state.family_copy.fresh((7, 91)) && state.family_copy.fresh((7, 92)));
         state.family_event(&receipt(request), 7);
-        assert!(state.family_copy.pending.is_none() && state.family_copy.fresh((7, 91)));
+        assert!(state.family_copy.pending.is_none() && !state.family_copy.fresh((7, 91)));
+        let mut readback = group();
+        readback.preferred = vec![(91, 8)];
+        state.family_copy.verify_accepted((7, 91), Catalog::build(&readback, (7, 91)).as_ref());
+        assert!(state.family_copy.notice.is_none(), "owner alone cannot prove the live session");
     }
 
     fn ready() -> Panel {

@@ -121,35 +121,45 @@ pub fn build_play_next_candidates(
     owned: &[(model::AppId, u32, bool)],
     limit: usize,
 ) -> Vec<PlayNextCandidate> {
+    let scoped: Vec<_> = owned.iter().map(|&(id, mins, installed)| {
+        (id, Some(mins), Some(installed))
+    }).collect();
+    build_play_next_candidates_scoped(&scoped, limit)
+}
+
+/// Local ranking with authoritative playtime and install observations. Missing
+/// history is never an unplayed result; an unfinished inventory is not absent.
+pub fn build_play_next_candidates_scoped(
+    owned: &[(AppId, Option<u32>, Option<bool>)],
+    limit: usize,
+) -> Vec<PlayNextCandidate> {
     if limit == 0 || owned.is_empty() {
         return Vec::new();
     }
 
-    let mut dedup = std::collections::HashMap::<model::AppId, (u32, bool)>::with_capacity(owned.len());
+    let mut dedup = std::collections::HashMap::<AppId, (Option<u32>, Option<bool>)>::with_capacity(owned.len());
     for &(app_id, playtime_mins, installed) in owned {
         if app_id == 0 {
             continue;
         }
-        dedup
-            .entry(app_id)
-            .and_modify(|(mins, inst)| {
-                *mins = (*mins).max(playtime_mins);
-                *inst |= installed;
-            })
-            .or_insert((playtime_mins, installed));
+        dedup.entry(app_id).and_modify(|(mins, inst)| {
+            *mins = (*mins).max(playtime_mins);
+            *inst = (*inst).max(installed);
+        }).or_insert((playtime_mins, installed));
     }
 
     let mut candidates: Vec<PlayNextCandidate> = dedup
         .into_iter()
         .map(|(app_id, (playtime_mins, installed))| {
             let novelty: u32 = match playtime_mins {
-                0 => 100,
-                1..=30 => 80,
-                31..=120 => 60,
-                121..=600 => 30,
-                _ => 10,
+                Some(0) => 100,
+                Some(1..=30) => 80,
+                Some(31..=120) => 60,
+                Some(121..=600) => 30,
+                Some(_) => 10,
+                None => 0,
             };
-            let installed_bonus: u32 = if installed { 50 } else { 0 };
+            let installed_bonus: u32 = if installed == Some(true) { 50 } else { 0 };
             PlayNextCandidate {
                 app_id,
                 score: novelty.saturating_add(installed_bonus),
@@ -165,6 +175,18 @@ pub fn build_play_next_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_w14_play_next_uses_only_observed_novelty_and_install_evidence() {
+        let ranked = build_play_next_candidates_scoped(&[
+            (1, None, None), (2, Some(0), None), (3, None, Some(true)),
+            (4, Some(3), Some(false)), (4, None, None),
+            (5, Some(0), Some(false)), (5, Some(900), None),
+            (6, None, Some(false)),
+        ], 6);
+        let expected = [(2, 100), (4, 80), (3, 50), (5, 10), (1, 0), (6, 0)];
+        assert_eq!(ranked.iter().map(|c| (c.app_id, c.score)).collect::<Vec<_>>(), expected);
+    }
 
     #[test]
     fn play_next_keeps_server_order_without_duplicates_or_ineligible_games() {

@@ -427,7 +427,21 @@ pub(super) fn guides(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app:
         r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
     };
     // Search beside the sorts when there's room, under them otherwise.
-    if ui.available_width() >= 1150.0 {
+    if io.native() {
+        ui.horizontal_wrapped(|ui| {
+            for (sort, label) in &sorts {
+                let response = w::nav_tab(ui, t, label, *sort == l.sort, 34.0);
+                if *sort != l.sort && io.activate(ui, response) {
+                    l.sort = *sort;
+                    changed = true;
+                }
+            }
+        });
+        if search(ui, &mut l, 300.0) {
+            l.submitted = l.search.trim().to_string();
+            changed = true;
+        }
+    } else if ui.available_width() >= 1150.0 {
         ui.horizontal(|ui| {
             changed |= sort_bar(ui, t, &mut l, &sorts);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -472,21 +486,25 @@ pub(super) fn guides(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app:
     ui.add_space(12.0);
     let per = 20;
     let q = file_query(app, FileKind::Guides, &l, per, l.page, io.lang());
-    let key = q.key();
-    let have = io.state.hub.files.contains_key(&key);
-    hv.ask(io, key.clone(), have, || Request::Files(q.clone()));
-    let page = match io.state.hub.files.get(&key) {
-        None => return w::loading(ui, t, &t!("Loading…")),
+    let target = hub::ReaderTarget::Guides(q);
+    let page = match hv.reader_page(io, app, target.clone(), false) {
+        None => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            return w::loading(ui, t, &t!("Loading…"));
+        }
         Some(Err(e)) => {
-            if error(ui, t, e) {
-                hv.retry(io, Request::Files(q));
-            }
+            if super::reader_error(io, ui, t, &e) { hv.reader_page(io, app, target, true); }
             return;
         }
-        Some(Ok(p)) => p.clone(),
+        Some(Ok(hub::ReaderPage::Guides(page))) => page,
+        Some(Ok(_)) => return,
     };
     if page.items.is_empty() {
         w::empty(ui, t, icons::BOOKS, t!("No guides found"), t!("Try another category or search."));
+        let pages = page.total.div_ceil(per as u64).clamp(1, 1000) as u32;
+        if let Some(p) = super::reader_pager(io, ui, t, l.page, pages) {
+            if let Some(l) = hv.lists.get_mut(&(app, HubTab::Guides)) { l.page = p; }
+        }
         return;
     }
     let gap = 14.0;
@@ -497,15 +515,18 @@ pub(super) fn guides(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app:
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for g in row {
-                if ui.vertical(|ui| guide_tile(ui, t, io, g, cw)).inner {
-                    io.go(View::Item(g.id));
+                if io.native() && (g.app_id != app || g.creator == 0 || g.id == 0 || g.mature) { continue; }
+                if ui.push_id(("reader_guide", g.id, g.creator), |ui| {
+                    ui.vertical(|ui| guide_tile(ui, t, io, g, cw)).inner
+                }).inner {
+                    hv.open_guide(io, g);
                 }
             }
         });
         ui.add_space(gap);
     }
     let pages = (page.total.div_ceil(per as u64) as u32).clamp(1, 1000);
-    if let Some(p) = pager(ui, t, l.page, pages) {
+    if let Some(p) = super::reader_pager(io, ui, t, l.page, pages) {
         if let Some(l) = hv.lists.get_mut(&(app, HubTab::Guides)) {
             l.page = p;
         }
@@ -521,11 +542,11 @@ fn guide_tile(ui: &mut Ui, t: &Theme, io: &mut Io, g: &FileEntry, width: f32) ->
         if ui.is_rect_visible(img) {
             let radius = CornerRadius { nw: t.corner_small().nw, ne: t.corner_small().ne, sw: 0, se: 0 };
             match &g.preview {
-                Some(u) => w::image_or_skeleton(ui, t, img, u, radius),
-                None => w::placeholder(ui, t, img, &g.title, radius),
+                Some(u) if !io.native() || super::reader_image(u) => w::image_or_skeleton(ui, t, img, u, radius),
+                _ => w::placeholder(ui, t, img, &g.title, radius),
             }
         }
-        open |= resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        open |= io.activate(ui, resp.on_hover_cursor(egui::CursorIcon::PointingHand));
         egui::Frame::new().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.set_width((width - 20.0).max(0.0));
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -634,7 +655,7 @@ pub(super) fn item(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, id: u6
                 change_notes(hv, ui, t, &it);
             }
             ui.add_space(18.0);
-            comments(hv, ui, t, io, e.id, e.creator, e.comments);
+            comments(hv, ui, t, io, e);
         },
         |ui, hv, io| item_side(hv, ui, t, io, &it),
     );
@@ -956,79 +977,92 @@ pub(super) fn group(n: u64) -> String {
     out
 }
 
-/// Comments under an item or guide, ten at a time.
-fn comments(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, id: u64, creator: model::SteamId, count: u32) {
-    let key = format!("comments{id}");
+/// Comments under an item or guide, ten at a time, from one exact page receipt.
+fn comments(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, entry: &hub::FileEntry) {
+    let id = entry.id;
+    let key = format!("comments{}/{}/{id}", entry.app_id, entry.creator);
     let start = hv.pages.get(&key).copied().unwrap_or(0);
-    let have = io.state.hub.comments.contains_key(&id);
-    hv.ask(io, format!("{key}@{start}"), have && start == 0, || Request::FileComments { file_id: id, creator, start });
-    ui.label(w::caption_text(&t, t!("COMMENTS")));
+    let page = start / 10 + 1;
+    let target = hub::ReaderTarget::Comments { file_id: id, creator: entry.creator, start };
+    ui.label(w::caption_text(t, t!("COMMENTS")));
     ui.add_space(4.0);
-    let data = match io.state.hub.comments.get(&id) {
+    if entry.app_id == 0 || id == 0 || entry.creator == 0 {
+        ui.label(w::text(t!("Comments aren't available"), 13.0, t.text_faint));
+        return;
+    }
+    let data = match hv.reader_page(io, entry.app_id, target.clone(), false) {
         None => {
-            if count > 0 {
-                ui.add(egui::Spinner::new().color(t.accent));
-            } else {
-                ui.label(w::text(t!("No comments yet."), 13.0, t.text_faint));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            w::loading(ui, t, &t!("Loading…"));
+            if let Some(p) = super::reader_pager(io, ui, t, page, page) {
+                hv.pages.insert(key, (p - 1).saturating_mul(10));
             }
             return;
         }
         Some(Err(e)) => {
-            ui.label(w::text(i18n::tr_dyn(e), 13.0, t.text_faint));
+            if super::reader_error(io, ui, t, &e) { hv.reader_page(io, entry.app_id, target, true); }
+            if let Some(p) = super::reader_pager(io, ui, t, page, page) {
+                hv.pages.insert(key, (p - 1).saturating_mul(10));
+            }
             return;
         }
-        Some(Ok(c)) => c.clone(),
+        Some(Ok(hub::ReaderPage::Comments(c))) => c,
+        Some(Ok(_)) => return,
     };
     if data.items.is_empty() {
-        ui.label(w::text(t!("No comments yet."), 13.0, t.text_faint));
-        return;
+        let msg = if page == 1 && data.total == 0 { t!("No comments yet.") } else { t!("No results") };
+        ui.label(w::text(msg, 13.0, t.text_faint));
     }
     for c in &data.items {
         ui.horizontal_top(|ui| {
             match &c.avatar {
-                Some(u) => w::avatar(ui, t, u, 34.0, None),
-                None => w::avatar(ui, t, &model::art::avatar(None), 34.0, None),
+                Some(u) if !io.native() || super::reader_image(u) => w::avatar(ui, t, u, 34.0, None),
+                _ => w::avatar(ui, t, &model::art::avatar(None), 34.0, None),
             };
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Label::new(w::text_semibold(&c.name, 13.0, t.text)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if ui.add(egui::Label::new(w::text_semibold(&c.name, 13.0, t.text)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !io.native() {
                         io.go(View::Page("profile".into(), Some(c.author.to_string())));
                     }
                     ui.label(w::text(ui::ago(c.time), 11.5, t.text_faint));
                 });
-                let doc = rich::parse(&c.html);
-                if let Some(click) = rich::show(ui, t, &doc, 13.0) {
-                    hv.follow(io, click);
-                }
+                let doc = super::reader_doc(io, &c.html);
+                if let Some(click) = rich::show(ui, t, &doc, 13.0) { hv.follow(io, click); }
             });
         });
         ui.add_space(8.0);
     }
-    let pages = data.total.div_ceil(10).max(1);
-    if let Some(p) = pager(ui, t, start / 10 + 1, pages) {
-        let s = (p - 1) * 10;
-        hv.pages.insert(key, s);
-        io.send(Command::Hub(Request::FileComments { file_id: id, creator, start: s }));
+    if let Some(p) = super::reader_pager(io, ui, t, page, data.total.div_ceil(10).max(1)) {
+        hv.pages.insert(key, (p - 1).saturating_mul(10));
     }
 }
 
 // ---------- guides ----------
 
+pub(super) fn native_guide(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, entry: hub::FileEntry) {
+    ui.label(w::text_bold(&entry.title, 24.0, t.text));
+    author(ui, t, io, entry.creator, "", 26.0);
+    ui.add_space(8.0);
+    let guide = hub::Item { description: entry.description.clone(), entry, ..Default::default() };
+    guide_body(hv, ui, t, io, &guide);
+}
+
 fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::Item) {
     let id = it.entry.id;
-    let have = io.state.hub.guides.contains_key(&id);
-    let lang = io.lang();
-    hv.ask(io, format!("guide{id}"), have, || Request::Guide { file_id: id, language: lang.clone() });
-    let guide = match io.state.hub.guides.get(&id) {
-        None => None,
+    let app = it.entry.app_id;
+    let target = hub::ReaderTarget::Guide { file_id: id, creator: it.entry.creator };
+    let guide = match hv.reader_page(io, app, target.clone(), false) {
+        None => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            None
+        }
         Some(Err(e)) => {
-            if error(ui, t, e) {
-                hv.retry(io, Request::Guide { file_id: id, language: lang });
-            }
+            if super::reader_error(io, ui, t, &e) { hv.reader_page(io, app, target, true); }
             return;
         }
-        Some(Ok(g)) => Some(g.clone()),
+        Some(Ok(hub::ReaderPage::Guide(g))) => Some(g),
+        Some(Ok(_)) => return,
     };
     let side = if io.overlay { 230.0 } else { 290.0 };
     let mut jump = None;
@@ -1042,7 +1076,7 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
             egui::Frame::new().fill(t.surface).corner_radius(t.corner_small()).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_top(|ui| {
-                    if let Some(p) = &it.entry.preview {
+                    if let Some(p) = &it.entry.preview && (!io.native() || super::reader_image(p)) {
                         let (r, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
                         w::image_or_skeleton(ui, t, r, p, CornerRadius::same(4));
                         ui.add_space(8.0);
@@ -1050,7 +1084,7 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
                     ui.vertical(|ui| {
                         stars(ui, t, it.entry.votes_up, it.entry.votes_down, 14.0);
                         let overview = guide.as_ref().map(|g| g.overview.clone()).filter(|o| !o.is_empty()).unwrap_or_else(|| it.description.clone());
-                        let doc = rich::parse(&overview);
+                        let doc = super::reader_doc(io, &overview);
                         if let Some(click) = rich::show(ui, t, &doc, 14.0) {
                             hv.follow(io, click);
                         }
@@ -1071,7 +1105,7 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
                         ui.painter().rect_filled(line, CornerRadius::ZERO, t.border);
                         ui.add_space(6.0);
                     }
-                    let doc = rich::parse(&s.html);
+                    let doc = super::reader_doc(io, &s.html);
                     if let Some(click) = rich::show(ui, t, &doc, 14.5) {
                         hv.follow(io, click);
                     }
@@ -1083,19 +1117,21 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
                 ui.add_space(12.0);
             }
             ui.add_space(8.0);
-            comments(hv, ui, t, io, id, it.entry.creator, it.entry.comments);
+            comments(hv, ui, t, io, &it.entry);
         },
         |ui, _hv, io| {
-            w::card(t).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                rating(ui, t, io, it);
-                ui.add_space(8.0);
-                let fav = io.state.hub.favorites.get(&id).copied().unwrap_or(false);
-                if w::button(ui, t, Some(icons::HEART), if fav { t!("Remove from favorites") } else { t!("Favorite") }, w::Kind::Ghost, w::Size::Sm).clicked() {
-                    io.send(Command::Hub(Request::Favorite { app_id: it.entry.app_id, file_id: id, add: !fav }));
-                }
-            });
-            ui.add_space(12.0);
+            if !io.native() {
+                w::card(t).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    rating(ui, t, io, it);
+                    ui.add_space(8.0);
+                    let fav = io.state.hub.favorites.get(&id).copied().unwrap_or(false);
+                    if w::button(ui, t, Some(icons::HEART), if fav { t!("Remove from favorites") } else { t!("Favorite") }, w::Kind::Ghost, w::Size::Sm).clicked() {
+                        io.send(Command::Hub(Request::Favorite { app_id: it.entry.app_id, file_id: id, add: !fav }));
+                    }
+                });
+                ui.add_space(12.0);
+            }
             if let Some(g) = &guide {
                 if !g.sections.is_empty() {
                     w::card(t).show(ui, |ui| {
@@ -1104,7 +1140,7 @@ fn guide_body(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, it: &hub::I
                         ui.add_space(4.0);
                         for (i, s) in g.sections.iter().enumerate() {
                             let r = ui.add(egui::Label::new(w::text(&s.title, 13.0, t.text_dim)).truncate().sense(Sense::click()));
-                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            if io.activate(ui, r.on_hover_cursor(egui::CursorIcon::PointingHand)) {
                                 jump = Some(i);
                             }
                         }

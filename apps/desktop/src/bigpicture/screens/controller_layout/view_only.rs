@@ -49,11 +49,25 @@ impl ViewLayoutSnapshot {
     /// Capture the game's existing Aurora template, Steam Input choice and
     /// game-controller settings separately. A saved/locally readable layout
     /// is not an acknowledgment from the game bridge.
+    #[cfg(test)]
     pub(super) fn from_snapshot(
         scope: ReadOnlyVisit,
         game_title: &str,
         saved_choice: &BindingChoice,
         local_doc: Option<&LayoutDocument>,
+        stored_template: Option<&GameControllerLayout>,
+        cfg: Option<&ViewConfig>,
+        locale: &str,
+    ) -> Option<Self> {
+        Self::from_resolved_snapshot(scope, game_title, saved_choice, None, local_doc, stored_template, cfg, locale)
+    }
+
+    pub(super) fn from_resolved_snapshot(
+        scope: ReadOnlyVisit,
+        game_title: &str,
+        saved_choice: &BindingChoice,
+        resolved_document: Option<&LayoutDocument>,
+        preview_document: Option<&LayoutDocument>,
         stored_template: Option<&GameControllerLayout>,
         cfg: Option<&ViewConfig>,
         locale: &str,
@@ -76,18 +90,48 @@ impl ViewLayoutSnapshot {
             BindingChoice::Custom(_) | BindingChoice::LocalFile(_) => t!("Local layouts"),
             BindingChoice::Template(_) => t!("Template"),
         });
-        match (saved_choice, local_doc) {
-            // A cached runtime acknowledgment is not available here. Workshop
-            // must never accept an unrelated document, even if one was passed.
-            (BindingChoice::Auto | BindingChoice::Workshop(_), _) | (_, None) =>
-                out.row(super::layout_unresolved()),
-            (_, Some(doc)) => {
-                if let Some(name) = doc.title() {
+        let local_doc = resolved_document.or_else(|| {
+            // Only the authenticated cold resolver may associate a document
+            // with Auto or Workshop; editor preview caches never do that.
+            if matches!(saved_choice, BindingChoice::Auto | BindingChoice::Workshop(_)) {
+                None
+            } else {
+                preview_document
+            }
+        });
+        match local_doc {
+            None => out.row(super::layout_unresolved()),
+            Some(doc) => {
+                if let Some(name) = doc.title().and_then(metadata_caption) {
                     out.row(name);
+                }
+                if let Some(author) = doc.mappings().str("author_name")
+                    .or_else(|| doc.mappings().str("author"))
+                    .or_else(|| doc.mappings().str("creator_name"))
+                    .and_then(metadata_caption)
+                    .filter(|name| !name.chars().all(|c| c.is_ascii_digit()))
+                {
+                    out.row(format!("{} · {author}", t!("Author")));
                 }
                 let native_count = doc.native_actions().len();
                 if native_count > 0 {
                     out.row(format!("{} · {native_count}", t!("Game actions")));
+                    let (_, sets) = client::parse_vdf_summary(&doc.write());
+                    for set in sets {
+                        if let Some(title) = metadata_caption(&set.title) {
+                            out.section(title);
+                        }
+                        for (group, control, actions) in set.bindings {
+                            if !actions.is_empty() {
+                                let source = metadata_caption(&control).or_else(|| metadata_caption(&group));
+                                let values = actions.iter().filter_map(|s| metadata_caption(s))
+                                    .collect::<Vec<_>>().join(" + ");
+                                if let Some(source) = source.filter(|_| !values.is_empty()) {
+                                    out.row(format!("{source}  →  {values}"));
+                                }
+                            }
+                        }
+                    }
                 }
                 let legacy = doc.legacy_map();
                 if !legacy.0.is_empty() {
@@ -163,6 +207,14 @@ impl ViewLayoutSnapshot {
             self.row(format!("{}  ·  {label}", index + 1));
         }
     }
+}
+
+fn metadata_caption(value: &str) -> Option<String> {
+    let text = value.chars().filter(|c| !c.is_control()
+        && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .take(128).collect::<String>();
+    let trimmed = text.trim();
+    (!trimmed.is_empty() && !trimmed.starts_with('#')).then(|| trimmed.to_owned())
 }
 
 fn mode_label(mode: BindingMode) -> &'static str {
@@ -282,6 +334,23 @@ mod tests {
         Control, Output, TemplateChoice, BuiltInTemplate,
         pads::templates::{ControllerTemplateId, InputBinding, InputSource},
     };
+
+    #[test]
+    fn ui_w14_cold_view_uses_only_the_resolved_auto_document_and_named_author() {
+        let doc = LayoutDocument::parse(r#""controller_mappings" {
+            "title" "Cold layout"
+            "author_name" "Fixture author"
+        }"#).unwrap();
+        let cold = ViewLayoutSnapshot::from_resolved_snapshot(
+            visit(), "Fixture", &BindingChoice::Auto, Some(&doc), None, None, None, "en",
+        ).unwrap();
+        assert!(cold.rows.iter().any(|row| row.text == "Cold layout"));
+        assert!(cold.rows.iter().any(|row| row.text.contains("Fixture author")));
+        let preview_only = ViewLayoutSnapshot::from_snapshot(
+            visit(), "Fixture", &BindingChoice::Auto, Some(&doc), None, None, "en",
+        ).unwrap();
+        assert!(!preview_only.rows.iter().any(|row| row.text == "Cold layout"));
+    }
 
     fn visit() -> ReadOnlyVisit {
         ReadOnlyVisit { visit: ViewVisit { owner: 5, game: 42, opened: 19 }, wake: None, generation: 9 }

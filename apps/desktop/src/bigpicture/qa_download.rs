@@ -85,7 +85,7 @@ struct Fields {
 pub(super) struct Sample {
     fields: Fields,
     // Equality only, never emitted (even hashed). Include owner and dispatch lease, not app alone.
-    key: Option<(SteamId, AppId, u64)>,
+    key: Option<(SteamId, Option<u64>, AppId, u64)>,
 }
 
 impl Sample {
@@ -94,7 +94,8 @@ impl Sample {
         queue_len: usize, nonterminal_count: usize, active_count: usize, remote_clients: Option<usize>,
         status: Option<&DownloadStatus>, drawn_rates: Option<(u64, u64)>, paint: Paint) -> Self {
         let head_matches_worker = head.zip(worker).map(|(head, (worker, _))| head == worker);
-        let key = worker.filter(|_| head_matches_worker == Some(true)).map(|(app, job)| (owner, app, job));
+        let key = worker.filter(|&(app, job)| owner != 0 && app != 0 && job != 0
+            && head_matches_worker == Some(true)).map(|(app, job)| (owner, None, app, job));
         let transfer = status.filter(|s| head == Some(s.app_id) && key.is_some()).zip(drawn_rates)
             .map(|(s, (net, disk))| Transfer {
                 downloaded_bytes: s.downloaded, download_total_bytes: s.download_total,
@@ -106,6 +107,22 @@ impl Sample {
             effective_head_present: head.is_some(), worker_present: worker.is_some(), head_matches_worker,
             remote_clients, transfer, paint }, key }
     }
+
+    /// Called only on the native route. Suppress inherited raw samples until
+    /// this exact owner/epoch/App/job was published, preserving the anonymous
+    /// JSON shape and separating an observed empty queue from unknown.
+    pub(super) fn bound_to_native_frame(
+        mut self, frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
+    ) -> Self {
+        let scope = frame.and_then(|frame| frame.current).and_then(|current| {
+            self.key.filter(|&(owner, _, app, job)|
+                (owner, app, job) == (current.owner, current.app, current.job))
+                .map(|(owner, _, app, job)| (owner, Some(current.login_epoch), app, job))
+        });
+        self.key = scope;
+        if scope.is_none() { self.fields.transfer = None; }
+        self
+    }
 }
 
 #[derive(Default)]
@@ -113,7 +130,7 @@ pub(super) struct Continuity {
     seq: u64,
     // visit, page entry time, root pass and private worker equality. A gap starts a NEW segment;
     // repeated app IDs, owners or dispatches cannot revive a hidden/discarded interval.
-    last: Option<((u64, u64), u64, (SteamId, AppId, u64))>,
+    last: Option<((u64, u64), u64, (SteamId, Option<u64>, AppId, u64))>,
 }
 
 #[derive(Serialize)]
@@ -176,6 +193,31 @@ mod w122_downloads {
         let empty = c.retained(v,9,Sample::new(owner,None,None,0,0,0,None,None,None,Paint::default()));
         assert!(empty.fields.head_matches_worker.is_none() && empty.fields.transfer.is_none());
         assert!(empty.worker_seq.is_none() && !empty.fields.worker_present && !empty.fields.effective_head_present);
+    }
+
+    #[test]
+    fn ui_w14_anonymous_continuity_rejects_unobserved_and_rotates_same_owner_epoch() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer};
+        let d = DownloadStatus { app_id: 91, phase: model::DownloadPhase::Downloading,
+            downloaded: 40, download_total: 80, ..Default::default() };
+        let mut frame = NativeQueueFrame { worker: Some((91, 5)), current: Some(NativeTransfer {
+            owner: 7, login_epoch: 2, app: 91, job: 5,
+            metrics: client::download::transfer_readback(&d, true, None),
+            cancellable: true, pausable: true, resumable: false,
+        }), upcoming: vec![12, 11], queue_published: true, catalog_ready: true, last_result: None };
+        let read = |readback| Sample::new(7, Some((91, 5)), Some(91), 2, 1, 1,
+            None, Some(&d), Some((0, 0)), Paint::default()).bound_to_native_frame(readback);
+        let mut continuity = Continuity::default();
+        let visit = (5, 6);
+        assert!(continuity.retained(visit, 1, read(None)).fields.transfer.is_none());
+        assert_eq!(continuity.retained(visit, 2, read(Some(&frame))).worker_seq, Some(1));
+        frame.current.as_mut().unwrap().login_epoch = 3;
+        let fresh = continuity.retained(visit, 3, read(Some(&frame)));
+        assert_eq!(fresh.worker_seq, Some(2));
+        let json = serde_json::to_value(&fresh).unwrap();
+        for private in ["login_epoch", "owner", "app", "job"] { assert!(json.get(private).is_none()); }
+        frame.current.as_mut().unwrap().job = 8;
+        assert!(continuity.retained(visit, 4, read(Some(&frame))).fields.transfer.is_none());
     }
 
     #[test]

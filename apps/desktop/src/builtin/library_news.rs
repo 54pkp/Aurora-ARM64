@@ -151,6 +151,11 @@ fn display_title<'a>(title: &'a str, fallback: &'a str) -> &'a str {
 }
 
 impl Library {
+    /// Home must preserve its recency window even when just one game supplies news.
+    pub(crate) fn home_whats_new_posts(&mut self, ids: &[AppId]) -> (Vec<(AppId, usize, GameEvent)>, bool) {
+        self.whats_new_posts_with_limit(ids, super::whats_new::DEFAULT_PER_APP, super::whats_new::DEFAULT_MAX_AGE_SECS)
+    }
+
     // A context menu can open news for another game without selecting it.
     // Only retire an existing reader on an actual page transition.
     fn sync_reader_selection(&mut self) {
@@ -920,12 +925,8 @@ fn library_news_detail_lifts_age_cutoff_while_home_whats_new_preserves_it() {
     assert_eq!(home_posts[0].0, 440);
     assert_eq!(home_posts[0].2.gid, "gid-tf2-fresh");
 
-    // Desktop home What's New explicitly preserves the 45-day cutoff even for one app.
-    let (desktop_home, desktop_loading) = lib.whats_new_posts_with_limit(
-        &[553420],
-        super::whats_new::DEFAULT_PER_APP,
-        super::whats_new::DEFAULT_MAX_AGE_SECS,
-    );
+    // Home explicitly preserves the 45-day cutoff even for one app.
+    let (desktop_home, desktop_loading) = lib.home_whats_new_posts(&[553420]);
     assert!(!desktop_loading);
     assert!(desktop_home.is_empty());
 }

@@ -432,6 +432,13 @@ fn quick_geometry(width: f32, s: f32) -> (usize, f32, f32, f32, f32) {
     (columns, gap, pill_h, toggle_h, card_h)
 }
 
+// A narrow card still gets a real gear row; it must not hide one command.
+fn rear_card_height(card_w: f32, card_h: f32, gap: f32, s: f32) -> (f32, bool) {
+    let side = (40.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let inline = card_w >= side * 2.0 + 72.0 * s;
+    (if inline { card_h } else { card_h + gap + side }, inline)
+}
+
 // Use the same card boundaries for the touch and directional-focus graph. Disabled
 // controls are drawn without adding any input item. Preserve a visible focus ring.
 #[allow(clippy::too_many_arguments)]
@@ -458,7 +465,7 @@ fn quick_control(
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
         if let Some(label) = tooltip { response.on_hover_text(label); }
     }
-    visible.is_positive() && !focus.moved && activated
+    visible.contains_rect(rect) && ui.clip_rect().contains_rect(rect) && !focus.moved && activated
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -500,42 +507,44 @@ fn draw_overview_quick(
         focus.current = Some(toggle_id);
         focus.moved = true;
     }
-    let hit = (model.can_edit && ui.is_enabled()).then(|| focus.item(ui, toggle_id, toggle, clip, Place::Page));
-    let focused = hit.as_ref().is_some_and(|h| h.focused);
-    let p_toggle = p.with_clip_rect(visible);
-    p_toggle.rect_filled(toggle, paint::radius(2.0 * s), bg);
-    let track = primitives::toggle_track_rect(toggle.shrink(12.0 * s), s);
-    primitives::sp_toggle(&p_toggle, track, quick.extended_buttons_enabled, focused,
-        if quick.extended_buttons_enabled { 1.0 } else { 0.0 }, s);
+    // Reuse the actual production ToggleMotion renderer; draw the
+    // persisted value only, and keep the control inert while clipped.
     let label = t!("Enable Extended Buttons");
-    paint::line(&p_toggle, pos2(left + 12.0 * s, toggle.center().y), Align2::LEFT_CENTER,
-        label, w::font(16.0 * s),
-        if model.can_edit { SpPalette::HIGH_EMPHASIS } else { SpPalette::GREYNEUTRAL_11 },
-        (track.left() - left - 22.0 * s).max(1.0));
-    if model.can_edit { paint::qa_record_control(&p_toggle, visible, label); }
-    if focused && visible.is_positive() { focus.ring_around_clipped(toggle, 2.0 * s, clip); }
-    let activated = hit.as_ref().is_some_and(|h| h.activated);
-    if let Some(response) = hit.and_then(|h| h.response) {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(t!("Applies the next time this game starts."));
-    }
-    if visible.is_positive() && activated && !focus.moved {
-        intent.get_or_insert(Action::ToggleExtendedButtons(quick.extended_buttons_enabled));
+    if model.can_edit && ui.is_enabled() {
+        let hit = primitives::sp_row_toggle(ui, focus, toggle_id, toggle, clip,
+            label, None, quick.extended_buttons_enabled, s);
+        if visible.contains_rect(toggle) && ui.clip_rect().contains_rect(toggle)
+            && hit.activated && !focus.moved {
+            intent.get_or_insert(Action::ToggleExtendedButtons(quick.extended_buttons_enabled));
+        }
+    } else {
+        let p_toggle = p.with_clip_rect(visible);
+        p_toggle.rect_filled(toggle, paint::radius(2.0 * s), bg);
+        let track = primitives::toggle_track_rect(toggle.shrink(12.0 * s), s);
+        primitives::sp_toggle(&p_toggle, track, quick.extended_buttons_enabled, false,
+            if quick.extended_buttons_enabled { 1.0 } else { 0.0 }, s);
+        paint::line(&p_toggle, pos2(left + 12.0 * s, toggle.center().y), Align2::LEFT_CENTER,
+            label, w::font(16.0 * s), SpPalette::GREYNEUTRAL_11, (track.left() - left - 22.0 * s).max(1.0));
     }
     y += toggle_h + gap;
 
     if quick.extended_buttons_enabled {
         let card_w = (width - gap * (cols - 1) as f32) / cols as f32;
+        let (rear_h, inline_gear) = rear_card_height(card_w, card_h, gap, s);
         for (slot, &label) in OVERVIEW_PADDLES.iter().enumerate() {
             let x = left + (slot % cols) as f32 * (card_w + gap);
-            let row_y = y + (slot / cols) as f32 * (card_h + gap);
+            let row_y = y + (slot / cols) as f32 * (rear_h + gap);
             let card = Rect::from_min_size(pos2(x, row_y), vec2(card_w, card_h));
             p.rect_filled(card, paint::radius(2.0 * s), bg);
             let side = (40.0 * s).max(paint::MIN_HIT_TARGET_PX);
             let inset = 12.0 * s;
-            let gear_width = if card_w >= side * 2.0 + 72.0 * s { side } else { 0.0 };
-            let gear = Rect::from_center_size(pos2(card.right()-inset-gear_width/2.0, card.center().y),
-                vec2(gear_width, side));
+            let gear_width = if inline_gear { side } else { 0.0 };
+            let gear = if inline_gear {
+                Rect::from_center_size(pos2(card.right()-inset-gear_width/2.0, card.center().y),
+                    vec2(gear_width, side))
+            } else {
+                Rect::from_min_size(pos2(x+inset, card.bottom()+gap), vec2((card_w-2.0*inset).max(0.0), side))
+            };
             let key_l = x + (card_w * 0.32).min(122.0 * s);
             let key_r = card.right() - inset - if gear_width > 0.0 { gear_width + gap } else { 0.0 };
             let key = Rect::from_min_max(pos2(key_l, card.center().y-side/2.0),
@@ -549,11 +558,22 @@ fn draw_overview_quick(
                 &quick.rear_bindings[slot], Some(label), field, false,
                 model.can_edit && key.width() >= paint::MIN_HIT_TARGET_PX, s)
             { intent.get_or_insert(Action::OpenPaddle(slot, false)); }
-            if gear_width > 0.0 && quick_control(ui, focus, clip, overview_paddle_id(model.app_id, slot, true),
-                gear, icons::GEAR, Some(t!("Edit binding")), field, false, model.can_edit, s)
+            if gear.width() >= paint::MIN_HIT_TARGET_PX && quick_control(ui, focus, clip,
+                overview_paddle_id(model.app_id, slot, true), gear,
+                if inline_gear { icons::GEAR } else { t!("Edit binding") },
+                Some(t!("Edit binding")), field, false, model.can_edit, s)
             { intent.get_or_insert(Action::OpenPaddle(slot, true)); }
         }
-        y += (4 / cols) as f32 * (card_h + gap);
+        y += (4 / cols) as f32 * (rear_h + gap);
+        let row = Rect::from_min_size(pos2(left,y),vec2(width,card_h));
+        if quick_control(ui, focus, clip, quick_id(model.app_id, "r5-commands"), row,
+            t!("R5 commands"), Some(t!("Edit binding")), field, false,
+            model.can_edit && width >= paint::MIN_HIT_TARGET_PX, s)
+        {
+            // Existing R5 Menu owns add/edit/remove and secondary-command policy.
+            intent.get_or_insert(Action::OpenPaddle(3, true));
+        }
+        y += card_h + gap;
     }
     let gyro_row = Rect::from_min_size(pos2(left, y), vec2(width, card_h));
     p.rect_filled(gyro_row, paint::radius(2.0 * s), bg);
@@ -606,7 +626,11 @@ pub(crate) fn draw_controller_overview(
         + model.device_preset_label.is_some() as usize;
     let actual_quick_h = if let Some(quick) = &model.quick {
         let (cols, gap, pill_h, toggle_h, card_h) = quick_geometry(section_w, s);
-        let rear_h = if quick.extended_buttons_enabled { (4 / cols) as f32 * (card_h + gap) } else { 0.0 };
+        let card_w = (section_w - gap * (cols - 1) as f32) / cols as f32;
+        let (rear_card_h, _) = rear_card_height(card_w, card_h, gap, s);
+        let rear_h = if quick.extended_buttons_enabled {
+            (4 / cols) as f32 * (rear_card_h + gap) + card_h + gap
+        } else { 0.0 };
         pill_h + 12.0 * s + toggle_h + gap + rear_h + card_h + 16.0 * s
     } else { 0.0 };
     // sp_row_action expands the hit target to 44 physical points. Space the
@@ -1525,4 +1549,15 @@ mod tests {
         // Each stick bull's-eye dot paints outer + core `#E0E6EA` circles around `#B6C4CC` halo (2 * 2 = 4).
         assert_eq!(center_dots, 4);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn narrow_controller_overview_keeps_real_gear_height() {
+    let gap = 8.0;
+    assert_eq!(rear_card_height(800.0, 64.0, gap, 1.0), (64.0, true));
+    let (h, inline) = rear_card_height(120.0, 76.0, gap, 1.5);
+    assert!(!inline);
+    assert!(h >= 76.0 + gap + paint::MIN_HIT_TARGET_PX);
 }

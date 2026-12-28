@@ -167,6 +167,66 @@ pub(crate) fn build_beta_switch_preview(
     })
 }
 
+use crate::builtin::library::{DlcDraftScope,DlcDraft,FrozenDlcReview};
+
+pub(crate) fn sync_dlc_draft(bp:&mut BigPicture,f:&Frame,id:AppId,installed:Option<&model::InstalledGame>,
+    snap:&crate::builtin::library::GameManageSnapshot,native:bool,frame:u64) {
+    let scope=DlcDraftScope{owner:f.app.state.steam_id,epoch:f.app.state.launch_epoch,app:id,visit:bp.page_since.to_bits(),native,
+        source:installed.map(|g|(g.library.clone(),g.install_dir.clone(),g.size_on_disk,g.last_updated))};
+    if scope.owner==0||scope.app==0||f.app.demo {
+        bp.manage.clear_dlc_draft();return;
+    }
+    if !bp.manage.dlc_draft.as_ref().is_some_and(|d|d.matches(&scope,snap,frame)) {
+        bp.manage.clear_dlc_draft();
+        bp.manage.dlc_draft=Some(DlcDraft{scope,last_frame:frame,
+            baseline_enabled:snap.enabled_dlc.clone(),baseline_disabled:snap.disabled_dlc.clone(),
+            enabled:snap.enabled_dlc.clone(),disabled:snap.disabled_dlc.clone(),branch:snap.branch.clone(),language:snap.language.clone()});
+    }
+    if let Some(d)=bp.manage.dlc_draft.as_mut(){d.last_frame=frame;}
+}
+pub(crate) fn toggle_dlc_draft(bp:&mut BigPicture,dlc:AppId,enable:bool){
+    bp.manage.dlc_plan=None;bp.manage.frozen_dlc=None;
+    if let Some(d)=bp.manage.dlc_draft.as_mut(){d.set(dlc,enable);}
+}
+pub(crate) fn review_dlc(bp:&mut BigPicture,f:&mut Frame,id:AppId,g:&model::InstalledGame,
+    owned:Option<&model::OwnedApp>,dlcs:&[(AppId,String)],snap:&crate::builtin::library::GameManageSnapshot) -> DlcChangePlan {
+    let draft=bp.manage.dlc_draft.clone();
+    let (enabled,disabled)=draft.as_ref().map(|d|(&d.enabled,&d.disabled)).unwrap_or((&snap.enabled_dlc,&snap.disabled_dlc));
+    let branch=crate::builtin::library::display_branch(&snap.branch,&bp.manage.installed_build.1);
+    let mut preview=build_dlc_change_plan(id,owned,dlcs,&bp.manage.installed_depots,enabled,disabled,branch,g);
+    bp.manage.frozen_dlc=draft.as_ref().and_then(|d|with_library(f.app,f.actions,|lib,cx|lib.freeze_dlc_review(cx,d,g)).flatten());
+    if let Some(frozen)=bp.manage.frozen_dlc.as_ref(){
+        // Review counts and byte sums come from exactly the chosen manifests,
+        // not all platform/language variants listed in app metadata.
+        let delta=|from:&[(u32,u64,u64,Option<AppId>)],against:&[(u32,u64,u64,Option<AppId>)]|{
+            dlcs.iter().filter_map(|(dlc,name)|{
+                let bytes=from.iter().filter(|d|d.3==Some(*dlc)&&!against.iter().any(|x|(x.0,x.1)==(d.0,d.1)))
+                    .map(|d|d.2).collect::<Vec<_>>();
+                (!bytes.is_empty()).then(||DlcPlanItem{dlc_id:*dlc,name:name.clone(),bytes:bytes.into_iter().fold(0u64,u64::saturating_add)})
+            }).collect::<Vec<_>>()
+        };
+        preview.to_install=delta(&frozen.target_depots,&frozen.installed_depots);
+        preview.to_remove=delta(&frozen.installed_depots,&frozen.target_depots);
+        preview.add_bytes=preview.to_install.iter().fold(0u64,|sum,d|sum.saturating_add(d.bytes));
+        preview.remove_bytes=preview.to_remove.iter().fold(0u64,|sum,d|sum.saturating_add(d.bytes));
+    }
+    preview
+}
+pub(crate) fn confirm_frozen_dlc(bp:&mut BigPicture,f:&mut Frame,g:&model::InstalledGame) -> bool {
+    let Some(frozen)=bp.manage.frozen_dlc.clone() else {
+        notify_locked(bp,f,t!("The reviewed content is unavailable. Return to the game and try again."));return false;
+    };
+    let live=bp.manage.dlc_draft.as_ref().is_some_and(|d| d.scope==frozen.draft.scope
+        &&d.enabled==frozen.draft.enabled&&d.disabled==frozen.draft.disabled)
+        &&frozen.draft.scope.owner==f.app.state.steam_id&&frozen.draft.scope.epoch==f.app.state.launch_epoch
+        &&frozen.draft.scope.visit==bp.page_since.to_bits()&&frozen.draft.scope.matches_game(g);
+    if !live {bp.manage.clear_dlc_draft();notify_locked(bp,f,t!("The game or its installation has changed. Return to the game and try again."));return false;}
+    let client=f.app.client.clone();
+    let result=with_library(f.app,f.actions,|lib,cx|lib.submit_frozen_dlc(cx,&client,&frozen,g));
+    // Transport enqueue is not admission. Preserve the draft until receipt.
+    result==Some(true)
+}
+
 /// One DLC item scheduled to be installed or removed by a pending DLC plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DlcPlanItem {
@@ -410,6 +470,8 @@ pub struct ManageState {
     beta_return_focus: Option<Id>,
     pub beta_preview: Option<BetaSwitchPreview>,
     pub dlc_plan: Option<DlcChangePlan>,
+    pub(crate) dlc_draft: Option<DlcDraft>,
+    pub(crate) frozen_dlc: Option<FrozenDlcReview>,
     pub cleanup_plan: Option<local::manage::CleanupPlan>,
     pub cloud_checked: bool,
     family_details: Option<(model::SteamId, AppId)>,
@@ -422,6 +484,7 @@ pub struct ManageState {
 }
 
 impl ManageState {
+    pub(crate) fn clear_dlc_draft(&mut self){self.dlc_plan=None;self.dlc_draft=None;self.frozen_dlc=None;}
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn move_review_open(&self) -> bool {
         self.review.is_some()
@@ -507,7 +570,7 @@ impl ManageState {
             self.restore_focus = None;
             self.beta_return_focus = None;
             self.beta_preview = None;
-            self.dlc_plan = None;
+            self.clear_dlc_draft();
             self.cleanup_plan = None;
             self.cloud_checked = false;
             self.family_details = None;
@@ -543,7 +606,7 @@ impl ManageState {
             self.installed_depots.clear();
             self.move_targets.clear();
             self.beta_preview = None;
-            self.dlc_plan = None;
+            self.clear_dlc_draft();
             self.cleanup_plan = None;
         }
     }
@@ -602,6 +665,7 @@ impl ManageState {
             return true;
         }
         if let Some(plan) = self.dlc_plan.take() {
+            self.dlc_draft=None;self.frozen_dlc=None;
             let target = Id::unique(("bp-manage-dlc-apply", plan.app_id));
             self.cancel_to(target);
             self.restore_focus = Some(target);
@@ -2039,6 +2103,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
         }
     }
     // ---- DLC ----
+    sync_dlc_draft(bp,f,id,installed.as_ref(),&snap,false,ui.ctx().cumulative_frame_nr());
     let dlcs = f.app.state.apps.as_ref().map(|apps| dlc_rows(apps.values(), id)).unwrap_or_default();
     if !dlcs.is_empty() {
         y += 14.0 * s;
@@ -2055,11 +2120,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             }
             let has_content = owned.as_ref().is_some_and(|o| o.depots.iter().any(|x| x.dlc_app == Some(dlc_id)));
             let is_installed = bp.manage.installed_depots.iter().any(|x| x.dlc_app == Some(dlc_id));
-            let on = if installed.is_some() && has_content {
-                (is_installed && !snap.disabled_dlc.contains(&dlc_id)) || snap.enabled_dlc.contains(&dlc_id)
-            } else {
-                !snap.disabled_dlc.contains(&dlc_id)
-            };
+            let on=bp.manage.dlc_draft.as_ref().map_or(!snap.disabled_dlc.contains(&dlc_id),|d|d.desired(dlc_id,is_installed,has_content,installed.is_some()));
             let size: u64 = owned
                 .as_ref()
                 .map(|o| {
@@ -2090,14 +2151,13 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
             )
             .activated
             {
-                bp.manage.dlc_plan = None;
-                with_library(f.app, f.actions, |lib, _| lib.toggle_game_dlc(id, dlc_id, !on));
+                toggle_dlc_draft(bp,dlc_id,!on);
             }
             y += row_step;
         }
         if let Some(g) = &installed {
             let dlc_apply_id = Id::unique(("bp-manage-dlc-apply", id));
-            let dlc_label = if defer_copy {
+            let dlc_label = if snap.dlc_pending { t!("Download requested") } else if defer_copy {
                 t!("Busy")
             } else if offline_apply {
                 t!("Go online to apply changes")
@@ -2242,16 +2302,14 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                     bp.manage.cancel_inline_confirm(&mut bp.focus);
                     ui.ctx().request_repaint();
                 } else if confirm.activated {
-                    if defer_copy {
+                    if defer_copy || snap.dlc_pending {
                         notify_locked(bp, f, busy_message());
                     } else if offline_apply {
                         notify_locked(bp, f, t!("Go online to apply changes"));
                     } else if !plan.has_changes() {
                         notify_locked(bp, f, t!("No DLC changes to apply."));
                     } else {
-                        bp.manage.dlc_plan = None;
-                        let lib_path = g.library.clone();
-                        with_library(f.app, f.actions, |lib, cx| lib.apply_game_changes(cx, id, lib_path));
+                        confirm_frozen_dlc(bp,f,g);
                     }
                 }
                 y = panel.bottom() + 18.0 * s;
@@ -2270,22 +2328,12 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
                     None,
                 );
                 if hit.activated {
-                    if defer_copy {
+                    if defer_copy || snap.dlc_pending {
                         notify_locked(bp, f, busy_message());
                     } else if offline_apply {
                         notify_locked(bp, f, t!("Go online to apply changes"));
                     } else {
-                        let dlc_branch = crate::builtin::library::display_branch(&snap.branch, &bp.manage.installed_build.1);
-                        let plan = build_dlc_change_plan(
-                            id,
-                            owned.as_ref(),
-                            &dlcs,
-                            &bp.manage.installed_depots,
-                            &snap.enabled_dlc,
-                            &snap.disabled_dlc,
-                            dlc_branch,
-                            g,
-                        );
+                        let plan=review_dlc(bp,f,id,g,owned.as_ref(),&dlcs,&snap);
                         remember_review_row(bp, f.app.state.steam_id, id, dlc_apply_id);
                         bp.manage.dlc_plan = Some(plan);
                         bp.manage.restore_focus = Some(Id::unique(("bp-manage-dlc-cancel", id)));

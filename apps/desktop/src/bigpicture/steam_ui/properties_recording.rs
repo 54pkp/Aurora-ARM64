@@ -177,48 +177,77 @@
             use crate::app::client_lifecycle::RecordingSurface;
             let ctl = super::super::recording_controls(f.app, RecordingSurface::Settings);
             let visit = bp.page_since.to_bits();
-            let reviewing = super::super::property_recording_review_state(f.app, id, visit, frame, policy_ready);
-            if ctl.app_id == Some(id) && policy_ready {
-                let mut invoked = None;
-                let mut row_action = |tag: &'static str, label: &str, value: Option<&str>| {
-                    let r = Rect::from_min_size(pos2(left, y), vec2(width, if odin_body { card_detail_h } else { row_h }));
-                    y = r.bottom() + if odin_body { card_gap } else { 0.0 };
-                    if odin_body {
-                        paint_properties_card_action(ui, &mut bp.focus, Id::unique((tag, id)), r,
-                            clip, label, None, value, false, s)
-                    } else {
-                        primitives::sp_row_action(ui, &mut bp.focus, Id::unique((tag, id)), r,
-                            clip, label, None, value, false, s).activated
+            // Review lifetime requires at least one real complete row of the
+            // review body, not policy availability alone. The native root
+            // validates each exact action's separate prepaint/release witness.
+            let rec_row_h=if odin_body {card_detail_h}else{row_h};
+            let rec_row_gap=if odin_body {card_gap}else{0.0};
+            let audio_available=super::super::property_recording_audio_available();
+            let review_rows=if audio_available{3}else{2};
+            let body_visible=policy_ready&&ctl.app_id==Some(id)&&(0..review_rows).any(|index|{
+                let row=Rect::from_min_size(pos2(left,y+index as f32*(rec_row_h+rec_row_gap)),vec2(width,rec_row_h));
+                complete_row_clip(row,clip)&&complete_row_clip(row,ui.clip_rect())
+            });
+            let reviewing=super::super::property_recording_review_state(f.app,id,visit,frame,body_visible);
+            if ctl.app_id==Some(id)&&policy_ready {
+                let mut changed=false;
+                let mut authorization_row=|action:PropertyRecordingAction,tag:&'static str,label:&str,value:Option<&str>|{
+                    let r=Rect::from_min_size(pos2(left,y),vec2(width,rec_row_h));
+                    y=r.bottom()+rec_row_gap;
+                    let row_id=Id::unique((tag,id));
+                    // The actual painter must be between begin and finish:
+                    // no guessed geometry or lower action API is accepted.
+                    let witness=super::super::begin_property_recording_reveal(bp,f.app,ui,id,visit,action,row_id,r,clip);
+                    let activated=if odin_body{
+                        paint_properties_card_action(ui,&mut bp.focus,row_id,r,clip,label,None,value,false,s)
+                    }else{
+                        primitives::sp_row_action(ui,&mut bp.focus,row_id,r,clip,label,None,value,false,s).activated
+                    };
+                    match super::super::finish_property_recording_reveal(f.app,ui,witness,activated){
+                        Ok(applied)=>applied,
+                        Err(reason)=>{
+                            if activated{f.actions.push(extensions::Action::Toast(i18n::tr(reason).into()));}
+                            false
+                        }
                     }
                 };
-                if let Some(audio) = reviewing {
-                    if row_action("bp-game-recording-review-cancel", t!("Cancel"), None) {
-                        invoked = Some(PropertyRecordingAction::Cancel);
-                    } else if super::super::property_recording_audio_available()
-                        && row_action("bp-game-recording-audio", t!("Include game audio"), Some(if audio { t!("On") } else { t!("Off") }))
-                    {
-                        invoked = Some(PropertyRecordingAction::Audio);
+                if let Some(audio)=reviewing{
+                    changed|=authorization_row(PropertyRecordingAction::Cancel,"bp-game-recording-review-cancel",t!("Cancel"),None);
+                    if audio_available{
+                        changed|=authorization_row(PropertyRecordingAction::Audio,"bp-game-recording-audio",t!("Include game audio"),Some(if audio{t!("On")}else{t!("Off")}));
                     }
-                    let confirm = row_action("bp-game-recording-confirm", t!("Confirm recording"), Some(if audio { t!("Include game audio") } else { t!("Video only") }));
-                    if invoked.is_none() && confirm { invoked = Some(PropertyRecordingAction::Confirm); }
-                } else if ctl.can_review && row_action("bp-game-recording-review", t!("Review recording authorization"), None) {
-                    invoked = Some(PropertyRecordingAction::Review);
-                } else if ctl.awaiting_return && row_action("bp-game-recording-awaiting-cancel", t!("Cancel recording authorization"), None) {
-                    invoked = Some(PropertyRecordingAction::Cancel);
+                    changed|=authorization_row(PropertyRecordingAction::Confirm,"bp-game-recording-confirm",t!("Confirm recording"),Some(if audio{t!("Include game audio")}else{t!("Video only")}));
+                }else if ctl.can_review{
+                    changed|=authorization_row(PropertyRecordingAction::Review,"bp-game-recording-review",t!("Review recording authorization"),None);
+                }else if ctl.awaiting_return{
+                    changed|=authorization_row(PropertyRecordingAction::Cancel,"bp-game-recording-awaiting-cancel",t!("Cancel recording authorization"),None);
                 }
-                if let Some(action) = invoked {
-                    if let Err(reason) = super::super::property_recording_action(f.app, id, visit, frame, action) {
-                        f.actions.push(extensions::Action::Toast(i18n::tr(reason).into()));
-                    }
+                drop(authorization_row);
+                if changed{
                     bp.focus.take_press();
                     ui.ctx().request_repaint();
-                } else if ctl.can_revoke && row_action("bp-game-recording-revoke", t!("Stop recording"), None) {
-                    if let Err(reason) = super::super::request_recording_control(f.app, RecordingSurface::Settings, RecordingUiAction::Revoke) {
-                        f.actions.push(extensions::Action::Toast(i18n::tr(reason).into()));
-                    }
-                } else if ctl.can_save && row_action("bp-game-recording-save", t!("Save recent clip"), None) {
-                    if let Err(reason) = super::super::request_recording_control(f.app, RecordingSurface::Settings, RecordingUiAction::SaveRecent) {
-                        f.actions.push(extensions::Action::Toast(i18n::tr(reason).into()));
+                }else if reviewing.is_none()&&!ctl.can_review&&!ctl.awaiting_return{
+                    // Revoke/save are separate existing runtime controls,
+                    // not authority to create a new consent/recording review.
+                    let action_scope=live_scope.map(|scope|Id::new((scope.owner,f.app.state.launch_epoch,scope.app,scope.visit,scope.tab)));
+                    let mut runtime_row=|tag:&'static str,label:&str|{
+                        let r=Rect::from_min_size(pos2(left,y),vec2(width,rec_row_h));
+                        y=r.bottom()+rec_row_gap;
+                        let row_id=Id::unique((tag,id));
+                        guarded_complete_property_row(ui,&mut bp.focus,row_id,r,clip,action_scope.map(|scope|scope.with(tag)),|ui,focus|if odin_body{
+                            paint_properties_card_action(ui,focus,row_id,r,clip,label,None,None,false,s)
+                        }else{
+                            primitives::sp_row_action(ui,focus,row_id,r,clip,label,None,None,false,s).activated
+                        })
+                    };
+                    let revoke=ctl.can_revoke&&runtime_row("bp-game-recording-revoke",t!("Stop recording"));
+                    let save=ctl.can_save&&runtime_row("bp-game-recording-save",t!("Save recent clip"));
+                    drop(runtime_row);
+                    let action=if revoke{Some(RecordingUiAction::Revoke)}else if save{Some(RecordingUiAction::SaveRecent)}else{None};
+                    if let Some(action)=action{
+                        if let Err(reason)=super::super::request_recording_control(f.app,RecordingSurface::Settings,action){
+                            f.actions.push(extensions::Action::Toast(i18n::tr(reason).into()));
+                        }
                     }
                 }
             }

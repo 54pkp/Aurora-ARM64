@@ -18,9 +18,9 @@ use egui::load::{Bytes, BytesLoadResult, BytesLoader, BytesPoll, LoadError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime};
 
 /// Pictures older than this are checked again (in the background).
@@ -53,6 +53,72 @@ const MAX_READY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_READY_ENTRIES: usize = 512;
 static WRITES_SINCE_TRIM: AtomicUsize = AtomicUsize::new(0);
 static TRIM_RUNNING: AtomicBool = AtomicBool::new(false);
+static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+static DISK_LOADS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Weak<()>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+type LiveLoads = Arc<Mutex<HashMap<String, Weak<()>>>>;
+
+fn owns_fetch<K: std::hash::Hash + Eq + ?Sized, Q: std::borrow::Borrow<K> + std::hash::Hash + Eq>(
+    map: &HashMap<Q, Weak<()>>, key: &K, token: &Arc<()>,
+) -> bool {
+    map.get(key).is_some_and(|weak| Weak::ptr_eq(weak, &Arc::downgrade(token)))
+}
+
+struct FetchTicket {
+    uri: String,
+    disk: Option<PathBuf>,
+    live: LiveLoads,
+    token: Arc<()>,
+}
+
+impl FetchTicket {
+    fn register(live: &LiveLoads, uri: &str, disk: Option<PathBuf>) -> Arc<Self> {
+        let token = Arc::new(());
+        let mut map = lock_unpoisoned(live);
+        map.insert(uri.to_owned(), Arc::downgrade(&token));
+        if let Some(path) = &disk {
+            lock_unpoisoned(&DISK_LOADS).insert(path.clone(), Arc::downgrade(&token));
+        }
+        Arc::new(Self { uri: uri.into(), disk, live: Arc::clone(live), token })
+    }
+
+    fn active(&self) -> bool {
+        owns_fetch(&lock_unpoisoned(&self.live), self.uri.as_str(), &self.token)
+    }
+
+    fn commit_disk<T>(&self, path: &Path, commit: impl FnOnce() -> T) -> Option<T> {
+        let live = lock_unpoisoned(&self.live);
+        if !owns_fetch(&live, self.uri.as_str(), &self.token) {
+            return None;
+        }
+        let disk = lock_unpoisoned(&DISK_LOADS);
+        if self.disk.as_deref() != Some(path) || !owns_fetch(&disk, path, &self.token) {
+            return None;
+        }
+        // Release both guards only after publication; forget and a replacement
+        // source generation cannot race past this final disk boundary.
+        let result = commit();
+        drop(disk);
+        drop(live);
+        Some(result)
+    }
+}
+
+impl Drop for FetchTicket {
+    fn drop(&mut self) {
+        let mut live = lock_unpoisoned(&self.live);
+        if owns_fetch(&live, self.uri.as_str(), &self.token) {
+            live.remove(&self.uri);
+        }
+        if let Some(path) = &self.disk {
+            let mut disk = lock_unpoisoned(&DISK_LOADS);
+            if owns_fetch(&disk, path.as_path(), &self.token) {
+                disk.remove(path);
+            }
+        }
+    }
+}
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -97,6 +163,7 @@ pub struct ImageCache {
     /// Monotonic generation bumped on `forget_all()` (including `trim_for_game_launch`)
     /// so in-flight async tasks from before the trim cannot repopulate RAM or wake egui.
     generation: Arc<AtomicU64>,
+    live_loads: LiveLoads,
 }
 
 /// Private, cache-only view of existing legitimate artwork. A miss must never reach HTTP.
@@ -182,6 +249,7 @@ impl ImageCache {
             slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
             entries: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
+            live_loads: Default::default(),
         }));
         // Once a picture is a texture, drop its downloaded and decoded copies
         // (the disk cache has it), and unload textures that are off screen.
@@ -224,6 +292,11 @@ fn insert_cache_entry(
     entry: Entry,
     now: std::time::Instant,
 ) {
+    let entry = match entry {
+        Entry::Ready(bytes, _, _) if bytes.len() > MAX_READY_BYTES =>
+            Entry::Failed { err: "image exceeds Ready byte budget".into(), at: now, disk_cached: false },
+        entry => entry,
+    };
     if matches!(entry, Entry::Failed { .. }) {
         let failed_count = map.values().filter(|v| matches!(v, Entry::Failed { .. })).count();
         if failed_count >= MAX_FAILED_ENTRIES {
@@ -258,6 +331,7 @@ fn evict_ready_lru(
     max_bytes: usize,
     max_entries: usize,
 ) {
+    map.retain(|_, entry| !matches!(entry, Entry::Ready(bytes, _, _) if bytes.len() > max_bytes));
     let mut ready_bytes = 0usize;
     let mut ready_count = 0usize;
     for v in map.values() {
@@ -359,7 +433,7 @@ impl BytesLoader for ImageCache {
         if !(source.starts_with("https://") || source.starts_with("http://")) {
             return Err(LoadError::NotSupported);
         }
-        let (trusted_cdn, load_epoch) = {
+        let (trusted_cdn, load_epoch, ticket, path) = {
             let now = std::time::Instant::now();
             let mut map = lock_unpoisoned(&self.entries);
             let mut expired_failed = false;
@@ -400,12 +474,13 @@ impl BytesLoader for ImageCache {
                 }
             };
             let epoch = self.generation.load(Ordering::Acquire);
+            let path = self.dir.join(Self::key(source));
+            let ticket = FetchTicket::register(&self.live_loads, uri, (!cache_only).then(|| path.clone()));
             map.insert(uri.to_string(), Entry::Pending);
-            (is_trusted_https_steam_cdn_url(&parsed), epoch)
+            (is_trusted_https_steam_cdn_url(&parsed), epoch, ticket, path)
         };
         let (uri, ctx) = (uri.to_string(), ctx.clone());
         let cache_dir = self.dir.clone();
-        let path = self.dir.join(Self::key(source));
         let (http, trusted_proxy) = if trusted_cdn {
             (self.trusted_http.client.clone(), self.trusted_http.proxy.clone())
         } else {
@@ -420,14 +495,14 @@ impl BytesLoader for ImageCache {
         self.rt.spawn(async move {
             let done = |e: Entry| {
                 let mut map = lock_unpoisoned(&entries);
-                if generation.load(Ordering::Acquire) != load_epoch {
+                if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
                     return;
                 }
                 insert_cache_entry(&mut map, uri.clone(), e, std::time::Instant::now());
                 drop(map);
                 ctx.request_repaint();
             };
-            if generation.load(Ordering::Acquire) != load_epoch {
+            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
                 return;
             }
             // 1. Check disk cache off the async worker threads so bursts of cached
@@ -437,10 +512,19 @@ impl BytesLoader for ImageCache {
                 Fresh(Vec<u8>, Option<String>),
                 Stale(Vec<u8>, Meta),
                 KnownMissing(String),
+                Oversize,
                 Miss,
             }
             let disk = tokio::task::spawn_blocking(move || {
-                if let Ok(bytes) = std::fs::read(&probe_path) {
+                use std::io::Read as _;
+                if let Ok(file) = std::fs::File::open(&probe_path) {
+                    let mut bytes = Vec::new();
+                    if file.take(MAX_READY_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() {
+                        return DiskHit::Miss;
+                    }
+                    if bytes.len() > MAX_READY_BYTES {
+                        return DiskHit::Oversize;
+                    }
                     let meta = read_meta(&probe_path);
                     if cache_only || age(&probe_path).is_some_and(|a| a < FRESH_FOR) {
                         DiskHit::Fresh(bytes, meta.mime)
@@ -474,18 +558,22 @@ impl BytesLoader for ImageCache {
                     done(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now()));
                     (true, meta)
                 }
+                DiskHit::Oversize if cache_only => {
+                    done(Entry::Failed { err: "image exceeds Ready byte budget".into(), at: std::time::Instant::now(), disk_cached: false });
+                    return;
+                }
                 DiskHit::Miss if cache_only => {
                     done(Entry::Failed { err: "Artwork not in local cache".into(), at: std::time::Instant::now(), disk_cached: false });
                     return;
                 }
-                DiskHit::Miss => (false, Meta::default()),
+                DiskHit::Miss | DiskHit::Oversize => (false, Meta::default()),
             };
             // 2. Download, or revalidate an old copy.
-            if generation.load(Ordering::Acquire) != load_epoch {
+            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
                 return;
             }
             let _slot = slots.acquire().await;
-            if generation.load(Ordering::Acquire) != load_epoch {
+            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
                 return;
             }
             let Some(http) = http else {
@@ -523,11 +611,12 @@ impl BytesLoader for ImageCache {
                 Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
                     // Still current: mark it fresh again.
                     let touch_path = path.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let permit = Arc::clone(&ticket);
+                    let _ = tokio::task::spawn_blocking(move || permit.commit_disk(&touch_path, || {
                         if let Ok(f) = std::fs::File::options().append(true).open(&touch_path) {
                             let _ = f.set_modified(SystemTime::now());
                         }
-                    })
+                    }))
                     .await;
                 }
                 Ok(resp) if resp.status().is_success() => {
@@ -537,24 +626,38 @@ impl BytesLoader for ImageCache {
                     let header = |name| resp.headers().get(name).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(String::from);
                     let meta = Meta { mime: header(reqwest::header::CONTENT_TYPE), etag: header(reqwest::header::ETAG), last_modified: header(reqwest::header::LAST_MODIFIED) };
                     match read_image_bytes(resp).await {
-                        Ok(bytes) => {
+                        Ok(bytes) if bytes.len() <= MAX_READY_BYTES => {
                             let shared = Bytes::from(bytes);
                             let mime = meta.mime.clone();
-                            done(Entry::Ready(shared.clone(), mime, std::time::Instant::now()));
                             let write_path = path.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
+                            let permit = Arc::clone(&ticket);
+                            let disk_bytes = shared.clone();
+                            let stored = tokio::task::spawn_blocking(move || {
+                                if !permit.active() { return false; }
                                 if let Some(parent) = write_path.parent() {
                                     let _ = std::fs::create_dir_all(parent);
                                 }
-                                let tmp = write_path.with_extension("part");
-                                if std::fs::write(&tmp, &shared[..]).is_ok() {
-                                    let _ = std::fs::rename(&tmp, &write_path);
-                                    let _ = std::fs::write(write_path.with_extension("json"), serde_json::to_string(&meta).unwrap_or_default());
-                                }
-                            })
-                            .await;
-                            maybe_schedule_trim(&rt_handle, &cache_dir);
+                                // A stale result never writes the replacement's staging name.
+                                let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+                                let tmp = write_path.with_extension(format!("part-{}-{seq}", std::process::id()));
+                                let staged = std::fs::write(&tmp, &disk_bytes[..]).is_ok();
+                                let committed = staged && permit.commit_disk(&write_path, || {
+                                    if std::fs::rename(&tmp, &write_path).is_err() { return false; }
+                                    if let Ok(meta) = serde_json::to_string(&meta) {
+                                        let _ = std::fs::write(write_path.with_extension("json"), meta);
+                                    }
+                                    true
+                                }) == Some(true);
+                                if !committed { let _ = std::fs::remove_file(tmp); }
+                                committed
+                            }).await.unwrap_or(false);
+                            if stored { maybe_schedule_trim(&rt_handle, &cache_dir); }
+                            done(Entry::Ready(shared, mime, std::time::Instant::now()));
                         }
+                        Ok(_) if !has_saved => done(Entry::Failed {
+                            err: "image exceeds Ready byte budget".into(), at: std::time::Instant::now(), disk_cached: false,
+                        }),
+                        Ok(_) => {},
                         Err(e) if !has_saved => done(Entry::Failed { err: e, at: std::time::Instant::now(), disk_cached: false }),
                         Err(_) => {}
                     }
@@ -564,16 +667,17 @@ impl BytesLoader for ImageCache {
                     // Remember pictures that don't exist (not server hiccups).
                     let disk_cached = matches!(status.as_u16(), 403 | 404 | 410);
                     if disk_cached {
+                        let marker_path = path.clone();
                         let missing = path.with_extension("missing");
                         let text = status.to_string();
-                        let _ = tokio::task::spawn_blocking(move || {
+                        let permit = Arc::clone(&ticket);
+                        let stored = tokio::task::spawn_blocking(move || permit.commit_disk(&marker_path, || {
                             if let Some(parent) = missing.parent() {
                                 let _ = std::fs::create_dir_all(parent);
                             }
-                            let _ = std::fs::write(&missing, text);
-                        })
-                        .await;
-                        maybe_schedule_trim(&rt_handle, &cache_dir);
+                            std::fs::write(&missing, text).is_ok()
+                        })).await.ok().flatten() == Some(true);
+                        if stored { maybe_schedule_trim(&rt_handle, &cache_dir); }
                     }
                     done(Entry::Failed { err: format!("HTTP {status}"), at: std::time::Instant::now(), disk_cached });
                 }
@@ -587,21 +691,27 @@ impl BytesLoader for ImageCache {
 
     fn forget(&self, uri: &str) {
         let mut entries = lock_unpoisoned(&self.entries);
+        let mut live = lock_unpoisoned(&self.live_loads);
+        let retire = |source: &str, entries: &mut HashMap<String, Entry>, live: &mut HashMap<String, Weak<()>>, retain_miss| {
+            live.remove(source);
+            if !retain_miss || !matches!(entries.get(source), Some(Entry::Failed { .. })) {
+                entries.remove(source);
+            }
+        };
         if let Some((_, sources)) = localized_art_sources(uri) {
             for source in sources {
-                // Reclaim offloaded bytes but keep negative-cache TTLs.
-                if matches!(entries.get(&source), Some(Entry::Ready(..))) {
-                    entries.remove(&source);
-                }
+                retire(&source, &mut entries, &mut live, true);
             }
         } else {
-            entries.remove(uri);
+            retire(uri, &mut entries, &mut live, false);
         }
     }
 
     fn forget_all(&self) {
         let mut map = lock_unpoisoned(&self.entries);
+        let mut live = lock_unpoisoned(&self.live_loads);
         self.generation.fetch_add(1, Ordering::AcqRel);
+        live.clear();
         map.clear();
     }
 
@@ -1364,6 +1474,7 @@ mod tests {
             slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
             entries: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
+            live_loads: Default::default(),
         };
         assert!(cache.http.is_none(), "test must never attempt external requests");
         let ctx = egui::Context::default();
@@ -1831,6 +1942,32 @@ mod tests {
     }
 
     #[test]
+    fn ui_w14_old_same_uri_cannot_publish_amid_replacement_or_cancel() {
+        // In-memory fake destination/commit: no HTTP, disk, or real cache.
+        let live: LiveLoads = Default::default();
+        let path = PathBuf::from("ui-w14-fake-cache-generation");
+        let a = FetchTicket::register(&live, "https://example.test/picture", Some(path.clone()));
+        assert!(a.active());
+        lock_unpoisoned(&live).clear();
+        let b = FetchTicket::register(&live, "https://example.test/picture", Some(path.clone()));
+        assert!(!a.active());
+        let mut published = 0;
+        assert_eq!(a.commit_disk(&path, || published = 1), None);
+        assert_eq!(b.commit_disk(&path, || published = 2), Some(()));
+        assert_eq!(published, 2);
+        drop(a);
+        assert!(b.active());
+
+        // A second desktop context shares the disk path, but not visible bytes.
+        let overlay: LiveLoads = Default::default();
+        let c = FetchTicket::register(&overlay, "https://example.test/picture", Some(path.clone()));
+        assert!(b.active());
+        assert_eq!(b.commit_disk(&path, || published = 3), None);
+        assert_eq!(c.commit_disk(&path, || published = 4), Some(()));
+        assert_eq!(published, 4);
+    }
+
+    #[test]
     fn trim_for_game_launch_bumps_generation_and_clears_bytes_loader() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let ctx = egui::Context::default();
@@ -1842,6 +1979,7 @@ mod tests {
             slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
             entries: Default::default(),
             generation: Arc::new(AtomicU64::new(0)),
+            live_loads: Default::default(),
         });
         let before_epoch = cache.generation.load(Ordering::Acquire);
         lock_unpoisoned(&cache.entries).insert(

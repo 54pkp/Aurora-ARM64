@@ -27,6 +27,7 @@ pub(super) struct ViewOrigin {
     visit: ViewVisit,
     wake: Option<InputStamp>,
     preference_revision: u64,
+    binding_revision: u64,
     online: bool,
     root: PathBuf,
 }
@@ -103,6 +104,7 @@ pub(super) fn live_origin(bp: &BigPicture, ui: &Ui, f: &Frame, game: AppId) -> O
     Some(ViewOrigin {
         visit: ViewVisit { owner, game, opened: bp.page_since.to_bits() },
         wake, preference_revision: client::preferences_revision(),
+        binding_revision: client::ActionSetSummary::selection_revision(game),
         online: f.app.state.online(), root: f.app.local.steam_root.clone(),
     })
 }
@@ -151,6 +153,7 @@ fn owner_is_foreground(bp: &BigPicture) -> bool {
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn begin(
     bp: &mut BigPicture, ctx: &Context, origin: ViewOrigin, choice: &BindingChoice, title: &str,
+    resolved_document: Option<&LayoutDocument>,
 ) -> bool {
     let game = origin.visit.game;
     if !bp.is_steam_skin() || bp.page() != Page::Controller(game) || !owner_is_foreground(bp)
@@ -158,16 +161,16 @@ fn begin(
     {
         return false;
     }
-    // Only in-memory inputs. No default is promoted to evidence of a stored or
-    // running configuration, and no editor/cache loader is called from here.
+    // The authenticated opener may supply independently resolved read-only
+    // evidence. Saving or previewing another layout is never an apply receipt.
     let scroll = bp.scroller("page");
     let old_scroll = (scroll.pos, scroll.target);
     let state = &mut bp.settings.layout_view;
     let generation = state.generation.wrapping_add(1);
     let scope = ReadOnlyVisit { visit: origin.visit, wake: origin.wake, generation };
     let evidence = state.assets.as_ref().filter(|asset| asset.origin == origin && &asset.choice == choice);
-    let Some(snapshot) = ViewLayoutSnapshot::from_snapshot(
-        scope, title, choice,
+    let Some(snapshot) = ViewLayoutSnapshot::from_resolved_snapshot(
+        scope, title, choice, resolved_document,
         evidence.and_then(|asset| asset.document.as_ref()),
         evidence.and_then(|asset| asset.template.as_ref()),
         evidence.and_then(|asset| asset.cfg.as_ref()),
@@ -259,23 +262,40 @@ pub(super) fn apply_return(bp: &mut BigPicture, game: AppId) {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn open_overview_view(bp: &mut BigPicture, ui: &Ui, f: &Frame, game: AppId, rect: Rect) {
     let Some(origin) = live_origin(bp, ui, f, game) else { return };
-    // Only reached from the visible Steam overview View Layout intent.
-    // The original reader still verifies focus, pass, visit and wake stamp.
-    open_from_hit(bp, ui, origin, rect, true, || (
-        client::app_binding(game), f.app.state.app_name(game).unwrap_or("").to_owned(),
-    ));
+    let read_origin = origin.clone();
+    // No preview, game launch, network task, or write is needed for this read.
+    // The same exact app/account/choice reader used by action-set evidence
+    // may decline an unresolved Auto/Workshop source rather than substitute it.
+    open_from_hit(bp, ui, origin, rect, true, || {
+        let choice = client::app_binding(game);
+        let install = f.app.local.games.iter().find(|g| g.app_id == game)
+            .map_or(std::path::Path::new(""), |g| g.install_dir.as_path());
+        let document = client::ActionSetSummary::selected_document(
+            &choice, &read_origin.root, model::account_id(read_origin.visit.owner), game, install,
+        );
+        if client::app_binding(game) != choice
+            || client::ActionSetSummary::selection_revision(game) != read_origin.binding_revision
+            || client::preferences_revision() != read_origin.preference_revision
+        {
+            return None;
+        }
+        Some((choice, f.app.state.app_name(game).unwrap_or("").to_owned(), document))
+    });
 }
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn open_from_hit(
     bp: &mut BigPicture, ui: &Ui, origin: ViewOrigin, rect: Rect, activated: bool,
-    saved: impl FnOnce() -> (BindingChoice, String),
+    saved: impl FnOnce() -> Option<(BindingChoice, String, Option<LayoutDocument>)>,
 ) -> bool {
     if !activated || bp.focus.moved || !ui.is_enabled()
         || !handoff::focused(ui.ctx()) || !rect.intersect(ui.clip_rect()).is_positive()
         || ui.ctx().current_pass_index() != 0
+        || !bp.is_steam_skin() || bp.page() != Page::Controller(origin.visit.game)
+        || !owner_is_foreground(bp) || is_open(bp)
+        || bp.settings.layout_view.closed_in_frame == Some(ui.ctx().cumulative_frame_nr())
     { return false; }
-    let (choice, name) = saved();
-    begin(bp, ui.ctx(), origin, &choice, &name)
+    let Some((choice, name, document)) = saved() else { return false; };
+    begin(bp, ui.ctx(), origin, &choice, &name, document.as_ref())
 }
 
 fn draw_active(
@@ -358,7 +378,7 @@ mod tests {
         scroll.pos = 28.0;
         scroll.target = 40.0;
         (bp, ViewOrigin { visit: ViewVisit { owner: 5, game: 42, opened },
-            wake: None, preference_revision: 11, online: true, root: PathBuf::from("synthetic-no-files") })
+            wake: None, preference_revision: 11, binding_revision: 2, online: true, root: PathBuf::from("synthetic-no-files") })
     }
 
     fn screen() -> Rect { Rect::from_min_size(Pos2::ZERO, vec2(900.0, 640.0)) }
@@ -369,7 +389,7 @@ mod tests {
             bp.focus.current = Some(opener_id(42));
             bp.focus.begin(ui, None, true);
             let hit = bp.focus.item(ui, opener_id(42), row, screen(), Place::Page);
-            assert!(open_from_hit(bp, ui, origin.clone(), row, hit.activated, || (choice.clone(), "Virtual game".into())));
+            assert!(open_from_hit(bp, ui, origin.clone(), row, hit.activated, || Some((choice.clone(), "Virtual game".into(), None))));
         });
         out.textures_delta.clear();
         assert!(is_open(bp));
@@ -489,6 +509,6 @@ mod tests {
         assert!(bp.settings.layout_view.assets.is_none());
 
         let (mut default_bp, default_origin) = virtual_host(&ctx, ActiveSkin::AuroraDefault);
-        assert!(!begin(&mut default_bp, &ctx, default_origin, &BindingChoice::Auto, "Default fixture"));
+        assert!(!begin(&mut default_bp, &ctx, default_origin, &BindingChoice::Auto, "Default fixture", None));
     }
 }

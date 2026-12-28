@@ -20,6 +20,8 @@ const UNCLAIMED_FOR: Duration = Duration::from_secs(10);
 /// Cap decoded in-memory `Entry::Ready` pixel bytes and count so rapid scrolling
 /// cannot accumulate unbounded decoded images before upload/sweep.
 const MAX_READY_BYTES: usize = 32 * 1024 * 1024;
+// Match the native Odin and in-game egui host maximum before upload.
+const MAX_READY_SIDE: u32 = 8192;
 const MAX_READY_ENTRIES: usize = 128;
 /// Failed decode entries expire after this TTL and are capped in count.
 const FAILED_TTL: Duration = Duration::from_secs(120);
@@ -27,6 +29,10 @@ const MAX_FAILED_ENTRIES: usize = 1024;
 const MAX_IMAGE_DIM: u32 = 32768;
 const MAX_IMAGE_ALLOC: u64 = 64 << 20;
 const MAX_QUEUED_JOBS: usize = 32;
+const IDLE_PENDING: Duration = Duration::from_millis(650);
+const DEMAND_SWEEP: Duration = Duration::from_millis(200);
+const SOURCE_RETRY: Duration = Duration::from_millis(96);
+const MAX_SOURCE_RETRIES: usize = 512;
 
 fn image_limits() -> image::Limits {
     let mut limits = image::Limits::default();
@@ -47,9 +53,13 @@ pub fn inline_url(url: &str, max_w: f32, max_h: f32, ppp: f32) -> String {
 
 enum Entry {
     Probing(Arc<()>),
-    Pending { job: Arc<DecodeRequest>, waiters: Vec<egui::Context> },
+    Pending { job: Arc<DecodeRequest>, waiters: Vec<egui::Context>, last_demand: Instant },
     Ready(Arc<ColorImage>, Instant),
     Failed(String, Instant),
+}
+
+fn rgba_ready_bytes(image: &ColorImage) -> usize {
+    image.pixels.len().saturating_mul(4)
 }
 
 fn evict_sized_entries(
@@ -61,13 +71,14 @@ fn evict_sized_entries(
     max_failed_entries: usize,
 ) {
     map.retain(|k, e| {
-        if keep_uri == Some(k.as_str()) {
-            return true;
-        }
+        let keep = keep_uri == Some(k.as_str());
         match e {
-            Entry::Probing(_) | Entry::Pending { .. } => true,
-            Entry::Ready(_, at) => now.saturating_duration_since(*at) <= UNCLAIMED_FOR,
-            Entry::Failed(_, at) => now.saturating_duration_since(*at) < FAILED_TTL,
+            Entry::Probing(_) => true,
+            Entry::Pending { last_demand, .. } => now.saturating_duration_since(*last_demand) < IDLE_PENDING,
+            Entry::Ready(image, at) => rgba_ready_bytes(image) <= max_ready_bytes
+                && image.size.iter().all(|&side| side <= MAX_READY_SIDE as usize)
+                && (keep || now.saturating_duration_since(*at) <= UNCLAIMED_FOR),
+            Entry::Failed(_, at) => keep || now.saturating_duration_since(*at) < FAILED_TTL,
         }
     });
 
@@ -190,6 +201,32 @@ pub struct SizedLoader {
     jobs: Mutex<SyncSender<Job>>,
     meter: Arc<Mutex<LimitsUsed>>,
     swept: Mutex<Instant>,
+    source_retry: Mutex<SourceRetry>,
+}
+
+#[derive(Default)]
+struct SourceRetry {
+    by_url: HashMap<String, Instant>,
+    overflow_until: Option<Instant>,
+}
+
+impl SourceRetry {
+    fn defer(&mut self, url: &str, now: Instant) -> Duration {
+        self.by_url.retain(|_, due| *due > now);
+        let until = now + SOURCE_RETRY;
+        if self.by_url.len() >= MAX_SOURCE_RETRIES && !self.by_url.contains_key(url) {
+            // Bound the key set even when a fast-scrolling page changes every URI.
+            self.overflow_until = Some(until);
+        } else {
+            self.by_url.insert(url.to_owned(), until);
+        }
+        SOURCE_RETRY
+    }
+
+    fn remaining(&self, url: &str, now: Instant) -> Option<Duration> {
+        self.by_url.get(url).copied().max(self.overflow_until)
+            .filter(|&due| due > now).map(|due| due - now)
+    }
 }
 
 static SHARED_SIZED_LOADER: OnceLock<Arc<SizedLoader>> = OnceLock::new();
@@ -232,7 +269,8 @@ impl SizedLoader {
                 let (rx, entries) = (rx.clone(), entries.clone());
                 let _ = std::thread::Builder::new().name(format!("picture-decode-{i}")).spawn(move || worker(&rx, &entries));
             }
-            Arc::new(SizedLoader { entries, jobs: Mutex::new(tx), meter: Default::default(), swept: Mutex::new(Instant::now()) })
+            Arc::new(SizedLoader { entries, jobs: Mutex::new(tx), meter: Default::default(),
+                swept: Mutex::new(Instant::now()), source_retry: Default::default() })
         }))
     }
 
@@ -244,7 +282,7 @@ impl SizedLoader {
     /// and enforce bounded LRU / failed-entry caps.
     fn sweep(&self) {
         let mut swept = self.swept.lock().unwrap();
-        if swept.elapsed() < Duration::from_secs(5) {
+        if swept.elapsed() < DEMAND_SWEEP {
             return;
         }
         let now = Instant::now();
@@ -272,13 +310,20 @@ fn worker(rx: &Mutex<Receiver<Job>>, entries: &Mutex<HashMap<String, Entry>>) {
         });
         let mut map = entries.lock().unwrap();
         // Forgotten meanwhile (another page): don't keep it.
-        if let Some(Entry::Pending { job: active, waiters }) = map.get_mut(&job.uri)
+        if let Some(Entry::Pending { job: active, waiters, last_demand }) = map.get_mut(&job.uri)
             && Arc::ptr_eq(active, &request) {
+            if last_demand.elapsed() >= IDLE_PENDING {
+                map.remove(&job.uri);
+                continue;
+            }
             let waiters = std::mem::take(waiters);
             let now = Instant::now();
             let keep = job.uri.clone();
             map.insert(job.uri, match result {
-                Ok(image) => Entry::Ready(Arc::new(image), now),
+                Ok(image) if rgba_ready_bytes(&image) <= MAX_READY_BYTES
+                    && image.size.iter().all(|&side| side <= MAX_READY_SIDE as usize) =>
+                    Entry::Ready(Arc::new(image), now),
+                Ok(_) => Entry::Failed("image exceeds Ready budget".into(), now),
                 Err(e) => Entry::Failed(e, now),
             });
             evict_sized_entries(&mut map, Some(&keep), now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
@@ -421,15 +466,38 @@ fn decode_with(
     reader.limits(image_limits());
     let img = reader.decode().map_err(|e| e.to_string())?;
     let (iw, ih) = (img.width().max(1), img.height().max(1));
-    let (sx, sy) = (w as f32 / iw as f32, h as f32 / ih as f32);
-    let scale = if cover { sx.max(sy) } else { sx.min(sy) };
+    let (nw, nh) = ready_dimensions(iw, ih, w, h, cover);
     let rgba = img.into_rgba8();
-    if scale < 0.9 {
-        let (nw, nh) = (((iw as f32 * scale).ceil() as u32).max(1), ((ih as f32 * scale).ceil() as u32).max(1));
+    if (nw, nh) != (iw, ih) {
         let resized = resize_rgba(rgba.as_raw(), iw, ih, nw, nh, resizer);
         return Ok(ColorImage::from_rgba_unmultiplied([nw as usize, nh as usize], &resized));
     }
-    Ok(ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw()))
+    Ok(ColorImage::from_rgba_unmultiplied([nw as usize, nh as usize], rgba.as_raw()))
+}
+
+fn ready_dimensions(iw: u32, ih: u32, w: u32, h: u32, cover: bool) -> (u32, u32) {
+    let (sx, sy) = (f64::from(w) / f64::from(iw), f64::from(h) / f64::from(ih));
+    let scale = if cover { sx.max(sy) } else { sx.min(sy) };
+    let requested = if scale < 0.9 {
+        (((f64::from(iw) * scale).ceil() as u32).max(1),
+         ((f64::from(ih) * scale).ceil() as u32).max(1))
+    } else {
+        (iw, ih)
+    };
+    let pixels = u64::from(requested.0) * u64::from(requested.1);
+    let cap = (MAX_READY_BYTES / 4) as u64;
+    if pixels <= cap && requested.0.max(requested.1) <= MAX_READY_SIDE {
+        return requested;
+    }
+    // A cover of a very wide source can otherwise exceed the byte budget
+    // or the native host's upload side even at a small requested size.
+    let shrink = (cap as f64 / pixels as f64).sqrt()
+        .min(f64::from(MAX_READY_SIDE) / f64::from(requested.0.max(requested.1)))
+        .min(1.0);
+    let nw = ((f64::from(requested.0) * shrink).floor() as u32).max(1);
+    let nh = ((f64::from(requested.1) * shrink).floor() as u32).max(1)
+        .min(((cap / u64::from(nw)).max(1)) as u32);
+    (nw, nh)
 }
 
 fn blur_quarter_scale(image: &ColorImage, radius: usize, resizer: &mut fast_image_resize::Resizer) -> Vec<u8> {
@@ -526,7 +594,8 @@ impl ImageLoader for SizedLoader {
                     ctx.request_repaint_after(Duration::from_millis(33));
                     return Ok(ImagePoll::Pending { size: None });
                 }
-                Some(Entry::Pending { waiters, .. }) => {
+                Some(Entry::Pending { waiters, last_demand, .. }) => {
+                    *last_demand = now;
                     push_unique_waiter(waiters, ctx);
                     return Ok(ImagePoll::Pending { size: None });
                 }
@@ -545,8 +614,12 @@ impl ImageLoader for SizedLoader {
             if expired_failed {
                 map.remove(uri);
             }
+            if let Some(remaining) = self.source_retry.lock().unwrap().remaining(url, now) {
+                ctx.request_repaint_after(remaining);
+                return Ok(ImagePoll::Pending { size: None });
+            }
             let Some(reservation) = Reservation::acquire(&self.meter, 0) else {
-                ctx.request_repaint_after(Duration::from_millis(33));
+                ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, now));
                 return Ok(ImagePoll::Pending { size: None });
             };
             // Install a generation *before* calling another loader: it may yield while
@@ -574,7 +647,7 @@ impl ImageLoader for SizedLoader {
             Ok(BytesPoll::Ready { bytes, .. }) => {
                 let Some(estimate) = estimate else {
                     drop(map);
-                    ctx.request_repaint_after(Duration::from_millis(33));
+                    ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, Instant::now()));
                     return Ok(ImagePoll::Pending { size: None });
                 };
                 let cost = match estimate {
@@ -589,13 +662,15 @@ impl ImageLoader for SizedLoader {
                 };
                 if !reservation.grow_to(cost) {
                     drop(map);
-                    ctx.request_repaint_after(Duration::from_millis(33));
+                    ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, Instant::now()));
                     return Ok(ImagePoll::Pending { size: None });
                 }
                 let is_anim = is_animated_image(&bytes);
                 let request = Arc::new(DecodeRequest { _reservation: reservation, bytes, cover, blur, w, h });
                 let job = Job { uri: uri.to_owned(), request: Arc::downgrade(&request), ctx: ctx.clone() };
-                map.insert(uri.to_owned(), Entry::Pending { job: request, waiters: Vec::new() });
+                map.insert(uri.to_owned(), Entry::Pending {
+                    job: request, waiters: Vec::new(), last_demand: Instant::now(),
+                });
                 match self.jobs.lock().unwrap().try_send(job) {
                     Ok(()) => {
                         drop(map);
@@ -609,10 +684,10 @@ impl ImageLoader for SizedLoader {
                         }
                     }
                     Err(TrySendError::Full(_)) => {
-                        // Leave retryable on the next frame instead of piling up memory.
+                        // One source has one earliest retry, even across different fit sizes.
                         map.remove(uri);
                         drop(map);
-                        ctx.request_repaint_after(Duration::from_millis(33));
+                        ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, Instant::now()));
                     }
                     Err(TrySendError::Disconnected(_)) => {
                         let now = Instant::now();
@@ -622,7 +697,10 @@ impl ImageLoader for SizedLoader {
                 }
                 Ok(ImagePoll::Pending { size: None })
             }
-            Ok(BytesPoll::Pending { size }) => Ok(ImagePoll::Pending { size }),
+            Ok(BytesPoll::Pending { size }) => {
+                ctx.request_repaint_after(self.source_retry.lock().unwrap().defer(url, Instant::now()));
+                Ok(ImagePoll::Pending { size })
+            },
             Err(e) => Err(e),
         }
     }
@@ -637,6 +715,7 @@ impl ImageLoader for SizedLoader {
 
     fn forget_all(&self) {
         self.entries.lock().unwrap().clear();
+        *self.source_retry.lock().unwrap() = SourceRetry::default();
     }
 
     fn byte_size(&self) -> usize {
@@ -657,6 +736,57 @@ mod tests {
         let mut out = std::io::Cursor::new(Vec::new());
         img.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn ui_w14_wide_ready_cover_is_bounded_and_nearly_preserves_aspect() {
+        for (iw, ih) in [(26_000, 384), (384, 26_000)] {
+            let (w, h) = ready_dimensions(iw, ih, 512, 512, true);
+            assert!(u64::from(w) * u64::from(h) * 4 <= MAX_READY_BYTES as u64);
+            assert!(w.max(h) <= MAX_READY_SIDE);
+            assert!(w < iw && h < ih);
+            assert!(((w as f64 / h as f64) / (iw as f64 / ih as f64) - 1.0).abs() < 0.01);
+        }
+        assert_eq!(ready_dimensions(600, 900, 200, 300, true), (200, 300));
+    }
+
+    #[test]
+    fn ui_w14_current_ready_image_is_not_exempt_from_single_entry_cap() {
+        let now = Instant::now();
+        let bitmap = Arc::new(ColorImage::filled([8, 8], egui::Color32::BLACK));
+        let mut entries = HashMap::from([("retained".into(), Entry::Ready(bitmap, now))]);
+        evict_sized_entries(&mut entries, Some("retained"), now, 128, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn ui_w14_leaving_page_releases_idle_decode_reservation() {
+        let at = Instant::now();
+        let meter = Arc::new(Mutex::new(LimitsUsed::default()));
+        let request = Arc::new(DecodeRequest {
+            _reservation: Reservation::acquire(&meter, 16).unwrap(),
+            bytes: egui::load::Bytes::Static(&[]), cover: false, blur: Blur::None, w: 1, h: 1,
+        });
+        let queued = Arc::downgrade(&request);
+        let mut entries = HashMap::from([("old".into(), Entry::Pending {
+            job: request, waiters: Vec::new(), last_demand: at,
+        })]);
+        evict_sized_entries(&mut entries, None, at + IDLE_PENDING, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
+        assert!(queued.upgrade().is_none());
+        assert!(entries.is_empty());
+        assert_eq!(meter.lock().unwrap().jobs, 0);
+    }
+
+    #[test]
+    fn ui_w14_retry_same_source_gate_with_120hz_polls() {
+        let now = Instant::now();
+        let mut retry = SourceRetry::default();
+        assert_eq!(retry.defer("asset", now), SOURCE_RETRY);
+        for frame in 1..12 {
+            assert!(retry.remaining("asset", now + Duration::from_micros(frame * 8_333)).is_some());
+        }
+        assert_eq!(retry.remaining("asset", now + SOURCE_RETRY), None);
+        assert_eq!(retry.remaining("different asset", now), None);
     }
 
     #[test]
@@ -778,10 +908,11 @@ mod tests {
             bytes: egui::load::Bytes::Static(&[]), cover: false, blur: Blur::None, w:1, h:1 });
         let map = HashMap::from([
             ("ready".to_owned(), Entry::Ready(Arc::clone(&decoded), at)),
-            ("pending".to_owned(), Entry::Pending { job: request, waiters: Vec::new() }),
+            ("pending".to_owned(), Entry::Pending { job: request, waiters: Vec::new(), last_demand: at }),
             ("failed".to_owned(), Entry::Failed("fixture".into(), at)),
         ]);
         let loader = SizedLoader {
+            source_retry: Default::default(),
             entries: Arc::new(Mutex::new(map)), jobs: Mutex::new(tx), meter, swept: Mutex::new(at),
         };
         let owners = Arc::strong_count(&decoded);

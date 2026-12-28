@@ -9,13 +9,17 @@ use model::{DownloadStatus, SteamId};
 use client::download::held::CancelTarget as Target;
 
 fn active_target(id: AppId, worker: Option<(AppId, u64)>, status: Option<&DownloadStatus>) -> Option<Target> {
-    let d = status.filter(|d| d.app_id == id && !d.verifying() && held_ui::active_controls(d, worker))?;
-    Some(Target::Active { job: worker?.1, paused: d.paused })
+    let (worker_app, job) = worker?;
+    if id == 0 || worker_app != id || job == 0 { return None; }
+    let d = status.filter(|d| d.app_id == id && d.error.is_none() && !d.verifying()
+        && held_ui::active_controls(d, worker))?;
+    Some(Target::Active { job, paused: d.paused })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Review {
     owner: SteamId,
+    login_epoch: u64,
     id: AppId,
     target: Target,
     online: bool,
@@ -25,11 +29,14 @@ pub(crate) struct Review {
 
 impl Review {
     fn current(state: &client::State, id: AppId, input: Option<&Input>) -> Option<Self> {
-        if state.steam_id == 0 || state.phase != client::state::Phase::LoggedIn || state.download_held(id) {
+        if id == 0 || state.steam_id == 0 || state.account == "demo"
+            || state.phase != client::state::Phase::LoggedIn || state.download_held(id)
+        {
             return None;
         }
         Some(Self {
             owner: state.steam_id,
+            login_epoch: state.launch_epoch,
             id,
             target: if state.download_queue.contains(&id) {
                 if held_ui::worker_active(state, id) { return None; }
@@ -50,9 +57,13 @@ impl Review {
         self.expired |= match event {
             Event::DownloadQueue(_) => matches!(self.target, Target::Queued { .. }),
             Event::DownloadFinished { app_id, .. } => *app_id == self.id,
+            Event::HeldDownloads { owner, state } if *owner == self.owner => match self.target {
+                Target::Active { job, .. } => state.worker() != Some((self.id, job)),
+                Target::Queued { .. } => state.queued_target() != Some(self.target),
+            },
             Event::Link(link) => (*link == client::Link::Online) != self.online,
             Event::LoggedIn { .. } | Event::LoggedOut { .. } | Event::ConnectionError { .. }
-                | Event::LoginFailed(_) => true,
+                | Event::LoginFailed(_) | Event::LoginCancelled => true,
             _ => false,
         };
     }
@@ -413,7 +424,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, review:
     let status = f.app.state.downloads.get(&review.id);
     let state = transfer_state_for_app(&f.app.state, review.id, review.target, status);
 
-    let key = Id::unique(("bp-download-review", review.owner, review.id, bp.page_since.to_bits()));
+    let key = Id::unique(("bp-download-review", review.owner, review.login_epoch, review.id, bp.page_since.to_bits()));
     let back = key.with("back");
     let accept = key.with("accept");
     bp.preferred = Some(back);
@@ -881,6 +892,10 @@ mod tests {
         d.paused = true;
         assert_ne!(active_target(17, worker, Some(&d)), active);
         assert_eq!(active_target(17, None, Some(&d)), None);
+        assert_eq!(active_target(17, Some((17, 0)), Some(&d)), None);
+        d.error = Some("late failure".into());
+        assert_eq!(active_target(17, worker, Some(&d)), None);
+        d.error = None;
         for phase in [Phase::Verifying, Phase::Finishing, Phase::Done, Phase::Failed, Phase::Queued] {
             d.phase = phase;
             assert_eq!(active_target(17, worker, Some(&d)), None);
@@ -902,7 +917,7 @@ mod tests {
         use crate::odin_resume::Action;
         let (input, change) = Input::test_pair();
         let target = Target::Queued { revision: 91 };
-        let review = Review { owner: 9, id: 17, target, online: true, stamp: Some(input.stamp()), expired: false };
+        let review = Review { owner: 9, login_epoch: 1, id: 17, target, online: true, stamp: Some(input.stamp()), expired: false };
         let mut sent = Vec::new();
         let mut enqueue = |cmd| sent.push(cmd);
         let mut disconnected = review;

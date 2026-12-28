@@ -1068,6 +1068,7 @@ mod w44_held_entry_tests {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn download_action(command: &Command) -> bool {
     matches!(command, Command::Install(_) | Command::AutoInstall(_)
+        | Command::SubmitFrozenDlc(_) | Command::CancelFrozenDlc { .. }
         | Command::PauseDownload { .. } | Command::ResumeDownload { .. }
         | Command::CancelDownload { .. } | Command::CancelReviewedDownload { .. } | Command::ReorderDownloads(_)
         | Command::CancelMove { .. } | Command::CancelVerify { .. }
@@ -1427,7 +1428,7 @@ impl Queued {
             Command::CloudPreferences { account, enabled, disabled, steam_root } =>
                 inbox.issue_at(Some(*account), *enabled, disabled, steam_root.as_deref()),
             Command::CloudSettings { disabled, steam_root } => inbox.issue_at(None, true, disabled, steam_root.as_deref()),
-            Command::CloudSync { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. }
+            Command::CloudSync { .. } | Command::CloudDelete { .. } | Command::ReviewCloudChoice { .. } | Command::PlayWithoutCloudChoice { .. }
             | Command::Launch { .. } | Command::LaunchWithoutCloud { .. } => inbox.revision(),
             _ => 0,
         };
@@ -1436,7 +1437,7 @@ impl Queued {
             crate::download::held::ticket()
         } else if matches!(command,
             Command::Launch { .. } | Command::LaunchWithoutCloud { .. } | Command::CloudSync { then_launch: Some(_), .. }
-                | Command::ReviewCloudChoice { then_launch: Some(_), .. }
+                | Command::ReviewCloudChoice { then_launch: Some(_), .. } | Command::PlayWithoutCloudChoice { .. }
             | Command::CancelLaunch { .. } | Command::AbortPendingLaunch(_) | Command::StopGame { .. }
         ) { odin_stop::order() } else { 0 };
         #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
@@ -3737,6 +3738,34 @@ fn next_launch_epoch() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Frozen job remains in this session only, never restored as an ordinary Install.
+struct ActiveFrozenDlc {
+    plan: std::sync::Arc<crate::download::FrozenDlcPlan>,
+    live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    expires: std::time::Instant,
+    receipt: Option<bool>,
+}
+impl ActiveFrozenDlc {
+    fn can_accept(&self, proof: &crate::download::FrozenDlcReady, owner: SteamId, epoch: u64,
+        active: Option<&(AppId, std::sync::Arc<depot::Progress>)>,
+        now: std::time::Instant) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.receipt.is_none() && std::sync::Arc::ptr_eq(&self.plan, &proof.plan)
+            && self.live.load(Acquire) && now < self.expires
+            && proof.plan.matches_scope(owner, epoch) && proof.plan.matches_target(&proof.resolved)
+            && active.is_some_and(|(id,p)| *id == self.plan.app_id
+                && std::sync::Arc::ptr_eq(p, &proof.progress)
+                && !p.cancel.load(Acquire) && !p.ended.load(Acquire))
+    }
+
+    fn report(&mut self, accepted: bool, sink: &Sink) {
+        if self.receipt.is_some() { return; }
+        self.receipt = Some(accepted);
+        sink(Event::DlcPlanReceipt { owner: self.plan.owner, login_epoch: self.plan.login_epoch,
+            app_id: self.plan.app_id, ticket: self.plan.ticket, accepted });
+    }
+}
+
 struct Online {
     launch_epoch: u64,
     other_device_playing: Option<(bool, std::time::Instant)>,
@@ -3790,6 +3819,8 @@ struct Online {
     /// Install folders of games we started (for the upload after they close).
     launched_dirs: HashMap<AppId, std::path::PathBuf>,
     queue: std::collections::VecDeque<crate::download::InstallRequest>,
+    frozen_dlc_seen: HashSet<(u64, u64)>,
+    frozen_dlc_active: Option<ActiveFrozenDlc>,
     active: Option<(AppId, std::sync::Arc<depot::Progress>)>,
     throttle: crate::download::WorkerThrottle,
     download_games: HashSet<AppId>,
@@ -3847,6 +3878,8 @@ struct Online {
     /// Each running game's token on that pipe.
     launch_tokens: HashMap<AppId, String>,
     launch_layouts: HashMap<AppId, std::sync::Arc<tokio::sync::Mutex<crate::input_config::LaunchLayout>>>,
+    // One actor-owned lifetime for the actual spawned instance, never AppID alone.
+    layout_authority: HashMap<AppId, (u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Games we read non-Xbox controllers for (see pads.rs).
     pad_users: HashSet<AppId>,
     /// Games backed by OS virtual Xbox 360 pads (`app_id -> include_xbox`).
@@ -6064,6 +6097,8 @@ async fn online(
         cloud_turn: 0,
         launched_dirs: HashMap::new(),
         queue: Default::default(),
+        frozen_dlc_seen: HashSet::new(),
+        frozen_dlc_active: None,
         active_req: None,
         throttle: Default::default(),
         download_games: Default::default(),
@@ -6111,6 +6146,7 @@ async fn online(
         },
         launch_tokens: HashMap::new(),
         launch_layouts: HashMap::new(),
+        layout_authority: HashMap::new(),
         pad_users: HashSet::new(),
         vpad_users: HashMap::new(),
         official: HashMap::new(),
@@ -6142,6 +6178,7 @@ async fn online(
         from_offline: false,
     };
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<(AppId, Result<String, crate::download::Failure>)>();
+    let (dlc_ready_tx, mut dlc_ready_rx) = mpsc::unbounded_channel::<crate::download::FrozenDlcReady>();
     let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<CatalogReceipt>();
     let (catalog_retry_tx, mut catalog_retry_rx) = mpsc::unbounded_channel::<(SteamId, u64, CatalogKey)>();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
@@ -6239,7 +6276,12 @@ async fn online(
     // get Steam's own.
     macro_rules! launch_now {
         ($app_id:expr, $install_dir:expr, $args:expr) => {{
+            launch_now!($app_id, $install_dir, $args, None::<CloudGuard>)
+        }};
+        ($app_id:expr, $install_dir:expr, $args:expr, $preadmitted:expr) => {{
             let (app_id, install_dir, args): (AppId, std::path::PathBuf, crate::LaunchArgs) = ($app_id, $install_dir, $args);
+            let preadmitted: Option<CloudGuard> = $preadmitted;
+            let held_pause = preadmitted.is_some();
             if st.prefix_setups.running(app_id) {
                 continue;
             }
@@ -6255,11 +6297,14 @@ async fn online(
                     st.launch_failed(app_id, crate::LaunchPhase::Spawn, e, sink);
                     continue;
                 }
-                let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
-                    st.launch_failed(app_id, crate::LaunchPhase::Spawn, "Steam Cloud is already syncing this game.".into(), sink);
-                    continue;
-                };
-                Some(guard)
+                if let Some(guard) = preadmitted { Some(guard) }
+                else {
+                    let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
+                        st.launch_failed(app_id, crate::LaunchPhase::Spawn, "Steam Cloud is already syncing this game.".into(), sink);
+                        continue;
+                    };
+                    Some(guard)
+                }
             } else { None };
             let app = st.apps.get(&app_id);
             let mode = match app.map(|app| st.game_launch_mode(app, &install_dir, &args)).transpose() {
@@ -6297,7 +6342,7 @@ async fn online(
             // An invalid launch cannot change any local saves. Preserve
             // earlier pending work until this request passes validation.
             if let Some(_guard) = local_only_guard {
-                if st.apps.get(&app_id).is_some_and(|a| a.cloud.is_some()) && offline::hold_cloud_pending(st.me, app_id).is_err() {
+                if !held_pause && st.apps.get(&app_id).is_some_and(|a| a.cloud.is_some()) && offline::hold_cloud_pending(st.me, app_id).is_err() {
                     st.launch_failed(app_id, crate::LaunchPhase::Spawn, "Could not pause an earlier Steam Cloud upload.".into(), sink);
                     continue;
                 }
@@ -6965,6 +7010,12 @@ async fn online(
                     let _ = st.launch(app_id, &request.dir, &request.args, sink, &exit_tx, Some((&request.reason, request.by_preference))).await;
                 }
                 Some(Command::LaunchWithoutCloud { app_id, install_dir, args }) => {
+                    // Legacy local-only routes must not consume a held cloud
+                    // review by AppID. A pending review needs its own exact ticket.
+                    if st.cloud_review_origins.get(&app_id).is_some_and(|(_, scope, _, _)| scope.is_some()) {
+                        sink(Event::StoreError("This held cloud review requires a new explicit review action.".into()));
+                        continue;
+                    }
                     st.cloud_turn += 1;
                     st.launch_receipt(app_id, crate::LaunchPhase::Prepare, crate::LaunchOutcome::Begun, sink);
                     if args.skip_cloud_upload && !st.auto_cloud.same_revision(cloud_revision) {
@@ -6994,6 +7045,74 @@ async fn online(
                     } else {
                         sink(Event::CloudHoldCancelRejected { scope, reason: "The held launch changed or can no longer be cancelled.".into() });
                     }
+                }
+                Some(Command::PlayWithoutCloudChoice { ticket, install_dir }) => {
+                    let app_id = ticket.app_id();
+                    let reply = |status| sink(Event::CloudChoiceReceipt { ticket: ticket.clone(), status });
+                    let reject = |why: &str| reply(crate::CloudChoiceStatus::Rejected(why.into()));
+                    let Some(scope) = ticket.origin() else { reject("No held launch to continue."); continue; };
+                    let idle = |s: &Online| !s.cloud_files_busy(app_id)
+                        && !s.verifying.contains_key(&app_id)
+                        && !s.active.as_ref().is_some_and(|(id, _)| *id == app_id);
+                    if store::qa_transfers_active() || !st.auto_cloud.belongs(cloud_revision)
+                        || !st.auto_cloud.current(cloud_revision, app_id)
+                        || !st.accepts_cloud_choice(&ticket, &install_dir, true)
+                        || !idle(&st) || storage_busy(storage, app_id) {
+                        reject("The held launch, account, policy or installed copy changed."); continue;
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if crate::installscript::odin_install::running(app_id) {
+                        reject("Installation is still changing."); continue;
+                    }
+                    let Ok(guard) = cloud_lock(st.me, app_id).try_lock_owned() else {
+                        reject("Steam Cloud is already syncing this game."); continue;
+                    };
+                    if !st.accepts_cloud_choice(&ticket, &install_dir, true)
+                        || !st.auto_cloud.current(cloud_revision, app_id) || !idle(&st)
+                        || storage_busy(storage, app_id) {
+                        reject("The held offer changed before approval."); continue;
+                    }
+                    let Some(args) = st.cloud_review_origins.get(&app_id).and_then(|(_, _, _, args)| args.clone())
+                        .map(|a| a.without_automatic_cloud()) else {
+                        reject("The original held launch is unavailable."); continue;
+                    };
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if args.check_selected_copy(app_id, &install_dir).is_err() {
+                        reject("Installed copy changed. Review the request again."); continue;
+                    }
+                    if launch::safe_connect_args(&args.connect).is_err()
+                        || !st.apps.contains_key(&app_id)
+                        || st.apps.get(&app_id).is_some_and(|a| !matches!(st.game_launch_mode(a, &install_dir, &args),
+                            Ok(crate::LaunchMode::Aurora | crate::LaunchMode::NoSteam { .. }))) {
+                        reject("The original launch options are unavailable."); continue;
+                    }
+                    // Pause existing local pending upload, never sync/choose a side.
+                    // Reject before erasing the holder if that pause cannot be recorded.
+                    if !ticket.accept() { continue; }
+                    if !ticket.seal_without_io() {
+                        // Signed C18 direct CAS; no sync worker is created on bypass.
+                        ticket.finish();
+                        reject("This held choice is no longer current."); continue;
+                    }
+                    if st.apps.get(&app_id).is_some_and(|a| a.cloud.is_some())
+                        && offline::hold_cloud_pending(st.me, app_id).is_err() {
+                        ticket.finish();
+                        reject("Could not pause an earlier Steam Cloud upload."); continue;
+                    }
+                    // Exact holder consumed once only after all admission checks.
+                    st.cloud_review_origins.remove(&app_id);
+                    st.cloud_reviews.remove(&app_id);
+                    reply(crate::CloudChoiceStatus::Accepted { scope: Some(scope) });
+                    reply(crate::CloudChoiceStatus::Irrevocable);
+                    // This acknowledges admission to continuation, NOT GameStarted.
+                    st.cloud_turn = st.cloud_turn.wrapping_add(1);
+                    st.launch_receipt(app_id, crate::LaunchPhase::Prepare, crate::LaunchOutcome::Begun, sink);
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    preparations.begin(app_id, st.cloud_turn, issued);
+                    sink(Event::GameLaunching { app_id });
+                    reply(crate::CloudChoiceStatus::Completed { continued_launch: true });
+                    ticket.finish();
+                    launch_now!(app_id, install_dir, args, Some(guard));
                 }
                 Some(Command::ReviewCloudChoice { ticket, install_dir, keep_local, keep_cloud, then_launch }) => {
                     let app_id = ticket.app_id();
@@ -7845,7 +7964,7 @@ async fn online(
                 Some(cmd @ Command::HeldDownload { .. }) => {
                     let path = st.downloads_path();
                     let paused = st.held_persisted_pause();
-                    let active_req = st.active_req.as_ref();
+                    let active_req = if st.frozen_dlc_active.is_some() { None } else { st.active_req.as_ref() };
                     let live_owner=st.link==Link::Online && st.me!=0 && st.conn.steam_id()==st.me
                         && st.conn.is_logged_on() && !st.conn.is_closed();
                     let was_confirm = matches!(
@@ -7867,6 +7986,61 @@ async fn online(
                     st.free_tools.active.retain(|id,_|st.manual_requests.contains(id));
                     if pump { st.pump(sink, &dl_tx); }
                     st.publish_held(sink);
+                }
+                Some(Command::CancelFrozenDlc { owner, login_epoch, app_id, ticket }) => {
+                    let pending = st.frozen_dlc_active.as_ref().is_some_and(|r|
+                        r.receipt.is_none() && r.plan.owner == owner && r.plan.login_epoch == login_epoch
+                        && r.plan.app_id == app_id && r.plan.ticket == ticket
+                        && owner == st.me && login_epoch == st.launch_epoch);
+                    if pending { st.revoke_frozen_dlc(sink); }
+                }
+                Some(Command::SubmitFrozenDlc(plan)) => {
+                    let same_login = plan.owner != 0 && plan.owner == st.me
+                        && plan.login_epoch != 0 && plan.login_epoch == st.launch_epoch && plan.ticket != 0;
+                    if same_login && !st.frozen_dlc_seen.insert((plan.login_epoch, plan.ticket)) { continue; }
+                    let current = same_login && plan.matches_scope(st.me, st.launch_epoch)
+                        && st.link == Link::Online && st.conn.steam_id() == st.me
+                        && st.conn.is_logged_on() && !st.conn.is_closed();
+                    let reject = |p: &crate::download::FrozenDlcPlan| sink(Event::DlcPlanReceipt {
+                        owner: p.owner, login_epoch: p.login_epoch, app_id: p.app_id,
+                        ticket: p.ticket, accepted: false });
+                    let id = plan.app_id;
+                    // Reserve actual idle slot only. Never persist a frozen plan as a legacy queue row.
+                    if !current || !st.apps_fresh || store::qa_transfers_active()
+                        || st.active.is_some() || st.active_req.is_some() || !st.queue.is_empty()
+                        || st.frozen_dlc_active.is_some() || st.cloud_files_busy(id)
+                        || storage_busy(storage, id) || st.verifying.contains_key(&id) {
+                        reject(&plan); continue;
+                    }
+                    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                    { reject(&plan); }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        let Some(app) = st.apps.get(&id).cloned() else { reject(&plan); continue; };
+                        let owned = st.apps.keys().copied().collect::<HashSet<_>>();
+                        let mut req = plan.request.clone();
+                        let current_release = st.held.release(&req, Some(&app));
+                        // Do not overwrite an already reviewed old release with current metadata.
+                        let drift = req.target.as_ref().and_then(|target| target.release.as_ref())
+                            .is_some_and(|prior| Some(prior) != current_release.as_ref());
+                        if drift || !st.held.catalog_ready || st.held.has(id) || st.held.has_skip(id)
+                            || req.target.is_none()
+                            || !req.add_dlc.iter().all(|dlc| owned.contains(dlc))
+                            || !req.skip_dlc.iter().chain(&req.add_dlc).all(|dlc|
+                                app.depots.iter().any(|d| d.dlc_app == Some(*dlc)))
+                            || current_release.is_none()
+                            || !st.held.admit_manual(&mut req, Some(&app)) || !st.held.dispatch(&mut req, &app)
+                            || !plan.same_worker_request(&req) {
+                            reject(&plan); continue;
+                        }
+                        let plan = std::sync::Arc::new(plan);
+                        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                        let expires = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                        let worker = crate::download::FrozenDlcWorker { plan: plan.clone(), live: live.clone(),
+                            expires, ready: dlc_ready_tx.clone() };
+                        st.frozen_dlc_active = Some(ActiveFrozenDlc { plan, live, expires, receipt: None });
+                        st.start_tracked_download(req, app, owned, sink, &dl_tx, Some(worker));
+                    }
                 }
                 Some(Command::Install(req)) => {
                     if storage_busy(storage, req.app_id) {
@@ -8279,16 +8453,48 @@ async fn online(
                     if st.held.has_reconnect_wake() { st.publish_held(sink); }
                 }
             }
-            _ = throttle_tick.tick(), if st.active.is_some() => st.refresh_active_throttle(sink),
+            _ = throttle_tick.tick(), if st.active.is_some() => {
+                if st.frozen_dlc_active.as_ref().is_some_and(|r|
+                    r.receipt.is_none() && std::time::Instant::now() >= r.expires) {
+                    st.revoke_frozen_dlc(sink);
+                }
+                st.refresh_active_throttle(sink);
+            },
+            Some(proof) = dlc_ready_rx.recv() => {
+                let current = st.frozen_dlc_active.as_ref().is_some_and(|r|
+                    r.can_accept(&proof, st.me, st.launch_epoch, st.active.as_ref(), std::time::Instant::now())
+                    && st.link == Link::Online && st.conn.steam_id() == st.me
+                    && st.conn.is_logged_on() && !st.conn.is_closed() && st.apps_fresh
+                    && !storage_busy(storage, r.plan.app_id) && !st.verifying.contains_key(&r.plan.app_id)
+                    && st.active_req.as_ref().is_some_and(|req| r.plan.same_worker_request(req)
+                        && st.frozen_dlc_catalog_current(&r.plan, req)));
+                if current {
+                    let delivered = proof.advance.send(true).is_ok();
+                    if let Some(r) = st.frozen_dlc_active.as_mut() { r.report(delivered, sink); }
+                    if !delivered { st.revoke_frozen_dlc(sink); }
+                } else {
+                    let _ = proof.advance.send(false);
+                    if st.frozen_dlc_active.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(&r.plan, &proof.plan)) {
+                        st.revoke_frozen_dlc(sink);
+                    }
+                }
+            }
             Some(()) = flush_rx.recv() => st.flush_cloud(sink),
             Some((app_id, result)) = dl_rx.recv() => {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if !st.active.as_ref().is_some_and(|a| a.0 == app_id) { continue; }
+                let frozen = st.frozen_dlc_active.take();
+                let was_frozen = frozen.is_some();
+                if let Some(mut reviewed) = frozen {
+                    reviewed.live.store(false, std::sync::atomic::Ordering::Release);
+                    reviewed.report(false, sink); // rejected iff never admitted
+                }
                 st.active = None;
                 st.throttle.forget_sleep();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
-                    st.held.complete(app_id, st.active_req.as_ref(), result.as_ref().map(|_| ()));
+                    let persisted = if was_frozen { None } else { st.active_req.as_ref() };
+                    st.held.complete(app_id, persisted, result.as_ref().map(|_| ()));
                 }
                 st.active_req = None;
                 st.auto_paused = false;
@@ -8544,7 +8750,7 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 preparations.finish(app_id);
                 st.stop_flags.remove(&app_id);
-                st.launch_layouts.remove(&app_id);
+                st.retire_layout_launch(app_id);
                 st.official.remove(&app_id);
                 if st.pad_users.remove(&app_id) {
                     crate::pads::stop();
@@ -9220,12 +9426,11 @@ impl Online {
                             let playing_members = a
                                 .playing_members
                                 .iter()
-                                .filter_map(|m| {
-                                    let member = m.member_steamid();
-                                    (member != 0).then_some(model::FamilyPlayingMember {
-                                        member,
-                                        owner: m.owner_steamid(),
-                                    })
+                                // Preserve every reported row, including zero member IDs.
+                                // The reducer must distinguish malformed from genuinely empty.
+                                .map(|m| model::FamilyPlayingMember {
+                                    member: m.member_steamid(),
+                                    owner: m.owner_steamid(),
                                 })
                                 .collect();
                             Some(model::FamilyRunningApp { app_id, playing_members })
@@ -9466,7 +9671,42 @@ impl Online {
         }
     }
 
+    fn frozen_dlc_catalog_current(&self, plan: &crate::download::FrozenDlcPlan,
+        req: &crate::download::InstallRequest) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let Some(app) = self.apps.get(&plan.app_id) else { return false };
+            let Some(target) = req.target.as_ref() else { return false };
+            let owned = self.apps.keys().copied().collect::<HashSet<_>>();
+            let source = plan.depot_manifests.iter().map(|(id,_)|*id).collect::<HashSet<_>>();
+            let resolved = crate::download::pick_depots(app, &owned, req, &source).into_iter()
+                .map(|d| d.manifest(&req.branch).map(|(gid,_)|(d.id,gid))).collect::<Option<Vec<_>>>();
+            self.apps_fresh && self.held.catalog_ready && owned.contains(&plan.app_id)
+                && req.add_dlc.iter().all(|id| owned.contains(id))
+                && target.release.as_ref().is_some_and(|release| self.held.release(req, Some(app)).as_ref() == Some(release))
+                && resolved.is_some_and(|resolved| plan.matches_target(&resolved))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = (plan,req); false }
+    }
+
+    fn revoke_frozen_dlc(&mut self, sink: &Sink) {
+        let Some(review) = self.frozen_dlc_active.as_mut() else { return };
+        // Once publication has irreversibly begun, do not fake rollback.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if let Some((id, p)) = &self.active && *id == review.plan.app_id
+            && !crate::odin_install_finish::cancel_transfer(p) {
+            return;
+        }
+        review.live.store(false, std::sync::atomic::Ordering::Release);
+        review.report(false, sink);
+    }
+
     fn cancel_download(&mut self, app_id: AppId, sink: &Sink) {
+        if self.frozen_dlc_active.as_ref().is_some_and(|r| r.plan.app_id == app_id) {
+            self.revoke_frozen_dlc(sink);
+            return;
+        }
         if self.active.as_ref().is_some_and(|(id, _)| *id == app_id) { self.throttle.forget_sleep(); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some((id, progress)) = &self.active
@@ -9799,10 +10039,17 @@ impl Online {
         };
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         sink(Event::DownloadQueue(self.queue.iter().map(|q| q.app_id).collect()));
+        self.start_tracked_download(req, app, owned, sink, done, None);
+    }
+
+    fn start_tracked_download(&mut self, req: crate::download::InstallRequest,
+        app: OwnedApp, owned: HashSet<AppId>, sink: &Sink,
+        done: &mpsc::UnboundedSender<(AppId, Result<String, crate::download::Failure>)>,
+        frozen: Option<crate::download::FrozenDlcWorker>) {
         let app_id = req.app_id;
         // A consumed manual receipt is tied to this one queued request.
         self.free_tools.forget(app_id);
-        let _manual=self.manual_requests.remove(&app_id);
+        let _manual=self.manual_requests.remove(&app_id) || frozen.is_some();
         self.manual_catalog.cancel(app_id);
         self.active_req = Some(req.clone());
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9874,7 +10121,7 @@ impl Online {
         });
         tokio::spawn(async move {
             let ended = progress.clone();
-            let task = crate::download::run_tracked(conn_rx, app, owned, req, cell, host, me, progress);
+            let task = crate::download::run_tracked_frozen(conn_rx, app, owned, req, cell, host, me, progress, frozen);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let result = {
                 tokio::pin!(task);
@@ -9953,7 +10200,8 @@ impl Online {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn persist_held(&self) -> std::io::Result<()> {
-        let bytes = self.held.encode(self.active_req.as_ref(), self.held_persisted_pause(), &self.queue)?;
+        let legacy_active = if self.frozen_dlc_active.is_some() { None } else { self.active_req.as_ref() };
+        let bytes = self.held.encode(legacy_active, self.held_persisted_pause(), &self.queue)?;
         store::write_transfer(&self.downloads_path(), &bytes)
     }
 
@@ -11146,6 +11394,10 @@ impl Online {
                         }
                         self.launch_tokens.insert(app_id, token.clone());
                         if input_decision.enabled {
+                            self.retire_layout_launch(app_id);
+                            static NEXT_LAYOUT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                            let instance = NEXT_LAYOUT_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            self.layout_authority.insert(app_id, (instance, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))));
                             self.launch_layouts.insert(app_id, Default::default());
                         }
                         sink(Event::ControllerLayoutRoute { app_id, enabled: input_decision.enabled });
@@ -11671,10 +11923,17 @@ impl Online {
                     .unwrap_or_default();
                 let dir = self.launched_dirs.get(&app_id).cloned().unwrap_or_default();
                 let online = self.link == Link::Online;
+                let epoch = self.launch_epoch;
+                let Some((instance, live)) = self.layout_authority.get(&app_id).map(|(id, live)| (*id, live.clone())) else {
+                    let _ = reply.send(Reply::InputConfig { bindings: String::new(), source: String::new() });
+                    return;
+                };
                 tokio::spawn(async move {
                     let mut cache = cache.lock().await;
+                    let current = || live.load(std::sync::atomic::Ordering::Acquire);
                     let (mut generation, mut choice) = crate::input_config::selection(app_id);
                     loop {
+                        if !current() { cache.retire_action_foreground(); return; }
                         if cache.current.as_ref().is_some_and(|(current, _)| *current == generation) {
                             break;
                         }
@@ -11688,6 +11947,11 @@ impl Online {
                         }
                         (generation, choice) = latest;
                     }
+                    if !current() { cache.retire_action_foreground(); return; }
+                    // Bind the resolved document to the exact live spawn and login.
+                    // This is staging only. No Focus proof in an IPC layout request.
+                    cache.bind_action_launch(me, epoch, app_id, &token, instance);
+                    if !current() { cache.retire_action_foreground(); return; }
                     let (revision, layout) = cache.current.as_ref().unwrap();
                     let response = match req {
                         Request::InputConfig => Reply::InputConfig { bindings: layout.text.clone(), source: layout.source.clone() },
@@ -11706,6 +11970,7 @@ impl Online {
                     if cache.acknowledged != Some(revision) {
                         _sink(Event::ControllerLayoutApplied { app_id, source: layout.source.clone() });
                         cache.acknowledged = Some(revision);
+                        cache.acknowledge_action_layout(revision); // Transport acknowledgment only.
                     }
                     let _ = reply.send(Reply::Ok);
                 }
@@ -12214,10 +12479,25 @@ impl Online {
         }
     }
 
+    fn retire_layout_launch(&mut self, app: AppId) {
+        if let Some((_, live)) = self.layout_authority.remove(&app) {
+            live.store(false, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cache) = self.launch_layouts.remove(&app) {
+            if let Ok(cache) = cache.try_lock() { cache.retire_action_foreground(); }
+            // An async resolver still holding the lock sees the retired flag
+            // before/after binding and cannot publish a current action set.
+        }
+    }
+
     /// Stop using the connection: it dropped, or the player chose "Go offline".
     /// Games keep running; their time from now on is kept here.
     fn drop_connection(&mut self, sink: &Sink, next_link: Link) -> (mpsc::UnboundedSender<Packet>, net::connection::Events) {
         let offline_mode = next_link == Link::Offline;
+        self.revoke_frozen_dlc(sink);
+        for app in self.layout_authority.keys().copied().collect::<Vec<_>>() {
+            self.retire_layout_launch(app);
+        }
         self.voice.retire();
         self.active_groups.retire();
         self.web = Default::default();
@@ -12574,8 +12854,12 @@ impl Online {
     }
 
     fn cancel_cloud(&self, app_id: AppId, turn: Option<u64>, sink: &Sink) {
+        self.cancel_cloud_with_reason(app_id, turn, "Steam Cloud sync was interrupted.", sink);
+    }
+
+    fn cancel_cloud_with_reason(&self, app_id: AppId, turn: Option<u64>, reason: &str, sink: &Sink) {
         let report = model::CloudReport {
-            app_id, finished: unix_now(), errors: vec![(String::new(), "Steam Cloud sync was interrupted.".into())], ..Default::default()
+            app_id, finished: unix_now(), errors: vec![(String::new(), reason.into())], ..Default::default()
         };
         sink(Event::CloudReport { report, held_launch: None });
         self.cloud_launch_failed(app_id, turn, sink);
@@ -12612,12 +12896,13 @@ impl Online {
         let accepted = self.cloud_choices.remove(&app_id);
         let turn = self.cloud_active.remove(&app_id)?;
         if !permit.valid() {
+            let reason = permit.interruption_issue().interruption_reason();
             if let Some((ticket, _)) = accepted {
                 if !ticket.revoked() { sink(Event::CloudChoiceReceipt { ticket: ticket.clone(),
-                    status: crate::CloudChoiceStatus::Failed("Cloud policy changed; continuation was stopped.".into()) }); }
+                    status: crate::CloudChoiceStatus::Failed(reason.into()) }); }
                 ticket.finish();
             }
-            self.cancel_cloud(app_id, turn, sink);
+            self.cancel_cloud_with_reason(app_id, turn, reason, sink);
             return None;
         }
         let cancelled = choice.as_ref().is_some_and(|ticket| ticket.revoked());
@@ -13436,5 +13721,56 @@ mod workshop_query_tests {
         let (by_id, _) = filter_subscribed_workshop_entries(entries, 42, "202");
         assert_eq!(by_id.len(), 1);
         assert_eq!(by_id[0].id, 202);
+    }
+}
+
+
+#[cfg(test)]
+mod w15_frozen_dlc_admission_tests {
+    use super::*;
+    use crate::download::{FrozenDlcPlan, FrozenDlcReady, InstallRequest};
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::time::{Duration,Instant};
+
+    fn plan() -> Arc<FrozenDlcPlan> {
+        let root = if cfg!(windows) { "C:/fixture" } else { "/fixture" };
+        Arc::new(FrozenDlcPlan { owner:7, login_epoch:9, app_id:42, ticket:10,
+            request: InstallRequest { app_id:42, library:root.into(), steam_root:root.into(),
+                #[cfg(all(target_os="linux",target_arch="aarch64"))] target:None,
+                branch:"public".into(), language:"english".into(), platform:"linux".into(),
+                skip_dlc:vec![43], add_dlc:vec![44] },
+            installed_build:22, depot_manifests:vec![(5,20)], target_manifests:vec![(5,21),(6,31)] })
+    }
+    #[test]
+    fn exact_worker_and_decoded_target_only_and_terminal_once() {
+        let plan = plan();
+        let progress = Arc::new(depot::Progress::default());
+        let active = (42,progress.clone());
+        let now=Instant::now();
+        let mut actor=ActiveFrozenDlc {plan:plan.clone(), live:Arc::new(AtomicBool::new(true)),
+            expires:now+Duration::from_secs(2),receipt:None};
+        let proof = |p:Arc<FrozenDlcPlan>, progress:Arc<depot::Progress>, resolved| {
+            let (advance,_reply)=tokio::sync::oneshot::channel();
+            FrozenDlcReady {plan:p,progress,resolved,advance}
+        };
+        let valid=proof(plan.clone(),progress.clone(),vec![(6,31),(5,21)]);
+        assert!(actor.can_accept(&valid,7,9,Some(&active),now));
+        assert!(!actor.can_accept(&valid,8,9,Some(&active),now));
+        assert!(!actor.can_accept(&valid,7,10,Some(&active),now));
+        assert!(!actor.can_accept(&valid,7,9,None,now));
+        assert!(!actor.can_accept(&valid,7,9,Some(&active),actor.expires));
+        assert!(!actor.can_accept(&proof(Arc::new((*plan).clone()),progress.clone(),vec![(5,21),(6,31)]),7,9,Some(&active),now));
+        assert!(!actor.can_accept(&proof(plan.clone(),Arc::new(depot::Progress::default()),vec![(5,21),(6,31)]),7,9,Some(&active),now));
+        assert!(!actor.can_accept(&proof(plan.clone(),progress.clone(),vec![(5,20)]),7,9,Some(&active),now));
+        progress.cancel.store(true,Ordering::Release);
+        assert!(!actor.can_accept(&valid,7,9,Some(&active),now));
+        progress.cancel.store(false,Ordering::Release);
+        actor.live.store(false,Ordering::Release);
+        assert!(!actor.can_accept(&valid,7,9,Some(&active),now));
+        let (tx,rx)=std::sync::mpsc::channel();
+        let sink:Sink=Arc::new(move|event|{let _=tx.send(event);});
+        actor.report(false,&sink); actor.report(true,&sink);
+        assert!(matches!(rx.try_recv(),Ok(Event::DlcPlanReceipt{owner:7,login_epoch:9,app_id:42,ticket:10,accepted:false})));
+        assert!(rx.try_recv().is_err());
     }
 }

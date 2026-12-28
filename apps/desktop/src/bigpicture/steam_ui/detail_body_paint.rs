@@ -605,6 +605,22 @@ pub(super) fn paint_detail_family_evidence(p: &Painter, row: Rect, source: &str,
 
 /// Official SteamOS Detail Activity date/section header (`scrolled1` Node 207:
 /// `14px` `#8b929a` label with a subtle bottom hairline).
+/// Paint only the authoritative copy source and app-specific evidence supplied
+/// by Detail. No geometry or label may manufacture a free copy.
+pub(super) fn paint_detail_family_evidence(
+    p: &Painter, rect: Rect, source: &str, occupancy: &str, s: f32,
+) {
+    if !rect.is_positive() { return; }
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let font = w::font(16.0 * s);
+    let occupancy_width = paint::text_width(&p, occupancy, font.clone()).min(rect.width() * 0.52);
+    let gap = (18.0 * s).min(rect.width() * 0.10);
+    let text_width = (rect.width() - occupancy_width - gap).max(0.0);
+    let ink = Color32::from_rgb(137, 149, 154);
+    paint::line(&p, rect.left_center(), Align2::LEFT_CENTER, source, font.clone(), ink, text_width);
+    paint::line(&p, rect.right_center(), Align2::RIGHT_CENTER, occupancy, font, ink, occupancy_width);
+}
+
 pub(super) fn paint_detail_activity_date_header(p: &Painter, rect: Rect, label: &str, s: f32) {
     if label.is_empty() || !primitives::rect_is_finite(rect) || !rect.is_positive() {
         return;

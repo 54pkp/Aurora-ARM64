@@ -119,6 +119,7 @@ fn account_event(event: &Event) -> bool {
             | FamilyRunningApps { .. }
             | FamilyAction(_)
             | PreferredCopyChanged { .. }
+            | DlcPlanReceipt { .. }
             // Visibility, votes, feeds and mutation receipts belong to this viewer.
             | Hub(_)
             | Profile(_)
@@ -533,8 +534,14 @@ fn detached_family_workers_cannot_publish_after_reconnect() {
     worker(Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: Vec::new() });
     (live.events)(Event::FamilyAction(Ok(model::FamilyActionDone::Created)));
     assert!(matches!(rx.try_recv(), Ok(Event::FamilyAction(Ok(model::FamilyActionDone::Created)))));
-    (live.events)(Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: Vec::new() });
-    assert!(matches!(rx.try_recv(), Ok(Event::FamilyRunningApps { steam_id: 7, family_id: 1, .. })));
+    // The new-generation gate preserves malformed members for the reducer
+    // instead of silently creating a legitimate zero-member row.
+    (live.events)(Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: vec![
+        model::FamilyRunningApp { app_id: 620, playing_members: vec![
+            model::FamilyPlayingMember { member: 0, owner: 8 }] }
+    ] });
+    assert!(matches!(rx.try_recv(), Ok(Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps })
+        if apps.len() == 1 && apps[0].playing_members.len() == 1 && apps[0].playing_members[0].member == 0));
     assert!(rx.try_recv().is_err());
 }
 

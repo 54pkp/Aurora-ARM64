@@ -172,6 +172,8 @@ pub(super) mod gap7;
 pub(crate) use family_readout::FamilyReceiptStamp;
 mod pad_details;
 mod pad_test;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::bigpicture) use pad_test::{LayoutGyroCalibration, layout_gyro_choices};
 mod controller_wizard;
 use controller_wizard::Panel as ControllerPanel;
 pub(super) use pad_test::input_test;

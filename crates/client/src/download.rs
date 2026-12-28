@@ -48,6 +48,233 @@ pub struct InstallRequest {
     pub platform: String,
 }
 
+/// Reviewed DLC intent, not a receipt. Source manifests are the currently
+/// installed baseline from one ACF snapshot. The request and separately
+/// captured target manifests identify the proposed installation.
+#[derive(Clone)]
+pub struct FrozenDlcPlan {
+    pub owner: model::SteamId,
+    pub login_epoch: u64,
+    pub ticket: u64,
+    pub app_id: AppId,
+    pub request: InstallRequest,
+    pub installed_build: u64,
+    pub depot_manifests: Vec<(u32, u64)>,
+    /// Exact target set resolved from the authorized catalog for this request.
+    pub target_manifests: Vec<(u32, u64)>,
+}
+
+impl std::fmt::Debug for FrozenDlcPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrozenDlcPlan").field("app_id", &self.app_id)
+            .field("ticket", &self.ticket).finish_non_exhaustive()
+    }
+}
+
+const MAX_FROZEN_DLC_ENTRIES: usize = 4096;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const MAX_FROZEN_DLC_ACF: u64 = 4 * 1024 * 1024;
+
+fn strict_depot_manifests(values: &[(u32, u64)]) -> Option<BTreeMap<u32, u64>> {
+    if values.is_empty() || values.len() > MAX_FROZEN_DLC_ENTRIES { return None; }
+    let mut out = BTreeMap::new();
+    for &(depot, manifest) in values {
+        if depot == 0 || manifest == 0 || out.insert(depot, manifest).is_some() { return None; }
+    }
+    Some(out)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn frozen_acf_matches(text: &str, app: AppId, build: u64, expected: &[(u32, u64)]) -> bool {
+    let Ok(doc) = vdf::parse(text) else { return false };
+    let Some(state) = doc.path(&["AppState"]) else { return false };
+    if state.u64("appid") != Some(u64::from(app)) || state.u64("buildid") != Some(build) { return false; }
+    let Some(depots) = doc.path(&["AppState", "InstalledDepots"]) else { return false };
+    let mut found = Vec::new();
+    for (id, entry) in depots.iter() {
+        if found.len() == MAX_FROZEN_DLC_ENTRIES { return false; }
+        let Ok(id) = id.parse::<u32>() else { return false };
+        let Some(manifest) = entry.as_obj().and_then(|obj| obj.u64("manifest")) else { return false };
+        found.push((id, manifest));
+    }
+    strict_depot_manifests(expected).is_some_and(|expected|
+        strict_depot_manifests(&found).is_some_and(|found| expected == found))
+}
+
+impl FrozenDlcPlan {
+    /// Shape only. Actor authorization, a one-use ticket, current target
+    /// release and real queue admission are separate prerequisites.
+    pub fn is_well_formed(&self) -> bool {
+        let req = &self.request;
+        let selected = |v: &str| !v.is_empty() && v.len() <= 128 && v.trim() == v
+            && !v.chars().any(char::is_control);
+        let rooted = |p: &Path| p.is_absolute()
+            && !p.components().any(|c| matches!(c, std::path::Component::ParentDir));
+        if self.owner == 0 || self.login_epoch == 0 || self.ticket == 0 || self.app_id == 0
+            || req.app_id != self.app_id || self.installed_build == 0
+            || !selected(&req.branch) || !selected(&req.language)
+            || !matches!(req.platform.as_str(), "linux" | "windows")
+            || !rooted(&req.library) || !rooted(&req.steam_root)
+            || req.skip_dlc.len() > MAX_FROZEN_DLC_ENTRIES || req.add_dlc.len() > MAX_FROZEN_DLC_ENTRIES
+            || strict_depot_manifests(&self.depot_manifests).is_none()
+            || strict_depot_manifests(&self.target_manifests).is_none()
+        {
+            return false;
+        }
+        let mut distinct = HashSet::new();
+        req.skip_dlc.iter().chain(&req.add_dlc).all(|&id| id != 0 && id != self.app_id && distinct.insert(id))
+    }
+
+    pub fn matches_scope(&self, owner: model::SteamId, login_epoch: u64) -> bool {
+        (self.owner, self.login_epoch) == (owner, login_epoch) && self.is_well_formed()
+    }
+
+    /// Compare only against the worker's fresh, authorized resolution of the
+    /// intended request. Installed source manifests are not a substitute.
+    /// This does not submit a job, prove entitlement or constitute acceptance.
+    pub fn matches_target(&self, resolved: &[(u32, u64)]) -> bool {
+        self.is_well_formed() && strict_depot_manifests(&self.target_manifests)
+            .is_some_and(|planned| strict_depot_manifests(resolved).is_some_and(|current| current == planned))
+    }
+
+    /// Native readback for the actor, not the renderer. Require the pinned
+    /// live library/folder and a bounded regular ACF. A second verified open
+    /// rejects a changed source; the worker still verifies its own gates.
+    pub fn matches_installed(&self, game: &model::InstalledGame) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            if !self.is_well_formed() || game.app_id != self.app_id || game.library != self.request.library
+                || !matches!(game.state, model::InstallState::Installed | model::InstallState::UpdateRequired) {
+                return false;
+            }
+            let Some(target) = self.request.target.as_ref() else { return false };
+            if game.install_dir != game.library.join("steamapps/common").join(target.folder()) { return false; }
+            let snapshot = || -> Option<(Vec<u8>, (u64, u64))> {
+                let place = odin::open(&self.request).ok()?;
+                place.game.as_ref()?; // no fresh destination as a source
+                let file = std::fs::OpenOptions::new().read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(place.apps.join(format!("appmanifest_{}.acf", self.app_id))).ok()?;
+                let meta = file.metadata().ok()?;
+                if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_FROZEN_DLC_ACF { return None; }
+                let mut bytes = Vec::new();
+                file.take(MAX_FROZEN_DLC_ACF + 1).read_to_end(&mut bytes).ok()?;
+                (u64::try_from(bytes.len()).ok()? <= MAX_FROZEN_DLC_ACF)
+                    .then_some((bytes, (meta.dev(), meta.ino())))
+            };
+            let Some(first) = snapshot() else { return false };
+            std::str::from_utf8(&first.0).is_ok_and(|text|
+                frozen_acf_matches(text, self.app_id, self.installed_build, &self.depot_manifests))
+                && snapshot().is_some_and(|second| second == first)
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _ = game; false }
+    }
+}
+
+#[cfg(test)]
+mod ui_w14_frozen_dlc {
+    use super::*;
+
+    fn plan() -> FrozenDlcPlan {
+        let drive = if cfg!(windows) { "C:/synthetic-library" } else { "/synthetic-library" };
+        FrozenDlcPlan { owner: 9, login_epoch: 7, ticket: 4, app_id: 123,
+            request: InstallRequest { app_id: 123, library: drive.into(), steam_root: drive.into(),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                target: None,
+                branch: "public".into(), language: "english".into(), platform: "linux".into(),
+                skip_dlc: vec![124], add_dlc: vec![125] },
+            installed_build: (1 << 32) + 79, depot_manifests: vec![(19, (1 << 48) + 41), (20, 11)],
+            target_manifests: vec![(19, (1 << 48) + 42), (30, 12)] }
+    }
+
+    #[test]
+    fn rejects_scope_changes_duplicate_and_conflicting_selection() {
+        let mut p = plan();
+        assert!(p.matches_scope(9, 7));
+        assert!(!p.matches_scope(9, 8));
+        assert!(!p.matches_scope(10, 7));
+        p.request.add_dlc.push(124);
+        assert!(!p.is_well_formed());
+        p.request.add_dlc.pop();
+        p.depot_manifests.push((19, 41));
+        assert!(!p.is_well_formed());
+        assert!(!format!("{p:?}").contains("synthetic-library"));
+    }
+
+    #[tokio::test]
+    async fn worker_requires_actor_grant_after_full_target() {
+        let plan = Arc::new(plan());
+        let progress = Arc::new(depot::Progress::default());
+        let (ready, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker = FrozenDlcWorker { plan:plan.clone(), live:live.clone(),
+            expires:std::time::Instant::now()+std::time::Duration::from_secs(5), ready };
+        assert!(worker.authorize(&progress, plan.depot_manifests.clone()).await.is_err());
+        assert!(receive.try_recv().is_err());
+        let test_progress=progress.clone();
+        let target=plan.target_manifests.clone();
+        let accepted=tokio::spawn(async move { worker.authorize(&test_progress,target).await });
+        let actual=receive.recv().await.unwrap();
+        assert!(Arc::ptr_eq(&actual.plan,&plan) && Arc::ptr_eq(&actual.progress,&progress));
+        assert!(!accepted.is_finished()); // worker cannot write before actor grant
+        actual.advance.send(false).unwrap();
+        assert!(accepted.await.unwrap().is_err());
+        let (ready,mut receive)=tokio::sync::mpsc::unbounded_channel();
+        let worker=FrozenDlcWorker {plan:plan.clone(),live:live.clone(),
+            expires:std::time::Instant::now()+std::time::Duration::from_secs(5),ready};
+        let target=plan.target_manifests.clone();
+        let accepted=tokio::spawn(async move { worker.authorize(&progress,target).await });
+        let actual=receive.recv().await.unwrap();
+        actual.advance.send(true).unwrap();
+        assert!(accepted.await.unwrap().is_ok());
+    }
+
+    #[test]
+    fn target_requires_full_independent_valid_resolution() {
+        let mut p = plan();
+        assert!(p.matches_target(&[(30, 12), (19, (1 << 48) + 42)]));
+        assert!(!p.matches_target(&p.depot_manifests));
+        assert!(!p.matches_target(&[(19, 42), (30, 12)]));
+        for invalid in [
+            vec![],
+            vec![(19, (1 << 48) + 42)],
+            vec![(19, (1 << 48) + 42), (30, 12), (30, 12)],
+            vec![(19, (1 << 48) + 42), (30, 12), (30, 13)],
+            vec![(19, (1 << 48) + 42), (30, 0)],
+            vec![(0, (1 << 48) + 42), (30, 12)],
+        ] {
+            assert!(!p.matches_target(&invalid));
+        }
+        let genuine = p.target_manifests.clone();
+        for invalid in [
+            vec![],
+            vec![(19, 42), (19, 42)],
+            vec![(19, 42), (19, 43)],
+            vec![(0, 42)],
+            vec![(19, 0)],
+        ] {
+            p.target_manifests = invalid;
+            assert!(!p.is_well_formed());
+            assert!(!p.matches_target(&genuine));
+        }
+    }
+
+    #[test]
+    fn exact_build_and_full_manifest_set_use_one_fixture_snapshot() {
+        let p = plan();
+        let text = r#""AppState" {"appid" "123" "buildid" "4294967375" "InstalledDepots" {
+            "20" {"manifest" "11"} "19" {"manifest" "281474976710697"} }}"#;
+        assert!(frozen_acf_matches(text, p.app_id, p.installed_build, &p.depot_manifests));
+        assert!(!frozen_acf_matches(text, p.app_id, 79, &p.depot_manifests));
+        assert!(!frozen_acf_matches(text, p.app_id, p.installed_build, &[(19,41),(20,11)]));
+        let bad = text.replace("\"20\" {\"manifest\" \"11\"}", "\"x\" {}");
+        assert!(!frozen_acf_matches(&bad, p.app_id, p.installed_build, &p.depot_manifests));
+    }
+}
+
 /// Number of bytes in one kibibyte (`1 KiB = 1024 bytes`).
 pub const BYTES_PER_KIB: u64 = 1024;
 const MINUTES_PER_DAY: u16 = 24 * 60;
@@ -1436,6 +1663,167 @@ pub fn status(app_id: AppId, p: &depot::Progress, speed: u64) -> DownloadStatus 
     }
 }
 
+/// Read-only worker projection. No amount in this value can accept a command
+/// or prove that a frozen installation plan was dispatched or committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferAmount {
+    pub done: u64,
+    pub total: Option<u64>,
+}
+
+impl TransferAmount {
+    fn measured(done: u64, total: u64, final_denominator: bool) -> Self {
+        Self { done, total: (final_denominator && total > 0 && done <= total).then_some(total) }
+    }
+
+    pub fn remaining(self) -> Option<u64> {
+        self.total.and_then(|total| total.checked_sub(self.done))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferPause {
+    Gameplay,
+    Storage,
+    Unspecified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferActivity {
+    Preparing,
+    Checking,
+    Downloading,
+    DiskWrite,
+    DiskReuse,
+    Waiting,
+    Paused(TransferPause),
+    Offline,
+    Finishing,
+    LocalVerify,
+    Failed,
+    Queued,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferReadback {
+    pub phase: TransferActivity,
+    pub network: TransferAmount,
+    pub disk: TransferAmount,
+    pub network_bps: u64,
+    pub disk_bps: u64,
+    pub reused_bytes: u64,
+    pub eta_seconds: Option<u64>,
+}
+
+/// Consumes an already-admitted, exact worker sample (or an independent local
+/// verification) only. A producer's Done tick is not a successful receipt:
+/// publication is a separate actor event. Never mix the byte denominators.
+pub fn transfer_readback(
+    d: &DownloadStatus,
+    online: bool,
+    native_pause: Option<TransferPause>,
+) -> TransferReadback {
+    use DownloadPhase::*;
+    let transfer = d.phase == Downloading;
+    let verification = d.phase == Verifying;
+    let network = TransferAmount::measured(
+        if verification { 0 } else { d.downloaded }, d.download_total, transfer,
+    );
+    let disk = TransferAmount::measured(d.disk_done, d.disk_total, transfer || verification);
+    let paused = native_pause.or_else(|| d.paused.then_some(TransferPause::Unspecified));
+    // Historical speed windows can outlive pause or equality on either axis.
+    let live = paused.is_none() && d.error.is_none();
+    let network_bps = if live && online && transfer && network.remaining() != Some(0) {
+        d.speed
+    } else { 0 };
+    let disk_bps = if live && matches!(d.phase, Checking | Downloading | Verifying | Finishing)
+        && disk.remaining() != Some(0) { d.disk_speed } else { 0 };
+    let phase = if d.phase == Failed || d.error.is_some() {
+        TransferActivity::Failed
+    } else if matches!(d.phase, Finishing | Done) {
+        TransferActivity::Finishing
+    } else if d.phase == Queued {
+        TransferActivity::Queued
+    } else if let Some(reason) = paused {
+        TransferActivity::Paused(reason)
+    } else {
+        match d.phase {
+            Preparing => TransferActivity::Preparing,
+            Checking => TransferActivity::Checking,
+            Verifying => TransferActivity::LocalVerify,
+            Downloading if !online => TransferActivity::Offline,
+            Downloading if network_bps > 0 => TransferActivity::Downloading,
+            Downloading if d.downloaded == 0 && d.download_total == 0 && d.reused > 0 =>
+                TransferActivity::DiskReuse,
+            Downloading if disk_bps > 0 => TransferActivity::DiskWrite,
+            Downloading => TransferActivity::Waiting,
+            Queued | Finishing | Done | Failed => unreachable!("handled above"),
+        }
+    };
+    let eta_seconds = if phase == TransferActivity::Downloading && network_bps > 0 {
+        network.remaining().filter(|&n| n > 0).map(|n| n.div_ceil(network_bps))
+    } else { None };
+    TransferReadback { phase, network, disk, network_bps, disk_bps,
+        reused_bytes: if verification { 0 } else { d.reused }, eta_seconds }
+}
+
+#[cfg(test)]
+mod ui_w14_transfer_readback {
+    use super::*;
+
+    #[test]
+    fn wire_and_disk_denominators_are_independent_and_eta_is_wire_only() {
+        let mut d = DownloadStatus { phase: DownloadPhase::Downloading, downloaded: 10,
+            download_total: 70, speed: 20, disk_done: 64, disk_total: 800, disk_speed: 5,
+            ..Default::default() };
+        let active = transfer_readback(&d, true, None);
+        assert_eq!(active.phase, TransferActivity::Downloading);
+        assert_eq!(active.network.total, Some(70));
+        assert_eq!(active.disk.total, Some(800));
+        assert_eq!(active.eta_seconds, Some(3));
+        d.downloaded = 70;
+        let writing = transfer_readback(&d, true, None);
+        assert_eq!(writing.phase, TransferActivity::DiskWrite);
+        assert_eq!((writing.network_bps, writing.disk_bps, writing.eta_seconds), (0, 5, None));
+        d.download_total = 0;
+        d.downloaded = 0;
+        d.reused = 56;
+        let reused = transfer_readback(&d, true, None);
+        assert_eq!(reused.phase, TransferActivity::DiskReuse);
+        assert_eq!((reused.network.total, reused.reused_bytes), (None, 56));
+    }
+
+    #[test]
+    fn local_verify_offline_pause_and_install_publication_never_look_like_download() {
+        let mut d = DownloadStatus { phase: DownloadPhase::Verifying, downloaded: 10,
+            download_total: 15, speed: 200, disk_done: 4, disk_total: 12, disk_speed: 5,
+            ..Default::default() };
+        let verify = transfer_readback(&d, true, None);
+        assert_eq!(verify.phase, TransferActivity::LocalVerify);
+        assert_eq!((verify.network.done, verify.network.total, verify.network_bps), (0, None, 0));
+        assert_eq!(verify.disk.total, Some(12));
+        d.phase = DownloadPhase::Downloading;
+        assert_eq!(transfer_readback(&d, false, None).phase, TransferActivity::Offline);
+        let paused = transfer_readback(&d, true, Some(TransferPause::Gameplay));
+        assert_eq!(paused.phase, TransferActivity::Paused(TransferPause::Gameplay));
+        assert_eq!((paused.network_bps, paused.disk_bps, paused.eta_seconds), (0, 0, None));
+        d.phase = DownloadPhase::Done;
+        assert_eq!(transfer_readback(&d, true, None).phase, TransferActivity::Finishing);
+    }
+
+    #[test]
+    fn absent_inconsistent_and_unfinalized_totals_are_not_exact_zero_or_complete() {
+        let mut d = DownloadStatus { phase: DownloadPhase::Downloading, downloaded: 20,
+            download_total: 10, disk_done: 5, disk_speed: 4, ..Default::default() };
+        let unproven = transfer_readback(&d, true, None);
+        assert_eq!((unproven.network.total, unproven.disk.total, unproven.eta_seconds), (None, None, None));
+        d.phase = DownloadPhase::Checking;
+        d.disk_total = 10;
+        let checking = transfer_readback(&d, true, None);
+        assert_eq!((checking.phase, checking.disk.total, checking.network_bps), (TransferActivity::Checking, None, 0));
+    }
+}
+
 /// A checking or publishing phase can do real writes without any network I/O.
 pub(crate) fn sampled_status(app_id: AppId, p: &depot::Progress, net: u64, disk: u64) -> DownloadStatus {
     let mut value = status(app_id, p, net);
@@ -1560,6 +1948,90 @@ fn requires_existing_qa_resume(cloud: bool, transfer: bool, private_play: bool) 
     cloud && !transfer && !private_play
 }
 
+/// Session-local frozen DLC worker. The Arc identities are private to the
+/// active actor reservation and cannot be constructed from a restored queue.
+pub(crate) struct FrozenDlcWorker {
+    pub plan: Arc<FrozenDlcPlan>,
+    pub live: Arc<std::sync::atomic::AtomicBool>,
+    pub expires: std::time::Instant,
+    pub ready: tokio::sync::mpsc::UnboundedSender<FrozenDlcReady>,
+}
+
+pub(crate) struct FrozenDlcReady {
+    pub plan: Arc<FrozenDlcPlan>,
+    pub progress: Arc<depot::Progress>,
+    /// All manifest identities have been verified by the actual CDN decoder.
+    pub resolved: Vec<(u32, u64)>,
+    pub advance: tokio::sync::oneshot::Sender<bool>,
+}
+
+impl FrozenDlcWorker {
+    fn current(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+    async fn authorize(&self, progress: &Arc<depot::Progress>, resolved: Vec<(u32,u64)>) -> Result<(), Failure> {
+        if !self.current() || std::time::Instant::now() >= self.expires
+            || progress.cancel.load(Ordering::Acquire) || !self.plan.matches_target(&resolved) {
+            return Err("Frozen DLC review expired or the target changed".into());
+        }
+        let (advance, reply) = tokio::sync::oneshot::channel();
+        self.ready.send(FrozenDlcReady { plan: self.plan.clone(), progress: progress.clone(), resolved, advance })
+            .map_err(|_| Failure::from("DLC actor no longer available".to_string()))?;
+        let remaining = self.expires.saturating_duration_since(std::time::Instant::now());
+        if !matches!(tokio::time::timeout(remaining, reply).await, Ok(Ok(true)))
+            || !self.current() || progress.cancel.load(Ordering::Acquire) {
+            return Err("Frozen DLC admission was not granted".into());
+        }
+        Ok(())
+    }
+}
+
+/// The original source is compared under the exact opened writer directory,
+/// never by resolving another drive or using a synthetic InstalledGame row.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn frozen_source_pinned(plan: &FrozenDlcPlan, apps: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let snapshot = || -> Option<(Vec<u8>, (u64,u64))> {
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(apps.join(format!("appmanifest_{}.acf", plan.app_id))).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.len() > MAX_FROZEN_DLC_ACF { return None; }
+        let mut bytes = Vec::new();
+        file.take(MAX_FROZEN_DLC_ACF + 1).read_to_end(&mut bytes).ok()?;
+        (u64::try_from(bytes.len()).ok()? <= MAX_FROZEN_DLC_ACF)
+            .then_some((bytes, (meta.dev(),meta.ino())))
+    };
+    let Some(a) = snapshot() else { return false };
+    std::str::from_utf8(&a.0).is_ok_and(|text|
+        frozen_acf_matches(text, plan.app_id, plan.installed_build, &plan.depot_manifests))
+        && snapshot().is_some_and(|b| a == b)
+}
+
+impl FrozenDlcPlan {
+    /// Pin all caller-controlled request fields. The actor may attach a
+    /// current release receipt to the already verified native Target, but
+    /// cannot substitute its volume, folder, path or policy.
+    pub(crate) fn same_worker_request(&self, req: &InstallRequest) -> bool {
+        let orig = &self.request;
+        let exact = orig.app_id == req.app_id && orig.library == req.library
+            && orig.steam_root == req.steam_root && orig.branch == req.branch
+            && orig.language == req.language && orig.platform == req.platform
+            && orig.skip_dlc == req.skip_dlc && orig.add_dlc == req.add_dlc;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { exact && orig.target.as_ref().zip(req.target.as_ref()).is_some_and(|(a,b)| {
+            let (mut a, mut b) = ((*a).clone(), (*b).clone());
+            // The only fields the actor's ordinary pin receipt may add.
+            a.release = None; b.release = None;
+            a.retry = None; b.retry = None;
+            a.pending_retry = None; b.pending_retry = None;
+            a == b // includes actual LibraryId, folder and update-vs-fresh
+        }) }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { exact }
+    }
+}
+
 /// Session-only entry point. Preserve typed storage failures until the job
 /// has been either removed or placed on hold.
 pub(crate) async fn run_tracked(
@@ -1572,11 +2044,39 @@ pub(crate) async fn run_tracked(
     owner: u64,
     progress: Arc<depot::Progress>,
 ) -> Result<depot::Report, Failure> {
+    run_tracked_frozen(conn_rx, app, owned, req, cell_id, preferred_host, owner, progress, None).await
+}
+
+pub(crate) async fn run_tracked_frozen(
+    conn_rx: tokio::sync::watch::Receiver<Connection>,
+    app: OwnedApp,
+    owned: HashSet<AppId>,
+    req: InstallRequest,
+    cell_id: u32,
+    preferred_host: Option<String>,
+    owner: u64,
+    progress: Arc<depot::Progress>,
+    frozen: Option<FrozenDlcWorker>,
+) -> Result<depot::Report, Failure> {
+    if let Some(review) = &frozen {
+        if !review.current() || !review.plan.same_worker_request(&req) || review.plan.owner != owner
+            || !review.plan.is_well_formed() || !owned.contains(&req.app_id) {
+            return Err("Frozen DLC review is no longer current".into());
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        return Err("Frozen DLC admission requires the native pinned library".into());
+    }
     ACTIVE_THROTTLE_POLICY.write().unwrap_or_else(|e| e.into_inner()).attach(&progress);
     progress.set_phase(depot::Phase::Preparing);
     wait_if_paused(&progress).await?;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (placement, writer) = odin::open_writer(&req)?;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(review) = &frozen {
+        if placement.game.is_none() || !frozen_source_pinned(&review.plan, &placement.apps) {
+            return Err("Frozen DLC source changed".into());
+        }
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let (folder, common) = (placement.folder.clone(), placement.apps.join("common"));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -1590,6 +2090,13 @@ pub(crate) async fn run_tracked(
     let old = installed_manifests(&req.library.join("steamapps"), req.app_id);
     let on_disk: HashSet<u32> = old.iter().map(|(d, _)| *d).collect();
     let depots = pick_depots(&app, &owned, &req, &on_disk);
+    if let Some(review) = &frozen {
+        let resolved = depots.iter().map(|d| d.manifest(&req.branch).map(|(gid,_)|(d.id,gid)))
+            .collect::<Option<Vec<_>>>().ok_or("Frozen DLC target manifest is unavailable")?;
+        if !review.current() || !review.plan.matches_target(&resolved) {
+            return Err("Frozen DLC target release changed".into());
+        }
+    }
     if depots.is_empty() {
         let system = if platform_for(&app, &req, &on_disk) == "linux" { "Linux" } else { "Windows" };
         return Err(format!("{} has no downloadable content for {system}", app.name).into());
@@ -1649,6 +2156,9 @@ pub(crate) async fn run_tracked(
     let picked: HashSet<u32> = depots.iter().map(|d| d.id).collect();
     for d in depots {
         let Some((gid, size)) = d.manifest(&req.branch) else { continue };
+        if frozen.as_ref().is_some_and(|review| !review.current()) {
+            return Err("Frozen DLC session changed".into());
+        }
         wait_if_paused(&progress).await?;
         let key_res: Result<Result<Vec<u8>, DepotKeyError>, depot::Error> = run_pausable(&progress, || {
             let mut rx = conn_rx.clone();
@@ -1670,6 +2180,7 @@ pub(crate) async fn run_tracked(
             Err(DepotKeyError::Transport(err)) => return Err(err.into()),
             Err(DepotKeyError::Failed(e)) => return Err(e.into()),
             Err(e @ DepotKeyError::Excluded(_)) => {
+                if frozen.is_some() { return Err("Frozen DLC target is not fully authorized".into()); }
                 // Usually a depot this account doesn't own (optional content);
                 // Steam's client skips these too. Shown on the Downloads page.
                 tracing::info!("skipping depot {}: {e}", d.id);
@@ -1792,6 +2303,19 @@ pub(crate) async fn run_tracked(
         }
     }
     installed.extend(kept.iter().copied());
+    if let Some(review) = &frozen {
+        // Verify the exact output set, including any unexpectedly retained
+        // source depots. Metadata alone cannot authorize this gate.
+        let actual = installed.iter().map(|(id, gid, _, _)| (*id, *gid)).collect::<Vec<_>>();
+        let decoded = manifests.iter().map(|m| (m.depot, m.gid)).collect::<Vec<_>>();
+        if !review.plan.matches_target(&actual) || !review.plan.matches_target(&decoded) {
+            return Err("Frozen DLC actual target set changed".into());
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if !frozen_source_pinned(&review.plan, &placement.apps) {
+            return Err("Frozen DLC source changed during target verification".into());
+        }
+    }
     // A recorded depot may not have a new job (missing metadata or key).
     // Its old files still count as owned in BOTH cleanup paths.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1841,9 +2365,26 @@ pub(crate) async fn run_tracked(
             parts
         };
         let finish = lepton::install_plan(&req, &folder, &writer, &mut jobs, retained.as_ref())?;
+        let reviewed = frozen.as_ref().map(|review| (review.plan.clone(), review.live.clone()));
+        let pinned_apps = placement.apps.clone();
+        if let Some(review) = &frozen {
+            let final_jobs = jobs.iter().map(|j| (j.depot, j.manifest.gid)).collect::<Vec<_>>();
+            if !review.plan.matches_target(&final_jobs) || !frozen_source_pinned(&review.plan, &pinned_apps) {
+                return Err("Frozen DLC plan changed before queue admission".into());
+            }
+            review.authorize(&progress, final_jobs).await?;
+        }
         depot::install::install_recorded_finishing(
             cdn, &dir, jobs, progress, writer.clone(), Arc::new(parts),
-            move |parts| odin::before_write(&check, parts), finish,
+            move |parts| {
+                if let Some((plan, live)) = &reviewed {
+                    if !live.load(Ordering::Acquire) || !frozen_source_pinned(plan, &pinned_apps)
+                        || odin::open(&check).ok().is_none_or(|p| p.game.is_none()) {
+                        return Err(depot::Error::Io(std::io::Error::other("Frozen DLC source or authorization changed")));
+                    }
+                }
+                odin::before_write(&check, parts)
+            }, finish,
         ).await
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]

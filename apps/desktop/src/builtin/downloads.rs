@@ -185,9 +185,59 @@ impl CapsuleTransfer {
     }
 }
 
+/// Scope for the consumer's current native queue. Worker presence and a
+/// matching worker sample are deliberately two independent facts.
+#[derive(Clone, Debug)]
+pub(crate) struct NativeQueueFrame {
+    pub worker: Option<(model::AppId, u64)>,
+    pub current: Option<NativeTransfer>,
+    pub upcoming: Vec<model::AppId>,
+    pub queue_published: bool,
+    pub catalog_ready: bool,
+    pub last_result: Option<NativeTransferResult>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativeTransfer {
+    pub owner: model::SteamId,
+    pub login_epoch: u64,
+    pub app: model::AppId,
+    pub job: u64,
+    pub metrics: client::download::TransferReadback,
+    pub cancellable: bool,
+    pub pausable: bool,
+    pub resumable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeTransferOutcome { Completed, Cancelled, Failed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NativeTransferResult {
+    pub owner: model::SteamId,
+    pub login_epoch: u64,
+    pub app: model::AppId,
+    pub job: u64,
+    pub outcome: NativeTransferOutcome,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn native_upcoming(
+    queue: &[model::AppId], worker: Option<model::AppId>,
+    held: impl Fn(model::AppId) -> bool,
+) -> Vec<model::AppId> {
+    // The actor, not title, AppID or UI sort order, supplies the schedule.
+    let mut seen = std::collections::BTreeSet::new();
+    queue.iter().copied().filter(|&id| id != 0 && worker != Some(id)
+        && !held(id) && seen.insert(id)).collect()
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Default)]
 struct CapsuleEvidence {
+    scope: Option<(model::SteamId, u64)>,
+    queue_scope: Option<(model::SteamId, u64)>,
+    result: Option<NativeTransferResult>,
     announced: Option<CapsuleWorker>,
     sampled: Option<CapsuleWorker>,
     failure: Option<(CapsuleWorker, std::time::Instant)>,
@@ -195,6 +245,21 @@ struct CapsuleEvidence {
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl CapsuleEvidence {
+    fn set_scope(&mut self, scope: (model::SteamId, u64)) {
+        if self.scope != Some(scope) {
+            *self = Self { scope: Some(scope), queue_scope: self.queue_scope.filter(|&old| old == scope),
+                ..Self::default() };
+        }
+    }
+
+    fn observe_result(
+        &mut self, worker: CapsuleWorker, outcome: NativeTransferOutcome,
+    ) {
+        let Some((owner, login_epoch)) = self.scope.filter(|(owner, _)| *owner == worker.owner) else { return };
+        if !self.ready(worker) { return; }
+        self.result = Some(NativeTransferResult { owner, login_epoch, app: worker.app, job: worker.job, outcome });
+    }
+
     fn announce(&mut self, worker: Option<CapsuleWorker>) {
         if self.announced == worker {
             return;
@@ -204,12 +269,18 @@ impl CapsuleEvidence {
         // A new worker supersedes the short error indication of a retired one.
         if worker.is_some() {
             self.failure = None;
+            self.result = None;
         }
     }
 
     fn sample(&mut self, d: &model::DownloadStatus) {
         use model::DownloadPhase::*;
         let Some(worker) = self.announced.filter(|w| w.app == d.app_id) else { return };
+        // Once the actor's terminal receipt was observed, no following tick
+        // from that worker can resurrect progress, even before Held updates.
+        if self.result.is_some_and(|r| (r.owner, r.app, r.job) == (worker.owner, worker.app, worker.job)) {
+            return;
+        }
         match d.phase {
             Preparing | Checking | Downloading | Finishing if d.error.is_none() => {
                 self.sampled = Some(worker);
@@ -286,6 +357,12 @@ fn capsule_sample(
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn native_queue_scope(state: &client::State) -> Option<(model::SteamId, u64)> {
+    (state.phase == client::state::Phase::LoggedIn && state.steam_id != 0 && state.account != "demo")
+        .then_some((state.steam_id, state.launch_epoch))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn capsule_worker(state: &client::State) -> Option<CapsuleWorker> {
     if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0 || state.account == "demo" {
         return None;
@@ -301,6 +378,42 @@ mod capsule_tests {
     use model::{DownloadPhase as Phase, DownloadStatus};
 
     const WORKER: CapsuleWorker = CapsuleWorker { owner: 7, app: 91, job: 5 };
+
+    #[test]
+    fn ui_w14_queue_frame_keeps_actor_order_and_never_promotes_an_old_row() {
+        assert!(native_upcoming(&[], None, |_| false).is_empty());
+        assert_eq!(native_upcoming(&[18, 91, 17, 18, 0, 41], Some(91), |id| id == 41), [18, 17]);
+    }
+
+    #[test]
+    fn ui_w14_worker_result_does_not_reanimate_or_follow_same_owner_to_new_login() {
+        let mut cv = CapsuleEvidence::default();
+        cv.queue_scope = Some((7, 3)); // queue may publish just before Held
+        cv.set_scope((7, 3));
+        assert_eq!(cv.queue_scope, Some((7, 3)));
+        cv.announce(Some(WORKER));
+        cv.sample(&live(17, Phase::Downloading));
+        cv.observe_result(WORKER, NativeTransferOutcome::Completed);
+        assert!(cv.result.is_none());
+        cv.sample(&live(91, Phase::Checking));
+        cv.observe_result(WORKER, NativeTransferOutcome::Completed);
+        assert_eq!(cv.result.map(|r| (r.login_epoch, r.job, r.outcome)),
+            Some((3, 5, NativeTransferOutcome::Completed)));
+        cv.terminal(91, false, std::time::Instant::now());
+        cv.sample(&live(91, Phase::Downloading));
+        assert!(!cv.ready(WORKER));
+        cv.announce(None);
+        assert!(cv.result.is_some());
+        cv.set_scope((7, 4));
+        assert!(cv.queue_scope.is_none());
+        assert!(cv.result.is_none());
+        assert!(!cv.ready(WORKER));
+        cv.announce(Some(CapsuleWorker { job: 6, ..WORKER }));
+        cv.observe_result(WORKER, NativeTransferOutcome::Failed);
+        assert!(cv.result.is_none());
+        cv.set_scope((8, 5));
+        assert!(cv.announced.is_none());
+    }
     fn live(app: model::AppId, phase: Phase) -> DownloadStatus {
         DownloadStatus { app_id: app, phase, downloaded: 33, download_total: 80, ..Default::default() }
     }
@@ -425,6 +538,7 @@ enum CancelRow { Queued, Transfer { paused: bool }, Verify }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DesktopCancelReview {
     owner: model::SteamId,
+    login_epoch: u64,
     id: model::AppId,
     row: CancelRow,
     online: bool,
@@ -452,7 +566,7 @@ impl DesktopCancelReview {
             CancelRow::Verify => status.is_some_and(model::DownloadStatus::verifying),
             CancelRow::Transfer { paused } => status.is_some_and(|d| {
                 let c = transfer_controls(d, worker, cfg!(all(target_os = "linux", target_arch = "aarch64")));
-                c.can_cancel && !c.cancel_verify && d.paused == paused
+                c.can_cancel && !c.cancel_verify && d.error.is_none() && d.paused == paused
             }) && !state.download_queue.contains(&id),
         };
         if !valid { return None; }
@@ -462,7 +576,7 @@ impl DesktopCancelReview {
             CancelRow::Transfer { paused } => Some(client::download::held::CancelTarget::Active { job: worker?.1, paused }),
             CancelRow::Verify => None,
         };
-        Some(Self { owner: state.steam_id, id, row, online: state.online(), opened: frame, last: frame,
+        Some(Self { owner: state.steam_id, login_epoch: state.launch_epoch, id, row, online: state.online(), opened: frame, last: frame,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             ticket,
         })
@@ -1083,15 +1197,25 @@ impl Downloads {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn observe_capsule(&mut self, event: &client::Event, state: &client::State) {
         use client::Event;
-        let worker = capsule_worker(state);
         if matches!(event, Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::LoginFailed(_) | Event::LoginCancelled | Event::ConnectionError { .. })
         {
             self.capsule = CapsuleEvidence::default();
             return;
         }
-        let prior = self.capsule.announced;
-        self.capsule.announce(worker);
+        let Some(scope) = native_queue_scope(state) else { return };
+        let worker = capsule_worker(state);
+        // Do not accept a retained per-App row or queue after even a
+        // same-account re-login without a fresh actor publication.
+        if let Event::HeldDownloads { owner, .. } = event {
+            if *owner == scope.0 {
+                self.capsule.set_scope(scope);
+                self.capsule.announce(worker);
+            }
+            return;
+        }
+        if matches!(event, Event::DownloadQueue(_)) { self.capsule.queue_scope = Some(scope); }
+        if self.capsule.scope != Some(scope) || self.capsule.announced != worker { return; }
         match event {
             // A connection transition cannot reuse a pre-transition speed or
             // resurrect a click. Offline may still display the same observed
@@ -1100,9 +1224,17 @@ impl Downloads {
                 self.capsule.failure = None;
                 if *link == client::Link::Online { self.capsule.sampled = None; }
             }
-            Event::Download(d) if worker.is_some() && prior == worker => self.capsule.sample(d),
-            Event::DownloadFinished { app_id, result } if worker.is_some() && prior == worker => {
-                self.capsule.terminal(*app_id, matches!(result, Err(client::DownloadFinishError::Failed(_))), std::time::Instant::now());
+            Event::Download(d) if worker.is_some() => self.capsule.sample(d),
+            Event::DownloadFinished { app_id, result } => {
+                if let Some(w) = worker.filter(|w| w.app == *app_id) {
+                    let outcome = match result {
+                        Ok(_) => NativeTransferOutcome::Completed,
+                        Err(client::DownloadFinishError::Cancelled) => NativeTransferOutcome::Cancelled,
+                        Err(client::DownloadFinishError::Failed(_)) => NativeTransferOutcome::Failed,
+                    };
+                    self.capsule.observe_result(w, outcome);
+                    self.capsule.terminal(*app_id, outcome == NativeTransferOutcome::Failed, std::time::Instant::now());
+                }
             }
             _ => {}
         }
@@ -1110,15 +1242,58 @@ impl Downloads {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn capsule_worker_seen(&self, state: &client::State, app: model::AppId) -> bool {
-        capsule_worker(state).filter(|w| w.app == app).is_some_and(|w| self.capsule.ready(w))
+        native_queue_scope(state).is_some_and(|scope| self.capsule.scope == Some(scope))
+            && capsule_worker(state).filter(|w| w.app == app).is_some_and(|w| self.capsule.ready(w))
+    }
+
+    pub(crate) fn native_queue_frame(&self, state: &client::State) -> Option<NativeQueueFrame> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            use client::download::TransferPause;
+            let scope = native_queue_scope(state)?;
+            if self.capsule.scope != Some(scope) { return None; }
+            let native = capsule_worker(state);
+            let worker = native.map(|w| (w.app, w.job));
+            let current = native.filter(|w| self.capsule_worker_seen(state, w.app)).and_then(|w| {
+                if state.download_held(w.app) || state.download_queue.contains(&w.app) { return None; }
+                let d = state.downloads.get(&w.app).filter(|d| d.app_id == w.app && d.error.is_none()
+                    && matches!(d.phase, model::DownloadPhase::Preparing | model::DownloadPhase::Checking
+                        | model::DownloadPhase::Downloading | model::DownloadPhase::Finishing))?;
+                let gaming = state.held.paused_for_game(w.app);
+                let storage = state.held.paused.as_ref().is_some_and(|(app, _)| *app == w.app);
+                let pause = match (gaming, storage) {
+                    (true, false) => Some(TransferPause::Gameplay),
+                    (false, true) => Some(TransferPause::Storage),
+                    (true, true) => Some(TransferPause::Unspecified),
+                    _ => None,
+                };
+                let metrics = client::download::transfer_readback(d, state.online(), pause);
+                let controls = transfer_controls(d, worker, true);
+                Some(NativeTransfer { owner: scope.0, login_epoch: scope.1, app: w.app, job: w.job,
+                    metrics, cancellable: controls.can_cancel,
+                    pausable: pause.is_none() && controls.can_pause,
+                    resumable: controls.can_cancel && (pause.is_some() || controls.can_resume) })
+            });
+            let queue_published = self.capsule.queue_scope == Some(scope);
+            let upcoming = if queue_published {
+                native_upcoming(&state.download_queue, native.map(|w| w.app), |id| state.download_held(id))
+            } else { Vec::new() };
+            let last_result = self.capsule.result
+                .filter(|r| (r.owner, r.login_epoch) == scope && !upcoming.contains(&r.app));
+            Some(NativeQueueFrame { worker, current, upcoming, queue_published,
+                catalog_ready: state.held.catalog_ready, last_result })
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            let _ = state;
+            None
+        }
     }
 
     pub(crate) fn header_capsule(&self, state: &client::State) -> Option<CapsuleTransfer> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            if state.phase != client::state::Phase::LoggedIn || state.steam_id == 0 || state.account == "demo" {
-                return None;
-            }
+            if self.capsule.scope != Some(native_queue_scope(state)?) { return None; }
             let now = std::time::Instant::now();
             let Some(worker) = capsule_worker(state) else {
                 return self.capsule.recent_failure(state.steam_id, state.online(), now);
@@ -1248,7 +1423,9 @@ impl Extension for Downloads {
                     self.reconnect.link(owner, *link, held.worker(), held.reconnect_generation(),
                         held.rows.iter().filter_map(|r| r.reconnect_ticket()));
                 }
-                client::Event::LoggedOut { .. } => self.reconnect = Default::default(),
+                client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+                | client::Event::LoginFailed(_) | client::Event::LoginCancelled
+                | client::Event::ConnectionError { .. } => self.reconnect = Default::default(),
                 _ => {}
             }
             // State broadcasts run without paint. A bounded session wake also
@@ -1481,7 +1658,8 @@ impl Downloads {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn retry_after_reconnect(&mut self, ctx: &Ctx) {
         let Some(generation) = self.reconnect.generation else { return };
-        if self.reconnect.online != Some(ctx.state.steam_id) || !ctx.state.online() { return; }
+        if self.reconnect.online != Some(ctx.state.steam_id) || !ctx.state.online()
+            || self.capsule.scope != native_queue_scope(ctx.state) { return; }
         let held = &ctx.state.held;
         if held.reconnect_generation() != Some(generation) { return; }
         self.reconnect.late(held.worker(), |job| {
@@ -1507,7 +1685,11 @@ impl Downloads {
         // Do not replay a new failure from this attempt or a human review
         // ticket. Busy rows may be retried; one cannot starve another.
         while let Some(key) = self.reconnect.pending.pop_front() {
-            if held.admits_reconnect(generation, key) {
+            // This exact frozen, idle transfer receipt is required at dispatch
+            // too; manual pauses/paused failures never have a reconnect ticket.
+            if held.admits_reconnect(generation, key) &&
+                held.rows.iter().any(|row| row.reconnect_ticket() == Some(key))
+            {
                 self.reconnect.pending.push_back(key);
                 ctx.send(client::Command::HeldDownload { ticket: key, visit: held.visit(),
                     action: client::download::held::Action::Reconnect { generation } });
@@ -3282,7 +3464,7 @@ mod download_policy_tests {
         page.pending_order = Some(vec![24, 12]);
         page.dragging = Some(12);
         page.cancel_review = Some(DesktopCancelReview {
-            owner: 3, id: 12, row: CancelRow::Queued, online: true, opened: 4, last: 4,
+            owner: 3, login_epoch: 1, id: 12, row: CancelRow::Queued, online: true, opened: 4, last: 4,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             ticket: None,
         });

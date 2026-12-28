@@ -9,7 +9,9 @@ use model::AppId;
 use net::Connection;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Release, AcqRel}};
+use std::time::{Duration, Instant};
 pub use vdf::controller::{Control, LayoutDocument, Output, key_name as controller_key_name};
 use vdf::controller::MAX_BYTES;
 
@@ -173,7 +175,6 @@ struct ActionProof {
     account: u32,
     revision: u64,
     choice: BindingChoice,
-    activation: u64,
     document: LayoutDocument,
     digest: String,
     sets: Vec<ActionSetSummary>,
@@ -183,35 +184,181 @@ struct InspectedDocument {
     app: AppId, account: u32, revision: u64, choice: BindingChoice, document: LayoutDocument,
 }
 static INSPECTED_DOCUMENT: OnceLock<Mutex<Option<InspectedDocument>>> = OnceLock::new();
-static LAUNCH_PROOF: OnceLock<Mutex<Option<std::sync::Weak<ActionProof>>>> = OnceLock::new();
-static ACTIVE_ACTIVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn proof_slot() -> &'static Mutex<Option<std::sync::Weak<ActionProof>>> {
-    LAUNCH_PROOF.get_or_init(|| Mutex::new(None))
+// Resolution is only a candidate. A real, current launch must bind it and
+// a independently observed compositor foreground must explicitly publish it.
+// The IPC token itself is never put into UI state, logs or persistent config.
+#[derive(Clone, PartialEq, Eq)]
+struct ActionLaunchKey {
+    owner: u64, login_epoch: u64, app: AppId, token_hash: String, instance: u64,
 }
-fn current_action_proof(app: AppId) -> Option<std::sync::Arc<ActionProof>> {
-    use std::sync::atomic::Ordering::Acquire;
-    let proof = proof_slot().lock().unwrap_or_else(|e|e.into_inner()).as_ref()?.upgrade()?;
-    if app == 0 || active_game_app_id() != app || proof.app != app || proof.account == 0
-        || ACTIVE_ACTIVATION.load(Acquire) != proof.activation
-        || selection(app) != (proof.revision, proof.choice.clone()) {
-        return None;
+impl ActionLaunchKey {
+    fn new(owner:u64,login_epoch:u64,app:AppId,token:&str,instance:u64)->Option<Self>{
+        if owner==0 || model::account_id(owner)==0 || login_epoch==0 || app==0
+            || token.is_empty() || token.len()>256 || instance==0 {return None;}
+        Some(Self{owner,login_epoch,app,token_hash:sha256_hex(token.as_bytes()),instance})
     }
-    Some(proof)
 }
+
+struct StagedActionLaunch {
+    key: ActionLaunchKey,
+    proof: Weak<ActionProof>,
+    live: AtomicBool,
+    layout_ack: AtomicBool,
+    observation_floor: Mutex<Instant>,
+}
+struct SdlReadyReceipt {
+    identity: serde_json::Value,
+    at: Instant,
+}
+struct ForegroundPublication {
+    launch: Weak<StagedActionLaunch>,
+    active_epoch:u64,
+    observed_at:Instant,
+    sdl_ready:Option<SdlReadyReceipt>,
+}
+#[derive(Default)]
+struct ActionRuntime {
+    latest: HashMap<AppId,Weak<StagedActionLaunch>>,
+    foreground:Option<ForegroundPublication>,
+}
+static ACTION_RUNTIME: OnceLock<Mutex<ActionRuntime>> = OnceLock::new();
+static ACTIVE_ACTIVATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const FOREGROUND_MAX_AGE:Duration=Duration::from_millis(500);
+const SDL_READY_MAX_AGE:Duration=Duration::from_millis(250);
+fn action_runtime()->&'static Mutex<ActionRuntime>{
+    ACTION_RUNTIME.get_or_init(||Mutex::new(ActionRuntime::default()))
+}
+fn fresh(at:Instant,now:Instant,max_age:Duration)->bool{
+    now.checked_duration_since(at).is_some_and(|age|age<=max_age)
+}
+fn latest_launch(runtime:&ActionRuntime,launch:&Arc<StagedActionLaunch>)->bool{
+    launch.live.load(Acquire) && runtime.latest.get(&launch.key.app)
+        .is_some_and(|latest|latest.ptr_eq(&Arc::downgrade(launch)))
+}
+struct CurrentAction {
+    launch:Arc<StagedActionLaunch>,
+    proof:Arc<ActionProof>,
+    active_epoch:u64,
+}
+fn checked_foreground(runtime:&ActionRuntime,app:AppId,active:AppId,activation:u64,
+    selected:&(u64,BindingChoice),now:Instant)->Option<CurrentAction>{
+    let fg=runtime.foreground.as_ref()?;
+    let launch=fg.launch.upgrade()?;
+    let proof=launch.proof.upgrade()?;
+    if app==0 || active!=app || launch.key.app!=app || proof.app!=app
+        || proof.account!=model::account_id(launch.key.owner)
+        || fg.active_epoch!=activation
+        || !fresh(fg.observed_at,now,FOREGROUND_MAX_AGE)
+        || !latest_launch(runtime,&launch)
+        || selected!=&(proof.revision,proof.choice.clone()) {return None;}
+    Some(CurrentAction{launch,proof,active_epoch:fg.active_epoch})
+}
+fn foreground_current(runtime:&ActionRuntime,app:AppId,now:Instant)->Option<CurrentAction>{
+    checked_foreground(runtime,app,active_game_app_id(),ACTIVE_ACTIVATION.load(Acquire),&selection(app),now)
+}
+fn current_action_publication(app:AppId)->Option<CurrentAction>{
+    let runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+    foreground_current(&runtime,app,Instant::now())
+}
+fn current_action_proof(app: AppId) -> Option<Arc<ActionProof>> {
+    current_action_publication(app).map(|current|current.proof)
+}
+fn same_publication(a:&CurrentAction,b:&CurrentAction)->bool{
+    a.active_epoch==b.active_epoch && Arc::ptr_eq(&a.launch,&b.launch) && Arc::ptr_eq(&a.proof,&b.proof)
+}
+fn clear_sdl_receipt(app:AppId){
+    let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+    if let Some(fg)=runtime.foreground.as_mut()
+        && fg.launch.upgrade().is_some_and(|launch|launch.key.app==app){
+        fg.sdl_ready=None;
+    }
+}
+fn note_sdl_ready(current:&CurrentAction,identity:&serde_json::Value)->bool {
+    let now=Instant::now();
+    let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+    if foreground_current(&runtime,current.proof.app,now).is_none_or(|next|!same_publication(current,&next)){return false;}
+    let fg=runtime.foreground.as_mut().expect("validated current publication");
+    fg.sdl_ready=Some(SdlReadyReceipt{identity:identity.clone(),at:now});
+    true
+}
+
 fn independently_scoped_identity(proof: &ActionProof, device: &serde_json::Value, index: usize) -> Option<serde_json::Value> {
     let set = proof.sets.get(index)?;
     if set.is_layer || set.name.is_empty() || proof.sets.iter().filter(|other|other.name == set.name).count()!=1 {
         return None;
     }
+    // The presentation summary is bounded and may not expose repeated VDF
+    // layer objects. The actual document is the authority for uniqueness
+    // and exclusion of every declared layer, not an editor preview row.
+    let mappings=proof.document.mappings();
+    let presets:Vec<_>=mappings.iter().filter(|(key,_)|*key=="preset")
+        .filter_map(|(_,value)|value.as_obj()).collect();
+    if presets.iter().filter(|preset|preset.str("name")==Some(set.name.as_str())).count()!=1
+        || presets.get(index).and_then(|preset|preset.str("name"))!=Some(set.name.as_str())
+        || mappings.iter().filter(|(key,_)|key.eq_ignore_ascii_case("action_layers"))
+            .filter_map(|(_,value)|value.as_obj())
+            .any(|layers|layers.iter().any(|(name,_)|name==set.name.as_str())){return None;}
     Some(serde_json::json!({
         "account": proof.account, "game": proof.app, "choice": proof.choice,
         "layout_sha256": proof.digest, "device": device,
         "set": set.name, "index": index,
     }))
 }
+fn saved_identity_well_formed(app:AppId,identity:&serde_json::Value,index:usize)->bool{
+    app!=0 && identity.get("game").and_then(serde_json::Value::as_u64)==Some(app as u64)
+        && identity.get("index").and_then(serde_json::Value::as_u64)==Some(index as u64)
+        && identity.get("account").and_then(serde_json::Value::as_u64).is_some_and(|id|id>0 && id<=u32::MAX as u64)
+        && identity.get("choice").is_some_and(|choice|serde_json::from_value::<BindingChoice>(choice.clone()).is_ok())
+        && identity.get("layout_sha256").and_then(serde_json::Value::as_str)
+            .is_some_and(|sha|sha.len()==64 && sha.bytes().all(|c|c.is_ascii_hexdigit()))
+        && identity.get("set").and_then(serde_json::Value::as_str).is_some_and(|set|!set.is_empty())
+        && identity.get("device").is_some_and(|d|d.is_object())
+}
 
+
+/// A desired setting is not an activation receipt. In particular the SDL
+/// producer gives the local R5 state machine a set index; it never changes
+/// a native game's ISteamInput/ISteamController action set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionSetRuntimeStatus { Unavailable, SavedOnly, SdlR5Ready }
+impl ActionSetRuntimeStatus {
+    pub fn is_saved(self)->bool{self!=Self::Unavailable}
+    pub fn is_sdl_r5_ready(self)->bool{self==Self::SdlR5Ready}
+    pub fn native_action_set_applied(self)->bool{false}
+    pub fn legacy_action_set_applied(self)->bool{false}
+    pub fn virtual_action_set_applied(self)->bool{false}
+}
 
 impl ActionSetSummary {
+    /// Same desired identity readback and, if available, an independently
+    /// observed fresh SDL3 R5 consumer handoff. Never claim physical delivery.
+    pub fn runtime_action_status(app:AppId,identity:&serde_json::Value,index:usize)->ActionSetRuntimeStatus{
+        let stored={
+            let mut cache=game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
+            cache.refresh_if_stale(&game_controller_config_path(),false);
+            cache.scoped_games.contains(&app) && cache.identities.get(&app).is_some_and(|ids|ids.contains(identity))
+                && cache.store.games.contains_key(&app)
+        };
+        if !stored || !saved_identity_well_formed(app,identity,index){
+            return ActionSetRuntimeStatus::Unavailable;
+        }
+        let now=Instant::now();
+        let runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(current)=foreground_current(&runtime,app,now)
+            && identity.get("device").and_then(|device|independently_scoped_identity(&current.proof,device,index)).as_ref()==Some(identity)
+            && runtime.foreground.as_ref().and_then(|fg|fg.sdl_ready.as_ref())
+                .is_some_and(|receipt|receipt.identity==*identity && fresh(receipt.at,now,SDL_READY_MAX_AGE)){
+            return ActionSetRuntimeStatus::SdlR5Ready;
+        }
+        ActionSetRuntimeStatus::SavedOnly
+    }
+    /// Revision transport ACK alone does not prove the native parsed action
+    /// or any set was selected. Older legacy receivers do not ACK at all.
+    pub fn layout_revision_acknowledged(app:AppId,account:u32,revision:u64,digest:&str)->bool{
+        current_action_publication(app).is_some_and(|current|current.proof.account==account
+            && current.proof.revision==revision && current.proof.digest==digest
+            && current.launch.layout_ack.load(Acquire))
+    }
     pub fn selection_revision(app_id: AppId) -> u64 { selection(app_id).0 }
     /// Expose the actual document, not the stored desired identity. A resolved
     /// active launch may prove Auto or Workshop. A local built-in/user layout
@@ -351,6 +498,127 @@ pub(crate) fn selection(app_id: AppId) -> (u64, BindingChoice) {
 pub(crate) struct LaunchLayout {
     pub current: Option<(u64, ResolvedLayout)>,
     pub acknowledged: Option<u64>,
+    action_launch:Option<Arc<StagedActionLaunch>>,
+}
+
+impl LaunchLayout {
+    fn candidate(&self)->Option<&Arc<ActionProof>>{
+        let (revision,layout)=self.current.as_ref()?;
+        let proof=layout._action_proof.as_ref()?;
+        if proof.revision!=*revision || selection(proof.app)!=(proof.revision,proof.choice.clone()){return None;}
+        Some(proof)
+    }
+
+    pub(crate) fn action_document_stamp(&self)->Option<(u64,String)>{
+        let proof=self.candidate()?;
+        Some((proof.revision,proof.digest.clone()))
+    }
+
+    /// Called only by the authenticated session after resolving the cache and
+    /// rechecking its current full owner, login generation, launch token and
+    /// independently identified instance. Staging alone grants no activity.
+    pub(crate) fn bind_action_launch(&mut self,owner:u64,login_epoch:u64,app:AppId,token:&str,instance:u64)->bool{
+        let Some(key)=ActionLaunchKey::new(owner,login_epoch,app,token,instance) else{
+            self.retire_action_foreground();return false;
+        };
+        let Some(proof)=self.candidate().cloned().filter(|p|p.app==app && p.account==model::account_id(owner)) else{
+            self.retire_action_foreground();return false;
+        };
+        if self.action_launch.as_ref().is_some_and(|old|old.key==key && old.live.load(Acquire)
+            && old.proof.ptr_eq(&Arc::downgrade(&proof))){
+            let runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+            return latest_launch(&runtime,self.action_launch.as_ref().unwrap());
+        }
+        self.retire_action_foreground();
+        let launch=Arc::new(StagedActionLaunch{key,proof:Arc::downgrade(&proof),
+            live:AtomicBool::new(true),layout_ack:AtomicBool::new(false),observation_floor:Mutex::new(Instant::now())});
+        let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+        runtime.latest.retain(|_,weak|weak.upgrade().is_some_and(|x|x.live.load(Acquire)));
+        if let Some(old)=runtime.latest.insert(app,Arc::downgrade(&launch)).and_then(|old|old.upgrade()){
+            old.live.store(false,Release);
+        }
+        if runtime.foreground.as_ref().is_some_and(|fg|fg.launch.upgrade().is_none_or(|old|old.key.app==app)){
+            runtime.foreground=None;
+        }
+        self.action_launch=Some(launch);
+        true
+    }
+
+    /// 01 must supply the actual compositor observation timestamp (not this
+    /// call's time), after matching the same live instance/current login and
+    /// launch token. Repeated stale observations cannot renew the 500ms lease.
+    /// A false result retires this publication; no playing-AppId fallback.
+    pub(crate) fn confirm_action_foreground(&self,owner:u64,login_epoch:u64,app:AppId,token:&str,
+        instance:u64,revision:u64,digest:&str,observed_at:Instant)->bool{
+        let now=Instant::now();
+        let epoch=ACTIVE_ACTIVATION.load(Acquire);
+        let valid=(||{
+            let key=ActionLaunchKey::new(owner,login_epoch,app,token,instance)?;
+            let launch=self.action_launch.as_ref()?;
+            let proof=self.candidate()?;
+            let (_,layout)=self.current.as_ref()?;
+            if launch.key!=key || !launch.proof.ptr_eq(&Arc::downgrade(proof)) || proof.revision!=revision
+                || proof.digest!=digest || !fresh(observed_at,now,FOREGROUND_MAX_AGE)
+                || active_game_app_id()!=app || !layout.document_digest_matches(digest){return None;}
+            Some((launch.clone(),proof.clone(),epoch))
+        })();
+        let Some((launch,proof,epoch))=valid else{self.clear_foreground_only();return false;};
+        let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+        let now=Instant::now();
+        let mut floor=launch.observation_floor.lock().unwrap_or_else(|e|e.into_inner());
+        if !latest_launch(&runtime,&launch) || active_game_app_id()!=app || ACTIVE_ACTIVATION.load(Acquire)!=epoch
+            || selection(app)!=(revision,proof.choice.clone()) || !fresh(observed_at,now,FOREGROUND_MAX_AGE)
+            || observed_at < *floor {
+            drop(floor);drop(runtime);self.clear_foreground_only();return false;
+        }
+        *floor=observed_at;
+        drop(floor);
+        let inherited=runtime.foreground.take().and_then(|prior|{
+            (prior.launch.ptr_eq(&Arc::downgrade(&launch)) && prior.active_epoch==epoch
+                && observed_at>=prior.observed_at && fresh(prior.observed_at,now,FOREGROUND_MAX_AGE))
+                .then_some(prior.sdl_ready).flatten()
+        });
+        runtime.foreground=Some(ForegroundPublication{launch:Arc::downgrade(&launch),active_epoch:epoch,
+            observed_at,sdl_ready:inherited});
+        true
+    }
+
+    /// Cover/focus loss may later reacquire the *same* current launch. The
+    /// staged document can remain, but its foreground authority is cleared.
+    pub(crate) fn clear_foreground_only(&self){
+        let Some(launch)=&self.action_launch else{return;};
+        let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+        // A late/replayed observation from before cover cannot reacquire.
+        *launch.observation_floor.lock().unwrap_or_else(|e|e.into_inner())=Instant::now();
+        if runtime.foreground.as_ref().is_some_and(|fg|fg.launch.ptr_eq(&Arc::downgrade(launch))){
+            runtime.foreground=None;
+        }
+    }
+
+    /// Exit, logout, same-app restart, or replacement retires this exact
+    /// launch irrevocably. A stale cache cannot clear a successor's proof.
+    pub(crate) fn retire_action_foreground(&self){
+        let Some(launch)=&self.action_launch else{return;};
+        launch.live.store(false,Release);
+        let mut runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+        let weak=Arc::downgrade(launch);
+        if runtime.latest.get(&launch.key.app).is_some_and(|old|old.ptr_eq(&weak)){
+            runtime.latest.remove(&launch.key.app);
+        }
+        if runtime.foreground.as_ref().is_some_and(|fg|fg.launch.ptr_eq(&weak)){runtime.foreground=None;}
+    }
+
+    pub(crate) fn acknowledge_action_layout(&self,revision:u64)->bool{
+        let Some(launch)=&self.action_launch else{return false;};
+        let Some(proof)=self.candidate() else{return false;};
+        let runtime=action_runtime().lock().unwrap_or_else(|e|e.into_inner());
+        if !latest_launch(&runtime,launch) || !launch.proof.ptr_eq(&Arc::downgrade(proof))
+            || revision!=proof.revision {return false;}
+        launch.layout_ack.store(true,Release);true
+    }
+}
+impl Drop for LaunchLayout {
+    fn drop(&mut self){self.retire_action_foreground();}
 }
 
 fn is_mappings(text: &str) -> bool {
@@ -576,6 +844,11 @@ impl ResolvedLayout {
         let source = format!("{label} ({})", path.display());
         Self { text, source, path: Some(path), workshop_id: None, _action_proof: None }
     }
+    fn document_digest_matches(&self,expected:&str)->bool{
+        let matches=|text:&str|LayoutDocument::parse(text).ok().is_some_and(|doc|layout_sha256(&doc)==expected);
+        matches(&self.text) && self.path.as_ref().is_none_or(|path|
+            storage::read_file(path).ok().is_some_and(|current|matches(&current)))
+    }
 }
 
 fn explicit_local(choice: &BindingChoice, steam_root: &Path, account: u32, app_id: AppId) -> Option<ResolvedLayout> {
@@ -657,17 +930,14 @@ async fn resolve_layout_inner(
     ResolvedLayout::default()
 }
 
-/// Only the authenticated game IPC dispatcher calls this wrapper. The
-/// inspection functions below call the inner resolver instead; their previews
-/// cannot establish runtime owner proof. A weak reference survives exactly
-/// while the launch cache retains this resolved document.
+/// Only the authenticated game IPC dispatcher calls this wrapper. Resolve
+/// and parse first, but never publish a runtime action proof here. The
+/// launch cache must bind the current login/instance and confirm foreground.
+/// Inspection/template/community previews use the inner resolver instead.
 pub(crate) async fn resolve_layout(
     conn: Option<&Connection>, app_id: AppId, account: u32, steam_root: &Path, install_dir: &Path,
     choice: &BindingChoice, officials: Option<&[(usize, u64, String)]>,
 ) -> ResolvedLayout {
-    use std::sync::atomic::Ordering::Acquire;
-    let activation = ACTIVE_ACTIVATION.load(Acquire);
-    let active = active_game_app_id();
     let start = selection(app_id);
     let mut resolved = resolve_layout_inner(conn, app_id, account, steam_root, install_dir, choice, officials).await;
     // Never turn a fallback for an explicitly chosen but missing Workshop or
@@ -677,18 +947,16 @@ pub(crate) async fn resolve_layout(
         BindingChoice::Auto => true,
         other => explicit_local(other, steam_root, account, app_id).is_some_and(|local| local.text == resolved.text),
     };
-    if active == app_id && app_id != 0 && account != 0 && exact && start.1 == *choice
-        && active_game_app_id() == active && ACTIVE_ACTIVATION.load(Acquire) == activation
+    if app_id != 0 && account != 0 && exact && start.1 == *choice
         && selection(app_id) == start
         && let Ok(document) = LayoutDocument::parse(&resolved.text)
     {
         let (_, sets) = parse_vdf_summary(&document.write());
         let proof = std::sync::Arc::new(ActionProof {
             app: app_id, account, revision: start.0, choice: choice.clone(),
-            activation, digest: layout_sha256(&document), document, sets,
+            digest: layout_sha256(&document), document, sets,
         });
-        resolved._action_proof = Some(proof.clone());
-        *proof_slot().lock().unwrap_or_else(|e|e.into_inner()) = Some(std::sync::Arc::downgrade(&proof));
+        resolved._action_proof = Some(proof);
     }
     resolved
 }
@@ -1311,8 +1579,8 @@ fn game_config_cache() -> &'static Mutex<CachedGameControllerConfigs> {
 pub fn set_active_game_app_id(app_id: AppId) {
     let prev = ACTIVE_GAME_APP_ID.swap(app_id, std::sync::atomic::Ordering::AcqRel);
     if prev != app_id {
-        ACTIVE_ACTIVATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        *proof_slot().lock().unwrap_or_else(|e|e.into_inner()) = None;
+        ACTIVE_ACTIVATION.fetch_add(1, AcqRel);
+        action_runtime().lock().unwrap_or_else(|e|e.into_inner()).foreground=None;
         let mut guard = game_config_cache().lock().unwrap_or_else(|e| e.into_inner());
         guard.last_checked = None;
     }
@@ -1340,8 +1608,10 @@ pub fn game_controller_config(app_id: AppId) -> Option<GameControllerRuntimeConf
 
 /// Exact scoped consumer entry for the native/legacy receiver. The caller must
 /// provide the independently established identity, not the value read from disk.
-pub(crate) fn active_game_controller_config_scoped(identity: &serde_json::Value, index: usize) -> Option<GameControllerRuntimeConfig> {
+fn active_game_controller_config_scoped(current:&CurrentAction,identity: &serde_json::Value, index: usize) -> Option<GameControllerRuntimeConfig> {
     let app_id = active_game_app_id();
+    if identity.get("device").and_then(|device|independently_scoped_identity(&current.proof,device,index)).as_ref()!=Some(identity)
+        || current_action_publication(app_id).is_none_or(|next|!same_publication(current,&next)){return None;}
     if app_id == 0 || identity.get("game").and_then(serde_json::Value::as_u64) != Some(app_id as u64)
         || identity.get("device").is_none() || identity.get("index").and_then(serde_json::Value::as_u64) != Some(index as u64) {
         return None;
@@ -1361,30 +1631,45 @@ pub(crate) enum ScopedActionSet {
     Ready(GameControllerRuntimeConfig),
 }
 
+fn valid_sdl_device(device:&serde_json::Value)->bool{
+    device.get("backend").and_then(serde_json::Value::as_str)==Some("SDL3")
+        && device.get("id").and_then(serde_json::Value::as_str).is_some_and(|id|!id.is_empty())
+        && device.get("slot").and_then(serde_json::Value::as_u64).is_some_and(|slot|slot<4)
+        && device.get("vendor").and_then(serde_json::Value::as_u64).is_some()
+        && device.get("product").and_then(serde_json::Value::as_u64).is_some()
+        // Transport label may legitimately be Unknown; the independently
+        // produced connection instance + sole slot are the identity proof.
+        && device.get("transport").and_then(serde_json::Value::as_str).is_some_and(|t|!t.is_empty())
+}
 pub(crate) fn runtime_action_set_for_device(app: AppId, device: Option<&serde_json::Value>) -> ScopedActionSet {
     if app == 0 { return ScopedActionSet::Legacy; }
     let identities = {
         let path = game_controller_config_path();
         let mut guard = game_config_cache().lock().unwrap_or_else(|e|e.into_inner());
         guard.refresh_if_stale(&path, false);
-        if !guard.scoped_games.contains(&app) { return ScopedActionSet::Legacy; }
-        guard.identities.get(&app).cloned().unwrap_or_default()
+        if !guard.scoped_games.contains(&app) {None}else{Some(guard.identities.get(&app).cloned().unwrap_or_default())}
     };
-    let Some(proof) = current_action_proof(app) else { return ScopedActionSet::Unavailable; };
-    let Some(device) = device else { return ScopedActionSet::Unavailable; };
-    let mut matches = proof.sets.iter().enumerate().filter_map(|(index, _)| {
-        let identity = independently_scoped_identity(&proof, device, index)?;
-        identities.contains(&identity).then_some((index, identity))
-    });
-    let Some((index, identity)) = matches.next() else { return ScopedActionSet::Unavailable; };
-    if matches.next().is_some() || current_action_proof(app).is_none_or(|next|!std::sync::Arc::ptr_eq(&proof,&next)) {
-        return ScopedActionSet::Unavailable;
+    let Some(identities)=identities else{clear_sdl_receipt(app);return ScopedActionSet::Legacy;};
+    let result=(||{
+        let current=current_action_publication(app)?;
+        let device=device.filter(|d|valid_sdl_device(d))?;
+        let mut matches=current.proof.sets.iter().enumerate().filter_map(|(index,_)|{
+            let identity=independently_scoped_identity(&current.proof,device,index)?;
+            identities.contains(&identity).then_some((index,identity))
+        });
+        let (index,identity)=matches.next()?;
+        if matches.next().is_some(){return None;}
+        let config=active_game_controller_config_scoped(&current,&identity,index)?;
+        // The sole SDL3 caller hands this to r5_sample immediately. This
+        // records that scoped handoff *only*, not a generated event or a
+        // native/legacy/virtual receiver activation.
+        if !note_sdl_ready(&current,&identity){return None;}
+        Some(config)
+    })();
+    match result{
+        Some(config)=>ScopedActionSet::Ready(config),
+        None=>{clear_sdl_receipt(app);ScopedActionSet::Unavailable}
     }
-    let Some(config) = active_game_controller_config_scoped(&identity, index) else { return ScopedActionSet::Unavailable; };
-    if current_action_proof(app).is_none_or(|next|!std::sync::Arc::ptr_eq(&proof,&next)) {
-        return ScopedActionSet::Unavailable;
-    }
-    ScopedActionSet::Ready(config)
 }
 
 /// Look up per-game controller runtime overrides for the currently active game, if any.
@@ -1408,7 +1693,7 @@ mod tests {
         let document = LayoutDocument::parse(SAMPLE_VDF).unwrap();
         let (_, sets) = parse_vdf_summary(&document.write());
         let mut proof = ActionProof {
-            app: 42, account: 10, activation: 1, revision: 2,
+            app: 42, account: 10, revision: 2,
             choice: BindingChoice::Auto, digest: layout_sha256(&document), document, sets,
         };
         let device = serde_json::json!({"id":"one","slot":0});
@@ -1424,6 +1709,88 @@ mod tests {
         let duplicate = proof.sets[0].clone();
         proof.sets.push(duplicate);
         assert!(independently_scoped_identity(&proof, &device, 0).is_none());
+    }
+
+    #[test]
+    fn w14_action_launch_key_rejects_same_app_restart_login_owner_or_instance_change(){
+        let a=ActionLaunchKey::new(76561197960265738,7,42,"fixture-token-a",11).unwrap();
+        assert!(ActionLaunchKey::new(a.owner,0,42,"fixture-token-a",11).is_none());
+        assert!(ActionLaunchKey::new(a.owner,7,42,"",11).is_none());
+        assert!(ActionLaunchKey::new(a.owner,7,42,"fixture-token-a",0).is_none());
+        assert!(a!=ActionLaunchKey::new(a.owner,7,42,"fixture-token-b",11).unwrap());
+        assert!(a!=ActionLaunchKey::new(a.owner,8,42,"fixture-token-a",11).unwrap());
+        assert!(a!=ActionLaunchKey::new(a.owner+1,7,42,"fixture-token-a",11).unwrap());
+        assert!(a!=ActionLaunchKey::new(a.owner,7,42,"fixture-token-a",12).unwrap());
+        assert_ne!(a.token_hash,"fixture-token-a");
+    }
+
+    #[test]
+    fn w14_action_proof_freshness_device_and_weak_retirement_are_fail_closed(){
+        let now=Instant::now();
+        assert!(fresh(now,now,FOREGROUND_MAX_AGE));
+        assert!(!fresh(now+Duration::from_secs(1),now,FOREGROUND_MAX_AGE));
+        assert!(!fresh(now,now+Duration::from_secs(1),FOREGROUND_MAX_AGE));
+        let device=serde_json::json!({"backend":"SDL3","id":"fixture-connection","vendor":1,"product":2,"slot":0,"transport":"Usb"});
+        assert!(valid_sdl_device(&device));
+        let mut unplug=device.clone();unplug["id"]=serde_json::Value::Null;
+        assert!(!valid_sdl_device(&unplug));
+        let mut virtual_pad=device.clone();virtual_pad["backend"]="Virtual".into();
+        assert!(!valid_sdl_device(&virtual_pad));
+        let document=LayoutDocument::parse(SAMPLE_VDF).unwrap();
+        let (_,sets)=parse_vdf_summary(&document.write());
+        let proof=Arc::new(ActionProof{app:42,account:10,revision:1,choice:BindingChoice::Auto,
+            digest:layout_sha256(&document),document,sets});
+        let weak=Arc::downgrade(&proof);
+        let make_launch=|token:&str,instance:u64|Arc::new(StagedActionLaunch{
+            key:ActionLaunchKey::new(76561197960265738,1,42,token,instance).unwrap(),
+            proof:weak.clone(),live:AtomicBool::new(true),layout_ack:AtomicBool::new(false),
+            observation_floor:Mutex::new(now),
+        });
+        let mut runtime=ActionRuntime::default();
+        let first=make_launch("fixture-one",1);
+        runtime.latest.insert(42,Arc::downgrade(&first));
+        assert!(latest_launch(&runtime,&first));
+        // Parsed/staged and playing AppID are insufficient on their own.
+        let selection=(1,BindingChoice::Auto);
+        assert!(checked_foreground(&runtime,42,42,9,&selection,now).is_none());
+        runtime.foreground=Some(ForegroundPublication{launch:Arc::downgrade(&first),
+            active_epoch:9,observed_at:now,sdl_ready:None});
+        assert!(checked_foreground(&runtime,42,42,9,&selection,now).is_some());
+        assert!(checked_foreground(&runtime,42,0,9,&selection,now).is_none());
+        assert!(checked_foreground(&runtime,42,42,10,&selection,now).is_none());
+        assert!(checked_foreground(&runtime,42,42,9,&(2,BindingChoice::Auto),now).is_none());
+        assert!(checked_foreground(&runtime,42,42,9,&selection,now+Duration::from_secs(1)).is_none());
+        let next=make_launch("fixture-two",2);
+        runtime.latest.insert(42,Arc::downgrade(&next));
+        assert!(!latest_launch(&runtime,&first));
+        assert!(checked_foreground(&runtime,42,42,9,&selection,now).is_none());
+        assert!(latest_launch(&runtime,&next));
+        next.live.store(false,Release);
+        assert!(!latest_launch(&runtime,&next));
+        let original=independently_scoped_identity(&proof,&device,0).unwrap();
+        assert!(saved_identity_well_formed(42,&original,0));
+        assert!(!saved_identity_well_formed(43,&original,0));
+        let mut broken=original.clone();broken["layout_sha256"]="wrong".into();
+        assert!(!saved_identity_well_formed(42,&broken,0));
+        let mut replug=device.clone();replug["id"]="different-connection".into();
+        assert_ne!(independently_scoped_identity(&proof,&replug,0).unwrap(),original);
+        drop(proof);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn w14_candidate_digest_and_receiver_status_do_not_claim_activation(){
+        let doc=LayoutDocument::parse(SAMPLE_VDF).unwrap();
+        let digest=layout_sha256(&doc);
+        let mut layout=ResolvedLayout{text:SAMPLE_VDF.into(),..Default::default()};
+        assert!(layout.document_digest_matches(&digest));
+        layout.text.clear();
+        assert!(!layout.document_digest_matches(&digest));
+        for status in [ActionSetRuntimeStatus::Unavailable,ActionSetRuntimeStatus::SavedOnly,ActionSetRuntimeStatus::SdlR5Ready]{
+            assert!(!status.native_action_set_applied());
+            assert!(!status.legacy_action_set_applied());
+            assert!(!status.virtual_action_set_applied());
+        }
     }
 
     const SAMPLE_VDF: &str = r##""controller_mappings"
