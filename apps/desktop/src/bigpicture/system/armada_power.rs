@@ -2053,25 +2053,14 @@ fn gpu_bound_read(generation: &GpuGeneration, property: Option<&str>) -> Result<
 fn read_managed_gpu() -> Option<(GpuCapability, Option<GpuTuningSnapshot>)> {
     let bus = gpu_bus_generation();
     let begin = gpu_devfreq_readback(bus.clone())?;
-    let read = |property| output(gpu_bound_read(&begin.generation, property));
-    let pair = read_gpu_tuning_bound(&begin, &mut |cmd| TuningIo::from_output(output(cmd)));
-    let control = (|| {
-        let state = pair?;
-        managed_limit::GpuControl::verified(
-            &read(None)?,
-            &read(Some(managed_limit::GPU_MODES))?,
-            &read(Some(managed_limit::GPU_CLOCK_MIN))?,
-            &read(Some(managed_limit::GPU_CLOCK_MAX))?,
-            state.target,
-            &begin.available_hz,
-        )
-    })();
+    // Read the same pair on either side of the contract, not twice before it.
+    let provider = read_gpu_contract_snapshot(&begin, &mut |request| TuningIo::from_output(output(request)));
     let mut end = gpu_devfreq_readback(bus.clone())?;
     if end.generation != begin.generation || end.available_hz != begin.available_hz
         || gpu_bus_generation() != bus { return None; }
     // Linux physical frequency is still available without a bus owner.
     // Provider state is never published as MHz without a verified contract.
-    let pair = control.as_ref().and(pair);
+    let (control, pair) = provider.unzip();
     end.control = control;
     Some((end, pair))
 }
@@ -2228,38 +2217,42 @@ struct AppliedTuning {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn read_gpu_mode(execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> Option<bool> {
-    match parse_busctl_string(&execute(TuneProperty::GpuLevel.get()).data()?).ok()?.as_str() {
-        "auto" => Some(false), "manual" => Some(true), _ => None,
-    }
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn read_gpu_tuning(execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo)
-    -> Option<GpuTuningSnapshot> {
-    let manual = read_gpu_mode(execute)?;
-    let raw = execute(TuneProperty::GpuClock.get()).data()?;
+fn read_gpu_pair_once(generation: &GpuGeneration,
+    execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> Option<GpuTuningSnapshot> {
+    let (_, owner) = generation.bus.as_ref()?;
+    if !valid_unique_owner(owner) { return None; }
+    let mut read = |name| execute(gpu_bound_read(generation, Some(name))).data();
+    let manual = match parse_busctl_string(&read("GpuPerformanceLevel")?).ok()?.as_str() {
+        "auto" => false, "manual" => true, _ => return None,
+    };
+    let raw = read("ManualGpuClock")?;
     let ("u", target) = parse_clock(&raw)? else { return None; };
-    let signature = "u";
-    // An unsupported original value cannot be restored with the existing
-    // typed setter. Do not enter manual mode on such a partial snapshot.
-    if target == 0 || read_gpu_mode(execute)? != manual { return None; }
-    let repeated = execute(TuneProperty::GpuClock.get()).data()?;
-    if parse_clock(&repeated)? != (signature, target) { return None; }
-    Some(GpuTuningSnapshot { manual, signature, target })
+    (target != 0).then_some(GpuTuningSnapshot { manual, signature: "u", target })
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn read_gpu_tuning_bound(capability: &GpuCapability,
     execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo) -> Option<GpuTuningSnapshot> {
-    let (_, owner) = capability.generation.bus.as_ref()?;
-    if !valid_unique_owner(owner) { return None; }
-    read_gpu_tuning(&mut |request| {
-        let Ok(cmd) = request else { return TuningIo::NotSent };
-        // Address the named service's proven unique owner, not whichever
-        // daemon subsequently acquires the well-known name.
-        execute(gpu_bound_read(&capability.generation, cmd.args.get(6).map(String::as_str)))
-    })
+    let first = read_gpu_pair_once(&capability.generation, execute)?;
+    (read_gpu_pair_once(&capability.generation, execute)? == first).then_some(first)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_gpu_contract_snapshot(capability: &GpuCapability,
+    execute: &mut impl FnMut(Result<ArgvCommand, ArmadaPowerError>) -> TuningIo)
+    -> Option<(managed_limit::GpuControl, GpuTuningSnapshot)> {
+    let first = read_gpu_pair_once(&capability.generation, execute)?;
+    let mut read = |property| execute(gpu_bound_read(&capability.generation, property)).data();
+    let control = managed_limit::GpuControl::verified(
+        &read(None)?, &read(Some(managed_limit::GPU_MODES))?,
+        &read(Some(managed_limit::GPU_CLOCK_MIN))?, &read(Some(managed_limit::GPU_CLOCK_MAX))?,
+        first.target, &capability.available_hz,
+    )?;
+    // The service may change mode/clock without replacing its D-Bus owner
+    // or device. A split sample is not an observed target or a writable cap.
+    // Kernel Hz telemetry remains independent. No extra Get or Set is needed.
+    let last = read_gpu_pair_once(&capability.generation, execute)?;
+    (first == last).then_some((control, last))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -3544,6 +3537,50 @@ mod tests {
                 _ => return None,
             }
             Some(String::new())
+        }
+    }
+
+    #[test]
+    fn w40_gpu_contract_brackets_mode_and_clock_without_more_reads_or_any_write() {
+        let cap = GpuCapability::fixture(&[160, 222, 734, 1100], 1, true);
+        let contract = concat!(
+            ".AvailableGpuPerformanceLevels property as 2 \"auto\" \"manual\" const\n",
+            ".GpuPerformanceLevel property s \"auto\" emits-change writable\n",
+            ".ManualGpuClock property u 222 emits-change writable\n",
+            ".ManualGpuClockMin property u 160 const\n.ManualGpuClockMax property u 1100 const\n",
+        );
+        for (mode, clock, accepted) in [
+            ("auto", "u 222", true), ("manual", "u 222", false),
+            ("auto", "u 734", false), ("auto", "q 222", false),
+        ] {
+            let (mut during_contract, mut calls) = (false, 0);
+            let sample = read_gpu_contract_snapshot(&cap, &mut |request| {
+                let cmd = request.expect("bound offline read");
+                assert_eq!(cmd.args[3], ":1.7");
+                assert!(cmd.gpu_set_guard.is_none());
+                calls += 1;
+                let value = match (cmd.args[2].as_str(), cmd.args.get(6).map(String::as_str)) {
+                    ("get-property", Some("GpuPerformanceLevel")) => {
+                        let level = if during_contract { mode } else { "auto" };
+                        return TuningIo::Reply(format!("s \"{level}\""));
+                    }
+                    ("get-property", Some("ManualGpuClock")) => if during_contract { clock } else { "u 222" },
+                    ("introspect", None) => { during_contract = true; contract },
+                    ("get-property", Some(managed_limit::GPU_MODES)) => r#"as 2 "auto" "manual""#,
+                    ("get-property", Some(managed_limit::GPU_CLOCK_MIN)) => "u 160",
+                    ("get-property", Some(managed_limit::GPU_CLOCK_MAX)) => "u 1100",
+                    _ => panic!("unexpected operation"),
+                };
+                TuningIo::Reply(value.to_owned())
+            });
+            assert_eq!(calls, 8);
+            assert_eq!(sample.is_some(), accepted, "{mode}, {clock}");
+            if let Some((control, actual)) = sample {
+                assert!(control.requestable);
+                assert_eq!(control.legal_mhz, [160, 222, 734, 1100]);
+                assert!(!actual.manual);
+                assert_eq!(actual.target, 222);
+            }
         }
     }
 
