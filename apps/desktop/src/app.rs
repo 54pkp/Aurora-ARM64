@@ -1489,7 +1489,7 @@ mod voice_root_ptt {
     // App-side adapter for the PTT contract from SteamInRust
     // (0d2061090d99a61d97d78e4ccf6a89ab32a0ffc8).
     // Copyright (c) 2026 SteamInRust contributors. MIT; see crates/voice/LICENSE.
-    use egui::{Event, Key, PointerButton, RawInput, ViewportId};
+    use egui::{Event, Key, Modifiers, PointerButton, RawInput, ViewportId};
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Input {
@@ -1505,6 +1505,9 @@ mod voice_root_ptt {
 
     impl Binding {
         pub(super) fn from_name(saved: &str) -> Option<Self> {
+            if !client::voice::ptt::root_assignable(saved) {
+                return None;
+            }
             let name = client::voice::ptt::KEYS.iter().copied().find(|key| *key == saved)?;
             let input = match name {
                 "MouseMiddle" => Input::Mouse(PointerButton::Middle),
@@ -1541,14 +1544,6 @@ mod voice_root_ptt {
         Key(&'static str, bool),
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn publish(change: Change) {
-        match change {
-            Change::Reset => { client::voice::ptt::reset(); }
-            Change::Key(key, down) => { client::voice::ptt::set_key(key, down); }
-        }
-    }
-
     #[derive(Clone, Copy)]
     struct Press {
         binding: Binding,
@@ -1559,6 +1554,8 @@ mod voice_root_ptt {
     pub(super) struct RootPtt {
         scope: Option<Scope>,
         published: Option<Binding>,
+        #[cfg(target_os = "linux")]
+        generation: Option<u64>,
         // Retain only supported, actually delivered root input edges, including
         // unconsumed presses before PTT is enabled or rebound. Raw egui-winit
         // repeat is not populated yet; an observed down never re-arms a new scope.
@@ -1568,33 +1565,94 @@ mod voice_root_ptt {
     impl RootPtt {
         pub(super) fn scope(&self) -> Option<Scope> { self.scope }
 
-        pub(super) fn reset(&mut self, mut emit: impl FnMut(Change)) {
+        fn clear_scope(&mut self) {
             self.scope = None;
             self.published = None;
-            emit(Change::Reset);
         }
 
-        pub(super) fn before_navigation(
+        #[cfg(target_os = "linux")]
+        pub(super) fn retire_native(&mut self) {
+            self.clear_scope();
+            self.generation = None;
+            client::voice::ptt::retire_root();
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn before_native_navigation(
             &mut self,
+            ctx: &egui::Context,
             raw: &mut RawInput,
             binding: Option<Binding>,
             scope: Option<Scope>,
-            mut emit: impl FnMut(Change),
+            sampled_generation: u64,
+        ) -> bool {
+            use client::voice::ptt;
+            if raw.viewport_id != ViewportId::ROOT {
+                return false;
+            }
+            if self.generation != Some(sampled_generation) {
+                // Never forget the physical level/consumed releases when an
+                // actor cuts or regrants this same account and call.
+                self.clear_scope();
+            }
+            // eframe calls the hook before egui applies the new batch. Only
+            // the matching viewport can supply the previous held modifiers.
+            let held_modifiers = crate::bigpicture::input::root_voice_held_modifiers(ctx, raw);
+            let mut generation = Some(sampled_generation);
+            let pressed = self.before_navigation(raw, held_modifiers, binding, scope, |change, next| {
+                let Some(current) = generation else { return false };
+                match change {
+                    Change::Reset => {
+                        // Compare-and-replace, never fetch a new generation after
+                        // a concurrent actor reset and replay this old batch.
+                        generation = ptt::replace_root_binding(current, next);
+                        generation.is_some()
+                    }
+                    Change::Key(key, down) => {
+                        let accepted = ptt::publish_root(current, key, down);
+                        if !accepted {
+                            generation = None;
+                        }
+                        accepted
+                    }
+                }
+            });
+            self.generation = generation;
+            pressed
+        }
+
+        // The optional binding accompanies Reset only. The real adapter
+        // commits the epoch transition and binding together before any edge.
+        fn before_navigation(
+            &mut self,
+            raw: &mut RawInput,
+            held_modifiers: Option<Modifiers>,
+            binding: Option<Binding>,
+            scope: Option<Scope>,
+            mut emit: impl FnMut(Change, Option<&'static str>) -> bool,
         ) -> bool {
             if raw.viewport_id != ViewportId::ROOT {
                 return false;
             }
-            let closing = raw.viewports.get(&ViewportId::ROOT)
-                .is_some_and(|root| root.close_requested() || root.focused == Some(false));
+            let closing = raw.viewports.get(&ViewportId::ROOT).is_some_and(|root| {
+                root.close_requested() || root.focused == Some(false) || root.minimized == Some(true)
+            });
             let blurred = raw.events.iter().any(|event| matches!(event, Event::WindowFocused(false)));
             let refocused = raw.events.iter().any(|event| matches!(event, Event::WindowFocused(true)));
-            let pointer_lost = self.published.is_some_and(|held| matches!(held.input, Input::Mouse(_)))
-                && raw.events.iter().any(|event| matches!(event, Event::PointerGone));
-            let focused = raw.focused && !closing && !blurred && !pointer_lost;
-            let active = if focused { scope } else { None };
-            if self.scope != active {
-                self.reset(&mut emit);
-                self.scope = active;
+            // A delivered native batch is the unit of authorization. PointerGone
+            // defeats even the first mouse down, in either order, but is not
+            // a keyboard focus change.
+            let pointer_gone = raw.events.iter().any(|event| matches!(event, Event::PointerGone));
+            let scope_mouse = scope.is_some_and(|s| matches!(s.binding.input, Input::Mouse(_)));
+            let held_mouse = self.published.is_some_and(|b| matches!(b.input, Input::Mouse(_)));
+            let focused = raw.focused && !closing && !blurred
+                && !crate::bigpicture::BigPicture::root_voice_batch_blocked(raw, held_modifiers);
+            let active = if focused && !(pointer_gone && scope_mouse) { scope } else { None };
+            if self.scope != active || (pointer_gone && (scope_mouse || held_mouse)) {
+                self.clear_scope();
+                if emit(Change::Reset, active.map(|s| s.binding.name)) {
+                    self.scope = active;
+                }
             }
             let mut fresh_press = false;
             raw.events.retain(|event| {
@@ -1604,7 +1662,9 @@ mod voice_root_ptt {
                         self.presses.remove(i);
                         if self.published == Some(press.binding) {
                             self.published = None;
-                            emit(Change::Key(press.binding.name, false));
+                            if !emit(Change::Key(press.binding.name, false), None) {
+                                self.clear_scope();
+                            }
                         }
                     }
                     // Suppress both edges of the same consumed press; don't
@@ -1621,13 +1681,17 @@ mod voice_root_ptt {
                 if !down {
                     return true;
                 }
-                let captured = focused && !refocused && !repeat && binding == Some(observed)
-                    && active.is_some_and(|scope| scope.binding == observed);
+                let eligible = focused && !refocused && !repeat && binding == Some(observed)
+                    && self.scope.is_some_and(|scope| scope.binding == observed);
+                let captured = eligible && emit(Change::Key(observed.name, true), None);
                 self.presses.push(Press { binding: observed, captured });
                 if captured {
                     fresh_press = true;
                     self.published = Some(observed);
-                    emit(Change::Key(observed.name, true));
+                } else if eligible {
+                    // The actor's newer reset wins: don't mark an edge held
+                    // or consume it as an accepted PTT press.
+                    self.clear_scope();
                 }
                 !captured
             });
@@ -1659,7 +1723,7 @@ mod voice_root_ptt {
         {
             let mut raw = RawInput { focused, events, ..Default::default() };
             let mut out = Vec::new();
-            ptt.before_navigation(&mut raw, Some(binding), scope, |e| out.push(e));
+            ptt.before_navigation(&mut raw, Some(Modifiers::NONE), Some(binding), scope, |e, _| { out.push(e); true });
             (raw.events, out)
         }
 
@@ -1714,13 +1778,13 @@ mod voice_root_ptt {
                 ..Default::default()
             };
             let mut out = Vec::new();
-            assert!(!ptt.before_navigation(&mut secondary, Some(scope.binding), Some(scope), |e| out.push(e)));
+            assert!(!ptt.before_navigation(&mut secondary, Some(Modifiers::NONE), Some(scope.binding), Some(scope), |e, _| { out.push(e); true }));
             assert!(out.is_empty());
             assert_eq!(secondary.events.len(), 2);
             let (_, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![press.clone()]);
             assert_eq!(out, vec![Change::Reset, Change::Key("Mouse4", true)]);
             let mut out = Vec::new();
-            ptt.before_navigation(&mut secondary, Some(scope.binding), Some(scope), |e| out.push(e));
+            ptt.before_navigation(&mut secondary, Some(Modifiers::NONE), Some(scope.binding), Some(scope), |e, _| { out.push(e); true });
             assert!(out.is_empty());
             let (_, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![Event::PointerGone, press.clone()]);
             assert_eq!(out, vec![Change::Reset]);
@@ -1780,7 +1844,7 @@ mod voice_root_ptt {
             let release = key(Key::V, Some(Key::V), false, false);
             let mut raw = RawInput { focused: true, events: vec![press.clone()], ..Default::default() };
             let mut out = Vec::new();
-            assert!(!ptt.before_navigation(&mut raw, None, None, |e| out.push(e)));
+            assert!(!ptt.before_navigation(&mut raw, Some(Modifiers::NONE), None, None, |e, _| { out.push(e); true }));
             assert_eq!(raw.events, vec![press.clone()]);
             assert!(out.is_empty());
             let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![press.clone()]);
@@ -1789,6 +1853,114 @@ mod voice_root_ptt {
             let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![release.clone(), press]);
             assert_eq!(left, vec![release]);
             assert_eq!(out, vec![Change::Key("V", true)]);
+        }
+
+        #[test]
+        fn w22_first_mouse_down_and_pointer_departure_never_publish() {
+            let scope = scope("Mouse4", 7);
+            let press = mouse(PointerButton::Extra1, true);
+            let release = mouse(PointerButton::Extra1, false);
+            for first in [true, false] {
+                let mut ptt = RootPtt::default();
+                let events = if first { vec![Event::PointerGone, press.clone()] }
+                    else { vec![press.clone(), Event::PointerGone] };
+                let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, events.clone());
+                assert_eq!(left, events);
+                assert_eq!(out, vec![Change::Reset]);
+                let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![press.clone()]);
+                assert_eq!(left, vec![press.clone()]);
+                assert_eq!(out, vec![Change::Reset]);
+                let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![release.clone(), press.clone()]);
+                assert_eq!(left, vec![release.clone()]);
+                assert_eq!(out, vec![Change::Key("Mouse4", true)]);
+            }
+        }
+
+        #[test]
+        fn w22_pointer_departure_is_not_keyboard_blur_and_nav_batch_is_reserved() {
+            let scope = scope("V", 7);
+            let down = key(Key::V, Some(Key::V), true, false);
+            let up = key(Key::V, Some(Key::V), false, false);
+            let tab = key(Key::Tab, Some(Key::Tab), true, false);
+            let mut ptt = RootPtt::default();
+            let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![Event::PointerGone, down.clone()]);
+            assert_eq!(left, vec![Event::PointerGone]);
+            assert_eq!(out, vec![Change::Reset, Change::Key("V", true)]);
+            let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![up, down.clone(), tab.clone()]);
+            assert_eq!(left, vec![down, tab]);
+            assert_eq!(out, vec![Change::Reset]);
+        }
+
+        #[test]
+        fn w33_root_ptt_blocks_actual_modifier_batches_until_a_new_edge() {
+            let scope = scope("V", 7);
+            let down = key(Key::V, Some(Key::V), true, false);
+            let up = key(Key::V, Some(Key::V), false, false);
+            let alt = Event::ModifiersChanged(Modifiers::ALT);
+            let neutral = Event::ModifiersChanged(Modifiers::NONE);
+            let modified_key = Event::Key {
+                key: Key::V,
+                physical_key: Some(Key::V),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::SHIFT,
+            };
+            let modified_release = Event::PointerButton {
+                button: PointerButton::Middle,
+                pressed: false,
+                pos: egui::Pos2::ZERO,
+                modifiers: Modifiers::CTRL,
+            };
+            let modified_wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::CTRL,
+            };
+            for (held, events) in [
+                (Some(Modifiers::CTRL), vec![down.clone()]),
+                (None, vec![down.clone()]),
+                (Some(Modifiers::NONE), vec![alt.clone(), neutral.clone(), down.clone()]),
+                (Some(Modifiers::NONE), vec![down.clone(), alt, neutral]),
+                (Some(Modifiers::NONE), vec![modified_key]),
+                (Some(Modifiers::NONE), vec![down.clone(), modified_release]),
+                (Some(Modifiers::NONE), vec![modified_wheel, down.clone()]),
+            ] {
+                let mut ptt = RootPtt::default();
+                let mut raw = RawInput { focused: true, events: events.clone(), ..Default::default() };
+                let mut out = Vec::new();
+                assert!(!ptt.before_navigation(&mut raw, held, Some(scope.binding), Some(scope), |event, _| {
+                    out.push(event);
+                    true
+                }));
+                assert!(out.is_empty());
+                assert_eq!(raw.events, events);
+                let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![down.clone()]);
+                assert_eq!(left, vec![down.clone()]);
+                assert_eq!(out, vec![Change::Reset]);
+                let (left, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![up.clone(), down.clone()]);
+                assert_eq!(left, vec![up.clone()]);
+                assert_eq!(out, vec![Change::Key("V", true)]);
+            }
+        }
+
+        #[test]
+        fn w22_rejected_actor_epoch_does_not_capture_or_rearm_held_repeat() {
+            let scope = scope("Mouse4", 7);
+            let down = mouse(PointerButton::Extra1, true);
+            let up = mouse(PointerButton::Extra1, false);
+            let mut ptt = RootPtt::default();
+            let mut raw = RawInput { focused: true, events: vec![down.clone()], ..Default::default() };
+            assert!(!ptt.before_navigation(&mut raw, Some(Modifiers::NONE), Some(scope.binding), Some(scope), |change, _| {
+                !matches!(change, Change::Key(_, true))
+            }));
+            assert_eq!(raw.events, vec![down.clone()]);
+            assert!(ptt.scope().is_none());
+            let (_, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![down.clone()]);
+            assert_eq!(out, vec![Change::Reset]);
+            let (_, out) = frame(&mut ptt, Some(scope), scope.binding, true, vec![up, down]);
+            assert_eq!(out, vec![Change::Key("Mouse4", true)]);
         }
 
         #[test]
@@ -1804,8 +1976,9 @@ mod voice_root_ptt {
                     assert!(Binding::from_name(name).is_none(), "pad routed through root keys: {name}");
                     assert!(!roots.contains(name), "pad exposed in the root key picker: {name}");
                 } else {
-                    assert!(Binding::from_name(name).is_some(), "missing root mapping for {name}");
-                    assert!(roots.contains(name), "real root mapping omitted from picker: {name}");
+                    assert_eq!(Binding::from_name(name).is_some(), ptt::root_assignable(name),
+                        "root mapping and assignment policy disagree: {name}");
+                    assert!(roots.contains(name), "saved root mapping omitted from compatibility set: {name}");
                 }
             }
             assert_eq!(Binding::from_name("Backquote").unwrap().edge(
@@ -5818,9 +5991,41 @@ impl SteamApp {
             .then_some(voice_root_ptt::Scope { call: call_scope, binding })
     }
 
+    fn voice_root_context_open(&self, ctx: &egui::Context, attached: bool) -> bool {
+        self.bigpicture.voice_context_open(ctx, attached && !self.demo && !self.hidden && !self.exiting)
+            && self.anti_cheat_notices.is_empty() && self.steam_handoffs.is_empty()
+            && self.critical_battery_banner_secs.is_none()
+    }
+
+    // Retire authority at the former logic-tick boundary even when the root
+    // cannot paint. The raw hook remains the only producer of ROOT PTT edges.
+    fn reconcile_root_voice_ptt(&mut self, ctx: &egui::Context, attached: bool) {
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
+        let open = self.voice_root_context_open(ctx, attached)
+            && ctx.input(|input| {
+                let root = input.viewport();
+                input.raw.focused
+                    && !root.close_requested()
+                    && root.focused != Some(false)
+                    && root.minimized != Some(true)
+                    && !input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))
+            });
+        if !open {
+            if self.voice_ptt.scope().is_some() {
+                self.reset_voice_ptt();
+            }
+            #[cfg(target_arch = "aarch64")]
+            crate::bigpicture::input::retire_voice_pad_projection();
+        } else {
+            self.revoke_stale_voice_ptt();
+        }
+    }
+
     fn reset_voice_ptt(&mut self) {
         if self.tray.wayland() {
-            self.voice_ptt.reset(voice_root_ptt::publish);
+            self.voice_ptt.retire_native();
         }
     }
 
@@ -5942,10 +6147,8 @@ impl eframe::App for SteamApp {
         }
         self.handle_tray(ctx, frame, &mut actions);
         self.sync_header_controller_observer(ctx, frame);
-        #[cfg(target_os="linux")]
-        self.bigpicture.voice_root_tick(ctx,&self.state,!self.hidden && !self.exiting
-            && !self.demo && frame.is_window_attached() && self.anti_cheat_notices.is_empty()
-            && self.steam_handoffs.is_empty() && self.critical_battery_banner_secs.is_none());
+        #[cfg(target_os = "linux")]
+        self.reconcile_root_voice_ptt(ctx, frame.is_window_attached());
         // A minimized Wayland window may receive no further paints. A
         // temporary focus change alone says nothing about visibility.
         let watching = self.bigpicture.watching_broadcast();
@@ -6074,18 +6277,7 @@ impl eframe::App for SteamApp {
     fn post_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         crate::perf_trace::end_swap();
         #[cfg(target_os = "linux")]
-        if ctx.viewport_id() == egui::ViewportId::ROOT {
-            if self.voice_ptt.scope().is_some()
-                && (!frame.is_window_attached()
-                    || !crate::bigpicture::steam_ui::voice_root_ui_open(&self.bigpicture, ctx)
-                    || !ctx.input(|i| i.raw.focused && i.viewport().focused != Some(false)
-                        && i.viewport().minimized != Some(true)))
-            {
-                self.reset_voice_ptt();
-            } else {
-                self.revoke_stale_voice_ptt();
-            }
-        }
+        self.reconcile_root_voice_ptt(ctx, frame.is_window_attached());
         // Includes viewport close, shell/tray toggles, navigation and early UI returns.
         self.sync_header_controller_observer(ctx, frame);
         self.sync_client_wake_routes();
@@ -6147,32 +6339,13 @@ impl eframe::App for SteamApp {
         }
         #[cfg(target_os = "linux")]
         let voice_press = if self.tray.wayland() && raw_input.viewport_id == egui::ViewportId::ROOT {
-            use egui::Key;
-            // Inspect the native ROOT batch before feed_input synthesizes nav.
-            // Menus, keyboard editing and reserved navigation own their batch.
-            let blocked = !raw_input.focused
-                || crate::bigpicture::input::voice_raw_batch_has_modifiers(_ctx, raw_input)
-                || raw_input.viewports.get(&egui::ViewportId::ROOT)
-                    .is_some_and(|v| v.focused == Some(false) || v.minimized == Some(true))
-                || raw_input.events.iter().any(|e| {
-                    matches!(e, egui::Event::WindowFocused(false))
-                        || matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. }
-                            if *modifiers != egui::Modifiers::NONE
-                                || matches!(*key, Key::Tab | Key::Space | Key::F1 | Key::F2
-                                    | Key::Escape | Key::Home | Key::ArrowUp | Key::ArrowDown
-                                    | Key::ArrowLeft | Key::ArrowRight | Key::Enter
-                                    | Key::PageUp | Key::PageDown | Key::Q | Key::E | Key::X
-                                    | Key::Y | Key::M | Key::OpenBracket | Key::CloseBracket
-                                    | Key::W | Key::A | Key::S | Key::D))
-                });
-            if blocked || !crate::bigpicture::steam_ui::voice_root_ui_open(&self.bigpicture, _ctx) {
-                self.reset_voice_ptt();
-                false
-            } else {
-                let binding = self.voice_ptt_binding();
-                let scope = self.voice_ptt_scope(binding);
-                self.voice_ptt.before_navigation(raw_input, binding, scope, voice_root_ptt::publish)
-            }
+            // Snapshot before evaluating the app's authorization projection.
+            let generation = client::voice::ptt::root_generation();
+            let binding = self.voice_ptt_binding();
+            let scope = self.voice_root_context_open(_ctx, true)
+                .then(|| self.voice_ptt_scope(binding)).flatten();
+            // Sole native ROOT consumer: runs before controller/nav synthesis.
+            self.voice_ptt.before_native_navigation(_ctx, raw_input, binding, scope, generation)
         } else { false };
         #[cfg(not(target_os = "linux"))]
         let voice_press = false;
