@@ -1071,6 +1071,8 @@ type ScopedLayerPresent = (ManagedGameHudKey, PerfOverlayLevel, u64);
 
 #[derive(Default)]
 struct ManagedGameHud {
+    // The foreground/output host owns this grant; a live hook alone is not authorization.
+    path: Option<ManagedGameHudPath>,
     key: Option<ManagedGameHudKey>,
     level: Option<PerfOverlayLevel>,
     permitted: bool,
@@ -1084,10 +1086,10 @@ impl ManagedGameHud {
         -> Option<(PerfOverlayLevel, ManagedGameHudPath)>
     {
         let level = self.level?;
-        (self.key == Some(key) && self.permitted && level.is_visible()).then_some((
-            level,
-            if hook_bound { ManagedGameHudPath::Hook } else { ManagedGameHudPath::NativeLayer },
-        ))
+        let path = self.path?;
+        let live_path = if hook_bound { ManagedGameHudPath::Hook } else { ManagedGameHudPath::NativeLayer };
+        (path == live_path && self.key == Some(key) && self.permitted && level.is_visible())
+            .then_some((level, path))
     }
 
     fn hook_fps(&self, key: ManagedGameHudKey, now: Instant) -> Option<(u32, std::time::Duration)> {
@@ -1208,10 +1210,11 @@ mod w15_managed_game_hud_tests {
         assert!(state.selection(expected, true).is_none());
         for level in PerfOverlayLevel::ALL.into_iter().chain([PerfOverlayLevel::Off]) {
             state.level = Some(level);
-            assert_eq!(state.selection(expected, true), level.is_visible()
-                .then_some((level, ManagedGameHudPath::Hook)));
-            assert_eq!(state.selection(expected, false), level.is_visible()
-                .then_some((level, ManagedGameHudPath::NativeLayer)));
+            for (path, bound) in [(ManagedGameHudPath::Hook, true), (ManagedGameHudPath::NativeLayer, false)] {
+                state.path = Some(path);
+                assert_eq!(state.selection(expected, bound), level.is_visible().then_some((level, path)));
+                assert!(state.selection(expected, !bound).is_none());
+            }
         }
         state.level = Some(PerfOverlayLevel::FullVertical);
         state.permitted = false;
@@ -1239,6 +1242,34 @@ mod w15_managed_game_hud_tests {
         state.retire_evidence();
         assert!(state.layer_presented.is_none());
         assert!(state.hook_fps(owner, now).is_none());
+    }
+
+    #[test]
+    fn uiw35_path_switch_revokes_same_app_key_and_never_reuses_a_native_receipt() {
+        let ctx = egui::Context::default();
+        let mut overlay = Overlay::new(&ctx);
+        let key = key();
+        let level = PerfOverlayLevel::FullVertical;
+        overlay.game = Some((key.app_id, Instant::now()));
+        overlay.enabled = true;
+        overlay.set_managed_game_hud_path(&ctx, Some(ManagedGameHudPath::NativeLayer));
+        overlay.sync_managed_game_hud(&ctx, Some(key), Some(level), true);
+        overlay.note_managed_game_hud_layer_presented(key, level, 17);
+        assert_eq!(overlay.managed_game_hud_receipt(key).unwrap().presented_sequence, Some(17));
+        assert!(overlay.managed_game_hud.selection(key, true).is_none());
+        // The renderer attachment withdraws the binding even if AppID is unchanged.
+        overlay.sync_managed_game_hud(&ctx, None, None, false);
+        overlay.set_managed_game_hud_path(&ctx, Some(ManagedGameHudPath::Hook));
+        assert!(overlay.managed_game_hud.selection(key, true).is_none());
+        overlay.sync_managed_game_hud(&ctx, Some(key), Some(level), true);
+        assert_eq!(overlay.managed_game_hud.selection(key, true), Some((level, ManagedGameHudPath::Hook)));
+        assert!(overlay.managed_game_hud_layer(key).is_none());
+        overlay.set_managed_game_hud_path(&ctx, Some(ManagedGameHudPath::NativeLayer));
+        assert!(overlay.managed_game_hud_receipt(key).is_none());
+        overlay.sync_managed_game_hud(&ctx, Some(key), Some(level), true);
+        assert_eq!(overlay.managed_game_hud_receipt(key).unwrap().presented_sequence, None);
+        overlay.renderer_boundary();
+        assert!(overlay.managed_game_hud_receipt(key).is_none());
     }
 
     #[test]
@@ -2208,6 +2239,15 @@ impl Overlay {
         self.capture_gate.claim(key, busy, now)
     }
 
+    /// A host grant and matching live transport are both required. Replacing the
+    /// grant also revokes the old key/witnesses; the owner must bind its new key.
+    pub(crate) fn set_managed_game_hud_path(&mut self, ctx: &egui::Context, path: Option<ManagedGameHudPath>) {
+        if self.managed_game_hud.path != path {
+            self.sync_managed_game_hud(ctx, None, None, false);
+            self.managed_game_hud.path = path;
+        }
+    }
+
     /// Called by the current session/output owner, even when the QAM is closed.
     /// Unknown policy, permission loss, and Off all withdraw the old HUD.
     #[allow(dead_code)] // W15-10 owns the lifecycle/QAM producer.
@@ -2222,13 +2262,14 @@ impl Overlay {
             && key.launch_revision != 0 && key.output_generation != 0
             && self.game.is_some_and(|(app, _)| app == key.app_id));
         let permitted = permitted && key.is_some();
+        if !permitted { self.managed_game_hud.path = None; }
         if key.is_some() { self.managed_shortcut_hud = Default::default(); }
         if (self.managed_game_hud.key, self.managed_game_hud.level, self.managed_game_hud.permitted)
             == (key, level, permitted)
         {
             return;
         }
-        self.managed_game_hud = ManagedGameHud { key, level, permitted, ..Default::default() };
+        self.managed_game_hud = ManagedGameHud { key, level, permitted, path: self.managed_game_hud.path, ..Default::default() };
         self.managed_game_hud.retire_evidence();
         self.standalone_sample.hide();
         self.frametime_history.clear();
@@ -2344,7 +2385,7 @@ impl Overlay {
 
     fn renderer_boundary(&mut self) {
         self.managed_shortcut_hud = Default::default();
-        self.managed_game_hud.retire_evidence();
+        self.managed_game_hud = ManagedGameHud::default();
         self.standalone_sample.hide();
         self.fps = None;
         self.frametime_history.clear();
@@ -2928,7 +2969,9 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
         // screenshot key; incoming screenshot payloads are still rejected.
         session.send_config(client::ingame::wire::MOD_SHIFT, 0x09, 0,
             renderer_screenshot_vk(client::ingame::parent_screenshot_allowed()));
-        app.overlay.managed_game_hud.retire_evidence();
+        // Before publishing even a same-AppID replacement, invalidate the old
+        // native/hook grant. Only the next foreground/output sync may rebind.
+        app.overlay.sync_managed_game_hud(ctx, None, None, false);
         app.overlay.standalone_sample.hide();
         app.overlay.ingame = Some(session);
         // Let go of Shift+Tab now: the game handles it.
@@ -3000,6 +3043,7 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
             && app.state.playing == Some(origin_app)
             && app.state.playing_revision == key.launch_revision
             && app.overlay.managed_game_hud.permitted
+            && app.overlay.managed_game_hud.path == Some(ManagedGameHudPath::Hook)
             && app.overlay.managed_game_hud.hook_sample_floor.is_some_and(|not_before| Instant::now() >= not_before)
             && app.overlay.managed_game_hud.level.is_some_and(PerfOverlayLevel::is_visible));
         if let Some(key) = key.filter(|_| fps > 0) {
