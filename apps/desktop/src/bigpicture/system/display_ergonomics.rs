@@ -1132,6 +1132,14 @@ impl BatteryGuard {
         Some(CRITICAL_BATTERY_COUNTDOWN_SECS.saturating_sub(elapsed) as u8)
     }
 
+    fn withdraw_countdown(&mut self) -> BatteryAlertAction {
+        if self.countdown_started_at.take().is_some() {
+            BatteryAlertAction::CancelCriticalCountdown
+        } else {
+            BatteryAlertAction::None
+        }
+    }
+
     /// Evaluate battery percentage & discharging status with hysteresis.
     pub(crate) fn update(
         &mut self,
@@ -1140,7 +1148,9 @@ impl BatteryGuard {
         discharging: bool,
     ) -> BatteryAlertAction {
         let Some(pct) = percent else {
-            return BatteryAlertAction::None;
+            // An unknown sample revokes the active countdown, but it cannot
+            // prove a new discharge cycle or clear a manual cancel/sleep latch.
+            return self.withdraw_countdown();
         };
         if !discharging {
             self.notified_15 = false;
@@ -1148,10 +1158,7 @@ impl BatteryGuard {
             self.notified_5 = false;
             self.cancelled_this_discharge = false;
             self.triggered_this_discharge = false;
-            if self.countdown_started_at.take().is_some() {
-                return BatteryAlertAction::CancelCriticalCountdown;
-            }
-            return BatteryAlertAction::None;
+            return self.withdraw_countdown();
         }
         // Hysteresis reset if fuel gauge rebounds above threshold + 5%.
         if pct >= 20 {
@@ -1164,9 +1171,12 @@ impl BatteryGuard {
             self.notified_5 = false;
             self.cancelled_this_discharge = false;
             self.triggered_this_discharge = false;
-            if self.countdown_started_at.take().is_some() {
-                return BatteryAlertAction::CancelCriticalCountdown;
-            }
+        }
+
+        // Countdown eligibility ends at 5%. The 10% hysteresis threshold
+        // still controls toast and per-discharge latches, not the deadline.
+        if pct > 5 && self.countdown_started_at.is_some() {
+            return self.withdraw_countdown();
         }
 
         if pct <= 5 {
@@ -1441,6 +1451,115 @@ mod tests {
             idle.tick(t_sleep + Duration::from_secs(5), policy, false, false, Some(2048), ODIN3_MAX_BRIGHTNESS),
             IdlePowerAction::None
         );
+    }
+
+    fn start_w19_battery_countdown(guard: &mut BatteryGuard, t0: Instant) -> Instant {
+        assert_eq!(
+            guard.update(t0, Some(5), true),
+            BatteryAlertAction::Toast(BatteryAlertLevel::Critical5)
+        );
+        let started = t0 + Duration::from_secs(1);
+        assert_eq!(
+            guard.update(started, Some(5), true),
+            BatteryAlertAction::StartCriticalCountdown { secs_remaining: 15 }
+        );
+        started
+    }
+
+    #[test]
+    fn w19_battery_ineligible_sample_withdraws_once_and_restarts_full_countdown() {
+        for (percent, discharging) in [(Some(6), true), (Some(9), true), (None, true), (None, false)]
+        {
+            let t0 = Instant::now();
+            let mut guard = BatteryGuard::default();
+            let started = start_w19_battery_countdown(&mut guard, t0);
+            let recovery = t0 + Duration::from_secs(17);
+            assert_eq!(
+                guard.update(t0 + Duration::from_secs(2), percent, discharging),
+                BatteryAlertAction::CancelCriticalCountdown
+            );
+            assert_eq!(guard.countdown_remaining_secs(started), None);
+            // The old deadline has passed, but the input remains ineligible.
+            assert_eq!(
+                guard.update(t0 + Duration::from_secs(16), percent, discharging),
+                BatteryAlertAction::None
+            );
+            assert_eq!(guard.countdown_remaining_secs(recovery), None);
+            assert_eq!(
+                guard.update(recovery, Some(5), true),
+                BatteryAlertAction::StartCriticalCountdown { secs_remaining: 15 }
+            );
+            let almost = recovery + Duration::from_millis(14_999);
+            assert_eq!(guard.update(almost, Some(5), true), BatteryAlertAction::None);
+            assert_eq!(guard.countdown_remaining_secs(almost), Some(1));
+            assert_eq!(
+                guard.update(recovery + Duration::from_secs(15), Some(5), true),
+                BatteryAlertAction::TriggerCriticalSleep
+            );
+        }
+    }
+
+    #[test]
+    fn w19_battery_non_discharging_edge_beats_expired_deadline() {
+        let t0 = Instant::now();
+        let mut guard = BatteryGuard::default();
+        let started = start_w19_battery_countdown(&mut guard, t0);
+        let expired = started + Duration::from_secs(15);
+        assert_eq!(
+            guard.update(expired, Some(5), false),
+            BatteryAlertAction::CancelCriticalCountdown
+        );
+        assert_eq!(guard.countdown_remaining_secs(expired), None);
+        assert_eq!(guard.update(expired, None, false), BatteryAlertAction::None);
+        let unplugged = expired + Duration::from_secs(1);
+        assert_eq!(
+            guard.update(unplugged, Some(5), true),
+            BatteryAlertAction::Toast(BatteryAlertLevel::Critical5)
+        );
+        let restarted = unplugged + Duration::from_secs(1);
+        assert_eq!(
+            guard.update(restarted, Some(5), true),
+            BatteryAlertAction::StartCriticalCountdown { secs_remaining: 15 }
+        );
+        assert_eq!(
+            guard.update(restarted + Duration::from_secs(1), Some(5), false),
+            BatteryAlertAction::CancelCriticalCountdown
+        );
+        assert_eq!(guard.countdown_remaining_secs(restarted), None);
+    }
+
+    #[test]
+    fn w19_battery_transient_unknown_preserves_manual_cancel_and_fired_hysteresis() {
+        for manually_cancel in [true, false] {
+            let t0 = Instant::now();
+            let mut guard = BatteryGuard::default();
+            let started = start_w19_battery_countdown(&mut guard, t0);
+            let expired = started + Duration::from_secs(15);
+            if manually_cancel {
+                assert!(guard.cancel_countdown());
+            } else {
+                assert_eq!(
+                    guard.update(expired, Some(5), true),
+                    BatteryAlertAction::TriggerCriticalSleep
+                );
+            }
+            assert_eq!(guard.update(expired, None, false), BatteryAlertAction::None);
+            assert_eq!(guard.update(expired, None, true), BatteryAlertAction::None);
+            assert_eq!(guard.update(expired, Some(9), true), BatteryAlertAction::None);
+            assert_eq!(guard.update(expired, Some(5), true), BatteryAlertAction::None);
+            assert_eq!(guard.countdown_remaining_secs(expired), None);
+
+            // Only the existing known >=10% hysteresis boundary re-arms this cycle.
+            assert_eq!(guard.update(expired, Some(10), true), BatteryAlertAction::None);
+            assert_eq!(
+                guard.update(expired, Some(5), true),
+                BatteryAlertAction::Toast(BatteryAlertLevel::Critical5)
+            );
+            assert_eq!(
+                guard.update(expired + Duration::from_secs(1), Some(5), true),
+                BatteryAlertAction::StartCriticalCountdown { secs_remaining: 15 }
+            );
+        }
     }
 
     #[test]

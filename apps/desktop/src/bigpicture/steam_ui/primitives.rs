@@ -2637,7 +2637,61 @@ struct SpDropdownPress {
     origin: Pos2,
     scroll_origin: f32,
     dragged: bool,
-    option: Option<(usize, Rect)>,
+    option: Option<usize>,
+    in_list: bool,
+    outside: bool,
+    rest_list: Rect,
+    viewport: Rect,
+}
+
+/// The same transformed list, row rectangles and clip feed the painter and the picker.
+#[derive(Clone, Copy)]
+struct SpDropdownGeometry {
+    list: Rect,
+    clip: Rect,
+    row_h: f32,
+    scroll: f32,
+}
+
+impl SpDropdownGeometry {
+    fn row(self, index: usize) -> Rect {
+        Rect::from_min_size(
+            pos2(self.list.left(), self.list.top() + index as f32 * self.row_h - self.scroll),
+            vec2(self.list.width(), self.row_h),
+        )
+    }
+
+    fn selectable(self, index: usize) -> bool {
+        selection_row_visible(self.row(index), self.clip)
+    }
+
+    fn hits(self, index: usize, point: Pos2) -> bool {
+        let row = self.row(index);
+        // Adjacent rows must not both claim their shared horizontal edge.
+        self.clip.contains(point) && row.contains(point) && point.y < row.bottom()
+    }
+}
+
+/// Check the delivered trajectory too, not just the latest position: a move
+/// out and back in one pass cannot turn an interrupted press into a click.
+fn dropdown_pointer_stayed(ui: &Ui, pressed: bool, inside: impl Fn(Pos2) -> bool) -> bool {
+    ui.input(|input| {
+        let mut armed = !pressed;
+        for event in &input.raw.events {
+            match *event {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pos, pressed: true, .. } => {
+                    armed = true;
+                    if !inside(pos) { return false; }
+                }
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pos, pressed: false, .. }
+                    if armed => return inside(pos),
+                egui::Event::PointerMoved(pos) | egui::Event::Touch { pos, .. }
+                    if armed && !inside(pos) => return false,
+                _ => {}
+            }
+        }
+        true
+    })
 }
 
 #[derive(Clone)]
@@ -2650,6 +2704,7 @@ struct SpDropdownSession {
     finished: bool,
     scroll: f32,
     pointer: Option<SpDropdownPress>,
+    contacts: Vec<(egui::TouchDeviceId, egui::TouchId)>,
     focused: Option<Id>,
     focus_changed: f64,
 }
@@ -2665,6 +2720,7 @@ impl SpDropdownSession {
             finished: false,
             scroll: 0.0,
             pointer: None,
+            contacts: Vec::new(),
             focused: None,
             focus_changed: now,
         }
@@ -2793,6 +2849,7 @@ fn dropdown_overlay(
     } else {
         previous.expect("a retained session has prior state")
     };
+    let process_input = fresh || state.frame != frame;
     state.frame = frame;
     let instance = key.with(state.generation);
     let opt_id = |index: usize| {
@@ -2850,11 +2907,20 @@ fn dropdown_overlay(
     }
 
     let reduced_motion = paint::is_reduced_motion_ctx(ctx);
+    let back = owner.is_some_and(|scope| scope.back)
+        || (process_input && ui.input(|input| input.key_pressed(egui::Key::Escape)));
+    if state.exit.is_none() && back {
+        if owner.is_none() || reduced_motion {
+            return finish(state, focus, SpDropdownOutcome::Cancelled);
+        }
+        state.exit = Some((now, state.pose(now, false)));
+        state.pointer = None;
+    }
     let clamped_sel = selected.min(options.len() - 1);
     let had_valid_focus = focus
         .current
         .is_some_and(|cur| (0..options.len()).any(|i| opt_id(i) == cur));
-    if stale || !had_valid_focus || (fresh && owner.is_some()) {
+    if state.exit.is_none() && (stale || !had_valid_focus || (fresh && owner.is_some())) {
         focus.current = Some(opt_id(clamped_sel));
         focus.by_pointer = false;
     }
@@ -2866,10 +2932,10 @@ fn dropdown_overlay(
         .unwrap_or(clamped_sel);
     let total_list_h = row_h * options.len() as f32;
     let max_scroll = (total_list_h - list_rect.height()).max(0.0);
-    if fresh || !had_valid_focus {
+    if state.exit.is_none() && (fresh || !had_valid_focus) {
         state.scroll =
             ((focused_idx as f32 + 0.5) * row_h - list_rect.height() * 0.5).clamp(0.0, max_scroll);
-    } else if focus.moved {
+    } else if state.exit.is_none() && process_input && focus.moved {
         let row_top = focused_idx as f32 * row_h;
         state.scroll = if row_top < state.scroll {
             row_top
@@ -2881,116 +2947,192 @@ fn dropdown_overlay(
     }
     state.scroll = state.scroll.clamp(0.0, max_scroll);
 
-    let (pressed, released, down, pointer, origin, escape, mixed) = ui.input(|input| {
-        let mut origin = input.pointer.press_origin();
-        let mut release = None;
-        let mut saw_down = false;
-        let mut mixed = false;
-        for e in &input.raw.events {
-            match *e {
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
-                    mixed |= saw_down || release.is_some();
-                    saw_down = true;
-                    origin = Some(pos);
+    let viewport = screen.intersect(ui.clip_rect()).intersect(p.clip_rect());
+    let entered_opacity = state.pose(now, reduced_motion);
+    let entry_offset = vec2(0.0, (entered_opacity - 1.0) * 8.0 * s);
+    let entry_card = card_rect.translate(entry_offset);
+    let entry_list = list_rect.translate(entry_offset);
+    let entry_clip = entry_list.intersect(viewport);
+    let confirm = focus.take_press();
+
+    // Own pointer traffic at the modal level. egui's response can be based on
+    // last pass's rect, so it is never the authority for an animated row click.
+    if state.exit.is_none() && viewport.is_positive() {
+        let _ = ui.interact(viewport, instance.with("pointer-owner"), Sense::click());
+    }
+    let (pressed, released, down, pointer, origin, mixed, wheel_event) =
+        ui.input(|input| {
+            let pointer = input.pointer.interact_pos();
+            if !process_input || state.exit.is_some() {
+                return (false, false, false, pointer, None, false, false);
+            }
+            let mut origin = input.pointer.press_origin();
+            let mut release = None;
+            let mut saw_down = false;
+            let mut mixed = state.contacts.len() > 1;
+            let mut touch = None;
+            let mut touch_start = None;
+            let mut touch_end = None;
+            let mut pointer_event = false;
+            let mut wheel_event = false;
+            let started_with_touch = !state.contacts.is_empty();
+            for event in &input.raw.events {
+                match *event {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                        mixed |= saw_down || release.is_some() || state.pointer.is_some();
+                        saw_down = true;
+                        pointer_event = true;
+                        origin = Some(pos);
+                    }
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                        mixed |= release.is_some();
+                        pointer_event = true;
+                        release = Some(pos);
+                    }
+                    egui::Event::PointerMoved(_) => pointer_event = true,
+                    egui::Event::Touch { device_id, id, phase, pos, .. } => {
+                        let token = (device_id, id);
+                        mixed |= touch.is_some_and(|first| first != token)
+                            || state.contacts.iter().any(|active| *active != token);
+                        touch = Some(token);
+                        match phase {
+                            egui::TouchPhase::Start | egui::TouchPhase::Move => {
+                                if phase == egui::TouchPhase::Start {
+                                    touch_start = Some(pos);
+                                }
+                                if !state.contacts.contains(&token) {
+                                    // A move without a start cannot acquire a press.
+                                    mixed |= phase == egui::TouchPhase::Move;
+                                    state.contacts.push(token);
+                                }
+                            }
+                            egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                                touch_end = Some(pos);
+                                mixed |= phase == egui::TouchPhase::Cancel;
+                                state.contacts.retain(|active| *active != token);
+                            }
+                        }
+                    }
+                    egui::Event::MouseWheel { delta, phase: egui::TouchPhase::Move, modifiers, .. } => {
+                        wheel_event |= !modifiers.command && delta.y.is_finite() && delta.y != 0.0;
+                    }
+                    egui::Event::WindowFocused(false) => {
+                        state.contacts.clear();
+                        mixed = true;
+                    }
+                    egui::Event::PointerGone if release.is_none() => mixed = true,
+                    _ => {}
                 }
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
-                    mixed |= release.is_some();
-                    release = Some(pos);
+            }
+            mixed |= (started_with_touch && touch.is_none() && pointer_event)
+                || (saw_down && touch.is_some() && touch_start.is_none())
+                || (saw_down && touch_start.zip(origin).is_some_and(|(a, b)| (a - b).length() > 1.0))
+                || touch_end.zip(release).is_some_and(|(a, b)| (a - b).length() > 1.0);
+            (
+                input.pointer.primary_pressed(),
+                input.pointer.primary_released(),
+                input.pointer.primary_down(),
+                release.or(pointer),
+                origin,
+                mixed,
+                wheel_event,
+            )
+        });
+    let pointer_flow = pressed || released || down || mixed;
+    if process_input && state.exit.is_none() {
+        if mixed || wheel_event || focus.last_dir.is_some()
+            || (!down && !pressed && !released)
+            || state.pointer.is_some_and(|press| {
+                press.rest_list != list_rect || press.viewport != viewport
+                    || (!press.dragged && press.scroll_origin != state.scroll)
+            })
+        {
+            state.pointer = None;
+        }
+        if pressed && !mixed && !wheel_event && focus.last_dir.is_none()
+            && let Some(origin) = origin.filter(|point| viewport.contains(*point))
+        {
+            let geometry = SpDropdownGeometry {
+                list: entry_list, clip: entry_clip, row_h, scroll: state.scroll,
+            };
+            state.pointer = Some(SpDropdownPress {
+                origin,
+                scroll_origin: state.scroll,
+                dragged: false,
+                option: (0..options.len()).find(|&idx| {
+                    geometry.selectable(idx) && geometry.hits(idx, origin)
+                }),
+                in_list: entry_clip.contains(origin),
+                outside: !entry_card.contains(origin),
+                rest_list: list_rect,
+                viewport,
+            });
+        }
+        if let Some(press) = state.pointer.as_mut()
+            && let Some(point) = pointer
+        {
+            let dy = point.y - press.origin.y;
+            let dx = point.x - press.origin.x;
+            if press.dragged || dy.abs().max(dx.abs()) > 6.0 * s {
+                press.dragged = true;
+                press.option = None;
+                press.outside = false;
+                if press.in_list {
+                    state.scroll = (press.scroll_origin - dy).clamp(0.0, max_scroll);
                 }
-                egui::Event::WindowFocused(false) => mixed = true,
-                egui::Event::PointerGone if release.is_none() => mixed = true,
-                _ => {}
             }
         }
-        (
-            input.pointer.primary_pressed(),
-            input.pointer.primary_released(),
-            input.pointer.primary_down(),
-            release.or_else(|| input.pointer.interact_pos()), origin,
-            input.key_pressed(egui::Key::Escape), mixed,
-        )
-    });
-    if mixed || (!down && !pressed && !released) {
-        state.pointer = None;
-    }
-    if state.exit.is_none()
-        && pressed && !mixed
-        && let Some(origin) = origin.filter(|p| screen.contains(*p))
-    {
-        let option = (0..options.len()).find_map(|idx| {
-            let r = Rect::from_min_size(pos2(list_rect.left(), list_rect.top() + idx as f32 * row_h - state.scroll),
-                vec2(list_rect.width(), row_h));
-            (list_rect.contains(origin) && r.contains(origin) && selection_row_visible(r, list_rect.intersect(ui.clip_rect())))
-                .then_some((idx, r))
-        });
-        state.pointer = Some(SpDropdownPress {
-            origin,
-            scroll_origin: state.scroll,
-            dragged: false,
-            option,
-        });
-    }
-    if state.exit.is_none()
-        && let Some(press) = state.pointer.as_mut()
-        && let Some(pointer) = pointer
-        && list_rect.contains(press.origin)
-    {
-        let dy = pointer.y - press.origin.y;
-        let dx = pointer.x - press.origin.x;
-        if press.dragged || dy.abs().max(dx.abs()) > 6.0 * s {
-            press.dragged = true;
-            state.scroll = (press.scroll_origin - dy).clamp(0.0, max_scroll);
-        }
-    }
-    if state.exit.is_none()
-        && state.pointer.is_none()
-        && pointer.is_some_and(|p| list_rect.contains(p))
-    {
-        let wheel = ctx.input_mut(|input| {
-            // Use only delivered events, not egui's leftover easing from a prior owner.
-            let mut wheel = 0.0;
-            input.events.retain(|event| {
-                if let egui::Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers, .. } = event
-                    && !modifiers.command {
-                    let points = match unit {
-                        egui::MouseWheelUnit::Point => delta.y,
-                        egui::MouseWheelUnit::Line => delta.y * (24.0 * s),
-                        egui::MouseWheelUnit::Page => delta.y * list_rect.height(),
-                    };
-                    if points.is_finite() { wheel += points; }
-                    false
-                } else { true }
+        if wheel_event && pointer.is_some_and(|point| entry_clip.contains(point)) {
+            let wheel = ctx.input_mut(|input| {
+                // Do not reuse egui's easing from a prior owner or pass.
+                let mut wheel = 0.0;
+                input.events.retain(|event| {
+                    if let egui::Event::MouseWheel { unit, delta, phase: egui::TouchPhase::Move, modifiers, .. } = event
+                        && !modifiers.command
+                    {
+                        let points = match unit {
+                            egui::MouseWheelUnit::Point => delta.y,
+                            egui::MouseWheelUnit::Line => delta.y * (24.0 * s),
+                            egui::MouseWheelUnit::Page => delta.y * entry_list.height(),
+                        };
+                        if points.is_finite() { wheel += points; }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                input.smooth_scroll_delta.y = 0.0;
+                wheel
             });
-            input.smooth_scroll_delta.y = 0.0;
-            wheel
-        });
-        if wheel.is_finite() {
-            state.scroll = (state.scroll - wheel).clamp(0.0, max_scroll);
+            if wheel.is_finite() {
+                state.scroll = (state.scroll - wheel).clamp(0.0, max_scroll);
+            }
+        }
+        let geometry = SpDropdownGeometry {
+            list: entry_list, clip: entry_clip, row_h, scroll: state.scroll,
+        };
+        if let Some(press) = state.pointer.as_mut() {
+            if let Some(idx) = press.option {
+                let inside = |pos| geometry.hits(idx, pos);
+                if !geometry.selectable(idx) || !pointer.is_some_and(inside)
+                    || !dropdown_pointer_stayed(ui, pressed, inside)
+                {
+                    press.option = None;
+                }
+            }
+            if press.outside {
+                let outside = |pos| viewport.contains(pos) && !entry_card.contains(pos);
+                press.outside = pointer.is_some_and(outside)
+                    && dropdown_pointer_stayed(ui, pressed, outside);
+            }
         }
     }
-    if let Some(press) = state.pointer.as_mut()
-        && let Some((idx, initial)) = press.option
-    {
-        let live = Rect::from_min_size(pos2(list_rect.left(), list_rect.top() + idx as f32 * row_h - state.scroll),
-            vec2(list_rect.width(), row_h));
-        if live != initial || !selection_row_visible(live, list_rect.intersect(ui.clip_rect()))
-            || !pointer.is_some_and(|pos| live.contains(pos) && list_rect.contains(pos))
-        {
-            press.option = None;
-        }
-    }
-    let dragged = state.pointer.is_some_and(|press| press.dragged);
-    let owns_pointer_release = released && state.pointer.is_some() && !dragged;
-    let outside = state.exit.is_none()
-        && sp_modal_outside_clicked(ui, screen, card_rect, |i| instance.with(("outside", i)));
-    let wants_cancel =
-        escape || owner.is_some_and(|scope| scope.back) || (outside && owns_pointer_release
-            && state.pointer.is_some_and(|press| !card_rect.contains(press.origin)));
-    if wants_cancel && state.exit.is_none() {
+    let outside_release = released && state.pointer.is_some_and(|press| press.outside);
+    if state.exit.is_none() && outside_release {
         if owner.is_none() || reduced_motion {
             return finish(state, focus, SpDropdownOutcome::Cancelled);
         }
-        state.exit = Some((now, state.pose(now, false)));
+        state.exit = Some((now, entered_opacity));
         state.pointer = None;
     }
     let opacity = state.pose(now, reduced_motion);
@@ -3001,58 +3143,61 @@ fn dropdown_overlay(
         ctx.request_repaint();
     }
     let offset = vec2(0.0, (opacity - 1.0) * 8.0 * s);
-    let focused_top = focused_idx as f32 * row_h;
-    let focused_rect = Rect::from_min_size(pos2(list_rect.left(), list_rect.top() + focused_top - state.scroll),
-        vec2(list_rect.width(), row_h));
-    if state.exit.is_none()
-        && (focus.last_dir.is_some() || !selection_row_visible(focused_rect, list_rect.intersect(ui.clip_rect())))
-        && focus.take_press()
-    {
-        // Direction+A and any hidden/partly clipped row reveal first; a fresh A selects.
-        state.scroll = (focused_top + (row_h - list_rect.height()) * 0.5).clamp(0.0, max_scroll);
-    }
-    let scroll_y = state.scroll;
-    let row_rect = |idx: usize| {
-        Rect::from_min_size(
-            pos2(
-                list_rect.left(),
-                list_rect.top() + idx as f32 * row_h - scroll_y,
-            ),
-            vec2(list_rect.width(), row_h),
-        )
+    let visual_list = list_rect.translate(offset);
+    let mut geometry = SpDropdownGeometry {
+        list: visual_list, clip: visual_list.intersect(viewport), row_h, scroll: state.scroll,
     };
     let mut picked = None;
     if state.exit.is_none() {
-        if dragged || (released && !owns_pointer_release) {
-            focus.take_press();
+        // A fresh controller press can select a visible row. Navigation+A,
+        // wheel+A, a pointer gesture, or a repeat pass cannot do so.
+        if process_input && confirm && !wheel_event && !pointer_flow {
+            if focus.last_dir.is_some() || !geometry.selectable(focused_idx) {
+                let focused_top = focused_idx as f32 * row_h;
+                state.scroll =
+                    (focused_top + (row_h - list_rect.height()) * 0.5).clamp(0.0, max_scroll);
+                geometry.scroll = state.scroll;
+                state.pointer = None;
+            } else {
+                picked = Some(focused_idx);
+            }
         }
-        let clip = if dragged { Rect::NOTHING } else { list_rect };
+        if released && !mixed && !wheel_event {
+            if let Some(idx) = state.pointer.and_then(|press| press.option) {
+                picked = Some(idx);
+                focus.current = Some(opt_id(idx));
+                focus.by_pointer = false;
+                if let Some(policy) = ctx.data(|data| {
+                    data.get_temp::<super::super::nav_sound::PlaybackPolicy>(
+                        Id::unique("aurora_nav_sound_policy"),
+                    )
+                }) {
+                    super::super::nav_sound::play_with_policy(
+                        super::super::nav_sound::Cue::Confirm,
+                        policy,
+                    );
+                }
+            }
+        }
         for idx in 0..options.len() {
-            let rect = row_rect(idx);
-            let visible = selection_row_visible(rect, clip.intersect(ui.clip_rect()));
-            let hit = focus.item(ui, opt_id(idx), rect, clip, Place::Page);
-            let clicked = hit
-                .response
-                .as_ref()
-                .is_some_and(|response| response.clicked());
-            if let Some(response) = hit.response {
+            let row = geometry.row(idx);
+            // Keep geometry registered for keyboard travel, but on the pointer
+            // pass only the modal owner above may arbitrate a release.
+            let hit_clip = if !process_input || pointer_flow {
+                Rect::NOTHING
+            } else {
+                geometry.clip
+            };
+            if let Some(response) = focus.item(ui, opt_id(idx), row, hit_clip, Place::Page).response {
                 response.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
-            let pointer_matches = owns_pointer_release
-                && state.pointer.is_some_and(|press| press.option == Some((idx, rect)))
-                && pointer.is_some_and(|pos| rect.contains(pos) && clip.contains(pos));
-            if visible && hit.activated && if clicked { pointer_matches } else { focus.last_dir.is_none() } {
-                picked = Some(idx);
-            }
         }
-    } else {
-        focus.take_press();
     }
     focus.hide_ring();
     if released {
         state.pointer = None;
     }
-    if state.focused != focus.current {
+    if state.exit.is_none() && state.focused != focus.current {
         state.focused = focus.current;
         state.focus_changed = now;
     }
@@ -3076,18 +3221,16 @@ fn dropdown_overlay(
 
     let cr = corner_radius(SpMetrics::RADIUS_SM * s);
     let high_contrast = is_high_contrast_ctx(ctx);
-    let visual_list = list_rect.translate(offset);
-    let row_p = p.with_clip_rect(visual_list.intersect(p.clip_rect()).intersect(screen));
+    let row_p = p.with_clip_rect(geometry.clip);
     let tint = |color: Color32| color.gamma_multiply(opacity);
 
     for (idx, opt) in options.iter().enumerate() {
-        let logical_rect = row_rect(idx);
-        if !logical_rect.intersects(list_rect) {
+        let row_rect = geometry.row(idx);
+        if !row_rect.intersect(geometry.clip).is_positive() {
             continue;
         }
-        let row_rect = logical_rect.translate(offset);
         let is_selected = idx == selected;
-        let is_focused = focus.current == Some(opt_id(idx));
+        let is_focused = state.focused == Some(opt_id(idx));
         if is_focused {
             // A slight inward settle never moves the registered option rect.
             let pill = row_rect.shrink2(vec2(
@@ -3145,9 +3288,9 @@ fn dropdown_overlay(
 
     if max_scroll > 0.0 {
         sp_scroll_fades(
-            p,
+            &row_p,
             visual_list,
-            scroll_y,
+            geometry.scroll,
             total_list_h,
             tint(SpPalette::GREYNEUTRAL_6),
             s,
@@ -3171,6 +3314,7 @@ mod tests {
         confirm: bool,
         back: bool,
         events: Vec<egui::Event>,
+        elapsed: Option<f64>,
     }
 
     struct W07Picker {
@@ -3205,7 +3349,7 @@ mod tests {
         ) -> (SpDropdownOutcome, SpDropdownSession) {
             let mut observed = None;
             let owner = Id::new(owner);
-            self.now += 0.05;
+            self.now += input.elapsed.unwrap_or(0.05);
             let focus = &mut self.focus;
             let screen = self.screen;
             let return_to = self.return_to;
@@ -3288,7 +3432,7 @@ mod tests {
     }
 
     #[test]
-    fn w07_dropdown_motion_keeps_hit_rect_fixed_and_back_wins() {
+    fn w19_dropdown_motion_tracks_actual_rows_and_back_wins() {
         use super::super::super::focus::Dir;
         for scale in [1.0, 1.25, 1.42, 1.5] {
             let options = ["A", "B", "C"];
@@ -3299,11 +3443,12 @@ mod tests {
             let first_id = picker.focus.current.unwrap();
             let hit = picker.ctx.read_response(first_id).unwrap().interact_rect;
             assert!(entry.pose(picker.now, false) < 1.0);
-            picker.frame(1, "Picker", &options, 0, scale, Default::default());
-            assert_eq!(
-                picker.ctx.read_response(first_id).unwrap().interact_rect,
-                hit
-            );
+            let next = picker.frame(1, "Picker", &options, 0, scale, Default::default());
+            let moved = picker.ctx.read_response(first_id).unwrap().interact_rect;
+            let offset = (next.1.pose(picker.now, false) - entry.pose(entry.opened, false))
+                * 8.0 * scale;
+            assert!(offset > 0.0);
+            assert!((moved.top() - hit.top() - offset).abs() < 0.01);
             picker.frame(
                 1,
                 "Picker",
@@ -3361,6 +3506,200 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    fn w19_pointer(pos: Pos2, pressed: bool, elapsed: f64) -> W07PickerInput {
+        W07PickerInput {
+            elapsed: Some(elapsed),
+            events: if pressed {
+                vec![egui::Event::PointerMoved(pos), w07_pointer_button(pos, true)]
+            } else {
+                vec![w07_pointer_button(pos, false)]
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn w19_dropdown_visible_row_centres_and_edges_at_fake_clock_and_scale() {
+        let options = ["A", "B", "C"];
+        for scale in [1.0, 1.25, 1.5, 1.42] {
+            for ms in [0, 16, 40, 80, 159, 160] {
+                for at_edge in [false, true] {
+                    let mut picker = W07Picker::new(false);
+                    let (_, first) = picker.frame(
+                        1, "Picker", &options, 0, scale,
+                        W07PickerInput { elapsed: Some(0.0), ..Default::default() },
+                    );
+                    let first_id = picker.focus.current.unwrap();
+                    let first_row = picker.ctx.read_response(first_id).unwrap().interact_rect;
+                    let t = f64::from(ms) / 1000.0;
+                    let shift = (first.pose(first.opened + t, false)
+                        - first.pose(first.opened, false)) * 8.0 * scale;
+                    let point = pos2(first_row.center().x, if at_edge {
+                        // Just inside the actually drawn second row.
+                        first_row.bottom() + shift + 0.25 * scale
+                    } else {
+                        first_row.center().y + shift
+                    });
+                    let pressed = picker.frame(1, "Picker", &options, 0, scale, w19_pointer(point, true, t));
+                    assert_eq!(pressed.0, SpDropdownOutcome::Open);
+                    let released = picker.frame(1, "Picker", &options, 0, scale, w19_pointer(point, false, 0.0));
+                    assert_eq!(
+                        released.0, SpDropdownOutcome::Selected(if at_edge { 1 } else { 0 }),
+                        "scale={scale} enter={ms}ms edge={at_edge}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w19_dropdown_motion_can_hold_same_row_but_never_cross_boundary() {
+        let options = ["A", "B", "C"];
+        for (end, expected) in [(0.080, SpDropdownOutcome::Selected(1)), (0.160, SpDropdownOutcome::Open)] {
+            let mut picker = W07Picker::new(false);
+            let first = picker.frame(1, "Picker", &options, 0, 1.5, Default::default()).1;
+            let hit = picker.ctx.read_response(picker.focus.current.unwrap()).unwrap().interact_rect;
+            // The static (rest) #1/#2 boundary lies below the 0ms row edge.
+            // At 40 and 80ms, this point is in #2, but at rest it is inside #1.
+            let rest_boundary = hit.bottom() + (1.0 - first.pose(first.opened, false)) * 8.0 * 1.5;
+            let point = pos2(hit.center().x, rest_boundary - 1.5 * 1.5);
+            picker.frame(1, "Picker", &options, 0, 1.5, w19_pointer(point, true, 0.040));
+            assert_eq!(
+                picker.frame(1, "Picker", &options, 0, 1.5, w19_pointer(point, false, end - 0.040)).0,
+                expected,
+            );
+        }
+    }
+
+    fn w19_wheel() -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -65.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn w19_dropdown_scroll_and_mixed_trajectories_revoke_pointer_and_a() {
+        let mut picker = W07Picker::new(true);
+        let options = ["Choice"; 24];
+        picker.frame(1, "", &options, 0, 1.42, Default::default());
+        let row = picker.ctx.read_response(picker.focus.current.unwrap()).unwrap().interact_rect;
+        let point = row.center();
+        picker.frame(1, "", &options, 0, 1.42, w19_pointer(point, true, 0.02));
+        let wheel = picker.frame(1, "", &options, 0, 1.42, W07PickerInput {
+            confirm: true,
+            events: vec![w19_wheel(), w07_pointer_button(point, false)],
+            ..Default::default()
+        });
+        assert_eq!(wheel.0, SpDropdownOutcome::Open, "wheel+A+release cannot select");
+        assert!(wheel.1.pointer.is_none() && wheel.1.scroll > 0.0);
+
+        let options = ["A", "B", "C"];
+        picker.frame(2, "Picker", &options, 0, 1.0, Default::default());
+        let row = picker.ctx.read_response(picker.focus.current.unwrap()).unwrap().interact_rect;
+        let point = row.center();
+        picker.frame(2, "Picker", &options, 0, 1.0, w19_pointer(point, true, 0.02));
+        let bounced = picker.frame(2, "Picker", &options, 0, 1.0, W07PickerInput {
+            events: vec![
+                egui::Event::PointerMoved(pos2(point.x, row.bottom() + 2.0)),
+                egui::Event::PointerMoved(point),
+                w07_pointer_button(point, false),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(bounced.0, SpDropdownOutcome::Open, "out and back in one pass revokes");
+        picker.frame(2, "Picker", &options, 0, 1.0, w19_pointer(point, true, 0.02));
+        assert_eq!(
+            picker.frame(2, "Picker", &options, 0, 1.0, w19_pointer(point, false, 0.02)).0,
+            SpDropdownOutcome::Selected(0),
+        );
+    }
+
+    #[test]
+    fn w19_dropdown_second_finger_disarms_until_fresh_press() {
+        let mut picker = W07Picker::new(true);
+        let options = ["A", "B", "C"];
+        picker.frame(1, "Picker", &options, 0, 1.0, Default::default());
+        let point = picker.ctx.read_response(picker.focus.current.unwrap()).unwrap().interact_rect.center();
+        let touch = |id, phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos: point,
+            force: None,
+        };
+        picker.frame(1, "Picker", &options, 0, 1.0, W07PickerInput {
+            events: vec![touch(1, egui::TouchPhase::Start), w07_pointer_button(point, true)],
+            ..Default::default()
+        });
+        let mixed = picker.frame(1, "Picker", &options, 0, 1.0, W07PickerInput {
+            events: vec![touch(2, egui::TouchPhase::Start)],
+            ..Default::default()
+        });
+        assert!(mixed.1.pointer.is_none());
+        let release = picker.frame(1, "Picker", &options, 0, 1.0, W07PickerInput {
+            events: vec![
+                touch(1, egui::TouchPhase::End),
+                touch(2, egui::TouchPhase::End),
+                w07_pointer_button(point, false),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(release.0, SpDropdownOutcome::Open);
+        picker.frame(1, "Picker", &options, 0, 1.0, w19_pointer(point, true, 0.02));
+        assert_eq!(
+            picker.frame(1, "Picker", &options, 0, 1.0, w19_pointer(point, false, 0.02)).0,
+            SpDropdownOutcome::Selected(0),
+        );
+    }
+
+    #[test]
+    fn w19_dropdown_back_disarms_entire_exit_and_reopen_rejects_old_release() {
+        let mut picker = W07Picker::new(false);
+        let options = ["A", "B", "C"];
+        picker.frame(1, "Picker", &options, 0, 1.42, Default::default());
+        let point = picker.ctx.read_response(picker.focus.current.unwrap()).unwrap().interact_rect.center();
+        picker.frame(1, "Picker", &options, 0, 1.42, w19_pointer(point, true, 0.04));
+        let closed = picker.frame(1, "Picker", &options, 0, 1.42, W07PickerInput {
+            back: true, confirm: true, elapsed: Some(0.04), ..Default::default()
+        });
+        assert_eq!(closed.0, SpDropdownOutcome::Open);
+        assert!(closed.1.exit.is_some() && closed.1.pointer.is_none());
+        assert!(closed.1.pose(picker.now + 0.129, false) > 0.0);
+        assert_eq!(
+            picker.frame(1, "Picker", &options, 0, 1.42, W07PickerInput {
+                confirm: true, elapsed: Some(0.129), ..Default::default()
+            }).0,
+            SpDropdownOutcome::Open,
+        );
+        assert_eq!(
+            picker.frame(1, "Picker", &options, 0, 1.42, W07PickerInput {
+                elapsed: Some(0.0011), ..Default::default()
+            }).0,
+            SpDropdownOutcome::Cancelled,
+        );
+        let reopened = picker.frame(1, "Picker", &options, 0, 1.42, w19_pointer(point, false, 0.01));
+        assert_eq!(reopened.0, SpDropdownOutcome::Open);
+        assert_ne!(reopened.1.generation, closed.1.generation);
+    }
+
+    #[test]
+    fn w19_dropdown_real_clip_rejects_partial_and_accepts_short_tall_row() {
+        let list = Rect::from_min_size(pos2(5.0, 10.0), vec2(80.0, 80.0));
+        let clip = list.intersect(Rect::from_min_max(pos2(0.0, 24.0), pos2(100.0, 90.0)));
+        let geometry = SpDropdownGeometry { list, clip, row_h: 40.0, scroll: 0.0 };
+        assert!(geometry.hits(0, pos2(10.0, 30.0)));
+        assert!(!geometry.selectable(0), "partly clipped row cannot commit");
+        assert!(!geometry.hits(0, pos2(10.0, 50.0)));
+        assert!(geometry.hits(1, pos2(10.0, 50.0)) && geometry.selectable(1));
+        let clip = Rect::from_min_max(pos2(5.0, 18.0), pos2(85.0, 45.0));
+        let short = SpDropdownGeometry { clip, ..geometry };
+        assert!(short.selectable(0), "viewport wholly inside taller row allows the maximal slice");
     }
 
     #[test]

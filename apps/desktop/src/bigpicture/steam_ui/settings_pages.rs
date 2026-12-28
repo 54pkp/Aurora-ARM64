@@ -788,6 +788,31 @@ mod row_renderer {
     use super::{host::*, settings_paint::{self, RowColumn}};
     use crate::bigpicture::steam_skin::SpPalette;
 
+    fn native_wrapped_info(
+        q: &egui::Painter, label: &str, value: &str,
+        label_font: egui::FontId, val_font: egui::FontId, inner_w: f32,
+    ) -> (std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>) {
+        (
+            layout_wrapped(q, label, label_font, steam_skin_settings::COLOR_INFO_LABEL, inner_w, usize::MAX),
+            layout_wrapped(q, value, val_font, steam_skin_settings::COLOR_INFO_VALUE, inner_w, usize::MAX),
+        )
+    }
+
+    #[test]
+    fn w19_settings_large_wrapped_information_keeps_every_line_in_scroll_extent() {
+        let ctx = egui::Context::default();
+        let long = "first\nsecond\nthird\nfourth\nfifth\nlast visible line";
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = |pct| settings_paint::with_text_scale(
+                egui::FontId::proportional(16.0), settings_paint::text_scale_factor(pct));
+            let (label, large) = native_wrapped_info(ui.painter(), "Previewing text size", long, font(150), font(150), 180.0);
+            let (_, normal) = native_wrapped_info(ui.painter(), "Previewing text size", long, font(100), font(100), 180.0);
+            let height = SettingsPageLayout::steam_wrapped_info_row_height(label.size().y, large.size().y, 1.0);
+            assert!(large.rows.len() >= 6 && large.size().y > normal.size().y);
+            assert!(height > label.size().y + large.size().y);
+        });
+    }
+
     #[derive(Clone)]
     struct AudioPointerLease<T> {
         id: Id,
@@ -906,7 +931,7 @@ mod row_renderer {
             let text = if steam_skin {
                 settings_paint::text_scale_factor(settings_paint::settings_text_scale_pct(ui.ctx()))
             } else { 1.0 };
-            let mut field_label_font = if calibrated {
+            let field_label_font = if calibrated {
                 w::font(16.0 * control_scale)
             } else {
                 gap_style.map_or_else(
@@ -914,7 +939,7 @@ mod row_renderer {
                     |style| w::font(30.0 * style.unit),
                 )
             };
-            let mut field_note_font = if calibrated {
+            let field_note_font = if calibrated {
                 w::font(12.0 * control_scale)
             } else {
                 w::font(gap_style.map_or(
@@ -922,8 +947,8 @@ mod row_renderer {
                     |style| (if gap1b_cards { 23.0 } else { 25.0 }) * style.unit,
                 ))
             };
-            field_label_font.size *= text;
-            field_note_font.size *= text;
+            let field_label_font = settings_paint::with_text_scale(field_label_font, text);
+            let field_note_font = settings_paint::with_text_scale(field_note_font, text);
             let field_height = |label_h: f32, note_h: f32, has_note: bool| -> f32 {
                 if calibrated || gap2 {
                     // Measured SteamOS `/zoo/fieldlayouts` fields: 64 CSS px (90.9px @ 1.42) for
@@ -1230,7 +1255,7 @@ mod row_renderer {
                             } else {
                                 (f.t.text, f.t.text_dim)
                             };
-                            let system_status = (section == SYSTEM && steam_skin && !bp.in_game())
+                            let system_status = (section == SYSTEM && steam_skin && !bp.in_game() && text == 1.0)
                                 .then(|| layout_steam_system_status(&q, &label, &value, width, control_scale));
                             let use_tall_update_card = update_card_remaining > 0;
                             if update_card_remaining > 0 {
@@ -1238,11 +1263,12 @@ mod row_renderer {
                             }
                             let (h, status_galley) = if let Some(status) = system_status.as_ref() {
                                 (if use_tall_update_card { gap2_system_card_height(status.height, control_scale, false) } else { status.height }, None)
-                            } else if storage_info {
+                            } else if storage_info && text == 1.0 {
                                 (if calibrated { (64.0 * status_s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX) } else { 98.0 * s }, None)
                             } else {
                                 let font = if steam_skin { field_label_font.clone() } else { w::font(17.5 * s) };
-                                let g = layout_wrapped(&q, &format!("{label} · {value}"), font, text_col, full, 3);
+                                let g = layout_wrapped(&q, &format!("{label} · {value}"), font, text_col, full,
+                                    settings_text_rows(steam_skin, 3));
                                 let h = if steam_skin {
                                     steam_field_height(g.size().y, 0.0, false, s)
                                 } else {
@@ -1312,27 +1338,24 @@ mod row_renderer {
                         if steam_skin {
                             let info_s = row_scale;
                             let pad_x = steam_skin_settings::settings_field_inset(width, info_s);
-                            let inner_w = (width - 2.0 * pad_x).max(40.0);
-                            let val_font = if calibrated { w::font(16.0 * info_s) } else { w::font_semibold(15.0 * info_s) };
-                            let needs_wrap = !value.is_empty()
-                                && (value.contains('\n')
-                                    || paint::text_width(&q, &value, val_font.clone()) > inner_w * 0.45);
+                            let inner_w = (width - 2.0 * pad_x).max(1.0);
+                            let label_font = settings_paint::with_text_scale(
+                                if calibrated { w::font(16.0 * info_s) } else { w::font_semibold(16.0 * info_s) }, text);
+                            let val_font = settings_paint::with_text_scale(
+                                if calibrated { w::font(16.0 * info_s) } else { w::font_semibold(15.0 * info_s) }, text);
+                            // Large text and long values use the very same galleys
+                            // for measuring and drawing. Their full height feeds
+                            // the real scroller, including following Save/Cancel.
+                            let val_w = paint::text_width(&q, &value, val_font.clone());
+                            let label_room = if value.is_empty() { inner_w } else {
+                                (inner_w - val_w - 16.0 * info_s).max(1.0)
+                            };
+                            let needs_wrap = text != 1.0 || value.contains('\n') || label.contains('\n')
+                                || val_w > inner_w * 0.45
+                                || paint::text_width(&q, &label, label_font.clone()) > label_room;
                             if needs_wrap {
-                                let label_g = layout_wrapped(
-                                    &q,
-                                    &label,
-                                    if calibrated { w::font(16.0 * info_s) } else { w::font_semibold(16.0 * info_s) },
-                                    steam_skin_settings::COLOR_INFO_LABEL,
-                                    inner_w,
-                                    2,
-                                );
-                                let val_g = layout_wrapped(
-                                    &q,
-                                    &value,
-                                    val_font,
-                                    steam_skin_settings::COLOR_INFO_VALUE,
-                                    inner_w,
-                                    3,
+                                let (label_g, val_g) = native_wrapped_info(
+                                    &q, &label, &value, label_font, val_font, inner_w,
                                 );
                                 let label_h = label_g.size().y;
                                 let val_h = val_g.size().y;
@@ -2722,10 +2745,33 @@ mod readout {
 // Both skins share focus, title, activation and scroll orchestration after modal dispatch.
 mod columns {
     use super::host::*;
+
+    fn settings_layout_from_view(
+        frame_scale: f32, view: Option<f32>, compute: impl FnOnce(f32) -> f32,
+    ) -> f32 {
+        view.map_or(frame_scale, compute)
+    }
+
+    #[test]
+    fn w19_settings_cold_manual_and_auto_preview_recompute_in_the_same_frame() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+        let stored = View::Manual(1.3);
+        let candidate = View::Manual(1.0); // also the stale legacy Prefs value
+        let auto = stored.request_auto(true).expect("manual to auto");
+        let scale = |v: f32| v * 1.7;
+        let old_frame = scale(stored.effective_multiplier());
+        assert_eq!(settings_layout_from_view(old_frame, None, scale), old_frame);
+        assert_eq!(settings_layout_from_view(old_frame, Some(candidate.effective_multiplier()), scale), 1.7);
+        assert_eq!(settings_layout_from_view(old_frame, Some(auto.effective_multiplier()), scale), 1.7);
+        let restored = auto.request_auto(false).expect("restore manual");
+        assert_eq!(restored, stored);
+        assert_eq!(settings_layout_from_view(1.7, Some(restored.effective_multiplier()), scale), old_frame);
+    }
+
     impl SettingsPageLayout {
         pub(in crate::bigpicture::settings) fn draw_columns(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, steam_skin: bool, s: f32) -> f32 {
             let steam_launcher = !bp.in_game();
-            let ctx = ui.ctx();
+            let ctx = &ui.ctx().clone();
             let screen = ctx.content_rect();
             let ppp = ctx.pixels_per_point();
             let section = bp.settings.section;
@@ -2734,19 +2780,27 @@ mod columns {
             // preview as does leaving Settings, changing section or losing focus.
             let in_body = bp.focus.current.or(bp.settings.last_focus)
                 .is_some_and(|id| !crate::bigpicture::is_bar_id(id) && !(0..=VOICE_READOUT).any(|i| id == nav_id(i)));
-            let preview = display::refresh_scale_preview(ctx, section,
-                steam_skin && scale_section && in_body && crate::bigpicture::handoff::focused(ctx));
-            let text_preview = preview.and_then(|draft| draft.text()).map(|(_, next)| next);
-            super::settings_paint::publish_settings_text_preview(ctx, text_preview);
             let legacy = f.app.prefs.bigpicture_scale;
             let saved_view = bp.settings.loaded_view_scale_multiplier(legacy);
+            let saved_preference = bp.settings.cached_view_scale_preference(legacy);
+            let saved_text = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct;
+            let draft = display::refresh_scale_preview(ctx, section,
+                steam_skin && scale_section && in_body && matches!(bp.page(), Page::Settings)
+                    && crate::bigpicture::handoff::focused(ctx));
+            let preview = draft.filter(|p| p.matches_saved(saved_text, saved_preference));
+            if draft.is_some() && preview.is_none() {
+                display::refresh_scale_preview(ctx, section, false);
+            }
+            let text_preview = preview.and_then(|draft| draft.text()).map(|(_, next)| next);
+            super::settings_paint::publish_settings_text_preview(ctx, text_preview);
             let user_view = preview.and_then(|draft| draft.view())
                 .map_or(saved_view, |(_, next)| next.effective_multiplier());
-            // Use the real responsive computation. Preview remains in this
-            // Settings renderer and never updates Prefs, QAM or other pages.
-            let s = if scale_section && (user_view - legacy).abs() > f32::EPSILON {
-                bp.compute_scale(ctx, screen, user_view)
-            } else { s };
+            // Recompute from the actual persisted V or matching draft. On a
+            // cold open the incoming frame may already reflect persisted V
+            // while legacy Prefs still says 100%; equality with that legacy
+            // value is therefore never a shortcut to reusing frame geometry.
+            let s = settings_layout_from_view(s, scale_section.then_some(user_view),
+                |view| bp.compute_scale(ctx, screen, view));
             let standard = steam_skin && steam_launcher && settings_reference_accessible(bp, ui)
                 && text_preview.is_none_or(|pct| pct == 100)
                 && (!scale_section || (user_view - 1.0).abs() <= f32::EPSILON);
@@ -2759,7 +2813,7 @@ mod columns {
                 steam_settings_reference_scale(1.0))).flatten();
             let frame_scale = s;
             let s = shell.map_or(s, |m| m.page_scale);
-            display::record_settings_page_scale(ctx, s, steam_settings_control_scale(s, steam_skin && steam_launcher) * ppp);
+            let mut mixed_section = false;
             let body_view = shell.map_or(f.view, |m| {
                 super::settings_paint::calibrated_launcher_view(screen, f.view, frame_scale, m.rail_scale)
             });
@@ -2944,12 +2998,15 @@ mod columns {
             // Read section *after* processing the rail hit, so drawing and input agree on the same frame.
             if bp.settings.section != section {
                 let ctx = ui.ctx();
+                mixed_section = true;
                 display::refresh_scale_preview(ctx, bp.settings.section, false);
                 super::settings_paint::publish_settings_text_preview(ctx, None);
                 if preview.is_some() { ctx.request_repaint(); }
             }
             let calibrated_launcher = shell.is_some();
             let body_control_scale = steam_settings_control_scale(s, steam_skin && steam_launcher);
+            let css_physical = body_control_scale * ppp;
+            display::record_settings_page_scale(ctx, Some((s, (!mixed_section).then_some(css_physical))));
             let body_reference = reference.map(|r| {
                 if calibrated_launcher {
                     gap1a::Reference { unit: super::settings_paint::calibrated_gap_unit(body_control_scale) }
@@ -3081,6 +3138,8 @@ mod columns {
             };
             check_storage_return_row(bp, &list_rows);
             downloads::restore_storage_copy_anchor(bp, f.app.state.steam_id, &list_rows);
+            let painted_contents = !list_rows.is_empty() && area.intersect(ui.clip_rect()).is_positive();
+            let painted_text = super::settings_paint::settings_text_scale_pct(ctx);
             let RenderedSettingsRows { height, first_row, mut reveal, rendered_rows, picked, picked_step } =
                 SettingsRowPass {
                     area, rows_top, x, width, header_scrolls, reduced_motion,
@@ -3092,6 +3151,13 @@ mod columns {
                 }.render(bp, ui, f, list_rows);
             if let Some((rail, pane)) = footer_backdrop_columns {
                 super::settings_paint::paint_footer_backdrop(&p, screen, rail, pane);
+            }
+            if steam_skin && !mixed_section && !skin_overlay && !settings_dropdown_open(bp)
+                && painted_contents && height.is_finite() && height > 0.0 && !color_readout
+                && matches!(bp.page(), Page::Settings) {
+                super::settings_paint::publish_settings_scale_readback(
+                    ui.ctx(), Some((painted_text, s, css_physical, preview.is_some())),
+                );
             }
             // Keep the existing Settings scroll endpoints and do not replay background
             // input on the picker open/dismiss frame.
@@ -3354,6 +3420,11 @@ mod page_session {
             ui: &mut Ui,
             f: &mut Frame,
         ) -> f32 {
+            // This invalidates a previous draw in the same pass as well as
+            // any readout bypassed by a modal, detail route or pad fixture.
+            super::settings_paint::publish_settings_scale_readback(ui.ctx(), None);
+            super::settings_paint::publish_settings_text_preview(ui.ctx(), None);
+            display::record_settings_page_scale(ui.ctx(), None);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if f.app.demo {
                 pad_test::fixture(bp, ui.ctx());
@@ -3365,6 +3436,7 @@ mod page_session {
             let steam_skin = current_active_skin(ui.ctx(), &mut bp.settings).is_steam_game_mode();
             let launcher = !bp.in_game();
             if bp.settings.initialize_section(steam_skin, launcher) {
+                display::refresh_scale_preview(ui.ctx(), bp.settings.section, false);
                 bp.focus.current = None;
                 for key in ["nav", "rows"] {
                     let scroll = bp.scroller(key);
@@ -3374,13 +3446,16 @@ mod page_session {
             }
             super::readout::sync_display_color_scope(bp);
             if system::show_bt_pair_modal(bp, ui, f) {
+                display::refresh_scale_preview(ui.ctx(), bp.settings.section, false);
                 return f.view.height();
             }
             if show_eject_confirm_modal(bp, ui, f, steam_skin) {
+                display::refresh_scale_preview(ui.ctx(), bp.settings.section, false);
                 return f.view.height();
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if show_wifi_modal(bp, ui, f, steam_skin) {
+                display::refresh_scale_preview(ui.ctx(), bp.settings.section, false);
                 return f.view.height();
             }
             if steam_skin {

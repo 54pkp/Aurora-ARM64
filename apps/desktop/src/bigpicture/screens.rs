@@ -3055,6 +3055,7 @@ type InstalledRows = std::collections::BTreeMap<AppId, usize>;
 struct FolderCheck {
     fingerprint: u64,
     ready: std::sync::Arc<std::sync::OnceLock<InstalledRows>>,
+    all_ready: std::sync::Arc<std::sync::OnceLock<std::collections::BTreeSet<usize>>>,
 }
 
 fn complete_manifest(state: model::InstallState) -> bool {
@@ -3126,6 +3127,7 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     app.state.steam_id.hash(&mut h);
+    (app.local_rev,app.state.launch_epoch).hash(&mut h);
     app.demo.hash(&mut h);
     for game in folder_rows(app) {
         game.app_id.hash(&mut h);
@@ -3140,20 +3142,34 @@ fn check_folders(ui: &Ui, app: &SteamApp) -> FolderCheck {
     {
         return check;
     }
-    let check = FolderCheck { fingerprint, ready: Default::default() };
+    let check = FolderCheck { fingerprint, ready: Default::default(), all_ready: Default::default() };
     let paths: Vec<_> = folder_rows(app)
         .iter()
         .enumerate()
         .filter(|(_, g)| complete_manifest(g.state))
         .map(|(index, g)| (g.app_id, index, folder_probe_path(&app.state, g)))
         .collect();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let scanned_volumes:std::collections::HashMap<_,_>=folder_rows(app).iter().enumerate()
+        .filter_map(|(i,g)|local::odin_storage::scanned_library(&g.library).ok().map(|v|(i,(v,g.install_dir.clone())))).collect();
     if paths.is_empty() || app.demo {
+        let _ = check.all_ready.set(paths.iter().map(|(_,i,_)|*i).collect());
         let _ = check.ready.set(paths.into_iter().map(|(id, i, _)| (id, i)).collect());
     } else {
         let ready = check.ready.clone();
+        let all_ready=check.all_ready.clone();
         let ctx = ui.ctx().clone();
         let job = std::thread::Builder::new().name("library-folders".into()).spawn(move || {
-            let rows = reachable_rows(paths, |path| path.is_dir());
+            // One probe per exact row; retain every reachable copy for Ready
+            // while preserving first-live per-AppID Installed behavior.
+            let valid:Vec<_>=paths.into_iter().filter(|(_,_,path)|path.is_absolute()&&path.is_dir()).collect();
+            let _=all_ready.set(valid.iter().filter(|(_,i,_)|{
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { scanned_volumes.get(i).is_some_and(|(volume,dir)|volume.check_launch(dir).is_ok()) }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                { let _=i;true }
+            }).map(|(_,i,_)|*i).collect());
+            let rows = reachable_rows(valid, |_| true);
             // A new account or recheck uses a different cell. A late result
             // cannot overwrite it, even if the same app IDs are present.
             let _ = ready.set(rows);
@@ -3219,6 +3235,8 @@ struct LibraryView {
     collection_page: usize,
     filters: LibraryFilters,
     steam_filter: library_search::LibraryFilterState,
+    shortcut_view: super::steam_ui::library::ShortcutView,
+    shortcut_login: u64,
     // Restore the pre-search tile when the query is cleared in the same source.
     before_search: Option<(super::LibraryFilter, Id)>,
     editing: bool,
@@ -3724,9 +3742,9 @@ fn hash_steam_filter(filter: &library_search::LibraryFilterState, h: &mut impl s
     use std::hash::Hash;
     // Exhaustive destructuring makes new facets a compile error, not a stale hit.
     let library_search::LibraryFilterState { extra, deck_verified_only, deck_playable_or_verified,
-        steamos, controller_full, install_scope, genre_tag, sort_mode } = filter;
+        steamos, controller_full, ready_only, install_scope, genre_tag, sort_mode } = filter;
     let library_search::Gap16Facets { categories, language, played } = extra;
-    (categories, language, played, deck_verified_only, deck_playable_or_verified, steamos, controller_full,
+    (categories, language, played, deck_verified_only, deck_playable_or_verified, steamos, controller_full, ready_only,
         std::mem::discriminant(install_scope), genre_tag, std::mem::discriminant(sort_mode)).hash(h);
 }
 
@@ -3824,16 +3842,78 @@ struct SteamLibraryInputs {
     sources: SteamLibrarySources,
     draw_deck_badges: bool,
     steam_filter: library_search::LibraryFilterState,
+    ready_apps: std::collections::BTreeSet<AppId>,
+    shortcut_view: super::steam_ui::library::ShortcutView,
+    shortcut_revision: u64,
 }
 
 fn steam_library_inputs(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibraryInputs {
     let view_owner=super::identity::viewer(&f.app.state).unwrap_or(0);
-    let (view_key, view) = load_library_view(bp, ui, view_owner);
+    let (view_key, mut view) = load_library_view(bp, ui, view_owner);
+    if view.shortcut_login != f.app.state.launch_epoch {
+        view.shortcut_login=f.app.state.launch_epoch;view.shortcut_view=Default::default();
+    }
     let steam_filter = view.steam_filter.clone();
+    let shortcut_view=view.shortcut_view;
     ui.ctx().data_mut(|d| d.insert_temp(view_key, view));
     let draw_deck_badges = f.app.prefs.bp_library_deck_badges || super::settings::gap7_unit(bp, ui.ctx(), f).is_none();
-    SteamLibraryInputs { folders: check_folders(ui, f.app), sources: steam_library_sources(bp, ui, f),
-        draw_deck_badges, steam_filter }
+    let folders=check_folders(ui,f.app);
+    let sources=steam_library_sources(bp,ui,f);
+    let shortcut_revision=shortcut_revision(f,&sources);
+    let ready_apps=if steam_filter.ready_only && super::steam_ui::library::uses_steam_facets(bp.steam_library_tab) {
+        actual_ready_apps(bp,f,&folders)
+    }else{Default::default()};
+    SteamLibraryInputs { folders,sources,draw_deck_badges,steam_filter,ready_apps,shortcut_view,shortcut_revision }
+}
+
+fn shortcut_revision(f:&Frame,sources:&SteamLibrarySources)->u64 {
+    use std::hash::{Hash,Hasher};
+    let mut h=std::collections::hash_map::DefaultHasher::new();
+    (super::identity::viewer(&f.app.state),f.app.state.launch_epoch,
+        sources.imported,sources.discovered.as_ref()).hash(&mut h);
+    for row in &sources.shortcut_rows { (row.key,&row.name,&row.custom_cover,row.running).hash(&mut h); }
+    sources.shortcut_stops.hash(&mut h);
+    h.finish()
+}
+
+fn actual_ready_apps(bp:&BigPicture,f:&mut Frame,folders:&FolderCheck)->std::collections::BTreeSet<AppId>{
+    use client::family::Availability;
+    if !f.app.state.online() || f.app.state.launch_epoch==0 || f.app.demo || f.app.exiting || bp.in_game()
+        || f.app.state.playing.is_some() || f.app.state.launching.is_some() {return Default::default();}
+    let Some(ready)=folders.all_ready.get() else{return Default::default();};
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !f.app.local.incomplete_scans.is_empty(){return Default::default();}
+    let rows=folder_rows(f.app);
+    let mut row_counts=std::collections::HashMap::new();
+    for row in rows{*row_counts.entry((row.app_id,row.library.as_path(),row.install_dir.as_path())).or_insert(0usize)+=1;}
+    let mut candidates=Vec::new();
+    let mut seen=std::collections::BTreeSet::new();
+    for (idx,row) in rows.iter().enumerate() {
+        if !ready.contains(&idx) || row.state!=model::InstallState::Installed
+            || !detail_catalog_license(&f.app.state,row.app_id)
+            || is_soundtrack_app(&f.app.state,&f.app.local,row.app_id) {continue;}
+        let Some(selected)=bp.installation(f.app,row.app_id) else{continue;};
+        // Unknown/stale selection and duplicate rows are never resolved to a
+        // different default volume. Installed remains independent of Ready.
+        if selected.library!=row.library || selected.install_dir!=row.install_dir
+            || selected.state!=model::InstallState::Installed
+            || row_counts.get(&(row.app_id,row.library.as_path(),row.install_dir.as_path()))!=Some(&1) {continue;}
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if bp.slot.volume_for_action(f.app,row.app_id,MainAction::Play).is_err(){continue;}
+        let authority=client::family::inspect(&f.app.state,row.app_id);
+        let permitted=matches!(&authority.availability,Availability::Available{free_copies,..} if *free_copies>0)
+            || matches!(&authority.availability,Availability::NoFamily)
+            || (authority.is_owned_by_viewer()&&matches!(&authority.availability,Availability::Excluded));
+        if permitted && seen.insert(row.app_id){candidates.push(row.clone());}
+    }
+    // Re-evaluate actual worker/license/copy readiness before Arc lookup,
+    // so changing a worker or family scope cannot reuse a stale Ready grid.
+    with_library(f.app,f.actions,|lib,cx|{
+        candidates.iter().filter_map(|copy|{
+            let action=lib.action_for_copy(cx,copy.app_id,Some(copy));
+            (reconcile_detail_download_action(action,cx.state,copy.app_id)==MainAction::Play).then_some(copy.app_id)
+        }).collect()
+    }).unwrap_or_default()
 }
 
 fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryInputs, collect_languages: bool) -> u64 {
@@ -3843,6 +3923,7 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
         bp.steam_library_tab, &bp.steam_library_collection, bp.library_search_open, &bp.library_query,
         inputs.draw_deck_badges, collect_languages).hash(&mut h);
     hash_steam_filter(&inputs.steam_filter, &mut h);
+    (&inputs.ready_apps,inputs.shortcut_view,inputs.shortcut_revision).hash(&mut h);
     let sources = &inputs.sources;
     (sources.collection_rev, &sources.favorites, &sources.hidden, &sources.collections,
         sources.imported, sources.discovered.as_ref()).hash(&mut h);
@@ -3979,7 +4060,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
     use std::collections::{BTreeSet, HashMap};
 
     let owner = f.app.state.steam_id;
-    let SteamLibraryInputs { folders, draw_deck_badges, steam_filter, sources } = inputs;
+    let SteamLibraryInputs { folders, draw_deck_badges, steam_filter, sources,ready_apps,shortcut_view,shortcut_revision } = inputs;
     let installed_map = folders.ready.get();
     let SteamLibrarySources { favorites, hidden, collections: steam_collections, imported,
         discovered, shortcut_rows, shortcut_stops, #[cfg(all(target_os = "linux", target_arch = "aarch64"))] dynamic,
@@ -4040,6 +4121,8 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
                 name, has_custom_cover: false, cover_path: None, stop: None,
             }));
     }
+
+    if active_tab==LibraryTab::NonSteam{shortcut_view.project(&mut shortcuts);}
 
     // Only use the music directory as an offline type hint. An unrelated
     // leftover copy cannot reclassify an app whose current PICS type is known.
@@ -4144,6 +4227,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
             LibraryTab::Soundtracks => soundtrack,
         };
         if !in_tab && !filtered_collection_root { continue; }
+        if !steam_filter.allows_ready(ready_apps.contains(&e.app_id)) {continue;}
 
         if !soundtrack
             && !matches_steam_library_filter(
@@ -4250,10 +4334,11 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
 
     LibraryModel {
         filter_scope:library_filter_scope(bp,f),
+        ready_only:steam_filter.ready_only,shortcut_view,shortcut_revision,
         active_tab,
         counts,
         sort_mode,
-        active_filter_count: steam_filter.active_filter_count(),
+        active_filter_count: if active_tab==LibraryTab::NonSteam{shortcut_view.active_count()}else{steam_filter.active_filter_count()},
         search_open: bp.library_search_open,
         search_query: bp.library_query.clone(),
         deck_filter,
@@ -4393,18 +4478,7 @@ pub(crate) fn apply_library_action(
     action: super::steam_ui::library::LibraryAction,
 ) {
     use super::steam_ui::library::{DeckFilter, LibraryAction};
-    if !super::steam_ui::library::uses_steam_facets(bp.steam_library_tab)
-        && matches!(&action, LibraryAction::ScopedFilter{..} | LibraryAction::ToggleFilterDrawer
-            | LibraryAction::OpenSort | LibraryAction::LibraryOptions
-            | LibraryAction::SetSort(_) | LibraryAction::SetSteamOsFilter(_)
-            | LibraryAction::ToggleDeckFilter(_) | LibraryAction::ToggleCategory(_)
-            | LibraryAction::SetFacetLanguage(_) | LibraryAction::SetPlayed(_)
-            | LibraryAction::ToggleControllerFull | LibraryAction::SetInstallScope(_)
-            | LibraryAction::ToggleTag(_) | LibraryAction::ClearFilters | LibraryAction::ApplyFilters(_))
-    {
-        return;
-    }
-
+    let nonsteam=bp.steam_library_tab==super::steam_ui::library::LibraryTab::NonSteam;
     let action=match action {
         LibraryAction::ScopedFilter{scope,change}=>{
             if library_filter_scope(bp,f)!=Some(scope){return;}
@@ -4412,16 +4486,22 @@ pub(crate) fn apply_library_action(
         }
         // Whole drafts must carry their actual opener's scope, not merely
         // be sent while some other account/visit happens to have a Library.
-        LibraryAction::ApplyFilters(_) => return,
+        LibraryAction::ApplyFilters(_) | LibraryAction::SetShortcutView{..} => return,
         other=>other,
     };
+    if nonsteam && matches!(&action,LibraryAction::SetSort(_)|LibraryAction::SetSteamOsFilter(_)
+        |LibraryAction::ToggleDeckFilter(_)|LibraryAction::ToggleCategory(_)|LibraryAction::SetFacetLanguage(_)
+        |LibraryAction::SetPlayed(_)|LibraryAction::ToggleControllerFull|LibraryAction::ToggleReady|LibraryAction::SetInstallScope(_)
+        |LibraryAction::ToggleTag(_)|LibraryAction::ClearFilters|LibraryAction::ApplyFilters(_)){return;}
+    if !nonsteam && matches!(&action,LibraryAction::SetShortcutView{..}){return;}
     if matches!(&action,LibraryAction::SetSort(_)|LibraryAction::SetSteamOsFilter(_)
         |LibraryAction::ToggleDeckFilter(_)|LibraryAction::ToggleCategory(_)|LibraryAction::SetFacetLanguage(_)
-        |LibraryAction::SetPlayed(_)|LibraryAction::ToggleControllerFull|LibraryAction::SetInstallScope(_)
-        |LibraryAction::ToggleTag(_)|LibraryAction::ClearFilters|LibraryAction::ApplyFilters(_))
+        |LibraryAction::SetPlayed(_)|LibraryAction::ToggleControllerFull|LibraryAction::ToggleReady|LibraryAction::SetInstallScope(_)
+        |LibraryAction::ToggleTag(_)|LibraryAction::ClearFilters|LibraryAction::ApplyFilters(_)|LibraryAction::SetShortcutView{..})
         && library_filter_scope(bp,f).is_none(){return;}
-    let owner = f.app.state.steam_id;
+    let owner = super::identity::viewer(&f.app.state).unwrap_or(0);
     let (view_key, mut view) = load_library_view(bp, ui, owner);
+    if view.shortcut_login!=f.app.state.launch_epoch{view.shortcut_login=f.app.state.launch_epoch;view.shortcut_view=Default::default();}
     let mut dirty_view = false;
 
     match action {
@@ -4523,6 +4603,13 @@ pub(crate) fn apply_library_action(
         LibraryAction::UpdateSearchQuery(q) => {
             bp.library_query = q;
         }
+        LibraryAction::SetShortcutView{expected,revision,next}=>{
+            if !nonsteam || view.shortcut_view!=expected {return;}
+            let current=cached_library_model(bp,ui,f,false);
+            if current.shortcut_revision!=revision || current.shortcut_view!=expected {return;}
+            view.shortcut_view=next;dirty_view=true;
+        }
+        LibraryAction::ToggleReady=>{view.steam_filter.ready_only=!view.steam_filter.ready_only;dirty_view=true;}
         LibraryAction::SetSort(mode) => {
             if super::steam_ui::library::set_supported_sort(&mut view.steam_filter.sort_mode, mode) {
                 sync_bp_sort_from_steam(bp, mode);
@@ -4586,6 +4673,7 @@ pub(crate) fn apply_library_action(
             view.steam_filter.deck_playable_or_verified = draft.deck_filter == DeckFilter::PlayableOrVerified;
             view.steam_filter.steamos = draft.steamos_filter;
             view.steam_filter.controller_full = draft.controller_full_only;
+            view.steam_filter.ready_only=draft.ready_only;
             view.steam_filter.install_scope = draft.install_scope;
             view.steam_filter.genre_tag = draft.selected_tag;
             view.steam_filter.extra = draft.gap16_facets;
@@ -7444,7 +7532,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 return height;
             }
             if action == Some(Intent::CycleFaceLayout) && client::device_emulation::effective_policy(id).face_layout.is_some() {
-                open_controller_properties(bp, ui, owner, id, GamePropertiesTab::Compatibility, f.now);
+                super::steam_ui::game_menus::open_device_preferences(bp,ui,owner,id,super::steam_ui::game_menus::DeviceTarget::Face,f.now);
                 return height;
             }
             let saved = if action == Some(Intent::CycleVirtualTarget) {
@@ -7460,7 +7548,7 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             ui.ctx().request_repaint();
         }
         Some(Intent::OpenDevicePreferences) if can_edit => {
-            open_controller_properties(bp, ui, owner, id, GamePropertiesTab::Compatibility, f.now);
+            super::steam_ui::game_menus::open_device_preferences(bp,ui,owner,id,super::steam_ui::game_menus::DeviceTarget::Preset,f.now);
         }
         Some(Intent::OpenSteamInput) if can_open_input => {
             open_controller_properties(bp, ui, owner, id, GamePropertiesTab::Controller, f.now);
@@ -18789,6 +18877,7 @@ mod steam_skin_screens_tests {
             deck_playable_or_verified: true,
             steamos: Default::default(),
             controller_full: true,
+            ready_only:false,
             install_scope: LibraryInstallScope::InstalledLocal,
             genre_tag: None,
             sort_mode: library_search::LibrarySortMode::ReleaseDate,
