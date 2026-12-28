@@ -1672,6 +1672,7 @@ impl Menu {
         active: bool, is_ingame: bool, model: &steam_ui::main_menu::MainMenuModel,
         shortcut: Option<&steam_ui::main_menu::MainMenuRunningShortcut>,
         idle_grid: Option<steam_ui::main_menu::IdleLauncherGrid>,
+        chrome_body: Option<Rect>,
         scope: steam_ui::main_menu::MainMenuScope,
     ) -> Option<steam_ui::main_menu::MainMenuTarget> {
         ui.input(|i| self.keyboard(now, &i.raw.events));
@@ -1695,7 +1696,8 @@ impl Menu {
         let (target, outside) = steam_ui::main_menu::draw_with_shortcut(
             &mut self.focus, &mut self.scroll, &mut self.main_menu_selection, scope,
             ui, screen, s, extent, stick, stick_input, active, is_ingame,
-            matches!(self.view, View::RunningGame(_) | View::RunningShortcut(_)), model, shortcut, idle_grid,
+            matches!(self.view, View::RunningGame(_) | View::RunningShortcut(_)),
+            model, shortcut, idle_grid, chrome_body,
         );
         if active && outside && self.dismiss_outside(now) {
             ui.ctx().request_repaint();
@@ -2556,11 +2558,12 @@ fn gate_desktop_switch(bp: &mut BigPicture, actions: &mut Vec<Action>, now_secs:
 
 pub fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect) {
     let scale = f.s;
-    show_with_picture_scale(bp, ui, f, screen, scale);
+    show_with_picture_scale(bp, ui, f, screen, scale, None);
 }
 
 pub(super) fn show_with_picture_scale(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, picture_scale: f32,
+    chrome_body: Option<Rect>,
 ) {
     let Some(mut menu) = bp.menu.take() else {
         return;
@@ -2808,21 +2811,29 @@ pub(super) fn show_with_picture_scale(
             None
         } else if matches!(menu.view, View::Main | View::RunningGame(_) | View::RunningShortcut(_)) {
             let model = build_main_menu_model(bp, f.app, can_switch_windows);
+            let chrome_geometry = chrome_body
+                .filter(|_| standard_launcher)
+                .zip(steam_ui::chrome::root_launcher_geometry_scale(ui.ctx()));
+            let (menu_screen, menu_scale, chrome_body) = chrome_geometry.map_or(
+                (overlay_screen, overlay_scale, None),
+                |(body, scale)| (screen, scale, Some(body)),
+            );
             let idle_grid = if menu.view == View::Main && bp.surface == super::PictureSurface::Launcher
                 && model.running_game.is_none() && running_shortcut.is_none()
             {
-                steam_ui::main_menu::IdleLauncherGrid::responsive(
-                    full_screen,
-                    overlay_screen,
-                    overlay_picture_scale,
-                )
+                match chrome_body {
+                    Some(body) => steam_ui::main_menu::IdleLauncherGrid::from_chrome_body(body, menu_scale),
+                    None => steam_ui::main_menu::IdleLauncherGrid::responsive(
+                        full_screen, overlay_screen, overlay_picture_scale,
+                    ),
+                }
             } else {
                 None
             };
             menu.draw_steam_main(
                 ui,
-                overlay_screen,
-                overlay_scale,
+                menu_screen,
+                menu_scale,
                 e,
                 now,
                 active,
@@ -2830,6 +2841,7 @@ pub(super) fn show_with_picture_scale(
                 &model,
                 running_shortcut.as_ref(),
                 idle_grid,
+                chrome_body,
                 steam_ui::main_menu::MainMenuScope {
                     owner: f.app.state.steam_id,
                     login: f.app.state.launch_epoch,
@@ -5572,7 +5584,7 @@ mod power_tests {
             };
             let active = menu.closing.is_none();
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model, None, None, Default::default()), None);
+                assert_eq!(menu.draw_steam_main(ui, drawer_screen, 1.0, extent, now, active, false, &model, None, None, None, Default::default()), None);
             });
             out.textures_delta.clear();
             assert!(!out.shapes.is_empty());
@@ -6422,7 +6434,7 @@ mod power_tests {
         ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), events, ..Default::default()
         }, |ui| {
-            picked = menu.draw_steam_main(ui, screen, scale, extent, 2.0, active, true, model, None, None, scope);
+            picked = menu.draw_steam_main(ui, screen, scale, extent, 2.0, active, true, model, None, None, None, scope);
         }).textures_delta.clear();
         picked
     }
@@ -6560,7 +6572,7 @@ mod power_tests {
             let active = !std::mem::take(&mut menu.cancelled) && menu.closing.is_none();
             let mut selected = None;
             ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model, None, None, Default::default());
+                selected = menu.draw_steam_main(ui, screen, 1.0, 1.0, 2.0, active, true, &model, None, None, None, Default::default());
             }).textures_delta.clear();
             selected
         };

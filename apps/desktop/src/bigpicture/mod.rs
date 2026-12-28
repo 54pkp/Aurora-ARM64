@@ -8789,13 +8789,16 @@ impl BigPicture {
         let drawer_screen = Rect::from_min_max(screen.min, pos2(screen.right(), view.bottom().max(screen.top())));
         let modal_covers_drawers = self.pin_modal_open() || self.cloud_conflict.is_open() || self.launch_dialog || self.activate_product.is_open();
         if !modal_covers_drawers && self.menu.is_some() {
+            // Use the aperture reserved for the painted ROOT bars, not a
+            // second header calculation on the already shortened drawer rect.
+            let chrome_body = steam_ui::chrome::root_launcher_geometry_scale(&ctx).map(|_| view);
             if launch_menu_input.blocks_activation() {
                 ui.scope(|ui| {
                     disable_top_level_ui(ui);
-                    menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
+                    menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale, chrome_body);
                 });
             } else {
-                menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale);
+                menu::show_with_picture_scale(self, ui, &mut f, drawer_screen, picture_scale, chrome_body);
             }
         }
         if !modal_covers_drawers && self.quick_access.is_some() {
