@@ -625,6 +625,65 @@ fn persisted_notif_rows(
     ]
 }
 
+/// Settings and Quick Access share these live flags. Each Settings action
+/// must apply the value its row offered, never invert a newer readback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SharedNoticeFlag { Quiet, ChatPopup, ChatPrivacy, SteamPopup }
+
+impl SharedNoticeFlag {
+    fn value_mut(self, flags: &mut AppFlags) -> &mut bool {
+        match self {
+            Self::Quiet => &mut flags.do_not_disturb,
+            Self::ChatPopup => &mut flags.toast_messages,
+            Self::ChatPrivacy => &mut flags.hide_chat_previews,
+            Self::SteamPopup => &mut flags.toast_notifications,
+        }
+    }
+
+    fn apply(self, flags: &mut AppFlags, expected: bool, privacy_locked: bool) -> bool {
+        if self == Self::ChatPrivacy && privacy_locked { return false; }
+        let actual = self.value_mut(flags);
+        if *actual != expected { return false; }
+        *actual = !expected;
+        true
+    }
+}
+
+fn shared_notice_action(field: SharedNoticeFlag, expected: bool) -> Act {
+    act(move |_, f, ctx| {
+        // Match Quick Access: a saved/protected independent privacy policy
+        // cannot be bypassed by a stale shared-preference action.
+        let locked = field == SharedNoticeFlag::ChatPrivacy
+            && notif_rules::live_policy().hide_chat_previews;
+        let shared = f.app.shared_flags();
+        match shared.lock() {
+            Ok(mut current) => { field.apply(&mut current, expected, locked); }
+            Err(_) => f.actions.push(Action::Toast(t!("Could not save notification settings. The change was not applied.").into())),
+        }
+        // A competing surface may already have applied the intended value.
+        // Do not replay or undo it; the next row projects actual shared state.
+        ctx.request_repaint();
+    })
+}
+
+fn shared_chat_privacy_row(requested: bool, policy_locked: bool, read: NotifRead) -> Row {
+    let note = if policy_locked {
+        read.message().unwrap_or(t!("The saved notification policy also hides previews."))
+    } else {
+        t!("Hide names and messages in pop-ups. Notification history stays visible.")
+    };
+    let action = if policy_locked {
+        // A row painted locked cannot acquire write authority later.
+        act(|_, _, _| {})
+    } else {
+        shared_notice_action(SharedNoticeFlag::ChatPrivacy, requested)
+    };
+    // Preserve the requested shared flag independently, but display effective
+    // privacy (shared OR local policy) just as the live dispatcher does.
+    toggle_enabled("notif-hide-chat", t!("Hide chat previews"), note,
+        requested || policy_locked, !policy_locked, action)
+}
+
 pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
     download_scanout_unreachable: bool) -> Vec<Row> {
     let path = client::store::config_dir().join(NOTIF_RULES_FILENAME);
@@ -659,7 +718,7 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
             t!("Do Not Disturb"),
             t!("The shared Quick Access setting can mute routine pop-ups independently of the schedule."),
             flags.do_not_disturb,
-            flag(|x| &mut x.do_not_disturb),
+            shared_notice_action(SharedNoticeFlag::Quiet, flags.do_not_disturb),
         ),
         corner,
         toggle(
@@ -667,21 +726,15 @@ pub(super) fn notification_rows(bp: &mut BigPicture, flags: AppFlags,
             t!("Allow chat pop-ups"),
             t!("Shared chat setting; direct chat also has an event preference below."),
             flags.toast_messages,
-            flag(|x| &mut x.toast_messages),
+            shared_notice_action(SharedNoticeFlag::ChatPopup, flags.toast_messages),
         ),
-        toggle(
-            "notif-hide-chat",
-            t!("Hide chat previews"),
-            t!("Hide names and messages in pop-ups. Notification history stays visible."),
-            flags.hide_chat_previews,
-            flag(|x| &mut x.hide_chat_previews),
-        ),
+        shared_chat_privacy_row(flags.hide_chat_previews, policy.hide_chat_previews, read),
         toggle(
             "notif-steam",
             t!("Steam notifications"),
             t!("Master setting for Steam, achievement and download pop-ups."),
             flags.toast_notifications,
-            flag(|x| &mut x.toast_notifications),
+            shared_notice_action(SharedNoticeFlag::SteamPopup, flags.toast_notifications),
         ),
     ];
     let download_playing_reason = download_playing_popup_reason(policy, flags.do_not_disturb,
@@ -1226,6 +1279,58 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
 #[cfg(test)]
 mod notif_persist_tests {
     use super::*;
+
+    #[test]
+    fn w45_shared_notification_row_never_reverses_a_newer_live_readback() {
+        use SharedNoticeFlag::*;
+        let controls = [Quiet, ChatPopup, ChatPrivacy, SteamPopup];
+        let values = |f: &AppFlags| [f.do_not_disturb, f.toast_messages,
+            f.hide_chat_previews, f.toast_notifications];
+        for (index, field) in controls.into_iter().enumerate() {
+            let mut flags = AppFlags { overlay_enabled: true, ..Default::default() };
+            assert!(field.apply(&mut flags, false, false));
+            let mut expected = [false; 4];
+            expected[index] = true;
+            assert_eq!(values(&flags), expected);
+            // The same old row or a competing QAM toggle already applied its
+            // intended value. Neither duplicate edge may undo that readback.
+            assert!(!field.apply(&mut flags, false, false));
+            assert_eq!(values(&flags), expected);
+            assert!(flags.overlay_enabled);
+            assert!(field.apply(&mut flags, true, false)); // fresh On row
+            assert_eq!(values(&flags), [false; 4]);
+
+            // An old On row arriving after an independent surface switched Off
+            // is also retired; no opposite write is allowed.
+            assert!(!field.apply(&mut flags, true, false));
+            assert_eq!(values(&flags), [false; 4]);
+        }
+        let mut flags = AppFlags { hide_chat_previews: true, ..Default::default() };
+        assert!(!ChatPrivacy.apply(&mut flags, true, true)); // policy acquired after painting
+        assert!(flags.hide_chat_previews);
+        assert!(Quiet.apply(&mut flags, false, true)); // independent guard still editable
+        assert!(flags.do_not_disturb && flags.hide_chat_previews);
+        assert!(ChatPrivacy.apply(&mut flags, true, false));
+        assert!(!flags.hide_chat_previews);
+    }
+
+    #[test]
+    fn w45_shared_privacy_switch_projects_effective_saved_or_protected_readback() {
+        for requested in [false, true] {
+            for read in [NotifRead::Saved, NotifRead::Corrupt, NotifRead::Unreadable] {
+                let Row::Toggle { key, on, enabled, note, .. } =
+                    shared_chat_privacy_row(requested, true, read) else { panic!("real privacy control"); };
+                assert_eq!(key, "notif-hide-chat");
+                assert!(on && !enabled);
+                assert_eq!(note, read.message().unwrap_or(t!("The saved notification policy also hides previews.")));
+            }
+            let Row::Toggle { key, on, enabled, .. } =
+                shared_chat_privacy_row(requested, false, NotifRead::Saved) else { panic!("real privacy control"); };
+            assert_eq!(key, "notif-hide-chat");
+            assert_eq!(on, requested);
+            assert!(enabled);
+        }
+    }
 
     #[test]
     fn local_matrix_rows_keep_stable_ids_and_sound_is_independent_of_popup() {
