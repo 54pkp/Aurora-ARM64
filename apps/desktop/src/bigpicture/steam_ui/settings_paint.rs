@@ -700,19 +700,20 @@ pub(crate) fn account_notification_geometry(row: Rect, scale: f32) -> Option<Acc
         return None;
     }
     let width = row.width();
-    let inset = (6.0 * scale).min(width * 0.02);
+    let left_inset=(12.0*scale).min(width*0.04);
+    let right_inset=(8.0*scale).min(width*0.025);
     let gap = (4.0 * scale).min(width * 0.012);
     let min_label = (48.0 * scale).max(32.0);
     let min_cell = (44.0 * scale).max(44.0);
-    let cell_width = ((width - 2.0 * inset - 3.0 * gap - min_label) / 3.0)
-        .min((60.0 * scale).max(min_cell));
+    let cell_width = ((width-left_inset-right_inset-3.0*gap-min_label)/3.0)
+        .min((56.0*scale).max(min_cell));
     if !cell_width.is_finite() || cell_width < min_cell { return None; }
-    let right = row.right() - inset;
+    let right = row.right() - right_inset;
     let cells = std::array::from_fn(|i| {
         let offset = (2 - i) as f32 * (cell_width + gap);
         Rect::from_min_max(pos2(right - offset - cell_width,row.top()),pos2(right-offset,row.bottom()))
     });
-    let label = Rect::from_min_max(pos2(row.left()+inset,row.top()),pos2(cells[0].left()-gap,row.bottom()));
+    let label = Rect::from_min_max(pos2(row.left()+left_inset,row.top()),pos2(cells[0].left()-gap,row.bottom()));
     (label.is_positive() && label.width() >= min_label-0.01 && row.contains_rect(label)
         && cells.into_iter().all(|cell| row.contains_rect(cell)))
         .then_some(AccountNotificationGeometry { label, cells })
@@ -728,9 +729,10 @@ pub(crate) fn paint_account_notification_checkbox(p: &Painter, cell: Rect, on: b
     p.rect_filled(r,2.0*scale,SpPalette::GREYNEUTRAL_4);
     if on && r.is_positive() {
         let ink = if enabled { SpPalette::BLUE_8 } else { SpPalette::GREYNEUTRAL_10 };
-        let a = r.min + r.size()*vec2(0.23,0.52);
-        let b = r.min + r.size()*vec2(0.43,0.73);
-        let c = r.min + r.size()*vec2(0.78,0.27);
+        let point=|x:f32,y:f32|pos2(r.left()+r.width()*x,r.top()+r.height()*y);
+        let a=point(0.23,0.52);
+        let b=point(0.43,0.73);
+        let c=point(0.78,0.27);
         p.line_segment([a,b],Stroke::new((2.5*scale).max(1.0),ink));
         p.line_segment([b,c],Stroke::new((2.5*scale).max(1.0),ink));
     }
@@ -752,6 +754,11 @@ fn w48_account_notification_geometry_three_disjoint_columns_and_narrow_fallback(
         }
         assert!(geometry.cells[0].right()<geometry.cells[1].left());
         assert!(geometry.cells[1].right()<geometry.cells[2].left());
+        if width==1430.0 {
+            // Official 60 CSS-unit pitch; 22-unit ink, enlarged hit lane.
+            assert!((geometry.cells[1].center().x-geometry.cells[0].center().x-60.0*scale).abs()<0.01);
+            assert!((row.right()-geometry.cells[2].center().x-36.0*scale).abs()<0.01);
+        }
     }
     assert!(account_notification_geometry(Rect::from_min_size(Pos2::ZERO,vec2(180.0,80.0)),1.5).is_none());
     assert!(account_notification_geometry(Rect::NOTHING,1.0).is_none());
