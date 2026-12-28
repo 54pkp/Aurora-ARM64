@@ -3343,6 +3343,7 @@ mod categories {
                         let source = match policy {
                             GameRecordingPolicy::Inherit => t!("Default"),
                             GameRecordingPolicy::Disabled => t!("Off"),
+                            GameRecordingPolicy::RequestManual => t!("Manual recording"),
                             GameRecordingPolicy::RequestBackground => t!("Background recording"),
                         };
                         format!("{source} → {}", system::recording_mode_label(mode))
