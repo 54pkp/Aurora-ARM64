@@ -335,6 +335,7 @@ pub(crate) struct PolicyObservation {
 pub(crate) enum PolicyEdit {
     Schedule(PopupSchedule),
     MasterSound(bool),
+    ChatPreviewPrivacy(bool),
     Corner(ToastCorner),
     Cell(NotificationCategory, PresentationChannel, bool),
 }
@@ -386,6 +387,13 @@ fn edit_latest(raw: &mut serde_json::Value, displayed: &NotificationPolicy,
             if latest.play_popup_sounds != displayed.play_popup_sounds { return Err(PolicyWriteError::Conflict); }
             next.play_popup_sounds = on;
             root.insert("play_popup_sounds".into(), on.into());
+        }
+        ChatPreviewPrivacy(hide) => {
+            if latest.hide_chat_previews != displayed.hide_chat_previews {
+                return Err(PolicyWriteError::Conflict);
+            }
+            next.hide_chat_previews = hide;
+            root.insert("hide_chat_previews".into(), hide.into());
         }
         Corner(corner) => {
             if latest.corner != displayed.corner { return Err(PolicyWriteError::Conflict); }
@@ -458,7 +466,8 @@ pub(crate) fn live_policy() -> NotificationPolicy {
     let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
     let lock = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()));
     let mut cache = lock.lock().unwrap_or_else(|e| e.into_inner());
-    cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME))
+    cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME));
+    cache.presentation_policy()
 }
 
 /// The bounded cache tracks the last actual disk read separately from
@@ -467,8 +476,8 @@ pub(crate) fn live_policy_readback() -> (NotificationPolicy, PolicyReadState) {
     let _writer = POLICY_WRITER.lock().unwrap_or_else(|e|e.into_inner());
     let mut cache = LIVE_POLICY.get_or_init(|| Mutex::new(LivePolicyCache::default()))
         .lock().unwrap_or_else(|e| e.into_inner());
-    let policy = cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME));
-    (policy, cache.read)
+    cache.get(&client::store::config_dir().join(NOTIF_RULES_FILENAME));
+    (cache.presentation_policy(), cache.read)
 }
 
 /// Snapshot the actual cached read and its exact identity for row callbacks.
@@ -511,7 +520,18 @@ pub(crate) fn read_policy_revision(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 impl LivePolicyCache {
-
+    // A known-good prior preference remains the edit/recovery baseline, not
+    // current authorization to disclose a preview or play a routine sound.
+    // Dispatch and public readback use this effective projection on a failed
+    // read. No preference bits or last-good revision are overwritten.
+    fn presentation_policy(&self) -> NotificationPolicy {
+        let mut effective = self.policy.clone();
+        if matches!(self.read, PolicyReadState::Invalid | PolicyReadState::Unreadable) {
+            effective.do_not_disturb = true;
+            effective.hide_chat_previews = true;
+        }
+        effective
+    }
 
     fn get(&mut self, path: &Path) -> NotificationPolicy {
         // A profile switch invalidates immediately, even inside the poll window.
@@ -534,7 +554,7 @@ impl LivePolicyCache {
             Ok(bytes) => {
                 self.read = PolicyReadState::Saved;
                 if self.last_good.as_deref() != Some(bytes.as_slice()) {
-                    if let Ok(policy) = serde_json::from_slice(&bytes) {
+                    if let Ok((_, policy)) = canonical_from_revision(Some(&bytes)) {
                         self.policy = policy;
                         self.last_good = Some(bytes);
                     } else {
@@ -646,6 +666,78 @@ mod tests {
         assert_eq!(transact_policy(&path,&shown,PolicyEdit::MasterSound(false),
             |_,_|panic!("corrupt source wrote")),Err(PolicyWriteError::Invalid));
         assert_eq!(std::fs::read(&path).unwrap(),b"{bad json".to_vec());
+    }
+
+    #[test]
+    fn w36_chat_preview_policy_edit_is_independent_and_cas_readback_preserves_old_value() {
+        use NotificationCategory::*;
+        use PresentationChannel::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.json");
+        let mut original = NotificationPolicy::default();
+        assert!(original.toggle_cell(ChatMessage, Popup));
+        assert!(original.toggle_cell(DownloadComplete, Sound));
+        let mut raw = serde_json::to_value(&original).unwrap();
+        raw["future_privacy_field"] = serde_json::json!(17);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let shown = fixture_observation(&path);
+        let stored = transact_policy(&path, &shown, PolicyEdit::ChatPreviewPrivacy(true),
+            |p,s| std::fs::write(p,s)).unwrap();
+        assert!(stored.hide_chat_previews);
+        assert_eq!(stored.rules, original.rules);
+        assert_eq!(stored.play_popup_sounds, original.play_popup_sounds);
+        assert_eq!(stored.corner, original.corner);
+        assert!(!stored.allows_category(ChatMessage, false));
+        assert!(stored.allows_sound(ChatMessage, false));
+        let bytes = std::fs::read(&path).unwrap();
+        let after: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(after["future_privacy_field"], raw["future_privacy_field"]);
+        assert_eq!(transact_policy(&path, &shown, PolicyEdit::ChatPreviewPrivacy(false),
+            |_,_| panic!("stale preview edited")), Err(PolicyWriteError::Conflict));
+        let fresh = fixture_observation(&path);
+        assert_eq!(transact_policy(&path, &fresh, PolicyEdit::ChatPreviewPrivacy(false),
+            |_,_| Err(io::ErrorKind::PermissionDenied.into())), Err(PolicyWriteError::Failed));
+        assert_eq!(transact_policy(&path, &fresh, PolicyEdit::ChatPreviewPrivacy(false),
+            |_,_| Ok(())), Err(PolicyWriteError::Conflict));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let restored = transact_policy(&path, &fresh, PolicyEdit::ChatPreviewPrivacy(false),
+            |p,s| std::fs::write(p,s)).unwrap();
+        assert_eq!(restored, original);
+    }
+
+    #[test]
+    fn w36_failed_revision_protects_actual_presentation_without_rewriting_old_preferences() {
+        use NotificationCategory::*;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        let mut cache = LivePolicyCache::default();
+        let original = NotificationPolicy { corner: ToastCorner::TopLeft, ..Default::default() };
+        let bytes = serde_json::to_vec(&original).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(cache.refresh(&path), original);
+        assert_eq!(cache.presentation_policy(), original);
+        assert!(cache.presentation_policy().allows_category(ChatMessage, false));
+        assert!(cache.presentation_policy().allows_sound(ChatMessage, false));
+        for invalid in [Some(b"{".as_slice()), Some(b"[]".as_slice()), None] {
+            if let Some(bytes) = invalid {
+                std::fs::write(&path, bytes).unwrap();
+            } else {
+                // Missing after a known-good revision is not first use.
+                std::fs::remove_file(&path).unwrap();
+            }
+            assert_eq!(cache.refresh(&path), original, "retained preference baseline");
+            let effective = cache.presentation_policy();
+            assert!(effective.hide_chat_previews && effective.do_not_disturb);
+            assert!(!effective.allows_category(ChatMessage, false));
+            assert!(!effective.allows_sound(ChatMessage, false));
+            assert!(effective.allows_category(LowBattery, true));
+            assert!(effective.allows_category(ScreenshotSaved, true));
+            assert_eq!(effective.corner, original.corner);
+            assert_eq!(effective.rules, original.rules);
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(cache.refresh(&path), original);
+            assert_eq!(cache.presentation_policy(), original, "verified recovery");
+        }
     }
 
     #[test]
