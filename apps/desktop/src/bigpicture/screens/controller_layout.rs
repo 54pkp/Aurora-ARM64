@@ -458,13 +458,7 @@ impl ActionSetContext {
         let ui_login=f.app.qam_identity_epochs().0;
         let snapshot=client::poll_controllers();
         let endpoint=selected_endpoint(&snapshot,selected);
-        let device=endpoint.as_ref().and_then(|e|{
-            let mut pads=snapshot.controllers.iter().filter(|p|p.id==e.id() && client::pads::native_edit_endpoint(p).as_ref()==Some(e));
-            let pad=pads.next()?;if pads.next().is_some(){return None;}CalDevice::from_pad(pad)
-        }).or_else(||{
-            if client::STANDALONE_ARM || selected.is_some(){return None;}
-            let [pad]=snapshot.controllers.as_slice() else{return None;};CalDevice::from_pad(pad)
-        });
+        let device=cal_device_for_endpoint(&snapshot,endpoint.as_ref(),selected.is_none());
         let mut binding_scope = serde_json::json!({
             "account": account, "game": scope.game, "choice": saved, "layout_sha256": &digest,
         });
@@ -490,6 +484,14 @@ impl ActionSetContext {
         self.scope.get("device").is_some()
             && self.sets.get(index).is_some_and(|set| !set.is_layer && !set.name.is_empty()
                 && self.sets.iter().filter(|s| s.name == set.name).count() == 1)
+    }
+    fn has_selectable(&self) -> bool {
+        (0..self.sets.len()).any(|i| self.selectable(i))
+    }
+    fn unavailable_reason(&self, cfg: &GameControllerConfig) -> &'static str {
+        if self.scope.get("device").is_none() { t!("Controller unavailable") }
+        else if cfg.action_set_scope.is_some() { t!("Saved selection unavailable") }
+        else { t!("No action sets") }
     }
     fn identity(&self, index: usize) -> Option<serde_json::Value> {
         if !self.selectable(index) { return None; }
@@ -555,6 +557,13 @@ enum DisplayState { Checking, Missing, Failed, Ready(std::sync::Arc<DisplaySnaps
 impl DisplayState {
     fn ready(&self)->Option<&DisplaySnapshot>{match self{Self::Ready(v)=>Some(v),_=>None}}
     fn caption(&self)->&'static str{match self{Self::Checking=>t!("Checking layout"),Self::Missing=>t!("No source layout"),Self::Failed=>t!("Source layout unavailable"),Self::Ready(_)=>t!("Saved")}}
+    fn action_set_reason(&self, cfg:&GameControllerConfig)->Option<&'static str>{
+        match self.ready() {
+            Some(ctx) if ctx.has_selectable() => None,
+            Some(ctx) => Some(ctx.unavailable_reason(cfg)),
+            None => Some(self.caption()),
+        }
+    }
 }
 #[derive(Clone)]
 struct DisplayEntry{key:DisplayKey,state:DisplayState,at:std::time::Instant}
@@ -1778,7 +1787,7 @@ struct ConfigReview {
     kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:BindingChoice,
     revision:u64, expected:GameControllerConfig, devices:Vec<CalDevice>,
     document:Option<LayoutDocument>, sets:Option<ActionSetContext>,
-    target:Option<client::pads::emulation::EmulatedDevice>, face:FaceButtonLayout,
+    virtual_pref:Option<game_input::VirtualReviewSnapshot>,
 }
 fn device_roster()->Option<Vec<CalDevice>> {
     let snap=client::poll_controllers();
@@ -1804,6 +1813,26 @@ fn selected_endpoint(snap:&client::DetectionSnapshot,selected:Option<&NativeEndp
     let [(only,_)]=endpoints.as_slice() else{return None;};
     (snap.controllers.len()==1).then(||only.clone())
 }
+// Resolve against the same detected device and the fresh producer generation.
+// A stale explicit endpoint must never borrow a different pad's capabilities.
+// The existing non-ARM lone legacy route is only metadata, not native proof.
+fn exact_cal_device<T:PartialEq>(snap:&client::DetectionSnapshot, expected:&T,
+    observed:impl Fn(&client::DetectedController)->Option<T>)->Option<CalDevice>{
+    let mut pads=snap.controllers.iter().filter(|p|observed(p).as_ref()==Some(expected));
+    let pad=pads.next()?;
+    if pads.next().is_some(){return None;}
+    CalDevice::from_pad(pad)
+}
+fn cal_device_for_endpoint(snap:&client::DetectionSnapshot, endpoint:Option<&NativeEndpoint>, allow_legacy:bool)->Option<CalDevice>{
+    if let Some(e)=endpoint {
+        exact_cal_device(snap,e,client::pads::native_edit_endpoint)
+    } else {
+        if client::STANDALONE_ARM || !allow_legacy{return None;}
+        let [pad]=snap.controllers.as_slice() else{return None;};
+        CalDevice::from_pad(pad)
+    }
+}
+
 fn selectable_gyro_endpoints(snap:&client::DetectionSnapshot)->Vec<(NativeEndpoint,String)>{
     let mut out:Vec<_>=snap.controllers.iter().filter_map(|p|{
         let endpoint=client::pads::native_gyro_edit_endpoint(p)?;
@@ -1826,17 +1855,26 @@ fn selected_gyro_endpoint(snap:&client::DetectionSnapshot,selected:Option<&Nativ
 }
 impl ConfigReview {
     fn capture(kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:&BindingChoice,bp:&BigPicture,f:&Frame,endpoint:Option<&NativeEndpoint>)->Option<Self> {
-        if overview_busy(f,scope.game){return None;}
+        if visit(bp,f,scope.game)!=Some(scope) || overview_busy(f,scope.game){return None;}
         let revision=client::ActionSetSummary::selection_revision(scope.game);
-        let devices=device_roster()?;
+        let native_epochs=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision());
+        let snapshot=client::poll_controllers();
+        let devices=snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>()?;
+        let route_review=matches!(kind,ReviewKind::Native(..)|ReviewKind::Target|ReviewKind::Face);
+        let resolved=if route_review {selected_endpoint(&snapshot,endpoint)}else{endpoint.cloned()};
+        if route_review && endpoint.is_some() && resolved.as_ref()!=endpoint{return None;}
+        let endpoint=resolved.as_ref();
         let document=if matches!(kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)) || (kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) };
         let sets=matches!(kind,ReviewKind::ActionSet).then(||ActionSetContext::read_for(bp, f, scope,saved,endpoint)).flatten();
         if client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=revision {return None;}
         let expected=controller_config(scope.game);
         let native_scope=if matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
+        let virtual_pref=if matches!(kind,ReviewKind::Target|ReviewKind::Face) {
+            Some(game_input::virtual_review_snapshot(scope.game)?)
+        }else{None};
+        if route_review && native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return None;}
         Some(Self{kind,origin,scope,saved:saved.clone(),revision,expected,devices,document,sets,native_scope,endpoint:endpoint.cloned(),axis_ticket:None,
-            native_epochs:(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()),
-            target:game_input::per_game_virtual_target_override(scope.game),face:game_input::virtual_face_layout(scope.game)})
+            native_epochs,virtual_pref})
     }
     fn options(&self)->(&'static str,Vec<String>,usize) {
         let c=&self.expected;
@@ -1899,17 +1937,19 @@ impl ConfigReview {
             }
             ReviewKind::Target=>{
                 let mut vals=vec![t!("Follow global").into()];vals.extend(client::pads::emulation::EmulatedDevice::ALL.iter().map(|v|v.label().into()));
-                let selected=self.target.and_then(|v|client::pads::emulation::EmulatedDevice::ALL.iter().position(|d|*d==v)).map_or(0,|i|i+1);
+                let selected=self.virtual_pref.and_then(|pref|pref.pref.target)
+                    .and_then(|v|client::pads::emulation::EmulatedDevice::ALL.iter().position(|d|*d==v)).map_or(0,|i|i+1);
                 (t!("Virtual controller target"),vals,selected)
             }
-            ReviewKind::Face=>(t!("Face button labels"),labels_owned(&["Xbox (ABXY)","Nintendo (BAYX)"]),if self.face==FaceButtonLayout::NintendoABXY{1}else{0}),
+            ReviewKind::Face=>(t!("Face button labels"),labels_owned(&["Xbox (ABXY)","Nintendo (BAYX)"]),
+                usize::from(self.virtual_pref.is_some_and(|pref|pref.face_layout()==FaceButtonLayout::NintendoABXY))),
         }
     }
     fn action_indices(&self)->Vec<usize> {
         self.sets.as_ref().map(|s|(0..s.sets.len()).filter(|&i|s.selectable(i)).collect()).unwrap_or_default()
     }
     fn apply(&self,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,selected:Option<&NativeEndpoint>,index:usize)->bool {
-        if self.scope!=scope || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
+        if self.scope!=scope || visit(bp,f,scope.game)!=Some(scope) || self.saved!=*saved || f.app.state.steam_id!=scope.owner || overview_busy(f,scope.game)
             || client::app_binding(scope.game)!=*saved || client::ActionSetSummary::selection_revision(scope.game)!=self.revision
             || device_roster().as_ref()!=Some(&self.devices)
             || (if matches!(self.kind,ReviewKind::ActionSet|ReviewKind::DpadMode|ReviewKind::Axis(_)) || (self.kind==ReviewKind::Gyro && client::STANDALONE_ARM) { selected_action_document(bp, f, scope,saved) } else { client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game) })!=self.document
@@ -1945,9 +1985,17 @@ impl ConfigReview {
         if self.kind==ReviewKind::ActionSet {
             return self.action_indices().get(index).is_some_and(|&i|self.sets.as_ref().is_some_and(|ctx|save_real_action_set(bp, f, scope,saved,ctx,i)));
         }
-        // The virtual target/face provider outside this whitelist publishes
-        // memory before reread. Do not dispatch a non-verifiable write.
-        if matches!(self.kind,ReviewKind::Target|ReviewKind::Face){return false;}
+        if matches!(self.kind,ReviewKind::Target|ReviewKind::Face){
+            let snapshot=client::poll_controllers();
+            let endpoint=selected_endpoint(&snapshot,selected);
+            let roster=snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>();
+            if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision())
+                || endpoint!=self.endpoint || roster.as_ref()!=Some(&self.devices)
+                || (selected.is_some() && endpoint.is_none()){return false;}
+            let Some(expected)=self.virtual_pref else{return false;};
+            let Some(choice)=virtual_review_choice(self.kind,index) else{return false;};
+            return game_input::commit_virtual_review(scope.game,expected,choice);
+        }
         update_controller_config(scope.game,&self.expected,|cfg|match self.kind {
             ReviewKind::Trigger=>cfg.trigger_curve=[TriggerCurvePreset::Linear,TriggerCurvePreset::Relaxed,TriggerCurvePreset::Aggressive,TriggerCurvePreset::HairTrigger][index],
             ReviewKind::Deadzone=>cfg.stick_deadzone_pct=STICK_DEADZONES[index],
@@ -1964,6 +2012,17 @@ impl ConfigReview {
             }
             _=>{},
         })
+    }
+}
+
+// Indices are the exact rows shown by ConfigReview::options, not cycle counts.
+fn virtual_review_choice(kind:ReviewKind,index:usize)->Option<game_input::VirtualReviewChoice>{
+    use game_input::VirtualReviewChoice::{Face,Target};
+    match kind{
+        ReviewKind::Target if index==0=>Some(Target(None)),
+        ReviewKind::Target=>client::pads::emulation::EmulatedDevice::ALL.get(index-1).copied().map(|v|Target(Some(v))),
+        ReviewKind::Face=>[FaceButtonLayout::XboxABXY,FaceButtonLayout::NintendoABXY].get(index).copied().map(Face),
+        _=>None,
     }
 }
 
@@ -2287,6 +2346,9 @@ impl Picker {
     fn open_config_review(&mut self,kind:ReviewKind,origin:ReviewOrigin,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice) {
         if self.view!=View::Browse{return;}
         let Some(review)=ConfigReview::capture(kind,origin,scope,saved,bp,f,self.native_endpoint.as_ref()) else {self.record_controller_save(false);return;};
+        // An observation can expire between painting and activation. Never
+        // present an action-set menu consisting solely of Cancel.
+        if kind==ReviewKind::ActionSet && review.action_indices().is_empty(){return;}
         self.switch(View::ConfigChoice);
         self.config_review=Some(review);
     }
@@ -4169,8 +4231,9 @@ fn draw_steam_configurator_editor(
             y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, t!("Action Sets"));
             let display=display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref());
             let action_sets=display.ready();
-            if action_sets.as_ref().is_none_or(|ctx|ctx.sets.is_empty()) {
-                y = cfg_paint::paint_editor_section_heading(ui.painter(), &layout, y, if action_sets.is_none(){display.caption()}else if cfg.action_set_scope.is_some(){t!("Saved selection unavailable")}else{t!("No action sets")});
+            let action_reason=display.action_set_reason(cfg);
+            if let Some(reason)=action_reason {
+                y=cfg_paint::paint_editor_section_heading(ui.painter(),&layout,y,reason);
             }
             for (idx, set) in action_sets.as_ref().into_iter().flat_map(|ctx|ctx.sets.iter().enumerate()) {
                 let ctx = action_sets.as_ref().expect("iterating real action sets");
@@ -4205,9 +4268,9 @@ fn draw_steam_configurator_editor(
                 }
             }
             let (left_btn, right_btn) = layout.actionset_dual_button_rects(y + card_gap);
-            let l_hit = bp.focus.item(ui, row_key("dual", 0), left_btn, ui.clip_rect(), Place::Page);
+            let l_hit=action_reason.is_none().then(||bp.focus.item(ui,row_key("dual",0),left_btn,ui.clip_rect(),Place::Page));
             let r_hit = bp.focus.item(ui, row_key("dual", 1), right_btn, ui.clip_rect(), Place::Page);
-            if l_hit.focused || r_hit.focused {
+            if l_hit.as_ref().is_some_and(|h|h.focused) || r_hit.focused {
                 bp.focus.hide_ring();
             }
             cfg_paint::paint_actionset_dual_buttons(
@@ -4215,12 +4278,12 @@ fn draw_steam_configurator_editor(
                 &layout,
                 y + card_gap,
                 t!("Select Action Set"),
-                if l_hit.focused { State::Focused } else { State::Normal },
+                if action_reason.is_some(){State::Disabled}else if l_hit.as_ref().is_some_and(|h|h.focused){State::Focused}else{State::Normal},
                 t!("Browse Layouts"),
                 if r_hit.focused { State::Focused } else { State::Normal },
             );
             y += cfg_paint::CONTROL_H_CSS * cs + card_gap * 2.0;
-            if ready && l_hit.activated {
+            if ready && l_hit.is_some_and(|h|h.activated) {
                 picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Card(tab_idx,"dual",0),bp,f,scope,saved);
                 ui.ctx().request_repaint();
             } else if ready && r_hit.activated {
@@ -5416,18 +5479,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         if let Some(review)=picker.config_review.as_ref() {
             let (title,mut labels,selected)=review.options();
             if let ReviewKind::Native(source,_) = review.kind {
-                let live=review.native_scope.as_ref().is_some_and(|scope|client::pads::native_binding_written(id,scope,source));
+                let snapshot=client::poll_controllers();
+                let observed=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
+                let roster=snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>();
+                let current=observed==review.endpoint && roster.as_ref()==Some(&review.devices)
+                    && (picker.native_endpoint.is_none() || observed.is_some())
+                    && review.native_epochs==(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision());
+                let device=if current{cal_device_for_endpoint(&snapshot,observed.as_ref(),picker.native_endpoint.is_none())}else{None};
+                let live=device.is_some() && review.native_scope.as_ref().is_some_and(|scope|client::pads::native_binding_written(id,scope,source));
                 let reason=if live { t!("Virtual pad write observed; game consumption unverified.") }
+                    else if snapshot.controllers.is_empty() { t!("Layout only: no controller connected.") }
+                    else if device.is_none(){t!("Controller unavailable")}
                     else if matches!(source,NativeSource::LeftStickTouch|NativeSource::RightStickTouch) {
                         t!("Layout only: this input backend has no independent stick-touch signal.")
                     } else if matches!(source,NativeSource::LeftPadClick|NativeSource::LeftPadTouch|NativeSource::LeftPadUp|
                         NativeSource::LeftPadDown|NativeSource::LeftPadLeft|NativeSource::LeftPadRight|
                         NativeSource::RightPadClick|NativeSource::RightPadTouch|NativeSource::RightPadUp|
                         NativeSource::RightPadDown|NativeSource::RightPadLeft|NativeSource::RightPadRight) &&
-                        review.devices.first().is_some_and(|p|p.vendor!=0x28de || !matches!(p.product,0x1205|0x12f0)) {
+                        device.as_ref().is_some_and(|p|p.vendor!=0x28de || !matches!(p.product,0x1205|0x12f0)) {
                         t!("Layout only: this controller does not expose a verified left/right trackpad pair.")
-                    } else if review.devices.is_empty() { t!("Layout only: no controller connected.") }
-                    else if review.devices.first().is_some_and(|p|p.backend!="SDL3") {t!("Layout only: this device has no SDL output route.")}
+                    } else if device.as_ref().is_some_and(|p|p.backend!="SDL3") {t!("Layout only: this device has no SDL output route.")}
                     else {t!("Saved layout does not confirm output. No current virtual pad write observed.")};
                 paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),reason,
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
@@ -5447,12 +5518,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     t!("Native virtual pad only; saved mode does not confirm game output."),
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
             }
-            if matches!(review.kind,ReviewKind::Target|ReviewKind::Face) {
-                // Missing checked preference writer is a real OPEN. Keep the
-                // chooser available, expose current value and clear reason.
-                paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),
-                    t!("Could not save the controller setting. The previous mapping is still active."),
-                    w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
+            if review.kind==ReviewKind::ActionSet && labels.is_empty(){
+                picker.back();
+                ui.ctx().request_repaint();
+                bp.settings.layout=picker;
+                return Some(f.view.height());
             }
             let cancel=labels.len();labels.push(t!("Cancel").into());
             let refs:Vec<_>=labels.iter().map(String::as_str).collect();
@@ -6238,11 +6308,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
                 let display=display_context(bp,ui,f,scope,&saved,picker.native_endpoint.as_ref());
                 let action_sets=display.ready();
+                let action_reason=display.action_set_reason(&cfg);
                 if f.is_steam_skin() {
-                    if ready && action_sets.is_some() && f.lt {
+                    if ready && action_reason.is_none() && f.lt {
                         picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Stage("steam-action-set-bar"),bp,f,scope,&saved);
                         ui.ctx().request_repaint();
-                    } else if ready && action_sets.is_some() && f.rt {
+                    } else if ready && action_reason.is_none() && f.rt {
                         picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Stage("steam-action-set-bar"),bp,f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
@@ -6265,6 +6336,15 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         steam_input_enabled,
                         &cfg, action_sets.map(|d|&d.context),
                     );
+                    if let Some(reason)=action_reason{
+                        if let Some((index,_))=row_actions.iter().enumerate().find(|(_,(_,action))|matches!(action,SteamRowAction::CycleActionSet)){
+                            if let Some(row)=spec.binding_rows.get_mut(index){
+                                row.input_label=t!("Browse Layouts").into();
+                                row.mapped_action=reason.into();
+                                row.activator=None;
+                            }
+                        }
+                    }
                     let access = bp.settings.ensure_accessibility_loaded();
                     let live_hc = ui.ctx().data(|d| {
                         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
@@ -6443,7 +6523,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         action_tab_hit.focused,
                         s,
                     );
-                    if ready && action_sets.is_some() && action_tab_hit.activated {
+                    if ready && action_reason.is_none() && action_tab_hit.activated {
                         picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Stage("steam-action-set-bar"),bp,f,scope,&saved);
                         ui.ctx().request_repaint();
                     }
@@ -6655,7 +6735,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                     }
                                 }
                                 SteamRowAction::CycleActionSet => {
-                                    picker.open_config_review(ReviewKind::ActionSet,origin,bp,f,scope,&saved);
+                                    if action_reason.is_none(){
+                                        picker.open_config_review(ReviewKind::ActionSet,origin,bp,f,scope,&saved);
+                                    }else{
+                                        picker.switch(View::Templates);
+                                    }
                                 }
                                 SteamRowAction::CycleRadialMenuCount => {
                                     picker.preview_kind = VirtualMenuPreviewKind::Radial;
@@ -6829,12 +6913,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         stage2_key("action-set"),
                         rect(y),
                         icons::SLIDERS,
-                        t!("Active Action Set"),
-                        &action_sets.as_ref().map(|ctx| ctx.label(&cfg)).unwrap_or_else(|| t!("Unknown").into()),
+                        if action_reason.is_some(){t!("Browse Layouts")}else{t!("Active Action Set")},
+                        &action_reason.map(str::to_owned).or_else(||action_sets.map(|ctx|ctx.label(&cfg))).unwrap_or_else(||t!("Unknown").into()),
                     );
                     y += step;
                     if ready && action_set_hit.activated {
-                        picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Stage("action-set"),bp,f,scope,&saved);
+                        if action_reason.is_none(){
+                            picker.open_config_review(ReviewKind::ActionSet,ReviewOrigin::Stage("action-set"),bp,f,scope,&saved);
+                        }else{picker.switch(View::Templates);}
                         ui.ctx().request_repaint();
                     }
 
@@ -7589,6 +7675,15 @@ mod tests {
             install: None, root: PathBuf::new(), preferences: 0, actor_login: 1, ui_login: 1 };
         assert_eq!(ctx.sets[0].bindings[0].2, vec!["jump","roll"]);
         assert!(!ctx.selectable(2)); // a layer cannot masquerade as a base set
+        assert!(ctx.has_selectable());
+        let mut empty=ctx.clone();
+        empty.sets.clear();
+        assert!(!empty.has_selectable());
+        assert_eq!(empty.unavailable_reason(&GameControllerConfig::default()),t!("No action sets"));
+        let mut no_device=ctx.clone();
+        no_device.scope.as_object_mut().unwrap().remove("device");
+        assert!(!no_device.has_selectable());
+        assert_eq!(no_device.unavailable_reason(&GameControllerConfig::default()),t!("Controller unavailable"));
         let mut cfg = GameControllerConfig::default();
         assert_eq!(ctx.selected(&cfg), None);
         assert_eq!(ctx.cycle(&cfg,1), Some(0));
@@ -8786,6 +8881,48 @@ mod w11_checked_controller_tests {
         assert_eq!(std::fs::read(&path).unwrap(),b"not-json");
     }
     #[test]
+    fn w34_native_review_metadata_matches_exact_route_and_generation_not_first_pad(){
+        use client::pads::{ConnectionKind, ControllerFamily};
+        let pad=|id:&str,backend,vendor,product|client::DetectedController{
+            id:id.into(),name:id.into(),family:ControllerFamily::Generic,vendor_id:vendor,product_id:product,
+            connection:ConnectionKind::Wired,slot:None,battery_percent:None,backend,has_rumble:false,has_gyro:false,
+            live:Default::default(),
+        };
+        let mut snapshot=client::DetectionSnapshot{controllers:vec![
+            pad("first","XInput",1,2),pad("selected","SDL3",0x28de,0x1205)],..Default::default()};
+        let generation=|p:&client::DetectedController|Some((p.id.clone(),if p.id=="selected"{7u32}else{4}));
+        let exact=("selected".to_owned(),7);
+        let device=exact_cal_device(&snapshot,&exact,generation).unwrap();
+        assert_eq!((device.backend,device.vendor,device.product),("SDL3",0x28de,0x1205));
+        assert!(exact_cal_device(&snapshot,&("selected".to_owned(),6),generation).is_none());
+        snapshot.controllers.reverse();
+        assert_eq!(exact_cal_device(&snapshot,&exact,generation).unwrap(),device);
+        snapshot.controllers.push(snapshot.controllers[0].clone());
+        assert!(exact_cal_device(&snapshot,&exact,generation).is_none());
+    }
+    #[test]
+    fn w34_virtual_dropdown_indices_are_exact_and_cancel_retires_review(){
+        use client::pads::emulation::EmulatedDevice;
+        use game_input::VirtualReviewChoice::{Target,Face};
+        assert_eq!(virtual_review_choice(ReviewKind::Target,0),Some(Target(None)));
+        for (i,d) in EmulatedDevice::ALL.iter().copied().enumerate(){
+            assert_eq!(virtual_review_choice(ReviewKind::Target,i+1),Some(Target(Some(d))));
+        }
+        assert_eq!(virtual_review_choice(ReviewKind::Target,EmulatedDevice::ALL.len()+1),None);
+        assert_eq!(virtual_review_choice(ReviewKind::Face,0),Some(Face(FaceButtonLayout::XboxABXY)));
+        assert_eq!(virtual_review_choice(ReviewKind::Face,1),Some(Face(FaceButtonLayout::NintendoABXY)));
+        assert_eq!(virtual_review_choice(ReviewKind::Face,2),None);
+        let scope=Visit{owner:7,game:42,opened:1};
+        let origin=ReviewOrigin::Card(0,"drop",0);
+        let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+            kind:ReviewKind::Target,origin,scope,saved:BindingChoice::Auto,revision:0,expected:Default::default(),
+            devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,
+            native_epochs:(0,0,0),virtual_pref:None,
+        }),..Default::default()};
+        assert!(picker.back());
+        assert!(picker.config_review.is_none() && picker.view==View::Browse);
+    }
+    #[test]
     fn compact_review_origins_restore_distinct_new_epochs(){
         let scope=Visit{owner:7,game:42,opened:1};
         let origin=ReviewOrigin::Card(2,"drop",0);
@@ -8813,7 +8950,7 @@ mod w25_native_card_tests {
                     let mut p=Picker{view:View::ConfigChoice, config_review:Some(ConfigReview{
                         kind:ReviewKind::Native(s,gear),origin,scope:visit,saved:BindingChoice::Auto,revision:0,
                         expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,native_epochs:(0,0,0),
-                        target:None,face:FaceButtonLayout::NintendoABXY}),..Default::default()};
+                        virtual_pref:None}),..Default::default()};
                     assert!(p.back() && p.view==View::Browse);
                     assert!(p.config_review.is_none()); // Back retires the review, not just its view.
                     assert_eq!(p.config_return.unwrap().id(visit,9),origin.id(visit,9));
@@ -8854,7 +8991,7 @@ mod w25_native_card_tests {
         let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
             kind:ReviewKind::DpadMode,origin,scope:visit,saved:BindingChoice::Auto,revision:0,
             expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
-            axis_ticket:None,native_epochs:(0,0,0),target:None,face:FaceButtonLayout::NintendoABXY
+            axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None
         }),..Default::default()};
         assert!(picker.back());
         assert_eq!(picker.config_return.unwrap().id(visit,10),origin.id(visit,10));
