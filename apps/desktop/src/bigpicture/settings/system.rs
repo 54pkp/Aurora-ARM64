@@ -4,15 +4,229 @@ use audio_mixer::{
     SettingsAudioEdit, SettingsAudioKind, SettingsAudioNode, SettingsAudioRequest,
     SettingsAudioSnapshot, SettingsAudioTarget,
 };
-#[cfg(target_os = "linux")]
 use audio_mixer::SettingsAudioServer;
 
 mod update_channels;
 
-#[derive(Clone, Debug, Default)]
-pub(super) struct AudioProbeSnapshot {
-    verified: Option<SettingsAudioSnapshot>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AudioVisitKey {
+    page_epoch: u64,
+    viewport: egui::ViewportId,
+    owner: Option<model::SteamId>,
+}
+
+impl AudioVisitKey {
+    fn current(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Self {
+        Self {
+            page_epoch: bp.page_focus_epoch,
+            viewport: ctx.viewport_id(),
+            owner: crate::bigpicture::identity::viewer(&f.app.state),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AudioTicket {
+    visit: u64,
+    request: u64,
+    started_at: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AudioRouteIdentity {
+    server: SettingsAudioServer,
+    names: [Option<String>; 2],
+    defaults: [Option<SettingsAudioTarget>; 2],
+}
+
+#[derive(Clone, Debug)]
+struct AudioGraph {
+    verified: SettingsAudioSnapshot,
+    routes: AudioRouteIdentity,
     bt_cards: Vec<audio_mixer::BluetoothAudioCardInfo>,
+}
+
+#[derive(Clone, Debug)]
+struct SampledAudio {
+    observed_at: Instant,
+    graph: AudioGraph,
+}
+
+#[derive(Debug)]
+struct AudioProbeSnapshot {
+    ticket: AudioTicket,
+    observed_at: Instant,
+    graph: Option<AudioGraph>,
+    edit: Option<AudioEditOutcome>,
+    invalidates: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AudioSampleError { Unavailable, ScopeChanged }
+
+#[derive(Debug, PartialEq, Eq)]
+enum AudioEditOutcome {
+    Confirmed { preferred_sink: Option<String> },
+    Unconfirmed,
+}
+
+impl AudioProbeSnapshot {
+    fn new(ticket: AudioTicket, sample: Result<SampledAudio, AudioSampleError>, edit: Option<AudioEditOutcome>) -> Self {
+        let invalidates = matches!(&sample, Err(AudioSampleError::ScopeChanged));
+        let (observed_at, graph) = match sample {
+            Ok(SampledAudio { observed_at, graph }) => (observed_at, Some(graph)),
+            Err(_) => (Instant::now(), None),
+        };
+        Self { ticket, observed_at, graph, edit, invalidates }
+    }
+}
+
+const AUDIO_REFRESH: Duration = Duration::from_secs(2);
+const AUDIO_EXPIRES: Duration = Duration::from_secs(6);
+
+struct AudioVisit {
+    id: u64,
+    key: AudioVisitKey,
+    frame: u64,
+    shown_at: Instant,
+    live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for AudioVisit {
+    fn drop(&mut self) { self.live.store(false, std::sync::atomic::Ordering::Release); }
+}
+
+#[derive(Default)]
+pub(super) struct SettingsAudioReadback {
+    generation: u64,
+    visit: Option<AudioVisit>,
+    expected: Option<AudioTicket>,
+    rx: Option<std::sync::mpsc::Receiver<AudioProbeSnapshot>>,
+    snapshot: Option<AudioProbeSnapshot>,
+    attempted_at: Option<Instant>,
+}
+
+impl SettingsAudioReadback {
+    pub(super) fn retire(&mut self) {
+        self.visit = None;
+        self.expected = None;
+        self.rx = None;
+        self.snapshot = None;
+        self.attempted_at = None;
+    }
+
+    fn advance(&mut self) -> Option<u64> {
+        self.generation = self.generation.checked_add(1)?;
+        Some(self.generation)
+    }
+
+    fn observe_visit(&mut self, key: AudioVisitKey, frame: u64, now: Instant) {
+        if let Some(visit) = self.visit.as_mut()
+            && visit.key == key
+            && (frame == visit.frame || visit.frame.checked_add(1) == Some(frame))
+            && now.checked_duration_since(visit.shown_at).is_some_and(|gap| gap < AUDIO_EXPIRES)
+        {
+            visit.frame = frame;
+            visit.shown_at = now;
+            return;
+        }
+        self.retire();
+        if let Some(id) = self.advance() {
+            self.visit = Some(AudioVisit { id, key, frame, shown_at: now,
+                live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)) });
+        }
+    }
+
+    fn issue(&mut self, now: Instant) -> Option<AudioTicket> {
+        let visit = self.visit.as_ref()?.id;
+        let ticket = AudioTicket { visit, request: self.advance()?, started_at: now };
+        self.expected = Some(ticket);
+        self.rx = None;
+        Some(ticket)
+    }
+
+    fn accept(&mut self, now: Instant, mut packet: AudioProbeSnapshot) -> Option<AudioEditOutcome> {
+        // Completion order cannot supersede request order, even when an older
+        // worker completed or delivered its failure after a newer success.
+        if self.expected != Some(packet.ticket)
+            || self.visit.as_ref().map(|visit| visit.id) != Some(packet.ticket.visit)
+        {
+            return None;
+        }
+        self.expected = None;
+        if packet.observed_at < packet.ticket.started_at
+            || now.checked_duration_since(packet.observed_at).is_none_or(|age| age >= AUDIO_EXPIRES)
+            || self.snapshot.as_ref().is_some_and(|old| old.observed_at > packet.observed_at)
+        {
+            self.attempted_at = None;
+            return None;
+        }
+        self.attempted_at = Some(packet.observed_at);
+        let edit = packet.edit.take();
+        if packet.graph.is_some() {
+            self.snapshot = Some(packet);
+        } else if packet.invalidates || edit == Some(AudioEditOutcome::Unconfirmed) {
+            // A current edit might have reached the daemon even if readback
+            // failed. Reprobe instead of authorizing another write on old data.
+            self.snapshot = None;
+            self.attempted_at = None;
+        }
+        edit
+    }
+
+    fn poll(&mut self) -> Option<AudioEditOutcome> {
+        use std::sync::mpsc::TryRecvError;
+        match self.rx.as_ref()?.try_recv() {
+            Ok(packet) => {
+                self.rx = None;
+                #[cfg(target_os = "linux")]
+                if self.expected == Some(packet.ticket) {
+                    if let Some(graph) = packet.graph.as_ref() {
+                        let server = graph.routes.server;
+                        if settings_audio_peer().is_none_or(|(_, dev, ino)| (dev, ino) != (server.socket_device, server.socket_inode)) {
+                            self.expected = None;
+                            self.attempted_at = None;
+                            self.snapshot = None;
+                            return None;
+                        }
+                    }
+                }
+                self.accept(Instant::now(), packet)
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.rx = None;
+                self.expected = None;
+                None
+            }
+            Err(TryRecvError::Empty) => None,
+        }
+    }
+
+    fn fresh(&self, now: Instant) -> Option<&AudioProbeSnapshot> {
+        self.snapshot.as_ref().filter(|p| now.checked_duration_since(p.observed_at)
+            .is_some_and(|age| age < AUDIO_EXPIRES))
+    }
+
+    fn needs_probe(&mut self, now: Instant) -> bool {
+        // On expiry the entire graph (including Bluetooth cards) and its
+        // authorization disappear together, even if a refresh is in flight.
+        if self.snapshot.is_some() && self.fresh(now).is_none() {
+            self.snapshot = None;
+            self.attempted_at = None;
+        }
+        self.visit.is_some() && self.rx.is_none() && self.attempted_at
+            .and_then(|at| now.checked_duration_since(at)).is_none_or(|age| age >= AUDIO_REFRESH)
+    }
+
+    fn repaint_in(&self, now: Instant) -> Duration {
+        let remaining = |at: Instant, ttl: Duration| {
+            ttl.saturating_sub(now.checked_duration_since(at).unwrap_or_default())
+        };
+        let expiry = self.fresh(now).map(|p| remaining(p.observed_at, AUDIO_EXPIRES));
+        let refresh = self.attempted_at.filter(|_| self.rx.is_none())
+            .map(|at| remaining(at, AUDIO_REFRESH)).filter(|d| !d.is_zero());
+        expiry.into_iter().chain(refresh).min().unwrap_or(Duration::from_secs(1))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -695,12 +909,10 @@ pub(super) fn gap2_timezone_row(current: usize) -> Row {
 
 type Receipts = std::sync::Mutex<std::collections::VecDeque<Result<String, String>>>;
 static BT_RECEIPTS: Receipts = std::sync::Mutex::new(std::collections::VecDeque::new());
-static AUDIO_RECEIPTS: Receipts = std::sync::Mutex::new(std::collections::VecDeque::new());
 #[cfg(target_os = "linux")]
 static AUDIO_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[cfg(target_os = "linux")]
 static BT_JOB: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-static VERIFIED_SINK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn receipt(queue: &Receipts, result: Result<String, String>) {
     let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -928,7 +1140,6 @@ const SAFE_VOLUME_STEPS_PCT: [u8; 11] = [50, 60, 70, 80, 90, 100, 110, 120, 130,
 const AUDIO_OUT_SLIDER: &str = "audio-master-volume";
 const AUDIO_IN_SLIDER: &str = "audio-mic-gain";
 const AUDIO_PREF_UNDO: &str = "w13-audio-pref-undo";
-static SETTINGS_AUDIO_CONFIRMED: std::sync::Mutex<Option<SettingsAudioSnapshot>> = std::sync::Mutex::new(None);
 
 pub(super) fn audio_reset_caption(undo: bool) -> &'static str {
     if undo {
@@ -1000,7 +1211,7 @@ fn audio_profile_label(key: &str) -> String {
 
 fn audio_gain_row(
     key: &'static str, title: &str, node: Option<&SettingsAudioNode>, max: u8,
-    ready: bool, why: &str, ctx: &egui::Context,
+    ready: bool, why: &str, ctx: &egui::Context, ticket: Option<AudioTicket>,
 ) -> Row {
     let pct = node.and_then(|r| r.volume);
     let target = node.map(|r| r.target.clone());
@@ -1033,7 +1244,7 @@ fn audio_gain_row(
                 ChoiceChange::Pick(index) if index <= usize::from(max) => index as u8,
                 ChoiceChange::Pick(_) => return,
             };
-            if was != to { submit_settings_audio(bp, f, ctx, SettingsAudioRequest {
+            if was != to { submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest {
                 target, edit: SettingsAudioEdit::Gain { was, to, muted },
             }); }
         }) },
@@ -1042,7 +1253,7 @@ fn audio_gain_row(
 
 fn audio_device_row(
     key: &'static str, label: &str, kind: SettingsAudioKind,
-    snapshot: Option<&SettingsAudioSnapshot>, ready: bool, why: &str,
+    snapshot: Option<&SettingsAudioSnapshot>, ready: bool, why: &str, ticket: Option<AudioTicket>,
 ) -> Row {
     let current = snapshot.and_then(|s| s.current(kind));
     let current_target = current.map(|row| row.target.clone());
@@ -1072,14 +1283,14 @@ fn audio_device_row(
                 f.actions.push(Action::Toast(t!("The selected input is not muted.").into()));
                 return;
             }
-            submit_settings_audio(bp, f, ctx, SettingsAudioRequest {
+            submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest {
                 target: target.clone(), edit: SettingsAudioEdit::Route { previous: current_target },
             });
         }),
     )
 }
 
-fn audio_mute_row(node: &SettingsAudioNode, microphone: bool, ready: bool) -> Row {
+fn audio_mute_row(node: &SettingsAudioNode, microphone: bool, ready: bool, ticket: Option<AudioTicket>) -> Row {
     let observed = node.mute;
     let enabled = ready && node.target.serial > 0 && observed.is_some() && (!microphone || observed == Some(false));
     let target = node.target.clone();
@@ -1092,7 +1303,7 @@ fn audio_mute_row(node: &SettingsAudioNode, microphone: bool, ready: bool) -> Ro
     toggle_enabled(key, &title, why, observed == Some(true), enabled,
         act(move |bp, f, ctx| {
             if enabled && let Some(was) = observed {
-                submit_settings_audio(bp, f, ctx, SettingsAudioRequest {
+                submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest {
                     target, edit: SettingsAudioEdit::Mute { was, to: !was },
                 });
             }
@@ -1189,58 +1400,56 @@ fn w13_audio_reset_is_only_undoable_for_the_exact_applied_preferences() {
 }
 
 pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
+    let now = Instant::now();
+    let key = AudioVisitKey::current(bp, f, ctx);
+    let graph_allowed = !f.app.demo && bp.page() == Page::Settings && bp.settings.section == AUDIO;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if !f.app.demo { bp.system.request_settings_mixer(ctx); }
-    let refresh = drain_receipts(f, &AUDIO_RECEIPTS);
-    if refresh {
-        bp.settings.audio_rx = None;
-        if let Some(verified) = SETTINGS_AUDIO_CONFIRMED.lock().unwrap_or_else(|err| err.into_inner()).take() {
-            let bt_cards = bp.settings.audio_snapshot.as_ref()
-                .filter(|(at, _)| at.elapsed() < Duration::from_secs(6))
-                .and_then(|(_, old)| old.verified.as_ref().map(|graph| (&old.bt_cards, graph)))
-                .filter(|(_, graph)| graph.server == verified.server)
-                .map(|(cards, graph)| cards.iter().filter(|card| {
-                    let before = verified_settings_bt_card(graph, &card.card_name);
-                    let after = verified_settings_bt_card(&verified, &card.card_name);
-                    before.zip(after).is_some_and(|(before, after)| before.target == after.target
-                        && before.active_profile == after.active_profile
-                        && after.active_profile.as_deref() == Some(card.active_profile.as_str()))
-                }).cloned().collect()).unwrap_or_default();
-            bp.settings.audio_snapshot = Some((Instant::now(), AudioProbeSnapshot { verified: Some(verified), bt_cards }));
-        }
-        if let Some(name) = VERIFIED_SINK.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let dock = bp.settings.dock_machine.get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
-            dock.set_preferred_audio_sink(name);
-            if let Err(err) = dock.save_to_disk() {
-                report_settings_save("audio-route", Err(err), |action| f.actions.push(action));
-            }
-        }
+    if graph_allowed { bp.system.request_settings_mixer(ctx); }
+    let readback = &mut bp.settings.audio_readback;
+    if graph_allowed {
+        readback.observe_visit(key, ctx.cumulative_frame_nr(), now);
+    } else {
+        readback.retire();
     }
-    ctx.request_repaint_after(Duration::from_secs(1));
+    if let Some(edit) = readback.poll() {
+        let result = match edit {
+            AudioEditOutcome::Confirmed { preferred_sink } => {
+                if let Some(name) = preferred_sink {
+                    let dock = bp.settings.dock_machine.get_or_insert_with(dock_profile::DockStateMachine::load_from_disk);
+                    dock.set_preferred_audio_sink(name);
+                    if let Err(err) = dock.save_to_disk() {
+                        report_settings_save("audio-route", Err(err), |action| f.actions.push(action));
+                    }
+                }
+                t!("Audio settings updated").into()
+            }
+            AudioEditOutcome::Unconfirmed => format!("{}: {}", t!("Action failed"),
+                t!("Audio changed or did not confirm the action. Check the current device and retry.")),
+        };
+        f.actions.push(Action::Toast(result));
+    }
     if !bp.settings.audio_prefs_loaded && !f.app.demo {
         bp.settings.audio_prefs_loaded = true;
         bp.settings.audio_prefs = load_audio_prefs_from_disk();
     }
-    if let Some(rx) = &bp.settings.audio_rx {
-        match rx.try_recv() {
-            Ok(snap) => { bp.settings.audio_snapshot = Some((Instant::now(), snap)); bp.settings.audio_rx = None; }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => { bp.settings.audio_rx = None; }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
     let pending = AUDIO_SETTINGS_PENDING.load(std::sync::atomic::Ordering::Acquire);
-    if !pending && !f.app.demo && bp.settings.audio_rx.is_none() && (refresh
-        || bp.settings.audio_snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(2))) {
-        bp.settings.audio_rx = Some(start_audio_probe(f, ctx.clone()));
-    }
-    let fresh_probe = (!f.app.demo).then(|| bp.settings.audio_snapshot.as_ref()).flatten()
-        .filter(|(at, _)| at.elapsed() < Duration::from_secs(6)).map(|(_, snap)| snap);
-    let live = fresh_probe.and_then(|snap| snap.verified.as_ref());
     let busy = pending || settings_managed_audio_busy(bp);
+    let readback = &mut bp.settings.audio_readback;
+    let now = Instant::now();
+    let needs_probe = readback.needs_probe(now);
+    if !busy && graph_allowed && needs_probe && let Some(ticket) = readback.issue(now) {
+        readback.rx = Some(start_audio_probe(f, ctx.clone(), ticket));
+    }
+    if graph_allowed { ctx.request_repaint_after(readback.repaint_in(now)); }
+    let readback = &bp.settings.audio_readback;
+    let snapshot = readback.fresh(now);
+    let ticket = snapshot.map(|s| s.ticket);
+    let graph = snapshot.and_then(|s| s.graph.as_ref());
+    let live = graph.map(|s| &s.verified);
     let busy_or_unavailable = if busy { t!("Applying audio change…") } else if live.is_none() {
-        if bp.settings.audio_rx.is_some() { t!("Checking audio devices…") } else { t!("Audio backend unavailable") }
+        if readback.rx.is_some() { t!("Checking audio devices…") } else { t!("Audio backend unavailable") }
     } else { "" };
-    let ready = !busy && live.is_some() && !f.app.demo;
+    let ready = !busy && live.is_some() && graph_allowed;
     let output = live.and_then(|s| s.current(SettingsAudioKind::Output));
     let input = live.and_then(|s| s.current(SettingsAudioKind::Input));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1259,13 +1468,13 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     let prefs = current_settings_audio_prefs(bp, f.app.prefs.ui_nav_sounds);
     let ceiling = prefs.max_safe_volume_pct;
     let mut out = vec![
-        audio_gain_row(AUDIO_OUT_SLIDER, t!("Volume"), output, ceiling.min(100), output_ready, busy_or_unavailable, ctx),
+        audio_gain_row(AUDIO_OUT_SLIDER, t!("Volume"), output, ceiling.min(100), output_ready, busy_or_unavailable, ctx, ticket),
         audio_device_row("audio-output-device", steam_system_text("Output device", "Périphérique de sortie",
-            "Dispositivo de salida", "Устройство вывода", "输出设备"), SettingsAudioKind::Output, live, ready, busy_or_unavailable),
+            "Dispositivo de salida", "Устройство вывода", "输出设备"), SettingsAudioKind::Output, live, ready, busy_or_unavailable, ticket),
         audio_gain_row(AUDIO_IN_SLIDER, t!("Microphone volume"), input,
-            audio_mixer::MAX_VOLUME_PCT, input_ready, busy_or_unavailable, ctx),
+            audio_mixer::MAX_VOLUME_PCT, input_ready, busy_or_unavailable, ctx, ticket),
         audio_device_row("audio-input-source", steam_system_text("Input device", "Périphérique d'entrée",
-            "Dispositivo de entrada", "Устройство ввода", "输入设备"), SettingsAudioKind::Input, live, ready, busy_or_unavailable),
+            "Dispositivo de entrada", "Устройство ввода", "输入设备"), SettingsAudioKind::Input, live, ready, busy_or_unavailable, ticket),
         toggle_enabled("audio-ui-sounds", steam_system_text("Enable UI sounds", "Activer les sons de l’interface",
             "Activar sonidos de interfaz", "Включить звуки интерфейса", "启用 UI 音效"), "", prefs.ui_sounds_enabled, !f.app.demo,
             act(|bp, f, ctx| {
@@ -1279,15 +1488,15 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     ];
     if let Some(snap) = live {
         if let Some(input) = input {
-            out.push(audio_mute_row(input, true, input_ready));
+            out.push(audio_mute_row(input, true, input_ready, ticket));
         }
         for stream in snap.nodes.iter().filter(|r| r.target.kind == SettingsAudioKind::Stream) {
             let id = stream.target.menu_key();
             let title = format!("{} · {}", t!("Per-app volume"), stream.label);
-            let mut row = audio_gain_row("audio-app-volume", &title, Some(stream), ceiling, ready, busy_or_unavailable, ctx);
+            let mut row = audio_gain_row("audio-app-volume", &title, Some(stream), ceiling, ready, busy_or_unavailable, ctx, ticket);
             if let Row::Choice {key, ..} = &mut row { *key = format!("audio-stream-{id}"); }
             out.push(row);
-            out.push(audio_mute_row(stream, false, ready));
+            out.push(audio_mute_row(stream, false, ready, ticket));
         }
         // The Odin control worker gives an internal-speaker fallback its
         // own target-bound safety sequence; a generic Route does not do that.
@@ -1304,16 +1513,27 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                         || !ready || verified_target.serial == 0 || settings_managed_audio_busy(bp)
                         || AUDIO_SETTINGS_PENDING.load(std::sync::atomic::Ordering::Acquire)
                         || !bp.sys_status.can_set_volume
-                        || !bp.sys_status.controls.current.as_ref().is_some_and(|current| current.target == native_target)
-                        || !bp.settings.audio_snapshot.as_ref().is_some_and(|(at, probe)|
-                            at.elapsed() < Duration::from_secs(6) && probe.verified.as_ref()
-                                .and_then(|graph| graph.current(SettingsAudioKind::Output))
-                                .is_some_and(|current| current.target == verified_target)) {
+                        || !bp.sys_status.controls.current.as_ref().is_some_and(|current| current.target == native_target) {
+                        return;
+                    }
+                    let key = AudioVisitKey::current(bp, f, ctx);
+                    let now = Instant::now();
+                    let readback = &mut bp.settings.audio_readback;
+                    readback.observe_visit(key, ctx.cumulative_frame_nr(), now);
+                    let Some(graph) = readback.fresh(now).filter(|snapshot| Some(snapshot.ticket) == ticket)
+                        .and_then(|snapshot| snapshot.graph.as_ref())
+                        .filter(|graph| graph.verified.current(SettingsAudioKind::Output)
+                            .is_some_and(|current| current.target == verified_target)) else { return; };
+                    let server = graph.routes.server;
+                    if settings_audio_peer().is_none_or(|(_, dev, ino)|
+                        (dev, ino) != (server.socket_device, server.socket_inode)) {
+                        readback.retire();
+                        ctx.request_repaint();
                         return;
                     }
                     if bp.system.select_fallback_output(ctx) {
-                        bp.settings.audio_snapshot = None;
-                        bp.settings.audio_rx = None;
+                        bp.settings.audio_readback.retire();
+                        ctx.request_repaint();
                     } else {
                         f.actions.push(Action::Toast(t!("No fallback audio output available").into()));
                     }
@@ -1329,13 +1549,13 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             out.push(Row::Button { key: "audio-fallback-output".into(), icon: icons::REFRESH,
                 label: t!("Switch to fallback audio output").into(), danger: false, checked: false,
                 act: act(move |bp, f, ctx| {
-                    if ready { submit_settings_audio(bp, f, ctx, SettingsAudioRequest { target,
+                    if ready { submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest { target,
                         edit: SettingsAudioEdit::Route { previous: Some(previous) } }); }
                 }),
             });
         }
-        if let Some(probe) = fresh_probe {
-            for card in &probe.bt_cards {
+        if let Some(bts) = graph.map(|s| &s.bt_cards) {
+            for card in bts {
                 let node = verified_settings_bt_card(snap, &card.card_name);
                 let confirmed_active = node.and_then(|node| node.active_profile.as_deref());
                 let codec_known = !card.active_profile.is_empty()
@@ -1377,7 +1597,7 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                     keyed_menu_step(menu, selected, move |bp, f, ctx, change| {
                         if editable && let ChoiceChange::Pick(index) = change
                             && let Some((picked, _)) = profiles.get(index) && picked != &active {
-                            submit_settings_audio(bp, f, ctx, SettingsAudioRequest { target,
+                            submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest { target,
                                 edit: SettingsAudioEdit::Profile { was: active, to: picked.clone() } });
                         }
                     })));
@@ -1406,8 +1626,8 @@ pub(super) fn audio_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 if !settings_managed_audio_busy(bp) {
                     bp.system.set_audio_prefs(next, ctx);
-                    bp.settings.audio_snapshot = None;
-                    bp.settings.audio_rx = None;
+                    bp.settings.audio_readback.retire();
+                    ctx.request_repaint();
                 }
                 ctx.data_mut(|data| data.remove::<AudioPrefUndo>(Id::new(AUDIO_PREF_UNDO)));
             }
@@ -2239,12 +2459,63 @@ async fn settings_audio_pactl(peer: &str, args: &[&str]) -> Option<String> {
     host_output("pactl", &owned).await.ok()
 }
 
+/// Derive Bluetooth details from the very same JSON cards response that
+/// supplied the typed Card nodes. Never carry a field over from an older
+/// snapshot or attach a separately queried card with the same display name.
+#[cfg(any(test, target_os = "linux"))]
+fn settings_audio_bluetooth_cards(raw: &str, nodes: &[SettingsAudioNode]) -> Vec<audio_mixer::BluetoothAudioCardInfo> {
+    use audio_mixer::{BluetoothAudioCardInfo, BluetoothAudioCardProfileOption, BluetoothAudioCodec};
+    if raw.len() > 4 * 1024 * 1024 { return Vec::new(); }
+    let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(raw) else { return Vec::new(); };
+    let mut cards = Vec::new();
+    for node in nodes.iter().filter(|n| n.target.kind == SettingsAudioKind::Card && n.target.serial != 0) {
+        let target = &node.target;
+        let mut names = rows.iter().filter(|row| row["name"].as_str() == Some(target.name.as_str()));
+        let Some(row) = names.next() else { continue; };
+        if names.next().is_some() || row["index"].as_u64() != Some(u64::from(target.index)) { continue; }
+        let properties = &row["properties"];
+        let prop = |key: &str| properties.get(key).and_then(serde_json::Value::as_str);
+        let serial = properties["object.serial"].as_u64().or_else(|| prop("object.serial")?.parse().ok());
+        if serial != Some(target.serial)
+            || !(target.name.starts_with("bluez_card.") || prop("device.api") == Some("bluez5"))
+        {
+            continue;
+        }
+        let Some(active_profile) = node.active_profile.as_ref() else { continue; };
+        let label = |s: &str| s.chars().filter(|c| !c.is_control()).take(120).collect::<String>();
+        let device_name = ["api.bluez5.alias", "device.description", "device.alias"]
+            .into_iter().find_map(|key| prop(key).filter(|s| !s.trim().is_empty()))
+            .map(label).filter(|s| !s.is_empty()).unwrap_or_else(|| node.label.clone());
+        let codec = ["api.bluez5.codec", "bluetooth.codec", "bluez5.codec"].into_iter()
+            .find_map(|key| prop(key).map(BluetoothAudioCodec::parse).filter(|c| *c != BluetoothAudioCodec::Unknown))
+            .unwrap_or_else(|| BluetoothAudioCodec::parse(active_profile));
+        let mut profiles = Vec::new();
+        for name in &node.profiles {
+            let entry = row["profiles"].get(name.as_str()).or_else(|| row["profiles"].as_array()?
+                .iter().find(|entry| entry["name"].as_str() == Some(name.as_str())));
+            let Some(entry) = entry else { continue; };
+            let description = label(entry["description"].as_str().unwrap_or(name));
+            let low = name.to_ascii_lowercase();
+            profiles.push(BluetoothAudioCardProfileOption {
+                name: name.clone(), description, available: true, is_a2dp: low.contains("a2dp"),
+                is_headset: low.contains("headset") || low.contains("hfp") || low.contains("hsp"),
+            });
+        }
+        cards.push(BluetoothAudioCardInfo {
+            card_name: target.name.clone(), device_name, active_profile: active_profile.clone(),
+            active_codec: codec, profiles,
+        });
+    }
+    cards
+}
+
 #[cfg(target_os = "linux")]
-async fn settings_audio_sample() -> Option<SettingsAudioSnapshot> {
+async fn settings_audio_sample() -> Result<SampledAudio, AudioSampleError> {
+    use AudioSampleError::{ScopeChanged, Unavailable};
     use SettingsAudioKind::*;
-    let (peer, dev, ino) = settings_audio_peer()?;
-    let first = settings_audio_pactl(&peer, &["info"]).await?;
-    let info = audio_mixer::settings_audio_server_info(&first)?;
+    let (peer, dev, ino) = settings_audio_peer().ok_or(ScopeChanged)?;
+    let first = settings_audio_pactl(&peer, &["info"]).await.ok_or(Unavailable)?;
+    let info = audio_mixer::settings_audio_server_info(&first).ok_or(Unavailable)?;
     let server = SettingsAudioServer { cookie: info.0, socket_device: dev, socket_inode: ino };
     let (outputs, inputs, streams, cards, captures) = tokio::join!(
         settings_audio_pactl(&peer, &["--format=json", "list", "sinks"]),
@@ -2253,41 +2524,80 @@ async fn settings_audio_sample() -> Option<SettingsAudioSnapshot> {
         settings_audio_pactl(&peer, &["--format=json", "list", "cards"]),
         settings_audio_pactl(&peer, &["--format=json", "list", "source-outputs"]),
     );
-    let second = settings_audio_pactl(&peer, &["info"]).await?;
-    if info != audio_mixer::settings_audio_server_info(&second)?
+    let second = settings_audio_pactl(&peer, &["info"]).await.ok_or(Unavailable)?;
+    if info != audio_mixer::settings_audio_server_info(&second).ok_or(Unavailable)?
         || settings_audio_peer().as_ref() != Some(&(peer, dev, ino)) {
-        return None;
+        return Err(ScopeChanged);
     }
-    let mut nodes = audio_mixer::settings_audio_nodes(outputs.as_deref()?, Output, server, info.1)?;
-    nodes.extend(audio_mixer::settings_audio_nodes(inputs.as_deref()?, Input, server, info.2)?);
-    nodes.extend(audio_mixer::settings_audio_nodes(streams.as_deref()?, Stream, server, None)?);
-    if let Some(cards) = cards.as_deref().and_then(|raw| audio_mixer::settings_audio_nodes(raw, Card, server, None)) {
+    // Stamp when the authoritative read has finished, before parsing/publishing
+    // and never when the UI later happens to drain the channel.
+    let observed_at = Instant::now();
+    let mut nodes = audio_mixer::settings_audio_nodes(outputs.as_deref().ok_or(Unavailable)?, Output, server, info.1).ok_or(Unavailable)?;
+    nodes.extend(audio_mixer::settings_audio_nodes(inputs.as_deref().ok_or(Unavailable)?, Input, server, info.2).ok_or(Unavailable)?);
+    nodes.extend(audio_mixer::settings_audio_nodes(streams.as_deref().ok_or(Unavailable)?, Stream, server, None).ok_or(Unavailable)?);
+    let bt_cards = if let Some(raw) = cards.as_deref()
+        && let Some(cards) = audio_mixer::settings_audio_nodes(raw, Card, server, None)
+    {
+        let bt = settings_audio_bluetooth_cards(raw, &cards);
         nodes.extend(cards);
-    }
+        bt
+    } else {
+        Vec::new()
+    };
     let captures_idle = captures.and_then(|raw| {
         if raw.len() > 4 * 1024 * 1024 { return None; }
         serde_json::from_str::<Vec<serde_json::Value>>(&raw).ok().map(|rows| rows.is_empty())
     });
-    Some(SettingsAudioSnapshot { server, nodes, captures_idle })
+    let verified = SettingsAudioSnapshot { server, nodes, captures_idle };
+    let routes = AudioRouteIdentity {
+        server, names: [info.1.map(str::to_owned), info.2.map(str::to_owned)],
+        defaults: [Output, Input].map(|kind| verified.current(kind).map(|row| row.target.clone())),
+    };
+    Ok(SampledAudio { observed_at, graph: AudioGraph { verified, routes, bt_cards } })
+}
+
+impl AudioRouteIdentity {
+    #[cfg(any(test, target_os = "linux"))]
+    fn confirms(&self, after: &Self, request: &SettingsAudioRequest) -> bool {
+        if self.server != after.server { return false; }
+        match &request.edit {
+            SettingsAudioEdit::Route { .. } => {
+                let index = match request.target.kind {
+                    SettingsAudioKind::Output => 0,
+                    SettingsAudioKind::Input => 1,
+                    _ => return false,
+                };
+                after.defaults[index].as_ref() == Some(&request.target)
+                    && after.names[index].as_deref() == Some(request.target.name.as_str())
+                    && self.defaults[1 - index] == after.defaults[1 - index]
+                    && self.names[1 - index] == after.names[1 - index]
+            }
+            // Profile changes may legitimately replace both defaults. The
+            // existing typed request confirms the exact originating card.
+            SettingsAudioEdit::Profile { .. } => true,
+            _ => self == after,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-async fn settings_audio_execute(request: &SettingsAudioRequest) -> Result<SettingsAudioSnapshot, ()> {
+async fn settings_audio_execute(
+    request: &SettingsAudioRequest, expected: &AudioRouteIdentity, visit_live: &std::sync::atomic::AtomicBool,
+) -> Result<SampledAudio, ()> {
+    use std::sync::atomic::Ordering;
     let _writer = AUDIO_JOB.try_lock().map_err(|_| ())?;
-    let before = settings_audio_sample().await.ok_or(())?;
-    let args = request.command_if_fresh(&before).ok_or(())?;
+    if !visit_live.load(Ordering::Acquire) { return Err(()); }
+    let before = settings_audio_sample().await.map_err(|_| ())?;
+    if before.graph.routes != *expected { return Err(()); }
+    let args = request.command_if_fresh(&before.graph.verified).ok_or(())?;
     let (peer, dev, ino) = settings_audio_peer().ok_or(())?;
-    if (dev, ino) != (before.server.socket_device, before.server.socket_inode) { return Err(()); }
+    if (dev, ino) != (expected.server.socket_device, expected.server.socket_inode) { return Err(()); }
     let last_info = settings_audio_pactl(&peer, &["info"]).await.ok_or(())?;
     let (cookie, sink, source) = audio_mixer::settings_audio_server_info(&last_info).ok_or(())?;
-    let default_name = |kind| before.current(kind).map(|row| row.target.name.as_str());
-    let default_changed = match request.target.kind {
-        SettingsAudioKind::Output => sink != default_name(SettingsAudioKind::Output),
-        SettingsAudioKind::Input => source != default_name(SettingsAudioKind::Input),
-        _ => false,
-    };
-    if cookie != before.server.cookie || default_changed
-        || settings_audio_peer().as_ref() != Some(&(peer.clone(), dev, ino)) {
+    if cookie != expected.server.cookie
+        || [sink, source] != [expected.names[0].as_deref(), expected.names[1].as_deref()]
+        || settings_audio_peer().as_ref() != Some(&(peer.clone(), dev, ino))
+        || !visit_live.load(Ordering::Acquire) {
         return Err(());
     }
     // One write, no fallback to another namespace, no replay on timeout. A
@@ -2296,70 +2606,247 @@ async fn settings_audio_execute(request: &SettingsAudioRequest) -> Result<Settin
     let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
     settings_audio_pactl(&peer, &refs).await.ok_or(())?;
     for attempt in 0..5 {
-        let after = settings_audio_sample().await.ok_or(())?;
-        if after.server != before.server { return Err(()); }
-        if request.confirmed(&after) { return Ok(after); }
+        if !visit_live.load(Ordering::Acquire) { return Err(()); }
+        let after = settings_audio_sample().await.map_err(|_| ())?;
+        if after.graph.routes.server != expected.server { return Err(()); }
+        if request.confirmed(&after.graph.verified) && expected.confirms(&after.graph.routes, request) {
+            return Ok(after);
+        }
         if attempt != 4 { tokio::time::sleep(Duration::from_millis(120)).await; }
     }
     Err(())
 }
 
-fn submit_settings_audio(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, request: SettingsAudioRequest) {
+fn submit_settings_audio(
+    bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, drawn: Option<AudioTicket>,
+    request: SettingsAudioRequest,
+) {
     if bp.page() != Page::Settings || bp.settings.section != AUDIO || f.app.demo || settings_managed_audio_busy(bp) {
         return;
     }
     #[cfg(target_os = "linux")]
     {
         use std::sync::atomic::Ordering;
+        let key = AudioVisitKey::current(bp, f, ctx);
+        let now = Instant::now();
+        let readback = &mut bp.settings.audio_readback;
+        readback.observe_visit(key, ctx.cumulative_frame_nr(), now);
+        let Some(current) = readback.fresh(now).filter(|snapshot| Some(snapshot.ticket) == drawn) else { return; };
+        let Some(expected) = current.graph.as_ref().map(|graph| graph.routes.clone()) else { return; };
+        let Some(visit_live) = readback.visit.as_ref().map(|visit| visit.live.clone()) else { return; };
         if AUDIO_SETTINGS_PENDING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return;
         }
-        // Invalidate any probe that started before the edit; it cannot become
-        // a later positive receipt. The visible percentage is never optimistic.
-        bp.settings.audio_rx = None;
         let pending = AudioSettingsPending;
+        // Starting a write fences an older probe without optimistic UI mutation.
+        let Some(ticket) = readback.issue(now) else { return; };
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.rx = Some(rx);
         ctx.request_repaint();
         let ctx = ctx.clone();
         f.app._rt.spawn(async move {
-            let outcome = settings_audio_execute(&request).await;
-            let done = outcome.is_ok();
-            if let Ok(verified) = outcome {
-                *SETTINGS_AUDIO_CONFIRMED.lock().unwrap_or_else(|e| e.into_inner()) = Some(verified);
-            }
-            if done && request.target.kind == SettingsAudioKind::Output && matches!(request.edit, SettingsAudioEdit::Route { .. }) {
-                *VERIFIED_SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(request.target.name);
-            }
-            receipt(&AUDIO_RECEIPTS, if done { Ok(t!("Audio settings updated").into()) }
-                else { Err(t!("Audio changed or did not confirm the action. Check the current device and retry.").into()) });
+            let sample = settings_audio_execute(&request, &expected, &visit_live).await.map_err(|_| AudioSampleError::Unavailable);
+            let edit = if sample.is_ok() {
+                let preferred_sink = (request.target.kind == SettingsAudioKind::Output
+                    && matches!(request.edit, SettingsAudioEdit::Route { .. })).then_some(request.target.name);
+                AudioEditOutcome::Confirmed { preferred_sink }
+            } else {
+                AudioEditOutcome::Unconfirmed
+            };
+            let packet = AudioProbeSnapshot::new(ticket, sample, Some(edit));
+            let _ = tx.send(packet);
             drop(pending);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
     #[cfg(not(target_os = "linux"))]
-    { let _ = (ctx, request); }
+    { let _ = (ctx, drawn, request); }
 }
 
-pub(super) fn start_audio_probe(
-    f: &Frame, ctx: egui::Context,
+fn start_audio_probe(
+    f: &Frame, ctx: egui::Context, ticket: AudioTicket,
 ) -> std::sync::mpsc::Receiver<AudioProbeSnapshot> {
     let (tx, rx) = std::sync::mpsc::channel();
     #[cfg(target_os = "linux")]
     f.app._rt.spawn(async move {
-        let verified = settings_audio_sample().await;
-        let bt_cards = match (verified.as_ref(), settings_audio_peer()) {
-            (Some(snapshot), Some((peer, dev, ino)))
-                if (dev, ino) == (snapshot.server.socket_device, snapshot.server.socket_inode) => {
-                    settings_audio_pactl(&peer, &["list", "cards"]).await
-                        .as_deref().map(audio_mixer::parse_pactl_list_cards_bluetooth).unwrap_or_default()
-                }
-            _ => Vec::new(),
-        };
-        let _ = tx.send(AudioProbeSnapshot { verified, bt_cards });
+        let sample = settings_audio_sample().await;
+        let _ = tx.send(AudioProbeSnapshot::new(ticket, sample, None));
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     #[cfg(not(target_os = "linux"))]
-    { let _ = f; let _ = tx.send(AudioProbeSnapshot::default()); ctx.request_repaint(); }
+    { let _ = f; let _ = tx.send(AudioProbeSnapshot::new(ticket, Err(AudioSampleError::Unavailable), None)); ctx.request_repaint(); }
     rx
+}
+
+#[cfg(test)]
+mod w19_audio_freshness_tests {
+    use super::*;
+
+    fn visit(page_epoch: u64) -> AudioVisitKey {
+        AudioVisitKey { page_epoch, viewport: egui::ViewportId::ROOT, owner: Some(42) }
+    }
+
+    fn server(cookie: u32) -> SettingsAudioServer {
+        SettingsAudioServer { cookie, socket_device: 5, socket_inode: 7 }
+    }
+
+    fn target(server: SettingsAudioServer, kind: SettingsAudioKind, serial: u64, name: &str) -> SettingsAudioTarget {
+        SettingsAudioTarget { server, kind, index: 11, serial, name: name.into() }
+    }
+
+    fn packet(ticket: AudioTicket, observed_at: Instant, svc: SettingsAudioServer, with_bluetooth: bool) -> AudioProbeSnapshot {
+        let bt_cards = if with_bluetooth { vec![audio_mixer::BluetoothAudioCardInfo {
+            card_name: "bluez_card.fixture".into(), device_name: "Fixture".into(),
+            active_profile: "a2dp-sink".into(), active_codec: audio_mixer::BluetoothAudioCodec::Sbc, profiles: vec![],
+        }] } else { vec![] };
+        AudioProbeSnapshot {
+            ticket, observed_at, edit: None, invalidates: false,
+            graph: Some(AudioGraph {
+                routes: AudioRouteIdentity { server: svc, names: [None, None], defaults: [None, None] },
+                verified: SettingsAudioSnapshot { server: svc, nodes: vec![], captures_idle: None },
+                bt_cards,
+            }),
+        }
+    }
+
+    #[test]
+    fn w19_audio_freshness_actual_observation_time_drives_refresh_and_expiry() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut state = SettingsAudioReadback::default();
+        state.observe_visit(visit(1), 11, t);
+        assert!(state.needs_probe(t));
+        let req = state.issue(t).unwrap();
+        state.accept(at(2_499), packet(req, at(500), server(1), true));
+        assert!(!state.needs_probe(at(2_499)));
+        assert!(state.needs_probe(at(2_500)));
+        assert_eq!(state.fresh(at(6_499)).unwrap().graph.as_ref().unwrap().bt_cards.len(), 1);
+        assert!(state.needs_probe(at(6_500)));
+        assert!(state.fresh(at(6_500)).is_none());
+        assert!(state.snapshot.is_none());
+    }
+
+    #[test]
+    fn w19_audio_freshness_late_worker_does_not_restore_previous_visit() {
+        let t = Instant::now();
+        let mut state = SettingsAudioReadback::default();
+        state.observe_visit(visit(1), 11, t);
+        let req = state.issue(t).unwrap();
+        let old_lease = state.visit.as_ref().unwrap().live.clone();
+        // Same account, same page epoch and even adjacent frame numbers can
+        // follow a hidden/suspended surface. The 90-second gap is not continuity.
+        let reopened = t + Duration::from_secs(90);
+        state.observe_visit(visit(1), 12, reopened);
+        assert!(!old_lease.load(std::sync::atomic::Ordering::Acquire));
+        assert_ne!(state.visit.as_ref().unwrap().id, req.visit);
+        state.accept(reopened, packet(req, reopened, server(1), true));
+        assert!(state.fresh(reopened).is_none());
+        assert!(state.needs_probe(reopened));
+        let new = state.issue(reopened).unwrap();
+        state.accept(reopened, packet(new, reopened, server(2), false));
+        assert!(state.fresh(reopened).is_some());
+        // Leave the section, reselect it in the same frame; stale identity is gone.
+        state.retire();
+        state.observe_visit(visit(1), 12, reopened);
+        assert!(state.fresh(reopened).is_none());
+    }
+
+    #[test]
+    fn w19_audio_freshness_superseded_a_cannot_replace_b_or_replay_route_feedback() {
+        let t = Instant::now();
+        let mut state = SettingsAudioReadback::default();
+        state.observe_visit(visit(1), 11, t);
+        let a = state.issue(t).unwrap();
+        let b = state.issue(t + Duration::from_millis(20)).unwrap();
+        let now = t + Duration::from_millis(200);
+        state.accept(now, packet(b, now, server(2), false));
+        let later = now + Duration::from_millis(1);
+        let mut stale = packet(a, later, server(1), true);
+        stale.edit = Some(AudioEditOutcome::Confirmed { preferred_sink: Some("obsolete".into()) });
+        assert!(state.accept(later, stale).is_none());
+        assert!(state.accept(later, AudioProbeSnapshot {
+            ticket: a, observed_at: later, graph: None, edit: Some(AudioEditOutcome::Unconfirmed), invalidates: true,
+        }).is_none());
+        let current = state.fresh(later).unwrap().graph.as_ref().unwrap();
+        assert_eq!(current.routes.server, server(2));
+        assert!(current.bt_cards.is_empty());
+    }
+
+    #[test]
+    fn w19_audio_freshness_current_failure_and_expired_receipt_do_not_advance_age() {
+        let t = Instant::now();
+        let mut state = SettingsAudioReadback::default();
+        state.observe_visit(visit(1), 11, t);
+        let a = state.issue(t).unwrap();
+        state.accept(t, packet(a, t, server(1), true));
+        let later = t + Duration::from_secs(2);
+        let b = state.issue(later).unwrap();
+        state.accept(later, AudioProbeSnapshot { ticket: b, observed_at: later, graph: None, edit: None, invalidates: false });
+        assert_eq!(state.fresh(later).unwrap().observed_at, t);
+        let expired = t + Duration::from_secs(6);
+        assert!(state.needs_probe(expired));
+        let backlogged = state.issue(expired).unwrap();
+        let mut stale = packet(backlogged, expired, server(1), false);
+        stale.edit = Some(AudioEditOutcome::Confirmed { preferred_sink: Some("obsolete".into()) });
+        let arrival = expired + Duration::from_secs(6);
+        assert!(state.accept(arrival, stale).is_none());
+        assert!(state.fresh(arrival).is_none());
+        assert!(state.needs_probe(arrival));
+    }
+
+    #[test]
+    fn w19_audio_freshness_same_name_replaced_endpoint_and_other_default_are_not_receipts() {
+        let svc = server(1);
+        let old_sink = target(svc, SettingsAudioKind::Output, 21, "speaker");
+        let old_source = target(svc, SettingsAudioKind::Input, 22, "mic");
+        let requested = target(svc, SettingsAudioKind::Output, 23, "headphones");
+        let before = AudioRouteIdentity { server: svc, names: [Some("speaker".into()), Some("mic".into())],
+            defaults: [Some(old_sink.clone()), Some(old_source.clone())] };
+        let after = AudioRouteIdentity { server: svc, names: [Some("headphones".into()), Some("mic".into())],
+            defaults: [Some(requested.clone()), Some(old_source)] };
+        let request = SettingsAudioRequest { target: requested, edit: SettingsAudioEdit::Route { previous: Some(old_sink) } };
+        assert!(before.confirms(&after, &request));
+        let mut changed = after.clone();
+        changed.defaults[0].as_mut().unwrap().serial += 1;
+        assert!(!before.confirms(&changed, &request));
+        changed = after.clone();
+        changed.defaults[1].as_mut().unwrap().serial += 1;
+        assert!(!before.confirms(&changed, &request));
+        changed = after.clone();
+        changed.server.cookie += 1;
+        assert!(!before.confirms(&changed, &request));
+    }
+
+    #[test]
+    fn w19_audio_freshness_bluetooth_metadata_requires_exact_card_from_one_packet() {
+        let bytes = |serial| serde_json::json!([{
+            "index": 11, "name": "bluez_card.fixture", "active_profile": "a2dp-sink-ldac",
+            "properties": { "object.serial": serial, "device.api": "bluez5", "api.bluez5.codec": "ldac", "device.description": "Fixture" },
+            "profiles": { "a2dp-sink-ldac": {"description": "High Fidelity", "available": "yes"},
+                          "headset-head-unit": {"description": "Headset", "available": "no"} },
+        }]).to_string();
+        let raw = bytes(100);
+        let nodes = audio_mixer::settings_audio_nodes(&raw, SettingsAudioKind::Card, server(1), None).unwrap();
+        let cards = settings_audio_bluetooth_cards(&raw, &nodes);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].active_codec, audio_mixer::BluetoothAudioCodec::Ldac);
+        assert_eq!(cards[0].profiles.len(), 1);
+        assert!(settings_audio_bluetooth_cards(&bytes(101), &nodes).is_empty());
+    }
+
+    #[test]
+    fn w19_audio_freshness_current_scope_change_withdraws_the_whole_graph() {
+        let t = Instant::now();
+        let mut state = SettingsAudioReadback::default();
+        state.observe_visit(visit(1), 11, t);
+        let a = state.issue(t).unwrap();
+        state.accept(t, packet(a, t, server(1), true));
+        let now = t + Duration::from_secs(2);
+        let b = state.issue(now).unwrap();
+        state.accept(now, AudioProbeSnapshot { ticket: b, observed_at: now, graph: None, edit: None, invalidates: true });
+        assert!(state.fresh(now).is_none());
+        assert!(state.needs_probe(now));
+    }
 }
 
 /// Strictly read-only hardware/battery/NPU telemetry probe (NEVER writes to `/run/vela-npu/power/`).

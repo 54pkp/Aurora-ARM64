@@ -185,18 +185,21 @@ pub(crate) struct LibraryFilterState {
     pub deck_playable_or_verified: bool,
     pub steamos: SteamOsFilter,
     pub controller_full: bool,
+    pub ready_only: bool,
     pub install_scope: LibraryInstallScope,
     pub genre_tag: Option<String>,
     pub sort_mode: LibrarySortMode,
 }
 
 impl LibraryFilterState {
+    pub(crate) fn allows_ready(&self,ready:bool)->bool{!self.ready_only||ready}
     /// Number of active filter facets (excluding `sort_mode`).
     pub(crate) fn active_filter_count(&self) -> usize {
         self.extra.count() + usize::from(self.deck_verified_only)
             + usize::from(self.deck_playable_or_verified)
             + usize::from(self.steamos != SteamOsFilter::All)
             + usize::from(self.controller_full)
+            + usize::from(self.ready_only)
             + usize::from(self.install_scope != LibraryInstallScope::All)
             + usize::from(self.genre_tag.as_deref().is_some_and(|t| !t.trim().is_empty()))
     }
@@ -208,6 +211,7 @@ impl LibraryFilterState {
         self.deck_playable_or_verified = false;
         self.steamos = SteamOsFilter::All;
         self.controller_full = false;
+        self.ready_only = false;
         self.install_scope = LibraryInstallScope::All;
         self.genre_tag = None;
     }
@@ -1199,6 +1203,19 @@ mod tests {
         assert_eq!(large[0].0, 7001); // Exact
         assert_eq!(large[1].0, 4001); // Prefix
         assert_eq!(large[2].0, 9001); // Substring
+    }
+
+    #[test]
+    fn w19_ready_independent_of_installed_scope() {
+        let mut f=LibraryFilterState::default();
+        f.ready_only=true;
+        assert!(!f.allows_ready(false)); assert!(f.allows_ready(true));
+        assert_eq!(f.active_filter_count(),1);
+        f.install_scope=LibraryInstallScope::InstalledLocal;
+        assert_eq!(f.active_filter_count(),2);
+        assert!(!f.allows_ready(false));
+        f.clear_filters();
+        assert!(f.allows_ready(false));assert_eq!(f.active_filter_count(),0);
     }
 
     #[test]

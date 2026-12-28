@@ -67,12 +67,16 @@ struct CaptureGrant {
     ring_limits:Arc<Mutex<(usize,u64)>>,
     mode: Option<RecordingMode>,
     #[cfg(target_os = "linux")]
+    replay_source: Arc<Mutex<Option<std::sync::Weak<ReplayLedger>>>>,
+    #[cfg(target_os = "linux")]
     audio: Option<RecordingAudioReceipt>,
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     audio_intent:Option<Arc<Mutex<Option<crate::odin_sway::game_capture::RecordingAudioIntent>>>>,
 }
 impl CaptureGrant {
     fn new(scope: RecordingScope, seen: Instant) -> Self { Self { scope, seen: Arc::new(Mutex::new(Some(seen))),clock:Arc::new((seen,AtomicU64::new(CAPTURE_LEASE_MS))),ordinary_cover:Arc::new(std::sync::atomic::AtomicBool::new(false)),max_bytes:Arc::new(AtomicU64::new(u64::MAX)),ring_limits:Arc::new(Mutex::new((usize::MAX,u64::MAX))),mode:None,
+        #[cfg(target_os = "linux")]
+        replay_source: Arc::new(Mutex::new(None)),
         #[cfg(target_os = "linux")]
         audio: None,
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
@@ -94,11 +98,41 @@ impl CaptureGrant {
             *last = Some(now);
             let expires=(now.saturating_duration_since(self.clock.0).as_millis().min(u64::MAX as u128) as u64).saturating_add(CAPTURE_LEASE_MS);
             self.clock.1.store(expires,Ordering::Release);true
-        } else { *last = None;self.clock.1.store(0,Ordering::Release);false }
+        } else {
+            *last = None;
+            self.clock.1.store(0, Ordering::Release);
+            drop(last);
+            #[cfg(target_os = "linux")]
+            self.stop_replay_source();
+            false
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn bind_replay_source(&self, ledger: &Arc<ReplayLedger>) -> Result<(), &'static str> {
+        let seen = self.seen.lock().map_err(|_| "Recording authorization unavailable")?;
+        if !seen.is_some_and(|at| at.elapsed().as_millis() <= u128::from(CAPTURE_LEASE_MS)) {
+            return Err("Current recording authorization expired");
+        }
+        let mut slot = self.replay_source.lock().map_err(|_| "Replay source unavailable")?;
+        if slot.is_some() {
+            return Err("Replay source already assigned");
+        }
+        *slot = Some(Arc::downgrade(ledger));
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    fn stop_replay_source(&self) {
+        let ledger = self.replay_source.lock().ok()
+            .and_then(|slot| slot.as_ref().and_then(std::sync::Weak::upgrade));
+        if let Some(ledger) = ledger {
+            ledger.stop_source();
+        }
     }
     fn revoke(&self) {
         if let Ok(mut s)=self.seen.lock(){*s=None;}
         self.clock.1.store(0,Ordering::Release);
+        #[cfg(target_os = "linux")]
+        self.stop_replay_source();
         #[cfg(target_os="linux")]
         if let Some(audio)=self.audio.as_ref(){audio.revoke();}
     }
@@ -544,6 +578,17 @@ const TIMELINE_TOL_MS:u64=150;
 const MAX_CAPTURE_GAP_MS:u64=150;
 #[cfg(any(target_os="linux",test))]
 const SEGMENT_GAP_TOL_MS:u64=50;
+// Keep a complete, recent source coverage window, not a synthetic clock.
+// At the highest supported cadence, this comfortably includes the replay
+// cutoff plus multiple delayed close callbacks, even during an encoder burst.
+#[cfg(any(target_os = "linux", test))]
+const SOURCE_HISTORY_MS: u64 = (DEFAULT_CLIP_DURATION_SECS as u64 + 6) * 1000;
+#[cfg(any(target_os = "linux", test))]
+const MAX_SOURCE_SAMPLES: usize = 8192;
+#[cfg(any(target_os = "linux", test))]
+const CLOSE_SOURCE_WAIT: Duration = Duration::from_millis(TIMELINE_TOL_MS);
+#[cfg(any(target_os = "linux", test))]
+const REPLAY_SOURCE_STOPPED: &str = "Replay source stopped before segment verification";
 #[cfg(any(target_os="linux",test))]
 #[derive(Clone,Debug)]
 struct ClosedReplaySegment{seq:u64,start_ms:u64,end_ms:u64,path:PathBuf,stamp:TrimSourceStamp}
@@ -555,6 +600,8 @@ struct ReplayLedgerState{
     latest_ms:u64,
     pts_origin:Option<u64>,
     source_pts:Option<(u64,u64)>,
+    accepted_source_ms: std::collections::VecDeque<u64>,
+    source_stopped: bool,
     next_seq:u64,
     last_end:Option<u64>,
     closed:std::collections::VecDeque<ClosedReplaySegment>,
@@ -581,12 +628,37 @@ impl ReplayLedger{
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());s.error.get_or_insert(why);s.ended=true;self.changed.notify_all();
     }
     fn finish(&self){self.state.lock().unwrap_or_else(|e|e.into_inner()).ended=true;self.changed.notify_all();}
+    fn stop_source(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.source_stopped = true;
+        self.changed.notify_all();
+    }
     fn healthy(&self)->bool{self.state.lock().is_ok_and(|s|!s.ended&&s.error.is_none())}
+
+    fn remember_source(state: &mut ReplayLedgerState, at: Instant, ms: u64) {
+        state.last_frame = Some(at);
+        state.latest_ms = ms;
+        state.accepted_source_ms.push_back(ms);
+        while state.accepted_source_ms.len() > MAX_SOURCE_SAMPLES
+            || state.accepted_source_ms.front().is_some_and(|&oldest|
+                ms.saturating_sub(oldest) > SOURCE_HISTORY_MS)
+        {
+            state.accepted_source_ms.pop_front();
+        }
+    }
     // Source time is the compositor's monotonic commit PTS; local receipt time
     // is used only to detect a stalled producer, never as the mux timestamp.
     fn note_source_frame(&self,at:Instant,pts_ns:u64)->Result<(),&'static str>{
         let mut s=self.state.lock().map_err(|_|"Replay ledger unavailable")?;
-        if s.error.is_some()||s.ended{return Err("Replay segment timeline closed");}
+        if s.error.is_some() || s.ended { return Err("Replay segment timeline closed"); }
+        if s.source_stopped {
+            // A packet already fed just before the source fence can report
+            // late. Do not advance proof, and let the producer drain normally.
+            return Ok(());
+        }
+        if s.source_pts.is_none() && !s.accepted_source_ms.is_empty() {
+            return Err("Replay source clock changed");
+        }
         let (first,previous)=s.source_pts.unwrap_or((pts_ns,pts_ns));
         if pts_ns==0||s.source_pts.is_some_and(|_|pts_ns<=previous||pts_ns-previous>MAX_CAPTURE_GAP_MS*1_000_000) {
             s.error=Some("Replay source PTS discontinuity");s.ended=true;self.changed.notify_all();
@@ -594,7 +666,7 @@ impl ReplayLedger{
         }
         s.source_pts=Some((first,pts_ns));
         s.origin.get_or_insert((at,SystemTime::UNIX_EPOCH));
-        s.last_frame=Some(at);s.latest_ms=(pts_ns-first)/1_000_000;
+        Self::remember_source(&mut s, at, (pts_ns - first) / 1_000_000);
         self.changed.notify_all();Ok(())
     }
     // Legacy wall-clock synthetic fixture, not a production timestamp source.
@@ -605,7 +677,9 @@ impl ReplayLedger{
     #[cfg(test)]
     fn note_frame(&self,at:Instant,wall:SystemTime)->Result<(),&'static str>{
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
-        if s.error.is_some()||s.ended{return Err("Replay segment timeline closed");}
+        if s.error.is_some()||s.ended||s.source_stopped||s.source_pts.is_some(){
+            return Err("Replay segment timeline closed");
+        }
         let (origin,wall_origin)=*s.origin.get_or_insert((at,wall));
         let elapsed=u64::try_from(at.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX);
         let wall_elapsed=wall.duration_since(wall_origin).ok().and_then(|d|u64::try_from(d.as_millis()).ok());
@@ -613,9 +687,18 @@ impl ReplayLedger{
             || wall_elapsed.is_none_or(|w|w.abs_diff(elapsed)>TIMELINE_TOL_MS){
             s.error=Some("Replay frame timeline interrupted");s.ended=true;self.changed.notify_all();return Err("Replay frame timeline interrupted");
         }
-        s.last_frame=Some(at);s.latest_ms=elapsed;self.changed.notify_all();Ok(())
+        Self::remember_source(&mut s, at, elapsed);
+        self.changed.notify_all();Ok(())
     }
     fn append_closed(&self,line:&str)->Result<(),&'static str>{
+        match self.append_closed_until(line, Instant::now() + CLOSE_SOURCE_WAIT) {
+            // The reader must still drain stdout after an intentional stop;
+            // this row is discarded, not credited or reclassified as a fault.
+            Err(REPLAY_SOURCE_STOPPED) => Ok(()),
+            result => result,
+        }
+    }
+    fn append_closed_until(&self,line:&str,until:Instant)->Result<(),&'static str>{
         let mut fields=line.trim_end_matches('\r').split(',');
         let name=fields.next().ok_or("Invalid replay segment receipt")?;
         let name=name.strip_prefix('"').and_then(|s|s.strip_suffix('"')).unwrap_or(name);
@@ -626,24 +709,73 @@ impl ReplayLedger{
         // Only our exact basename, never an absolute path or another session.
         if name!=format!("{}{:06}.ts",self.prefix,index){return Err("Foreign replay segment");}
         let path=self.root.join(name);let stamp=TrimSourceStamp::read(&path)?;
-        let mut state=self.state.lock().unwrap_or_else(|e|e.into_inner());
-        if state.ended||state.error.is_some()||index!=state.next_seq{return Err("Replay segment sequence changed");}
-        let origin=*state.pts_origin.get_or_insert(start);
-        let begin=start.checked_sub(origin).ok_or("Replay timestamp moved backwards")?;
-        let finish=end.checked_sub(origin).ok_or("Replay timestamp moved backwards")?;
-        if state.origin.is_none()||finish.abs_diff(state.latest_ms)>TIMELINE_TOL_MS
-            || state.last_end.is_some_and(|previous|previous.abs_diff(begin)>SEGMENT_GAP_TOL_MS||finish<=previous){
-            return Err("Replay segment timing discontinuity");
+        let mut state = self.state.lock().map_err(|_| "Replay ledger unavailable")?;
+        let mut waited = false;
+        let mut stamp_rechecked = false;
+        loop {
+            if state.error.is_some() || state.ended {
+                return Err("Replay source ended before segment verification");
+            }
+            if state.source_stopped { return Err(REPLAY_SOURCE_STOPPED); }
+            if waited && Instant::now() >= until {
+                return Err("Timed out verifying replay segment source");
+            }
+            if index != state.next_seq { return Err("Replay segment sequence changed"); }
+            let origin = state.pts_origin.unwrap_or(start);
+            let begin = start.checked_sub(origin).ok_or("Replay timestamp moved backwards")?;
+            let finish = end.checked_sub(origin).ok_or("Replay timestamp moved backwards")?;
+            if state.last_end.is_some_and(|previous|
+                previous.abs_diff(begin) > SEGMENT_GAP_TOL_MS || finish <= previous)
+            {
+                return Err("Replay segment timing discontinuity");
+            }
+            if let (Some(&first), Some(&last)) = (
+                state.accepted_source_ms.front(), state.accepted_source_ms.back(),
+            ) {
+                // Every adjacent accepted source pair passed the real gap gate.
+                // Both boundaries must lie in that same, still-retained run.
+                if begin < first || finish > last.saturating_add(TIMELINE_TOL_MS) {
+                    return Err("Replay segment timing discontinuity");
+                }
+                if finish <= last {
+                    if waited && !stamp_rechecked {
+                        // Never block packet accounting on filesystem reads.
+                        // Recheck sequence, authority and coverage again after
+                        // reacquiring; another close or stop may have won.
+                        drop(state);
+                        if TrimSourceStamp::read(&path)? != stamp {
+                            return Err("Replay closed segment changed during verification");
+                        }
+                        state = self.state.lock().map_err(|_| "Replay ledger unavailable")?;
+                        stamp_rechecked = true;
+                        continue;
+                    }
+                    state.next_seq = state.next_seq.checked_add(1)
+                        .ok_or("Replay segment sequence exhausted")?;
+                    state.pts_origin = Some(origin);
+                    state.last_end = Some(finish);
+                    state.closed.push_back(ClosedReplaySegment {
+                        seq: index, start_ms: begin, end_ms: finish, path, stamp,
+                    });
+                    self.changed.notify_all();
+                    return Ok(());
+                }
+            }
+            // The encoder can close on a packet before its feed ACK reaches
+            // note_source_frame(). Give that producer a bounded unlocked wait;
+            // the window is never extended by another packet or spurious wake.
+            let remaining = until.checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero()).ok_or("Timed out verifying replay segment source")?;
+            let (next, _) = self.changed.wait_timeout(state, remaining)
+                .map_err(|_| "Replay ledger unavailable")?;
+            state = next;
+            waited = true;
         }
-        state.next_seq=state.next_seq.checked_add(1).ok_or("Replay segment sequence exhausted")?;
-        state.last_end=Some(finish);
-        state.closed.push_back(ClosedReplaySegment{seq:index,start_ms:begin,end_ms:finish,path,stamp});
-        self.changed.notify_all();Ok(())
     }
     fn admit(self:&Arc<Self>,seconds:u32)->Result<ReplayReadLease,&'static str>{self.admit_at(seconds,Instant::now())}
     fn admit_at(self:&Arc<Self>,seconds:u32,now:Instant)->Result<ReplayReadLease,&'static str>{
         let mut s=self.state.lock().unwrap_or_else(|e|e.into_inner());
-        if s.error.is_some()||s.ended||s.origin.is_none()||s.latest_ms==0||s.last_frame.is_none_or(|last|now.saturating_duration_since(last).as_millis()>MAX_CAPTURE_GAP_MS as u128){return Err("Replay has no live frame timeline yet");}
+        if s.error.is_some()||s.ended||s.source_stopped||s.origin.is_none()||s.latest_ms==0||s.last_frame.is_none_or(|last|now.saturating_duration_since(last).as_millis()>MAX_CAPTURE_GAP_MS as u128){return Err("Replay has no live frame timeline yet");}
         if s.readers>=4{return Err("Replay save is busy");}
         let end=s.latest_ms;
         if seconds==0{return Err("Empty replay interval");}
@@ -653,7 +785,7 @@ impl ReplayLedger{
     }
     fn seal_closed_prefix(self:&Arc<Self>)->Result<ReplayReadLease,&'static str>{
         let mut state=self.state.lock().map_err(|_|"Replay ledger unavailable")?;
-        if state.error.is_some()||state.ended||state.readers>=4
+        if state.error.is_some()||state.ended||state.source_stopped||state.readers>=4
             || state.last_frame.is_none_or(|seen|seen.elapsed().as_millis()>MAX_CAPTURE_GAP_MS as u128){
             return Err("No healthy current replay interval to seal");
         }
@@ -736,7 +868,7 @@ impl ReplayReadLease{
         loop{
             if let Some(error)=s.error{return Err(error);}
             if let Some(segments)=select_replay_span(&s.closed,self.begin,self.end)?{return Ok(segments);}
-            if s.ended{return Err("Capture ended before requested replay interval sealed");}
+            if s.ended||s.source_stopped{return Err("Capture ended before requested replay interval sealed");}
             let Some(remaining)=until.checked_duration_since(Instant::now()) else{return Err("Timed out waiting for replay segment seal");};
             let (next,timeout)=self.ledger.changed.wait_timeout(s,remaining).unwrap_or_else(|e|e.into_inner());
             s=next;if timeout.timed_out(){return Err("Timed out waiting for replay segment seal");}
@@ -760,6 +892,7 @@ struct RingCapture {
 impl RingCapture {
     fn seal(&mut self)->bool {
         self.stop_flag.store(true,Ordering::Release);
+        self.ledger.stop_source();
         if let Some(worker)=self.worker.take(){let _=worker.join();}
         let mut children=self.children.lock().unwrap_or_else(|e|e.into_inner());
         let mut ok=!children.is_empty();
@@ -771,7 +904,7 @@ impl RingCapture {
         let state = self.ledger.state.try_lock().ok()?;
         let result = if let Some(reason) = state.error {
             (RecordingReadbackPhase::Failed { reason }, 0)
-        } else if self.stop_flag.load(Ordering::Acquire) {
+        } else if self.stop_flag.load(Ordering::Acquire) || state.source_stopped {
             (RecordingReadbackPhase::Stopping, 0)
         } else if state.ended || children.is_empty() || !children.iter_mut().all(Capture::running) {
             (RecordingReadbackPhase::Failed { reason: capture_exited_reason() }, 0)
@@ -2271,6 +2404,7 @@ impl RecordingManager {
                     let max_segments = live_segment_limit(&cfg);
                     let prefix=format!("ring_{}_",now_unix_secs());
                     let ledger=Arc::new(ReplayLedger::new(directory.path().to_owned(),prefix));
+                    grant.bind_replay_source(&ledger)?;
                     let children = Arc::new(Mutex::new(spawn_linux_ring_recorder(recorder, cfg.quality, ledger.clone(),grant.clone())?));
                     let stop_flag = Arc::new(AtomicBool::new(false));
                     grant.limit_segments(max_segments);
@@ -5154,12 +5288,176 @@ mod ui_w10_rolling_replay_tests{
     fn frame_range(l:&ReplayLedger,base:Instant,wall:SystemTime,first:u64,last:u64){
         for i in first..=last{let d=Duration::from_millis(i*100);l.note_frame(base+d,wall+d).unwrap();}
     }
-    fn closed(l:&ReplayLedger,seq:u64,start:u64,end:u64){
-        let name=format!("{PREFIX}{seq:06}.ts");
+    fn closed_row(l: &ReplayLedger, seq: u64, start: u64, end: u64) -> String {
+        let name = format!("{}{seq:06}.ts", l.prefix);
         // Strictly synthetic non-media bytes exercise close provenance only.
-        fs::write(l.root.join(&name),format!("fixture-{seq}")).unwrap();
-        let row=format!("{name},{:.3},{:.3}",start as f64/1000.0,end as f64/1000.0);
+        fs::write(l.root.join(&name), format!("fixture-{seq}")).unwrap();
+        format!("{name},{:.3},{:.3}", start as f64 / 1000.0, end as f64 / 1000.0)
+    }
+    fn closed(l:&ReplayLedger,seq:u64,start:u64,end:u64){
+        l.append_closed(&closed_row(l, seq, start, end)).unwrap();
+    }
+    fn source_range(l: &ReplayLedger, at: Instant, first: u64, last: u64) {
+        for i in first..=last {
+            l.note_source_frame(at + Duration::from_millis(i * 100), 1_000_000 + i * 100_000_000)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn ui_w19_replay_late_receipt_and_two_queued_closes_keep_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = ledger(dir.path());
+        let at = Instant::now();
+        source_range(&l, at, 0, 23);
+        closed(&l, 0, 0, 2000);
+        source_range(&l, at, 24, 65);
+        closed(&l, 1, 2000, 4000);
+        closed(&l, 2, 4000, 6000);
+        let state = l.state.lock().unwrap();
+        assert_eq!((state.next_seq, state.last_end, state.latest_ms), (3, Some(6000), 6500));
+        assert_eq!(current_closed_replay_ms(&state), 6000);
+        assert!(!state.ended && state.error.is_none());
+    }
+
+    #[test]
+    fn ui_w19_replay_receipt_ahead_unlocks_for_real_source_feed() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = ledger(dir.path());
+        let at = Instant::now();
+        source_range(&l, at, 0, 19);
+        let row = closed_row(&l, 0, 0, 2000);
+        let (entered, started) = std::sync::mpsc::channel();
+        let (result, done) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                entered.send(()).unwrap();
+                let append = l.append_closed_until(&row, Instant::now() + Duration::from_secs(2));
+                result.send(append).unwrap();
+            });
+            started.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(matches!(done.recv_timeout(Duration::from_millis(15)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            assert!(l.state.lock().unwrap().closed.is_empty());
+            source_range(&l, at, 20, 20);
+            assert_eq!(done.recv_timeout(Duration::from_secs(1)).unwrap(), Ok(()));
+        });
+        assert!(l.healthy());
+    }
+
+    #[test]
+    fn ui_w19_replay_future_drift_eviction_and_segment_gap_fail_without_advancing() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = ledger(dir.path());
+        let at = Instant::now();
+        source_range(&l, at, 0, 20);
+        let drift = closed_row(&l, 0, 0, 2151);
+        assert!(l.append_closed(&drift).is_err());
+        let early = closed_row(&l, 0, 0, 2100);
+        assert_eq!(l.append_closed_until(&early, Instant::now()).unwrap_err(),
+            "Timed out verifying replay segment source");
+        { let s = l.state.lock().unwrap(); assert_eq!((s.next_seq, s.pts_origin), (0, None)); }
+        closed(&l, 0, 0, 2000);
+        source_range(&l, at, 21, 40);
+        assert!(l.append_closed(&closed_row(&l, 1, 2051, 4000)).is_err());
+        closed(&l, 1, 2050, 4000);
+        source_range(&l, at, 41, 405);
+        assert!(l.append_closed(&closed_row(&l, 2, 4000, 6000)).is_err());
+        let s = l.state.lock().unwrap();
+        assert_eq!((s.next_seq, s.last_end), (2, Some(4000)));
+        assert!(s.accepted_source_ms.front().copied().unwrap() > 4000);
+        assert!(s.accepted_source_ms.len() <= MAX_SOURCE_SAMPLES);
+    }
+
+    #[test]
+    fn ui_w19_replay_no_cross_instance_or_coverage_over_a_real_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = ledger(dir.path());
+        let other = tempfile::tempdir().unwrap();
+        let b = ReplayLedger::new(other.path().to_owned(), "ring_778_".into());
+        let at = Instant::now();
+        source_range(&a, at, 0, 20);
+        let row = closed_row(&a, 0, 0, 2000);
+        assert_eq!(b.append_closed(&row).unwrap_err(), "Foreign replay segment");
+        let own = closed_row(&b, 0, 0, 2000);
+        assert!(b.append_closed_until(&own, Instant::now()).is_err());
+        assert!(b.state.lock().unwrap().accepted_source_ms.is_empty());
+        assert!(a.note_source_frame(at + Duration::from_millis(2151), 2_152_000_000).is_err());
+        assert!(a.append_closed(&row).is_err());
+        assert!(!a.healthy());
+    }
+
+    #[test]
+    fn ui_w19_replay_early_wait_wakes_on_stop_or_end() {
+        for stop in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let l = ledger(dir.path());
+            let at = Instant::now();
+            source_range(&l, at, 0, 19);
+            let row = closed_row(&l, 0, 0, 2000);
+            let (entered, started) = std::sync::mpsc::channel();
+            let (result, done) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    entered.send(()).unwrap();
+                    result.send(l.append_closed_until(&row, Instant::now() + Duration::from_secs(2))).unwrap();
+                });
+                started.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert!(matches!(done.recv_timeout(Duration::from_millis(15)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+                if stop { l.stop_source(); } else { l.finish(); }
+                assert_eq!(done.recv_timeout(Duration::from_secs(1)).unwrap().unwrap_err(),
+                    if stop { REPLAY_SOURCE_STOPPED } else { "Replay source ended before segment verification" });
+            });
+            assert!(l.state.lock().unwrap().closed.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ui_w19_replay_grant_revocation_retires_bound_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = ledger(dir.path());
+        let at = Instant::now();
+        let grant = CaptureGrant::new(scope(2, 3, 4, "DSI-1"), at);
+        let old = grant.clone();
+        grant.bind_replay_source(&l).unwrap();
+        source_range(&l, at, 0, 19);
+        old.revoke();
+        assert!(!grant.valid());
+        assert!(l.admit_at(30, at + Duration::from_millis(1900)).is_err());
+        let row = closed_row(&l, 0, 0, 2000);
+        assert_eq!(l.append_closed_until(&row, Instant::now()).unwrap_err(), REPLAY_SOURCE_STOPPED);
+        // Production drains the private receipt pipe after revocation, but
+        // neither a trailing row nor a late feed report can advance the cut.
         l.append_closed(&row).unwrap();
+        l.note_source_frame(at + Duration::from_millis(2000), 2_001_000_000).unwrap();
+        let state = l.state.lock().unwrap();
+        assert!(state.source_stopped && state.closed.is_empty() && state.error.is_none());
+        assert_eq!((state.next_seq, state.latest_ms), (0, 1900));
+    }
+
+    #[test]
+    fn ui_w19_replay_exact_dual_thirty_second_pins_use_delayed_real_source_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = ledger(dir.path());
+        let at = Instant::now();
+        source_range(&l, at, 0, 351);
+        for seq in 0..17 { closed(&l, seq, seq * 2000, (seq + 1) * 2000); }
+        let a = l.admit_at(30, at + Duration::from_millis(35100)).unwrap();
+        source_range(&l, at, 352, 371);
+        let b = l.admit_at(30, at + Duration::from_millis(37100)).unwrap();
+        assert_eq!((a.begin, a.end, b.begin, b.end), (5100, 35100, 7100, 37100));
+        assert_eq!(l.state.lock().unwrap().readers, 2);
+        closed(&l, 17, 34000, 36000);
+        let a_sections = a.wait_closed().unwrap();
+        assert_eq!((a_sections[0].seq, a_sections.last().unwrap().seq), (2, 17));
+        source_range(&l, at, 372, 383);
+        closed(&l, 18, 36000, 38000);
+        let b_sections = b.wait_closed().unwrap();
+        assert_eq!((b_sections[0].seq, b_sections.last().unwrap().seq), (3, 18));
+        drop(a);
+        drop(b);
+        assert_eq!(l.state.lock().unwrap().readers, 0);
+        assert!(l.healthy());
     }
     #[test]
     fn ui_w10_rolling_two_admissions_freeze_distinct_cutoffs_without_sealing(){
