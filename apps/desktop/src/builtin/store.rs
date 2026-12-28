@@ -295,8 +295,12 @@ pub struct Store {
     /// Discovery Queue walkthrough state.
     discovery: Option<Result<Vec<AppId>, String>>,
     discovery_skip: Option<(Arc<()>, std::time::Instant)>,
-    discovery_bp_pending: Option<(usize, usize)>,
-    discovery_bp_ready: Option<(usize, usize)>,
+    discovery_bp_visit: Option<u64>,
+    discovery_bp_instance: u64,
+    discovery_bp_lease: u64,
+    discovery_bp_spent: Option<discovery::BpDiscoveryCard>,
+    discovery_bp_pending: Option<discovery::BpDiscoveryCard>,
+    discovery_bp_ready: Option<discovery::BpDiscoveryCard>,
     discovery_wait: bool,
     discovery_late: bool,
     discovery_asked: Option<std::time::Instant>,
@@ -396,6 +400,10 @@ impl Store {
             points: Default::default(),
             discovery: None,
             discovery_skip: None,
+            discovery_bp_visit: None,
+            discovery_bp_instance: 0,
+            discovery_bp_lease: 0,
+            discovery_bp_spent: None,
             discovery_bp_pending: None,
             discovery_bp_ready: None,
             discovery_wait: false,
@@ -1299,7 +1307,7 @@ impl Extension for Store {
                 self.discovery_late = false;
                 self.discovery_asked = None;
                 // Page content, background, navigation and copied URL share these indices.
-                self.discovery = Some(r.clone().map(discovery::sanitize_queue));
+                self.replace_discovery_queue(Some(r.clone()));
                 self.egui.request_repaint();
             }
         }
@@ -1336,10 +1344,8 @@ impl Extension for Store {
             self.reset_locale_cache();
             // A new account: its own picks and discovery queue.
             self.reset_personal_scope(None);
-            self.discovery = None;
-            self.discovery_skip = None;
-            self.discovery_bp_pending = None;
-            self.discovery_bp_ready = None;
+            self.replace_discovery_queue(None);
+            self.discovery_bp_visit = None;
             self.discovery_wait = false;
             self.discovery_late = false;
             self.discovery_asked = None;
@@ -3725,8 +3731,8 @@ mod tests {
         store.frames = 100;
         store.drawn_frame = 0;
 
-        // Frame 1: Big Picture opens DiscoveryQueue(0), polling advance then requesting state.
-        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, 0)), None);
+        // Frame 1: native arrival establishes a visit before requesting state.
+        assert!(store.bp_discovery_enter_visit(10));
         assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
         assert!(store.discovery_wait && store.discovery_asked.is_some());
         assert!(matches!(
@@ -3739,7 +3745,7 @@ mod tests {
         // Frames 2..=10: registry ticks must not cancel the in-flight discovery queue request
         // or cause duplicate LoadDiscoveryQueue commands.
         for _ in 0..9 {
-            assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, 0)), None);
+            assert!(!store.bp_discovery_enter_visit(10));
             assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
             assert!(store.discovery_wait && store.discovery_asked.is_some());
             assert!(rx.try_recv().is_err());
@@ -3755,14 +3761,15 @@ mod tests {
         );
 
         // Advance from pos 0 to pos 1 and survive multiple Big Picture ticks before confirmation.
-        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, 0, 570)), None);
+        let card = store.bp_discovery_card(0).expect("loaded first card");
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, card)), None);
         assert!(store.bp_discovery_advancing());
         let skip_req = match rx.try_recv() {
             Ok(client::Command::SkipDiscoveryQueueItem { app_id: 570, owner: 7, request }) => request,
             _ => panic!("expected SkipDiscoveryQueueItem"),
         };
         for _ in 0..5 {
-            assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, 0)), None);
+            assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, card)), None);
             assert_eq!(
                 with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)),
                 Some(Ok(vec![570, 730]))
@@ -3774,8 +3781,10 @@ mod tests {
 
         let req_arc = skip_req.upgrade().expect("in-flight skip request must stay alive");
         run_event(&mut store, &state, &client::Event::DiscoverySkipped { request: req_arc, confirmed: true });
+        assert!(store.bp_discovery_advancing());
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, card)), Some(1));
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, card)), None);
         assert!(!store.bp_discovery_advancing());
-        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, 0)), Some(1));
 
         // Explicit cancel clears wait/asked/late flags immediately as well as skip flags.
         with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, true));
@@ -3783,6 +3792,137 @@ mod tests {
         store.discovery_late = true;
         store.bp_discovery_cancel();
         assert!(!store.discovery_wait && store.discovery_asked.is_none() && !store.discovery_late);
+        assert!(!store.bp_discovery_advancing());
+    }
+
+    fn w42_live_discovery_fixture() -> client::State {
+        let mut state = client::State::default();
+        state.country = "us".into();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state
+    }
+
+    // Inspect the private channel, not an actor/service or a user's queue.
+    fn w42_discovery_skip_request(
+        store: &mut Store,
+        state: &client::State,
+        tx: &tokio::sync::mpsc::UnboundedSender<client::Command>,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<client::Command>,
+        card: super::discovery::BpDiscoveryCard,
+    ) -> std::sync::Arc<()> {
+        assert_eq!(with_ctx(state, tx, |ctx| store.bp_discovery_advance(ctx, card)), None);
+        match rx.try_recv() {
+            Ok(client::Command::SkipDiscoveryQueueItem { app_id: 91, owner: 7, request }) => {
+                request.upgrade().expect("live fixture request")
+            }
+            other => panic!("expected an exact fixture step, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn w42_discovery_child_and_same_frame_return_revoke_ready_and_pending() {
+        let (_rt, mut store) = offline_store();
+        let state = w42_live_discovery_fixture();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        store.replace_discovery_queue(Some(Ok(vec![91, 92])));
+        assert!(store.bp_discovery_enter_visit(20));
+        let first = store.bp_discovery_card(0).unwrap();
+        let request = w42_discovery_skip_request(&mut store, &state, &tx, &mut rx, first);
+        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request, confirmed: true });
+        assert!(store.bp_discovery_advancing());
+
+        // The details opening revokes before the end-of-draw poll, in the
+        // same render frame. B returns to the original identity, not its lease.
+        store.bp_discovery_cancel();
+        assert!(store.bp_discovery_enter_visit(22));
+        let returned = store.bp_discovery_card(0).unwrap();
+        assert_ne!(first, returned);
+        assert_eq!(first.focus_id("details"), returned.focus_id("details"));
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, returned)), None);
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, first)), None);
+        assert!(rx.try_recv().is_err());
+
+        // Route re-entry alone also fences an old actor receipt when B and
+        // another transition occur without missing a render frame.
+        let request = w42_discovery_skip_request(&mut store, &state, &tx, &mut rx, returned);
+        assert!(store.bp_discovery_enter_visit(24));
+        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request, confirmed: true });
+        let reopened = store.bp_discovery_card(0).unwrap();
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, reopened)), None);
+        assert!(!store.bp_discovery_advancing());
+    }
+
+    #[test]
+    fn w42_discovery_reload_same_app_position_has_a_fresh_one_shot_ticket() {
+        let (_rt, mut store) = offline_store();
+        let state = w42_live_discovery_fixture();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        store.replace_discovery_queue(Some(Ok(vec![91, 92])));
+        store.bp_discovery_enter_visit(20);
+        let before = store.bp_discovery_card(0).unwrap();
+        let old = w42_discovery_skip_request(&mut store, &state, &tx, &mut rx, before);
+        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request: old.clone(), confirmed: true });
+
+        with_ctx(&state, &tx, |ctx| store.bp_discovery_ask(ctx, true));
+        assert!(matches!(rx.try_recv(), Ok(client::Command::LoadDiscoveryQueue { rebuild: true, .. })));
+        assert!(store.bp_discovery_card(0).is_none());
+        run_event(&mut store, &state, &client::Event::DiscoveryQueue(Ok(vec![91, 92])));
+        let after = store.bp_discovery_card(0).unwrap();
+        assert_ne!(before, after);
+        assert_ne!(before.focus_id("details"), after.focus_id("details"));
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, before)), None);
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, after)), None);
+        assert!(rx.try_recv().is_err());
+
+        let request = w42_discovery_skip_request(&mut store, &state, &tx, &mut rx, after);
+        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request: old, confirmed: true });
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, after)), None);
+        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request: request.clone(), confirmed: true });
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, after)), None);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, after)), Some(1));
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, after)), None);
+        assert!(rx.try_recv().is_err());
+        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request, confirmed: true });
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, after)), None);
+    }
+
+    #[test]
+    fn w42_discovery_offline_and_missing_presentations_do_not_consume_ready_steps() {
+        let (_rt, mut store) = offline_store();
+        let mut state = w42_live_discovery_fixture();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        store.replace_discovery_queue(Some(Ok(vec![91, 92])));
+        store.bp_discovery_enter_visit(20);
+        let card = store.bp_discovery_card(0).unwrap();
+        let request = w42_discovery_skip_request(&mut store, &state, &tx, &mut rx, card);
+        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request, confirmed: true });
+        assert!(store.bp_discovery_advancing());
+
+        state.apply(&client::Event::Link(client::Link::Offline));
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, card)), None);
+        assert!(!store.bp_discovery_advancing());
+        state.apply(&client::Event::Link(client::Link::Online));
+        store.bp_discovery_enter_visit(20);
+        let reconnected = store.bp_discovery_card(0).unwrap();
+        assert_ne!(card, reconnected);
+        assert_eq!(card.focus_id("details"), reconnected.focus_id("details"));
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, reconnected)), None);
+        let card = reconnected;
+
+        let request = w42_discovery_skip_request(&mut store, &state, &tx, &mut rx, card);
+        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request, confirmed: true });
+        // Simulate another Store screen keeping the shared witness fresh,
+        // without any actual native Discovery presentation in the gap.
+        store.frames += 2;
+        store.drawn_frame = store.frames;
+        assert!(!store.bp_discovery_enter_visit(20));
+        let after_gap = store.bp_discovery_card(0).unwrap();
+        assert_ne!(card, after_gap);
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, card)), None);
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, after_gap)), None);
+        assert!(rx.try_recv().is_err());
         assert!(!store.bp_discovery_advancing());
     }
 
@@ -3962,11 +4102,16 @@ mod tests {
         assert!(with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_is_followed(ctx, 1145360)));
 
         // Ignoring in demo mode marks ignored and advances immediately to pos + 1.
-        let (next, actions) = with_ctx_actions(&demo_state, &tx, |ctx| store.bp_discovery_ignore_and_advance(ctx, 0, 1145360));
+        assert!(store.bp_discovery_enter_visit(1));
+        with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_state(ctx));
+        let demo_card = store.bp_discovery_card(0).expect("loaded demo card");
+        let (next, actions) = with_ctx_actions(&demo_state, &tx, |ctx| store.bp_discovery_ignore_and_advance(ctx, demo_card));
         assert_eq!(next, Some(1));
         assert!(matches!(actions.as_slice(), [extensions::Action::Toast(msg)] if msg == i18n::t!("Not interested")));
         assert!(with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_is_ignored(ctx, 1145360)));
-        let (next, actions) = with_ctx_actions(&demo_state, &tx, |ctx| store.bp_discovery_ignore_and_advance(ctx, 0, 1145360));
+        assert!(store.bp_discovery_enter_visit(2)); // deliberate return to the card
+        let demo_card = store.bp_discovery_card(0).unwrap();
+        let (next, actions) = with_ctx_actions(&demo_state, &tx, |ctx| store.bp_discovery_ignore_and_advance(ctx, demo_card));
         assert_eq!(next, None);
         assert!(matches!(actions.as_slice(), [extensions::Action::Toast(msg)] if msg == i18n::t!("Interested again")));
         assert!(!with_ctx(&demo_state, &tx, |ctx| store.bp_discovery_is_ignored(ctx, 1145360)));
@@ -3990,8 +4135,11 @@ mod tests {
             Ok(client::Command::FollowApp { app_id: 413150, follow: true })
         ));
 
+        online_store.replace_discovery_queue(Some(Ok(vec![11, 12, 413150])));
+        assert!(online_store.bp_discovery_enter_visit(1));
+        let online_card = online_store.bp_discovery_card(2).expect("loaded fixture card");
         let (pending, actions) = with_ctx_actions(&online_state, &tx, |ctx| {
-            online_store.bp_discovery_ignore_and_advance(ctx, 2, 413150)
+            online_store.bp_discovery_ignore_and_advance(ctx, online_card)
         });
         assert_eq!(pending, None);
         assert!(actions.is_empty());
@@ -4007,9 +4155,11 @@ mod tests {
 
         // Use a fresh queue so a pending skip cannot mask an unwanted second skip.
         online_store.bp_discovery_cancel();
+        assert!(online_store.bp_discovery_enter_visit(2));
+        let online_card = online_store.bp_discovery_card(2).expect("same card, new visit");
         online_state.ignored_apps.insert(413150);
         let (next, actions) = with_ctx_actions(&online_state, &tx, |ctx| {
-            online_store.bp_discovery_ignore_and_advance(ctx, 2, 413150)
+            online_store.bp_discovery_ignore_and_advance(ctx, online_card)
         });
         assert_eq!(next, None);
         assert!(actions.is_empty());
@@ -4019,7 +4169,7 @@ mod tests {
         // An offline preference request fails before a queue step exists.
         online_state.apply(&client::Event::Link(client::Link::Offline));
         let (next, actions) = with_ctx_actions(&online_state, &tx, |ctx| {
-            online_store.bp_discovery_ignore_and_advance(ctx, 2, 413150)
+            online_store.bp_discovery_ignore_and_advance(ctx, online_card)
         });
         assert_eq!(next, None);
         assert!(matches!(actions.as_slice(), [extensions::Action::Toast(msg)] if msg == i18n::t!("You're offline")));
@@ -4031,7 +4181,7 @@ mod tests {
         online_state.apply(&client::Event::Link(client::Link::Online));
         online_state.ignored_apps.remove(&413150);
         let (next, actions) = with_ctx_actions(&online_state, &tx, |ctx| {
-            online_store.bp_discovery_ignore_and_advance(ctx, 2, 413150)
+            online_store.bp_discovery_ignore_and_advance(ctx, online_card)
         });
         assert_eq!(next, None);
         assert!(actions.is_empty());
@@ -4048,7 +4198,7 @@ mod tests {
         let stale = client::Event::DiscoverySkipped { request: std::sync::Arc::new(()), confirmed: true };
         assert!(run_event(&mut online_store, &online_state, &stale).is_empty());
         assert!(online_store.bp_discovery_advancing());
-        assert_eq!(with_ctx(&online_state, &tx, |ctx| online_store.bp_discovery_poll_advance(ctx, 2)), None);
+        assert_eq!(with_ctx(&online_state, &tx, |ctx| online_store.bp_discovery_poll_advance(ctx, online_card)), None);
 
         let rejected = client::Event::DiscoverySkipped { request: request.clone(), confirmed: false };
         let actions = run_event(&mut online_store, &online_state, &rejected);
@@ -4056,7 +4206,7 @@ mod tests {
         let late = client::Event::DiscoverySkipped { request, confirmed: true };
         assert!(run_event(&mut online_store, &online_state, &late).is_empty());
         assert!(!online_store.bp_discovery_advancing());
-        assert_eq!(with_ctx(&online_state, &tx, |ctx| online_store.bp_discovery_poll_advance(ctx, 2)), None);
+        assert_eq!(with_ctx(&online_state, &tx, |ctx| online_store.bp_discovery_poll_advance(ctx, online_card)), None);
         assert!(rx.try_recv().is_err());
     }
 }
