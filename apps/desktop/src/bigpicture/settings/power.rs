@@ -527,14 +527,51 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
             ),
         ));
     }
-    for (saver, blank) in [
-        (t!("Screen saver on AC"), t!("Blank screen on AC")),
-        (t!("Screen saver on battery"), t!("Blank screen on battery")),
+    // These are independent Aurora slideshow preferences, not display
+    // blanking, brightness, logind or sleep requests. Both controls use
+    // the same confirmed snapshot and one authoritative input edge.
+    let saver_snapshot = if f.app.demo {
+        display_ergonomics::saver::Snapshot::demo()
+    } else {
+        display_ergonomics::saver::snapshot(ctx)
+    };
+    let wake = prefs.wake;
+    for (on_ac, key, label, blank) in [
+        (true, "power-ac-saver", t!("Screen saver on AC"), t!("Blank screen on AC")),
+        (false, "power-battery-saver", t!("Screen saver on battery"), t!("Blank screen on battery")),
     ] {
-        out.push(Row::Info {
-            label: saver.into(),
-            value: t!("Unavailable: no verified Wayland screen saver").into(),
-        });
+        let current = saver_snapshot.policy.map(|p| p.minutes(on_ac));
+        let value = current.map(format_saver_mins).unwrap_or_else(|| t!("Unknown").into());
+        let note = if saver_snapshot.saving { t!("Saving…") }
+            else if saver_snapshot.busy { t!("Loading…") }
+            else if saver_snapshot.failed { t!("Not confirmed") }
+            else { "" };
+        if let Some(mins) = current.filter(|_| !saver_snapshot.busy && !f.app.demo) {
+            out.push(choice(
+                key, label, note, value, mins == 0,
+                mins >= *display_ergonomics::saver::PRESETS.last().expect("nonempty presets"),
+                menu_step(
+                    display_ergonomics::saver::PRESETS.map(format_saver_mins),
+                    display_ergonomics::saver::PRESETS.iter().position(|&m| m == mins),
+                    move |bp, f, ctx, change| {
+                        if f.app.demo || f.app.exiting || ctx.current_pass_index() != 0
+                            || !super::super::handoff::focused(ctx)
+                            || bp.page_focus_epoch != visit || bp.page() != Page::Settings
+                            || bp.settings.section != super::POWER
+                            || super::system::current_wake_epoch() != wake
+                        { return; }
+                        let Some(next) = saver_choice(mins, change) else { return; };
+                        if next != mins && claim_power_edit_frame(ctx) {
+                            display_ergonomics::saver::update(ctx, saver_snapshot, on_ac, next);
+                        }
+                    },
+                ),
+            ));
+        } else {
+            // Keep the original control shape while the private preference
+            // is not yet known; never write against a speculative default.
+            out.push(choice(key, label, note, value, true, true, step_act(|_, _, _, _| {})));
+        }
         out.push(Row::Info {
             label: blank.into(),
             value: t!("Unavailable: no verified Wayland screen blanking").into(),
@@ -972,6 +1009,29 @@ mod w39_power_step_tests {
         *IdleTimer::Sleep.field(IdlePowerSource::Ac, &mut saved) = step_power_sleep_preset(ac, -1);
         assert_eq!(saved, PowerSleepPolicy { ac_sleep_mins: 15, ..original });
     }
+}
+
+fn format_saver_mins(mins: u16) -> String {
+    if mins == 0 { t!("Disabled").into() } else { t!("{mins} min", mins = mins) }
+}
+
+fn saver_choice(current: u16, change: ChoiceChange) -> Option<u16> {
+    let presets = &display_ergonomics::saver::PRESETS;
+    match change {
+        ChoiceChange::Step(delta) => Some(step_power_preset(presets, current, delta)),
+        ChoiceChange::Pick(i) => presets.get(i).copied(),
+    }
+}
+
+#[test]
+fn w49_saver_choice_uses_the_displayed_preset_and_never_reinterprets_a_stale_pick() {
+    assert_eq!(saver_choice(0, ChoiceChange::Pick(1)), Some(5));
+    assert_eq!(saver_choice(5, ChoiceChange::Step(-1)), Some(0));
+    assert_eq!(saver_choice(12, ChoiceChange::Step(1)), Some(15));
+    assert_eq!(saver_choice(60, ChoiceChange::Step(1)), Some(60));
+    assert_eq!(saver_choice(60, ChoiceChange::Step(2)), Some(0));
+    assert_eq!(saver_choice(5, ChoiceChange::Pick(99)), None);
+    assert_eq!(format_saver_mins(0), t!("Disabled"));
 }
 
 pub(super) fn format_power_sleep_mins(mins: u16, is_dim: bool) -> String {

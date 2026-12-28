@@ -3149,7 +3149,7 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
         ry += nav_step;
     }
 
-    // Points Shop external shortcut
+    // Points Shop: native read-only catalog or explicit legacy external shortcut
     ry += 8.0 * s;
     let ps_r = Rect::from_min_size(pos2(left, ry), vec2(rail_w, nav_h));
     let ps_hit = bp.focus.item(&rail_ui, Id::unique("bp-pedit-points"), ps_r, rail_clip, Place::Bar);
@@ -3166,7 +3166,7 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
             }
             p.text(pos2(ps_r.left() + 22.0 * s, ps_r.center().y), Align2::CENTER_CENTER, icons::STOREFRONT, w::font(18.0 * s), ic);
             paint::line(p, pos2(ps_r.left() + 42.0 * s, ps_r.center().y), Align2::LEFT_CENTER, t!("Points Shop"), w::font_semibold(16.5 * s), tc, rail_w - 72.0 * s);
-            p.text(pos2(ps_r.right() - 14.0 * s, ps_r.center().y), Align2::RIGHT_CENTER, icons::EXTERNAL, w::font(14.0 * s), ext);
+            p.text(pos2(ps_r.right() - 14.0 * s, ps_r.center().y), Align2::RIGHT_CENTER, icons::CARET_RIGHT, w::font(14.0 * s), ext);
         } else {
             p.rect_filled(ps_r, paint::radius(9.0 * s), w::mix(Color32::TRANSPARENT, Color32::from_white_alpha(20), ps_hit.glow));
             p.text(pos2(ps_r.left() + 22.0 * s, ps_r.center().y), Align2::CENTER_CENTER, icons::STOREFRONT, w::font(18.0 * s), f.t.accent);
@@ -3183,7 +3183,27 @@ pub(super) fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame) -> f32 
         rail_focused = Some(ps_r);
     }
     if ps_hit.activated {
-        open_profile_link(ui.ctx(), f.actions, "https://store.steampowered.com/points/shop");
+        if steam_skin {
+            let pointer=ps_hit.response.as_ref().is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
+            if ps_r.is_positive() && rail_clip.contains_rect(ps_r) && (pointer||!bp.focus.moved)
+                && bp.focus.last_dir.is_none() && super::handoff::focused(ui.ctx())
+                && !f.app.exiting && !f.app.demo && !bp.in_game()
+                && f.app.state.phase==client::state::Phase::LoggedIn
+                && f.app.state.steam_id!=0 && f.app.state.launch_epoch!=0
+            {
+                // open_page is the real Store Family PIN gate; it retains
+                // this exact profile rail focus on the native stack.
+                bp.open(Page::Embedded("store".into(),Some("points".into())),f.now);
+                if matches!(bp.page(),Page::Embedded(ref name,ref arg) if name=="store"&&arg.as_deref()==Some("points")) {
+                    // The entry frame has no prior points input. Publish
+                    // only its cleared scope, not the profile's A edge.
+                    crate::builtin::store::Store::route_native_points_input(ui.ctx(),f.app.state.steam_id,
+                        f.app.state.launch_epoch,bp.page_focus_epoch,true,false,&mut Vec::new());
+                }
+            }
+        } else {
+            open_profile_link(ui.ctx(), f.actions, "https://store.steampowered.com/points/shop");
+        }
     }
     ry += nav_step;
 

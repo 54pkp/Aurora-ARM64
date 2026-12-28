@@ -23,7 +23,15 @@ pub mod class {
     pub const STARTUP_MOVIE: u32 = 17;
 }
 
-/// One item you can get with points.
+/// Public catalog identity, not an ownership, price, or redemption receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RewardKey {
+    pub defid: u64,
+    pub app_id: AppId,
+    pub class: u32,
+}
+
+/// One public catalog listing. No account ownership or redemption state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RewardItem {
     pub defid: u64,
@@ -33,11 +41,20 @@ pub struct RewardItem {
     pub class: u32,
     pub name: String,
     pub description: String,
-    /// Price in points.
-    pub cost: u64,
+    /// A present public quote; absence is never a zero-cost item.
+    pub cost: Option<u64>,
     /// Its picture (empty if Steam has none).
     pub image: String,
+    /// Verified relative media metadata, mapped only to the fixed Steam CDN.
+    pub movie_webm: String,
+    pub movie_mp4: String,
     pub animated: bool,
+}
+
+impl RewardItem {
+    pub fn key(&self) -> Option<RewardKey> {
+        (self.defid!=0).then_some(RewardKey{defid:self.defid,app_id:self.app_id,class:self.class})
+    }
 }
 
 /// One page of the catalog.
@@ -122,6 +139,10 @@ struct RawData {
     item_description: Option<String>,
     item_image_large: Option<String>,
     item_image_small: Option<String>,
+    item_movie_webm: Option<String>,
+    item_movie_mp4: Option<String>,
+    item_movie_webm_small: Option<String>,
+    item_movie_mp4_small: Option<String>,
     animated: Option<bool>,
 }
 
@@ -168,12 +189,23 @@ fn first_non_empty(candidates: &[Option<&str>]) -> String {
     candidates.iter().copied().flatten().map(str::trim).find(|s| !s.is_empty()).unwrap_or_default().to_owned()
 }
 
-fn sanitize_reward_image(appid: AppId, file: &str) -> String {
-    let cleaned = file.trim().trim_start_matches('/');
-    if appid == 0 || cleaned.is_empty() || cleaned.contains("..") || cleaned.chars().any(|c| c.is_control()) {
-        return String::new();
+fn reward_media(appid: AppId, candidates: &[Option<&str>], extensions: &[&str]) -> String {
+    if appid==0 { return String::new(); }
+    for file in candidates.iter().copied().flatten() {
+        let file=file.trim();
+        // Wire fields are relative item paths, never full URLs, query strings,
+        // percent-encoded traversal, or arbitrary local paths.
+        if file.is_empty() || file.len()>1024 || file.split('/').any(|part|
+            part.is_empty() || part=="." || part==".." ||
+            !part.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'_'|b'-'|b'~'|b'+')))
+        {continue;}
+        let Some((_,ext))=file.rsplit_once('.') else{continue;};
+        if !extensions.iter().any(|e|ext.eq_ignore_ascii_case(e)){continue;}
+        if let Some(url)=crate::html::valid_http_url(&format!("{IMAGES}/{appid}/{file}")){
+            return url;
+        }
     }
-    crate::html::valid_http_url(&format!("{IMAGES}/{appid}/{cleaned}")).unwrap_or_default()
+    String::new()
 }
 
 fn page(r: RawResponse) -> RewardPage {
@@ -187,15 +219,20 @@ fn page(r: RawResponse) -> RewardPage {
             }
             let cost = d.point_cost?;
             let data = d.community_item_data.unwrap_or_default();
-            let file = first_non_empty(&[data.item_image_large.as_deref(), data.item_image_small.as_deref()]);
+            let image=reward_media(d.appid,&[data.item_image_large.as_deref(),data.item_image_small.as_deref()],
+                &["jpg","jpeg","png","webp","gif","apng"]);
+            let movie_webm=reward_media(d.appid,&[data.item_movie_webm.as_deref(),data.item_movie_webm_small.as_deref()],&["webm"]);
+            let movie_mp4=reward_media(d.appid,&[data.item_movie_mp4.as_deref(),data.item_movie_mp4_small.as_deref()],&["mp4"]);
             Some(RewardItem {
                 defid: d.defid,
                 app_id: d.appid,
                 class: d.community_item_class,
                 name: first_non_empty(&[data.item_title.as_deref(), data.item_name.as_deref(), d.name.as_deref()]),
                 description: data.item_description.as_deref().unwrap_or_default().trim().to_owned(),
-                cost,
-                image: sanitize_reward_image(d.appid, &file),
+                cost: Some(cost),
+                image,
+                movie_webm,
+                movie_mp4,
                 animated: data.animated.unwrap_or(false),
             })
         })
@@ -219,7 +256,7 @@ mod tests {
         assert_eq!(p.total, 158149);
         assert_eq!(p.next.as_deref(), Some("AoJ4"));
         let i = &p.items[0];
-        assert_eq!((i.app_id, i.class, i.cost, i.name.as_str()), (2986370, class::BACKGROUND, 500, "Golden Hour"));
+        assert_eq!((i.app_id, i.class, i.cost, i.name.as_str()), (2986370, class::BACKGROUND, Some(500), "Golden Hour"));
         assert!(i.image.ends_with("/2986370/62e7.jpg"));
     }
 
@@ -236,9 +273,9 @@ mod tests {
         let raw: Raw = serde_json::from_str(json).unwrap();
         let p = page(raw.response);
         assert_eq!((p.total, p.next.as_deref(), p.items.len()), (5, Some("c2"), 2));
-        assert_eq!((p.items[0].defid, p.items[0].cost, p.items[0].name.as_str(), p.items[0].description.as_str()), (1, 0, "Free Frame", "Nice"));
+        assert_eq!((p.items[0].defid, p.items[0].cost, p.items[0].name.as_str(), p.items[0].description.as_str()), (1, Some(0), "Free Frame", "Nice"));
         assert!(p.items[0].image.ends_with("/440/s.png") && !p.items[0].animated);
-        assert_eq!((p.items[1].defid, p.items[1].cost, p.items[1].name.as_str(), p.items[1].image.as_str()), (2, 2000, "Bundle Name", ""));
+        assert_eq!((p.items[1].defid, p.items[1].cost, p.items[1].name.as_str(), p.items[1].image.as_str()), (2, Some(2000), "Bundle Name", ""));
     }
 
     #[test]
@@ -255,6 +292,28 @@ mod tests {
     }
 
     #[test]
+    fn w49_reward_media_definition_identity_and_unknown_quote_are_distinct() {
+        let json=r#"{"response":{"definitions":[
+            {"appid":440,"defid":31,"community_item_class":17,"point_cost":"0","community_item_data":{"item_title":"Clip A","item_movie_webm":"../bad.webm","item_movie_webm_small":"a.webm","item_movie_mp4":"a.mp4","item_image_large":"poster.png"}},
+            {"appid":440,"defid":32,"community_item_class":17,"point_cost":"200","community_item_data":{"item_title":"Clip B","item_movie_webm":"%2e%2e/b.webm","item_movie_mp4":"https://bad.example/b.mp4"}},
+            {"appid":0,"defid":33,"community_item_class":17,"point_cost":"100","community_item_data":{"item_title":"Global","item_movie_webm":"c.webm"}},
+            {"appid":440,"defid":34,"community_item_class":17,"community_item_data":{"item_title":"Unknown quote"}}
+        ]}}"#;
+        let words=page(serde_json::from_str::<Raw>(json).unwrap().response).items;
+        assert_eq!(words.len(),3); // preserve unknown/invalid quote omission
+        assert_eq!((words[0].cost,words[1].cost),(Some(0),Some(200)));
+        assert_ne!(words[0].key(),words[1].key());
+        assert!(words[0].image.ends_with("/440/poster.png"));
+        assert!(words[0].movie_webm.ends_with("/440/a.webm"));
+        assert!(words[0].movie_mp4.ends_with("/440/a.mp4"));
+        assert!(words[1].movie_webm.is_empty()&&words[1].movie_mp4.is_empty());
+        assert_eq!(words[2].key().unwrap().app_id,0);
+        assert!(words[2].movie_webm.is_empty());
+        assert_eq!(RewardItem::default().cost,None);
+        assert!(RewardItem::default().key().is_none());
+    }
+
+    #[test]
     fn reward_page_handles_numeric_cost_string_total_blank_cursor_and_bad_image_paths() {
         let json = r#"{"response":{"definitions":[
             {"appid":"440","defid":"7","community_item_class":"3","point_cost":250,"community_item_data":{"item_title":"Numeric","item_image_large":"../escape.png"}}
@@ -264,7 +323,7 @@ mod tests {
         assert_eq!(p.total, 99);
         assert_eq!(p.next, None);
         assert_eq!(p.items.len(), 1);
-        assert_eq!(p.items[0].cost, 250);
+        assert_eq!(p.items[0].cost, Some(250));
         assert_eq!(p.items[0].image, "");
     }
 }

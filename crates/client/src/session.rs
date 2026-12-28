@@ -1077,6 +1077,7 @@ mod inventory_scope;
 mod review_scope;
 mod friend_join;
 mod wishlist_sync;
+mod library;
 use wishlist_sync::Action as WishAction;
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -6209,6 +6210,7 @@ struct Online {
     cache_dirty: bool,
     cache_refresh: offline::CacheRefresh,
     catalog_worker: CatalogWorker,
+    store_os: library::StoreOsLane,
     catalog_retry: CatalogRetryState,
     cache_gaps: std::sync::Arc<pics::Gaps>,
     cache_saved: std::time::Instant,
@@ -8649,6 +8651,7 @@ async fn online(
         cache_dirty: false,
         cache_refresh: offline::CacheRefresh::default(),
         catalog_worker: CatalogWorker::default(),
+        store_os: Default::default(),
         catalog_retry: CatalogRetryState::default(),
         cache_gaps: Default::default(),
         cache_saved: std::time::Instant::now(),
@@ -8664,6 +8667,7 @@ async fn online(
     let (dl_tx, mut dl_rx) = mpsc::unbounded_channel::<DownloadTerminal>();
     let (dlc_ready_tx, mut dlc_ready_rx) = mpsc::unbounded_channel::<crate::download::FrozenDlcReady>();
     let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<CatalogReceipt>();
+    let (store_os_tx, mut store_os_rx) = mpsc::unbounded_channel::<library::StoreOsReceipt>();
     let (catalog_retry_tx, mut catalog_retry_rx) = mpsc::unbounded_channel::<(SteamId, u64, CatalogKey)>();
     let (exit_tx, mut exit_rx) = mpsc::unbounded_channel::<(AppId, LaunchUpdate)>();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -10551,13 +10555,29 @@ async fn online(
                 Some(Command::LoadMarketHistory) => st.market_history(sink),
                 Some(Command::LoadProfileEdit { language }) => {
                     let conn = st.conn.clone();
+                    // Capture the real request authority, not the epoch
+                    // observed later when a consumer receives the result.
+                    let (owner, epoch) = (st.me, st.launch_epoch);
+                    let scoped = st.link == Link::Online && owner != 0 && epoch != 0
+                        && st.account != "demo" && conn.is_logged_on() && conn.steam_id() == owner;
                     // Only the latest requested snapshot may refresh the editors.
                     let read = st.profile_read.insert(login_events::LoginEvents::new(sink)).events.clone();
                     st.with_web(&read, move |web, sink| async move {
-                        let r = match web {
+                        let mut r = match web {
                             Ok(w) => crate::profile_edit::load(&w, &conn, &language).await,
                             Err(e) => Err(e),
                         };
+                        if let Ok(edit) = &mut r {
+                            let current = scoped && conn.is_logged_on() && conn.steam_id() == owner;
+                            if !current || edit.startup_movies_owner != owner {
+                                edit.startup_movies.clear();
+                                edit.startup_movies_owner = 0;
+                            }
+                            // Keep the originating epoch even when the owned
+                            // RPC failed; unknown is not a successful empty
+                            // list. An old transport reply remains old.
+                            edit.startup_movies_epoch = if scoped { epoch } else { 0 };
+                        }
                         sink(Event::ProfileEdit(r));
                     })
                 }
@@ -11544,6 +11564,21 @@ async fn online(
                     st.pump(sink,&dl_tx);
                 }
             }
+            Some(receipt) = store_os_rx.recv() => {
+                if st.cache_refresh.can_publish(st.link == Link::Online)
+                    && st.conn.is_logged_on() && !st.conn.is_closed() && st.conn.steam_id() == st.me
+                {
+                    let live = library::StoreOsScope {
+                        owner: st.me, generation: st.generation, epoch: st.launch_epoch,
+                        turn: st.catalog_retry.personal_turn,
+                    };
+                    if let Some(view) = st.store_os.accept(live, receipt, &st.apps) {
+                        // Same event as normal library refresh, without modifying either cache,
+                        // ownership, install authority, or the PICS checkpoint.
+                        sink(Event::Apps(view));
+                    }
+                }
+            }
             Some(receipt) = apps_rx.recv() => {
                 let license_turn = receipt.turn;
                 // The normal catalog receipt still owns the withdrawal
@@ -11612,6 +11647,10 @@ async fn online(
                 st.cache_gaps = std::sync::Arc::new(gaps);
                 st.apps = apps.iter().map(|a| (a.app_id, a.clone())).collect();
                 st.free_tools.accept_owned(st.me, &st.apps.keys().copied().collect());
+                let scope = library::StoreOsScope {
+                    owner: st.me, generation: st.generation, epoch: st.launch_epoch, turn: license_turn,
+                };
+                st.store_os.start(scope, st.conn.clone(), &apps, store_os_tx.clone());
                 sink(Event::Apps(apps));
                 st.language_licenses=None;
                 if let Some(apps) = personal_license_apps {
@@ -11663,6 +11702,7 @@ async fn online(
                 }
                 st.catalog_retry.pending_timer = None;
                 st.catalog_retry.last_attempt = Some(std::time::Instant::now());
+                st.retire_store_os(sink);
                 let turn = st.cache_refresh.begin(true);
                 st.catalog_retry.personal_turn = turn;
                 sink(Event::CurrentCatalogLicense(crate::CurrentCatalogLicense {
@@ -12675,6 +12715,7 @@ impl Online {
                 self.catalog_worker.cancel();
                 self.catalog_retry.reset_for_licenses(accepted.then(|| key.clone()));
                 self.catalog_retry.personal_packages = personal_packages;
+                self.retire_store_os(sink);
                 let turn = self.cache_refresh.begin(accepted);
                 self.catalog_retry.personal_turn = turn;
                 sink(Event::CurrentCatalogLicense(crate::CurrentCatalogLicense {
@@ -16307,12 +16348,19 @@ impl Online {
         }
     }
 
+    fn retire_store_os(&mut self, sink: &Sink) {
+        if let Some(base) = self.store_os.retire(&self.apps) {
+            sink(Event::Apps(base));
+        }
+    }
+
     fn set_link(&mut self, link: Link, sink: &Sink) {
         if self.link != link {
             if crate::LegacyLinkKind::of(self.link) != crate::LegacyLinkKind::of(link) {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.retire_store_os(sink);
                 self.discovery_reads.retire();
                 self.family_launch.retire();
                 self.family_launch = Default::default();

@@ -10021,6 +10021,75 @@ fn draw_independent_integrity(
     (y+10.0*s,focus_ids,false)
 }
 
+fn fallback_detail_family_wake(
+    live_page: bool,
+    clip: Rect,
+    painted: [Option<Rect>; 3],
+    observed_deadline: Option<std::time::Instant>,
+) -> Option<std::time::Instant> {
+    observed_deadline.filter(|_| {
+        live_page
+            && painted.into_iter().flatten()
+                .any(|row| row.intersect(clip).is_positive())
+    })
+}
+
+#[test]
+fn w49_fallback_detail_family_wake_uses_actual_clipped_evidence() {
+    let clip = Rect::from_min_max(pos2(0.0, 40.0), pos2(200.0, 160.0));
+    let edge = Rect::from_min_max(pos2(5.0, 160.0), pos2(80.0, 179.0));
+    let hidden = Rect::from_min_max(pos2(5.0, 0.0), pos2(80.0, 35.0));
+    let visible = Rect::from_min_max(pos2(5.0, 128.0), pos2(80.0, 181.0));
+    let deadline = std::time::Instant::now();
+    assert_eq!(fallback_detail_family_wake(true, clip, [Some(hidden), Some(edge), None], Some(deadline)), None);
+    assert_eq!(fallback_detail_family_wake(true, clip, [Some(hidden), Some(visible), None], Some(deadline)), Some(deadline));
+    assert_eq!(fallback_detail_family_wake(true, clip, [None, None, Some(visible)], Some(deadline)), Some(deadline));
+    assert_eq!(fallback_detail_family_wake(true, clip, [Some(visible), None, None], Some(deadline)), Some(deadline));
+    assert_eq!(fallback_detail_family_wake(true, clip, [None; 3], Some(deadline)), None);
+    assert_eq!(fallback_detail_family_wake(false, clip, [None, None, Some(visible)], Some(deadline)), None);
+    assert_eq!(fallback_detail_family_wake(true, clip, [None, None, Some(visible)], None), None);
+}
+
+#[test]
+fn w49_fallback_detail_family_wake_requires_current_owner_and_report() {
+    use client::{Event, Link, State};
+    use model::{Family, FamilyMember, FamilyPlayingMember, FamilyRole, FamilyRunningApp, FamilyStatus, SharedApp};
+    let id = 10;
+    let login = |steam_id| Event::LoggedIn { steam_id, account: "synthetic".into() };
+    let mut state = State::default();
+    state.apply(&login(7));
+    state.apply(&Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+    state.apply(&Event::Family { steam_id: 7, result: Ok(FamilyStatus {
+        role: FamilyRole::Adult,
+        family: Some(Family {
+            id: 1,
+            shared_available: true,
+            members: [7, 8].map(|steam_id| FamilyMember {
+                steam_id, role: FamilyRole::Adult, ..Default::default()
+            }).to_vec(),
+            shared: vec![SharedApp { app_id: id, owners: vec![8], ..Default::default() }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }) });
+    let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0));
+    let row = Rect::from_min_size(pos2(4.0, 4.0), vec2(80.0, 30.0));
+    let wake = |state: &State, app_id| fallback_detail_family_wake(
+        true, clip, [Some(row), None, None], super::identity::family_display_deadline(state, app_id),
+    );
+    assert!(wake(&state, id).is_none(), "no running observation");
+    state.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 1, apps: vec![
+        FamilyRunningApp { app_id: id, playing_members: vec![FamilyPlayingMember { member: 8, owner: 8 }] },
+    ] });
+    assert!(wake(&state, id).is_some());
+    assert!(super::identity::conflict_notice(&state, id).is_some_and(|notice| notice.blocked));
+    assert!(wake(&state, id + 1).is_none(), "different AppID");
+    state.apply(&Event::Link(Link::Offline));
+    assert!(wake(&state, id).is_none(), "offline");
+    state.apply(&login(9));
+    assert!(wake(&state, id).is_none(), "new login cannot rearm an old report");
+}
+
 fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     if bp.is_steam_skin() {
         let model = build_game_detail_model(bp, ui, f, id);
@@ -10360,6 +10429,14 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     }
 
     if !f.app.demo {
+        let live_page = bp.page() == Page::Game(id) && ui.is_visible() && !f.app.exiting;
+        // Use the same original, scoped dual-clock expiry as the signed
+        // projections below. Sample before painting so a deadline crossed
+        // during this frame still redraws once and redacts the old evidence.
+        let deadline = live_page
+            .then(|| super::identity::family_display_deadline(&f.app.state, id))
+            .flatten();
+        let mut painted = [None; 3];
         if let Some(badge) = super::identity::borrowed_badge(&f.app.state, id) {
             let pill_text = format!("{} {}", icons::USERS, badge.pill);
             let pill_fg = if badge.busy { f.t.away } else { f.t.accent };
@@ -10382,6 +10459,8 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
                 (right - detail_x).max(120.0 * s),
                 2,
             );
+            painted[0] = Some(pill_r);
+            painted[1] = Some(detail_r);
             y = pill_r.bottom().max(detail_r.bottom()) + 14.0 * s;
         }
         if let Some(conflict) = super::identity::conflict_notice(&f.app.state, id) {
@@ -10419,8 +10498,13 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
                 body_galley,
                 f.t.text,
             );
+            painted[2] = Some(card);
             y = card.bottom() + 18.0 * s;
         }
+        // Enqueue only a repaint, not a new Family request or a launch
+        // decision. The next paint reads current route and state again.
+        let wake = fallback_detail_family_wake(live_page, ui.clip_rect(), painted, deadline);
+        super::identity::request_family_display_at(ui.ctx(), wake);
     }
 
     if client::STANDALONE_ARM && !f.app.demo

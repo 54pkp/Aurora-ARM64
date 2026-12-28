@@ -8,6 +8,9 @@ use super::super::{self as host, Row};
 use super::ThemeIntent;
 use crate::bigpicture::steam_ui::settings_paint;
 
+#[path = "startup_movie_cards.rs"]
+mod startup_movie_cards;
+
 pub(super) const THEME_ENTRY: &str = "appearance-open-themes";
 pub(super) const THEME_CRUMB: &str = "subpage-breadcrumb";
 pub(super) const SKIN: &str = "appearance-interface-skin";
@@ -3694,6 +3697,42 @@ mod row_renderer {
                         if next_step.is_some() { picked_step = next_step; }
                     }
                     Row::Button { key, icon, label, danger, checked, act } => {
+                        // Repaint only the C06 semantic choice row: no second
+                        // hit target, no duplicate action, no separate scroll.
+                        if section == APPEARANCE
+                            && let Some(card) = super::startup_movie_cards::MovieCard::from_key(&key)
+                            && (steam_skin || !card.enabled())
+                        {
+                            let layout = super::startup_movie_cards::Layout::new(
+                                &q, width, control_scale, &label, card.note(),
+                                field_label_font.clone(), field_note_font.clone());
+                            let r = column.next(&mut y, layout.height, row_gap);
+                            let focused = if card.enabled() {
+                                let (id, hit, _) = register_row(bp, &child, &mut rendered_rows,
+                                    &mut first_row, &mut reveal, &key, r, &label);
+                                if let Some(response) = &hit.response {
+                                    response.widget_info(|| egui::WidgetInfo::selected(
+                                        egui::Role::RadioButton, child.is_enabled(), checked, &label));
+                                }
+                                dispatch_body(&child, &mut picked, f.actions, id, &hit, r, None,
+                                    !skin_overlay && child.is_enabled() && !child.ctx().will_discard(),
+                                    None, act);
+                                hit.focused
+                            } else {
+                                // Passive owned-but-unplayable inventory never
+                                // registers an activation, even outside Steam skin.
+                                q.rect_filled(r, paint::radius(2.0*control_scale),
+                                    Color32::from_rgb(35,38,46));
+                                false
+                            };
+                            let authenticated = !f.app.demo && !f.app.exiting &&
+                                f.app.state.phase == client::state::Phase::LoggedIn;
+                            let current = if authenticated {
+                                f.app.state.owned_startup_movies()
+                            } else { None };
+                            layout.paint(&child, &q, r, card, checked, focused, current);
+                            continue;
+                        }
                         if steam_skin && section == CONTROLLER && key == controller::ALIAS_FIELD
                             && let Some((text, editing, caret, selected_all)) = controller::alias_field_state(ui.ctx()) {
                             let h = (52.0 * control_scale).max(paint::MIN_HIT_TARGET_PX);
@@ -3864,6 +3903,9 @@ mod row_renderer {
                             Some((t!("Button layout"), t!("View")))
                         } else if controller_inventory {
                             gap18_inventory::action(&key, &label).or_else(|| controller_action_field(&key, &label, &act))
+                        } else if steam_skin && section == APPEARANCE
+                            && super::startup_movie_cards::preview_key(&key) {
+                            Some((label.as_str(), t!("Preview")))
                         } else if steam_skin && section == DISPLAY {
                             display_color_labels(&key, &label)
                         } else {

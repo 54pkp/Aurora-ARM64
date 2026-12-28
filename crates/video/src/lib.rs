@@ -25,6 +25,7 @@ pub use native_file::{LocalFile, LocalPlayback, LocalDecodedFrame, LOCAL_MAX_BYT
     LOCAL_MANAGED_MAX_FILE_BYTES, local_decode_available};
 
 mod engine;
+mod webm;
 #[cfg(not(windows))]
 mod ffdec;
 #[cfg(windows)]
@@ -58,12 +59,19 @@ pub enum Source {
     Hls(String),
     /// A plain MP4 file.
     Mp4(String),
+    /// Short official Steam CDN startup movie. Fails closed for unsupported inputs.
+    Webm(String),
 }
 
 impl Source {
+    /// Validate the public item identity before building a WebM source. Direct
+    /// construction is checked identically by the player before its first GET.
+    pub fn steam_webm(url: &str) -> Result<Self, &'static str> {
+        webm::source_url(url).map(|_| Source::Webm(url.to_owned()))
+    }
     pub fn url(&self) -> &str {
         match self {
-            Source::Hls(u) | Source::Mp4(u) => u,
+            Source::Hls(u) | Source::Mp4(u) | Source::Webm(u) => u,
         }
     }
 }
@@ -302,6 +310,7 @@ impl<T> Drop for CancelOnDrop<T> {
 
 /// A playing (or paused) video. Dropping it stops everything.
 pub struct Player {
+    webm: bool,
     sh: Arc<Shared>,
     download: Option<CancelOnDrop<()>>,
     tex: Option<egui::TextureHandle>,
@@ -354,7 +363,7 @@ impl Player {
     }
 
     fn from_shared(sh: Arc<Shared>, download: Option<CancelOnDrop<()>>) -> Self {
-        Self { sh, download, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0,
+        Self { webm: false, sh, download, tex: None, shown_epoch: u64::MAX, shown_pts: 0.0,
             local_sequence: 0, pos: 0.0, status: Status::Loading, ended_flag: false,
             fullscreen: false, ui: Default::default() }
     }
@@ -385,7 +394,13 @@ impl Player {
     pub fn new(rt: &tokio::runtime::Handle, ctx: &egui::Context, source: Source, opts: Options) -> Self {
         let sh = Self::new_shared(ctx, opts, None);
         let mut download_task = None;
-        if !supported() {
+        if let Source::Webm(raw) = source {
+            if let Err(e) = webm::source_url(&raw) { sh.fail(e); }
+            else { download_task = Some(CancelOnDrop(rt.spawn(webm::start(sh.clone(), raw)))); }
+            let mut player = Self::from_shared(sh, download_task);
+            player.webm = true;
+            return player;
+        } else if !supported() {
             sh.fail(i18n::t!("Trailers need FFmpeg. Install the ffmpeg package, then restart Aurora."));
         } else {
             if !Self::start_workers(&sh) {
@@ -564,6 +579,7 @@ impl Player {
 
     /// The current picture and its size in pixels.
     pub fn texture(&self) -> Option<(egui::TextureId, egui::Vec2)> {
+        if self.webm && (self.sh.stopped() || self.shown_epoch != self.sh.epoch()) { return None; }
         // A local seek, cancellation or revocation must never expose a texture
         // minted under the previous authorization/decode epoch.
         if let Some(control) = &self.sh.local {
@@ -596,6 +612,7 @@ impl Player {
     /// End of the downloaded stretch from the play position, in seconds.
     pub fn buffered(&self) -> f64 {
         let st = self.sh.lock();
+        if self.webm && st.ready && st.error.is_none() { return st.duration; }
         let Some(v) = st.video.clone() else { return 0.0 };
         if v.single {
             return if st.cache.contains_key(&v.segs[0].url) { st.duration } else { 0.0 };
@@ -1288,6 +1305,7 @@ async fn download(sh: Arc<Shared>, source: Source) {
 
 async fn load(http: &HttpClients, sh: &Arc<Shared>, source: &Source) -> Result<(), String> {
     let (video, audio, variants, variant) = match source {
+        Source::Webm(_) => return Err("WebM cannot be loaded as an MP4/HLS media plan".into()),
         Source::Mp4(url) => {
             let plan = Arc::new(Plan { init: None, segs: vec![Seg { url: url.clone(), start: 0.0, dur: 0.0 }], single: true });
             (plan.clone(), Some(plan), Vec::new(), 0)
