@@ -542,16 +542,50 @@ fn activate_real_calibration_row(
     let Row::Button { key, act, .. } = row else { panic!("expected a real Settings button") };
     let id = Id::unique(("bp-set-row", CONTROLLER, key.as_str()));
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
-    let mut picked = Some((act, next));
-    let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-        bp.focus.current = Some(id);
-        bp.focus.begin(ui, None, true); // actual Settings Focus treats raw A as confirmed
-        let rect = Rect::from_min_size(egui::pos2(320., 110.), vec2(480., 62.));
-        assert!(bp.focus.item(ui, id, rect, screen, crate::bigpicture::focus::Place::Bar).activated);
-        let (act, next) = picked.take().unwrap();
-        next(bp, act);
-    });
-    output.textures_delta.clear();
+    use super::super::dropdowns::{W21BodyActivation, W21BodyInput};
+
+    let rect = Rect::from_min_size(egui::pos2(320., 110.), vec2(480., 62.));
+    // Real Settings entry invalidates the old focus geometry. Paint the
+    // selected row without A first, then send a fresh edge in a later frame.
+    bp.focus.current = Some(id);
+    for confirm in [false, true] {
+        let mut confirmations = 0;
+        let mut visible_focus = false;
+        let mut output = ctx.run_ui(
+            RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+            |ui| {
+                if ui.ctx().will_discard() {
+                    return;
+                }
+                let clip = screen.intersect(ui.clip_rect());
+                let body = W21BodyInput {
+                    native: bp.is_steam_skin(),
+                    active: bp.page() == Page::Settings && bp.settings.section == CONTROLLER
+                        && ui.is_enabled() && ui.is_visible()
+                        && crate::bigpicture::handoff::focused(ui.ctx()),
+                    // The fixed fixture rect is settled; the saved bookmark
+                    // scroll/target are kept independently for Back checks.
+                    scrolling: false,
+                    direction: None,
+                    clip,
+                    reveal: std::cell::Cell::new(None),
+                };
+                bp.focus.begin(ui, None, confirm);
+                let hit = body.focus_item(&mut bp.focus, ui, id, rect, clip);
+                visible_focus |= body.native && body.active && hit.focused
+                    && body.visible(rect, None);
+                if matches!(body.activate(ui, id, &hit, rect, None), W21BodyActivation::Confirm) {
+                    confirmations += 1;
+                }
+                bp.focus.end(&[id], id);
+            },
+        );
+        output.textures_delta.clear();
+        assert!(visible_focus, "the actual Settings row must be fully visible and focused");
+        assert_eq!(confirmations, usize::from(confirm), "only a fresh A may activate the row");
+    }
+
+    next(bp, act);
 }
 
 #[test]
