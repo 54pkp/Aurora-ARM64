@@ -2522,6 +2522,31 @@ mod w34_bt_row_ticket_tests {
     }
 
     #[test]
+    fn w48_button_text_is_current_ticket_data_not_a_name_parsed_as_status() {
+        let at = Instant::now();
+        let mut snap = sample(at);
+        snap.devices[0].name = "Long peer (Disconnect · 0%)".into();
+        snap.devices[0].battery_pct = Some(5);
+        let mac = snap.devices[0].mac.clone();
+        let ticket = BtRowTicket::capture(&snap, &mac, at).unwrap();
+        let mut bp = BigPicture::default();
+        bp.settings.bt_cache = Some((at, snap.clone()));
+        let shown = bluetooth_button_presentation(&bp, &ticket.key(), at).unwrap();
+        assert_eq!(shown.name, snap.devices[0].name);
+        assert_eq!(shown.action, format!("{} · {}", t!("Paired"), t!("Connect")));
+        assert_eq!(shown.battery, Some(5));
+        let forget = bt_forget_device(&snap, &mac, at).unwrap();
+        let shown = bluetooth_button_presentation(&bp, &forget.key(), at).unwrap();
+        assert_eq!(shown.action, t!("Forget"));
+        assert_eq!(shown.battery, None);
+        let next = at + Duration::from_millis(1);
+        snap.sampled_at = Some(next);
+        snap.witnesses[0].owner = ":1.9".into();
+        bp.settings.bt_cache = Some((next, snap));
+        assert!(bluetooth_button_presentation(&bp, &ticket.key(), next).is_none());
+    }
+
+    #[test]
     fn w48_pair_return_follows_original_object_not_same_mac_replacement() {
         let at = Instant::now();
         let mut first = sample(at);
@@ -3309,6 +3334,39 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     }
     publish_bluetooth_rows(bp, ctx, visit);
     out
+}
+
+// Structured paint fields are derived from the exact action ticket (including
+// publication and object witness), never parsed from a user-provided name.
+pub(super) struct BtButtonPresentation {
+    pub(super) name: String,
+    pub(super) action: String,
+    pub(super) battery: Option<u8>,
+}
+
+pub(super) fn bluetooth_button_presentation(bp: &BigPicture, key: &str, now: Instant)
+    -> Option<BtButtonPresentation>
+{
+    let (at, snap) = bp.settings.bt_cache.as_ref()?;
+    let forget = key.starts_with("bt-forget-");
+    if !forget && !key.starts_with("bt-dev-") { return None; }
+    let mut matches = snap.devices.iter().filter_map(|dev| {
+        let ticket = BtRowTicket::capture(snap, &dev.mac, *at)?;
+        if !ticket.fresh(now, BT_FORGET_TTL) { return None; }
+        let expected = if forget { format!("bt-forget-{}", ticket.key()) } else { ticket.key() };
+        if expected != key || (forget && !dev.paired) { return None; }
+        let name = dev.name.chars().filter(|ch| !ch.is_control()).collect::<String>();
+        let action = if forget { t!("Forget").to_owned() } else if dev.connected {
+            format!("{} · {}", t!("Connected"), ticket.mode.label(None))
+        } else if dev.paired {
+            format!("{} · {}", t!("Paired"), ticket.mode.label(None))
+        } else { ticket.mode.label(None) };
+        let battery = dev.battery_pct.filter(|pct|
+            !forget && !ticket.mode.needs_pair_session() && *pct <= 100);
+        Some(BtButtonPresentation { name, action, battery })
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 fn scan_handle_is_rendered(rows: &[Row], scan_key: &str) -> bool {
