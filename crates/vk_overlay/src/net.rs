@@ -31,7 +31,6 @@ struct NativeControl {
     last_offer: Option<Instant>,
     probe: Option<(Ticket, Instant)>,
     probe_high_water: u64,
-    retired_half_launch: Option<u64>,
     tearing: TearingLane,
     tearing_offered: bool,
 }
@@ -191,11 +190,8 @@ fn release(lane: Lane, local: u64) {
 }
 fn retire(s: &mut NativeControl, lane: Lane) {
     if matches!(lane,Lane::PresentIntervals | Lane::WaylandTearing) {return;}
-    if let Some(v) = s.slots[lane as usize].take() {
+    if s.slots[lane as usize].take().is_some() {
         release(lane, s.local);
-        if lane == Lane::HalfRate {
-            s.retired_half_launch = Some(v.wire.launch_generation);
-        }
     }
 }
 pub(crate) fn same_permit(
@@ -215,18 +211,33 @@ pub(crate) fn same_permit(
         w.chain_generation,
     ) == (c, l, o, r, chain)
 }
+fn half_permit(t: Ticket, local: u64) -> crate::half_rate::HalfRatePermit {
+    crate::half_rate::HalfRatePermit {
+        connection_generation: local,
+        launch_generation: t.launch_generation,
+        output_generation: t.output_generation,
+        request_id: t.request_id,
+        chain_generation: t.chain_generation,
+    }
+}
+
+fn half_lease_fresh(seen: Instant, now: Instant) -> bool {
+    now.checked_duration_since(seen).is_some_and(|age| age <= Duration::from_secs(2))
+}
+
+fn half_lease_current(s: &NativeControl, t: Ticket, local: u64, now: Instant) -> bool {
+    local != 0 && s.local == local && s.host == t.connection_generation
+        && s.chain == t.chain_generation && s.half
+        && s.slots[Lane::HalfRate as usize].is_some_and(|v| v.wire == t && v.target == 1
+            && half_lease_fresh(v.seen, now))
+}
+
 fn install(lane: Lane, t: Ticket, local: u64, target: u32) -> Ack {
     match lane {
         Lane::PresentIntervals | Lane::WaylandTearing => Ack::Rejected, // not handled by VRS/pacing
         Lane::HalfRate => {
-            use crate::half_rate::{HalfRateAdmission as A, HalfRatePermit as P, install_permit};
-            match install_permit(P {
-                connection_generation: local,
-                launch_generation: t.launch_generation,
-                output_generation: t.output_generation,
-                request_id: t.request_id,
-                chain_generation: t.chain_generation,
-            }) {
+            use crate::half_rate::{HalfRateAdmission as A, install_permit};
+            match install_permit(half_permit(t, local)) {
                 A::Armed => Ack::Armed,
                 A::NextLaunchRequired => Ack::NextLaunchRequired,
                 _ => Ack::Rejected,
@@ -525,6 +536,28 @@ impl Shared {
         } else { 0 }
     }
 
+    // Never block a game draw on the control poll or reuse its cached active
+    // chain during the switch quarantine. An unknown source leaves the draw alone.
+    fn current_half_chain(&self, local: u64, chain: u64) -> bool {
+        local != 0 && chain != 0 && local == self.connection_generation()
+            && self.present_window.try_lock().ok()
+                .and_then(|w| w.stable_chain(local, Instant::now())) == Some(chain)
+    }
+
+    pub(crate) fn current_half_recording(&self, permit: crate::half_rate::HalfRatePermit) -> bool {
+        self.current_half_chain(permit.connection_generation, permit.chain_generation)
+            && self.control.try_lock().is_ok_and(|s| s.slots[Lane::HalfRate as usize].is_some_and(|v|
+                half_permit(v.wire, s.local) == permit
+                    && half_lease_current(&s, v.wire, permit.connection_generation, Instant::now())))
+    }
+
+    fn half_receipt_current(&self, t: Ticket, local: u64,
+        permit_live: impl FnOnce(crate::half_rate::HalfRatePermit) -> bool) -> bool {
+        self.control.lock().is_ok_and(|s| half_lease_current(&s, t, local, Instant::now()))
+            && self.current_half_chain(local, t.chain_generation)
+            && permit_live(half_permit(t, local))
+    }
+
     pub(crate) fn accepted_wayland_present(&self, generation: u64, chain: u64, drew_overlay: bool) {
         if generation == 0 || generation != self.connection_generation() { return; }
         // Timestamp the successful present callback before contending for any
@@ -652,7 +685,11 @@ impl Shared {
         };
         if let Some(old) = s.slots[i].as_mut() {
             if old.wire == t && old.target == target && target != 0 {
-                old.seen = now;
+                // A late repeat cannot resurrect an expired half-rate lease
+                // between polls. The next poll retires it; a new grant needs a new ID.
+                if lane != Lane::HalfRate || half_lease_fresh(old.seen, now) {
+                    old.seen = now;
+                }
                 return;
             }
         }
@@ -671,7 +708,7 @@ impl Shared {
         retire(&mut s, lane);
         let ack = if target == 0 {
             // C04 cannot reverse command buffers already recorded for this launch.
-            if lane == Lane::HalfRate && s.retired_half_launch == Some(t.launch_generation) {
+            if lane == Lane::HalfRate && crate::half_rate::restart_required(t.launch_generation) {
                 Ack::NextLaunchRequired
             } else {
                 Ack::Released
@@ -734,10 +771,10 @@ impl Shared {
                     || v.seen.elapsed() > Duration::from_secs(2))
             {
                 retire(&mut s, lane);
-                self.send(FromGame::RenderReply(
-                    v.wire,
-                    Reply::Admission(lane, Ack::Rejected),
-                ));
+                let ack = if lane == Lane::HalfRate && crate::half_rate::restart_required(v.wire.launch_generation) {
+                    Ack::NextLaunchRequired
+                } else { Ack::Rejected };
+                self.send(FromGame::RenderReply(v.wire, Reply::Admission(lane, ack)));
             }
         }
         if let Some(t)=s.tearing.expire(local,chain,now){
@@ -1118,6 +1155,10 @@ fn start_client() {
             let writer_generation = shared().connection_generation();
             let tx_join = std::thread::Builder::new().name("aurora-vk-overlay-tx".into()).spawn(move || {
                 while let Ok(msg) = rx.recv() {
+                    // A shaded frame can wait in the transport queue past a scope
+                    // change or revoke. Do not publish that retired receipt.
+                    if let FromGame::RenderReply(t, Reply::Shaded { .. }) = &msg
+                        && !shared().half_receipt_current(*t, writer_generation, crate::half_rate::permit_live) { continue; }
                     let measurement = matches!(msg, FromGame::RenderReply(_, Reply::PresentIntervals { .. }));
                     let ok = crate::wire::write_message(&mut writer, &msg.encode()).is_ok();
                     if measurement {
@@ -1280,6 +1321,40 @@ mod tests {
         }
         assert_eq!(window.observe((2, 11), now + Duration::from_secs(5), true), None);
         assert_eq!(window.last.unwrap().sequence, 2);
+    }
+
+    #[test]
+    fn uiw38_queued_shaded_receipt_cannot_outlive_window_ticket_or_driver_permit() {
+        let h = Shared::new();
+        let now = Instant::now();
+        let t = Ticket { connection_generation: 33, launch_generation: 12, output_generation: 5,
+            chain_generation: 7, request_id: 2 };
+        h.connection_generation.store(9, Ordering::Release);
+        h.present_connected.store(true, Ordering::Release);
+        h.present_window.lock().unwrap().observe((9, 7), now, false);
+        {
+            let mut s = h.control.lock().unwrap();
+            (s.local, s.host, s.chain, s.half) = (9, 33, 7, true);
+            s.slots[0] = Some(Installed { wire: t, target: 1, seen: now });
+        }
+        assert!(h.current_half_recording(half_permit(t, 9)));
+        assert!(!h.current_half_recording(half_permit(Ticket { output_generation: 99, ..t }, 9)));
+        assert!(h.half_receipt_current(t, 9, |p| p == half_permit(t, 9)));
+        assert!(!h.half_receipt_current(t, 9, |_| false)); // driver disabled after enqueue
+        assert!(!h.half_receipt_current(Ticket { request_id: 1, ..t }, 9, |_| true));
+        assert!(!h.half_receipt_current(t, 8, |_| true));
+        assert!(!half_lease_current(&h.control.lock().unwrap(), t, 9, now + Duration::from_secs(3)));
+        // Refresh of the same ticket must not rescue a lease that already expired.
+        let expired = now - Duration::from_secs(3);
+        h.control.lock().unwrap().slots[0].as_mut().unwrap().seen = expired;
+        h.request_control(t, Lane::HalfRate, 1);
+        assert_eq!(h.control.lock().unwrap().slots[0].unwrap().seen, expired);
+        assert!(!h.current_half_recording(half_permit(t, 9)));
+        h.control.lock().unwrap().slots[0].as_mut().unwrap().seen = now;
+        h.present_window.lock().unwrap().observe((9, 11), Instant::now(), false);
+        assert!(!h.half_receipt_current(t, 9, |_| true)); // control poll still caches 7
+        h.control.lock().unwrap().slots[0] = None;
+        assert!(!h.half_receipt_current(t, 9, |_| true));
     }
 
     #[test]

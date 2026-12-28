@@ -368,6 +368,7 @@ pub(super) struct GameMenu {
     pub(super) handoff_login: super::handoff::LoginWatch,
     game: Playback,
     controller: Option<bridge::Bridge>,
+    replay_queue: Vec<super::ReplayQueueStamp>,
     target_guard: Option<controller_target::TargetSwitchGuard>,
     target_ready: Option<mpsc::Receiver<()>>,
     drawer: Option<Drawer>,
@@ -1073,7 +1074,14 @@ impl GameMenu {
         }
     }
 
+    pub(super) fn enqueue_scoped_replay(&mut self, queued: super::ReplayQueueStamp) {
+        // The physical reader already stamped this edge. Never restamp here,
+        // and bound the secondary host handoff while a frame is in flight.
+        if !self.paused && self.replay_queue.len() < 8 { self.replay_queue.push(queued); }
+    }
+
     pub(super) fn invalidate_input(&mut self, preparing: bool) {
+        self.replay_queue.clear();
         self.game_scaling.revoke();
         self.clear_recovery();
         self.overlay_debounce = ChordDebouncer::default();
@@ -2009,6 +2017,7 @@ impl Drawer {
         game_levels: bool,
         shortcut_scope: Option<odin_layer::ShortcutBatteryScope>,
         bridge: Option<&Bridge>,
+        qam_window: Option<quick_access::NativeQamWindowScope>,
     ) -> bool {
         // An account change invalidates a game keyboard even while awaiting
         // EGL or a text commit. Ordinary menus retain their own focus.
@@ -2155,6 +2164,12 @@ impl Drawer {
         std::mem::swap(&mut bp.system, &mut root.system);
         bp.pads = root.pads;
         bp.playback = root.playback;
+        let hud_editor_current = sound_front && drawer_focus
+            && self.native_perf_birth.is_some_and(|(owner, epoch, id, revision)| {
+                (owner, epoch, Some(id), revision)
+                    == (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision)
+            });
+        bp.managed_game_hud_profile.begin_sheet(&root.managed_game_hud_profile, hud_editor_current);
         bp.decky_pending = root.decky_pending;
         if probe && self.keys.is_empty() && self.events.is_empty() && let Some(key) = self.ime.before_frame(bp) {
             self.keys.push(key);
@@ -2293,6 +2308,12 @@ impl Drawer {
                         }
                         let opened = drawer_open_timestamp(now, instant_menus);
                         bp.open_quick_access(ui.ctx(), quick_access::Section::System, opened);
+                        if bp.is_steam_skin()
+                            && let Some(tab) = quick_access::NativeQamWindowScope::recall(main, qam_window)
+                            && let Some(drawer) = bp.quick_access.as_mut()
+                        {
+                            drawer.restore_native_tab(tab);
+                        }
                         let after = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
                         if commit_drawer_open(&mut self.drawer_opened_at, before, after,
                             NativeDrawerSide::Qam, opened)
@@ -2359,6 +2380,12 @@ impl Drawer {
                     .then(|| qa_state::LayerLabels::begin(ui.ctx(), bp)).flatten();
                 let paint = quick_access::show_with_native_paint(bp, ui, &mut frame, screen);
                 qam_footer = paint.and_then(|paint| paint.footer_for(ui.ctx()));
+                if sound_front && drawer_focus
+                    && let Some(window) = qam_window
+                    && let Some(tab) = paint.and_then(|paint| paint.visible_tab(ui.ctx(), bp))
+                {
+                    window.remember(main, tab);
+                }
                 // A retired, covered or replaced drawer cannot publish the
                 // previous tab's witness or infer its page scale from picture s.
                 if qa_labels.is_some() && qa_qam_frontmost(bp, self.keyboard_focus) {
@@ -2417,12 +2444,16 @@ impl Drawer {
                 let occupied = root.level_hud.publish_exclusion(ui.ctx(), hud_now, hidden, bp.is_steam_skin());
                 root.level_hud.paint_frame(ui.ctx(), &overlay_hud_theme(&app.prefs.theme, drawer_skin),
                     hud_now, merged_rm, hidden, bp.is_steam_skin());
-                if app.overlay.ingame.is_none() && !app.toasts.is_empty() {
+                if app.overlay.ingame.is_none() && !app.toasts.is_empty()
+                    && let Some(notice_screen) = drawer_notice_screen(
+                        screen, bp.menu.is_some(), bp.quick_access.is_some(), qam_footer,
+                    )
+                {
                     let notices: Vec<_> = visible_notices(&app.toasts, notice_now, direct_scanout_toast_suppressed()).collect();
                     // The current QAM paint witness reserves exactly its own
                     // footer strip; no legacy 56px minimum on this path.
                     let footer = if bp.menu.is_none() && qam_footer.is_some() { footer } else { footer.max(56.0) };
-                    paint_ingame_toasts_scoped(ui, screen, &notices, &app.prefs.theme,
+                    paint_ingame_toasts_scoped(ui, notice_screen, &notices, &app.prefs.theme,
                         app.prefs.hide_chat_previews, footer, corner, occupied, critical_rect, steam, merged_rm);
                 }
             } else if was_open || self.drawer_opened_at.is_some() {
@@ -2452,6 +2483,7 @@ impl Drawer {
             }
         });
         std::mem::swap(&mut bp.system, &mut root.system);
+        root.managed_game_hud_profile.finish_sheet(&mut bp.managed_game_hud_profile);
         // A navigation/close/no-focus frame must not leave the last layer lease visible.
         if transitioned || qa_candidate.is_none() || !bp.active
             || bp.playback == Playback::Idle || self.keyboard_focus == Some(false) {
@@ -2867,8 +2899,10 @@ fn notice_copy(toast: &crate::app::Toast, private: bool) -> (String, String) {
 
 fn visible_notices(toasts: &[crate::app::Toast], now: f64, feedback_only: bool)
     -> impl Iterator<Item = (&crate::app::Toast, u32)> {
+    // Keep four simultaneous native receipts eligible; the geometry budget
+    // below still admits only cards that actually fit. Never extend expiry.
     toasts.iter().rev().filter(move |t| !feedback_only || t.is_feedback())
-        .filter_map(move |t| Some((t, crate::shell::steam_notice_elapsed_ms(t, now)?))).take(3)
+        .filter_map(move |t| Some((t, crate::shell::steam_notice_elapsed_ms(t, now)?))).take(4)
 }
 
 type NativeToastSignature = Vec<(String, String, u64, u32)>;
@@ -2943,6 +2977,9 @@ struct ToastOverlay {
     last_critical: Option<u8>,
     managed_output: Option<u64>,
     birth_owner: (u64, u64, Option<u32>, u64),
+    // Unlike a numeric account/game tuple, this retires queued toast pixels
+    // even on same-account reauthentication.
+    birth_login: u64,
     managed_ack: Option<odin_layer::ManagedHudDraw>,
     managed_last: Option<(ManagedHudTarget, super::perf_hud_layout::PerfOverlayLevel)>,
     shortcut_visit: Option<ShortcutHudVisit>,
@@ -3223,6 +3260,7 @@ impl ToastOverlay {
             last_critical: None,
             managed_output: None,
             birth_owner: (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision),
+            birth_login: app.qam_identity_epochs().0,
             managed_ack: None,
             managed_last: None,
             shortcut_visit: shortcut.map(ShortcutHudVisit::new),
@@ -3654,6 +3692,15 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // Keep the same actual owner/login/game/revision for both passive-layer
     // admission and publication after Receive() later in this logic pass.
     let running_owner=(owner,login_epoch,game,playing_revision);
+    let running_login = app.qam_identity_epochs().0;
+    let qam_active = app.bigpicture.active && !app.bigpicture.odin.paused
+        && !app.resume.as_ref().is_some_and(|m| m.has_pending());
+    let qam_window = quick_access::NativeQamWindowScope::current(main, app, qam_active);
+    // Retire across account/window/resume changes even if no drawer is opened.
+    let _ = quick_access::NativeQamWindowScope::recall(main, qam_window);
+    let hud_session = qam_active.then(||
+        quick_access::ManagedHudSession::current(app, app.bigpicture.playback)).flatten();
+    app.bigpicture.managed_game_hud_profile.begin_pass(hud_session);
     let bare=!app.demo && !app.exiting && app.bigpicture.active && app.state.online()
         && owner!=0 && login_epoch!=0 && playing_revision!=0
         && game.is_some_and(|id|app.bigpicture.playback==Playback::Steam(id))
@@ -3701,7 +3748,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             (Some(visit), Some(lease)) => same_shortcut_lease(&visit.lease, lease),
             _ => false,
         };
-        if layer.birth_owner!=running_owner || !same_shortcut
+        if layer.birth_owner!=running_owner || layer.birth_login != running_login || !same_shortcut
             || (hook_bound && layer.steam_hud_submitted) {layer.close();}
     }
     let live_owner = (app.state.steam_id, app.state.launch_epoch, app.state.playing, app.state.playing_revision);
@@ -3802,6 +3849,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let playing = app.bigpicture.playback;
     let active = app.bigpicture.active && !app.demo && !app.exiting;
     let has_sway = app.overlay.has_sway_odin_presses();
+    let has_replay = !app.bigpicture.odin.replay_queue.is_empty();
     let odin_session = odin_session_active();
     let probe = app.bigpicture.odin.test.is_some() && app.demo;
     let main_now = main.input(|i| i.time);
@@ -3950,18 +3998,21 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         && state.drawer.is_none()
         && state.toast_layer.is_none()
         && !has_sway
+        && !has_replay
         && !has_ingame_toasts
         && !has_ingame_hud
         && !failed
     {
         return;
     }
-    let mut buttons: Vec<(Press, bool, Option<CaptureEpoch>)> = state.take_unbridged_pad_presses()
-        .into_iter().map(|press| (press, false, None)).collect();
+    let mut buttons: Vec<(Press, bool, Option<CaptureEpoch>, Option<super::ReplayQueueStamp>)> =
+        state.take_unbridged_pad_presses().into_iter().map(|press| (press, false, None, None)).collect();
+    buttons.extend(std::mem::take(&mut state.replay_queue).into_iter()
+        .map(|queued| (Press::SaveClip, false, None, Some(queued))));
     if probe && let Some(keys) = &state.test {
         for event in keys.try_iter() {
             match event {
-                ProbeEvent::Key(key) => buttons.push((key, false, None)),
+                ProbeEvent::Key(key) => buttons.push((key, false, None, None)),
                 ProbeEvent::ActivatePlugin => {
                     if let Some(drawer) = &mut state.drawer
                         && !drawer.closing
@@ -4017,7 +4068,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut bridge_pressed = false;
     if let Some(bridge) = &mut state.controller {
         loop {
-            let (press, capture) = match bridge.next_captured_press(app.prefs.bigpicture_swap_ab) {
+            let (press, capture, replay) = match bridge.next_scoped_press(app.prefs.bigpicture_swap_ab) {
                 Ok(Some(event)) => event,
                 Ok(None) => break,
                 Err(()) => {
@@ -4026,14 +4077,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
                 }
             };
             bridge_pressed = true;
-            buttons.push((press, true, capture));
+            buttons.push((press, true, capture, replay));
         }
     }
     if failed {
         state.clear_recovery();
         // Drop input from the failed bridge. Sway ticks have their own
         // authenticated source and must still be drained on this wake.
-        buttons.retain(|(_, from_bridge, _)| !*from_bridge);
+        buttons.retain(|(_, from_bridge, _, _)| !*from_bridge);
         bridge_pressed = false;
         if state.drawer.as_ref().is_some_and(|drawer| drawer.bridge_owned)
             && let Some(mut drawer) = state.drawer.take()
@@ -4054,7 +4105,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         } else {
             false
         };
-        let should_return = !has_sway && state.drawer.is_none();
+        let should_return = !has_sway && !has_replay && state.drawer.is_none();
         if warn {
             app.toast(
                 main.input(|i| i.time),
@@ -4068,7 +4119,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         state = &mut app.bigpicture.odin;
     }
     for press in app.overlay.drain_sway_odin_presses() {
-        buttons.push((press, false, None));
+        buttons.push((press, false, None, None));
     }
     // A wake scheduled while draining the bridge will invalidate the
     // drawer in SteamApp::logic. Never dispatch these keys in the meantime.
@@ -4105,7 +4156,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // End the mutable layer borrow before the read-only app/library snapshots.
     // A bare game frame never needs to poll the shortcut child.
     let check_shortcut = game_levels && (state.drawer.is_some()
-        || buttons.iter().any(|(key, _, _)| overlay_trigger(*key).is_some()));
+        || buttons.iter().any(|(key, _, _, _)| overlay_trigger(*key).is_some()));
     let recording_visible = matches!(playing, Playback::Steam(app_id)
         if super::recording_uncovered(app, app_id, main_now));
     let shortcut_scope = if check_shortcut { current_shortcut_battery_scope(app) } else { None };
@@ -4113,7 +4164,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut layer = std::mem::take(&mut bp.odin);
     let mut actions = vec![];
     let mut bridge_instant_action = false;
-    let opening=buttons.iter().any(|(key,_,_)|overlay_trigger(*key).is_some());
+    let opening=buttons.iter().any(|(key,_,_,_)|overlay_trigger(*key).is_some());
     if opening || layer.drawer.is_some() {
         super::input::revoke_voice_input(main);
         crate::odin_sway::game_input::revoke();
@@ -4124,12 +4175,12 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         app.overlay.sync_managed_shortcut_hud(main,None,None,false);
         if let Some(tl) = layer.toast_layer.as_mut().filter(|tl| tl.shortcut_visit.is_some()) { tl.close(); }
     }
-    if buttons.iter().any(|(key, _, _)| *key == Press::B) {
+    if buttons.iter().any(|(key, _, _, _)| *key == Press::B) {
         if let Some(drawer) = layer.drawer.as_mut() { drawer.cancel_native_pad(); }
-        buttons.retain(|(key, _, _)| *key == Press::B);
+        buttons.retain(|(key, _, _, _)| *key == Press::B);
         buttons.truncate(1);
     }
-    for (key, from_bridge, capture) in buttons {
+    for (key, from_bridge, capture, replay) in buttons {
         let trigger = overlay_trigger(key);
         if from_bridge && (trigger.is_some() || capture.is_some())
             && !capture.as_ref().is_some_and(|epoch| {
@@ -4200,9 +4251,13 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         }
         if key == Press::B { app.recording_ui.cancel_unconfirmed(); }
         if key == Press::SaveClip {
-            let native_visible = recording_visible && layer.drawer.is_none()
+            // Never admit an edge in the same batch as a cover opener, even
+            // if the SaveClip arrived before the opener in that drain.
+            let native_visible = odin_session && recording_visible && !opening && layer.drawer.is_none()
                 && layer.toast_layer.is_none() && !layer.paused;
-            super::trigger_save_clip_after_cover_check(app, main_now, native_visible);
+            if let Some(queued) = replay {
+                super::trigger_scoped_replay(app, main_now, native_visible, queued);
+            }
             if from_bridge {
                 bridge_instant_action = true;
             }
@@ -4346,7 +4401,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         let missing_ticket = !probe && !drawer.submitted && !drawer.closing && drawer.editor.is_none()
             && drawer.navigation.is_none() && matches!(playing, Playback::Steam(id) if app.state.playing == Some(id));
         let live = wait_for_capture || drawer.draw(main, &mut bp, app, &mut actions, probe, notice_now, game_levels,
-            shortcut_scope, layer.controller.as_ref());
+            shortcut_scope, layer.controller.as_ref(), qam_window);
         if missing_ticket && drawer.submitted {
             eprintln!("aurora-layer: native menu navigation unavailable reason=ticket");
         }
@@ -4832,6 +4887,23 @@ fn ingame_notice_budget(
     remaining.min(current_minimum + (spare - short_extras).max(0.0))
 }
 
+// In the native drawer, the actual QAM footer witness shares the panel's
+// horizontal extent. The painter-only toast cannot obscure actionable rows:
+// use the free shade column and clip animated entry/exit to that column.
+// Without a current QAM witness, no safe shade column is proven.
+fn drawer_notice_screen(screen: Rect, guide: bool, qam: bool, footer: Option<(Rect, f32)>) -> Option<Rect> {
+    if !qam { return Some(screen); }
+    if guide { return None; }
+    let (strip, _) = footer?;
+    if !strip.is_finite() || !strip.is_positive() || !screen.intersects(strip) {
+        return None;
+    }
+    let free = Rect::from_min_max(screen.min, egui::pos2(
+        (strip.left() - 8.0).min(screen.right()), screen.bottom(),
+    ));
+    (free.width() >= 220.0).then_some(free)
+}
+
 fn ingame_notice_vertical_bounds(
     screen: Rect, footer: f32, left: f32, width: f32, avoids: [Option<Rect>; 3],
 ) -> (f32, f32) {
@@ -5045,6 +5117,57 @@ mod tests {
         for pair in cards.windows(2) {
             assert_eq!(pair[1].top(), pair[0].bottom() + 10.0);
             assert!(!pair[1].intersects(pair[0]));
+        }
+    }
+
+    #[test]
+    fn w37_upper_right_four_receipts_stay_on_shade_and_clip_motion() {
+        use super::super::system::notif_rules::ToastCorner;
+        use crate::app::Toast;
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let t = ui::Theme::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 540.0));
+        let strip = Rect::from_min_max(egui::pos2(600.0, 500.0), screen.max);
+        let free = drawer_notice_screen(screen, false, true, Some((strip, 1.0))).unwrap();
+        assert!(drawer_notice_screen(screen, false, true, None).is_none());
+        assert!(drawer_notice_screen(screen, true, true, Some((strip, 1.0))).is_none());
+        assert_eq!(drawer_notice_screen(screen, true, false, None), Some(screen));
+        let notices = [
+            Toast::feedback_for_test("Recording saved", "", 10.0),
+            Toast::feedback_for_test("Offline", "", 10.0),
+            Toast::feedback_for_test("Session expired", "", 10.0),
+            Toast::feedback_for_test("Group voice", "", 10.0),
+        ];
+        let refs = visible_notices(&notices, 7.0, false).collect::<Vec<_>>();
+        assert_eq!(refs.len(), 4);
+        let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            paint_ingame_toasts_refs(ui, free, &refs, &t, true, 40.0, ToastCorner::TopRight, None, true);
+        });
+        let fill = native_notice_visuals(&t, menu::is_steam_skin(&ctx)).fill;
+        let cards: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == fill => Some(r.rect),
+            _ => None,
+        }).collect();
+        assert_eq!(cards.len(), 4);
+        assert!(cards.iter().all(|r| free.contains_rect(*r) && r.right() < strip.left()));
+        assert!(cards.windows(2).all(|r| r[1].top() == r[0].bottom() + INGAME_TOAST_GAP));
+        assert_eq!(visible_notices(&notices, 10.0, false).count(), 0);
+
+        // Steam's entry/exit pose moves the card horizontally. Its clipped
+        // pixels must still stay outside the actionable QAM column.
+        for elapsed in [150, 4_850] {
+            let moving = notices.iter().map(|t| (t, elapsed)).collect::<Vec<_>>();
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                paint_ingame_toasts_scoped(ui, free, &moving, &t, true, 40.0,
+                    ToastCorner::TopRight, None, None, true, false);
+            });
+            let clips = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.width() > 200.0 && r.rect.height() >= 46.0 => Some(s.clip_rect),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert!(!clips.is_empty());
+            assert!(clips.iter().all(|clip| clip.right() <= free.right()));
         }
     }
 
