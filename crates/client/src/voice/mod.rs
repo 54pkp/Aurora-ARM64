@@ -79,6 +79,10 @@ enum Msg {
     RevokeRoom(VoiceSessionScope, u64, Option<u64>),
     Notice(VoiceSessionScope, Wire),
     ForCall(VoiceCallScope, Input),
+    // Room RPCs outlive the local call; only their originating scope may
+    // settle the room fence, never the currently displayed call.
+    RoomJoinSettled(VoiceCallScope, RoomJoinResult),
+    RoomLeaveSettled(VoiceCallScope, bool),
     ExpireInvite(VoiceInviteTicket),
     SetupTimeout(VoiceCallScope),
     SaveSettings(VoiceSessionScope),
@@ -724,6 +728,180 @@ impl SettingsEdits {
     }
 }
 
+/// Leave is addressed only by group/room, not by the original voice-chat ID.
+/// Consequently an unresolved operation owns its room until a real terminal
+/// reply (or connection teardown), independent of the lifetime of the media.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RoomKey {
+    account: SteamId,
+    epoch: u64,
+    group: u64,
+    room: u64,
+}
+
+impl RoomKey {
+    fn new(session: VoiceSessionScope, group: u64, room: u64) -> Self {
+        Self { account: session.account, epoch: session.epoch, group, room }
+    }
+
+    fn of(call: VoiceCallScope) -> Option<Self> {
+        let CallTarget::Room { group, room } = call.target else { return None };
+        Some(Self::new(call.session, group, room))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoomJoinResult {
+    NotSent,
+    Rejected,
+    Joined(std::num::NonZeroU64),
+    Unknown,
+}
+
+fn classify_room_join(result: net::Result<CChatRoomJoinVoiceChatResponse>) -> RoomJoinResult {
+    match result {
+        Ok(reply) => std::num::NonZeroU64::new(reply.voice_chatid())
+            .map_or(RoomJoinResult::Unknown, RoomJoinResult::Joined),
+        // ACCESS_DENIED is a returned permission rejection. Generic service
+        // errors, timeouts and transport/decoder errors aren't non-admission.
+        Err(net::Error::EResult(code, _)) if code == net::eresult::ACCESS_DENIED => RoomJoinResult::Rejected,
+        Err(_) => RoomJoinResult::Unknown,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomPhase {
+    Moving, // one pinned ShouldRejoin, no new Join submitted yet
+    Joining { retired: bool },
+    Joined,
+    Leaving,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+struct RoomAttempt {
+    call: VoiceCallScope,
+    carried: Option<VoiceCallScope>, // acknowledged membership before ShouldRejoin
+    phase: RoomPhase,
+}
+
+#[derive(Default)]
+struct RoomWire(BTreeMap<RoomKey, RoomAttempt>);
+
+impl RoomWire {
+    fn blocks(&self, session: VoiceSessionScope, group: u64, room: u64) -> bool {
+        self.0.contains_key(&RoomKey::new(session, group, room))
+    }
+
+    fn can_move(&self, call: VoiceCallScope) -> bool {
+        RoomKey::of(call).and_then(|key| self.0.get(&key)).is_some_and(|entry|
+            entry.call == call && entry.phase == RoomPhase::Joined)
+    }
+
+    fn move_to(&mut self, old: VoiceCallScope, next: VoiceCallScope) {
+        if let Some(key) = RoomKey::of(old)
+            && RoomKey::of(next) == Some(key)
+            && next.generation > old.generation
+            && self.can_move(old)
+        {
+            self.0.insert(key, RoomAttempt {
+                call: next, carried: Some(old), phase: RoomPhase::Moving,
+            });
+        }
+    }
+
+    fn begin(&mut self, call: VoiceCallScope) -> bool {
+        let Some(key) = RoomKey::of(call) else { return false };
+        let carried = match self.0.get(&key) {
+            None => None,
+            Some(entry) if entry.call == call && entry.phase == RoomPhase::Moving => entry.carried,
+            Some(_) => return false,
+        };
+        self.0.insert(key, RoomAttempt {
+            call, carried, phase: RoomPhase::Joining { retired: false },
+        });
+        true
+    }
+
+    fn leave(&mut self, key: RoomKey, call: VoiceCallScope) -> VoiceCallScope {
+        self.0.insert(key, RoomAttempt { call, carried: None, phase: RoomPhase::Leaving });
+        call
+    }
+
+    fn retire(&mut self, call: VoiceCallScope) -> Option<VoiceCallScope> {
+        let key = RoomKey::of(call)?;
+        let entry = *self.0.get(&key).filter(|entry| entry.call == call)?;
+        match entry.phase {
+            RoomPhase::Moving => {
+                // No replacement Join was sent; only the original confirmed
+                // membership can be cleaned up, using the original generation.
+                entry.carried.map(|prior| self.leave(key, prior))
+            }
+            RoomPhase::Joining { retired: false } => {
+                self.0.insert(key, RoomAttempt { phase: RoomPhase::Joining { retired: true }, ..entry });
+                None
+            }
+            RoomPhase::Joined => Some(self.leave(key, call)),
+            _ => None,
+        }
+    }
+
+    /// Some means this result was consumed for the exact original Join. A
+    /// retired successful Join may schedule one (and only one) awaited Leave.
+    fn joined(&mut self, call: VoiceCallScope, result: RoomJoinResult) -> Option<Option<VoiceCallScope>> {
+        let key = RoomKey::of(call)?;
+        let entry = *self.0.get(&key).filter(|entry| entry.call == call)?;
+        let RoomPhase::Joining { retired } = entry.phase else { return None };
+        let leave = match result {
+            RoomJoinResult::NotSent | RoomJoinResult::Rejected => {
+                match entry.carried {
+                    Some(prior) if retired => Some(self.leave(key, prior)),
+                    Some(_) => {
+                        // Delivery of the failure will retire the new local
+                        // move; preserve the known old membership until then.
+                        self.0.insert(key, RoomAttempt { phase: RoomPhase::Moving, ..entry });
+                        None
+                    }
+                    None => {
+                        self.0.remove(&key);
+                        None
+                    }
+                }
+            }
+            RoomJoinResult::Joined(_) if retired => Some(self.leave(key, call)),
+            RoomJoinResult::Joined(_) => {
+                self.0.insert(key, RoomAttempt { call, carried: None, phase: RoomPhase::Joined });
+                None
+            }
+            RoomJoinResult::Unknown => {
+                self.0.insert(key, RoomAttempt { call, carried: None, phase: RoomPhase::Unknown });
+                None
+            }
+        };
+        Some(leave)
+    }
+
+    fn remote_end(&mut self, call: VoiceCallScope) {
+        let Some(key) = RoomKey::of(call) else { return };
+        // A call-lifetime notification with no room RPC identity doesn't
+        // prove membership absent or authorize a room-addressed Leave.
+        if self.0.get(&key).is_some_and(|entry| entry.call == call && entry.phase != RoomPhase::Leaving) {
+            self.0.insert(key, RoomAttempt { call, carried: None, phase: RoomPhase::Unknown });
+        }
+    }
+
+    fn left(&mut self, call: VoiceCallScope, confirmed: bool) {
+        let Some(key) = RoomKey::of(call) else { return };
+        if self.0.get(&key).is_some_and(|entry| entry.call == call && entry.phase == RoomPhase::Leaving) {
+            if confirmed {
+                self.0.remove(&key);
+            } else {
+                self.0.insert(key, RoomAttempt { call, carried: None, phase: RoomPhase::Unknown });
+            }
+        }
+    }
+}
+
 struct Runner {
     conn: Option<Connection>,
     epoch: Arc<AtomicU64>,
@@ -734,6 +912,7 @@ struct Runner {
     sink: Sink,
     groups: Option<ActiveGroups>,
     room_lease: Option<(u64, u64, u64)>,
+    room_wire: RoomWire,
     visits: RoomVisits,
     watcher: Option<tokio::task::JoinHandle<()>>,
     link: Option<Link>,
@@ -789,6 +968,101 @@ impl Runner {
                 .map_err(|e| e.to_string());
             let _ = tx.send(Msg::ForCall(scope, Input::Reply(done(result))));
         });
+    }
+
+    fn start_room_join(&mut self, call: VoiceCallScope) {
+        let Some(key) = RoomKey::of(call) else { return };
+        if !self.room_wire.begin(call) {
+            let _ = self.tx.send(Msg::ForCall(call, Input::Reply(Reply::Joined(Err(
+                "The previous voice room operation is not confirmed".into(),
+            )))));
+            return;
+        }
+        let tx = self.tx.clone();
+        let Some(conn) = self.conn.clone() else {
+            let _ = tx.send(Msg::RoomJoinSettled(call, RoomJoinResult::NotSent));
+            return;
+        };
+        let epoch = self.epoch.clone();
+        let generation = self.generation.clone();
+        let groups = self.groups.clone();
+        let lease = self.room_lease;
+        tokio::spawn(async move {
+            let result = if epoch.load(Ordering::Acquire) != key.epoch
+                || generation.load(Ordering::Acquire) != call.generation
+                || !conn.is_logged_on()
+                || conn.steam_id() != key.account
+                || !lease.is_some_and(|(group, room, grant)| group == key.group
+                    && room == key.room && groups.as_ref().and_then(|registry|
+                        registry.voice_room_lease(group, room)) == Some(grant))
+            {
+                RoomJoinResult::NotSent
+            } else {
+                let req = CChatRoomJoinVoiceChatRequest {
+                    chat_group_id: Some(key.group),
+                    chat_id: Some(key.room),
+                };
+                classify_room_join(conn.call::<_, CChatRoomJoinVoiceChatResponse>(
+                    "ChatRoom.JoinVoiceChat#1", &req,
+                ).await)
+            };
+            // Never discard this terminal merely because its local audio call
+            // left. The actor processes it under the original room fencing.
+            let _ = tx.send(Msg::RoomJoinSettled(call, result));
+        });
+    }
+
+    fn start_room_leave(&mut self, call: VoiceCallScope) {
+        let Some(key) = RoomKey::of(call) else { return };
+        let Some(conn) = self.conn.clone() else {
+            self.room_wire.left(call, false);
+            return;
+        };
+        let epoch = self.epoch.clone();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            // No lease needed to clean up this original acknowledged Join:
+            // membership revocation must stop audio immediately and may be
+            // the reason we got here. This never authorizes a new Join.
+            let confirmed = epoch.load(Ordering::Acquire) == key.epoch
+                && conn.is_logged_on() && conn.steam_id() == key.account
+                && conn.call::<_, CChatRoomLeaveVoiceChatResponse>(
+                    "ChatRoom.LeaveVoiceChat#1",
+                    &CChatRoomLeaveVoiceChatRequest {
+                        chat_group_id: Some(key.group),
+                        chat_id: Some(key.room),
+                    },
+                ).await.is_ok();
+            let _ = tx.send(Msg::RoomLeaveSettled(call, confirmed));
+        });
+    }
+
+    fn room_join_settled(&mut self, machine: &mut Machine, call: VoiceCallScope, result: RoomJoinResult) {
+        // The membership registry can change before its notification arrives.
+        self.end_unauthorized_room(machine);
+        let Some(leave) = self.room_wire.joined(call, result) else { return };
+        if let Some(original) = leave {
+            self.start_room_leave(original);
+        }
+        if machine.call_scope() == Some(call) {
+            let reply = match result {
+                RoomJoinResult::Joined(id) => Ok(id.get()),
+                RoomJoinResult::NotSent => Err("The voice room authorization changed before joining".into()),
+                RoomJoinResult::Rejected => Err("Steam rejected access to the voice room".into()),
+                RoomJoinResult::Unknown => Err("Steam did not confirm the voice room join".into()),
+            };
+            self.deliver(machine, call, Input::Reply(Reply::Joined(reply)));
+        }
+    }
+
+    fn room_conflict(&self, session: VoiceSessionScope, group: u64, room: u64) -> bool {
+        if !self.room_wire.blocks(session, group, room) {
+            return false;
+        }
+        (self.sink)(Event::VoiceRejected(
+            "The previous voice room operation is not confirmed. Confirm again after it settles, or reconnect.".into(),
+        ));
+        true
     }
 
     fn tell<Req, Resp>(&self, scope: VoiceSessionScope, method: &'static str, req: Req)
@@ -1069,40 +1343,21 @@ impl Runner {
                 }
                 Action::StopEngine => self.stop_engine(),
                 Action::JoinRoom { group, room } => {
-                    let Some(call) = call else { continue };
-                    if !self.allows_room(group, room) {
-                        let _ = self.tx.send(Msg::ForCall(
-                            call,
-                            Input::Reply(Reply::Joined(Err(
-                                "You no longer have access to this voice room".into(),
-                            ))),
-                        ));
-                        continue;
+                    if let Some(call) = call.filter(|c| c.target == (CallTarget::Room { group, room })
+                        && self.is_current(machine, c.session))
+                    {
+                        self.start_room_join(call);
                     }
-                    let req = CChatRoomJoinVoiceChatRequest {
-                        chat_group_id: Some(group),
-                        chat_id: Some(room),
-                    };
-                    self.ask(
-                        call,
-                        "ChatRoom.JoinVoiceChat#1",
-                        req,
-                        |r: Result<CChatRoomJoinVoiceChatResponse, String>| {
-                            Reply::Joined(assigned_chat(r.map(|r| r.voice_chatid())))
-                        },
-                    );
                 }
-                Action::LeaveRoom { group, room } => {
-                    if let Some(session) = session {
-                        self.tell::<_, CChatRoomLeaveVoiceChatResponse>(
-                            session,
-                            "ChatRoom.LeaveVoiceChat#1",
-                            CChatRoomLeaveVoiceChatRequest {
-                                chat_group_id: Some(group),
-                                chat_id: Some(room),
-                            },
-                        );
+                Action::RetireRoom(original) => {
+                    if self.is_current(machine, original.session)
+                        && let Some(leave) = self.room_wire.retire(original)
+                    {
+                        self.start_room_leave(leave);
                     }
+                }
+                Action::RoomEndedWithoutReceipt(original) => {
+                    self.room_wire.remote_end(original);
                 }
                 Action::RequestCall(friend) => {
                     let Some(call) = call else { continue };
@@ -1564,7 +1819,7 @@ impl Runner {
                 VoiceOp::CallFriend(friend)
             }
             VoiceOp::JoinRoom { group, room } => {
-                if busy {
+                if busy || self.room_conflict(session, group, room) {
                     return;
                 }
                 if !self.allows_room(group, room) {
@@ -1813,6 +2068,7 @@ impl Runner {
         self.ring = None;
         self.pending.clear();
         self.retired.clear();
+        self.room_wire = RoomWire::default();
         self.clear_groups();
         machine.settings = VoiceSettings::default();
         self.edits = SettingsEdits::default();
@@ -1863,6 +2119,7 @@ async fn run(
         capture_ticket: None,
         groups: None,
         room_lease: None,
+        room_wire: RoomWire::default(),
         visits: RoomVisits::default(),
         watcher: None,
         link: None,
@@ -1909,7 +2166,9 @@ async fn run(
             }
             Msg::JoinRoom(ticket) if runner.is_current(&machine, ticket.session) => {
                 runner.end_unauthorized_room(&mut machine);
-                if machine.call_scope().is_none() {
+                if machine.call_scope().is_none()
+                    && !runner.room_conflict(ticket.session, ticket.group, ticket.room)
+                {
                     if runner.groups.as_ref().is_some_and(|groups|
                         groups.matches_voice_ticket(ticket.session, ticket))
                     {
@@ -1930,10 +2189,15 @@ async fn run(
             Msg::RejoinRoom(call, group, room) if runner.is_current(&machine, call.session) => {
                 runner.end_unauthorized_room(&mut machine);
                 if machine.call_scope() == Some(call) && runner.allows_room(group, room)
+                    && call.target == (CallTarget::Room { group, room })
                     && machine.state().call.is_some_and(|c| c.phase == CallPhase::InCall)
-                    && runner.visits.take_move() {
+                    && runner.room_wire.can_move(call) && runner.visits.take_move()
+                {
                     runner.capture.revoke(|live| live == call);
                     let actions = machine.handle_session(call.session, Input::Notice(Notice::Rejoin { group, room }));
+                    if let Some(next) = machine.call_scope().filter(|next| *next != call) {
+                        runner.room_wire.move_to(call, next);
+                    }
                     runner.actions(actions, &machine);
                 }
             }
@@ -1981,6 +2245,12 @@ async fn run(
             Msg::ForCall(call, input) if runner.is_current(&machine, call.session) => {
                 runner.end_unauthorized_room(&mut machine);
                 runner.deliver(&mut machine, call, input);
+            }
+            Msg::RoomJoinSettled(call, result) if runner.is_current(&machine, call.session) => {
+                runner.room_join_settled(&mut machine, call, result);
+            }
+            Msg::RoomLeaveSettled(call, confirmed) if runner.is_current(&machine, call.session) => {
+                runner.room_wire.left(call, confirmed);
             }
             Msg::RevokeFriend(scope, friend) if runner.is_current(&machine, scope) => {
                 runner.drop_invite(&mut machine, scope, friend);
@@ -2048,6 +2318,180 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RoomRpc {
+        Join(VoiceCallScope),
+        Leave(VoiceCallScope),
+    }
+
+    /// No CM, engine or audio: receipt latches are released explicitly, so
+    /// the server can hold a Join or Leave as long as a test needs.
+    #[derive(Default)]
+    struct RoomServiceMock {
+        wire: RoomWire,
+        sent: Vec<RoomRpc>,
+    }
+
+    impl RoomServiceMock {
+        fn explicit_join(&mut self, call: VoiceCallScope, valid_lease: bool) -> bool {
+            let key = RoomKey::of(call).unwrap();
+            if !valid_lease || self.wire.blocks(call.session, key.group, key.room) {
+                return false;
+            }
+            assert!(self.wire.begin(call));
+            self.sent.push(RoomRpc::Join(call));
+            true
+        }
+
+        fn local_stop(&mut self, call: VoiceCallScope) {
+            if let Some(leave) = self.wire.retire(call) {
+                self.sent.push(RoomRpc::Leave(leave));
+            }
+        }
+
+        fn release_join(&mut self, call: VoiceCallScope, result: RoomJoinResult) {
+            if let Some(Some(leave)) = self.wire.joined(call, result) {
+                self.sent.push(RoomRpc::Leave(leave));
+            }
+        }
+
+        fn release_leave(&mut self, call: VoiceCallScope, confirmed: bool) {
+            self.wire.left(call, confirmed);
+        }
+    }
+
+    fn room_call(generation: u64) -> VoiceCallScope {
+        VoiceCallScope {
+            session: VoiceSessionScope { account: 1, epoch: 2 },
+            generation,
+            target: CallTarget::Room { group: 3, room: 4 },
+        }
+    }
+
+    fn joined_room() -> RoomJoinResult {
+        RoomJoinResult::Joined(std::num::NonZeroU64::new(77).unwrap())
+    }
+
+    #[test]
+    fn w21_room_wire_held_join_and_held_leave_block_same_room_without_queueing() {
+        let mut mock = RoomServiceMock::default();
+        let (a, b) = (room_call(1), room_call(3));
+        assert!(mock.explicit_join(a, true));
+        mock.local_stop(a);
+        mock.local_stop(a);
+        assert!(!mock.explicit_join(b, true), "Join1 has not settled");
+        assert_eq!(mock.sent, [RoomRpc::Join(a)]);
+        mock.release_join(a, joined_room());
+        mock.release_join(a, joined_room());
+        mock.local_stop(a);
+        assert!(!mock.explicit_join(b, true), "Leave1 has not settled");
+        assert_eq!(mock.sent, [RoomRpc::Join(a), RoomRpc::Leave(a)]);
+        mock.release_leave(a, true);
+        assert_eq!(mock.sent, [RoomRpc::Join(a), RoomRpc::Leave(a)], "no auto rejoin");
+        assert!(!mock.explicit_join(b, false), "expired/revoked lease");
+        assert!(mock.explicit_join(b, true));
+        mock.release_leave(a, true);
+        assert!(mock.wire.blocks(b.session, 3, 4), "duplicate old receipt cannot clear Join2");
+        assert_eq!(mock.sent, [RoomRpc::Join(a), RoomRpc::Leave(a), RoomRpc::Join(b)]);
+    }
+
+    #[test]
+    fn w21_room_wire_not_sent_or_permission_rejected_never_sends_leave() {
+        let (a, b) = (room_call(1), room_call(3));
+        let mut wire = RoomWire::default();
+        assert!(wire.begin(a));
+        assert_eq!(wire.retire(a), None);
+        assert_eq!(wire.joined(a, RoomJoinResult::NotSent), Some(None));
+        assert!(!wire.blocks(a.session, 3, 4));
+        assert_eq!(wire.retire(a), None);
+        let mut mock = RoomServiceMock::default();
+        assert!(mock.explicit_join(a, true));
+        mock.local_stop(a);
+        let denied = classify_room_join(Err(net::Error::EResult(net::eresult::ACCESS_DENIED, String::new())));
+        assert_eq!(denied, RoomJoinResult::Rejected);
+        mock.release_join(a, denied);
+        assert!(mock.explicit_join(b, true));
+        assert_eq!(mock.sent, [RoomRpc::Join(a), RoomRpc::Join(b)]);
+    }
+
+    #[test]
+    fn w21_room_wire_lost_join_receipt_is_not_absence_or_authority_to_leave() {
+        let mut mock = RoomServiceMock::default();
+        let (a, b) = (room_call(1), room_call(3));
+        assert!(mock.explicit_join(a, true));
+        mock.local_stop(a);
+        let unconfirmed = classify_room_join(Err(net::Error::Timeout));
+        assert_eq!(unconfirmed, RoomJoinResult::Unknown);
+        assert_eq!(classify_room_join(Ok(CChatRoomJoinVoiceChatResponse::default())), RoomJoinResult::Unknown);
+        mock.release_join(a, unconfirmed);
+        mock.release_join(a, joined_room()); // no second terminal may change the result
+        assert!(!mock.explicit_join(b, true));
+        assert_eq!(mock.sent, [RoomRpc::Join(a)]);
+    }
+
+    #[test]
+    fn w21_room_wire_unconfirmed_leave_and_old_epoch_cannot_impact_another_room() {
+        let mut mock = RoomServiceMock::default();
+        let (a, b) = (room_call(1), room_call(3));
+        let other = VoiceCallScope { target: CallTarget::Room { group: 3, room: 5 }, ..b };
+        let next_session = VoiceSessionScope { account: 9, epoch: 3 };
+        let next = VoiceCallScope { session: next_session, ..b };
+        assert!(mock.explicit_join(a, true));
+        mock.release_join(a, joined_room());
+        mock.local_stop(a); // membership revoked or explicit Leave: same exact retirement
+        assert!(mock.explicit_join(other, true));
+        mock.release_leave(a, false);
+        mock.release_leave(a, true); // not a second authority after an unknown outcome
+        assert!(!mock.explicit_join(b, true));
+        assert!(mock.wire.blocks(other.session, 3, 5));
+        mock.wire = RoomWire::default(); // same as runner detach, before new account admission
+        assert!(mock.explicit_join(next, true));
+        mock.release_join(a, joined_room());
+        mock.release_leave(a, true);
+        assert!(mock.wire.blocks(next.session, 3, 4));
+        assert_eq!(mock.sent, [RoomRpc::Join(a), RoomRpc::Leave(a), RoomRpc::Join(other), RoomRpc::Join(next)]);
+    }
+
+    #[test]
+    fn w21_room_wire_end_notice_does_not_prove_absence_or_authorize_cleanup() {
+        let (a, b) = (room_call(1), room_call(2));
+        let mut mock = RoomServiceMock::default();
+        assert!(mock.explicit_join(a, true));
+        mock.release_join(a, joined_room());
+        mock.wire.remote_end(a);
+        mock.local_stop(a);
+        assert!(!mock.explicit_join(b, true));
+        assert_eq!(mock.sent, [RoomRpc::Join(a)]);
+    }
+
+    #[test]
+    fn w21_room_wire_pinned_move_preserves_original_membership_until_replacement_result() {
+        let (a, b) = (room_call(1), room_call(2));
+        let mut wire = RoomWire::default();
+        assert!(wire.begin(a));
+        assert!(!wire.can_move(a));
+        assert_eq!(wire.joined(a, joined_room()), Some(None));
+        assert!(wire.can_move(a));
+        wire.move_to(a, b);
+        assert!(!wire.can_move(b));
+        assert_eq!(wire.retire(a), None, "old generation cannot retire successor");
+        assert_eq!(wire.retire(b), Some(a), "no new Join was sent: leave known original only");
+        assert_eq!(wire.retire(b), None);
+        wire.left(a, true);
+        assert!(!wire.blocks(a.session, 3, 4));
+
+        assert!(wire.begin(a));
+        assert_eq!(wire.joined(a, joined_room()), Some(None));
+        wire.move_to(a, b);
+        assert!(wire.begin(b));
+        assert_eq!(wire.retire(b), None);
+        assert_eq!(wire.joined(b, joined_room()), Some(Some(b)));
+        wire.left(a, true);
+        assert!(wire.blocks(b.session, 3, 4));
+        wire.left(b, true);
+        assert!(!wire.blocks(b.session, 3, 4));
+    }
+
     #[test]
     fn ui_w17_endpoint_receipt_cannot_retarget_selection_direction_or_current_call() {
         let session = VoiceSessionScope { account: 7, epoch: 8 };

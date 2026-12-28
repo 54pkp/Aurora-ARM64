@@ -1657,6 +1657,7 @@ pub fn toasts(
     bottom_inset: f32,
     toast_scale: f32,
     steam_skin: bool,
+    notice_rect: Option<egui::Rect>,
 ) {
     let now = ctx.input(|i| i.time);
     if let Some(message) = crate::links::take_page_error(ctx) {
@@ -1680,6 +1681,7 @@ pub fn toasts(
         hide_chat_previews,
         corner,
         now,
+        notice_rect,
     );
 }
 
@@ -2085,6 +2087,7 @@ fn render_toasts(
     hide_chat_previews: bool,
     corner: crate::bigpicture::system::notif_rules::ToastCorner,
     now: f64,
+    notice_rect: Option<egui::Rect>,
 ) {
     if steam_skin {
         coalesce_feedback(toasts, now);
@@ -2120,8 +2123,11 @@ fn render_toasts(
         return;
     }
     let hud = steam_skin.then(|| level_hud_exclusion(ctx)).flatten();
-    let critical = steam_skin.then(|| crate::bigpicture::system::power::critical_countdown_rect(ctx)).flatten();
-    let scoped_slot = protected || critical.is_some() || keyboard.is_some();
+    // The active ROOT banner hands over its actual clipped paint rect from
+    // this pass. Never consult cached Areas or reserve an unpainted banner.
+    let notice = notice_rect.filter(|rect| rect.is_finite()).map(|rect| rect.intersect(viewport))
+        .filter(|rect| rect.is_finite() && rect.is_positive());
+    let scoped_slot = protected || notice.is_some() || keyboard.is_some();
     let count = if scoped_slot { 1 } else { 4 };
     let needs_geometry = scoped_slot || hud.is_some();
     let moved = needs_geometry.then(|| {
@@ -2145,8 +2151,8 @@ fn render_toasts(
             let leading_floor = leading.map_or(viewport.top() + 4.0, |header|
                 viewport.top() + (header + 100.0 * text_factor).max(viewport.height() * 0.42))
                 .max(keyboard_top_floor);
-            let focused = chrome.filter(|_| protected).and_then(|c| c.focused);
-            let blocked: Vec<_> = hud.into_iter().chain(critical).chain(focused).chain(keyboard).collect();
+            let focused = chrome.filter(|_| protected || notice.is_some()).and_then(|c| c.focused);
+            let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(keyboard).collect();
             protected_notice_slot(viewport, limit_bottom, leading_floor, preferred, &blocked, v.card_gap)
         } else {
             // HUD relocation must not undercut a real footer or OSK inset.
@@ -2219,6 +2225,54 @@ fn render_toasts(
     if let Some(delay) = toast_expiry_delay(toasts.iter().rev().take(count).map(|toast| toast.until), now) {
         crate::perf_trace::wake(crate::perf_trace::Wake::Toast);
         ctx.request_repaint_after(delay);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w21_root_toast_avoids_current_banner_hud_focus_and_keeps_original_expiry() {
+    use crate::app::Toast;
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    let theme = Theme::default();
+    let screen = Rect::from_min_max(egui::pos2(6.0, 10.0), egui::pos2(524.0, 665.0));
+    let banner = Rect::from_min_max(screen.min, egui::pos2(screen.right(), 166.0));
+    let hud = Rect::from_min_max(egui::pos2(screen.left(), 190.0), egui::pos2(68.0, 224.0));
+    let focus = Rect::from_min_max(egui::pos2(screen.left(), 244.0), egui::pos2(80.0, 283.0));
+    let footer = Rect::from_min_max(egui::pos2(screen.left(), 588.0), screen.max);
+
+    for steam in [true, false] {
+        let ctx = egui::Context::default();
+        let mut cards = vec![Toast::feedback_for_test("W21 synthetic toast", "original deadline", 5.0)];
+        let mut paint = |now, rect| {
+            let out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                if steam {
+                    set_steam_chrome_footprint(ui.ctx(), footer, 1.42, Some(focus), false);
+                    set_level_hud_exclusion(ui.ctx(), Some(hud));
+                }
+                render_toasts(&mut cards, ui.ctx(), &theme, 48.0, 1.0, steam, true, true,
+                    ToastCorner::TopLeft, now, rect);
+            });
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "W21 synthetic toast" => {
+                    Some(shape.clip_rect)
+                }
+                _ => None,
+            })
+        };
+        let _ = paint(1.0, Some(banner));
+        let clip = paint(2.0, Some(banner)).expect("a clear region exists");
+        assert!(!clip.shrink(0.01).intersects(banner));
+        if steam {
+            assert!(!clip.shrink(0.01).intersects(hud));
+            assert!(!clip.shrink(0.01).intersects(focus));
+            assert!(clip.bottom() <= footer.top() - 8.0);
+        }
+        assert!(paint(3.0, Some(screen)).is_none()); // No room, no overlay.
+        assert!(paint(4.0, Some(banner)).is_some()); // Still within original TTL.
+        assert!(paint(5.0, None).is_none()); // Clear slot cannot resurrect the expired toast.
+        assert!(cards.is_empty());
     }
 }
 
@@ -2683,7 +2737,7 @@ mod tests {
         let mut frame = |now, steam, reduced, corner| {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(
                 egui::Pos2::ZERO, vec2(1000.0, 700.0))), ..Default::default() }, |ui| {
-                render_toasts(&mut cards, ui.ctx(), &theme, 48.0, 1.0, steam, reduced, true, corner, now);
+                render_toasts(&mut cards, ui.ctx(), &theme, 48.0, 1.0, steam, reduced, true, corner, now, None);
             });
             out.textures_delta.clear();
             let mut x = None;
@@ -2725,7 +2779,7 @@ mod tests {
                 let editor = ui.add(egui::TextEdit::singleline(&mut input).id(editor_id));
                 if focus { editor.request_focus(); }
                 render_toasts(&mut toasts, ui.ctx(), &theme, 48.0, 1.0, false, false, true,
-                    crate::bigpicture::system::notif_rules::ToastCorner::BottomRight, now);
+                    crate::bigpicture::system::notif_rules::ToastCorner::BottomRight, now, None);
             });
             out.textures_delta.clear(); // Headless: no GPU consumes the font atlas.
             out
