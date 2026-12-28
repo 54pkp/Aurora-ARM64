@@ -192,6 +192,20 @@ impl Visit {
         !self.store_issued
     }
 
+    /// Submit only the text bound to this visit, not residual text left by
+    /// the previous debounce, an IME edge, a cleared query or another login.
+    /// The first admitted read always replaces the provider slot, even if
+    /// its prior request had the same string (A → B → A).
+    pub(super) fn store_poll(
+        &self, owner: &Owner, session: (u64, u64), query: &str,
+        edit_epoch: u64, submitted: &str, editor_fenced: bool,
+    ) -> Option<bool> {
+        (!editor_fenced && owner.can_read_store() && self.session_current(session)
+            && self.owner.as_ref() == Some(owner) && self.edit_epoch == edit_epoch
+            && !query.is_empty() && self.query == query && submitted == query)
+            .then(|| self.fresh_store_slot())
+    }
+
     pub(super) fn store_polled(&mut self) {
         self.store_issued = true;
     }
@@ -342,6 +356,10 @@ impl Visit {
 
     pub(super) fn focus_anchor(&self) -> Option<FocusAnchor> {
         self.focus_anchor
+    }
+
+    pub(super) fn clear_focus(&mut self) {
+        self.focus_anchor = None;
     }
 
     fn anchor_current(&self, anchor: FocusAnchor) -> bool {
@@ -583,6 +601,75 @@ mod tests {
         assert!(view.fresh_store_slot());
         assert!(!view.current(old, &owner(7, "english"), "a", 3));
         assert!(view.current(view.key(Source::Store, 42), &owner(7, "english"), "a", 3));
+    }
+
+    #[test]
+    fn w41_synthetic_store_responses_cannot_cross_a_clear_edit_locale_or_login() {
+        use std::{cell::RefCell, rc::Rc};
+        type Slot = Rc<RefCell<Option<Projection<Vec<u32>>>>>;
+        fn poll(
+            visit: &mut Visit, slot: &mut Slot, owner: &Owner, session: (u64, u64),
+            query: &str, epoch: u64, submitted: &str, ime: bool,
+        ) -> bool {
+            let Some(fresh) = visit.store_poll(owner, session, query, epoch, submitted, ime)
+                else { return false };
+            if fresh {
+                *slot = Slot::default();
+            }
+            let response = slot.borrow();
+            let count = match &*response {
+                Some(Projection::Ready(rows)) => Some(rows.len()),
+                Some(Projection::Empty) => Some(0),
+                _ => None,
+            };
+            visit.observe_store(true, response.as_ref().unwrap_or(&Projection::Loading));
+            visit.set_source_count(Source::Store, count);
+            true
+        }
+
+        let mut visit = Visit::default();
+        let mut slot = Slot::default();
+        let account = owner(42, "japanese");
+        let session = (8, 10);
+        let a = "二つ\u{1f980}";
+        let b = "new query";
+        visit.sync_session(session);
+        visit.sync(account.clone(), a, 1, 1, false);
+        assert!(poll(&mut visit, &mut slot, &account, session, a, 1, a, false));
+        let first = slot.clone();
+        let old_hit = visit.key(Source::Store, 123);
+        visit.sync(account.clone(), b, 2, 1, false);
+        assert!(!poll(&mut visit, &mut slot, &account, session, b, 2, a, false));
+        visit.sync(account.clone(), a, 3, 1, false);
+        *first.borrow_mut() = Some(Projection::Ready(vec![123]));
+        assert!(!poll(&mut visit, &mut slot, &account, session, a, 3, a, true));
+        assert!(poll(&mut visit, &mut slot, &account, session, a, 3, a, false));
+        assert!(!Rc::ptr_eq(&first, &slot));
+        assert!(slot.borrow().is_none());
+        assert!(!visit.current(old_hit, &account, a, 3));
+        *slot.borrow_mut() = Some(Projection::Empty);
+        assert!(poll(&mut visit, &mut slot, &account, session, a, 3, a, false));
+        assert_eq!(visit.pill_count(Scope::Store), Some(0));
+
+        let empty_slot = slot.clone();
+        visit.sync(account.clone(), "", 4, 1, false);
+        assert!(!poll(&mut visit, &mut slot, &account, session, "", 4, a, false));
+        assert!(!poll(&mut visit, &mut slot, &account, session, "", 4, "", false));
+        assert!(Rc::ptr_eq(&empty_slot, &slot)); // cleared zero must not reissue the old search
+        assert_eq!(visit.pill_count(Scope::Store), None);
+
+        let locale = owner(42, "schinese");
+        visit.sync(locale.clone(), a, 5, 1, false);
+        assert!(!poll(&mut visit, &mut slot, &account, session, a, 5, a, false));
+        let relogin = (8, 11);
+        visit.sync_session(relogin);
+        let replacement = owner(87, "schinese");
+        visit.sync(replacement.clone(), a, 6, 1, false);
+        assert!(!poll(&mut visit, &mut slot, &locale, relogin, a, 6, a, false));
+        assert!(!poll(&mut visit, &mut slot, &replacement, session, a, 6, a, false));
+        assert!(poll(&mut visit, &mut slot, &replacement, relogin, a, 6, a, false));
+        assert!(!Rc::ptr_eq(&empty_slot, &slot));
+        assert!(slot.borrow().is_none());
     }
 
     #[test]
