@@ -76,6 +76,26 @@ pub(crate) struct OverviewLayout {
     pub(crate) top_h: f32,
 }
 
+/// Shared geometry for the four scoped overview axis controls. The same
+/// rectangles own painting, hit testing, directional registration and extent.
+pub(super) struct OverviewAxisRow {
+    pub card: Rect,
+    pub label: Rect,
+    pub control: Rect,
+}
+pub(super) fn overview_axis_row(left: f32, width: f32, y: f32, s: f32, _gain: bool) -> OverviewAxisRow {
+    let label_h=(32.0*s).max(26.0);
+    let input_h=(44.0*s).max(paint::MIN_HIT_TARGET_PX);
+    let inset=(12.0*s).min(width*0.25);
+    let card=Rect::from_min_size(pos2(left,y),vec2(width,label_h+input_h+4.0*s));
+    let label=Rect::from_min_size(pos2(left+inset,y),vec2((width-2.0*inset).max(0.0),label_h));
+    let control=Rect::from_min_size(pos2(label.left(),label.bottom()),vec2(label.width(),input_h));
+    OverviewAxisRow{card,label,control}
+}
+pub(super) fn overview_axes_height(s:f32)->f32{
+    4.0*(overview_axis_row(0.0,300.0,0.0,s,true).card.height()+6.0*s)
+}
+
 pub(crate) fn overview_layout(view: Rect, top: f32, s: f32) -> OverviewLayout {
     let width = (view.width() * 0.66)
         .clamp(580.0 * s, 800.0 * s)

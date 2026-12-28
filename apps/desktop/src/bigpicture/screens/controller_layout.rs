@@ -14,7 +14,8 @@ use crate::bigpicture::{
         ControllerLayoutSummarySpec,
     },
     steam_ui::{
-        controller::{controller_calibration_paint as cal_paint, controller_scale_for_preference},
+        controller::{controller_calibration_paint as cal_paint, controller_scale_for_preference,
+            ControllerAxisField as AxisField, ControllerQuickAxes},
         controller_overview_paint::configurator as cfg_paint,
         glyphs::SteamGlyph,
     },
@@ -1640,23 +1641,16 @@ fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),ActionSet }
 
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum AxisField { StickGain, StickInvert, PadGain, PadInvert }
 impl AxisField {
-    fn title(self)->&'static str{match self{
-        Self::StickGain=>t!("Right stick sensitivity"),Self::StickInvert=>t!("Right stick invert Y"),
-        Self::PadGain=>t!("Right trackpad sensitivity"),Self::PadInvert=>t!("Right trackpad invert Y"),
-    }}
-    fn is_gain(self)->bool{matches!(self,Self::StickGain|Self::PadGain)}
-    fn is_pad(self)->bool{matches!(self,Self::PadGain|Self::PadInvert)}
-    fn gain(self,t:ScopedAxisTuning)->u16{if self==Self::StickGain{t.right_stick_gain_pct}else{t.right_pad_gain_pct}}
-    fn inverted(self,t:ScopedAxisTuning)->bool{if self==Self::StickInvert{t.right_stick_invert_y}else{t.right_pad_invert_y}}
     fn options(self,t:ScopedAxisTuning)->(Vec<String>,usize){
         if self.is_gain(){
-            let mut values=vec![25,50,75,100,125,150,175,200,self.gain(t)];
-            values.sort_unstable();values.dedup();let index=values.iter().position(|&v|v==self.gain(t)).unwrap_or(usize::MAX);
-            (values.iter().map(|v|format!("{v}%")).collect(),index)
+            ((25..=200).map(|v|format!("{v}%")).collect(), self.gain(t).checked_sub(25)
+                .filter(|&i|i<=175).map_or(usize::MAX,usize::from))
         }else{(vec![t!("Off").into(),t!("On").into()],usize::from(self.inverted(t)))}
+    }
+    fn index_for(self,value:u16)->Option<usize>{
+        if self.is_gain(){(25..=200).contains(&value).then(||usize::from(value-25))}
+        else{(value<=1).then_some(usize::from(value))}
     }
     fn current(self,t:ScopedAxisTuning)->String{
         if self.is_gain(){format!("{}%",self.gain(t))}else if self.inverted(t){t!("On").into()}else{t!("Off").into()}
@@ -1664,8 +1658,8 @@ impl AxisField {
     fn next(self,t:ScopedAxisTuning,index:usize)->Option<ScopedAxisTuning>{
         let mut next=t;
         if self.is_gain(){
-            let mut values=vec![25,50,75,100,125,150,175,200,self.gain(t)];values.sort_unstable();values.dedup();
-            let value=*values.get(index)?;
+            let value=u16::try_from(index).ok()?.checked_add(25)?;
+            if value>200{return None;}
             if self==Self::StickGain{next.right_stick_gain_pct=value;}else{next.right_pad_gain_pct=value;}
         }else{
             let value=match index{0=>false,1=>true,_=>return None};
@@ -1687,12 +1681,13 @@ fn scoped_dpad_saved(cfg:&GameControllerConfig,id:AppId,identity:Option<&serde_j
     NativeAxisGroup::desired(id,&cfg.native_axes,identity?).map(|v|v.dpad_mode)
 }
 #[derive(Clone,Copy)]
-enum ReviewOrigin { Card(usize,&'static str,usize), Row(usize,usize,bool), Stage(&'static str) }
+enum ReviewOrigin { Card(usize,&'static str,usize), Row(usize,usize,bool), Stage(&'static str), OverviewAxis(AxisField) }
 impl ReviewOrigin {
     fn id(self,scope:Visit,epoch:u64)->Id {
         match self {
             Self::Card(tab,tag,idx)=>Id::unique(("bp-steam-cfg-card",scope.owner,scope.game,scope.opened,epoch,tab,tag,idx)),
             Self::Stage(tag)=>Id::unique(("bp-stage2-ctrl",scope.owner,scope.game,scope.opened,epoch,tag)),
+            Self::OverviewAxis(field)=>crate::bigpicture::steam_ui::controller::overview_axis_id(scope.game,field),
             Self::Row(sec,idx,gear)=>{
                 let id=Id::unique(("bp-steam-ctrl-row",scope.owner,scope.game,scope.opened,epoch,sec,idx));
                 if gear {id.with("gap4-gear")}else{id}
@@ -2197,6 +2192,7 @@ pub(in crate::bigpicture) struct Picker {
     calibration_restore: Option<(cfg_paint::ConfiguratorNavTab, usize)>,
     summary_set: usize,
     config_review:Option<ConfigReview>,
+    overview_axis_proposal:Option<usize>,
     native_view_cache:Option<NativeViewCache>,
     native_endpoint:Option<NativeEndpoint>,
     gyro_view_cache:Option<NativeViewCache>,
@@ -2314,6 +2310,38 @@ fn shoulder_key_source(bp: &BigPicture, f: &Frame, scope: Visit, saved: &Binding
     })
 }
 
+fn axis_paint_proof(visit:Visit,identity:&serde_json::Value,endpoint:&NativeEndpoint,
+    stamp:(u64,u64,u64,u64),tuning:ScopedAxisTuning)->Option<Id>{
+    Some(Id::new(("w34-axis-presentation",visit.owner,visit.game,visit.opened,
+        identity.to_string(),endpoint.id(),endpoint.generation(),stamp,serde_json::to_string(&tuning).ok()?)))
+}
+
+fn axis_review_surface_ready(bp:&BigPicture,ui:&Ui)->bool{
+    use crate::bigpicture::steam_ui::controller::axis_review_input_live;
+    interactive(bp,ui) && axis_review_input_live(ui)
+        && !bp.pin_modal_open() && !bp.osk_open()
+        && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+}
+
+fn axis_quick_presentation(display:&DisplayState,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig,
+    endpoint:Option<&NativeEndpoint>,busy:bool)->ControllerQuickAxes{
+    if !client::STANDALONE_ARM || !editable_key_source(saved){return ControllerQuickAxes::blocked(t!("Read only"));}
+    let Some(endpoint)=endpoint else{return ControllerQuickAxes::blocked(t!("Controller unavailable"));};
+    if busy{return ControllerQuickAxes::blocked(t!("Game is busy"));}
+    let Some(ctx)=display.ready()else{return ControllerQuickAxes::blocked(display.caption());};
+    if ctx.endpoint.as_ref()!=Some(endpoint) || ctx.device.is_none() || ctx.scope.get("device").is_none(){
+        return ControllerQuickAxes::blocked(t!("Controller unavailable"));
+    }
+    if ctx.install.is_none(){return ControllerQuickAxes::blocked(t!("No source layout"));}
+    let identity=ctx.selected(cfg).and_then(|i|ctx.identity(i)).unwrap_or_else(||ctx.scope.clone());
+    let Some(tuning)=NativeAxisGroup::desired(visit.game,&cfg.native_axes,&identity).filter(|t|t.valid())else{
+        return ControllerQuickAxes::blocked(t!("Source layout unavailable"));
+    };
+    let Some(proof)=axis_paint_proof(visit,&identity,endpoint,(ctx.actor_login,ctx.ui_login,ctx.preferences,ctx.revision),tuning)
+        else{return ControllerQuickAxes::blocked(t!("Source layout unavailable"));};
+    ControllerQuickAxes{tuning:Some(tuning),proof:Some(proof),reason:t!("Saved"),pad_supported:axis_pad_capable(endpoint)}
+}
+
 impl Picker {
     fn native_paint_scope(&mut self,bp:&BigPicture,ui:&Ui,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig)->Option<serde_json::Value>{
         let display=display_context(bp,ui,f,visit,saved,self.native_endpoint.as_ref());
@@ -2352,10 +2380,13 @@ impl Picker {
         self.switch(View::ConfigChoice);
         self.config_review=Some(review);
     }
-    fn open_axis_review(&mut self,field:AxisField,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice){
-        if self.view!=View::Browse || !client::STANDALONE_ARM{return;}
+    fn open_axis_review(&mut self,field:AxisField,origin:ReviewOrigin,bp:&BigPicture,ui:&Ui,f:&Frame,scope:Visit,saved:&BindingChoice,paint_proof:Id){
+        if self.view!=View::Browse || !client::STANDALONE_ARM || !axis_review_surface_ready(bp,ui){return;}
         let Some(ticket)=scoped_axis_tuning_read(bp,ui,f,scope.game,self.native_endpoint.as_ref())else{self.record_controller_save(false);return;};
-        if field.is_pad() && !axis_pad_capable(&ticket.endpoint){self.record_controller_save(false);return;}
+        if (field.is_pad() && !axis_pad_capable(&ticket.endpoint))
+            || axis_paint_proof(ticket.visit,&ticket.scope,&ticket.endpoint,ticket.stamp,ticket.tuning)!=Some(paint_proof){
+            self.record_controller_save(false);return;
+        }
         let Some(mut review)=ConfigReview::capture(ReviewKind::Axis(field),origin,scope,saved,bp,f,Some(&ticket.endpoint))else{self.record_controller_save(false);return;};
         if review.expected!=ticket.expected || review.native_scope.as_ref()!=Some(&ticket.scope){self.record_controller_save(false);return;}
         review.axis_ticket=Some(ticket);self.switch(View::ConfigChoice);self.config_review=Some(review);
@@ -2477,6 +2508,7 @@ impl Picker {
         if view != View::Templates {
             self.catalog_search.finish(false);
         }
+        if view != View::ConfigChoice { self.overview_axis_proposal=None; }
         if matches!(view, View::Browse | View::Closed) {
             self.catalog_search = CatalogSearch::default();
         }
@@ -2560,8 +2592,14 @@ impl Picker {
             return true;
         }
         if self.view==View::ConfigChoice {
-            self.config_return=self.config_review.take().map(|r|r.origin);
-            self.switch(View::Browse);
+            let origin=self.config_review.take().map(|r|r.origin);
+            if matches!(origin,Some(ReviewOrigin::OverviewAxis(_))){
+                self.return_to_entry=true;
+                self.switch(View::Closed);
+            }else{
+                self.config_return=origin;
+                self.switch(View::Browse);
+            }
             return true;
         }
         if let View::KeyBinding(key, gear) = self.view {
@@ -3891,23 +3929,29 @@ fn draw_steam_configurator_editor(
         }
         false
     };
+    let axis_state=if client::STANDALONE_ARM && matches!(active_tab,Tab::Joysticks|Tab::Trackpads){
+        let endpoint=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
+        axis_quick_presentation(&display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()),
+            scope,saved,cfg,endpoint.as_ref(),overview_busy(f,id))
+    }else{ControllerQuickAxes::blocked(t!("Unavailable"))};
     let axis_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,field:AxisField|{
         let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
         let control=cfg_paint::BindingRowControlLayout::compute(card,cs).standalone_dropdown;
-        let endpoint=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
-        let supported=endpoint.as_ref().is_some_and(|e|!field.is_pad()||axis_pad_capable(e));
-        let tuning=native_identity.as_ref().and_then(|scope|NativeAxisGroup::desired(id,&cfg.native_axes,scope));
-        let enabled=client::STANDALONE_ARM && supported && tuning.is_some() && !overview_busy(f,id);
-        let value=if !supported{t!("Controller unavailable").into()}else if let Some(t)=tuning{field.current(t)}else{t!("Checking layout").into()};
-        let hit=enabled.then(||bp.focus.item(ui,row_key("drop",index),control,ui.clip_rect(),Place::Page));
+        let enabled=axis_state.value(field).is_some();
+        let value=axis_state.value(field).map_or_else(||axis_state.reason(field).into(),|t|field.current(t));
+        let row_id=row_key("drop",index);
+        if !enabled&&bp.focus.current==Some(row_id){
+            bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
+        }
+        let hit=enabled.then(||bp.focus.item(ui,row_id,control,ui.clip_rect(),Place::Page));
         let focused=hit.as_ref().is_some_and(|h|h.focused);
         if focused{bp.focus.hide_ring();}
         cfg_paint::paint_standalone_dropdown_row(ui.painter(),card,cs,focused,field.title(),&value,
             if !enabled{State::Disabled}else if focused{State::Focused}else{State::Normal});
         *y+=card_h+card_gap;
-        if ready && !bp.focus.moved && ui.clip_rect().contains_rect(control) && f.view.contains_rect(control)
-            && hit.is_some_and(|h|h.activated) {
-            picker.open_axis_review(field,ReviewOrigin::Card(tab_idx,"drop",index),bp,ui,f,scope,saved);
+        if let Some(hit)=hit.as_ref() && let Some(proof)=axis_state.proof
+            && !bp.focus.moved && personal_action_ready(ui,f,ready,hit,control){
+            picker.open_axis_review(field,ReviewOrigin::Card(tab_idx,"drop",index),bp,ui,f,scope,saved,proof);
             ui.ctx().request_repaint();return true;
         }
         false
@@ -4990,6 +5034,7 @@ pub(super) fn overview_summary(id: AppId) -> super::super::steam_ui::controller:
     ].map(|binding| preset_action_label(binding).to_owned());
     ControllerQuickSummary { extended_buttons_enabled: cfg.extended_buttons_enabled, rear_bindings, gyro_mode: if client::STANDALONE_ARM{t!("Select controller")}else{cfg.gyro_behavior.label()},
         action_sets: Vec::new(), active_action_set: None, saved_layout: None,
+        axes:client::STANDALONE_ARM.then(||ControllerQuickAxes::blocked(t!("Unavailable"))),
     }
 }
 
@@ -5003,6 +5048,12 @@ pub(super) fn overview_summary_scoped(
     if let Some(scope) = visit(bp, f, id) {
         let saved = client::app_binding(id);
         let display=display_context(bp,ui,f,scope,&saved,bp.settings.layout.native_endpoint.as_ref());
+        if client::STANDALONE_ARM{
+            let endpoint=selected_endpoint(&client::poll_controllers(),bp.settings.layout.native_endpoint.as_ref());
+            out.axes=Some(if overview_interactive(bp,ui,f,id){
+                axis_quick_presentation(&display,scope,&saved,&controller_config(id),endpoint.as_ref(),overview_busy(f,id))
+            }else{ControllerQuickAxes::blocked(t!("Read only"))});
+        }
         if let Some(ctx) = display.ready() {
             let eligible: Vec<_> = (0..ctx.sets.len()).filter(|&i| ctx.selectable(i)).collect();
             out.action_sets = eligible.iter().map(|&i| summary_caption(&ctx.sets[i].title)).collect();
@@ -5102,6 +5153,26 @@ fn w33_axis_choices_preserve_other_axes_and_native_modes(){
     let next=AxisField::PadInvert.next(original,1).unwrap();
     assert_eq!(next,ScopedAxisTuning{right_pad_invert_y:true,..original});
     assert!(AxisField::StickInvert.next(original,2).is_none());
+    for field in [AxisField::StickGain,AxisField::PadGain]{
+        let (values,_)=field.options(original);assert_eq!(values.len(),176);
+        for value in [25,100,137,200]{
+            let index=field.index_for(value).unwrap();
+            assert_eq!(values[index],format!("{value}%"));
+            let next=field.next(original,index).unwrap();
+            assert_eq!(field.gain(next),value);
+            assert_eq!(next,if field==AxisField::StickGain{
+                ScopedAxisTuning{right_stick_gain_pct:value,..original}
+            }else{ScopedAxisTuning{right_pad_gain_pct:value,..original}});
+        }
+        assert!(field.index_for(24).is_none()&&field.index_for(201).is_none());
+    }
+    let next=AxisField::StickInvert.next(original,0).unwrap();
+    assert_eq!(next,ScopedAxisTuning{right_stick_invert_y:false,..original});
+    for state in [DisplayState::Checking,DisplayState::Missing,DisplayState::Failed]{
+        let blocked=ControllerQuickAxes::blocked(state.caption());
+        assert!(blocked.value(AxisField::StickGain).is_none());
+        assert_eq!(blocked.reason(AxisField::StickGain),state.caption());
+    }
 }
 
 /// For the next scoped quick settings UI: capture only at explicit review,
@@ -5218,6 +5289,41 @@ pub(super) fn overview_control(
     if !matches!(action, Action::OpenOverviewHelp) && overview_busy(f, id) {
         f.actions.push(extensions::Action::Toast(t!("Game is busy").into()));
         return;
+    }
+    if let Action::ReviewAxis{field,proof,proposed}=action{
+        let opener=controller::overview_axis_id(id,field);
+        let Some((card,Place::Page))=bp.focus.focused()else{return;};
+        if !client::STANDALONE_ARM || bp.focus.current!=Some(opener) || !f.view.contains_rect(card)
+            || !axis_review_surface_ready(bp,ui)
+            || !controller::take_overview_axis_witness(ui,id,field,proof,proposed,card){
+            return;
+        }
+        let saved=client::app_binding(id);
+        let selected=bp.settings.layout.native_endpoint.clone();
+        let Some(ticket)=scoped_axis_tuning_read(bp,ui,f,id,selected.as_ref())else{
+            f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));return;
+        };
+        if (field.is_pad()&&!axis_pad_capable(&ticket.endpoint))
+            || axis_paint_proof(ticket.visit,&ticket.scope,&ticket.endpoint,ticket.stamp,ticket.tuning)!=Some(proof){
+            f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));return;
+        }
+        let proposal=if let Some(value)=proposed{
+            let Some(index)=field.index_for(value)else{return;};
+            if field.next(ticket.tuning,index).is_none(){return;}Some(index)
+        }else{None};
+        let Some(mut review)=ConfigReview::capture(ReviewKind::Axis(field),ReviewOrigin::OverviewAxis(field),
+            scope,&saved,bp,f,Some(&ticket.endpoint))else{return;};
+        if review.expected!=ticket.expected || review.native_scope.as_ref()!=Some(&ticket.scope){return;}
+        review.axis_ticket=Some(ticket);
+        let root=f.app.local.steam_root.clone();
+        let picker=&mut bp.settings.layout;
+        if picker.root!=root||picker.wake!=wake{*picker=Picker::default();}
+        picker.root=root;picker.seen=ui.ctx().cumulative_frame_nr();picker.wake=wake;picker.pads=Some(bp.pads);
+        picker.native_endpoint=selected;
+        picker.selection.bind(scope,&saved);
+        picker.overview_opener=Some(opener);picker.rear_anchor=None;picker.overview_r5=false;
+        picker.switch(View::ConfigChoice);picker.config_review=Some(review);picker.overview_axis_proposal=proposal;
+        bp.focus.current=None;bp.focus.moved=true;ui.ctx().request_repaint();return;
     }
     let edit = match action {
         Action::SelectActionSet(_) => {
@@ -5480,7 +5586,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     if picker.view==View::ConfigChoice {
         use crate::bigpicture::steam_ui::primitives::{self,SpDropdownOutcome};
         if let Some(review)=picker.config_review.as_ref() {
-            let (title,mut labels,selected)=review.options();
+            if let ReviewKind::Axis(field)=review.kind{
+                let snapshot=client::poll_controllers();
+                let observed=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
+                let roster=snapshot.controllers.iter().map(CalDevice::from_pad).collect::<Option<Vec<_>>>();
+                let current=review.axis_ticket.as_ref().is_some_and(|ticket|
+                    observed.as_ref()==Some(&ticket.endpoint) && (!field.is_pad()||axis_pad_capable(&ticket.endpoint))
+                    && roster.as_ref()==Some(&review.devices) && !overview_busy(f,id)
+                    && ticket.stamp==(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision(),
+                        client::ActionSetSummary::selection_revision(id)));
+                if !current{picker.back();bp.focus.moved=true;ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());}
+            }
+            let (title,mut labels,mut selected)=review.options();
+            let is_axis=matches!(review.kind,ReviewKind::Axis(_));
+            let proposed=picker.overview_axis_proposal;
+            if let (ReviewKind::Axis(field),Some(index),Some(ticket))=(review.kind,proposed,review.axis_ticket.as_ref()){
+                let Some(next)=field.next(ticket.tuning,index)else{
+                    picker.back();bp.settings.layout=picker;return Some(f.view.height());
+                };
+                labels=vec![format!("{}: {} → {}",t!("Confirm"),field.current(ticket.tuning),field.current(next))];
+                selected=0;
+            }
             if let ReviewKind::Native(source,_) = review.kind {
                 let snapshot=client::poll_controllers();
                 let observed=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
@@ -5532,10 +5658,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             let owner=Id::unique(("bp-scoped-controller-choice",scope.owner,id,scope.opened,epoch));
             match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,f.view,title,&refs,selected,s,owner,review.origin.id(scope,epoch),false) {
                 SpDropdownOutcome::Cancelled=>{picker.back();}
-                SpDropdownOutcome::Selected(i) if ready=>{
+                SpDropdownOutcome::Selected(i) if ready && (!is_axis || axis_review_surface_ready(bp,ui))=>{
                     if i!=cancel {
                         let selected=if review.kind==ReviewKind::Gyro{picker.gyro_native_endpoint.as_ref()}else{picker.native_endpoint.as_ref()};
-                        let apply=||review.apply(bp,ui,f,scope,&saved,selected,i);
+                        let apply=||review.apply(bp,ui,f,scope,&saved,selected,proposed.unwrap_or(i));
                         let ok=match (input.as_ref(),wake){(Some(src),Some(stamp))=>src.if_current(stamp,apply).unwrap_or(false),(None,None)=>apply(),_=>false};
                         if !ok {f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").into()));}
                         picker.record_controller_save(ok);
@@ -6386,23 +6512,27 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                         }
                     }
                     if client::STANDALONE_ARM && picker.steam_section==ControllerBindingSection::Joysticks {
-                        let identity=picker.native_paint_scope(bp,ui,f,scope,&saved,&cfg);
-                        let tuning=identity.as_ref().and_then(|scope|NativeAxisGroup::desired(id,&cfg.native_axes,scope));
                         let endpoint=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
+                        let axis_state=axis_quick_presentation(&display_context(bp,ui,f,scope,&saved,picker.native_endpoint.as_ref()),
+                            scope,&saved,&cfg,endpoint.as_ref(),overview_busy(f,id));
                         for (tag,field) in [("axis-stick-gain",AxisField::StickGain),("axis-stick-invert",AxisField::StickInvert),
                             ("axis-pad-gain",AxisField::PadGain),("axis-pad-invert",AxisField::PadInvert)] {
-                            let row=rect(y);let full=ui.clip_rect().contains_rect(row)&&f.view.contains_rect(row);
-                            let supported=endpoint.as_ref().is_some_and(|e|!field.is_pad()||axis_pad_capable(e));
-                            let enabled=supported&&tuning.is_some()&&!overview_busy(f,id);
-                            let hit=enabled.then(||bp.focus.item(ui,stage2_key(tag),row,ui.clip_rect(),Place::Page));
+                            let row=rect(y);
+                            let enabled=axis_state.value(field).is_some();
+                            let row_id=stage2_key(tag);
+                            if !enabled&&bp.focus.current==Some(row_id){
+                                bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
+                            }
+                            let hit=enabled.then(||bp.focus.item(ui,row_id,row,ui.clip_rect(),Place::Page));
                             let focused=hit.as_ref().is_some_and(|h|h.focused);if focused{bp.focus.hide_ring();}
-                            let value=if !supported{t!("Controller unavailable").into()}else if let Some(t)=tuning{field.current(t)}else{t!("Checking layout").into()};
+                            let value=axis_state.value(field).map_or_else(||axis_state.reason(field).into(),|t|field.current(t));
                             use cfg_paint::ControlVisualState as State;
                             cfg_paint::paint_inline_action_row(ui.painter(),row,s,focused,field.title(),&value,
                                 if !enabled{State::Disabled}else if focused{State::Focused}else{State::Normal});
                             y+=step;
-                            if ready&&full&&!bp.focus.moved&&hit.is_some_and(|h|h.activated){
-                                picker.open_axis_review(field,ReviewOrigin::Stage(tag),bp,ui,f,scope,&saved);
+                            if let Some(hit)=hit.as_ref() && let Some(proof)=axis_state.proof
+                                && !bp.focus.moved && personal_action_ready(ui,f,ready,hit,row){
+                                picker.open_axis_review(field,ReviewOrigin::Stage(tag),bp,ui,f,scope,&saved,proof);
                                 ui.ctx().request_repaint();bp.settings.layout=picker;return Some(y-top);
                             }
                         }
