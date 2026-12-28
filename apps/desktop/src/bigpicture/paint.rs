@@ -220,7 +220,7 @@ const CONTROL: &[&str] = &[
     "Allow downloads while playing", "Apply", "Ask which account to use", "Audio", "Audio input",
     "Audio output", "Aurora version", "Auto", "Auto Do Not Disturb in games",
     "Auto-mute on unplug", "Auto-sleep on AC", "Auto-sleep on battery", "Automatic",
-    "Automatic updates", "Automatically Set Resolution", "Back", "Battery", "Battery charge limit",
+    "Automatic updates", "Automatically Set Resolution", "Automatically Scale User Interface", "Back", "Battery", "Battery charge limit",
     "Battery health", "Betas", "Bluetooth", "Brightness", "Browse files", "Browse local files",
     "Button hints", "Cancel", "Charge limit (last sensor reading)", "Charge limit request",
     "Clean up", "Cleanup", "Clear picture cache", "Close", "Close to tray", "Cold-Boot Clock Sync",
@@ -266,7 +266,7 @@ const CONTROL: &[&str] = &[
     "Refresh rate", "Refresh storage info", "Reload themes", "Reorder controllers",
     "Reset Display Colors to Default", "Reset calibration", "Resolution", "Restart", "Resume",
     "Return to Gaming Mode", "Review", "Right stick deadzone", "Run Clock Sync Diagnostics",
-    "SSH safety guard", "Save", "Saved Proton is unavailable", "Screenshot management",
+    "SSH safety guard", "Save", "Save scale", "Saved Proton is unavailable", "Screenshot management",
     "Scroll speed", "Search", "Select", "Session", "Settings", "Settings view", "Shortcut",
     "Show What's new", "Show speeds in bits per second", "Show the overlay in games", "Shut Down",
     "Sleep", "Sleep inhibition", "Smooth scrolling", "Sort", "Sort by", "Speed limit",
@@ -1428,6 +1428,62 @@ mod w28_control_tests {
                         "Reset quarantine: PrivatePlugin", "Decky Loader 3.2.0"] {
             assert!(qa_control_label(private).is_none());
         }
+    }
+    #[test]
+    fn w43_scale_controls_export_only_exact_english_and_chinese_labels() {
+        // Run only this synthetic fixture in its own test process: the locale is global.
+        const CHILD: &str = "AURORA_W43_SCALE_QA_LABEL_FIXTURE";
+        const DONE: &str = "w43-scale-qa-label-fixture-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", exact, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .expect("launch offline QA label fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains(DONE),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        i18n::set_language(i18n::Lang::SimplifiedChinese);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(360., 200.));
+        let row = Rect::from_min_size(pos2(20., 20.), vec2(300., 40.));
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+            |ui| {
+                for (key, zh) in [
+                    ("Automatically Scale User Interface", "自动缩放用户界面"),
+                    ("Save scale", "保存缩放设置"),
+                ] {
+                    assert_eq!(i18n::tr(key), zh);
+                    for label in [key, zh] {
+                        qa_begin_frame(true);
+                        qa_record_control(ui.painter(), row, label);
+                        assert_eq!(qa_lookup_label(row).as_deref(), Some(label));
+
+                        qa_begin_frame(true);
+                        qa_push_control(ui.painter(), row, "On");
+                        qa_record_control(ui.painter(), row, &format!("{label}: synthetic-private-note"));
+                        assert_eq!(qa_lookup_label(row), None);
+                    }
+                }
+
+                qa_begin_frame(true);
+                qa_push_control(ui.painter(), row, "On");
+                qa_record_control(ui.painter(), row, "Unknown synthetic control");
+                assert_eq!(qa_lookup_label(row), None);
+                qa_begin_frame(false);
+            },
+        );
+        out.textures_delta.clear();
+        println!("{DONE}");
     }
     #[test]
     fn fixed_controls_are_reportable_but_free_text_is_not() {
