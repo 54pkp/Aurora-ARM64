@@ -651,6 +651,19 @@ def _policy_span(source: Path, first: str, last: str) -> str:
     return text[begin:end]
 
 
+def _resume_probe_source(desktop_src: Path) -> str:
+    # display_ergonomics exercises crate-root QA persistence, including
+    # directory/file identity and fail-closed permission checks. Compile
+    # those actual definitions at the probe root; neither a dummy policy
+    # nor the GUI entry point belongs in this standalone fixture.
+    qa_persistence = _policy_span(
+        desktop_src / "main.rs",
+        '#[cfg(target_os = "linux")]\nstruct OdinQaAccessibilityRoot {',
+        "\nfn should_skip_boot_window_icon(",
+    )
+    return PROBE + "\n" + qa_persistence
+
+
 def _write_resume_policy_fixture(system_src: Path, system_dst: Path) -> None:
     # Keep the existing isolated hardware/locale adapters. Import the real
     # data models and pure policies, rather than inventing weaker stand-ins.
@@ -724,7 +737,7 @@ def main():
             stub_src.mkdir(parents=True)
             (stub_src.parent / "Cargo.toml").write_text(toml_text, encoding="utf-8")
             (stub_src / "lib.rs").write_text(lib_text, encoding="utf-8")
-        (src / "lib.rs").write_text(PROBE, encoding="utf-8")
+        (src / "lib.rs").write_text(_resume_probe_source(DESKTOP), encoding="utf-8")
         subprocess.run(
             [
                 "cargo", "test", "--offline", "--lib", "--jobs", "2",
