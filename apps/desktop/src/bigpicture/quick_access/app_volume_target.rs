@@ -667,6 +667,15 @@ impl Gate {
         })
     }
 
+    /// A joined playback with competing or inconsistent games never has a
+    /// dedicated target. Preserve the native slider geometry without a value.
+    pub(super) fn draw_ambiguous_game(&mut self, rows: &mut DrawerRows<'_>, step: Step) {
+        self.reset();
+        level(rows, step, "app-volume-ambiguous", super::icons::SPEAKER_HIGH,
+            super::t!("Per-app volume"), None, 0, false);
+        rows.note(super::t!("No single running game is confirmed. Use the mixer."));
+    }
+
     /// Production game audio preserves the slider shape even when the raw
     /// publication is absent or ambiguous. No sample must look like 0%.
     pub(super) fn draw_live_game(
@@ -1362,6 +1371,54 @@ mod tests {
         assert!(press.authorize(pulse(&playing)).is_none());
         // An idle desktop never offers an actionable game-volume binding.
         assert!(select(None, pulse(&chat)).is_none());
+    }
+
+    #[test]
+    fn w34_multiple_playback_retires_held_dedicated_track_even_if_steam_stream_is_unchanged() {
+        let playing = [stream("41", "Synthetic game A", Some(42), 26)];
+        let latest = pulse(&playing);
+        let binding = select(Some(42), latest).unwrap();
+        let ctx = egui::Context::default();
+        let mut focus = Focus::default();
+        let mut gate = Gate::default();
+        focus.current = Some(binding.row_id());
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, vec![]).is_none());
+        let pressed = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, pointer(true))
+            .expect("fresh press on the exclusive Steam track");
+        assert_eq!(pressed.authorize(latest).map(|(id, _)| id), Some("41"));
+        assert!(gate.pointer_owner && pressed.active());
+
+        // B joins while the old pointer is held. The dedicated adapter paints
+        // the unavailable row, regardless of A's unchanged audio publication.
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let theme = Theme::default();
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), ..Default::default()
+        }, |ui| {
+            focus.begin(ui, None, false);
+            let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
+                span: Rangef::new(160.0, 620.0), y: 90.0, s: 1.0,
+                active: true, place: Place::Page, open_style: true };
+            gate.draw_ambiguous_game(&mut rows, Step { item: Some(binding.row_id()), delta: 1 });
+            assert!(rows.y > 90.0, "the read-only row is still laid out");
+        });
+        output.textures_delta.clear();
+        assert_eq!(gate.current_track(), None);
+        assert!(!gate.pointer_owner && !pressed.active());
+        assert!(pressed.authorize(latest).is_none(), "old queued intent is revoked");
+        assert!(!execute_pulse(&pressed, 100, || true, |_, _| panic!("retired intent reached the provider")));
+        // The independent exact mixer row still has authority to this same
+        // observation. No change in owner scope or mixer selector is needed.
+        assert!(select_stream(None, latest, &playing[0]).is_some());
+
+        // Even if B disappears before the button is released, that release
+        // belongs to the retired A visit, not a newly presented slider.
+        assert!(draw(&ctx, &mut focus, &mut gate, Some(42), latest, 0, pointer(false)).is_none());
+        focus.current = Some(binding.row_id());
+        let fresh = draw(&ctx, &mut focus, &mut gate, Some(42), latest, 1, vec![])
+            .expect("new directed gesture on the uniquely running game");
+        assert_eq!(fresh.authorize(latest), Some(("41", TrackChange::Volume(31))));
+        assert!(pressed.authorize(latest).is_none(), "new visit cannot revive prior intent");
     }
 
     #[test]

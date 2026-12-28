@@ -602,6 +602,24 @@ enum GameVolumeView {
     Ambiguous,
 }
 
+impl GameVolumeView {
+    fn resolve(playback: Playback, steam: Option<model::AppId>) -> Option<Self> {
+        let steam = steam.filter(|id| *id != 0);
+        // Playback joins Steam and current local shortcuts. Raw Steam state
+        // alone cannot identify the sole running game, even with a live track.
+        match playback {
+            Playback::Multiple => Some(Self::Ambiguous),
+            Playback::Steam(id) if steam == Some(id) => Some(Self::Steam(id)),
+            Playback::Shortcut { serial, .. } if steam.is_none() && serial != 0 =>
+                Some(Self::Shortcut { serial, proof: None }),
+            Playback::Idle if steam.is_none() => None,
+            // A disagreement between the joined and raw observations is not
+            // authority to fall back to either possible game.
+            _ => Some(Self::Ambiguous),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     preview: Option<(Output, Output)>,
@@ -709,6 +727,17 @@ impl Panel {
         // never replace it with the requested percentage or optimistic mute.
     }
 
+    fn set_game_volume_view(&mut self, view: Option<GameVolumeView>) {
+        if self.game_volume_view != view || view == Some(GameVolumeView::Ambiguous) {
+            // Revoke queued intents via their private gate lease, while the
+            // independent general mixer keeps its invocation and row leases.
+            self.app_volume.reset();
+            self.game_mixer_request = None;
+            self.game_mixer_track = None;
+            self.game_volume_view = view;
+        }
+    }
+
     /// The Steam Game Mode route uses the same owner/receipt-bound mixer
     /// worker, never a default-sink write or a second native control panel.
     pub(super) fn show_game_volume(
@@ -719,43 +748,30 @@ impl Panel {
         step: Step,
         action_free: bool,
     ) -> bool {
-        let game = f.app.state.playing.filter(|id| *id != 0);
+        let mut view = GameVolumeView::resolve(bp.playback, f.app.state.playing);
         let eligible = rows.active && super::super::handoff::focused(rows.ui.ctx())
             && !rows.ui.ctx().will_discard();
         let owner = self.sync_audio_scope(bp, f, eligible);
         // A local shortcut's profile may be absent or synthetic. Only the
         // library's unique current direct-child lease may authorize its track.
-        let lease = if game.is_none() {
-            match (bp.playback, owner) {
-                (Playback::Shortcut { serial, .. }, Some(scope))
-                    if serial != 0 && bp.active && bp.shortcut_snapshot_owner == Some(scope.account)
-                    && !f.app.login.cancelling && f.app.login.signing_in.is_none()
-                    && f.app.state.launching.is_none() =>
-                {
-                    super::super::screens::with_library(f.app, f.actions, |library, _| {
-                        library.shortcut_run_lease(scope.account, scope.login, serial)
-                    }).flatten().map(ShortcutAuthority::from_lease)
-                }
-                _ => None,
+        let lease = match (view, owner) {
+            (Some(GameVolumeView::Shortcut { serial, .. }), Some(scope))
+                if bp.active && bp.shortcut_snapshot_owner == Some(scope.account)
+                && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+                && f.app.state.launching.is_none() =>
+            {
+                super::super::screens::with_library(f.app, f.actions, |library, _| {
+                    library.shortcut_run_lease(scope.account, scope.login, serial)
+                }).flatten().map(ShortcutAuthority::from_lease)
             }
-        } else { None };
-        let view = if let Some(game) = game {
-            Some(GameVolumeView::Steam(game))
-        } else {
-            match bp.playback {
-                Playback::Shortcut { serial, .. } => Some(GameVolumeView::Shortcut {
-                    serial, proof: lease.as_ref().map(ShortcutAuthority::identity),
-                }),
-                Playback::Multiple => Some(GameVolumeView::Ambiguous),
-                _ => None,
-            }
+            _ => None,
         };
-        if self.game_volume_view != view {
-            self.app_volume.reset();
-            self.game_mixer_request = None;
-            self.game_mixer_track = None;
-            self.game_volume_view = view;
+        if let Some(GameVolumeView::Shortcut { serial, .. }) = view {
+            view = Some(GameVolumeView::Shortcut {
+                serial, proof: lease.as_ref().map(ShortcutAuthority::identity),
+            });
         }
+        self.set_game_volume_view(view);
         let Some(view) = view else {
             self.app_volume.reset();
             return false;
@@ -771,9 +787,14 @@ impl Panel {
         let intent = match view {
             GameVolumeView::Steam(game) =>
                 self.app_volume.draw_live_game(rows, step, game, publication, owner.is_some() && action_free, pending),
-            GameVolumeView::Shortcut { .. } | GameVolumeView::Ambiguous =>
+            GameVolumeView::Shortcut { .. } =>
                 self.app_volume.draw_live_shortcut(rows, step, lease.as_ref(), publication,
                     owner.is_some() && action_free, pending),
+            GameVolumeView::Ambiguous => {
+                self.app_volume.draw_ambiguous_game(rows, step);
+                // Never query or display an earlier game's receipt here.
+                return false;
+            }
         };
         // Retire the presentation receipt if the same running instance's
         // stream was replaced, unproven, obscured or changed its identity.
@@ -1470,6 +1491,49 @@ fn output_tile_widths(rect_width: f32, s: f32) -> (f32, f32) {
 mod tests {
     use super::super::super::system::Target;
     use super::*;
+    #[test]
+    fn w34_dedicated_volume_requires_a_unique_consistent_playback_and_retires_receipts() {
+        use crate::builtin::library::RunningShortcut;
+        let one = RunningShortcut { launch_id: 7, pid: 1234, app_id: None };
+        let two = RunningShortcut { launch_id: 8, ..one };
+        for (raw, shortcuts, expected) in [
+            (None, &[][..], None),
+            (Some(42), &[][..], Some(GameVolumeView::Steam(42))),
+            (None, &[one][..], Some(GameVolumeView::Shortcut { serial: 7, proof: None })),
+            (Some(42), &[one][..], Some(GameVolumeView::Ambiguous)),
+            (None, &[one, two][..], Some(GameVolumeView::Ambiguous)),
+        ] {
+            assert_eq!(GameVolumeView::resolve(Playback::resolve(raw, shortcuts), raw), expected);
+        }
+        for (playback, raw) in [(Playback::Idle, Some(42)), (Playback::Steam(42), Some(43)),
+            (Playback::Steam(42), None), (Playback::Shortcut { serial: 7, profile: None }, Some(42)),
+        ] {
+            assert_eq!(GameVolumeView::resolve(playback, raw), Some(GameVolumeView::Ambiguous));
+        }
+
+        let mut panel = Panel::default();
+        let single = GameVolumeView::resolve(Playback::Steam(42), Some(42));
+        panel.set_game_volume_view(single);
+        panel.game_mixer_track = Some(egui::Id::new("old-game-track"));
+        panel.game_mixer_request = Some(12);
+        panel.per_app_mixer_request = Some(13);
+        panel.mixer_open = true;
+        let invocation = Arc::new(AtomicBool::new(true));
+        panel.audio_visit = Some(Arc::clone(&invocation));
+        panel.set_game_volume_view(single);
+        assert_eq!(panel.game_mixer_request, Some(12));
+        for raw in [Some(42), None] {
+            panel.set_game_volume_view(GameVolumeView::resolve(Playback::Multiple, raw));
+            assert_eq!(panel.game_mixer_track, None);
+            assert_eq!(panel.game_mixer_request, None, "old dedicated receipt cannot follow Multiple");
+            assert_eq!(panel.app_volume.current_track(), None);
+            assert_eq!(panel.per_app_mixer_request, Some(13));
+            assert!(panel.mixer_open && invocation.load(Ordering::Acquire));
+        }
+        panel.set_game_volume_view(single);
+        assert_eq!(panel.game_mixer_request, None, "a late old receipt is not readmitted on return");
+    }
+
     fn w19_mic_sample(source: &str, muted: bool) -> MicMuteSample {
         MicMuteSample {
             item: mic_mute_id(source), viewport: egui::ViewportId::ROOT,
