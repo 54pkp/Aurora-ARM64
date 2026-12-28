@@ -933,7 +933,7 @@ mod tests {
         let ms = Duration::from_millis;
         let tick = 1.0 / 120.0;
         let paint_frame = |n, ring: &SteamFocusRingAnim, deadlines: [Option<Duration>; 3]| {
-            let output = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     time: Some(f64::from(n) / 120.0),
                     predicted_dt: tick,
@@ -956,6 +956,7 @@ mod tests {
                     pacer.plan_repaint(0).apply(ui.ctx());
                 },
             );
+            output.textures_delta.clear();
             output
                 .viewport_output
                 .get(&egui::ViewportId::ROOT)

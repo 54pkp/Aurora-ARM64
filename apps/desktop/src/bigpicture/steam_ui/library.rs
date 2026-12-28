@@ -7371,7 +7371,7 @@ mod tests {
         let foreground = Color32::from_rgb(255, 13, 119);
         for (stamp, reduced, want_marker) in [(true, false, true), (false, false, false),
             (true, true, true)] {
-            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint::set_reduced_motion_ctx(ui.ctx(), reduced);
                 if stamp {
                     let pass = ui.ctx().cumulative_pass_nr();
@@ -7384,6 +7384,7 @@ mod tests {
                 });
                 ui.painter().rect_filled(card, 0., foreground);
             });
+            out.textures_delta.clear();
             let shapes = flatten_clipped_shapes(&out.shapes);
             let mut order = Vec::new();
             for shape in &shapes {
