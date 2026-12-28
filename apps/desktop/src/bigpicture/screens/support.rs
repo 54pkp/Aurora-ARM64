@@ -533,6 +533,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bigpicture::input::Press;
 
     #[test]
     fn w27_support_layout_gives_long_badges_a_second_lane() {
