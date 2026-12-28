@@ -594,6 +594,8 @@ pub(crate) struct ReviewSession {
     last_confirm_frame: Option<u64>,
     continue_focused: bool,
     pending_source: Option<ConflictAction>,
+    manual_copy: Option<(client::CloudReportSource, u64, Option<u64>)>,
+    manual_retry: Option<(u64, std::time::Instant)>,
 }
 
 impl ReviewSession {
@@ -623,6 +625,8 @@ impl ReviewSession {
             last_confirm_frame: None,
             continue_focused: false,
             pending_source: None,
+            manual_copy: None,
+            manual_retry: None,
         }
     }
 
@@ -927,6 +931,28 @@ impl ReviewModal {
         ));
     }
 
+    /// A Properties view may open only its own still-current, signed receipt.
+    pub(crate) fn open_manual_scoped(
+        &mut self, state: &client::State, source: client::CloudReportSource, read: u64,
+        report: &CloudReport, drive: DriveLocation, visit: u64, frame: u64,
+    ) {
+        if !source.still_current() || verified_origin(state, report) != Some(None)
+            || !state.cloud_report_for(&source, read).is_some_and(|r| same_live_report(report, r)) {
+            if self.session.as_ref().is_some_and(|s| s.held_launch.is_none()) { self.close(); }
+            return;
+        }
+        self.open_manual(state.steam_id, source.app_id(), source.install_dir().to_owned(), report.clone(), drive, frame);
+        if let Some(s) = self.session.as_mut().filter(|s| s.held_launch.is_none()) {
+            let copy = Some((source, read, Some(visit)));
+            if s.manual_copy != copy {
+                s.manual_copy = copy;
+                s.manual_retry = None;
+                s.reset_controls(frame);
+            }
+            s.login_epoch = state.launch_epoch;
+        }
+    }
+
     /// Synchronize with a launch-held conflict from `Library::cloud_hold`.
     pub(crate) fn sync_launch_hold(
         &mut self,
@@ -1075,6 +1101,24 @@ impl ReviewModal {
     }
 }
 
+/// The visible selection and the installed copy must remain the same.
+fn manual_copy_current(bp: &BigPicture, app: &SteamApp, s: &ReviewSession) -> bool {
+    let Some((source, _, visit)) = s.manual_copy.as_ref() else {
+        return !client::STANDALONE_ARM || app.demo || s.held_launch.is_some();
+    };
+    let dir = if let Some(visit) = visit {
+        if *visit != bp.page_since.to_bits() { return false; }
+        let Some(g) = bp.installation(app, s.app_id) else { return false; };
+        &g.install_dir
+    } else {
+        &s.install_dir
+    };
+    s.install_dir == *dir && source.install_dir() == dir.as_path()
+        && client::CloudReportSource::capture(app.state.steam_id, app.state.launch_epoch, s.app_id, dir)
+            .as_ref() == Some(source)
+        && DriveLocation::for_install(app, dir) == s.drive
+}
+
 /// Resolve the install directory for a launch-held conflict while preserving
 /// ARM64 multi-copy / SD-card selection semantics.
 fn resolve_hold_install_dir(
@@ -1119,6 +1163,20 @@ pub(crate) fn sync_state(
     if bp.cloud_conflict.session.as_ref().is_some_and(|s| !live || owner == 0 || s.owner != owner
         || (s.login_epoch != 0 && s.login_epoch != epoch)) { bp.cloud_conflict.close(); }
 
+    // Other existing manual entry points (e.g. Settings) must prove the
+    // same worker copy before they can display or act on a generic report.
+    if client::STANDALONE_ARM && !app.demo {
+        if let Some(session) = bp.cloud_conflict.session.as_mut().filter(|s|
+            s.held_launch.is_none() && s.manual_copy.is_none())
+        {
+            session.manual_copy = app.state.cloud_source_for_manual_review(session.app_id, &session.install_dir, &session.report)
+                .map(|(source, read)| (source, read, None));
+        }
+        if bp.cloud_conflict.session.as_ref().is_some_and(|s| !manual_copy_current(bp, app, s)) {
+            bp.cloud_conflict.close();
+        }
+    }
+
     let shared = if live {
         screens::with_library(app, actions, |lib, ctx| lib.pending_scoped_cloud_hold(ctx.state)).flatten()
     } else { None };
@@ -1149,7 +1207,14 @@ pub(crate) fn sync_state(
             if session.origin.is_some_and(|scope|app.state.launch_scope.is_some_and(|current|!scope.same_turn(&current))){finished=true;}
         } else if let Some(watch) = session.watch.as_mut() {
             watch.observe(&app.state);
-            let replacement=replacement_for_choice(&app.state,&session.report,session.origin,watch).cloned();
+            let replacement=replacement_for_choice(&app.state,&session.report,session.origin,watch).and_then(|report| {
+                if let Some((source, _, _)) = &session.manual_copy {
+                    let (issued, read) = app.state.cloud_source_for_manual_review(session.app_id, &session.install_dir, report)?;
+                    (issued == *source).then(|| (report.clone(), Some(read)))
+                } else {
+                    Some((report.clone(), None))
+                }
+            });
             // A late terminal for an old turn must not prevent a verified new
             // holder from becoming visible; never clear that newer holder.
             let superseded=watch.terminal()&&session.origin.is_some_and(|old|
@@ -1160,7 +1225,8 @@ pub(crate) fn sync_state(
                 retire=session.origin.filter(|scope|watch.admitted_for(*scope,&session.report))
                     .map(|scope|(scope,session.report.clone()));
             }
-            if let Some(report) = replacement {
+            if let Some((report, read)) = replacement {
+                if let (Some(read), Some((_, current, _))) = (read, session.manual_copy.as_mut()) { *current = read; }
                 session.report = report;
                 session.watch = None;
                 session.resolving = None;
@@ -1212,8 +1278,43 @@ pub(crate) fn sync_state(
     let watching = bp.cloud_conflict.session.as_ref().is_some_and(|s| s.watch.is_some()
         || s.hold_cancel.is_some() || s.hold_cancel_rejected || s.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain));
     if watching && live {
+        let mut close_manual = false;
+        if let Some(s) = bp.cloud_conflict.session.as_mut()
+            && let (Some((source, read, _)), Some((request, began))) = (s.manual_copy.as_mut(), s.manual_retry)
+        {
+            if let Some(next) = app.state.cloud_read_for_request(source, request)
+                && let Some(report) = app.state.cloud_report_for(source, next)
+            {
+                s.manual_retry = None;
+                if report_ready(report) && verified_origin(&app.state, report) == Some(None) {
+                    *read = next;
+                    s.report = report.clone();
+                    s.resolving = None;
+                    s.reset_controls(frame);
+                } else if report.errors.is_empty() && report.conflicts.is_empty() && !report.review_changed {
+                    close_manual = true;
+                } else {
+                    let issue = client::cloud::CloudIssue::from_report(report).map(issue_reason)
+                        .unwrap_or(t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy."));
+                    if let Some(res) = s.resolving.as_mut() { res.error = Some(issue.into()); }
+                    s.reset_controls(frame);
+                }
+            } else if app.state.cloud_check_rejected(source, request)
+                || (began.elapsed() >= std::time::Duration::from_secs(10)
+                    && !app.state.cloud_syncing.contains(&s.app_id))
+            {
+                s.manual_retry = None;
+                if let Some(res) = s.resolving.as_mut() {
+                    res.error = Some(t!("The request could not be sent. Recheck the saves before submitting again.").into());
+                }
+                s.reset_controls(frame);
+            }
+        }
+        if close_manual { bp.cloud_conflict.close(); }
+        // The launch-held flow has its separate origin/continuation ticket.
         if let Some(session) = bp.cloud_conflict.session.as_mut().filter(|s|
-            s.watch.is_none() && s.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain))
+            s.manual_copy.is_none() && s.watch.is_none()
+                && s.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain))
         {
             if let Some(rep) = app.state.cloud.get(&session.app_id).filter(|r|
                 !same_live_report(&session.report, r) && verified_origin(&app.state, r) == Some(None))
@@ -1259,8 +1360,14 @@ pub(crate) fn sync_state(
             s.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain)
             || verified_origin(&app.state, &s.report) == Some(s.origin));
         if !session_valid { bp.cloud_conflict.close(); }
+        let source = bp.cloud_conflict.session.as_ref().and_then(|s| s.manual_copy.clone());
         bp.cloud_conflict.revalidate(frame, owner, live, |id| app.state.cloud_syncing.contains(&id),
-            app.state.playing, app.state.launching, |id| app.state.cloud.get(&id));
+            app.state.playing, app.state.launching, |id| {
+                if let Some((source, read, _)) = &source {
+                    return (source.app_id() == id).then(|| app.state.cloud_report_for(source, *read)).flatten();
+                }
+                app.state.cloud.get(&id)
+            });
     }
 
     if let Some(session) = bp.cloud_conflict.session.as_ref() {
@@ -1308,6 +1415,10 @@ pub(crate) fn show(
     if !bp.cloud_conflict.is_open() {
         return;
     }
+    if bp.cloud_conflict.session.as_ref().is_some_and(|s| !manual_copy_current(bp, f.app, s)) {
+        bp.cloud_conflict.close();
+        return;
+    }
     let frame = ui.ctx().cumulative_frame_nr();
     let window_focused = handoff::focused(ui.ctx()) && !bp.launch_dialog && !f.app.exiting;
     let nav_sounds = bp.nav_sound_policy(f.app);
@@ -1324,6 +1435,9 @@ pub(crate) fn show(
         session.reset_controls(frame);
     }
     let armed = session.armed(frame);
+    if session.manual_retry.is_some() {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
     if !armed {
         ui.ctx().request_repaint();
     }
@@ -1729,10 +1843,19 @@ pub(crate) fn show(
                 && s.login_epoch == f.app.state.launch_epoch;
             let current = live && s.owner == f.app.state.steam_id && s.login_epoch == f.app.state.launch_epoch;
             if action == ConflictAction::Cancel { return current; }
-            if action == ConflictAction::CheckAgain {
-                return current && idle && s.can_apply(action);
+            if !manual_copy_current(bp, f.app, s)
+                || s.manual_copy.as_ref().is_some_and(|(source, _, _)| !source.still_current()) {
+                return false;
             }
-            scoped && idle && s.admits_dispatch(action, f.app.state.steam_id, live, f.app.state.cloud.get(&s.app_id))
+            if action == ConflictAction::CheckAgain {
+                return current && idle && s.manual_retry.is_none() && s.can_apply(action);
+            }
+            let latest = if let Some((source, read, _)) = &s.manual_copy {
+                f.app.state.cloud_report_for(source, *read)
+            } else {
+                f.app.state.cloud.get(&s.app_id)
+            };
+            scoped && idle && s.admits_dispatch(action, f.app.state.steam_id, live, latest)
                 && s.origin.is_none_or(|origin| f.app.state.matches_applied_launch_outcome(
                     &origin, &client::LaunchOutcome::HeldCloudReview))
         }) {
@@ -1806,9 +1929,15 @@ pub(crate) fn show(
             }
             ConflictAction::CheckAgain => {
                 if let Some(session) = bp.cloud_conflict.session.as_mut() {
-                    if let Some(cmd) = f.app.state.cloud_recheck_command(session.app_id, session.install_dir.clone()) {
-                        // Explicitly read-only. Keep old held receipt until the
-                        // new actor report proves what it replaced.
+                    if let Some((source, _, _)) = &session.manual_copy {
+                        if let Some(request) = f.app.client.try_check_cloud_copy(source.clone()) {
+                            session.watch = None;
+                            session.begin_resolving(ConflictAction::CheckAgain);
+                            session.manual_retry = Some((request, std::time::Instant::now()));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                    } else if let Some(cmd) = f.app.state.cloud_recheck_command(session.app_id, session.install_dir.clone()) {
+                        // Keep old held receipt until its own actor reports a replacement.
                         session.begin_resolving(ConflictAction::CheckAgain);
                         f.app.client.send(cmd);
                     }

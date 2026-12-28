@@ -665,7 +665,7 @@ impl Panel {
             let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
             if let Some(request_id) = result.accepted_request_id() {
                 self.game_mixer_request = Some(request_id);
-                play_sound(bp, f, Cue::FocusMove);
+                play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 ctx.request_repaint();
                 return true;
             }
@@ -700,7 +700,7 @@ impl Panel {
             self.mixer_button_frame = Some(frame);
             self.mixer.reset();
             self.mixer_open = !self.mixer_open;
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             ctx.request_repaint();
         }
         if !self.mixer_open {
@@ -734,7 +734,7 @@ impl Panel {
             let result = bp.system.set_qam_stream_volume_receipted(intent, &ctx);
             if let Some(request_id) = result.accepted_request_id() {
                 self.per_app_mixer_request = Some(request_id);
-                play_sound(bp, f, Cue::FocusMove);
+                play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 ctx.request_repaint();
                 return true;
             }
@@ -785,7 +785,7 @@ impl Panel {
         let owner = self.sync_audio_scope(bp, f, eligible);
         let sent = self.show_mic_mute_in_scope(rows, &bp.sys_status, &mut bp.system, step, action_free, owner);
         if sent {
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
         }
         sent
     }
@@ -1024,7 +1024,7 @@ impl Panel {
         // heading over it; Audio groups Volume before the device/status rows.
         if brightness_first && let Some(key) = &controls.light {
             if let Some(value) = brightness_intent(rows, key) {
-                play_sound(bp, f, Cue::FocusMove);
+                play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 bp.system.set_light(key, value.clamp(5, 100), &ctx);
                 ctx.request_repaint();
             }
@@ -1033,7 +1033,7 @@ impl Panel {
         if volume_first && let Some(output) = &controls.current {
             rhythm.audio_heading(rows, &palette);
             if let Some(value) = volume_intent(rows) {
-                play_sound(bp, f, Cue::FocusMove);
+                play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 bp.system.set_levels(output, Some(value.min(100)), false, &ctx);
                 ctx.request_repaint();
             }
@@ -1074,7 +1074,7 @@ impl Panel {
                 && rows.focus.focused().is_some_and(|(rect, _)| rows.clip.contains(rect.center()))
                 && let Some(enable) = bt_action
             {
-                play_sound(bp, f, Cue::Confirm);
+                play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                 bp.system.set_bluetooth(enable, &ctx);
                 ctx.request_repaint();
             }
@@ -1109,7 +1109,7 @@ impl Panel {
             ) && rows.active
                 && !controls.pending_radio
             {
-                play_sound(bp, f, Cue::Confirm);
+                play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                 let _ = bp.system.quick_connect_bluetooth("hci0", None, &ctx);
                 ctx.request_repaint();
             }
@@ -1131,13 +1131,13 @@ impl Panel {
             ) {
                 AirplaneToggleDecision::Set(enable) => {
                     self.airplane_ssh_blocked = false;
-                    play_sound(bp, f, Cue::Confirm);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                     bp.system.set_airplane_mode(enable, &ctx);
                     ctx.request_repaint();
                 }
                 AirplaneToggleDecision::BlockedBySsh => {
                     self.airplane_ssh_blocked = true;
-                    play_sound(bp, f, Cue::Back);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Back);
                     ctx.request_repaint();
                 }
                 AirplaneToggleDecision::Ignored => {}
@@ -1158,7 +1158,7 @@ impl Panel {
             return;
         }
         if qa_button(rows, qa_id("system-refresh"), icons::GEAR, t!("Refresh devices"), "", false) && rows.active {
-            play_sound(bp, f, Cue::Confirm);
+            play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             self.cancel();
             bp.system.refresh_now(Some(&ctx));
         }
@@ -1210,7 +1210,7 @@ impl Panel {
                         && Self::directed_at(rows, step, "system-output")
                         && let Some(next) = self.choose(output, &controls.outputs, delta, hit.activated)
                     {
-                        play_sound(bp, f, Cue::Confirm);
+                        play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                         bp.system.switch_output(output, &next, &ctx);
                         ctx.request_repaint();
                     }
@@ -1252,7 +1252,7 @@ impl Panel {
                 rows.note(t!("Volume exceeds 100%."));
             }
             if !volume_first && let Some(value) = volume_intent(rows) {
-                play_sound(bp, f, Cue::FocusMove);
+                play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 bp.system.set_levels(output, Some(value.min(100)), false, &ctx);
                 ctx.request_repaint();
             }
@@ -1268,7 +1268,7 @@ impl Panel {
                 && rows.focus.focused().is_some_and(|(rect, _)| rows.clip.contains(rect.center()))
                 && let Some(toggle) = toggle
             {
-                play_sound(bp, f, Cue::Confirm);
+                play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
                 match toggle {
                     MuteAction::Mute => bp.system.set_levels(output, None, true, &ctx),
                     MuteAction::Unmute(seen) => bp.system.unmute(output, seen, &ctx),
@@ -1290,7 +1290,7 @@ impl Panel {
                 if let Some(request_id) = result.accepted_request_id() {
                     self.game_mixer_request = Some(request_id);
                     action_claimed = true;
-                    play_sound(bp, f, Cue::FocusMove);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                     ctx.request_repaint();
                 } else {
                     rows.note(if result.is_busy() { t!("Audio change pending.") } else { t!("Audio source changed.") });
@@ -1299,7 +1299,7 @@ impl Panel {
                 Self::note_mixer_receipt(rows, sys, self.game_mixer_request);
             }
             if self.show_mic_mute_in_scope(rows, sys, &mut bp.system, step, !action_claimed, owner) {
-                play_sound(bp, f, Cue::Confirm);
+                play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
             }
         } else {
             self.cancel();
@@ -1311,7 +1311,7 @@ impl Panel {
         if !brightness_first {
             if let Some(key) = &controls.light {
                 if let Some(value) = brightness_intent(rows, key) {
-                    play_sound(bp, f, Cue::FocusMove);
+                    play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                     bp.system.set_light(key, value.clamp(5, 100), &ctx);
                     ctx.request_repaint();
                 }

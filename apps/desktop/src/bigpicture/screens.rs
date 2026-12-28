@@ -1160,9 +1160,11 @@ fn overlay_primary_button_does_not_stop_or_replace_the_current_game() {
 // finishes. A tap or controller press aimed at the old action must not
 // activate its replacement. Focus::end selects the new preferred item.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn launch_action_id(base: Id, action: MainAction, target: GameButton, cancel: bool) -> Id {
-    if cancel {
-        base.with("cancel-launch")
+fn launch_action_id(
+    base: Id, action: MainAction, target: GameButton, cancel: Option<client::LaunchScope>,
+) -> Id {
+    if let Some(scope) = cancel {
+        base.with(("cancel-launch", scope.turn_key()))
     } else if target == GameButton::Normal && action == MainAction::Preparing {
         base.with("waiting-launch")
     } else if target == GameButton::Normal && action == MainAction::Play {
@@ -1175,17 +1177,24 @@ fn launch_action_id(base: Id, action: MainAction, target: GameButton, cancel: bo
 #[test]
 fn cancel_press_cannot_retry_or_stop_a_game_on_the_exit_frame() {
     let base = Id::unique(("bp-game-main", 7u32));
-    let cancel = launch_action_id(base, MainAction::Preparing, GameButton::Normal, true);
-    let play = launch_action_id(base, MainAction::Play, GameButton::Normal, false);
-    let waiting = launch_action_id(base, MainAction::Preparing, GameButton::Normal, false);
-    assert_ne!(waiting, launch_action_id(base, MainAction::Running, GameButton::Normal, false));
+    use client::{LaunchPhase as P, LaunchScope};
+    let a = LaunchScope { owner: 7, login_epoch: 11, app_id: 7, turn: 3, phase: P::Prepare };
+    let key = |scope| launch_action_id(base, MainAction::Preparing, GameButton::Normal, Some(scope));
+    let cancel = key(a);
+    let play = launch_action_id(base, MainAction::Play, GameButton::Normal, None);
+    let waiting = launch_action_id(base, MainAction::Preparing, GameButton::Normal, None);
+    assert_ne!(waiting, launch_action_id(base, MainAction::Running, GameButton::Normal, None));
     assert_ne!(cancel, play);
     for action in [MainAction::Running, MainAction::Install, MainAction::Update, MainAction::Preparing] {
-        let other = launch_action_id(base, action, GameButton::Normal, false);
+        let other = launch_action_id(base, action, GameButton::Normal, None);
         assert_ne!(other, cancel);
         assert_ne!(other, play);
     }
-    assert_eq!(play, launch_action_id(base, MainAction::Play, GameButton::Normal, false));
+    assert_eq!(play, launch_action_id(base, MainAction::Play, GameButton::Normal, None));
+    assert_eq!(cancel, key(LaunchScope { phase: P::Spawn, ..a }));
+    assert_ne!(cancel, key(LaunchScope { turn: 4, ..a }));
+    assert_ne!(cancel, key(LaunchScope { login_epoch: 12, ..a }));
+    assert_ne!(cancel, key(LaunchScope { owner: 8, ..a }));
 }
 
 /// Keep game stop behind the menu's existing confirmation.
@@ -2797,19 +2806,21 @@ fn whats_new(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, first
 
 
 #[derive(Clone, PartialEq, Eq)]
-struct NewsScope {
+pub(super) struct NewsScope {
     owner: u64,
+    login_epoch: u64,
     country: String,
     language: &'static str,
     online: bool,
     session: Option<u64>,
 }
 
-fn news_scope(f: &Frame) -> Option<NewsScope> {
-    if f.app.demo { return None; }
-    let state = &f.app.state;
+pub(super) fn news_scope(app: &SteamApp) -> Option<NewsScope> {
+    if app.demo { return None; }
+    let state = &app.state;
     Some(NewsScope {
         owner: super::identity::viewer(state)?,
+        login_epoch: app.qam_identity_epochs().0,
         country: state.country.clone(),
         language: i18n::language().steam_name(),
         online: state.online(),
@@ -2817,12 +2828,25 @@ fn news_scope(f: &Frame) -> Option<NewsScope> {
     })
 }
 
-#[derive(Clone)]
-struct NewsVisit {
+pub(super) struct NewsVisit {
     scope: NewsScope,
     app: AppId,
+    // Source ordinal identifies the route only, never the article to paint.
     index: usize,
     gid: String,
+    // The card projection is capped, but a still-observed GID can move
+    // outside it while a child page is open. Keep only this visit's body.
+    published: Option<std::sync::Arc<store::events::GameEvent>>,
+}
+
+impl NewsVisit {
+    pub(super) fn page(&self) -> Page {
+        Page::News(self.app, self.index)
+    }
+
+    pub(super) fn in_scope(&self, scope: &NewsScope) -> bool {
+        &self.scope == scope
+    }
 }
 
 #[derive(Clone)]
@@ -2834,7 +2858,6 @@ struct NewsIntent {
 
 fn news_intent_id() -> Id { Id::unique("bp-news-card-intent") }
 fn detail_news_intent_id() -> Id { Id::unique("bp-detail-news-intent") }
-fn news_visit_id() -> Id { Id::unique("bp-news-visit") }
 
 fn record_news_intent(ctx: &egui::Context, source: Id, app: AppId, entries: Vec<(usize, String)>) {
     // egui Context data_mut holds its write lock: collect all Context metadata first.
@@ -2860,11 +2883,16 @@ fn unique_news_gid(entries: &[(usize, String)], index: usize) -> Option<&str> {
 }
 
 fn open_news_bound(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, index: usize, gid: &str) {
-    let Some(scope) = news_scope(f) else { return };
-    if !ui.is_enabled() || gid.trim().is_empty() || app == 0 { return; }
-    let visit = NewsVisit { scope, app, index, gid: gid.to_owned() };
-    ui.ctx().data_mut(|d| d.insert_temp(news_visit_id(), visit));
-    bp.open(Page::News(app, index), f.now);
+    let Some(scope) = news_scope(f.app) else { return };
+    if !ui.is_enabled() || !ui.is_visible() || gid.trim().is_empty() || app == 0 { return; }
+    // Both the Home and Detail presses must still own their painted origin.
+    let valid_origin = match bp.page() {
+        Page::Tab(Tab::Home) => true,
+        Page::Game(id) => id == app,
+        _ => false,
+    };
+    if !valid_origin { return; }
+    bp.open_news_visit(NewsVisit { scope, app, index, gid: gid.to_owned(), published: None }, f.now);
 }
 
 fn open_news_from_intent(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, index: usize, source: Id) {
@@ -2873,20 +2901,37 @@ fn open_news_from_intent(bp: &mut BigPicture, ui: &Ui, f: &Frame, app: AppId, in
         d.remove::<NewsIntent>(source);
         value
     });
-    if let Some(intent) = intent.filter(|i| i.app == app && i.frame == ui.ctx().cumulative_frame_nr())
+    let origin_matches = (source == news_intent_id() && bp.page() == Page::Tab(Tab::Home))
+        || (source == detail_news_intent_id() && bp.page() == Page::Game(app));
+    if origin_matches
+        && let Some(intent) = intent.filter(|i| i.app == app && i.frame == ui.ctx().cumulative_frame_nr())
         && let Some(gid) = unique_news_gid(&intent.entries, index)
     {
         open_news_bound(bp, ui, f, app, index, gid);
     }
 }
 
-fn select_news_event(posts: Vec<(AppId, usize, store::events::GameEvent)>, app: AppId, gid: &str)
-    -> Option<store::events::GameEvent>
-{
-    if gid.trim().is_empty() { return None; }
+fn select_news_event(
+    posts: Vec<(AppId, usize, store::events::GameEvent)>,
+    scope_valid: bool,
+    observed: &[(AppId, usize, String)],
+    visit: &NewsVisit,
+) -> Option<std::sync::Arc<store::events::GameEvent>> {
+    let (app, gid) = (visit.app, visit.gid.as_str());
+    // The display list already deduplicates; only the same-scope raw
+    // observation can establish that its article actually has a unique GID.
+    if !scope_valid || gid.trim().is_empty()
+        || observed.iter().filter(|(id, _, candidate)| *id == app && candidate.as_str() == gid).count() != 1
+    {
+        return None;
+    }
     let mut matches = posts.into_iter().filter(|(id, _, e)| *id == app && e.gid == gid);
-    let (_, _, event) = matches.next()?;
-    matches.next().is_none().then_some(event)
+    if let Some((_, _, event)) = matches.next() {
+        return matches.next().is_none().then(|| std::sync::Arc::new(event));
+    }
+    // This is not an ordinal fallback: the current scoped raw feed just
+    // revalidated the exact GID. A removed or duplicate GID cannot get here.
+    visit.published.as_ref().filter(|event| event.gid == gid).cloned()
 }
 
 fn news_image(ui: &Ui, f: &Frame, left: f32, y: f32, width: f32, url: &str, steam_skin: bool) -> f32 {
@@ -2952,6 +2997,140 @@ fn w14_home_detail_news_intent_context_lock_regression() {
     }
 }
 
+#[cfg(test)]
+mod w20_news_visits {
+    use super::*;
+
+    fn scope() -> NewsScope {
+        NewsScope { owner: 7, login_epoch: 23, country: "US".into(), language: "english",
+            online: true, session: Some(7) }
+    }
+
+    fn ticket(gid: &str) -> NewsVisit {
+        NewsVisit { scope: scope(), app: 11, index: 2, gid: gid.into(), published: None }
+    }
+
+    fn article(gid: &str, title: &str) -> store::events::GameEvent {
+        store::events::GameEvent {
+            gid: gid.into(), title: title.into(), kind: store::events::EventKind::Update, time: 1,
+            capsule: None, header: None, body: Vec::new(), summary: String::new(),
+            votes_up: 0, comments: 0,
+        }
+    }
+
+    #[test]
+    fn w20_news_home_detail_nested_back_restores_independent_equal_routes() {
+        let mut bp = BigPicture::default();
+        let home = Id::unique("fixture-home-news-a");
+        let header = Id::unique("fixture-reader-header");
+        let detail = Id::unique("fixture-detail-news-b");
+        bp.focus.current = Some(home);
+        bp.open_news_visit(ticket("post-a"), 1.0);
+        let parent = bp.page_state_key();
+        bp.scroller("page").pos = 340.0;
+        bp.scroller("page").target = 340.0;
+        bp.focus.current = Some(header);
+        bp.open(Page::Game(11), 2.0);
+        bp.focus.current = Some(detail);
+        bp.open_news_visit(ticket("post-b"), 3.0);
+        let child = bp.page_state_key();
+        assert_eq!(bp.page(), Page::News(11, 2));
+        assert_eq!(bp.news_visit().map(|v| v.gid.as_str()), Some("post-b"));
+        assert_ne!(child, parent);
+        assert_eq!(bp.scroller("page").pos, 0.0);
+        bp.scroller("page").pos = 25.0;
+
+        bp.back(4.0);
+        assert_eq!(bp.page(), Page::Game(11));
+        assert_eq!(bp.focus.current, Some(detail));
+        assert!(!bp.scroll.contains_key(&format!("{child}/page")));
+        bp.back(5.0);
+        assert_eq!(bp.page_state_key(), parent);
+        assert_eq!(bp.news_visit().map(|v| v.gid.as_str()), Some("post-a"));
+        assert_eq!(bp.focus.current, Some(header));
+        assert!(!bp.focus.moved);
+        assert_eq!(bp.scroller("page").pos, 340.0);
+        assert_eq!(bp.scroller("page").target, 340.0);
+        bp.back(6.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Home));
+        assert_eq!(bp.focus.current, Some(home));
+        assert!(bp.news_entries.is_empty());
+        assert!(!bp.scroll.contains_key(&format!("{parent}/page")));
+    }
+
+    #[test]
+    fn w20_news_same_gid_reopen_and_replace_truncate_clear_retire_exact_entries() {
+        let mut bp = BigPicture::default();
+        bp.open_news_visit(ticket("same-gid"), 1.0);
+        let first = bp.page_state_key();
+        bp.scroller("page").pos = 100.0;
+        bp.open_news_visit(ticket("same-gid"), 2.0);
+        let second = bp.page_state_key();
+        assert_ne!(first, second);
+        bp.scroller("page").pos = 23.0;
+        bp.replace_top(Page::News(11, 2), 3.0);
+        assert!(bp.news_visit().is_none());
+        assert!(!bp.scroll.contains_key(&format!("{second}/page")));
+        bp.open_news_visit(ticket("same-gid"), 4.0);
+        let third = bp.page_state_key();
+        assert_ne!(first, third);
+        assert_ne!(second, third);
+        bp.scroller("page").pos = 55.0;
+        bp.truncate_pages(1);
+        assert_eq!(bp.page_state_key(), first);
+        assert_eq!(bp.scroller("page").pos, 100.0);
+        assert!(!bp.scroll.contains_key(&format!("{third}/page")));
+        bp.switch_tab(Tab::Library, 5.0, true);
+        assert!(bp.news_entries.is_empty() && bp.news_visit().is_none());
+        assert!(!bp.scroll.contains_key(&format!("{first}/page")));
+    }
+
+    #[test]
+    fn w20_news_hidden_ticket_cannot_survive_owner_session_or_locale_change() {
+        let changes = [
+            NewsScope { owner: 8, ..scope() },
+            NewsScope { login_epoch: 24, ..scope() },
+            NewsScope { country: "DE".into(), ..scope() },
+            NewsScope { language: "german", ..scope() },
+            NewsScope { online: false, ..scope() },
+            NewsScope { session: None, ..scope() },
+        ];
+        for changed in changes {
+            let mut bp = BigPicture::default();
+            bp.open_news_visit(ticket("post-a"), 1.0);
+            let first = bp.page_state_key();
+            bp.scroller("page").pos = 100.0;
+            bp.open(Page::Game(11), 2.0);
+            bp.sync_news_scope(Some(&changed));
+            bp.sync_news_scope(Some(&scope()));
+            bp.back(3.0);
+            assert_eq!(bp.page(), Page::News(11, 2));
+            assert!(bp.news_entries.is_empty() && bp.news_visit().is_none());
+            assert!(!bp.scroll.contains_key(&format!("{first}/page")));
+        }
+    }
+
+    #[test]
+    fn w20_news_current_gid_is_required_even_with_old_body_and_same_ordinal() {
+        let mut saved = ticket("post-a");
+        saved.published = Some(std::sync::Arc::new(article("post-a", "original")));
+        let projected = vec![(11, 2, article("post-b", "wrong ordinal")),
+                             (11, 9, article("post-a", "current"))];
+        let unique = vec![(11, 9, "post-a".into()), (10, 3, "post-a".into())];
+        assert_eq!(select_news_event(projected.clone(), true, &unique, &saved).unwrap().title, "current");
+        assert_eq!(select_news_event(vec![projected[0].clone()], true, &unique, &saved).unwrap().title, "original");
+        assert!(select_news_event(projected.clone(), false, &unique, &saved).is_none());
+        assert!(select_news_event(projected.clone(), true, &[(10, 9, "post-a".into())], &saved).is_none());
+        assert!(select_news_event(projected.clone(), true, &[(11, 2, "post-b".into())], &saved).is_none());
+        let mut duplicates = unique.clone();
+        duplicates.push((11, 5, "post-a".into()));
+        assert!(select_news_event(projected.clone(), true, &duplicates, &saved).is_none());
+        let mut duplicated_projection = projected;
+        duplicated_projection.push((11, 8, article("post-a", "duplicate")));
+        assert!(select_news_event(duplicated_projection, true, &unique, &saved).is_none());
+    }
+}
+
 /// Inline What's New article reader (scrolls with up/down or right stick).
 fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId, index: usize) -> f32 {
     let s = f.s;
@@ -2959,19 +3138,31 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let width = (f.view.width() - 2.0 * f.pad).min(1100.0 * s);
     let mut y = top + 20.0 * s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
-    let visit = ui.ctx().data(|d| d.get_temp::<NewsVisit>(news_visit_id()));
-    let Some(visit) = visit.filter(|visit|
-        visit.app == id && visit.index == index && news_scope(f).as_ref() == Some(&visit.scope))
+    let scope = news_scope(f.app);
+    let Some(visit) = bp.news_visit().filter(|visit|
+        visit.app == id && visit.index == index && scope.as_ref().is_some_and(|scope| visit.in_scope(scope)))
     else {
-        ui.ctx().data_mut(|d| d.remove::<NewsVisit>(news_visit_id()));
-        empty(bp, ui, f, y, icons::NOTE, t!("Article unavailable"), "", None);
+        bp.news_body_unavailable = true;
+        empty(bp, ui, f, f.view.top() + 20.0 * s, icons::NOTE, t!("Article unavailable"), "", None);
         return 420.0 * s;
     };
-    let (posts, loading) = with_library(f.app, f.actions, |lib, _| lib.detail_news_posts(id)).unwrap_or_default();
-    let Some(event) = select_news_event(posts, id, &visit.gid) else {
-        empty(bp, ui, f, y, icons::NOTE, if loading { t!("Loading…") } else { t!("Article unavailable") }, "", None);
+    let (event, loading) = with_library(f.app, f.actions, |lib, ctx| {
+        let (posts, loading) = lib.detail_news_posts(id);
+        let (scope_valid, pending, _, _, observed) = lib.home_news_observation(ctx.state);
+        (select_news_event(posts, scope_valid, &observed, visit), loading || pending)
+    }).unwrap_or_default();
+    let Some(event) = event else {
+        if !loading && let Some(visit) = bp.news_visit_mut() {
+            visit.published = None;
+        }
+        bp.news_body_unavailable = true;
+        empty(bp, ui, f, f.view.top() + 20.0 * s, icons::NOTE,
+            if loading { t!("Loading…") } else { t!("Article unavailable") }, "", None);
         return 420.0 * s;
     };
+    if let Some(visit) = bp.news_visit_mut() {
+        visit.published = Some(std::sync::Arc::clone(&event));
+    }
     bp.bg_want = Some(id);
 
     let game_name = f.app.state.app_name(id).unwrap_or_default().to_string();
@@ -3663,6 +3854,8 @@ impl LibrarySortRow {
     }
 }
 
+const LIBRARY_SHORTCUT_DISCOVERY: &str = "steam-library-discovered-shortcuts";
+
 // Keep mutable source probes outside the cached projection. In particular a
 // same-sized replacement shortcut or collection must not keep an old owner's
 // title, cover, provenance or membership visible.
@@ -3674,9 +3867,22 @@ struct SteamLibrarySources {
     dynamic: Vec<(bool, crate::builtin::library::archive::DynamicCollection)>,
     collection_rev: u64,
     imported: Option<usize>,
-    discovered: std::sync::Arc<Vec<(u32, String)>>,
+    discovered: std::sync::Arc<Vec<super::shortcuts::DiscoveredImport>>,
     shortcut_rows: Vec<crate::builtin::library::ShortcutRow>,
     shortcut_stops: Vec<(Id, super::steam_ui::library::ShortcutStop)>,
+}
+
+type ShortcutDiscovery = (
+    model::SteamId,
+    u64,
+    std::path::PathBuf,
+    usize,
+    std::time::Instant,
+    std::sync::Arc<Vec<super::shortcuts::DiscoveredImport>>,
+);
+
+fn invalidate_import_discovery(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<ShortcutDiscovery>(Id::unique(LIBRARY_SHORTCUT_DISCOVERY)));
 }
 
 fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrarySources {
@@ -3692,26 +3898,28 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame) -> SteamLibrar
         with_library(f.app, f.actions, |lib, ctx| lib.bp_dynamic_collection_sources(ctx.state)).unwrap_or_default()
     } else { Vec::new() };
 
-    // Preserve the original ten-second discovery TTL. get_temp now clones only
-    // the Arc, never the nested shortcut names.
-    type Discovered = (model::SteamId, std::path::PathBuf, usize, std::time::Instant, std::sync::Arc<Vec<(u32,String)>>);
-    let cache_id = Id::unique("steam-library-discovered-shortcuts");
+    // Keep the ten-second display TTL, but never share a cached source across
+    // login generations. The actual picker open rechecks a fresh source list.
+    let login = f.app.state.launch_epoch;
+    let cache_id = Id::unique(LIBRARY_SHORTCUT_DISCOVERY);
     let discovered = if let Some(count) = imported {
-        let cached = ui.ctx().data(|d| d.get_temp::<Discovered>(cache_id))
-            .filter(|(who, path, n, when, _)| *who == owner && path == &f.app.local.steam_root
-                && *n == count && when.elapsed() < std::time::Duration::from_secs(10));
-        if let Some((_, _, _, _, rows)) = cached { rows } else {
+        let cached = ui.ctx().data(|d| d.get_temp::<ShortcutDiscovery>(cache_id))
+            .filter(|(who, observed_login, path, n, when, _)| *who == owner && *observed_login == login
+                && path == &f.app.local.steam_root && *n == count
+                && when.elapsed() < std::time::Duration::from_secs(10));
+        if let Some((_, _, _, _, _, rows)) = cached { rows } else {
             let rows = std::sync::Arc::new(with_library(f.app, f.actions, |lib, ctx| {
-                crate::builtin::library::bp_discovered_shortcuts(lib.steam_shortcuts(ctx))
+                super::shortcuts::discover_library_imports(lib.steam_shortcuts(ctx))
             }).unwrap_or_default());
-            ui.ctx().data_mut(|d| d.insert_temp(cache_id, (owner, f.app.local.steam_root.clone(),
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, (owner, login, f.app.local.steam_root.clone(),
                 count, std::time::Instant::now(), rows.clone())));
             rows
         }
     } else {
-        ui.ctx().data_mut(|d| d.remove::<Discovered>(cache_id));
+        invalidate_import_discovery(ui.ctx());
         // No VDF probe for an unavailable account.
-        static EMPTY: std::sync::OnceLock<std::sync::Arc<Vec<(u32,String)>>> = std::sync::OnceLock::new();
+        static EMPTY: std::sync::OnceLock<std::sync::Arc<Vec<super::shortcuts::DiscoveredImport>>>
+            = std::sync::OnceLock::new();
         EMPTY.get_or_init(Default::default).clone()
     };
     let shortcut_rows = if imported.is_some() && bp.steam_library_tab == super::steam_ui::library::LibraryTab::NonSteam {
@@ -3953,7 +4161,7 @@ pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
     if let Some(model) = ui.ctx().data(|d| d.get_temp::<LibraryModelCache>(key)).and_then(|c| c.matching(fp)) {
         return model;
     }
-    let model = std::sync::Arc::new(build_steam_library_projection(bp, f, collect_languages, inputs));
+    let model = std::sync::Arc::new(build_steam_library_projection(bp, ui, f, collect_languages, inputs));
     ui.ctx().data_mut(|d| d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone() }));
     model
 }
@@ -3963,7 +4171,7 @@ pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
 pub(crate) fn build_library_model_impl(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool)
     -> super::steam_ui::library::LibraryModel {
     let inputs = steam_library_inputs(bp, ui, f);
-    build_steam_library_projection(bp, f, collect_languages, inputs)
+    build_steam_library_projection(bp, ui, f, collect_languages, inputs)
 }
 
 fn project_collection_cards(
@@ -4000,6 +4208,23 @@ fn library_filter_scope(bp:&BigPicture,f:&Frame)->Option<super::steam_ui::librar
     if bp.page()!=Page::Tab(Tab::Library) || f.app.exiting { return None; }
     let owner=super::identity::viewer(&f.app.state)?;
     Some(super::steam_ui::library::FilterScope{owner,visit:bp.page_since.to_bits(),epoch:bp.page_focus_epoch})
+}
+
+pub(super) fn library_import_scope(bp: &BigPicture, ui: &Ui, f: &Frame)
+    -> Option<super::shortcuts::LibraryImportScope>
+{
+    use super::steam_ui::library::LibraryTab;
+    let login = f.app.state.launch_epoch;
+    if f.app.demo || bp.in_game() || !bp.is_steam_skin() || login == 0
+        || bp.steam_library_tab != LibraryTab::NonSteam || bp.steam_library_collection.is_some()
+    {
+        return None;
+    }
+    Some(super::shortcuts::LibraryImportScope {
+        parent: library_filter_scope(bp, f)?,
+        login,
+        viewport: ui.ctx().viewport_id(),
+    })
 }
 
 // The provider admits only the active account's authorized static rows.
@@ -4051,7 +4276,7 @@ fn authorized_static_empty_cards_keep_exact_source_and_obey_filter() {
     assert!(removed.resolve(selected.as_ref(), 41).is_none());
 }
 
-fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
+fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
     -> super::steam_ui::library::LibraryModel {
     use super::steam_ui::library::{
         CollectionIndex, CollectionKey, DeckFilter, LibraryCapsuleItem, LibraryModel,
@@ -4109,16 +4334,19 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
     if imported.is_some() && active_tab == LibraryTab::NonSteam {
         let rows = shortcut_rows;
         shortcuts = rows.into_iter().enumerate().map(|(index,row)| LibraryShortcutItem {
-            index, owner: super::identity::viewer(&f.app.state).unwrap_or(0), needs_import: false, focus_id: row.key, name: row.name,
+            index, owner: super::identity::viewer(&f.app.state).unwrap_or(0), needs_import: false,
+            import_source: None, focus_id: row.key, name: row.name,
             stop: shortcut_stops.iter().find_map(|&(key, stop)| (key == row.key).then_some(stop)),
             has_custom_cover: row.custom_cover.is_some(), cover_path: row.custom_cover,
         }).collect();
         let query = library_search::Query::new(&bp.library_query);
-        shortcuts.extend(discovered.iter().cloned().enumerate()
-            .filter(|(_,(_,name))| query.matches(name))
-            .map(|(index,(id,name))| LibraryShortcutItem {
-                index, owner: super::identity::viewer(&f.app.state).unwrap_or(0), needs_import: true, focus_id: Id::unique(("bp-lib-vdf",owner,id,index)),
-                name, has_custom_cover: false, cover_path: None, stop: None,
+        let owner = super::identity::viewer(&f.app.state).unwrap_or(0);
+        shortcuts.extend(discovered.iter().enumerate()
+            .filter(|(_, row)| query.matches(&row.name))
+            .map(|(index, row)| LibraryShortcutItem {
+                index, owner, needs_import: true, import_source: Some(row.key),
+                focus_id: super::shortcuts::ImportOrigin::Card(row.key).opener(owner),
+                name: row.name.clone(), has_custom_cover: false, cover_path: None, stop: None,
             }));
     }
 
@@ -4335,6 +4563,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, f: &mut Frame, collect_la
     LibraryModel {
         filter_scope:library_filter_scope(bp,f),
         ready_only:steam_filter.ready_only,shortcut_view,shortcut_revision,
+        import_scope: library_import_scope(bp, ui, f),
         active_tab,
         counts,
         sort_mode,
@@ -4569,8 +4798,20 @@ pub(crate) fn apply_library_action(
                 super::shortcuts::clear_shortcut_cover(bp, ui, f, key);
             }
         }
-        LibraryAction::OpenImportShortcuts => {
-            super::shortcuts::open_picker(bp, f);
+        LibraryAction::OpenImportShortcuts(ticket) => {
+            if library_import_scope(bp, ui, f) != Some(ticket.scope) || bp.shortcut_picker.is_some() {
+                return;
+            }
+            let current = cached_library_model(bp, ui, f, false);
+            if !ticket.is_current(current.import_scope, current.shortcut_revision, &current.shortcuts) {
+                return;
+            }
+            if !super::shortcuts::open_library_picker(bp, ui, f, ticket) {
+                // Same-count replacement can predate the display TTL. Let the
+                // next paint observe the current list instead of retargeting.
+                invalidate_import_discovery(ui.ctx());
+            }
+            ui.ctx().request_repaint();
         }
         LibraryAction::ToggleFilterDrawer => {
             let Some(scope)=library_filter_scope(bp,f) else{return;};
@@ -4697,16 +4938,44 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         return super::shortcuts::picker(bp, ui, f, top);
     }
     if bp.is_steam_skin() {
+        let parent_interactive = ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+            && ui.is_rect_visible(f.view) && !bp.osk_open() && bp.library_filter_drawer.is_none();
+        let import_return = super::shortcuts::take_library_import_return(bp, ui, f, parent_interactive);
+        if let Some(saved) = &import_return {
+            bp.library_query.clone_from(&saved.query);
+            bp.library_search_open = false;
+            *bp.scroller("page") = saved.scroll;
+            invalidate_import_discovery(ui.ctx());
+        }
         let model = cached_library_model(bp, ui, f, false);
-        let parent_interactive = model.active_tab == super::steam_ui::library::LibraryTab::Collections
-            && model.drilled_collection.is_none() && ui.is_enabled() && ui.is_visible()
-            && ui.opacity() >= 0.99 && ui.is_rect_visible(f.view) && !bp.osk_open()
-            && bp.library_filter_drawer.is_none();
-        let restored = restore_collection_return(bp, ui.ctx(), f.app.state.steam_id, parent_interactive, &model.collections);
+        let import_transition = super::shortcuts::library_import_transition(ui.ctx());
+        if import_transition {
+            bp.focus.pause_frame();
+        }
+        if let Some(saved) = &import_return {
+            bp.focus.current = Some(saved.opener(&model.shortcuts));
+        }
+        let collection_interactive = parent_interactive
+            && model.active_tab == super::steam_ui::library::LibraryTab::Collections
+            && model.drilled_collection.is_none();
+        let restored = restore_collection_return(bp, ui.ctx(), f.app.state.steam_id, collection_interactive, &model.collections);
         // The host sampled the (possibly deleted) child offset before this call.
-        let top = if restored.is_some() { f.view.top() - bp.scroller("page").pos } else { top };
+        let top = if restored.is_some() || import_return.is_some() {
+            f.view.top() - bp.scroller("page").pos
+        } else { top };
         let (height, action) = super::steam_ui::library::draw(bp, ui, f, top, model.as_ref());
-        if let Some(opener) = restored {
+        if let Some(saved) = import_return {
+            let opener = saved.opener(&model.shortcuts);
+            let fallback = super::shortcuts::steam_import_id();
+            bp.focus.current = if bp.focus.exists(opener) { Some(opener) }
+                else { bp.focus.exists(fallback).then_some(fallback) };
+            bp.focus.by_pointer = false;
+            bp.focus.moved = false;
+            if let Some((rect, super::focus::Place::Page)) = bp.focus.focused() {
+                reveal_returned_collection(bp.scroller("page"), rect, f.view.intersect(ui.clip_rect()));
+            }
+            ui.ctx().request_repaint();
+        } else if let Some(opener) = restored {
             // Consume stale A/touch release from the retired surface, never reopen it.
             bp.focus.current = opener;
             bp.focus.by_pointer = false;
@@ -4722,7 +4991,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
                 *bp.scroller("page") = Default::default();
             }
             ui.ctx().request_repaint();
-        } else if let Some(act) = action {
+        } else if !import_transition && let Some(act) = action {
             apply_library_action(bp, ui, f, act);
         }
         return height;
@@ -5590,10 +5859,9 @@ pub(crate) fn build_game_detail_model(
         let preparing = client::STANDALONE_ARM
             && action == MainAction::Preparing
             && target == GameButton::Normal;
-        let cancel_launch = preparing
-            && preparation == crate::launch_popup::Preparation::Local
-            && f.app.state.launching == Some(id)
-            && !f.app.demo;
+        let cancel_launch = detail_cancel_scope(&f.app.state, installed.as_ref(),
+            preparing && preparation == crate::launch_popup::Preparation::Local && !f.app.demo)
+            .is_some();
         let (label, icon, _, progress) = if cancel_launch {
             (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
         } else {
@@ -5797,8 +6065,8 @@ pub(crate) fn build_game_detail_model(
 
     let mut news_entries = Vec::new();
     let mut activities: Vec<DetailActivityItem> = ach_activity_highlights;
-    if let Some(source) = news_scope(f) {
-        let login_epoch = f.app.qam_identity_epochs().0;
+    if let Some(source) = news_scope(f.app) {
+        let login_epoch = source.login_epoch;
         let mut seen = std::collections::HashSet::new();
         activities.extend(news_posts.into_iter().filter_map(|(app, post_idx, e)| {
             if app != id || e.gid.trim().is_empty() || !seen.insert(e.gid.clone()) { return None; }
@@ -5908,6 +6176,17 @@ fn detail_catalog_license(state:&client::State,id:AppId)->bool {
 pub(super) struct DetailPrimaryScope {
     pub(super) key: Id,
     pub(super) actionable: bool,
+    cancel_scope: Option<client::LaunchScope>,
+}
+
+fn detail_cancel_scope(
+    _state: &client::State, _copy: Option<&model::InstalledGame>, _available: bool,
+) -> Option<client::LaunchScope> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if _available {
+        return _copy.and_then(|game| _state.pending_launch_cancel_for_copy(game));
+    }
+    None
 }
 
 pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId) -> DetailPrimaryScope {
@@ -5937,8 +6216,9 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
     let state = &f.app.state;
     let target = game_button(bp.in_game(), state.playing, id, action);
     let preparing = client::STANDALONE_ARM && action == MainAction::Preparing && target == GameButton::Normal;
-    let cancel = preparing && f.app.launch_progress.for_app(id) == crate::launch_popup::Preparation::Local
-        && state.launching == Some(id) && !f.app.demo;
+    let cancel_scope = detail_cancel_scope(state, copy.as_ref(),
+        preparing && f.app.launch_progress.for_app(id) == crate::launch_popup::Preparation::Local && !f.app.demo);
+    let cancel = cancel_scope.is_some();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let shared_job = bp.slot.active(id) && matches!(action, MainAction::Busy { .. } | MainAction::Finishing);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -5972,9 +6252,10 @@ pub(super) fn detail_primary_scope(bp: &mut BigPicture, f: &mut Frame, id: AppId
             std::mem::discriminant(&g.state))), client::family::state_fingerprint(state),
             licensed, soundtrack, std::mem::discriminant(&action), action_flags,
             std::mem::discriminant(&target), cancel, shared_job),
-        (download, worker, native_job, state.download_queue.contains(&id)),
+        (download, worker, native_job, state.download_queue.contains(&id),
+            cancel_scope.map(client::LaunchScope::turn_key)),
     ));
-    DetailPrimaryScope { key, actionable: allowed }
+    DetailPrimaryScope { key, actionable: allowed, cancel_scope }
 }
 
 pub(crate) fn apply_game_detail_action(
@@ -5985,14 +6266,15 @@ pub(crate) fn apply_game_detail_action(
     action: super::steam_ui::detail::GameDetailAction,
 ) {
     use super::steam_ui::detail::GameDetailAction;
-    if matches!(action, GameDetailAction::PrimaryCta | GameDetailAction::OpenStorePage) {
+    let original_cancel = if matches!(action, GameDetailAction::PrimaryCta | GameDetailAction::OpenStorePage) {
         let receipt = super::steam_ui::detail::take_primary_release(ui);
         let current = detail_primary_scope(bp, f, id);
         if receipt != Some(current.key) || (action == GameDetailAction::PrimaryCta && !current.actionable) {
             return;
         }
-    }
-    dispatch_game_detail_action(bp, ui, f, id, action);
+        current.cancel_scope
+    } else { None };
+    dispatch_game_detail_action(bp, ui, f, id, action, original_cancel);
 }
 
 fn dispatch_game_detail_action(
@@ -6001,6 +6283,7 @@ fn dispatch_game_detail_action(
     f: &mut Frame,
     id: AppId,
     action: super::steam_ui::detail::GameDetailAction,
+    _original_cancel: Option<client::LaunchScope>,
 ) {
     use super::steam_ui::detail::GameDetailAction;
 
@@ -6040,22 +6323,21 @@ fn dispatch_game_detail_action(
                 && matches!(main_act, MainAction::Busy { .. } | MainAction::Finishing);
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             let shared_job = false;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let preparation = f.app.launch_progress.for_app(id);
             let preparing = client::STANDALONE_ARM
                 && main_act == MainAction::Preparing
                 && target == GameButton::Normal;
-            let cancel_launch = preparing
-                && preparation == crate::launch_popup::Preparation::Local
-                && f.app.state.launching == Some(id)
-                && !f.app.demo;
-
             if shared_job {
                 bp.open(Page::Tab(Tab::Downloads), f.now);
-            } else if cancel_launch {
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                f.app.client.send(Command::CancelLaunch { app_id: id });
             } else if preparing {
-                // Already preparing launch; ignore duplicate press.
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if !f.app.demo && preparation == crate::launch_popup::Preparation::Local
+                    && let (Some(original), Some(copy)) = (_original_cancel, installed.as_ref())
+                    && f.app.state.accepts_pending_launch_cancel_for_copy(&original, copy)
+                {
+                    f.app.client.send(Command::cancel_launch(original));
+                }
             } else if target == GameButton::Resume {
                 bp.leave(ui.ctx());
             } else if target == GameButton::CurrentGameMenu {
@@ -6324,7 +6606,7 @@ pub(crate) fn apply_gear_menu_action(
     match action {
         GameGearAction::PlayReadyCopy(id) => {
             if gap6_can_play(bp, f, id) {
-                dispatch_game_detail_action(bp, ui, f, id, super::steam_ui::detail::GameDetailAction::PrimaryCta);
+                dispatch_game_detail_action(bp, ui, f, id, super::steam_ui::detail::GameDetailAction::PrimaryCta, None);
             }
         }
         GameGearAction::ToggleFavorite(id) => {
@@ -6614,8 +6896,9 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let shared_job = false;
     let preparation = f.app.launch_progress.for_app(id);
     let preparing = client::STANDALONE_ARM && action == MainAction::Preparing && target == GameButton::Normal;
-    let cancel_launch = preparing && preparation == crate::launch_popup::Preparation::Local
-        && f.app.state.launching == Some(id) && !f.app.demo;
+    let cancel_scope = detail_cancel_scope(&f.app.state, installed.as_ref(),
+        preparing && preparation == crate::launch_popup::Preparation::Local && !f.app.demo);
+    let cancel_launch = cancel_scope.is_some();
     let (label, icon, kind, progress) = if cancel_launch {
         (t!("Cancel launch").to_owned(), icons::X, Kind::Secondary, None)
     } else if shared_job {
@@ -6623,7 +6906,11 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     } else { main_button(action, target, preparation == crate::launch_popup::Preparation::Steam) };
     let main_id = Id::unique(("bp-game-main", id));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let main_id = launch_action_id(main_id, action, target, cancel_launch);
+    let main_id = launch_action_id(main_id, action, target, cancel_scope);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let main_id = if cancel_launch {
+        main_id.with(installed.as_ref().map(|g| (&g.install_dir, &g.library)))
+    } else { main_id };
     bp.preferred = Some(main_id);
     let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), &label, kind, progress);
     if main.activated && (!preparing || cancel_launch) {
@@ -6633,7 +6920,11 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
         }
         if cancel_launch {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            f.app.client.send(Command::CancelLaunch { app_id: id });
+            if let (Some(original), Some(copy)) = (cancel_scope, installed.as_ref())
+                && f.app.state.accepts_pending_launch_cancel_for_copy(&original, copy)
+            {
+                f.app.client.send(Command::cancel_launch(original));
+            }
         } else if target == GameButton::Resume {
             bp.leave(ui.ctx());
         } else if target == GameButton::CurrentGameMenu {
