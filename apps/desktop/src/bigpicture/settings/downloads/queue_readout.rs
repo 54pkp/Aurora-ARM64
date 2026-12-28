@@ -440,18 +440,22 @@ fn project_with_queue(
     for (index, d) in verified.into_iter().enumerate() {
         // The client can accept an install while verification is in flight.
         // The pump defers that AppID, so retain both observations in one row.
-        let queued = state.download_queue.contains(&d.app_id);
+        let queued = queue_order.contains(&d.app_id);
         let hold = held.get(&d.app_id);
-        snapshot_conflict |= queued && hold.is_some();
+        // The provider can withhold upcoming while it establishes this login's
+        // queue publication. A raw AppID must not independently label a local
+        // verification as queued. Still treat a raw queue/hold collision as
+        // contradictory rather than asserting which transfer marker won.
+        let ambiguous = hold.is_some() && (queued || state.download_queue.contains(&d.app_id));
+        snapshot_conflict |= ambiguous;
         if index >= LIMIT { continue; }
         let mut value = active_observation(d, state.online(), PauseHint::None, mode, &rate);
-        let transfer = match (queued, hold) {
-            (false, None) => None,
-            (true, None) => Some(t!("Queued").to_owned()),
-            (false, Some(tag)) => Some(tag.label()),
-            // Two transfer markers cannot prove which transfer state owns
-            // the request; the independent local verification is still valid.
-            (true, Some(_)) => Some(t!("Unknown").to_owned()),
+        let transfer = if ambiguous {
+            Some(t!("Unknown").to_owned())
+        } else if let Some(tag) = hold {
+            Some(tag.label())
+        } else {
+            queued.then(|| t!("Queued").to_owned())
         };
         if let Some(transfer) = transfer {
             value.push_str(&format!("\n{} · {transfer}", t!("Downloads")));
@@ -1207,6 +1211,31 @@ mod tests {
         state.apply(&client::Event::VerifyFinished { app_id: 7, result: Err("fixture".into()), #[cfg(all(target_os = "linux", target_arch = "aarch64"))] qa_request: None });
         let rows = project(&state, &BTreeSet::new(), None, |_| unreachable!());
         assert_eq!(read(&rows), vec![(t!("Downloads"), t!("Read-only")), ("#7", t!("Queued"))]);
+    }
+
+    #[test]
+    fn w36_verification_does_not_inherit_an_unpublished_queue_row() {
+        let mut state = session();
+        state.apply(&client::Event::Download(DownloadStatus {
+            app_id: 7, phase: Phase::Verifying, disk_done: 30, disk_total: 100, ..Default::default()
+        }));
+        state.apply(&client::Event::DownloadQueue(vec![7]));
+        let held = BTreeMap::new();
+        let rows = project_with_queue(&state, &held, None, SnapshotMode::CatalogPending, &[],
+            |_| false, |_| unreachable!());
+        let rows = read(&rows);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (t!("Downloads"), t!("Loading…")));
+        assert_eq!(rows[1].0, "#7");
+        assert!(rows[1].1.contains(t!("Verifying files…")) && rows[1].1.contains("30%"));
+        assert!(!rows[1].1.contains(t!("Queued")));
+
+        let rows = project_with_queue(&state, &held, None, SnapshotMode::CatalogPending, &[7],
+            |_| false, |_| unreachable!());
+        let rows = read(&rows);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].1.ends_with(&format!("{} · {}", t!("Downloads"), t!("Queued"))));
+        assert_eq!(state.download_queue, vec![7]);
     }
 
     #[test]
