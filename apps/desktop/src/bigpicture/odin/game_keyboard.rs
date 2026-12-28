@@ -1497,7 +1497,8 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let bp = BigPicture::game_drawer();
-        let state = client::State { playing: Some(27), ..Default::default() };
+        let mut state = client::State::default();
+        state.playing = Some(27);
         let mut editor = Editor::for_game_layer();
         editor.change(Status::Active);
         editor.osk.instant_menus = true;

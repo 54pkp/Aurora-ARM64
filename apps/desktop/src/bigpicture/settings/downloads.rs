@@ -2472,15 +2472,31 @@ mod volume_snapshot_tests {
         drop(old_worker);
         assert_eq!(root_storage_state(&probe.phase, None), RootStorageState::Failed);
 
+        let old_identity = storage_details::MountInstance {
+            canonical: card.clone(), dev: 1, inode: 7,
+            mount: covering_mount(probe.scope.mounts.as_deref().unwrap(), &card).unwrap().to_owned(),
+        };
+        let new_identity = storage_details::MountInstance {
+            mount: covering_mount(returned.mounts.as_deref().unwrap(), &card).unwrap().to_owned(),
+            ..old_identity.clone()
+        };
+        assert_ne!(old_identity, new_identity);
+
         probe.phase = ProbePhase::Scanning(fresh_rx);
         probe.ticket = next;
         probe.scope = returned;
-        assert!(stale_tx.send(Ok((vec![], Some(0), vec![], Default::default()))).is_err());
-        assert!(fresh_tx.send(Ok((vec![entry(&card)], Some(7), vec![], Default::default()))).is_ok());
+        assert!(stale_tx.send(Ok((vec![entry(&card)], Some(0), vec![],
+            VolumeIdentities::from([(card.clone(), old_identity.clone())])))).is_err());
+        assert!(fresh_tx.send(Ok((vec![entry(&card)], Some(7), vec![],
+            VolumeIdentities::from([(card.clone(), new_identity.clone())])))).is_ok());
         let ProbePhase::Scanning(rx) = probe.phase else { panic!("retry mock worker"); };
-        let (entries, size, _) = rx.try_recv().unwrap().unwrap();
+        let (entries, size, candidates, identities) = rx.try_recv().unwrap().unwrap();
         assert_eq!(entries[0].path, card);
         assert_eq!(size, Some(7));
+        assert!(candidates.is_empty());
+        assert_eq!(identities.len(), 1);
+        assert_eq!(identities.get(&card), Some(&new_identity));
+        assert_ne!(identities.get(&card), Some(&old_identity));
     }
 
     #[test]

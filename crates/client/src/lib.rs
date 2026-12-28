@@ -233,6 +233,8 @@ pub enum Command {
     ResolveSteamExit { app_id: AppId, request_id: u64, allow: bool },
     /// Stop compiling a game's shaders and start it now.
     SkipShaderCompile { app_id: AppId },
+    /// Skip only the shader worker identified by a currently visible preparation receipt.
+    SkipShaderCompileScoped { ticket: ShaderPreparationTicket },
     /// Where Steam keeps `userdata`, and games with Steam Cloud turned off.
     CloudSettings { steam_root: Option<PathBuf>, disabled: Vec<AppId> },
     /// Complete settings for the current account. Global off applies to future
@@ -615,6 +617,7 @@ impl std::fmt::Debug for Command {
             Command::ResolveSteamExit { app_id, request_id, allow } => f.debug_tuple("ResolveSteamExit").field(app_id).field(request_id).field(allow).finish(),
             Command::ResolveSteamHandoff { app_id, request_id, allow } => f.debug_tuple("ResolveSteamHandoff").field(app_id).field(request_id).field(allow).finish(),
             Command::SkipShaderCompile { app_id } => f.debug_struct("SkipShaderCompile").field("app_id", app_id).finish(),
+            Command::SkipShaderCompileScoped { ticket } => f.debug_struct("SkipShaderCompileScoped").field("ticket", ticket).finish(),
             Command::CloudPreferences { enabled, disabled, .. } => f.debug_struct("CloudPreferences").field("enabled", enabled).field("excluded", &disabled.len()).finish(),
             Command::CloudSettings { steam_root, disabled } => f.debug_struct("CloudSettings").field("steam_root", steam_root).field("disabled", disabled).finish(),
             Command::CloudSync { app_id, install_dir, mode, keep_local, keep_cloud, then_launch } => f.debug_struct("CloudSync").field("app_id", app_id).field("install_dir", install_dir).field("mode", mode).field("keep_local", keep_local).field("keep_cloud", keep_cloud).field("then_launch", then_launch).finish(),
@@ -936,6 +939,54 @@ impl LaunchOutcome {
     }
 }
 
+/// Opaque identity of a specific worker, launch turn and installed copy.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct ShaderPreparationTicket {
+    scope: LaunchScope,
+    worker: u64,
+    connection: u64,
+    canonical_copy: std::path::PathBuf,
+}
+impl std::fmt::Debug for ShaderPreparationTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShaderPreparationTicket").field("scope",&self.scope)
+            .field("worker",&self.worker).finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchPreparationStage {
+    InstallPreparing,
+    InstallCompleted,
+    InstallFailed,
+    InstallPartial { completed: usize },
+    InstallExecutedUnconfirmed { completed: usize },
+    ShaderCompiling { done: u32, total: u32 },
+    ShaderSkipRequested,
+    ShaderReaping,
+    ShaderReapFailed,
+    ShaderReaped,
+    ShaderCompiled,
+    ShaderSkipped,
+    ShaderDegraded,
+    ShaderNotStarted,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct LaunchPreparationReceipt {
+    pub stage: LaunchPreparationStage,
+    pub skip: Option<ShaderPreparationTicket>,
+    ticket: ShaderPreparationTicket,
+    selected_dir: std::path::PathBuf,
+    sequence: u64,
+}
+impl std::fmt::Debug for LaunchPreparationReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchPreparationReceipt").field("stage",&self.stage)
+            .field("ticket",&self.ticket).field("sequence",&self.sequence).finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     LaunchEpoch { owner: SteamId, epoch: u64 },
@@ -945,6 +996,7 @@ pub enum Event {
     CloudHoldCancelRejected { scope: LaunchScope, reason: String },
     OtherDevicePlaying { owner: SteamId, epoch: u64, blocked: Option<bool>, app_id: Option<AppId> },
     LaunchScoped { scope: LaunchScope, outcome: LaunchOutcome },
+    LaunchPreparation(LaunchPreparationReceipt),
     ChatAttachmentFailed(String),
     ChatTextUnconfirmed,
     Connecting,
