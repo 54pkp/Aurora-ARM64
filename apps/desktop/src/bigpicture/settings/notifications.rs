@@ -1324,6 +1324,35 @@ fn commit_trigger_clicks(
     Ok(true)
 }
 
+fn confirms_trigger_readback(raw: &str, expected: &OskPreferences) -> bool {
+    // serde defaults are legitimate for reading an old file, not evidence
+    // that the newly requested explicit field was written.
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else { return false; };
+    value.get("trigger_clicks").and_then(serde_json::Value::as_bool) == Some(expected.trigger_clicks)
+        && OskPreferences::try_from_json(raw).is_ok_and(|actual| &actual == expected)
+}
+
+fn save_trigger_clicks_confirmed(next: &OskPreferences) -> std::io::Result<()> {
+    use std::io::Read as _;
+    let path = OskPreferences::default_store_path().ok_or(std::io::ErrorKind::NotFound)?;
+    next.save_to_path(&path)?;
+    // Re-read only Aurora's own bounded regular preferences file via the
+    // existing path contract. Do not use the load-or-default fallback.
+    const MAX: u64 = 64 * 1024;
+    let meta = std::fs::symlink_metadata(&path)?;
+    if !meta.file_type().is_file() || meta.len() > MAX {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let file = std::fs::File::open(&path)?;
+    if !file.metadata()?.is_file() { return Err(std::io::ErrorKind::InvalidData.into()); }
+    let mut raw = String::new();
+    file.take(MAX+1).read_to_string(&mut raw)?;
+    if raw.len() as u64 > MAX || !confirms_trigger_readback(&raw, next) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row> {
     if !bp.settings.osk_prefs_loaded {
         bp.settings.osk_prefs_loaded = true;
@@ -1442,10 +1471,10 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
             if !quick_chat::surface_live(bp, ctx) || ctx.will_discard()
                 || ctx.current_pass_index() != 0 || f.app.demo || f.app.exiting
             { return; }
-            match commit_trigger_clicks(&mut bp.settings.osk_prefs, expected, |next| next.save_to_disk()) {
+            match commit_trigger_clicks(&mut bp.settings.osk_prefs, expected, save_trigger_clicks_confirmed) {
                 Ok(true) => publish_osk_prefs(ctx, &bp.settings.osk_prefs),
                 Ok(false) => {},
-                Err(_) => f.actions.push(Action::Toast(t!("Keyboard setting could not be saved.").into())),
+                Err(_) => f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
             }
         }),
     ));
@@ -1477,6 +1506,23 @@ pub(super) fn keyboard_rows(bp: &mut BigPicture, ctx: &egui::Context) -> Vec<Row
 #[cfg(test)]
 mod notif_persist_tests {
     use super::*;
+
+    #[test]
+    fn trigger_clicks_readback_requires_explicit_field_and_same_other_preferences() {
+        let expected = OskPreferences::default();
+        let raw = expected.to_json().unwrap();
+        assert!(confirms_trigger_readback(&raw, &expected));
+        let mut value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        value.as_object_mut().unwrap().remove("trigger_clicks");
+        assert!(!confirms_trigger_readback(&value.to_string(), &expected));
+        let mut wrong = expected.clone();
+        wrong.trigger_clicks = !expected.trigger_clicks;
+        assert!(!confirms_trigger_readback(&wrong.to_json().unwrap(), &expected));
+        let mut other = expected.clone();
+        other.key_hover_haptics = !expected.key_hover_haptics;
+        assert!(!confirms_trigger_readback(&other.to_json().unwrap(), &expected));
+        assert!(!confirms_trigger_readback("{bad", &expected));
+    }
 
     #[test]
     fn trigger_clicks_commit_only_after_real_save_ack_and_reject_stale_row() {
