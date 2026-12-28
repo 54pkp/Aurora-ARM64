@@ -558,6 +558,15 @@ struct SignoutReviewWitness {
     demo: bool,
 }
 impl SignoutReviewWitness {
+    // Read and remove under a single data lock. The actual armed ticket
+    // is optional; a missing receipt must never manufacture a witness.
+    fn take(ctx: &egui::Context, key: Id) -> Option<Self> {
+        ctx.data_mut(|data| {
+            let witness = data.get_temp::<Self>(key);
+            data.remove::<Self>(key);
+            witness
+        })
+    }
     fn current(self,origin:Option<AccountOrigin>,visit:u64,viewport:egui::ViewportId,frame:u64,demo:bool)->bool {
         self.origin==origin && self.visit==visit && self.viewport==viewport
             && self.demo==demo && frame>self.frame && (origin.is_some() || demo)
@@ -771,7 +780,7 @@ pub(super) fn account_rows(bp: &mut BigPicture, f: &mut Frame, flags: AppFlags, 
                 power_availability: None,
             };
             if armed {
-                let witness=ctx.data_mut(|d|d.remove_temp::<SignoutReviewWitness>(key));
+                let witness=SignoutReviewWitness::take(ctx,key);
                 let current=witness.is_some_and(|w|w.current(origin,bp.page_focus_epoch,ctx.viewport_id(),frame,demo));
                 let confirmed = current && f.now < bp.settings.confirm_until && bp.focus.current==Some(signout_row_id)
                     && bp.settings.signout_guard.as_mut().is_some_and(|guard| {
@@ -924,6 +933,33 @@ fn w45_signout_review_is_exact_session_visit_and_fresh_frame() {
     changed=origin.unwrap();changed.session.generation+=1;
     assert!(!review.current(Some(changed),12,viewport,21,false));
     assert!(!review.current(None,12,viewport,21,false));
+}
+
+#[cfg(test)]
+#[test]
+fn w49_signout_review_take_uses_only_the_actual_ticket_and_cannot_replay() {
+    let ctx = egui::Context::default();
+    let key = Id::new(("account-signout-review", egui::ViewportId::ROOT));
+    let other = key.with("unrelated");
+    let origin = Some(AccountOrigin {
+        session: AccountSession { owner: 7, epoch: 4, generation: 2 },
+        visit: 12,
+        in_game: false,
+    });
+    let review = SignoutReviewWitness {
+        origin, visit: 12, viewport: egui::ViewportId::ROOT, frame: 20, demo: false,
+    };
+    assert!(SignoutReviewWitness::take(&ctx, key).is_none());
+    ctx.data_mut(|data| {
+        data.insert_temp(key, review);
+        data.insert_temp(other, review);
+    });
+    let got = SignoutReviewWitness::take(&ctx, key).unwrap();
+    assert_eq!(got, review);
+    assert!(!got.current(origin, 12, egui::ViewportId::ROOT, 20, false));
+    assert!(got.current(origin, 12, egui::ViewportId::ROOT, 21, false));
+    assert!(SignoutReviewWitness::take(&ctx, key).is_none());
+    assert_eq!(SignoutReviewWitness::take(&ctx, other), Some(review));
 }
 
 #[cfg(test)]
