@@ -6222,7 +6222,7 @@ fn media_recording_projection(app: &SteamApp, view_game: AppId) -> Option<MediaR
         match control.recent {
             Some(RecentRecordingState::Saved { duration_ms })=>
                 add(format!("{} ({})",t!("Clip saved"),media_recording_duration(duration_ms)),None),
-            Some(RecentRecordingState::Failed)=>
+            Some(RecentRecordingState::Failed { .. })=>
                 add(t!("Recording save not confirmed").into(),None),
             _=>{}
         }
