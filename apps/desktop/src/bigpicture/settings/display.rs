@@ -3,6 +3,9 @@ use super::*;
 use super::system::{report_settings_save, save_settings_json};
 use display_ergonomics::{NightControl, NightWallTime};
 
+#[path = "reader.rs"]
+mod reader_panel;
+
 fn color_preset_label(preset: color_pass::ColorPreset) -> &'static str {
     use color_pass::ColorPreset;
     match preset {
@@ -2967,6 +2970,9 @@ fn edit_accessibility_appearance(
 
 pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, steam_ui: bool, ctx: Option<&egui::Context>) -> Vec<Row> {
     let _ = bp.settings.ensure_accessibility_loaded();
+    if steam_ui && bp.settings.section == ACCESSIBILITY && let Some(ctx) = ctx {
+        reader_panel::prepare(bp,ctx);
+    }
     let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
     let cb_idx = accessibility::ColorblindFilterMode::ALL
         .iter()
@@ -3102,6 +3108,10 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, reduced_motion: bool, stea
     ];
     if let Some(ctx) = ctx && bp.settings.section == ACCESSIBILITY {
         rows.splice(1..1, scale_preview_actions(bp, ctx));
+        if steam_ui {
+            rows.extend(reader_panel::rows(bp,ctx));
+            reader_panel::publish_public_labels(bp,ctx,&rows,reduced_motion,txt_pct);
+        }
     }
     rows
 }
