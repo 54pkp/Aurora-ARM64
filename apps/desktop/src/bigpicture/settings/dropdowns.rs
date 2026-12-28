@@ -1201,6 +1201,9 @@ fn w37_picker_reflow_retires_pointer_until_release_and_rejects_same_frame_replay
 #[test]
 fn w37_listed_long_sheet_reveals_selected_after_shrinking_and_consumes_mixed_confirm() {
     let ctx = egui::Context::default();
+    // Each input below represents one *presented* frame. A discarded layout
+    // pass is not a geometry receipt, and may retire its one-shot input.
+    ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
     let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
     let long = Rect::from_min_size(pos2(15.0, 4.0), vec2(720.0, 500.0));
     let short = Rect::from_min_size(pos2(25.0, 420.0), vec2(340.0, 125.0));
@@ -1229,7 +1232,12 @@ fn w37_listed_long_sheet_reveals_selected_after_shrinking_and_consumes_mixed_con
         });
         output.textures_delta.clear();
         let focused = sheet.focus.current;
-        let hit = focused.and_then(|id| ctx.read_response(id)).map(|response| response.interact_rect);
+        let hit = focused.and_then(|id| ctx.read_response(id)).map(|response| {
+            let (current, _) = sheet.focus.focused().expect("registered current option");
+            assert!(current.contains_rect(response.interact_rect),
+                "response belongs to the just-presented option, not its pre-reflow geometry");
+            response.interact_rect
+        });
         (outcome, focused, hit)
     };
     assert_eq!(drive(&mut sheet, long, 1.0, true, None, true, false).0, None);

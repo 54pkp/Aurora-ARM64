@@ -778,25 +778,37 @@ fn draw_detail(
                 focus.redirect_direction(back_id());
             }
         }
-        let recover = |rect: Rect| rect.translate(egui::vec2(0.0, clip.top()));
         let crumb = row(0.0, crumb_height);
-        let painted_crumb = recover(crumb);
+        let painted_crumb = crumb.translate(egui::vec2(0.0, clip.top()));
         let whole = active && clip.contains_rect(painted_crumb);
         let back = crumb_layout.action(ui, focus, &painter, back_id(), painted_crumb,
             if whole { hit_clip } else { Rect::NOTHING }, s);
         let reason = issue.map_or(t!("Unavailable"), storage_issue_label);
-        let status = layout(t!("Library details"), reason, None);
-        let status_rect = row(crumb.bottom(), status.height(60.0, s));
-        info(&status, recover(status_rect));
+        // The breadcrumb already names Storage. Full-width copy avoids
+        // stacking redundant labels over the reason and remedy at large
+        // text sizes, without shrinking or ellipsizing either message.
+        let status = layout(reason, "", None);
+        let status_rect = row(crumb.bottom(), status.height(44.0, s));
         // Back returns to the real Storage screen, whose Refresh owns rescan.
-        let next_y = if matches!(issue, Some(VolumeIssue::Scanning)) {
-            status_rect.bottom()
-        } else {
-            let retry = layout(t!("Storage"), t!("Refresh storage info"), None);
-            let rect = row(status_rect.bottom(), retry.height(43.0, s));
-            info(&retry, recover(rect));
-            rect.bottom()
-        };
+        let retry = (!matches!(issue, Some(VolumeIssue::Scanning))).then(||
+            layout(t!("Refresh storage info"), "", None));
+        let retry_rect = retry.as_ref().map(|field| row(status_rect.bottom(), field.height(44.0, s)));
+        let next_y = retry_rect.map_or(status_rect.bottom(), |rect| rect.bottom());
+        // Restore the original pane on expiration even if the prior game
+        // list had a huge offset. If translated copy still overflows, scroll
+        // the measured body under a fixed, fully visible Back target.
+        let max_scroll = (next_y - clip.height()).max(0.0);
+        let inherited_scroll = clip.top() - origin;
+        let scroll = if (0.0..=max_scroll).contains(&inherited_scroll) { inherited_scroll } else { 0.0 };
+        let recover_body = |rect: Rect| rect.translate(egui::vec2(0.0, clip.top() - scroll));
+        let recovery_clip = Rect::from_min_max(pos2(clip.left(), painted_crumb.bottom()), clip.max);
+        if recovery_clip.is_positive() {
+            let recovery_painter = painter.with_clip_rect(recovery_clip);
+            status.paint(&recovery_painter, recover_body(status_rect), false, false, s);
+            if let Some((field, rect)) = retry.as_ref().zip(retry_rect) {
+                field.paint(&recovery_painter, recover_body(rect), false, false, s);
+            }
+        }
         return BodyResult {
             next_y: origin + next_y, back: whole && back, manage: false, media: None,
         };
@@ -1587,10 +1599,14 @@ mod tests {
                     assert!(!result.manage && result.media.is_none());
                 });
                 output.textures_delta.clear();
-                assert!(output.shapes.iter().any(|shape| match &shape.shape {
-                    egui::Shape::Text(text) => text.galley.job.text == t!("Refresh storage info"),
-                    _ => false,
-                }));
+                for copy in [t!("Storage changed"), t!("Refresh storage info")] {
+                    let (painted, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == copy => Some((text, shape.clip_rect)),
+                        _ => None,
+                    }).expect("real recovery copy is painted");
+                    let bounds = Rect::from_min_size(painted.pos, painted.galley.size());
+                    assert!(!painted.galley.elided && pane.intersect(clip).contains_rect(bounds));
+                }
             }
         }
     }
