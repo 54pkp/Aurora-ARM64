@@ -3,6 +3,7 @@
 
 use super::{HubView, Io, View};
 use crate::bigpicture::{self as bp,RunningAchievementControl as AchControl};
+use crate::builtin::achievement_summary::{completion_stats, model_global_percent};
 use client::Command;
 use client::hub::Request;
 use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Ui, vec2};
@@ -28,17 +29,53 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             return;
         }
     }
+    let scope = AchievementScope::read(io.state, app);
+    let scope_key = egui::Id::new(("builtin-achievements-scope", io.overlay, running.is_some()));
+    let previous = ui.ctx().data_mut(|d| {
+        let previous = d.get_temp::<AchievementScope>(scope_key);
+        d.insert_temp(scope_key, scope);
+        previous
+    });
+    let changed = previous.is_none_or(|old| !old.same_view(scope));
+    let refresh = changed || previous.is_some_and(|old| !old.online && scope.online);
+    if changed {
+        hv.ach_filter = 0;
+        hv.ach_sort = 0;
+    }
+    // A new account/epoch must not inherit a comparison selection from the
+    // prior private view. The State already retires the account's records;
+    // scope the view and its request throttle as well.
+    let retire_friend = scope.owner.is_none() || previous.is_some_and(|old| old.identity() != scope.identity());
+    if retire_friend && friend.is_some() {
+        if let Some(last) = hv.stack.last_mut() { *last = View::Achievements { app, friend: None }; }
+        if running.is_some() { bp::running_achievement_friend_selected(ui, None, true); }
+        return;
+    }
+    let Some(owner) = scope.owner else {
+        return w::empty(ui, t, icons::TROPHY, t!("Sign in to view achievements."), "");
+    };
+    let online = io.state.online();
+    let comparison_key = scope_key.with("comparison-subject");
+    let comparison_changed = ui.ctx().data_mut(|d| {
+        let old = d.get_temp::<Option<SteamId>>(comparison_key).flatten();
+        d.insert_temp(comparison_key, friend);
+        old != friend
+    });
     let lang = io.lang();
     let have = io.state.achievement_list.contains_key(&app);
-    if io.state.online() && hv.should_request(format!("ach{app}"), have) {
+    // On an exact visit change, give an existing same-owner record a fresh
+    // read when online, while keeping it visible. An old request key cannot
+    // throttle a new account, launch epoch, game, or language.
+    if online && hv.should_request(scope.request_key(owner, &lang, None), have && !refresh) {
         io.send(Command::LoadAchievements { app_id: app, language: lang.clone() });
     }
-    if let Some(f) = friend {
+    if let Some(f) = friend.filter(|f| *f != 0 && *f != owner) {
         let have = io.state.hub.achievements.contains_key(&(f, app));
-        if io.state.online() {
-            hv.ask(io, format!("ach{app}/{f}"), have, || Request::Achievements { steam_id: f, app_id: app, language: lang.clone() });
+        if online {
+            hv.ask(io, scope.request_key(owner, &lang, Some(f)), have && !refresh && !comparison_changed, || Request::Achievements { steam_id: f, app_id: app, language: lang.clone() });
         }
     }
+    let friend = friend.filter(|f| *f != 0 && *f != owner);
     let name = io.state.app_name(app).unwrap_or_default().to_string();
     ui.add_space(14.0);
     // Header: the game and the page.
@@ -57,6 +94,9 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         });
     });
     ui.add_space(12.0);
+    if !online && matches!(io.state.achievement_list.get(&app), Some(Ok(_))) {
+        caption_cached(ui, t);
+    }
     if have && io.state.achievement_refresh_failed.contains(&app) {
         ui.horizontal_wrapped(|ui| {
             ui.label(w::text(t!("Couldn't refresh achievements. Showing previous results."), 13.0, t.text_dim));
@@ -68,19 +108,20 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         });
     }
     let mine = match resolve_achievement_view(io.state, app) {
-        AchievementView::Loading => return w::loading(ui, t, &t!("Loading achievements…")),
-        AchievementView::OfflineEmpty => return w::empty(ui, t, icons::TROPHY, t!("You're offline"), ""),
+        AchievementView::Unavailable => return w::empty(ui, t, icons::TROPHY, t!("Sign in to view achievements."), ""),
+        AchievementView::Loading { progress } => {
+            if let Some((done, total)) = progress { summary_only(ui, t, io.state, done, total); }
+            return w::loading(ui, t, &t!("Loading achievements…"));
+        }
+        AchievementView::OfflineEmpty => return w::empty(ui, t, icons::TROPHY, t!("You're offline"), t!("Achievement list has not been synced.")),
         AchievementView::OfflineSummary { done, total } => {
-            w::card(t).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                summary(ui, t, &art::avatar(io.state.me().and_then(|m| m.avatar_hash.as_deref())), &t!("You"), done, total);
-                ui.add_space(6.0);
-                ui.label(w::text(t!("You're offline"), 12.5, t.text_dim));
-            });
+            summary_only(ui, t, io.state, done, total);
+            ui.label(w::text(t!("You're offline"), 12.5, t.text_dim));
             return;
         }
-        AchievementView::Error(e) => {
-            let e = e.to_string();
+        AchievementView::Error { error, progress } => {
+            if let Some((done, total)) = progress { summary_only(ui, t, io.state, done, total); }
+            let e = error.to_string();
             let message=t!("Couldn't load achievements: {error}", error=e);
             let again=if running.is_some(){
                 let mut accepted=false;
@@ -104,7 +145,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         AchievementView::Loaded(l) => l.to_vec(),
     };
     let theirs: Option<Result<Vec<Achievement>, String>> = friend
-        .and_then(|f| io.state.hub.achievements.get(&(f, app)))
+        .and_then(|f| friend_achievement_read(io.state, scope, f))
         .map(|r| r.as_ref().map(|l| l.to_vec()).map_err(|e| e.clone()));
     let matched: Vec<Option<&Achievement>> = match &theirs {
         Some(Ok(list)) => match_friend_achievements(&mine, list),
@@ -120,6 +161,9 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             ui.add_space(10.0);
             let p = io.state.persona(f);
             match &theirs {
+                None | Some(Err(_)) if !online => {
+                    ui.label(w::text(t!("No cached achievements for this player."), 13.0, t.text_dim));
+                }
                 None => {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().color(t.accent));
@@ -135,9 +179,13 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                 Some(Err(e)) => {
                     ui.label(w::text(t!("Couldn't load {name}'s achievements: {error}", name = p.name, error = e), 13.0, t.danger));
                 }
+                Some(Ok(list)) if list.is_empty() => {
+                    ui.label(w::text(t!("No comparable achievements."), 13.0, t.text_dim));
+                }
                 Some(Ok(list)) => {
                     let done = list.iter().filter(|a| a.unlocked).count();
                     summary(ui, t, &art::avatar(p.avatar_hash.as_deref()), &p.name, done, list.len());
+                    if !online { caption_cached(ui, t); }
                 }
             }
         }
@@ -175,13 +223,16 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             }else{
                 ui.label(w::text(&current,13.0,t.text_dim));
             }
-        }else{
-            egui::ComboBox::from_id_salt(("ach-compare",app)).selected_text(current).width(200.0).show_ui(ui,|ui|{
+        }else if online{
+            egui::ComboBox::from_id_salt(("ach-compare",owner,scope.epoch,app)).selected_text(current).width(200.0).show_ui(ui,|ui|{
                 if ui.selectable_label(friend.is_none(),t!("Nobody")).clicked(){pick=Some(None);}
                 for p in io.state.friend_list(){
+                    if p.steam_id == 0 || p.steam_id == owner { continue; }
                     if ui.selectable_label(friend==Some(p.steam_id),&p.name).clicked(){pick=Some(Some(p.steam_id));}
                 }
             });
+        }else{
+            ui.label(w::text(&current,13.0,t.text_dim));
         }
         if let Some(f)=pick{
             if running.is_some() || io.overlay{
@@ -206,19 +257,11 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     });
     ui.add_space(10.0);
 
-    let mut list: Vec<(usize, &Achievement)> = mine
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| match hv.ach_filter {
-            1 => a.unlocked,
-            2 => !a.unlocked,
-            _ => true,
-        })
-        .collect();
-    match hv.ach_sort {
-        1 => list.sort_by(|(_, a), (_, b)| b.unlocked.cmp(&a.unlocked).then(b.unlock_time.cmp(&a.unlock_time))),
-        2 => list.sort_by(|(_, a), (_, b)| safe_global_percent(a.global_percent).total_cmp(&safe_global_percent(b.global_percent))),
-        _ => {}
+    let list = filtered_achievements(&mine, hv.ach_filter, hv.ach_sort);
+    if hv.ach_filter != 0 {
+        // The bar above is the whole game's completion, not a falsely perfect
+        // filtered subset. Make the displayed subset's denominator explicit.
+        ui.label(w::text(t!("Showing {shown} of {total} achievements", shown = list.len(), total = mine.len()), 13.0, t.text_dim));
     }
     if list.is_empty() {
         w::empty(ui, t, icons::TROPHY, t!("Nothing to show with this filter."), "");
@@ -276,45 +319,113 @@ fn match_friend_achievements<'a>(mine: &[Achievement], theirs: &'a [Achievement]
     }).collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AchievementScope {
+    owner: Option<SteamId>,
+    epoch: u64,
+    app: AppId,
+    online: bool,
+}
+
+impl AchievementScope {
+    fn read(state: &client::State, app: AppId) -> Self {
+        Self {
+            owner: crate::offline_ui::session_owner(state).filter(|_| app != 0),
+            epoch: state.launch_epoch,
+            app,
+            online: state.online(),
+        }
+    }
+
+    fn same_view(self, other: Self) -> bool {
+        self.identity() == other.identity() && self.app == other.app
+    }
+
+    fn identity(self) -> (Option<SteamId>, u64) { (self.owner, self.epoch) }
+
+    fn request_key(self, owner: SteamId, language: &str, friend: Option<SteamId>) -> String {
+        format!("ach/{owner}/{}/{}/{language}/{}", self.epoch, self.app, friend.unwrap_or(0))
+    }
+}
+
+fn friend_achievement_read(
+    state: &client::State, scope: AchievementScope, friend: SteamId,
+) -> Option<&Result<Vec<Achievement>, String>> {
+    let owner = scope.owner?;
+    if friend == 0 || friend == owner || !scope.same_view(AchievementScope::read(state, scope.app)) {
+        return None;
+    }
+    state.hub.achievements.get(&(friend, scope.app))
+}
+
 #[derive(Debug)]
 enum AchievementView<'a> {
-    Loading,
+    Unavailable,
+    Loading { progress: Option<(usize, usize)> },
     OfflineEmpty,
     OfflineSummary { done: usize, total: usize },
     Empty,
-    Error(&'a str),
+    Error { error: &'a str, progress: Option<(usize, usize)> },
     Loaded(&'a [Achievement]),
 }
 
+fn summary_progress(state: &client::State, app: AppId) -> Option<(usize, usize)> {
+    state.achievements.get(&app).copied()
+        .filter(|(done, total)| *total != 0 && done <= total)
+        .map(|(done, total)| (done as usize, total as usize))
+}
+
 fn resolve_achievement_view(state: &client::State, app: AppId) -> AchievementView<'_> {
+    if AchievementScope::read(state, app).owner.is_none() {
+        return AchievementView::Unavailable;
+    }
+    let progress = summary_progress(state, app);
     match state.achievement_list.get(&app) {
+        // Only a successful full schema response proves that there are no
+        // achievements. A summary's 0/0 can be default/omitted data.
         Some(Ok(list)) if list.is_empty() => AchievementView::Empty,
         Some(Ok(list)) => AchievementView::Loaded(list),
-        Some(Err(err)) => AchievementView::Error(err.as_str()),
-        None if !state.online() => match state.achievements.get(&app).copied() {
-            Some((_, 0)) => AchievementView::Empty,
-            Some((done, total)) => AchievementView::OfflineSummary {
-                done: (done as usize).min(total as usize),
-                total: total as usize,
-            },
+        Some(Err(err)) if state.online() => AchievementView::Error { error: err.as_str(), progress },
+        None | Some(Err(_)) if !state.online() => match progress {
+            Some((done, total)) => AchievementView::OfflineSummary { done, total },
             None => AchievementView::OfflineEmpty,
         },
-        None => AchievementView::Loading,
+        None => AchievementView::Loading { progress },
+        // The online/offline guards above together cover every error.
+        Some(Err(err)) => AchievementView::Error { error: err.as_str(), progress },
     }
 }
 
-fn completion_stats(done: usize, total: usize) -> (usize, usize, usize, f32) {
-    let clamped = done.min(total);
-    if total == 0 {
-        return (0, 0, 0, 0.0);
-    }
-    let pct = clamped.saturating_mul(100) / total;
-    let ratio = (clamped as f32 / total as f32).clamp(0.0, 1.0);
-    (clamped, total, pct, if ratio.is_finite() { ratio } else { 0.0 })
+fn caption_cached(ui: &mut Ui, t: &Theme) {
+    ui.label(w::text(t!("Previously loaded achievement results."), 12.5, t.text_dim));
 }
 
-fn safe_global_percent(raw: f32) -> f32 {
-    if raw.is_finite() { raw.clamp(0.0, 100.0) } else { 0.0 }
+fn summary_only(ui: &mut Ui, t: &Theme, state: &client::State, done: usize, total: usize) {
+    w::card(t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        summary(ui, t, &art::avatar(state.me().and_then(|m| m.avatar_hash.as_deref())), t!("You"), done, total);
+        ui.add_space(6.0);
+        ui.label(w::text(t!("Achievement list has not been synced."), 12.5, t.text_dim));
+    });
+}
+
+fn filtered_achievements(mine: &[Achievement], filter: u8, sort: u8) -> Vec<(usize, &Achievement)> {
+    let mut rows: Vec<_> = mine.iter().enumerate().filter(|(_, a)| match filter {
+        1 => a.unlocked,
+        2 => !a.unlocked,
+        _ => true,
+    }).collect();
+    match sort {
+        1 => rows.sort_by(|(_, a), (_, b)| b.unlocked.cmp(&a.unlocked).then(b.unlock_time.cmp(&a.unlock_time))),
+        2 => rows.sort_by(|(_, a), (_, b)| match (model_global_percent(a.global_percent), model_global_percent(b.global_percent)) {
+            (Some(a), Some(b)) => a.total_cmp(&b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }),
+        _ => {}
+    }
+    rows
 }
 
 fn is_hidden_for_viewer(mine: &Achievement, other: Option<&Achievement>) -> bool {
@@ -417,9 +528,10 @@ fn row(ui: &mut Ui, t: &Theme, a: &Achievement, other: Option<&Achievement>, fri
     let desc_g = truncated_galley(ui, desc, w::font(12.0), t.text_faint, layout.text_w);
     clip.galley(egui::pos2(x, r.top() + 31.0), desc_g, t.text_faint);
     // Global rarity bar (bounded inside `text_w` so narrow screens never collide with status columns).
-    let global_pct = safe_global_percent(a.global_percent);
-    let pct_label = t!("{pct}% of players", pct = format!("{:.1}", global_pct));
-    let label_x = if layout.bar_w > 0.0 {
+    let global_pct = model_global_percent(a.global_percent);
+    let pct_label = global_pct.map_or_else(|| t!("Global unlock rate unavailable").to_owned(),
+        |pct| t!("{pct}% of players", pct = format!("{pct:.1}")));
+    let label_x = if let Some(global_pct) = global_pct.filter(|_| layout.bar_w > 0.0) {
         let bar = Rect::from_min_size(egui::pos2(x, r.bottom() - 12.0), vec2(layout.bar_w, 4.0));
         clip.rect_filled(bar, CornerRadius::same(2), t.raised);
         clip.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (global_pct / 100.0), 4.0)), CornerRadius::same(2), t.accent.gamma_multiply(0.7));
@@ -556,41 +668,89 @@ mod tests {
         assert_eq!((done, total, pct), (3, 8, 37));
         assert!((ratio - 0.375).abs() < 1e-6);
 
-        // Non-finite or out-of-range global rarity clamps safely.
-        assert_eq!(safe_global_percent(f32::NAN), 0.0);
-        assert_eq!(safe_global_percent(f32::INFINITY), 0.0);
-        assert_eq!(safe_global_percent(f32::NEG_INFINITY), 0.0);
-        assert_eq!(safe_global_percent(-5.0), 0.0);
-        assert_eq!(safe_global_percent(142.5), 100.0);
-        assert_eq!(safe_global_percent(12.5), 12.5);
+        // Unknown and substituted raw rarity stays unknown.
+        for raw in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -5.0, 142.5, 0.0] {
+            assert_eq!(model_global_percent(raw), None);
+        }
+        assert_eq!(model_global_percent(12.5), Some(12.5));
+    }
+
+    fn owned_fixture() -> client::State {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 41, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 41, epoch: 3 });
+        state
     }
 
     #[test]
-    fn offline_cached_achievements_and_zero_achievement_games_render_cleanly() {
-        let mut state = client::State::default();
+    fn w37_achievement_offline_empty_and_summary_only_do_not_claim_no_achievements() {
+        let mut state = owned_fixture();
         state.link = client::Link::Offline;
-
-        // Offline with nothing cached -> clean OfflineEmpty (no infinite spinner).
         assert!(matches!(resolve_achievement_view(&state, 100), AchievementView::OfflineEmpty));
-
-        // Offline with cached 0/0 summary -> clean Empty state.
         state.achievements.insert(101, (0, 0));
-        assert!(matches!(resolve_achievement_view(&state, 101), AchievementView::Empty));
-
-        // Offline with cached summary progress -> readable OfflineSummary.
+        assert!(matches!(resolve_achievement_view(&state, 101), AchievementView::OfflineEmpty));
         state.achievements.insert(102, (4, 10));
         assert!(matches!(resolve_achievement_view(&state, 102), AchievementView::OfflineSummary { done: 4, total: 10 }));
-
-        // Offline with full cached achievement list -> readable Loaded list.
-        let cached = vec![ach("Starter", "s.png", "", true, false)];
-        state.achievement_list.insert(103, Ok(cached));
+        state.achievement_list.insert(102, Err("fixture".into()));
+        assert!(matches!(resolve_achievement_view(&state, 102), AchievementView::OfflineSummary { done: 4, total: 10 }));
+        state.achievement_list.insert(103, Ok(vec![ach("Starter", "s.png", "", true, false)]));
         assert!(matches!(resolve_achievement_view(&state, 103), AchievementView::Loaded(list) if list.len() == 1 && list[0].name == "Starter"));
-
-        // Zero-achievement game with empty cached list -> clean Empty state (both offline and online).
+        // Authority comes from a complete successful list, not the summary.
         state.achievement_list.insert(104, Ok(Vec::new()));
+        state.achievements.insert(104, (9, 10));
         assert!(matches!(resolve_achievement_view(&state, 104), AchievementView::Empty));
         state.link = client::Link::Online;
         assert!(matches!(resolve_achievement_view(&state, 104), AchievementView::Empty));
-        assert!(matches!(resolve_achievement_view(&state, 105), AchievementView::Loading));
+        assert!(matches!(resolve_achievement_view(&state, 101), AchievementView::Loading { progress: None }));
+        assert!(matches!(resolve_achievement_view(&state, 102), AchievementView::Error { progress: Some((4, 10)), .. }));
+        state.achievement_list.remove(&102);
+        assert!(matches!(resolve_achievement_view(&state, 102), AchievementView::Loading { progress: Some((4, 10)) }));
+        assert!(matches!(resolve_achievement_view(&state, 105), AchievementView::Loading { progress: None }));
+        state.achievements.insert(106, (11, 10));
+        assert!(matches!(resolve_achievement_view(&state, 106), AchievementView::Loading { progress: None }));
+    }
+
+    #[test]
+    fn w37_achievement_owner_game_epochs_revoke_previous_friend_and_request_keys() {
+        let mut state = owned_fixture();
+        state.link = client::Link::Online;
+        state.achievement_list.insert(7, Ok(vec![ach("Owned", "one", "", true, false)]));
+        state.hub.achievements.insert((42, 7), Ok(vec![ach("Friend", "one", "", false, false)]));
+        let old = AchievementScope::read(&state, 7);
+        assert!(friend_achievement_read(&state, old, 42).is_some());
+        assert!(friend_achievement_read(&state, AchievementScope::read(&state, 8), 42).is_none());
+        assert!(friend_achievement_read(&state, old, 41).is_none());
+        let old_key = old.request_key(41, "english", Some(42));
+        assert_ne!(old_key, AchievementScope::read(&state, 8).request_key(41, "english", Some(42)));
+        state.apply(&client::Event::LaunchEpoch { owner: 41, epoch: 4 });
+        let next = AchievementScope::read(&state, 7);
+        assert!(!next.same_view(old));
+        assert_ne!(next.request_key(41, "english", Some(42)), old_key);
+        assert!(friend_achievement_read(&state, old, 42).is_none());
+        state.apply(&client::Event::LoggedIn { steam_id: 88, account: "other".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 88, epoch: 5 });
+        assert!(friend_achievement_read(&state, next, 42).is_none());
+        assert!(friend_achievement_read(&state, AchievementScope::read(&state, 7), 42).is_none());
+        assert!(!matches!(resolve_achievement_view(&state, 7), AchievementView::Loaded(_)));
+        let mut unauthenticated = client::State::default();
+        unauthenticated.achievement_list.insert(7, Ok(vec![ach("Stale", "", "", true, false)]));
+        assert!(matches!(resolve_achievement_view(&unauthenticated, 7), AchievementView::Unavailable));
+    }
+
+    #[test]
+    fn w37_achievement_filter_does_not_change_whole_game_progress_and_unknown_rarity_sorts_last() {
+        let mut rows = vec![ach("Unknown", "a", "", false, true),
+            ach("Common", "b", "", true, false), ach("Rare", "c", "", true, false),
+            ach("Invalid", "d", "", false, false)];
+        rows[0].global_percent = 0.0;
+        rows[1].global_percent = 90.0;
+        rows[2].global_percent = 1.2;
+        rows[3].global_percent = f32::NAN;
+        let all = filtered_achievements(&rows, 0, 2);
+        assert_eq!(all.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [2, 1, 0, 3]);
+        assert_eq!(filtered_achievements(&rows, 1, 2).len(), 2);
+        assert_eq!(filtered_achievements(&rows, 2, 2).len(), 2);
+        let done = rows.iter().filter(|a| a.unlocked).count();
+        assert_eq!(completion_stats(done, rows.len()), (2, 4, 50, 0.5));
     }
 }
