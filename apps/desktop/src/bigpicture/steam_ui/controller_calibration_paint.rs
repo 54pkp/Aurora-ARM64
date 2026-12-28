@@ -50,8 +50,11 @@ pub(crate) const CALIBRATION_DEFAULT_TRIANGLE_W_CSS: f32 = 13.4;
 pub(crate) const CALIBRATION_DEFAULT_TRIANGLE_H_CSS: f32 = 5.0;
 pub(crate) const CALIBRATION_DEFAULT_TRIANGLE_COLOR: Color32 = Color32::from_rgb(0x8B, 0x92, 0x9A);
 pub(crate) const CALIBRATION_DEFAULT_DEADZONE_RAW: u16 = 10_000;
-pub(crate) const CALIBRATION_SLIDER_MAX_RAW: u16 = 20_000;
 pub(crate) const CALIBRATION_MAX_DEADZONE_RAW: u16 = 32_768;
+// The reference has a 20,000-unit rail, but Aurora's actual PadCalibration
+// backend accepts 0..=0.5 (16,384 raw). This shared limit drives both the
+// production pointer mapping and the painted rail: no inactive final 18%.
+pub(crate) const CALIBRATION_SLIDER_MAX_RAW: u16 = CALIBRATION_MAX_DEADZONE_RAW / 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum StickCalibrationSide {
@@ -778,7 +781,12 @@ pub(crate) fn paint_calibration_page(
         slider_title,
         slider_desc,
         deadzone_raw,
-        CALIBRATION_DEFAULT_DEADZONE_RAW,
+        // The official screenshot's marker documents its own 10,000 raw
+        // default. Production marks Aurora's actual reset/default fraction.
+        calibration_deadzone_raw_from_fraction(match active_side {
+            StickCalibrationSide::Left => client::PadCalibration::default().left_deadzone,
+            StickCalibrationSide::Right => client::PadCalibration::default().right_deadzone,
+        }),
         CALIBRATION_SLIDER_MAX_RAW,
         slider_focused,
     );
@@ -1225,6 +1233,47 @@ mod tests {
         assert_eq!(wide.row_rect(0).height(), 52.5);
         assert_eq!(wide.back.height(), 50.0);
         assert_eq!(wide.row_rect(0).width(), 810.0);
+    }
+
+    #[test]
+    fn w48_calibration_stage_fits_narrow_pane_and_rail_matches_backend() {
+        assert_eq!(CALIBRATION_SLIDER_MAX_RAW, 16_384);
+        assert_eq!(calibration_deadzone_raw_from_fraction(0.5), CALIBRATION_SLIDER_MAX_RAW);
+        let defaults = client::PadCalibration::default();
+        assert_eq!(calibration_deadzone_raw_from_fraction(defaults.left_deadzone), 4_915);
+        assert_eq!(calibration_deadzone_raw_from_fraction(defaults.right_deadzone), 4_915);
+        for width in [640.0, 800.0, 1280.0, 1920.0] {
+            for scale in [1.0, 1.25, 1.5] {
+                let view = Rect::from_min_size(pos2(21.0, 17.0), vec2(width, 800.0));
+                for side in [StickCalibrationSide::Left, StickCalibrationSide::Right] {
+                    let page = CalibrationPageLayout::compute_for_side(view, side, scale);
+                    let gauge = StickDeadzoneGaugeLayout::compute(page.stage, side, page.scale);
+                    assert!(page.stage.left() >= page.pane.left() - 0.01);
+                    assert!(page.stage.right() <= page.pane.right() + 0.01);
+                    assert!(gauge.center.x - gauge.outer_radius >= page.pane.left() - 0.01);
+                    assert!(gauge.center.x + gauge.outer_radius <= page.pane.right() + 0.01);
+                    assert!(gauge.center.y + gauge.outer_radius < page.slider_card.top());
+                }
+            }
+        }
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 480.0));
+        let ctx = egui::Context::default();
+        let mut track = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            track = Some(paint_calibration_slider_card(
+                ui.painter(), Rect::from_min_size(pos2(20.0, 20.0), vec2(760.0, 150.0)),
+                1.5, "Left Stick", "", CALIBRATION_SLIDER_MAX_RAW,
+                calibration_deadzone_raw_from_fraction(defaults.left_deadzone),
+                CALIBRATION_SLIDER_MAX_RAW, true,
+            ));
+        });
+        out.textures_delta.clear();
+        let track = track.expect("painted track");
+        let thumb = out.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG => Some(c),
+            _ => None,
+        }).expect("painted thumb");
+        assert!((thumb.center.x - track.right()).abs() < 0.01);
     }
 
     #[test]
