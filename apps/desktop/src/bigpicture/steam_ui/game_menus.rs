@@ -2921,7 +2921,7 @@ impl PropertiesDropdownKind {
     }
 
     fn requires_preference_key(self) -> bool {
-        matches!(self, Self::Resolution | Self::SteamInput)
+        matches!(self, Self::Language | Self::Resolution | Self::SteamInput)
     }
 
     fn origin(self, app: AppId) -> Id {
@@ -5422,8 +5422,18 @@ impl CompleteRowInput {
     }
     fn consume(&mut self,frame:u64){self.consumed=Some(frame);self.pointer_press=false;}
 }
-fn guarded_complete_property_row(ui:&mut Ui,focus:&mut Focus,row_id:Id,rect:Rect,clip:Rect,scope:Option<Id>,
-    draw:impl FnOnce(&mut Ui,&mut Focus)->bool)->bool {
+pub(in crate::bigpicture) struct CompletePropertyGesture {
+    key: Id,
+    frame: u64,
+    gate: CompleteRowInput,
+    controller: bool,
+    pointer: bool,
+    released: bool,
+}
+
+pub(in crate::bigpicture) fn begin_complete_property_row(
+    ui: &Ui, focus: &mut Focus, row_id: Id, rect: Rect, clip: Rect, scope: Option<Id>,
+) -> CompletePropertyGesture {
     let frame=ui.ctx().cumulative_frame_nr();
     let key=row_id.with("complete-row-input");
     let mut gate=ui.ctx().data(|d|d.get_temp::<CompleteRowInput>(key)).unwrap_or_default();
@@ -5438,14 +5448,27 @@ fn guarded_complete_property_row(ui:&mut Ui,focus:&mut Focus,row_id:Id,rect:Rect
     let ready=gate.observe(signature,frame,down,pressed&&inside,released,scrolling);
     let controller=ready&&!down&&!released&&focus.last_dir.is_none()&&!focus.moved&&focus.controller_press_on(row_id);
     if !controller&&focus.controller_press_on(row_id){focus.take_press();}
-    let activated=draw(ui,focus);
-    let pointer=ready&&released&&inside&&gate.pointer_press&&!scrolling
-        &&ui.ctx().read_response(row_id).is_some_and(|r|r.clicked_by(egui::PointerButton::Primary));
-    let accepted=activated&&(controller||pointer);
-    if released||activated{gate.consume(frame);}
-    ui.ctx().data_mut(|d|d.insert_temp(key,gate));
-    if activated&&!accepted {ui.ctx().request_repaint();}
-    accepted
+    let pointer=ready&&released&&inside&&gate.pointer_press&&!scrolling;
+    CompletePropertyGesture { key, frame, gate, controller, pointer, released }
+}
+
+impl CompletePropertyGesture {
+    pub(in crate::bigpicture) fn accept(mut self, ui: &Ui, row_id: Id, activated: bool) -> bool {
+        let pointer = self.pointer && ui.ctx().read_response(row_id)
+            .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let accepted = activated && (self.controller || pointer);
+        if self.released || activated { self.gate.consume(self.frame); }
+        ui.ctx().data_mut(|d| d.insert_temp(self.key, self.gate));
+        if activated && !accepted { ui.ctx().request_repaint(); }
+        accepted
+    }
+}
+
+fn guarded_complete_property_row(ui:&mut Ui,focus:&mut Focus,row_id:Id,rect:Rect,clip:Rect,scope:Option<Id>,
+    draw:impl FnOnce(&mut Ui,&mut Focus)->bool)->bool {
+    let gesture = begin_complete_property_row(ui, focus, row_id, rect, clip, scope);
+    let activated = draw(ui, focus);
+    gesture.accept(ui, row_id, activated)
 }
 fn property_language_shown_key() -> Id {
     Id::unique("properties-language-entrance-shown")
@@ -6983,10 +7006,11 @@ fn draw_properties_inner(
                             open_language_review = true;
                         } else if let Some(code) = language_codes.get(idx)
                             && idx != language_selected
-                            && with_library(f.app, f.actions, |lib, _| lib.set_game_language(id, code)).is_some()
+                            && let Some(scope) = game_language::preference_scope(f, id)
+                            && game_language::save_preference(f, scope, &snap.language, code)
                         {
                             // Only the existing native reviewer may plan or confirm an actual
-                            // download. Choosing a language never queues depot writes itself.
+                            // download, and only after the preference has a real readback.
                             open_language_review = !code.is_empty() && installed.is_some()
                                 && installed_language.as_ref() != Some(code)
                                 && bp.manage.language_available(owned.as_ref(),installed.as_ref(),language_owner,code) == Some(true);
@@ -7164,13 +7188,13 @@ fn draw_properties_inner(
     let language_scope = if active_tab == GamePropertiesTab::General
         && language_access == PropertyLanguageAccess::Select
         && property_view_clear(bp, ui, id, has_inline_confirm)
-        && let (Some(owner), Some(app)) = (properties_owner, language_app)
+        && let (Some(key), Some(app)) = (property_preference_key(
+            bp, ui, id, properties_owner, &f.app.state, has_inline_confirm), language_app)
     {
-        // Changing the displayed preference or native choice set also needs
-        // a fresh frame. Do not store the actual labels or preference in egui.
-        Some(Id::new(("properties-language-entrance", owner, id, bp.page_since.to_bits(),
-            active_tab, snap.language.as_str(), installed_language.as_deref(),
-            snap.branch.as_str(), &bp.manage.installed_build,
+        // Reauthentication, the shell view or changed choices require a
+        // new presentation, even when their labels and AppID look identical.
+        Some(key.with(("properties-language-entrance", snap.language.as_str(),
+            installed_language.as_deref(), snap.branch.as_str(), &bp.manage.installed_build,
             client::game_language::choices(app))))
     } else {
         None
@@ -7341,9 +7365,11 @@ fn draw_properties_inner(
             if let Some(rect) = lang_rect {
                 let status = property_language_readout(language_access, &snap.language, installed_language.as_deref(), language_available);
                 let ready = property_language_row_ready(ui.ctx(), language_scope, rect, clip, &mut drawn.language);
-                if paint_property_language_entry(
+                let gesture = begin_complete_property_row(ui, &mut bp.focus, language_row, rect, clip, language_scope);
+                let activated = paint_property_language_entry(
                     ui, &mut bp.focus, language_row, rect, clip, &status, s, language_access, ready,
-                ) {
+                );
+                if gesture.accept(ui, language_row, activated) {
                     drawn.language = false;
                     active_dropdown = Some(PropertiesDropdownKind::Language);
                     ui.ctx().request_repaint();
@@ -11951,7 +11977,7 @@ mod tests {
             bp.open(Page::GameManage(42), 1.0);
             let scope = PropertiesDropdownScope { owner: 7, app: 42, tab: kind.tab(), visit: bp.page_since.to_bits() };
             bp.manage.property_tab = scope.tab;
-            let preference_key = if kind == PropertiesDropdownKind::Resolution {
+            let preference_key = if kind.requires_preference_key() {
                 let mut state = client::State::default();
                 state.steam_id = scope.owner;
                 state.launch_epoch = 1;
@@ -11961,7 +11987,7 @@ mod tests {
                 }, |ui| {
                     key = property_preference_key(&bp, ui, scope.app, Some(scope.owner), &state, false);
                 }).textures_delta.clear();
-                Some(key.expect("resolution fixture has the live view preference key"))
+                Some(key.expect("fixture has the live view preference key"))
             } else {
                 None
             };
@@ -11973,7 +11999,8 @@ mod tests {
                 input: PropertiesDropdownInput::default(), preference_key,
             };
             assert!(sheet.preference_current(preference_key));
-            assert_eq!(sheet.preference_current(None), kind == PropertiesDropdownKind::Language);
+            assert!(!sheet.preference_current(None));
+            assert!(!sheet.preference_current(preference_key.map(|live| live.with("new login"))));
             ctx.data_mut(|d| d.insert_temp(properties_dropdown_key(), sheet));
             assert!(!dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(8)), "wrong viewer");
             assert_eq!(
