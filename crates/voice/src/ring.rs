@@ -136,10 +136,30 @@ impl Ringer {
                             worker.retire();
                             return;
                         };
+                        // Readiness is a prior graph observation. The cue
+                        // stays silent until the *same* output is rechecked,
+                        // just as the Engine does before activating speakers.
+                        let route = match stream.confirm_output_route(&worker.cancelled) {
+                            Ok(route)
+                                if !route.id.is_empty() && route.serial != 0 && route.instance != 0
+                                    && device.as_deref().is_none_or(|id| id == route.id.as_str())
+                                    && stream.route().as_ref() == Some(&route) => route,
+                            result => {
+                                if let Err(error) = result {
+                                    tracing::debug!("voice: can't confirm call cue output: {error}");
+                                }
+                                handle.retire();
+                                worker.retire();
+                                return;
+                            }
+                        };
                         if !worker.activate(handle) { return; }
                         while !worker.cancelled.load(Ordering::Acquire) {
                             if let Some(err) = stream.failure() {
                                 tracing::debug!("voice: call cue output ended: {err}");
+                                break;
+                            }
+                            if stream.route().as_ref() != Some(&route) {
                                 break;
                             }
                             match stopped.recv_timeout(std::time::Duration::from_millis(200)) {
@@ -202,8 +222,22 @@ mod tests {
     struct MockStream {
         dropped: mpsc::Sender<()>,
         admitted: Arc<AtomicBool>,
+        confirm: bool,
     }
     impl Stream for MockStream {
+        fn route(&self) -> Option<crate::audio::DeviceRoute> {
+            Some(crate::audio::DeviceRoute { id: "isolated-output".into(), serial: 10, instance: 1 })
+        }
+
+        fn confirm_output_route(&self, cancelled: &AtomicBool) -> Result<crate::audio::DeviceRoute, String> {
+            crate::audio::output_cancelled(cancelled)?;
+            if self.confirm {
+                Ok(self.route().unwrap())
+            } else {
+                Err("synthetic graph moved after ready".into())
+            }
+        }
+
         fn output_retirement(&self) -> Option<OutputRetirement> {
             let admitted = self.admitted.clone();
             Some(OutputRetirement::new(move || admitted.store(false, Ordering::Release)))
@@ -218,6 +252,7 @@ mod tests {
         opened: mpsc::Sender<(Option<String>, Pull)>,
         dropped: mpsc::Sender<()>,
         admitted: Arc<AtomicBool>,
+        confirm: bool,
     }
     impl Backend for MockOutput {
         fn open_input(&self, _: Option<&str>, _: OnFrame) -> Result<Box<dyn Stream>, String> {
@@ -230,6 +265,7 @@ mod tests {
             Ok(Box::new(MockStream {
                 dropped: self.dropped.clone(),
                 admitted: self.admitted.clone(),
+                confirm: self.confirm,
             }))
         }
     }
@@ -244,6 +280,7 @@ mod tests {
                 opened: otx,
                 dropped: dtx,
                 admitted: admitted.clone(),
+                confirm: true,
             }),
         );
         let (device, mut callback) = orx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -264,6 +301,29 @@ mod tests {
         callback(&mut out);
         assert!(out.iter().all(|s| *s == 0.0));
         drx.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn w41_cue_ready_on_old_route_never_activates_when_recheck_fails() {
+        let (otx, orx) = mpsc::channel();
+        let (dtx, drx) = mpsc::channel();
+        let admitted = Arc::new(AtomicBool::new(true));
+        let ring = Ringer::start_with(
+            None,
+            Box::new(MockOutput {
+                opened: otx,
+                dropped: dtx,
+                admitted: admitted.clone(),
+                confirm: false,
+            }),
+        );
+        let (_, mut callback) = orx.recv_timeout(Duration::from_secs(3)).unwrap();
+        drx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!ring.state.active.load(Ordering::Acquire));
+        assert!(!admitted.load(Ordering::Acquire));
+        let mut out = [1.0; crate::codec::FRAME];
+        callback(&mut out);
+        assert!(out.iter().all(|&value| value == 0.0));
     }
 
     #[test]
