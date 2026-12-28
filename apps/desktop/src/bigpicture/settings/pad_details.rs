@@ -422,6 +422,23 @@ pub(super) fn addressable(pads: &[DetectedController], pad: &DetectedController)
         && pads.iter().filter(|other| !is_sysfs(other.backend) && other.id.trim() == id).count() == 1
 }
 
+// The visible card must agree with the details/return guard: a reused
+// backend token on the new transport is a different focus target. This key
+// is UI-only and does not change the backend token used for test dispatch.
+fn controller_card_key(
+    id: &str,
+    backend: &str,
+    vendor: u16,
+    product: u16,
+    connection: ConnectionKind,
+) -> String {
+    format!(
+        "ctrl-w13-device-{connection:?}:{}:{backend}:{vendor:04x}:{product:04x}:{}",
+        backend.len(),
+        id.trim(),
+    )
+}
+
 /// An ephemeral, observed input instance, never a controller display name or
 /// a source node. Once a view observes removal it cannot bind to a replacement.
 #[derive(Clone)]
@@ -464,7 +481,7 @@ impl ControllerInstance {
     pub(super) fn retire(&mut self) { self.disconnected = true; }
 
     pub(super) fn row_key(&self) -> String {
-        format!("ctrl-w13-device-{}", self.id.trim())
+        controller_card_key(&self.id, self.backend, self.vendor_id, self.product_id, self.connection)
     }
 
     pub(super) fn input_key(&self) -> String {
@@ -650,7 +667,7 @@ impl DetailEndpoint {
     }
 
     pub(super) fn card_key(&self) -> String {
-        format!("ctrl-w13-device-{}", self.id.trim())
+        controller_card_key(&self.id, self.backend, self.vendor, self.product, self.connection)
     }
 
     pub(super) fn input_key(&self) -> String {
@@ -1332,6 +1349,41 @@ mod tests {
         let address = ControllerInstance::current(&current, &current[0]).unwrap();
         current[0].connection = ConnectionKind::Wired;
         assert!(address.index(&current).is_none());
+    }
+
+    #[test]
+    fn w42_controller_cards_match_live_transport_without_reusing_old_focus() {
+        let mut current = [pad("reusable-reader-id")];
+        current[0].name = "W".repeat(80);
+        let mut address = ControllerInstance::current(&current, &current[0]).unwrap();
+        let endpoint = DetailEndpoint::select(&current, &current[0]).unwrap();
+        let wireless = address.row_key();
+        assert_eq!(wireless, endpoint.card_key());
+        let [Row::Info { label, value }, _] = steam_device_summary(&current[0], &FamilyToggles::default())
+            else { panic!("device summary changed") };
+        assert_eq!(label.len(), 80);
+        assert_eq!(value, format!("{} · 0%", t!("Wireless")));
+
+        current[0].connection = ConnectionKind::Wired;
+        current[0].battery_percent = None;
+        assert!(address.observe(&current).is_none());
+        assert!(endpoint.resolve(&current).is_none());
+        let next = ControllerInstance::current(&current, &current[0]).unwrap();
+        assert_ne!(next.row_key(), wireless);
+        assert_eq!(next.row_key(), DetailEndpoint::select(&current, &current[0]).unwrap().card_key());
+        let [Row::Info { value, .. }, _] = steam_device_summary(&current[0], &FamilyToggles::default())
+            else { panic!("device summary changed") };
+        assert_eq!(value, t!("Wired"));
+
+        // Re-pair starts a separate native reader even when the model and
+        // displayed name are identical. It cannot resurrect the old view.
+        current[0].connection = ConnectionKind::Wireless;
+        current[0].id = "new-native-generation".into();
+        let repaired = ControllerInstance::current(&current, &current[0]).unwrap();
+        assert_ne!(repaired.row_key(), wireless);
+        assert!(address.index(&current).is_none());
+        current[0].id = "reusable-reader-id".into();
+        assert!(address.index(&current).is_none(), "observed loss is sticky");
     }
 
     #[test]

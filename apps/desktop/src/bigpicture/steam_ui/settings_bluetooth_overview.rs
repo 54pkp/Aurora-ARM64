@@ -1,6 +1,6 @@
 //! Read-only projection of the last Bluetooth publication. The parent owns
 //! all live controls, cache refresh, and navigation; this file only paints
-//! anonymous counts and emits a Back action.
+//! anonymous counts and cached radio state, and emits a Back action.
 
 use std::time::{Duration, Instant};
 
@@ -16,9 +16,8 @@ use super::{BLUETOOTH, BluetoothProbeSnapshot, network_details::ReadoutLayout};
 pub(super) const ENTRY_KEY: &str = "bluetooth-device-overview";
 const BACK_KEY: &str = "bluetooth-overview-back";
 
-// A timestamp here is when Settings published the cache, not when BlueZ last
-// saw each peripheral. The shorter RSSI window still describes *cached*
-// signal evidence, not a live scan or a guarantee the peripheral is present.
+// The cache publication and the worker's earlier sample time are distinct.
+// Even recent samples describe cached observations, never a live scan.
 pub(super) const CACHE_TTL: Duration = Duration::from_secs(6);
 pub(super) const SIGNAL_TTL: Duration = Duration::from_secs(2);
 
@@ -35,10 +34,35 @@ fn info_id(key: &'static str) -> Id {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CachedRadio {
+    #[default]
+    Unknown,
+    Unavailable,
+    Off,
+    Blocked,
+    On,
+}
+
+impl CachedRadio {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => t!("Unknown"),
+            Self::Unavailable => t!("Bluetooth unavailable"),
+            Self::Off => t!("Off"),
+            Self::Blocked => t!("Bluetooth adapter is blocked"),
+            Self::On => t!("On"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct DeviceOverview {
     pub paired: Option<usize>,
     pub nearby: Option<usize>,
     pub unknown: Option<usize>,
+    radio: CachedRadio,
+    connected: Option<usize>,
+    repaint_in: Option<Duration>,
 }
 
 /// Use one existing publication only. The host should pass None when it knows
@@ -54,14 +78,39 @@ pub(super) fn project(
     let Some(age) = now.checked_duration_since(*published_at) else {
         return DeviceOverview::default();
     };
-    if !cached.available || age >= CACHE_TTL {
+    if age >= CACHE_TTL {
         return DeviceOverview::default();
     }
+    let sampled_age = cached.sampled_at.filter(|sample| sample <= published_at)
+        .and_then(|sample| now.checked_duration_since(sample));
+    let remaining = |ttl: Duration| sampled_age
+        .and_then(|age| ttl.checked_sub(age)).filter(|delay| !delay.is_zero());
+    let cache_remaining = remaining(CACHE_TTL);
+    if !cached.available {
+        return DeviceOverview {
+            radio: if cache_remaining.is_some() { CachedRadio::Unavailable } else { CachedRadio::Unknown },
+            repaint_in: cache_remaining,
+            ..Default::default()
+        };
+    }
 
-    let soft = crate::bigpicture::system::bluez_manager::find_bluetooth_rfkill(&cached.rfkill)
-        .is_some_and(|e| e.soft_blocked);
-    let signal_recent = age < SIGNAL_TTL && cached.adapter.powered && !cached.adapter.hard_blocked && !soft;
-    let (mut paired, mut nearby, mut unknown) = (0, 0, 0);
+    let blocked = cached.adapter.hard_blocked
+        || crate::bigpicture::system::bluez_manager::find_bluetooth_rfkill(&cached.rfkill)
+            .is_some_and(|e| e.soft_blocked || e.hard_blocked);
+    #[cfg(any(test, target_os = "linux"))]
+    let blocked = blocked || cached.adapter.soft_blocked;
+    let radio = if cache_remaining.is_none() {
+        CachedRadio::Unknown
+    } else if blocked {
+        CachedRadio::Blocked
+    } else if !cached.adapter.powered {
+        CachedRadio::Off
+    } else {
+        CachedRadio::On
+    };
+    let signal_remaining = if radio == CachedRadio::On { remaining(SIGNAL_TTL) } else { None };
+    let signal_recent = signal_remaining.is_some();
+    let (mut paired, mut nearby, mut unknown, mut connected) = (0, 0, 0, 0);
     for device in &cached.devices {
         // BlueZ list-only rows default to paired=false. That alone is not a
         // confirmed "unpaired" or "nearby" classification.
@@ -73,9 +122,13 @@ pub(super) fn project(
             false
         };
 
+        let connected_now = signal_recent && device.connected;
+        connected += usize::from(connected_now);
         if device.paired {
             paired += 1;
-        } else if saw_signal {
+        } else if connected_now {
+            // A connected device without a paired bit is observed, not nearby.
+        } else if saw_signal && !device.connected {
             nearby += 1;
         } else {
             unknown += 1;
@@ -87,6 +140,9 @@ pub(super) fn project(
         paired: (paired > 0).then_some(paired),
         nearby: (nearby > 0).then_some(nearby),
         unknown: (unknown > 0).then_some(unknown),
+        radio,
+        connected: (connected > 0).then_some(connected),
+        repaint_in: signal_remaining.or(cache_remaining),
     }
 }
 
@@ -115,6 +171,11 @@ pub(super) fn draw(
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
     let active = active && ui.is_enabled();
+    // The host also wakes for cache publication expiry. A slow worker can
+    // put the sample's shorter cutoff first; expire it even on an idle pane.
+    if active && let Some(delay) = overview.repaint_in {
+        ui.ctx().request_repaint_after(delay);
+    }
     let mut passive = Focus::default();
     let focus = if active { focus } else { &mut passive };
     let hit_clip = if active { clip } else { Rect::NOTHING };
@@ -135,20 +196,23 @@ pub(super) fn draw(
     );
     let action = (active && back.activated).then_some(OverviewAction::Back);
     let mut y = first.bottom();
-    for (key, label, value) in [
-        ("paired", t!("Paired"), overview.paired),
+    let count_text = |value: Option<usize>| value.map(|n| n.to_string())
+        .unwrap_or_else(|| t!("Unknown").to_owned());
+    for (key, label, text) in [
+        ("paired", t!("Paired"), count_text(overview.paired)),
         (
             "nearby",
             t!("Nearby (cached signal)"),
-            overview.nearby,
+            count_text(overview.nearby),
         ),
         (
             "unknown",
             t!("Unclassified devices"),
-            overview.unknown,
+            count_text(overview.unknown),
         ),
+        ("radio", t!("Bluetooth"), overview.radio.label().to_owned()),
+        ("connected", t!("Connected"), count_text(overview.connected)),
     ] {
-        let text = value.map(|n| n.to_string()).unwrap_or_else(|| t!("Unknown").to_owned());
         let layout = ReadoutLayout::new(&p, span, s, label, &text);
         let rect = row(y, layout.row_height(61.0, s));
         y = rect.bottom();
@@ -187,6 +251,7 @@ mod tests {
     fn publication(now: Instant) -> (Instant, BluetoothProbeSnapshot) {
         let mut snapshot = BluetoothProbeSnapshot {
             available: true,
+            sampled_at: Some(now),
             ..Default::default()
         };
         snapshot.adapter.powered = true;
@@ -215,7 +280,10 @@ mod tests {
             DeviceOverview {
                 paired: Some(1),
                 nearby: Some(1),
-                unknown: Some(1)
+                unknown: Some(1),
+                radio: CachedRadio::On,
+                repaint_in: Some(SIGNAL_TTL),
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -223,7 +291,10 @@ mod tests {
             DeviceOverview {
                 paired: Some(1),
                 nearby: None,
-                unknown: Some(2)
+                unknown: Some(2),
+                radio: CachedRadio::On,
+                repaint_in: Some(Duration::from_secs(3)),
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -248,10 +319,52 @@ mod tests {
         assert_eq!(project(Some(&cache), now).nearby, None);
         cache.1.rfkill.clear();
         cache.1.available = false;
-        assert_eq!(project(Some(&cache), now), DeviceOverview::default());
+        assert_eq!(project(Some(&cache), now).radio, CachedRadio::Unavailable);
         cache.1.available = true;
         cache.1.devices.clear();
-        assert_eq!(project(Some(&cache), now), DeviceOverview::default());
+        assert_eq!(
+            project(Some(&cache), now),
+            DeviceOverview { radio: CachedRadio::On, repaint_in: Some(SIGNAL_TTL), ..Default::default() }
+        );
+    }
+
+    #[test]
+    fn w42_bluetooth_link_status_follows_the_sample_not_the_publication() {
+        let now = Instant::now();
+        let mut cache = publication(now);
+        // A synthetic pairing replacement can have the same name and signal.
+        // Only an actual connected bit can create a positive connection count.
+        cache.1.devices[0].connected = true;
+        assert_eq!(project(Some(&cache), now).connected, Some(1));
+        cache.1.devices[0].connected = false;
+        assert_eq!(project(Some(&cache), now).connected, None);
+        cache.1.devices[1].connected = true;
+        let connected = project(Some(&cache), now);
+        assert_eq!(connected.connected, Some(1));
+        assert_eq!(connected.nearby, None);
+        cache.0 = now + Duration::from_secs(1);
+        let queued = project(Some(&cache), cache.0);
+        assert_eq!(queued.repaint_in, Some(Duration::from_secs(1)));
+        cache.0 = now + SIGNAL_TTL;
+        let delayed = project(Some(&cache), cache.0);
+        assert_eq!(delayed.radio, CachedRadio::On);
+        assert_eq!((delayed.connected, delayed.nearby), (None, None));
+        cache.0 = now + CACHE_TTL;
+        assert_eq!(project(Some(&cache), cache.0).radio, CachedRadio::Unknown);
+
+        cache.0 = now;
+        cache.1.adapter.powered = false;
+        let off = project(Some(&cache), now);
+        assert_eq!((off.radio, off.connected, off.paired), (CachedRadio::Off, None, Some(1)));
+        cache.1.adapter.powered = true;
+        cache.1.adapter.soft_blocked = true;
+        let blocked = project(Some(&cache), now);
+        assert_eq!((blocked.radio, blocked.connected), (CachedRadio::Blocked, None));
+        cache.1.adapter.soft_blocked = false;
+        cache.1.sampled_at = Some(now + Duration::from_millis(1));
+        assert_eq!(project(Some(&cache), now).radio, CachedRadio::Unknown);
+        cache.1.sampled_at = None;
+        assert_eq!(project(Some(&cache), now).connected, None);
     }
 
     #[test]
@@ -289,13 +402,13 @@ mod tests {
         let now = Instant::now();
         let cache = publication(now);
         let overview = project(Some(&cache), now);
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 620.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 940.0));
         let mut focus = Focus::default();
-        for (id, active, expected) in [
-            (info_id("nearby"), true, None),
-            (back_id(), false, None),
-            (back_id(), true, Some(OverviewAction::Back)),
-        ] {
+        for (scale, id, active, expected) in [1.0, 1.5].into_iter().flat_map(|scale| [
+            (scale, info_id("nearby"), true, None),
+            (scale, back_id(), false, None),
+            (scale, back_id(), true, Some(OverviewAction::Back)),
+        ]) {
             let mut result = None;
             let mut back_registered = false;
             let mut out = ctx.run_ui(
@@ -312,7 +425,7 @@ mod tests {
                         screen,
                         Rangef::new(420.0, 720.0),
                         50.0,
-                        1.0,
+                        scale,
                         active,
                         Place::Page,
                         &overview,
