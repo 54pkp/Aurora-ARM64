@@ -6,6 +6,97 @@ use model::{AppId, StoreRecommendations};
 use net::Connection;
 use proto::*;
 
+/// Actions with an existing Store/Discovery backend. Preparing an action never
+/// starts I/O, and a command is not proof that Steam accepted the request.
+pub enum StoreManagementAction {
+    LoadDiscoveryQueue,
+    /// The existing backend marks the previous queue seen before rebuilding.
+    /// Use only after the user explicitly chooses to start another queue.
+    StartAnotherDiscoveryQueue,
+    MarkDiscoveryItemSeen { app_id: AppId, request: std::sync::Weak<()> },
+    SetNotInterested { app_id: AppId, ignored: bool },
+    SetFollowing { app_id: AppId, following: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreManagementBlocked {
+    Offline,
+    StaleSession,
+    InvalidItem,
+    StaleQueueStep,
+}
+
+/// Bind a deferred management choice (for example, a Settings confirmation)
+/// to the login under which it was made. Immediate discovery controls can
+/// instead prepare a command directly against their current state snapshot.
+#[derive(Clone, Copy)]
+pub struct StoreManagementSession {
+    owner: model::SteamId,
+    launch_epoch: u64,
+}
+
+impl StoreManagementSession {
+    pub fn capture(state: &crate::State) -> Result<Self, StoreManagementBlocked> {
+        require_live_store(state)?;
+        if state.launch_epoch == 0 {
+            return Err(StoreManagementBlocked::StaleSession);
+        }
+        Ok(Self { owner: state.steam_id, launch_epoch: state.launch_epoch })
+    }
+
+    pub fn prepare(
+        self, state: &crate::State, action: StoreManagementAction,
+    ) -> Result<crate::Command, StoreManagementBlocked> {
+        require_live_store(state)?;
+        if self.owner != state.steam_id || self.launch_epoch != state.launch_epoch {
+            return Err(StoreManagementBlocked::StaleSession);
+        }
+        prepare_store_management(state, action)
+    }
+}
+
+fn require_live_store(state: &crate::State) -> Result<(), StoreManagementBlocked> {
+    if state.account == "demo" || state.steam_id == 0 || !state.online()
+        || state.phase != crate::state::Phase::LoggedIn
+    {
+        return Err(StoreManagementBlocked::Offline);
+    }
+    Ok(())
+}
+
+/// Prepare an immediate action from the live, signed-in Store surface.
+/// Preference labels must follow confirmed state, and queue steps must still
+/// wait for the corresponding DiscoverySkipped event.
+pub fn prepare_store_management(
+    state: &crate::State, action: StoreManagementAction,
+) -> Result<crate::Command, StoreManagementBlocked> {
+    use crate::Command;
+    use StoreManagementAction as A;
+
+    require_live_store(state)?;
+    Ok(match action {
+        A::LoadDiscoveryQueue => Command::LoadDiscoveryQueue {
+            country: state.country.clone(), rebuild: false,
+        },
+        A::StartAnotherDiscoveryQueue => Command::LoadDiscoveryQueue {
+            country: state.country.clone(), rebuild: true,
+        },
+        A::MarkDiscoveryItemSeen { app_id, .. }
+        | A::SetNotInterested { app_id, .. }
+        | A::SetFollowing { app_id, .. } if app_id == 0 => {
+            return Err(StoreManagementBlocked::InvalidItem);
+        }
+        A::MarkDiscoveryItemSeen { app_id, request } => {
+            if request.strong_count() == 0 {
+                return Err(StoreManagementBlocked::StaleQueueStep);
+            }
+            Command::SkipDiscoveryQueueItem { app_id, owner: state.steam_id, request }
+        }
+        A::SetNotInterested { app_id, ignored } => Command::IgnoreApp { app_id, ignore: ignored },
+        A::SetFollowing { app_id, following } => Command::FollowApp { app_id, follow: following },
+    })
+}
+
 /// Steam's queue types (`EStoreDiscoveryQueueType`) the store shows, with
 /// the shelf id the app uses for each.
 pub const QUEUES: [(i32, &str); 4] = [
@@ -245,6 +336,77 @@ pub fn build_play_next_candidates_scoped(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn w37_store_fixture() -> crate::State {
+        let mut state = crate::State::default();
+        state.steam_id = 7;
+        state.launch_epoch = 9;
+        state.phase = crate::state::Phase::LoggedIn;
+        state.link = crate::Link::Online;
+        state.country = "xx".into();
+        state
+    }
+
+    #[test]
+    fn w37_store_management_rejects_offline_demo_and_stale_login() {
+        use StoreManagementAction as A;
+        use StoreManagementBlocked as B;
+
+        let state = w37_store_fixture();
+        let session = StoreManagementSession::capture(&state).expect("live fixture");
+        let mut offline = crate::State::default();
+        offline.steam_id = state.steam_id;
+        offline.launch_epoch = state.launch_epoch;
+        offline.phase = crate::state::Phase::LoggedIn;
+        let preference = || A::SetNotInterested { app_id: 17, ignored: true };
+        assert!(matches!(session.prepare(&offline, preference()), Err(B::Offline)));
+        assert!(matches!(prepare_store_management(&offline, A::StartAnotherDiscoveryQueue), Err(B::Offline)));
+
+        let mut stale = w37_store_fixture();
+        stale.launch_epoch += 1;
+        assert!(matches!(session.prepare(&stale, preference()), Err(B::StaleSession)));
+        stale.launch_epoch = state.launch_epoch;
+        stale.steam_id += 1;
+        assert!(matches!(session.prepare(&stale, preference()), Err(B::StaleSession)));
+        stale.steam_id = state.steam_id;
+        stale.account = "demo".into();
+        assert!(matches!(prepare_store_management(&stale, preference()), Err(B::Offline)));
+        stale.account.clear();
+        stale.launch_epoch = 0;
+        assert!(matches!(StoreManagementSession::capture(&stale), Err(B::StaleSession)));
+
+        let mut signed_out = w37_store_fixture();
+        signed_out.phase = crate::State::default().phase;
+        assert!(matches!(prepare_store_management(&signed_out, preference()), Err(B::Offline)));
+    }
+
+    #[test]
+    fn w37_store_management_prepares_only_existing_confirmed_paths() {
+        use crate::Command;
+        use StoreManagementAction as A;
+        use StoreManagementBlocked as B;
+
+        let state = w37_store_fixture();
+        let prepare = |action| prepare_store_management(&state, action);
+        assert!(matches!(prepare(A::LoadDiscoveryQueue), Ok(Command::LoadDiscoveryQueue { country, rebuild: false }) if country == "xx"));
+        assert!(matches!(prepare(A::StartAnotherDiscoveryQueue), Ok(Command::LoadDiscoveryQueue { rebuild: true, .. })));
+        for desired in [false, true] {
+            assert!(matches!(prepare(A::SetNotInterested { app_id: 17, ignored: desired }),
+                Ok(Command::IgnoreApp { app_id: 17, ignore }) if ignore == desired));
+            assert!(matches!(prepare(A::SetFollowing { app_id: 17, following: desired }),
+                Ok(Command::FollowApp { app_id: 17, follow }) if follow == desired));
+        }
+        assert!(matches!(prepare(A::SetNotInterested { app_id: 0, ignored: true }), Err(B::InvalidItem)));
+
+        let request = std::sync::Arc::new(());
+        let pending = std::sync::Arc::downgrade(&request);
+        assert!(matches!(prepare(A::MarkDiscoveryItemSeen { app_id: 17, request: pending.clone() }),
+            Ok(Command::SkipDiscoveryQueueItem { app_id: 17, owner: 7, request }) if request.ptr_eq(&pending)));
+        drop(request);
+        assert!(matches!(prepare(A::MarkDiscoveryItemSeen { app_id: 17, request: pending }), Err(B::StaleQueueStep)));
+        assert!(!state.ignored_apps.contains(&17));
+        assert!(!state.followed_apps.contains(&17));
+    }
 
     #[test]
     fn w33_store_recs_ticket_same_account_relogin_and_language_have_distinct_attempts() {

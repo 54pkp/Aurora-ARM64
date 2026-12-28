@@ -5,7 +5,9 @@
 //! Not interested, Wishlist, Next in queue, and Start another queue.
 
 use super::{Store, View};
-use client::Command;
+use client::store_recs::{
+    StoreManagementAction, StoreManagementBlocked, prepare_store_management,
+};
 use egui::{Align, Layout, Margin, Ui};
 use extensions::Ctx;
 use i18n::t;
@@ -57,17 +59,22 @@ impl Store {
             self.discovery = Some(Ok(sanitize_queue(next)));
             return;
         }
-        if !queue_live(ctx.state) {
+        let action = if rebuild {
+            StoreManagementAction::StartAnotherDiscoveryQueue
+        } else {
+            StoreManagementAction::LoadDiscoveryQueue
+        };
+        let Ok(command) = prepare_store_management(ctx.state, action) else {
             self.discovery_wait = false;
             self.discovery_late = false;
             self.discovery_asked = None;
             self.discovery = Some(Err(t!("Offline. Connect to load your discovery queue.").into()));
             return;
-        }
+        };
         self.discovery_wait = true;
         self.discovery_late = false;
         self.discovery_asked = Some(std::time::Instant::now());
-        ctx.send(Command::LoadDiscoveryQueue { country: ctx.state.country.clone(), rebuild });
+        ctx.send(command);
     }
 
     fn queue_state(&mut self, ctx: &Ctx) -> Option<Result<Vec<AppId>, String>> {
@@ -99,16 +106,27 @@ impl Store {
     fn next_in_queue(&mut self, ctx: &mut Ctx, pos: usize, id: AppId) {
         if ctx.state.account == "demo" {
             self.open(View::Discovery(pos + 1));
-        } else if !queue_live(ctx.state) {
-            ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
-        } else if self.discovery_skip.is_none() {
-            let request = std::sync::Arc::new(());
-            self.discovery_skip = Some((request.clone(), std::time::Instant::now()));
-            ctx.send(Command::SkipDiscoveryQueueItem {
-                app_id: id, owner: ctx.state.steam_id, request: std::sync::Arc::downgrade(&request),
-            });
-            self.egui.request_repaint_after(QUEUE_WAIT);
+        } else {
+            self.begin_live_discovery_step(ctx, id);
         }
+    }
+
+    fn begin_live_discovery_step(&mut self, ctx: &mut Ctx, id: AppId) -> bool {
+        if self.discovery_skip.is_some() {
+            return false;
+        }
+        let request = std::sync::Arc::new(());
+        let action = StoreManagementAction::MarkDiscoveryItemSeen {
+            app_id: id, request: std::sync::Arc::downgrade(&request),
+        };
+        let Ok(command) = prepare_store_management(ctx.state, action) else {
+            ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
+            return false;
+        };
+        self.discovery_skip = Some((request, std::time::Instant::now()));
+        ctx.send(command);
+        self.egui.request_repaint_after(QUEUE_WAIT);
+        true
     }
 
     pub(super) fn finish_skip(&mut self, ctx: &mut Ctx, request: &std::sync::Arc<()>, confirmed: bool) -> bool {
@@ -173,21 +191,9 @@ impl Store {
             self.discovery_bp_ready = None;
             return Some(pos + 1);
         }
-        if !queue_live(ctx.state) {
-            ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
-            return None;
-        }
-        if self.discovery_skip.is_none() {
-            let request = std::sync::Arc::new(());
-            self.discovery_skip = Some((request.clone(), std::time::Instant::now()));
+        if self.begin_live_discovery_step(ctx, id) {
             self.discovery_bp_pending = Some((pos, pos + 1));
             self.discovery_bp_ready = None;
-            ctx.send(Command::SkipDiscoveryQueueItem {
-                app_id: id,
-                owner: ctx.state.steam_id,
-                request: std::sync::Arc::downgrade(&request),
-            });
-            self.egui.request_repaint_after(QUEUE_WAIT);
         }
         None
     }
@@ -214,25 +220,36 @@ impl Store {
         self.is_ignored(ctx, id)
     }
 
-    /// Big Picture: toggle Follow state for `id` with immediate toast feedback.
+    fn request_live_preference(ctx: &mut Ctx, action: StoreManagementAction) -> bool {
+        match prepare_store_management(ctx.state, action) {
+            Ok(command) => {
+                ctx.send(command);
+                true
+            }
+            Err(StoreManagementBlocked::Offline) => {
+                ctx.toast(t!("You're offline"));
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Big Picture: request a follow change. The return value is the requested,
+    /// not the confirmed, state; live labels still come from the client result.
     pub(crate) fn bp_discovery_toggle_follow(&mut self, ctx: &mut Ctx, id: AppId) -> Option<bool> {
         self.drawn_frame = self.frames;
         let next = !self.is_followed(ctx, id);
         if ctx.state.account == "demo" {
             self.demo_followed.insert(id, next);
-        } else {
-            if !queue_live(ctx.state) {
-                ctx.toast(t!("You're offline"));
-                return None;
-            }
-            ctx.send(Command::FollowApp { app_id: id, follow: next });
+            ctx.toast(if next { t!("Following") } else { t!("Follow") });
+            return Some(next);
         }
-        ctx.toast(if next { t!("Following") } else { t!("Follow") });
-        Some(next)
+        Self::request_live_preference(ctx, StoreManagementAction::SetFollowing { app_id: id, following: next })
+            .then_some(next)
     }
 
-    /// Big Picture: toggle Not interested (`IgnoreApp`) for `id`, advancing the queue
-    /// when newly ignored so the user moves immediately to the next recommendation.
+    /// Big Picture: request an interest change and, when marking not interested,
+    /// separately advance only after the server confirms the queue step.
     pub(crate) fn bp_discovery_ignore_and_advance(
         &mut self,
         ctx: &mut Ctx,
@@ -244,12 +261,10 @@ impl Store {
         if ctx.state.account == "demo" {
             self.demo_ignored.insert(id, next);
             ctx.toast(if next { t!("Not interested") } else { t!("Interested again") });
-        } else {
-            if !queue_live(ctx.state) {
-                ctx.toast(t!("Steam didn't confirm this queue step. Try again."));
-                return None;
-            }
-            ctx.send(Command::IgnoreApp { app_id: id, ignore: next });
+        } else if !Self::request_live_preference(ctx, StoreManagementAction::SetNotInterested {
+            app_id: id, ignored: next,
+        }) {
+            return None;
         }
         if next { self.bp_discovery_advance(ctx, pos, id) } else { None }
     }
@@ -346,19 +361,24 @@ impl Store {
                             if w::button(ui, t, Some(icon), label, w::Kind::Secondary, w::Size::Md).clicked() {
                                 if demo {
                                     self.demo_followed.insert(id, !followed);
-                                } else if queue_live(ctx.state) {
-                                    ctx.send(Command::FollowApp { app_id: id, follow: !followed });
+                                } else {
+                                    Self::request_live_preference(ctx, StoreManagementAction::SetFollowing {
+                                        app_id: id, following: !followed,
+                                    });
                                 }
                             }
                             let ignored = self.is_ignored(ctx, id);
                             let (icon, label) = if ignored { (icons::EYE, t!("Interested again")) } else { (icons::EYE_SLASH, t!("Not interested")) };
                             if w::button(ui, t, Some(icon), label, w::Kind::Ghost, w::Size::Md).clicked() {
-                                if demo {
+                                let requested = if demo {
                                     self.demo_ignored.insert(id, !ignored);
-                                } else if queue_live(ctx.state) {
-                                    ctx.send(Command::IgnoreApp { app_id: id, ignore: !ignored });
-                                }
-                                if !ignored {
+                                    true
+                                } else {
+                                    Self::request_live_preference(ctx, StoreManagementAction::SetNotInterested {
+                                        app_id: id, ignored: !ignored,
+                                    })
+                                };
+                                if requested && !ignored {
                                     self.next_in_queue(ctx, pos, id);
                                 }
                             }
